@@ -185,7 +185,11 @@ pub fn uninstall_stack(opts: &UninstallOptions) -> anyhow::Result<UninstallRepor
     // runnable FreeToken that the registry no longer knew about. Remove the
     // two managed artifacts; the clone at ~/.mlstack/freetoken, logs and caches
     // are data, not install receipts, and stay unless --purge-mlstack-dir.
-    remove_freetoken_artifacts(&home, &mut report);
+    remove_freetoken_artifacts(
+        &home,
+        freetoken::freetoken_venv_python_override().as_deref(),
+        &mut report,
+    );
 
     // 2. ROCm/amdgpu system packages (cross-distro) unless --keep-rocm.
     if !opts.keep_rocm {
@@ -635,6 +639,90 @@ fn clean_corrupted_pip_distributions(
     }
 }
 
+/// The FreeToken venv that uninstall may delete, or why it may not.
+///
+/// Uninstall previously deleted whatever `FREETOKEN_VENV_PYTHON` resolved to,
+/// taking the grandparent of the override interpreter. A uv interpreter alias
+/// lives at `~/.local/bin/python`, whose grandparent is `~/.local` — so an
+/// ordinary `rm -rf` of "FreeToken's venv" destroyed the whole `~/.local` tree,
+/// including installs FreeToken never touched. The override is a PROBE hint, not
+/// an ownership claim, so it can never on its own authorize a recursive delete.
+///
+/// Two independent gates, both required:
+/// 1. strictly inside the managed root (`<home>/.mlstack`) — the only place
+///    Rusty writes;
+/// 2. an actual virtualenv (`pyvenv.cfg` present) — the thing we mean to remove.
+///
+/// `starts_with` is LEXICAL, so `~/.mlstack/../.local` satisfies the root prefix
+/// while resolving to `~/.local`. Traversal components are therefore rejected
+/// before the prefix test is allowed to mean anything.
+fn freetoken_venv_removal_target(
+    home: &std::path::Path,
+    override_python: Option<&str>,
+) -> Result<PathBuf, String> {
+    let target = freetoken::freetoken_venv_dir_for(override_python, home);
+    let managed_root = home.join(".mlstack");
+    if target
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "refusing to remove FreeToken venv {}: path contains a '..' traversal",
+            target.display()
+        ));
+    }
+    if target == managed_root || !target.starts_with(&managed_root) {
+        return Err(format!(
+            "refusing to remove FreeToken venv {}: not strictly inside the managed root {}",
+            target.display(),
+            managed_root.display()
+        ));
+    }
+    if !target.join("pyvenv.cfg").is_file() {
+        return Err(format!(
+            "refusing to remove FreeToken venv {}: not a virtualenv (no pyvenv.cfg)",
+            target.display()
+        ));
+    }
+    Ok(target)
+}
+
+/// Remove one managed artifact, distinguishing "absent" from "unremovable".
+///
+/// `symlink_metadata`: a symlinked venv is a pointer, and only the pointer
+/// belongs to the install directory.
+fn remove_managed_artifact(target: &std::path::Path, report: &mut UninstallReport) {
+    let meta = match std::fs::symlink_metadata(target) {
+        Ok(meta) => meta,
+        // `NotFound` is the ordinary "FreeToken was never installed" case and
+        // is silent. Any OTHER error (inaccessible parent, I/O) means an
+        // artifact may well be there — skipping it strands a half-removed
+        // install with no indication, so report it with the path.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            report.note(format!(
+                "could not inspect FreeToken artifact {}: {e}",
+                target.display()
+            ));
+            return;
+        }
+    };
+    let removed = if meta.is_dir() {
+        std::fs::remove_dir_all(target)
+    } else {
+        std::fs::remove_file(target)
+    };
+    match removed {
+        Ok(()) => report
+            .env_files_removed
+            .push(format!("(freetoken) {}", target.display())),
+        Err(e) => report.note(format!(
+            "could not remove FreeToken artifact {}: {e}",
+            target.display()
+        )),
+    }
+}
+
 /// Remove FreeToken's dedicated venv and its `~/.mlstack/bin/ft` launcher.
 ///
 /// FreeToken is the one component installed OUTSIDE the shared env: a venv at
@@ -646,36 +734,28 @@ fn clean_corrupted_pip_distributions(
 /// caches are user data and are left alone (as `--purge-mlstack-dir` is what
 /// takes the whole data root).
 ///
-/// The paths come from the shared FreeToken resolver (honouring
-/// `FREETOKEN_VENV_PYTHON`), so uninstall removes the install that is actually
-/// in use rather than the default one.
-fn remove_freetoken_artifacts(home: &std::path::Path, report: &mut UninstallReport) {
-    let venv = freetoken::freetoken_venv_dir_for(
-        freetoken::freetoken_venv_python_override().as_deref(),
-        home,
-    );
-    let launcher = freetoken::freetoken_launcher_path(home);
-    for target in [&venv, &launcher] {
-        // `symlink_metadata`: a symlinked venv is a pointer, and only the
-        // pointer belongs to the install directory.
-        let Ok(meta) = std::fs::symlink_metadata(target) else {
-            continue;
-        };
-        let removed = if meta.is_dir() {
-            std::fs::remove_dir_all(target)
-        } else {
-            std::fs::remove_file(target)
-        };
-        match removed {
-            Ok(()) => report
-                .env_files_removed
-                .push(format!("(freetoken) {}", target.display())),
-            Err(e) => report.note(format!(
-                "could not remove FreeToken artifact {}: {e}",
-                target.display()
-            )),
+/// `override_python` is the `FREETOKEN_VENV_PYTHON` probe hint when exported.
+/// It is passed IN rather than read here so the ownership decision stays pure
+/// and unit-testable without mutating process-global env (cargo runs unit tests
+/// on parallel threads). It can only ever NARROW what is deleted — see
+/// [`freetoken_venv_removal_target`].
+fn remove_freetoken_artifacts(
+    home: &std::path::Path,
+    override_python: Option<&str>,
+    report: &mut UninstallReport,
+) {
+    match freetoken_venv_removal_target(home, override_python) {
+        Ok(venv) => remove_managed_artifact(&venv, report),
+        Err(reason) => {
+            // A refusal for a venv that does not exist is just "not installed"
+            // and must stay silent; a refusal for one that DOES exist means we
+            // deliberately declined to touch it, which the operator must see.
+            if freetoken::freetoken_venv_dir_for(override_python, home).exists() {
+                report.note(reason);
+            }
         }
     }
+    remove_managed_artifact(&freetoken::freetoken_launcher_path(home), report);
 }
 
 /// Remove the env files Rusty wrote.
@@ -833,8 +913,11 @@ mod tests {
     fn remove_freetoken_artifacts_removes_venv_and_launcher() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let venv_bin = freetoken::freetoken_default_venv_dir(home).join("bin");
+        let venv = freetoken::freetoken_default_venv_dir(home);
+        let venv_bin = venv.join("bin");
         std::fs::create_dir_all(&venv_bin).unwrap();
+        // Uninstall only deletes something it can prove is a virtualenv.
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
         std::fs::write(venv_bin.join("python"), "").unwrap();
         std::fs::write(venv_bin.join("ft"), "").unwrap();
         let launcher = freetoken::freetoken_launcher_path(home);
@@ -849,24 +932,131 @@ mod tests {
         std::fs::write(&log, "log").unwrap();
 
         let mut report = UninstallReport::default();
-        remove_freetoken_artifacts(home, &mut report);
+        remove_freetoken_artifacts(home, None, &mut report);
 
         assert!(!freetoken::freetoken_default_venv_dir(home).exists());
         assert!(!launcher.exists());
-        assert_eq!(report.env_files_removed.len(), 2, "{:?}", report.env_files_removed);
+        assert_eq!(
+            report.env_files_removed.len(),
+            2,
+            "{:?}",
+            report.env_files_removed
+        );
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         // Logs, caches and the clone are not install receipts.
         assert!(clone.exists(), "the clone is user data");
         assert!(log.exists(), "logs survive");
     }
 
+    /// U1 — the data-loss guard. A uv interpreter alias lives at
+    /// `~/.local/bin/python`; taking its grandparent yields `~/.local`, so the
+    /// old code `remove_dir_all`'d the operator's entire `~/.local` tree while
+    /// "uninstalling FreeToken's venv". Nothing outside the managed root may be
+    /// touched, and the refusal must be reported (the target existed).
+    #[test]
+    fn remove_freetoken_artifacts_refuses_override_outside_managed_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let python_link = local_bin.join("python");
+        std::fs::write(&python_link, "").unwrap();
+        // Untouched bystander: proof the recursive delete never ran.
+        let bystander = home.join(".local/lib/precious.txt");
+        std::fs::create_dir_all(bystander.parent().unwrap()).unwrap();
+        std::fs::write(&bystander, "do not delete me").unwrap();
+        let launcher = freetoken::freetoken_launcher_path(home);
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
+
+        let mut report = UninstallReport::default();
+        remove_freetoken_artifacts(home, python_link.to_str(), &mut report);
+
+        assert!(
+            home.join(".local").exists(),
+            "~/.local must survive an uninstall"
+        );
+        assert!(bystander.exists(), "nothing under ~/.local may be deleted");
+        assert!(python_link.exists(), "the interpreter must survive");
+        assert!(
+            report.warnings.iter().any(|w| w.contains("refusing to remove")),
+            "the refusal must be reported: {:?}",
+            report.warnings
+        );
+        // The launcher is still a legitimate managed artifact.
+        assert!(!launcher.exists(), "the launcher is inside the managed root");
+    }
+
+    /// Lexical `starts_with` is not enough: `.mlstack/../.local` passes the
+    /// prefix test but resolves outside the root, so traversal is refused first.
+    #[test]
+    fn remove_freetoken_artifacts_refuses_parent_dir_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let escaped = home.join(".mlstack/../.local/venv");
+        std::fs::create_dir_all(&escaped).unwrap();
+        std::fs::write(escaped.join("pyvenv.cfg"), "").unwrap();
+        let override_python = escaped.join("bin/python");
+
+        let mut report = UninstallReport::default();
+        remove_freetoken_artifacts(home, override_python.to_str(), &mut report);
+
+        assert!(escaped.exists(), "'..' must never authorise a delete");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("'..' traversal")),
+            "traversal must be named in the refusal: {:?}",
+            report.warnings
+        );
+    }
+
+    /// A directory inside the managed root that is NOT a venv (no `pyvenv.cfg`)
+    /// is not ours to delete — e.g. an override pointing at `~/.mlstack` itself.
+    #[test]
+    fn remove_freetoken_artifacts_refuses_non_venv_inside_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let not_a_venv = home.join(".mlstack/venvs/not-a-venv");
+        std::fs::create_dir_all(not_a_venv.join("bin")).unwrap();
+        let sentinel = not_a_venv.join("keep.txt");
+        std::fs::write(&sentinel, "keep").unwrap();
+
+        let mut report = UninstallReport::default();
+        remove_freetoken_artifacts(home, not_a_venv.join("bin/python").to_str(), &mut report);
+
+        assert!(sentinel.exists(), "non-venv directories are not receipts");
+        assert!(
+            report.warnings.iter().any(|w| w.contains("pyvenv.cfg")),
+            "the missing-venv reason must be reported: {:?}",
+            report.warnings
+        );
+    }
+
     #[test]
     fn remove_freetoken_artifacts_is_a_noop_when_absent() {
         let dir = tempfile::tempdir().unwrap();
         let mut report = UninstallReport::default();
-        remove_freetoken_artifacts(dir.path(), &mut report);
+        remove_freetoken_artifacts(dir.path(), None, &mut report);
         assert!(report.env_files_removed.is_empty());
         assert!(report.warnings.is_empty(), "absent artifacts are not errors");
+    }
+
+    /// A refused override that does not exist is simply "not installed" — it
+    /// must not emit a warning for a venv the operator never had.
+    #[test]
+    fn remove_freetoken_artifacts_absent_override_is_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut report = UninstallReport::default();
+        remove_freetoken_artifacts(home, Some("/nonexistent/bin/python"), &mut report);
+        assert!(report.env_files_removed.is_empty());
+        assert!(
+            report.warnings.is_empty(),
+            "an absent override is not an error: {:?}",
+            report.warnings
+        );
     }
 
     #[test]
