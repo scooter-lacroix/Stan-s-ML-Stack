@@ -158,11 +158,20 @@ impl ShellCommand {
 /// became TWO shell words — the shell ran `/home/ML` and the launcher died
 /// with "not found" instead of serving. Quoting only when necessary keeps the
 /// default rendering byte-identical for ordinary paths.
+///
+/// The unquoted set is deliberately MINIMAL: alphanumerics plus `/ . _ -`, the
+/// characters that cannot be read as anything but themselves in any shell
+/// context. `@ % + = ,` used to ride along and that was too permissive —
+/// `%`/`+`/`=` are operators in some shells (fish, csh; `=` also bites inside
+/// `${...}` and assignment-looking words), so one stray character can turn an
+/// interpreter path into a parse error or, worse, a silently different word.
+/// No real path needs them, and anything outside the set is quoted, so no
+/// valid interpreter can break.
 fn shell_quote(value: &str) -> String {
     let plain = !value.is_empty()
         && value
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._:@%+=,".contains(c));
+            .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c));
     if plain {
         return value.to_string();
     }
@@ -207,15 +216,23 @@ TP_REQUESTED=""
 # option and its value on SEPARATE lines so `--tensor-parallel-size 2` never
 # matched the old one-line regex). Separate and `=` forms both count, and the
 # value is compared as a WHOLE INTEGER so `10` is TP>1 while `1` is not.
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --tensor-parallel-size|--tp)
-            if [ "$#" -gt 1 ]; then TP_VALUE="$2"; shift; fi
-            ;;
-        --tensor-parallel-size=*|--tp=*) TP_VALUE="${{1#*=}}" ;;
-    esac
-    shift
-done
+#
+# The scan MUST NOT touch this script's own positional parameters: `"$@"` is
+# passed through to `exec ... serve "$@"` below, and an earlier version looped
+# `while [ "$#" -gt 0 ] ... shift`, which consumed the whole vector and launched
+# vLLM with no model at all (reproduced: `MODEL --tensor-parallel-size 2 --port
+# 9000` left ARGC=0). A function gets its own copy of "$@", so scanning inside
+# one leaves the caller's arguments intact.
+tp_from_args() {{
+    for arg in "$@"; do
+        case "$arg" in
+            --tensor-parallel-size|--tp) _tp_expect=1 ;;
+            --tensor-parallel-size=*|--tp=*) TP_VALUE="${{arg#*=}}" ;;
+            *) if [ "${{_tp_expect:-}}" = 1 ]; then TP_VALUE="$arg"; _tp_expect=0; fi ;;
+        esac
+    done
+}}
+tp_from_args "$@"
 case "$TP_VALUE" in
     ''|*[!0-9]*) ;;
     *) if [ "$TP_VALUE" -gt 1 ]; then TP_REQUESTED="$TP_VALUE"; fi ;;
@@ -247,12 +264,25 @@ fi
 # PYTORCH_ROCM_DEVICE conflicts with explicit masks. An OPERATOR-provided
 # visibility mask wins outright (shared-GPU workflows pin one card); absent
 # that, all discrete GPUs are exposed and vLLM picks cuda:0.
+#
+# ROCR and HIP must be cleared TOGETHER. The managed env exports
+# ROCR_VISIBLE_DEVICES=<physical> plus HIP_VISIBLE_DEVICES=<visible position>
+# (env_setup::DeviceMask::hip_value) — HIP slot 0 is the dGPU only *after* ROCr
+# has filtered and renumbered. Dropping ROCr while keeping an inherited HIP mask
+# re-points HIP slot 0 at the physical iGPU, i.e. the exact device the installer
+# excludes, so a relative HIP position is never left without its ROCr base.
 if [ -n "${{HIP_VISIBLE_DEVICES:-}}" ]; then
     echo "[vllm-serve] honoring operator mask HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES"
+    # Keep ROCr only if it is actually there; a HIP-only operator pin is an
+    # absolute selection and needs no ROCr base.
+    if [ -z "${{ROCR_VISIBLE_DEVICES:-}}" ]; then
+        unset ROCR_VISIBLE_DEVICES
+    fi
 else
     export HIP_VISIBLE_DEVICES="{gpus}"
+    unset ROCR_VISIBLE_DEVICES
 fi
-unset CUDA_VISIBLE_DEVICES PYTORCH_ROCM_DEVICE ROCR_VISIBLE_DEVICES
+unset CUDA_VISIBLE_DEVICES PYTORCH_ROCM_DEVICE
 export HSA_ENABLE_SDMA=0
 export KMP_DUPLICATE_LIB_OK=TRUE
 export PYTHONPATH="$NEWPP"

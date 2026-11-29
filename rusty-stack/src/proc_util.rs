@@ -49,18 +49,88 @@ fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>) -> JoinHandle<std::io
     })
 }
 
+/// How long the timeout path waits for the readers to hit EOF after the
+/// deadline before giving up on them.
+///
+/// Signal-first: the whole group is SIGKILLed and our own child is reaped in
+/// `run_command_timeout`, so the one writer this helper cannot reach is a
+/// descendant that inherited the pipes and whose pid it never saw.
+///
+/// It is deliberately small and independent of `limit`: the entire point of
+/// this module is that a wedged probe returns *at* its deadline, and an
+/// unbounded reader `join()` is what let a 100 ms deadline return after ~2 s
+/// (the [REGRESSION] this constant exists to prevent).
+const READER_EOF_GRACE: Duration = Duration::from_millis(200);
+
 /// SIGKILL the probe's whole process group.
 ///
 /// The leader is spawned with `process_group(0)`, so its pid doubles as its
-/// group id — and that id stays valid after the leader itself exits, which is
-/// exactly the case a FastVideo per-GPU child creates by outliving its parent.
-/// An in-process `kill(2)` replaces `Command::new("kill")`, which paid a fork
-/// on the timeout path and silently did nothing when `kill` was not on `PATH`.
-#[cfg(all(unix, feature = "unix-deps"))]
+/// group id — and that id stays valid *as a group id* after the leader itself
+/// exits (a group only disappears with its last member), which is exactly the
+/// case a FastVideo per-GPU child creates by outliving its parent.
+///
+/// The signal is available in every configuration, because "a descendant is
+/// holding the pipe open" is not a unix-with-optional-feature problem: if the
+/// descendant survives, the leader dies while something still writes into a
+/// pipe nobody can close, and the reader side is what has to be bounded (see
+/// `join_bounded`). With `unix-deps` this is an in-process `kill(2)`; without
+/// it `sh` makes the same syscall from its own process — still no fork of a
+/// text-mode `kill` client, and a missing `PATH` entry cannot turn the signal
+/// into a silent no-op the way `Command::new("kill")` did.
 fn kill_probe_group(leader_pid: u32) {
+    #[cfg(all(unix, feature = "unix-deps"))]
     // SIGKILL, not SIGTERM: the probe is already past its budget, and a python
     // descendant that catches or ignores TERM would keep holding /dev/kfd.
-    unsafe { libc::kill(-(leader_pid as libc::pid_t), libc::SIGKILL) };
+    unsafe {
+        libc::kill(-(leader_pid as libc::pid_t), libc::SIGKILL);
+    }
+    #[cfg(all(unix, not(feature = "unix-deps")))]
+    {
+        // `sh` parses `-"$1"` and calls kill(-pid, SIGKILL) in its own process,
+        // so this std-only path reaches the whole group without depending on a
+        // specific `kill` binary being on `PATH`.
+        let _ = Command::new("sh")
+            .arg("-c")
+            .arg("kill -KILL -- -\"$1\"")
+            .arg("sh")
+            .arg(leader_pid.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        // `process_group` is unix-only (see `run_command_timeout`), so on this
+        // target a probe has no group of its own to signal and nothing here can
+        // reach a descendant. The bound is `join_bounded`, not cleanup, and
+        // claiming a kill that never happens would be a lie.
+        let _ = leader_pid;
+    }
+}
+
+/// `join()` `handle` only if it finished before `deadline`; otherwise leave it
+/// detached.
+///
+/// A thread blocked in `read(2)` cannot be cancelled from outside and has no
+/// read timeout, so "wait for the reader" is unbounded waiting by construction.
+/// The thread ends when the last writer closes the pipe; its handle is dropped
+/// here rather than joined, so it is never leaked into an unbounded `join` and
+/// the OS reclaims it at process exit if the writer outlives us.
+fn join_bounded<T>(
+    handle: JoinHandle<std::io::Result<T>>,
+    deadline: Instant,
+) -> Option<std::io::Result<T>> {
+    loop {
+        if handle.is_finished() {
+            return handle.join().ok();
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10).min(deadline - now));
+    }
 }
 
 /// Run `cmd`, hard-capped at `limit`; children run in their own process group
@@ -121,30 +191,47 @@ pub fn run_command_timeout(cmd: &mut Command, label: &str, limit: Duration) -> O
                 }
             }
         }
+        // Completion is only accepted *before* the deadline. The poll interval
+        // below can overshoot `limit` by up to one tick, so a probe finishing
+        // in that window (last poll 2 990 ms, next 3 015 ms against a 3 s cap)
+        // used to be reported as a success even though it overran its budget.
         if status.is_some() && stdout_reader.is_finished() && stderr_reader.is_finished() {
-            finished = true;
-        } else if Instant::now() >= deadline {
+            if Instant::now() < deadline {
+                finished = true;
+            }
             break;
-        } else {
-            std::thread::sleep(Duration::from_millis(25));
         }
+        // Sleep only until the deadline, never a whole tick past it: the old
+        // fixed 25 ms sleep was what carried the wake-up beyond `limit`.
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25).min(deadline - now));
     }
 
     if !finished {
         // Timeout, wait error, or a descendant still holding the pipes open.
         // Kill the whole group (FastVideo spawns per-GPU children) so every
-        // write end closes, then join the readers — which can now only return
-        // — and report failure. Never a partially-read success.
-        #[cfg(all(unix, feature = "unix-deps"))]
+        // write end we can reach closes, then reap the leader. Never a
+        // partially-read success.
         kill_probe_group(child.id());
-        if status.is_none() {
-            // The leader is still running, so its pid is still ours to signal.
-            // This is also the only cleanup available without libc.
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let _ = stdout_reader.join();
-        let _ = stderr_reader.join();
+        // Unconditional, and no `child.kill()` first. Reaping always closes our
+        // own copies of the pipe fds — skipping it on the already-exited path is
+        // what left the readers waiting on a writer that would never close.
+        // `kill()` after the group SIGKILL is dead weight: it only reaches the
+        // leader, which the group signal has already hit, so its ignored error
+        // was measuring nothing.
+        let _ = child.wait();
+        // Bounded, because the readers can outlive every signal: an unreaped
+        // descendant that inherited the pipes, or a target where nothing here
+        // can signal a group at all (no `process_group`), keeps a reader in
+        // `read(2)` until it decides to exit. Joining those unboundedly returned
+        // ~2 s for a 100 ms deadline and never returned at all for a probe that
+        // wedged one of its children — so past `READER_EOF_GRACE` the handles are
+        // dropped, the threads detach, and the timeout is reported on time.
+        let _ = join_bounded(stdout_reader, deadline + READER_EOF_GRACE);
+        let _ = join_bounded(stderr_reader, deadline + READER_EOF_GRACE);
         if timing {
             if wait_error {
                 eprintln!("[hw-timing] {label} wait error");
