@@ -279,25 +279,38 @@ pub fn freetoken_install_location(home: &Path) -> String {
 /// INSIDE that mask, and that is exactly how it is expressed:
 ///
 /// - a comma-free (single-device) mask IS already the position, so it is used
-///   verbatim — this is the common one-dGPU case, including `ROCR=1`, which the
-///   old code replaced with the iGPU;
+///   verbatim at the ROCr layer — this is the common one-dGPU case, including
+///   `ROCR=1`, which the old code replaced with the iGPU;
 /// - a multi-device mask is narrowed to its FIRST token (a probe needs one card,
 ///   and it must never be a device the mask does not expose);
 /// - an EMPTY mask means "nothing discrete is exposed" — no `ROCR` override is
 ///   emitted at all, rather than a fabricated 0 that would run on the iGPU.
+///
+/// The HIP/CUDA layer is NOT told the same thing as ROCr — see below.
 fn smoke_test_device_env(discrete_mask: Option<&str>) -> Vec<(String, String)> {
     let Some(mask) = discrete_mask.map(str::trim).filter(|m| !m.is_empty()) else {
         return Vec::new();
     };
     let selected = mask.split(',').next().unwrap_or(mask).trim();
+    // ROCr is the FIRST filter and it RENUMBERS: once it has narrowed the
+    // visible set to this one device, that device is position **0** to every
+    // later layer. Passing the physical ordinal through unchanged (the previous
+    // behaviour: `ROCR=1` → `HIP=1`) asked HIP for a second card that ROCr had
+    // already filtered out, so the smoke test hid the very device it had just
+    // selected and failed on a perfectly valid install. This is the same
+    // `DeviceMask::hip_value()` rule the rest of the stack follows.
+    //
+    // A UUID token names a card outright rather than indexing ROCr's
+    // enumeration, so it is not subject to renumbering and stays verbatim.
+    let lower_layer = if selected.starts_with("GPU-") {
+        selected.to_string()
+    } else {
+        "0".to_string()
+    };
     vec![
         ("ROCR_VISIBLE_DEVICES".to_string(), selected.to_string()),
-        // HIP and CUDA are re-stated from the SAME mask: ROCr filtering alone
-        // leaves an inherited HIP/CUDA mask able to hide the very device the
-        // smoke test just selected. (crate::gpu reports mixed tokens as a layer
-        // skew; a single token is uniform and safe at every layer.)
-        ("HIP_VISIBLE_DEVICES".to_string(), selected.to_string()),
-        ("CUDA_VISIBLE_DEVICES".to_string(), selected.to_string()),
+        ("HIP_VISIBLE_DEVICES".to_string(), lower_layer.clone()),
+        ("CUDA_VISIBLE_DEVICES".to_string(), lower_layer),
     ]
 }
 
@@ -1007,17 +1020,35 @@ mod tests {
                 .collect::<std::collections::HashMap<_, _>>()
         };
 
-        // Single-device mask: used verbatim — including a non-zero ordinal,
-        // which the old hardcoded "0" replaced with the iGPU.
+        // Single-device ORDINAL mask: ROCr keeps the physical ordinal, but HIP
+        // and CUDA get the post-ROCr VISIBLE SLOT (0), not the ordinal. ROCr has
+        // already narrowed the visible set to one card, so that card is slot 0
+        // to every later layer; re-stating `1` asked HIP for a card ROCr had
+        // filtered out and hid the device the smoke test just selected.
         let rocr = env_of(Some("1"));
         assert_eq!(rocr.get("ROCR_VISIBLE_DEVICES").map(String::as_str), Some("1"));
-        assert_eq!(rocr.get("HIP_VISIBLE_DEVICES").map(String::as_str), Some("1"));
+        assert_eq!(rocr.get("HIP_VISIBLE_DEVICES").map(String::as_str), Some("0"));
+        assert_eq!(rocr.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("0"));
 
-        // Multi-device mask narrows to its FIRST token — a device the mask
-        // exposes, never a raw physical 0.
-        let multi = env_of(Some("GPU-aaaa,GPU-bbbb"));
+        // Multi-device mask narrows to its FIRST ordinal — a device the mask
+        // exposes, never a raw physical 0 — and again HIP/CUDA see slot 0.
+        let multi = env_of(Some("1,2"));
         assert_eq!(
             multi.get("ROCR_VISIBLE_DEVICES").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(multi.get("HIP_VISIBLE_DEVICES").map(String::as_str), Some("0"));
+
+        // A UUID names a card IDENTITY rather than a position, so it is not
+        // subject to ROCr renumbering and passes through verbatim at every
+        // layer.
+        let uuid = env_of(Some("GPU-aaaa,GPU-bbbb"));
+        assert_eq!(
+            uuid.get("ROCR_VISIBLE_DEVICES").map(String::as_str),
+            Some("GPU-aaaa")
+        );
+        assert_eq!(
+            uuid.get("HIP_VISIBLE_DEVICES").map(String::as_str),
             Some("GPU-aaaa")
         );
 
