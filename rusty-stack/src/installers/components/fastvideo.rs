@@ -560,17 +560,7 @@ from pathlib import Path
 import sys
 
 required = (
-    "setuptools==81.0.0",
-    "cmake==4.4.4",
-    "scikit-build-core==1.1.1",
-    "pathspec==1.1.1",
-    "wheel==0.48.0",
-    "ninja==1.13.2",
-    "imageio==2.38.1",
-    "diffusers==0.41.0",
-    "remote-pdb==2.1.0",
-    "ftfy==6.3.1",
-    "wcwidth==0.2.13",
+__MANAGED_PINS__
 )
 problems = []
 for pin in required:

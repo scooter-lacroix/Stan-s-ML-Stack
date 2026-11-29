@@ -9,14 +9,21 @@
 /// Keep this order stable: command construction and audit logs intentionally
 /// preserve it.
 pub const MANAGED_PYTHON_PACKAGES: [(&str, &str); 11] = [
-    ("setuptools", "81.0.0"),
+    // 79.0.1 is a deliberate co-existence pin: vLLM's dependency set requires
+    // `setuptools>=77.0.3,<80.0.0` (vllm_multi.rs), so owning an 81.x pin makes
+    // every vLLM (re)install downgrade it and trip consumers' strict preflights
+    // (the FastVideo install rejection of 2026-08-26). torch's ceiling (<82) and
+    // every ROCm build backend accept 79.x. `main` briefly carried 81.0.0 here;
+    // that is not satisfiable alongside the vLLM pin and was restored.
+    ("setuptools", "79.0.1"),
     ("cmake", "4.4.4"),
     ("scikit-build-core", "1.1.1"),
     ("pathspec", "1.1.1"),
     ("wheel", "0.48.0"),
     ("ninja", "1.13.2"),
     ("imageio", "2.38.1"),
-    ("diffusers", "0.33.1"),
+    // FastVideo requires diffusers>=0.38 (CHANGELOG: 0.33.1 -> 0.41.0).
+    ("diffusers", "0.41.0"),
     ("remote-pdb", "2.1.0"),
     ("ftfy", "6.3.1"),
     ("wcwidth", "0.2.13"),
@@ -103,14 +110,14 @@ mod tests {
     };
 
     const EXPECTED_PACKAGES: [(&str, &str); 11] = [
-        ("setuptools", "81.0.0"),
+        ("setuptools", "79.0.1"),
         ("cmake", "4.4.4"),
         ("scikit-build-core", "1.1.1"),
         ("pathspec", "1.1.1"),
         ("wheel", "0.48.0"),
         ("ninja", "1.13.2"),
         ("imageio", "2.38.1"),
-        ("diffusers", "0.33.1"),
+        ("diffusers", "0.41.0"),
         ("remote-pdb", "2.1.0"),
         ("ftfy", "6.3.1"),
         ("wcwidth", "0.2.13"),
