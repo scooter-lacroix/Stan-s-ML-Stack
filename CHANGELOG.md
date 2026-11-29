@@ -7,13 +7,33 @@ All notable changes to Stan's ML Stack will be documented in this file.
 2026-08-09 - feat(migraphx): library-level compile-hang fix shipped — env-gated patched-core build (`MLSTACK_MIGRAPHX_CORE_FIX=1` → `migraphx_python.rs::build_fixed_core_commands`, 6-step: vendor nlohmann-json, clone AMDMIGraphX `rocm-7.2.3`, `git apply` vendored PR #5106 backport `patches/amdmigraphx-5106-find_concat_transpose.patch`, configure with CK/MLIR off matching the distro package, build, install to `~/.mlstack/migraphx`). The patch (upstream commit `b90f58a7e63a`, merged 2026-07-31) rewrites `find_concat_transpose::apply` to read the permutation from the transpose op instead of `assert(s.transposed())` — the verified root cause of BOTH the `simplify_reshapes.cpp:845` crash and the `repeat_while_changes` non-convergence hang in MIGraphX 2.15.0. Same SONAME (`2015000`), so ORT's MIGraphX EP loads it unchanged; the persistent-env generator (env_setup.rs) now emits an idempotent guarded `LD_LIBRARY_PATH` prepend for `~/.mlstack/migraphx/lib/migraphx/lib` (bash + fish, `$HOME`-relative at source-time, mirroring the RCCL overlay block) — RUNPATH-after-LD_LIBRARY_PATH precedence means the patched lib wins without touching `/opt/rocm`. The native installer dispatch (`installer.rs` migraphx-python arm) runs the patched-core build when `MLSTACK_MIGRAPHX_CORE_FIX=1` (patch resolved from `CARGO_MANIFEST_DIR`; refreshes `~/.mlstack_env` afterward so the overlay is emitted). Build commands are idempotent (skip-if-present clone/apply guards, quoted paths). VERIFIED on this host: probe L1 (was TIMEOUT) + L2 (was CRASH at simplify_reshapes.cpp:845) now PASS against the patched core at batch 1 and 2. Also fixed the shipped model-optimizer command (`onnxruntime.rs::build_model_optimizer_command`) to run **CPU-only** pre-opt (probe L8 proof: an EP inside the pre-opt session bakes unserializable compiled nodes / can hang — the exact latent bug the earlier step shipped).
 
 2026-08-09 - fix(onnx,env,bench): MIGraphX compile-hang hardening + verified workaround (repeat_while_changes non-convergence / simplify_reshapes assertion, MIGraphX 2.15.0 / ROCm 7.2.4) — install-time MIGraphX compile smoke test (90s SIGALRM + GNU `timeout` hard kill) wired into ONNX verification (skips on legacy ROCMExecutionProvider); ORT_MIGRAPHX_EXHAUSTIVE_TUNE=0 + ORT_MIGRAPHX_MODEL_CACHE_PATH exported in ~/.mlstack_env (value-normalized, quoted cache path) as SECONDARY levers — real-model bisect (qwen3-embed-0.6b-dynamic-uint8) proved the levers alone do NOT dodge the defect, the working config is offline ORT pre-optimization (see docs/guides/troubleshooting_guide.md); ONNX benchmark sets the levers before session creation; onnxruntime-migraphx pinned to 1.27.1; new scripts/probe_migraphx_compile_hang.py timeout-guarded, multi-input-aware bisect harness (L8 pre-opt PASS, L2 crashes MIGraphX at simplify_reshapes.cpp:845).
+2026-10-16 - fix(update): align update manifest/channel with installer pins; fill-width update UI (@scooter-lacroix) — https://github.com/scooter-lacroix/Stan-s-ML-Stack/pull/41
+
+2026-10-15 - chore(release): v0.4.0 maintenance pass (@reason-machines[bot]) — https://github.com/scooter-lacroix/Stan-s-ML-Stack/pull/40
+
+2026-07-28 - Prepare Rusty Stack 0.3.2 ROCm installer hardening (@scooter-lacroix) — https://github.com/scooter-lacroix/Stan-s-ML-Stack/pull/27
 
 2026-07-21 - fix(rusty-stack): v0.3.1 — ROCm Arch install + non-interactive sudo hotfix (@scooter-lacroix) — https://github.com/scooter-lacroix/Stan-s-ML-Stack/pull/22
 
 2026-06-25 - feat(rusty-stack): v0.3.0 — all 7 project tenets met (iGPU filter, no-CUDA hard-prime, single-source/no-override, functional verify, env isolation, uninstall/reinstall) (@scooter-lacroix) — https://github.com/scooter-lacroix/Stan-s-ML-Stack/pull/21
 
 ### Release Track Status
-- Next changes accumulate here after 0.3.2.
+- Next changes accumulate here after 0.4.0.
+
+## [0.4.0] - Maintenance
+
+- Fixed `rusty-stack update` treating outdated installs as current: the bundled manifest now pins the installer's versions (vLLM 0.31.0, deepspeed 0.19.7, bitsandbytes 0.50.2, wandb 0.30.0), and the ROCm target follows `ROCM_CHANNEL` (default latest = 7.14.1) exactly like the installer. Scan channel labels use the installer's classification.
+- Update UI: the apply panel and selection list size their columns from the data and fill the full terminal width, with a header row and rules.
+
+### Added
+- PyTorch installer: ROCm 10.x (TheRock) now resolves to AMD's `whl-next` wheel index with the `torch[device-all]` extra, instead of a nonexistent download.pytorch.org URL. Replaced the stale "ROCm 7.10 preview" note in the multi-channel guide.
+
+- ROCm installer channels: Preview = 10.1.0 (pip `whl-next` SDK venv), Latest = 7.14.1, Stable = 7.14.0 (TheRock `packages-multi-arch` apt/rpm repos, `rocm[libraries,device-all]` pip, tarball and runfile builders), Legacy = 7.2.4 (7.2.3 via `ROCM_LEGACY_VERSION=7.2.3`). `ROCM_CHANNEL` is now honoured by the installer; Arch and Preview install the SDK into `~/.mlstack/rocm/<version>`.
+
+### Changed
+- vLLM 0.25.1 -> 0.31.0 with its own pins (tilelang 0.1.12, numba 0.65.0 kept; gRPC 1.78.0 -> 1.84.0); FastVideo diffusers 0.33.1 -> 0.41.0 (FastVideo requires >=0.38).
+- Torch stays 2.13.0 in the manifest because vLLM 0.31.0 pins `torch==2.13.0`; torch 2.14.1+rocm7.2 was verified on the RX 7900 XTX / 7800 XT.
+- Maintenance pass: refreshed FastVideo/managed Python build-tool pins (cmake 4.4.4, scikit-build-core 1.1.1, wheel 0.48.0, ninja 1.13.2, imageio 2.38.1) to latest PyPI releases. Torch/vLLM/gRPC/setuptools pins and ROCm/PyTorch channel URLs were intentionally left unchanged (coupled to ROCm wheels; upstream hosts unreachable from the audit environment).
 
 ## [0.3.2] - 2026-07-21
 
