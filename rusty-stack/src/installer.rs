@@ -726,6 +726,29 @@ fn compute_relative_symlink(link: &Path, target: &Path) -> PathBuf {
     result
 }
 
+/// Re-assert every MANAGED overlay block onto a merged env body.
+///
+/// The merge path is asymmetric: the fish mirror is REGENERATED on each refresh,
+/// so fish always picks up an overlay installed since the last write, while the
+/// bash body is only MERGED. `sanitize_mlstack_env` preserves an existing
+/// overlay block but never emits one, so an overlay installed *after*
+/// `~/.mlstack_env` already existed reached fish and never reached bash. For
+/// RCCL that silently downgraded multi-GPU collectives to the stock librccl on
+/// bash while fish worked — the bash/fish divergence the mirror block exists to
+/// kill, in the opposite direction. For the patched MIGraphX core it left the
+/// distro library winning and the compile hang intact.
+///
+/// Applied AFTER the sanitize pass so nothing downstream can undo it; each merge
+/// is idempotent, so a second refresh is byte-identical.
+///
+/// Split out of `ensure_mlstack_env` so the composition is directly testable —
+/// `ensure_mlstack_env` itself fails loud without a discrete GPU and cannot be
+/// driven hermetically.
+fn reassert_managed_env_overlays(contents: &str, user_home: &str) -> String {
+    let out = crate::bootstrap::env_setup::merge_managed_migraphx_overlay(contents, user_home);
+    crate::bootstrap::env_setup::merge_managed_rccl_overlay(&out, user_home)
+}
+
 fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Result<EnvUpdate> {
     let env_path = PathBuf::from(user_home).join(".mlstack_env");
     let normalized_install_method = match install_method.trim().to_ascii_lowercase().as_str() {
@@ -895,8 +918,7 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
         // second means the managed entries always survive a refresh, and the
         // merge is idempotent (a no-op once its guard marker is present), so a
         // second refresh is byte-identical instead of accumulating the block.
-        let updated =
-            crate::bootstrap::env_setup::merge_managed_migraphx_overlay(&updated, user_home);
+        let updated = reassert_managed_env_overlays(&updated, user_home);
         // R44: compare SETTINGS, not bytes — the generator stamps a per-second
         // `# Date:` line, so `!=` rewrote the file on every no-change refresh.
         let bash_changed = !crate::bootstrap::env_setup::env_content_equivalent(&updated, &contents);
@@ -9612,5 +9634,112 @@ mod tests {
             "no patched core ⇒ the overlay merge must not grow or alter the body"
         );
         assert!(!merged.contains("libmigraphx.so"), "{merged}");
+    }
+
+    /// The bash/fish divergence the RCCL overlay merge exists to close.
+    ///
+    /// Fish is REGENERATED on every refresh, so it always picks up a
+    /// newly-installed overlay. Bash is only MERGED, and the sanitize pass
+    /// preserves an existing overlay block but never emits one — so before this
+    /// fix an overlay installed after `~/.mlstack_env` already existed reached
+    /// fish and never reached bash, silently downgrading multi-GPU collectives
+    /// to the stock librccl on bash while fish worked.
+    #[test]
+    fn test_merge_path_keeps_the_managed_rccl_overlay_and_is_idempotent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_string_lossy().to_string();
+        // A layout where the overlay EXISTS: only `lib/librccl.so.1.0` is
+        // probed, so the manifest is optional (the sha line degrades to a
+        // comment). Create the shared lib to arm the emitted guard.
+        let lib = dir
+            .path()
+            .join(".mlstack/components/rccl/active/lib/librccl.so.1.0");
+        fs::create_dir_all(lib.parent().unwrap()).expect("rccl lib dir");
+        fs::write(&lib, b"\x7fELF").expect("touch librccl");
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o644)).expect("chmod");
+
+        // An existing env body with no overlay block — the exact state a box is
+        // in when the overlay is installed after the env file was first written.
+        let existing = "# ML Stack Environment File\nexport ROCR_VISIBLE_DEVICES=0\n";
+        // Drive the SAME composition the merge path applies. Calling the RCCL
+        // merge helper directly would make this test pass even with the wiring
+        // removed — it must exercise `reassert_managed_env_overlays` or it
+        // proves nothing about the bug.
+        let merged = reassert_managed_env_overlays(existing, &home);
+
+        for anchor in [
+            "MLSTACK_RCCL_OVERLAY_LIB=",
+            "components/rccl/active/lib/librccl.so.1.0",
+            "NCCL_P2P_DISABLE=1",
+            "RCCL_P2P_DISABLE=1",
+            "components/rccl/active/python",
+        ] {
+            assert!(merged.contains(anchor), "overlay merge dropped {anchor}: {merged}");
+        }
+        // The original body must survive intact.
+        assert!(merged.contains("export ROCR_VISIBLE_DEVICES=0"));
+        // Idempotent: a second refresh must be byte-identical, not accumulate.
+        assert_eq!(
+            crate::bootstrap::env_setup::merge_managed_rccl_overlay(&merged, &home),
+            merged,
+            "second overlay merge must not grow the body"
+        );
+    }
+
+    /// With no overlay installed the merge must not grow or alter the body.
+    #[test]
+    fn test_merge_path_without_an_rccl_overlay_is_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_string_lossy().to_string();
+        let existing = "# ML Stack Environment File\nexport ROCR_VISIBLE_DEVICES=0\n";
+        assert_eq!(
+            crate::bootstrap::env_setup::merge_managed_rccl_overlay(existing, &home),
+            existing,
+            "no overlay ⇒ the merge must be a no-op"
+        );
+    }
+
+    /// The pre-existing block must survive a sanitize pass, which is what makes
+    /// "preserve" true and "emit" the only missing half.
+    #[test]
+    fn test_sanitize_preserves_an_existing_rccl_overlay_block() {
+        let body = concat!(
+            "export ROCR_VISIBLE_DEVICES=0\n",
+            "if [ -r \"$HOME/.mlstack/components/rccl/active/lib/librccl.so.1.0\" ]; then\n",
+            "  export MLSTACK_RCCL_OVERLAY_LIB=\"$HOME/.mlstack/components/rccl/active/lib/librccl.so.1.0\"\n",
+            "  export NCCL_P2P_DISABLE=1\n",
+            "  export RCCL_P2P_DISABLE=1\n",
+            "  if ! echo \"${PYTHONPATH:-}\" | grep -qF \"$HOME/.mlstack/components/rccl/active/python\"; then\n",
+            "    export PYTHONPATH=\"$HOME/.mlstack/components/rccl/active/python:${PYTHONPATH:-}\"\n",
+            "  fi\n",
+            "fi\n",
+        );
+        let (sanitized, _) = sanitize_mlstack_env(
+            body,
+            &[],
+            "0",
+            "0",
+            "/opt/rocm",
+            "/usr/bin/python3",
+            "global",
+            "11.0.0",
+        );
+        for anchor in [
+            "MLSTACK_RCCL_OVERLAY_LIB=",
+            "librccl.so.1.0",
+            "NCCL_P2P_DISABLE",
+            "RCCL_P2P_DISABLE",
+            "components/rccl/active/python",
+        ] {
+            assert!(sanitized.contains(anchor), "sanitize dropped {anchor}: {sanitized}");
+        }
+        // The indented PYTHONPATH prepend is NOT the managed top-level export,
+        // so it must not be rewritten into a bare `export PYTHONPATH=/opt/rocm/lib`.
+        assert!(
+            !sanitized.contains("export PYTHONPATH=/opt/rocm/lib"),
+            "the overlay's guarded prepend must not be flattened: {sanitized}"
+        );
     }
 }

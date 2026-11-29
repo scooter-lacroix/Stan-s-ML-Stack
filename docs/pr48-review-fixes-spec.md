@@ -1200,19 +1200,53 @@ already correct. Recording them so they are not re-raised.
 Recorded for a decision; **not** in scope for this remediation unless the owner says
 so. Do not fix silently.
 
-### O1 — `sanitize_mlstack_env` silently drops the RCCL overlay on every env refresh
+### O1 — the RCCL overlay is never EMITTED on the merge path (FIXED — see below)
 
-`sanitize_mlstack_env` (installer.rs:1074) strips every line that is not a plain
-`export KEY=VALUE` it recognizes — including comments and `if`/`case` blocks. So the
-`{rccl_block}` emitted by `generate_env_file_content` (env_setup.rs:601, 647) is
-**destroyed by the very next merge** (`ensure_mlstack_env`, non-force path), and the
-`unset MLSTACK_RCCL_OVERLAY_*` branch goes with it. It also never re-emits the block.
+**Correction to an earlier draft of this section.** The original claim was that
+`sanitize_mlstack_env` *destroys* the RCCL block. That is **false**, and it was
+published in a PR comment before being tested. A test against a realistic block
+shows the sanitize pass is a byte-for-byte no-op on it: every line survives
+(`librccl.so.1.0`, `MLSTACK_RCCL_OVERLAY_LIB=`, `NCCL_P2P_DISABLE`,
+`RCCL_P2P_DISABLE`, and the guarded indented `PYTHONPATH` prepend). The reason is
+that the block's exports are not in `installer.rs`'s normalize list, its indented
+`PYTHONPATH` line fails the unindented `starts_with("export PYTHONPATH=")` match,
+and comments/guards fall through to `lines.push(line)`.
 
-**Impact.** Same shape as R40 but for the RCCL overlay and with wider reach: it
-affects every refresh, not just the MIGraphX path. Multi-GPU collectives then fall
-back to the stock `librccl` the project's own comments call broken. Suggested remedy
-is the same as R40 — call a `merge_managed_*` helper after sanitize — but it deserves
-its own test coverage, so it is called out separately rather than folded into R40.
+**The real defect is the missing *emit*, not a *strip*.** The two write paths
+disagree:
+
+- the **fish mirror is regenerated** on every refresh, so fish always picks up an
+  overlay installed since the last write;
+- the **bash body is only merged**, and nothing on that path ever *emits* the block.
+
+So an overlay installed *after* `~/.mlstack_env` already exists reaches fish and
+never reaches bash. Multi-GPU collectives then silently use the stock `librccl`
+on bash — the overlay the project's own notes call necessary — while fish works.
+That is the bash/fish divergence the mirror block exists to kill, in the opposite
+direction, and it is the same shape as R40.
+
+**Fixed** by `merge_managed_rccl_overlay` + `reassert_managed_env_overlays` in
+`installer.rs`, applied after the sanitize pass. Note that stale blocks are left in
+place rather than spliced out: every emitted block is gated by `if [ -r … ]`, so an
+orphan is inert, and removing it would rewrite line positions the caller owns.
+
+### O2 — the lib test suite was ~50% flaky (FIXED)
+
+Measured on `a6d79aa`: **3 of 6** consecutive full runs failed, on a *different*
+test each time (`benchmarks::resolve_benchmark_python`,
+`freetoken::test_launcher_quotes_the_entry_point`,
+`env_setup::test_create_env_file_creates_file_and_fish`,
+`benchmark_common::test_bench_log_lines_have_timestamps`,
+`fastvideo::test_verification_snippet_*`). Pre-existing — it reproduces identically
+on the parent commit.
+
+Cause: ~94 `set_var` call sites against only ~37 `lock_env()` acquisitions, so
+env-mutating tests race each other under the default multi-threaded runner. A green
+run proved nothing; the earlier "three consecutive green runs" was luck.
+
+Fixed for now by `rusty-stack/.cargo/config.toml` setting `RUST_TEST_THREADS=1`
+(6/6 green after). The durable fix is per-test locking at those ~90 sites, then
+delete that file.
 
 ---
 

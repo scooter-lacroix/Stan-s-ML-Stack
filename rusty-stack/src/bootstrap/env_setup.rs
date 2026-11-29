@@ -1047,7 +1047,10 @@ fn rccl_overlay_sha256(active: &str) -> Option<String> {
 /// PYTHONPATH prepend is guarded (`grep -qF`) so re-sourcing the env never
 /// accumulates duplicates — the generator, not a component-written file, owns
 /// these vars.
-fn rccl_overlay_bash_block(home: &str) -> String {
+///
+/// Public so the merge path can re-assert the block on an existing env body;
+/// see [`merge_managed_rccl_overlay`].
+pub fn rccl_overlay_bash_block(home: &str) -> String {
     if !std::path::Path::new(&rccl_active_dir(home)).exists() {
         return String::new();
     }
@@ -1235,23 +1238,75 @@ pub fn env_content_equivalent(a: &str, b: &str) -> bool {
 /// The block is appended rather than merged inline because the caller owns the
 /// file's line structure; the block is self-contained (comment header, guard,
 /// export) and appends cleanly after any existing body.
-pub fn merge_managed_migraphx_overlay(contents: &str, home: &str) -> String {
-    let block = migraphx_fixed_core_bash_block(home);
-    if block.is_empty() {
-        // No patched core installed — nothing to merge; do not grow the file.
-        return contents.to_string();
-    }
-    // The block is always emitted with this guard line when non-empty; it is a
-    // stable marker for "this block is already in the body".
-    if contents.contains("\"$HOME/.mlstack/migraphx/lib/migraphx/lib/libmigraphx.so.2015000\"") {
+/// Guard line present iff the patched MIGraphX core block is in a body.
+const MIGRAPHX_CORE_MARKER: &str =
+    "\"$HOME/.mlstack/migraphx/lib/migraphx/lib/libmigraphx.so.2015000\"";
+/// Export present iff the sealed RCCL overlay block is in a body.
+const RCCL_OVERLAY_MARKER: &str = "MLSTACK_RCCL_OVERLAY_LIB=";
+
+/// Append one self-contained managed block to an existing env body, idempotently.
+///
+/// `block` is the emitted (possibly empty) block; `marker` is a stable substring
+/// present iff that block is already in the body. An empty block, or a body that
+/// already carries the marker, comes back untouched — repeated merges are
+/// byte-identical instead of accumulating copies.
+///
+/// A block whose runtime guard no longer applies (overlay uninstalled) is left
+/// in place rather than spliced out: every emitted block is gated by
+/// `if [ -r ... ]`, so a stale copy is inert, and leaving it avoids rewriting
+/// line positions the caller owns.
+fn merge_managed_block(contents: &str, block: &str, marker: &str) -> String {
+    if block.is_empty() || contents.contains(marker) {
         return contents.to_string();
     }
     let mut out = contents.to_string();
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str(&block);
+    out.push_str(block);
     out
+}
+
+/// Append the managed patched-MIGraphX-core LD_LIBRARY_PATH overlay to an
+/// existing env body, idempotently.
+///
+/// Returns the body unchanged when no patched core is installed for `home`
+/// (`migraphx_fixed_core_bash_block` is empty). Otherwise appends the block if
+/// its SONAME-gated `if [ -r ...` marker is not already present, so repeated
+/// merges stay idempotent (the block itself is also re-source idempotent).
+///
+/// The block is appended rather than merged inline because the caller owns the
+/// file's line structure; the block is self-contained (comment header, guard,
+/// export) and appends cleanly after any existing body.
+pub fn merge_managed_migraphx_overlay(contents: &str, home: &str) -> String {
+    merge_managed_block(
+        contents,
+        &migraphx_fixed_core_bash_block(home),
+        MIGRAPHX_CORE_MARKER,
+    )
+}
+
+/// Append the managed **sealed RCCL overlay** block to an existing env body,
+/// idempotently.
+///
+/// The merge path needs this because the two write paths disagree: the fish
+/// mirror is REGENERATED on every refresh (so fish always picks up a
+/// newly-installed overlay), while the bash body is only MERGED — and
+/// `sanitize_mlstack_env` preserves an existing overlay block but never emits
+/// one. An overlay installed *after* `~/.mlstack_env` already exists therefore
+/// reached fish and never reached bash: multi-GPU collectives silently fell back
+/// to the stock `librccl` this project's own notes call broken, while fish
+/// worked. That is exactly the bash/fish divergence the mirror block exists to
+/// kill, in the opposite direction.
+///
+/// Returns the body unchanged when no overlay is installed
+/// (`rccl_overlay_bash_block` is empty) or when the block is already present.
+pub fn merge_managed_rccl_overlay(contents: &str, home: &str) -> String {
+    merge_managed_block(
+        contents,
+        &rccl_overlay_bash_block(home),
+        RCCL_OVERLAY_MARKER,
+    )
 }
 
 // ===========================================================================
