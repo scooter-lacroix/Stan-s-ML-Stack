@@ -81,6 +81,25 @@ pub fn run_installation_with_version(
     let user_home = resolve_mlstack_user_home();
     let input_rx = Arc::new(Mutex::new(input_rx));
 
+    // An explicit, concrete update target (from a confirmed update apply) is
+    // the consent to override sealed components: the plan showed the version
+    // jump and the user selected it. registry_gate reuses a sealed install
+    // unless force+unseal are set, which would silently skip the very
+    // component the update advertised — and the post-install version check
+    // would then fail and re-offer the same update on every scan.
+    // Scoped: the previous values are restored on exit (including early
+    // returns) so a later installation in the same process — e.g. the next
+    // component in a sequential apply, whose target may be opaque — cannot
+    // inherit this invocation's consent.
+    let _unseal_scope = if is_explicit_update_target(target_version.as_deref()) {
+        Some(ScopedEnvOverride::setting(&[
+            ("MLSTACK_FORCE_REINSTALL", "1"),
+            ("MLSTACK_UNSEAL_CORE", "1"),
+        ]))
+    } else {
+        None
+    };
+
     match ensure_mlstack_env(&user_home, &install_method, false) {
         Ok(EnvUpdate::Created) => {
             let _ = sender.send(InstallerEvent::Log(
@@ -834,8 +853,20 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
     ];
 
     // Precise HSA override: use GpuArchInfo mapping for gfx1101→11.0.1 etc.
+    // TheRock runtimes (7.14+/10.x) fail HSA init when the override is set, so
+    // an empty value means "keep it unset" (it is removed from existing files).
     let hsa_override =
-        crate::bootstrap::env_setup::GpuArchInfo::from_arch(gpu_arch).hsa_override_gfx_version;
+        if crate::bootstrap::env_setup::rocm_version_is_therock(&detect_rocm_version())
+            || std::env::var("ROCM_CHANNEL")
+                .ok()
+                .and_then(|c| crate::installers::components::rocm::RocmChannel::parse(&c))
+                .map(|c| c.is_therock() && rocm_sdk_venv_active())
+                .unwrap_or(false)
+        {
+            String::new()
+        } else {
+            crate::bootstrap::env_setup::GpuArchInfo::from_arch(gpu_arch).hsa_override_gfx_version
+        };
 
     // `force` (force-reinstall / explicit env rewrite): skip the in-place merge
     // and fall through to the regenerate path below, which truncates-then-writes
@@ -1164,6 +1195,10 @@ fn sanitize_mlstack_env(
         //   - PYTORCH_ALLOC_CONF: a non-standard no-op rename (PyTorch never
         //     dropped the _CUDA) — strip from legacy files so only the functional
         //     PYTORCH_CUDA_ALLOC_CONF remains.
+        if hsa_override.is_empty() && trimmed.starts_with("export HSA_OVERRIDE_GFX_VERSION=") {
+            changed = true;
+            continue;
+        }
         if trimmed.starts_with("export TORCH_CUDA_ARCH_LIST=")
             || trimmed.starts_with("export PYTORCH_ALLOC_CONF=")
         {
@@ -1178,8 +1213,11 @@ fn sanitize_mlstack_env(
             normalize_env_value(&line, "MLSTACK_INSTALL_METHOD", install_method);
         let (line, changed_method_alias) =
             normalize_env_value(&line, "INSTALL_METHOD", install_method);
-        let (line, changed_hsa) =
-            normalize_env_value(&line, "HSA_OVERRIDE_GFX_VERSION", hsa_override);
+        let (line, changed_hsa) = if hsa_override.is_empty() {
+            (line, false)
+        } else {
+            normalize_env_value(&line, "HSA_OVERRIDE_GFX_VERSION", hsa_override)
+        };
         let (line, changed_hip_vis) =
             normalize_visible_devices(&line, "HIP_VISIBLE_DEVICES", hip_gpu_list);
         let (line, changed_cuda_vis) =
@@ -1334,9 +1372,54 @@ fn normalize_visible_devices(line: &str, key: &str, desired: &str) -> (String, b
     (line.to_string(), false)
 }
 
+/// Remove `HSA_OVERRIDE_GFX_VERSION` from a child process when the active ROCm
+/// runtime is TheRock (7.14+/10.x): it breaks HSA init there. Also clears any
+/// value inherited from the parent shell.
+fn strip_hsa_override_for_therock(command: &mut Command, env_exports: &HashMap<String, String>) {
+    let version = env_exports
+        .get("ROCM_VERSION")
+        .cloned()
+        .unwrap_or_else(detect_rocm_version);
+    if crate::bootstrap::env_setup::rocm_version_is_therock(&version)
+        || crate::bootstrap::env_setup::rocm_version_is_therock(&detect_rocm_version())
+    {
+        command.env_remove("HSA_OVERRIDE_GFX_VERSION");
+    }
+}
+
+/// True when a user-space ROCm SDK (TheRock) venv is installed under
+/// `~/.mlstack/rocm/`, i.e. the runtime in use is not the system /opt/rocm.
+fn rocm_sdk_venv_python() -> Option<std::path::PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let entries = match fs::read_dir(format!("{home}/.mlstack/rocm")) {
+        Ok(d) => d,
+        Err(_) => return None,
+    };
+    entries
+        .flatten()
+        .map(|e| e.path().join("bin/python"))
+        .find(|p| p.exists())
+}
+
+fn rocm_sdk_venv_active() -> bool {
+    rocm_sdk_venv_python().is_some()
+}
+
 fn detect_rocm_version() -> String {
     if let Ok(version) = fs::read_to_string("/opt/rocm/.info/version") {
         return version.trim().to_string();
+    }
+    // No system ROCm: fall back to the user-space TheRock SDK venv, if any.
+    if let Some(py) = rocm_sdk_venv_python() {
+        if let Ok(out) = Command::new(py)
+            .args(["-c", "import importlib.metadata as m; print(m.version('rocm'))"])
+            .output()
+        {
+            let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if out.status.success() && !v.is_empty() {
+                return v;
+            }
+        }
     }
     "7.2.0".to_string()
 }
@@ -2066,7 +2149,42 @@ fn passwd_homes_with_mlstack() -> Vec<String> {
     homes
 }
 
-fn candidate_mlstack_homes(preferred_home: &str) -> Vec<String> {
+/// Pin `name` to `==version` in pip args when an update plan supplies a
+/// target version. Overrides any existing specifier on the package's
+/// requirement token (`name==x`, `name>=x`, `name[extra]==x`) so the planned
+/// pin wins, and drops `--upgrade`, since an exact pin already moves the
+/// package (and must not upgrade sibling requirements such as einops).
+fn pin_pip_requirement(args: Vec<String>, name: &str, version: Option<&str>) -> Vec<String> {
+    let Some(v) = version.map(str::trim).filter(|v| !v.is_empty()) else {
+        return args;
+    };
+    // Opaque targets ("latest", "installed") are not versions: pinning them
+    // would produce `name==latest` and drop --upgrade, failing the apply.
+    // Leave the installer's unversioned upgrade command untouched so pip
+    // resolves a real release.
+    if !is_explicit_update_target(Some(v)) {
+        return args;
+    }
+    args.into_iter()
+        .filter(|a| a != "--upgrade")
+        .map(|a| {
+            // Requirement token = name + optional extras/specifier; compare
+            // on the bare package name only.
+            let base = a
+                .split(['=', '<', '>', '!', '~', '[', ' ', '\t'])
+                .next()
+                .unwrap_or(&a)
+                .trim();
+            if base == name {
+                format!("{name}=={v}")
+            } else {
+                a
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn candidate_mlstack_homes(preferred_home: &str) -> Vec<String> {
     let mut homes = Vec::new();
     push_unique_env_path(&mut homes, preferred_home);
 
@@ -2296,6 +2414,7 @@ fn run_verification_command(
     if let Some(value) = hsa_override {
         command.env("HSA_OVERRIDE_GFX_VERSION", value);
     }
+    strip_hsa_override_for_therock(&mut command, &env_exports);
     if step.target_id == "aiter" {
         let aiter_jit_dir = PathBuf::from(&user_home)
             .join(".mlstack")
@@ -3908,6 +4027,79 @@ fn purge_vllm(sender: &Sender<InstallerEvent>, component_name: &str) {
     purge_component_packages(&["vllm"], sender, component_name);
 }
 
+/// ROCm channel for this installation run, in update parity with the planner.
+///
+/// The planner (update scan) resolves the ROCm target with
+/// `RocmChannel::configured()` — `ROCM_CHANNEL` env, else `.mlstack_env`, else
+/// Latest, with an invalid nonblank value authoritative for Latest. A concrete
+/// planned target maps back to exactly that channel so the applied install
+/// matches what the user confirmed, even if `ROCM_CHANNEL` changes between
+/// scan and apply. Without a concrete target the same shared resolver runs
+/// directly. (The previous env/env_exports pre-layer could select the env
+/// file's channel while the planner resolved Latest, diverging the targets.)
+fn update_rocm_channel(target: Option<&str>) -> crate::installers::components::rocm::RocmChannel {
+    use crate::installers::components::rocm::RocmChannel;
+    if is_explicit_update_target(target) {
+        if let Some(channel) = target.and_then(RocmChannel::for_version_to_channel) {
+            return channel;
+        }
+        // Unrecognized version string: fall through to the shared resolver
+        // rather than guessing a channel the planner did not offer.
+    }
+    RocmChannel::configured()
+}
+
+/// Sets process env overrides and restores the previous values on drop.
+///
+/// Scopes installation consent (force-reinstall / unseal-core) to a single
+/// `run_installation*` invocation: a sequential apply loop in one process
+/// must not let component A's consent leak into component B, whose target may
+/// deliberately be opaque (no override). Drop restores even on early returns,
+/// in reverse construction order.
+struct ScopedEnvOverride {
+    previous: Vec<(String, Option<String>)>,
+}
+
+impl ScopedEnvOverride {
+    fn setting(entries: &[(&str, &str)]) -> Self {
+        let previous = entries
+            .iter()
+            .map(|(key, value)| {
+                let old = std::env::var(key).ok();
+                std::env::set_var(key, value);
+                ((*key).to_string(), old)
+            })
+            .collect();
+        Self { previous }
+    }
+}
+
+impl Drop for ScopedEnvOverride {
+    fn drop(&mut self) {
+        for (key, old) in &self.previous {
+            match old {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+/// Is this an explicit, concrete update target from a confirmed apply?
+///
+/// `Some("7.14.1")` → yes. `None` (plain install) or an opaque placeholder
+/// (`latest`, `installed`, `""`) → no: those carry no user-confirmed version
+/// jump, so sealed-core reuse must stay in effect.
+fn is_explicit_update_target(target: Option<&str>) -> bool {
+    match target {
+        Some(t) => {
+            let t = t.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("latest") && !t.eq_ignore_ascii_case("installed")
+        }
+        None => false,
+    }
+}
+
 /// Has the user explicitly requested to unseal core components (force-reinstall
 /// past the sealed-core no-override gate)? Env: `MLSTACK_UNSEAL_CORE=1`.
 fn unseal_core_requested() -> bool {
@@ -4400,13 +4592,88 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         "rocm" => {
             use crate::installers::components::rocm::{RocmConfig, RocmInstaller};
             let rocm_force = is_force_reinstall();
+            use crate::installers::components::rocm::RocmChannel;
+            let rocm_channel = update_rocm_channel(ctx.target_version.as_deref());
             let inst = RocmInstaller::new(RocmConfig {
                 force_reinstall: rocm_force,
+                channel: rocm_channel,
+                gfx_arch: detect_gpu_arch().unwrap_or_else(|| "gfx1100".to_string()),
+                legacy_fallback: std::env::var("ROCM_LEGACY_VERSION")
+                    .map(|v| v.trim() == "7.2.3")
+                    .unwrap_or(false),
                 ..RocmConfig::default()
             });
             let distro = crate::installers::common::DistroFacade::detect();
             let is_arch = distro.is_arch_family();
-            if is_arch {
+            if rocm_channel.is_therock() && (is_arch || rocm_channel == RocmChannel::Preview) {
+                // TheRock (7.14+/10.x) has no pacman packages, and 10.x has no
+                // apt/rpm repo: install the ROCm SDK into a user-space venv.
+                let home = std::env::var("HOME").unwrap_or_default();
+                let venv = format!("{home}/.mlstack/rocm/{}", inst.effective_version());
+                let index = inst
+                    .pip_index_url()
+                    .ok_or_else(|| anyhow::anyhow!("TheRock channel has no pip index"))?
+                    .to_string();
+                if !std::process::Command::new("uv")
+                    .arg("--version")
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+                {
+                    bail!(
+                        "`uv` is required to install ROCm {} into a user-space environment; install it from https://docs.astral.sh/uv/ and retry",
+                        inst.effective_version()
+                    );
+                }
+                let venv_python =
+                    std::env::var("ROCM_VENV_PYTHON").unwrap_or_else(|_| "3.12".to_string());
+                let req = inst.pip_requirement();
+                let steps: Vec<(&str, Vec<String>)> = vec![
+                    (
+                        "uv",
+                        vec![
+                            "venv".into(),
+                            "--python".into(),
+                            venv_python.clone(),
+                            venv.clone(),
+                        ],
+                    ),
+                    (
+                        "uv",
+                        vec![
+                            "pip".into(),
+                            "install".into(),
+                            "--python".into(),
+                            format!("{venv}/bin/python"),
+                            "--index-url".into(),
+                            index,
+                            "--extra-index-url".into(),
+                            "https://pypi.org/simple".into(),
+                            "--index-strategy".into(),
+                            "unsafe-best-match".into(),
+                            req,
+                        ],
+                    ),
+                ];
+                for (prog, args) in steps {
+                    execute_native_command(
+                        &NativeCommand::Pip {
+                            program: prog.to_string(),
+                            args,
+                        },
+                        None,
+                        sender,
+                        &component.name,
+                    )?;
+                }
+                let _ = sender.send(InstallerEvent::Log(
+                    format!(
+                        "[native] ROCm {} installed to {venv}",
+                        inst.effective_version()
+                    ),
+                    false,
+                ));
+            } else if is_arch {
                 // Arch/pacman path. The AUR helper (`yay`) MUST run as the
                 // user — makepkg refuses root, and `yay` warns "Avoid running
                 // yay as root/sudo". This branch therefore does NOT reuse the
@@ -4501,13 +4768,29 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 // wrap the program in `sudo -S` (running yay as root → refused).
                 execute_native_command(&yay_cmd, None, sender, &component.name)?;
             } else {
+                let therock = rocm_channel.is_therock();
                 let commands = if distro.uses_apt() {
-                    inst.apt_install_commands()
+                    if therock {
+                        inst.therock_apt_commands(&distro)
+                            .map_err(|e| anyhow::anyhow!(e))?
+                    } else {
+                        inst.apt_install_commands()
+                    }
                 } else if distro.uses_dnf() || distro.uses_yum() {
-                    let rhel_ver = distro.version().split('.').next().unwrap_or("9");
-                    inst.dnf_install_commands(rhel_ver)
+                    if therock {
+                        inst.therock_rpm_commands(&distro)
+                            .map_err(|e| anyhow::anyhow!(e))?
+                    } else {
+                        let rhel_ver = distro.version().split('.').next().unwrap_or("9");
+                        inst.dnf_install_commands(rhel_ver)
+                    }
                 } else if distro.uses_zypper() {
-                    inst.zypper_install_commands()
+                    if therock {
+                        inst.therock_rpm_commands(&distro)
+                            .map_err(|e| anyhow::anyhow!(e))?
+                    } else {
+                        inst.zypper_install_commands()
+                    }
                 } else {
                     bail!(
                         "Unsupported distribution for ROCm installation: {} ({})",
@@ -4850,10 +5133,15 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
 
             // Step 2: Install DeepSpeed
             let install_cmd = inst.build_install_command();
+            let install_args = pin_pip_requirement(
+                install_cmd.args.clone(),
+                "deepspeed",
+                ctx.target_version.as_deref(),
+            );
             execute_native_command(
                 &NativeCommand::Pip {
                     program: install_cmd.program.clone(),
-                    args: install_cmd.args.clone(),
+                    args: install_args,
                 },
                 None,
                 sender,
@@ -5498,8 +5786,16 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             // skip the newest release = lag 1). Queries PyPI for releases + dates,
             // picks the newest satisfying the version-lag + age policy. Falls back
             // to a pinned constant if PyPI is unreachable.
-            let vllm_version = inst
-                .resolve_version_with_policy(ctx.vllm_version_lag, ctx.vllm_version_min_age_days);
+            // An update apply installs exactly the planned (reviewed) version;
+            // opaque targets (`latest`, `installed`) are not versions — the
+            // policy resolver picks a real release instead.
+            let vllm_version = match ctx.target_version.as_deref() {
+                Some(v) if is_explicit_update_target(Some(v)) => v.trim().to_string(),
+                _ => inst.resolve_version_with_policy(
+                    ctx.vllm_version_lag,
+                    ctx.vllm_version_min_age_days,
+                ),
+            };
             let _ = sender.send(InstallerEvent::Log(
                 format!(
                     "[native] vLLM: selected {vllm_version} (gate: lag={}, min_age_days={}) — \
@@ -6328,8 +6624,13 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
 
             // Step 2: Install from PyPI
             let cmd = inst.build_pypi_install_command();
+            let cmd_args = pin_pip_requirement(
+                cmd.args.clone(),
+                "bitsandbytes",
+                ctx.target_version.as_deref(),
+            );
             execute_native_command(
-                &NativeCommand::from_shell_cmd(&cmd.program, &cmd.args, &cmd.env),
+                &NativeCommand::from_shell_cmd(&cmd.program, &cmd_args, &cmd.env),
                 None,
                 sender,
                 &component.name,
@@ -6470,8 +6771,13 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
 
             // Step 1: pip install
             let cmd = inst.build_install_command();
+            let cmd_args = pin_pip_requirement(
+                cmd.args.clone(),
+                "wandb",
+                ctx.target_version.as_deref(),
+            );
             execute_native_command(
-                &NativeCommand::from_shell_cmd(&cmd.program, &cmd.args, &cmd.env),
+                &NativeCommand::from_shell_cmd(&cmd.program, &cmd_args, &cmd.env),
                 None,
                 sender,
                 &component.name,
@@ -7237,6 +7543,7 @@ fn run_script(
     if let Some(value) = hsa_override {
         command.env("HSA_OVERRIDE_GFX_VERSION", value);
     }
+    strip_hsa_override_for_therock(&mut command, &env_exports);
     if component.id == "aiter" {
         command.env("AITER_JIT_DIR", aiter_jit_dir);
     }
@@ -8278,6 +8585,94 @@ fn persist_benchmark_result(bench_name: &str, output: &crate::benchmark_runners:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pin_pip_requirement_pins_target_and_drops_upgrade() {
+        let a: Vec<String> = ["-m", "pip", "install", "--upgrade", "deepspeed", "einops"]
+            .iter().map(|s| s.to_string()).collect();
+        let out = super::pin_pip_requirement(a.clone(), "deepspeed", Some(" 0.19.7 "));
+        assert_eq!(out, ["-m", "pip", "install", "deepspeed==0.19.7", "einops"]);
+        assert_eq!(super::pin_pip_requirement(a.clone(), "deepspeed", None), a);
+        assert_eq!(super::pin_pip_requirement(a.clone(), "deepspeed", Some("")), a);
+    }
+
+    #[test]
+    fn pin_pip_requirement_overrides_existing_specifier() {
+        // A planned pin replaces any specifier already on the requirement
+        // token instead of coexisting with it (e.g. `name>=old name==new`).
+        let a: Vec<String> = ["-m", "pip", "install", "deepspeed>=0.18", "einops"]
+            .iter().map(|s| s.to_string()).collect();
+        let out = super::pin_pip_requirement(a, "deepspeed", Some("0.19.7"));
+        assert_eq!(out, ["-m", "pip", "install", "deepspeed==0.19.7", "einops"]);
+        // Extras and sibling packages sharing the prefix are left alone.
+        let b: Vec<String> = ["-m", "pip", "install", "deepspeed[extra]==0.18", "deepspeed-tools"]
+            .iter().map(|s| s.to_string()).collect();
+        let out = super::pin_pip_requirement(b, "deepspeed", Some("0.19.7"));
+        assert_eq!(out, ["-m", "pip", "install", "deepspeed==0.19.7", "deepspeed-tools"]);
+        // Opaque targets are not versions: the unversioned upgrade command
+        // stays intact instead of becoming an invalid `name==latest` pin.
+        let c: Vec<String> = ["-m", "pip", "install", "--upgrade", "deepspeed"]
+            .iter().map(|s| s.to_string()).collect();
+        assert_eq!(super::pin_pip_requirement(c.clone(), "deepspeed", Some("latest")), c);
+        assert_eq!(super::pin_pip_requirement(c.clone(), "deepspeed", Some("installed")), c);
+        assert_eq!(super::pin_pip_requirement(c.clone(), "deepspeed", Some(" Latest ")), c);
+    }
+
+    #[test]
+    fn explicit_update_target_predicate_and_gate_stay_paired() {
+        let _guard = crate::test_support::lock_env();
+        std::env::remove_var("MLSTACK_UNSEAL_CORE");
+        // Only a concrete, confirmed version target counts as explicit.
+        assert!(!super::is_explicit_update_target(None));
+        assert!(!super::is_explicit_update_target(Some("")));
+        assert!(!super::is_explicit_update_target(Some("   ")));
+        assert!(!super::is_explicit_update_target(Some("latest")));
+        assert!(!super::is_explicit_update_target(Some("Installed")));
+        assert!(super::is_explicit_update_target(Some("7.14.1")));
+        assert!(super::is_explicit_update_target(Some(" 0.19.7 ")));
+        // With no explicit target (and no user-set unseal), the sealed-core
+        // gate stays shut — plain installs must keep the reuse semantics.
+        assert!(!super::unseal_core_requested());
+    }
+
+    #[test]
+    fn update_rocm_channel_maps_planned_target_and_matches_planner_precedence() {
+        use crate::installers::components::rocm::RocmChannel;
+        let _guard = crate::test_support::lock_env();
+        // Concrete planned target → its own channel, regardless of env vars.
+        std::env::set_var("ROCM_CHANNEL", "bogus");
+        assert_eq!(super::update_rocm_channel(Some("7.14.1")), RocmChannel::Latest);
+        assert_eq!(super::update_rocm_channel(Some("7.2.4")), RocmChannel::Legacy);
+        // Without a concrete target the planner's shared resolver applies —
+        // including the invalid-value-is-authoritative precedence (Latest,
+        // never the env file's channel).
+        assert_eq!(super::update_rocm_channel(None), RocmChannel::Latest);
+        assert_eq!(super::update_rocm_channel(Some("latest")), RocmChannel::Latest);
+        std::env::remove_var("ROCM_CHANNEL");
+    }
+
+    #[test]
+    fn scoped_env_override_restores_previous_values_on_drop() {
+        let _guard = crate::test_support::lock_env();
+        std::env::set_var("MLSTACK_FORCE_REINSTALL", "user-set");
+        std::env::remove_var("MLSTACK_UNSEAL_CORE");
+        {
+            let _scope = super::ScopedEnvOverride::setting(&[
+                ("MLSTACK_FORCE_REINSTALL", "1"),
+                ("MLSTACK_UNSEAL_CORE", "1"),
+            ]);
+            assert_eq!(std::env::var("MLSTACK_FORCE_REINSTALL").as_deref(), Ok("1"));
+            assert_eq!(std::env::var("MLSTACK_UNSEAL_CORE").as_deref(), Ok("1"));
+        }
+        // Drop restored the user-set value and removed the previously-absent
+        // var — a sequential apply cannot inherit this invocation's consent.
+        assert_eq!(
+            std::env::var("MLSTACK_FORCE_REINSTALL").as_deref(),
+            Ok("user-set")
+        );
+        assert!(std::env::var("MLSTACK_UNSEAL_CORE").is_err());
+        std::env::remove_var("MLSTACK_FORCE_REINSTALL");
+    }
+
     use super::*;
     use std::sync::Mutex;
 
