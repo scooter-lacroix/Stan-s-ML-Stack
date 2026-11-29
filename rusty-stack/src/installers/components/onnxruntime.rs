@@ -422,10 +422,17 @@ try:
     import onnxruntime as ort
     from onnx import TensorProto, helper, numpy_helper
 except ImportError as exc:
-    # onnx/numpy are optional for this smoke check: skip (do not fail) the
-    # install when they are absent — MIGraphX itself may be perfectly fine.
-    print(f"MIGraphX compile smoke test SKIPPED (missing module: {exc})")
-    raise SystemExit(0)
+    # FAIL, do not skip. This step's whole purpose is to prove the MIGraphX
+    # graph actually compiles and RUNS; exiting 0 without building it made the
+    # installer record MIGraphXExecutionProvider as available on the strength
+    # of a check that never ran (onnx/numpy can be absent from the managed
+    # interpreter because components install with --no-deps). A skipped check
+    # that reports success is worse than no check: it is the only guard against
+    # the repeat_while_changes compile hang, and it would always "pass".
+    raise SystemExit(
+        f"MIGraphX compile smoke test FAILED: required module missing ({exc}); "
+        "install onnx and numpy in the managed environment and re-run"
+    )
 
 try:
     if "MIGraphXExecutionProvider" not in ort.get_available_providers():
@@ -1262,9 +1269,38 @@ mod tests {
             .expect("disable_fallback present");
         let run_at = script.find("sess.run(").expect("sess.run present");
         assert!(guard_at < run_at && fallback_at < run_at);
-        // Skip semantics: missing onnx/numpy AND legacy ROCM-EP installs exit
-        // 0 (never fail a healthy install), so the PrebuiltWheel path is safe.
-        assert!(script.contains("SystemExit(0)"));
+        // O1: a MISSING MODULE must FAIL, not skip. The step exists to prove the
+        // graph compiled and ran; exiting 0 on ImportError recorded the EP as
+        // available off a check that never executed (onnx/numpy can be absent
+        // from the managed interpreter — components install with --no-deps).
+        // Assert structurally rather than by string: the import handler must
+        // raise, and it must come before anything that could claim success.
+        let import_fail_at = script
+            .find("required module missing")
+            .expect("missing-module failure present");
+        let assert_at = script
+            .find("sess.disable_fallback()")
+            .expect("disable_fallback present");
+        assert!(
+            import_fail_at < assert_at,
+            "missing-module guard must precede the run path"
+        );
+        // The legacy ROCMExecutionProvider case KEEPS its benign skip: that
+        // build cannot exhibit the lazy-compile hang, so failing it would break
+        // a healthy install. Exactly one exit-0 skip must remain.
+        assert_eq!(
+            script.matches("SystemExit(0)").count(),
+            1,
+            "only the legacy ROCM-EP skip may exit 0"
+        );
+        let legacy_skip_at = script
+            .find("no MIGraphXExecutionProvider")
+            .expect("legacy skip reason present");
+        let exit0_at = script.find("SystemExit(0)").expect("legacy skip present");
+        assert!(
+            legacy_skip_at < exit0_at,
+            "the surviving exit-0 belongs to the legacy ROCM-EP skip"
+        );
         assert!(script.contains("SKIPPED"));
         assert!(cmd.env.is_empty());
     }

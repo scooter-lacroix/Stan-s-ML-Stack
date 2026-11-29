@@ -259,6 +259,59 @@ pub fn detect_discrete_gpu_archs_from_sysfs(drm_root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Resolve the arch list for an INSTALL, refusing an unusable mask.
+///
+/// `select_visible_gpu_archs` fails CLOSED (empty) on a malformed mask and on
+/// indices past the enumerated list — deliberately, so a lying mask can never
+/// widen the build. But feeding that empty result straight to
+/// [`resolve_gpu_archs`] silently converted "the mask is unusable" into the
+/// hardcoded `gfx1100` default: `ROCR_VISIBLE_DEVICES="0,bad"` built FastVideo
+/// for an architecture nobody selected. Failing closed and then substituting a
+/// guess is not failing closed.
+///
+/// So the two outcomes are kept distinct:
+/// - the mask selected nothing AND GPUs *were* enumerated -> the mask is
+///   unusable, and that is an ERROR the operator must see;
+/// - nothing was enumerated at all -> there is no contradiction to report, and
+///   the env/default chain in [`resolve_gpu_archs`] still applies.
+pub fn resolve_install_gpu_archs(
+    detected_archs: &[String],
+    rocr_visible_devices: Option<&str>,
+    hip_visible_devices: Option<&str>,
+    cuda_visible_devices: Option<&str>,
+    gpu_archs_env: Option<&str>,
+    gpu_arch_env: Option<&str>,
+    detected_primary: Option<&str>,
+) -> Result<String, String> {
+    let selected = select_visible_gpu_archs(
+        detected_archs,
+        rocr_visible_devices,
+        hip_visible_devices,
+        cuda_visible_devices,
+    );
+    let mask = [rocr_visible_devices, hip_visible_devices, cuda_visible_devices]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty());
+    if let Some(mask) = mask {
+        if selected.is_empty() && !detected_archs.is_empty() {
+            return Err(format!(
+                "GPU visibility mask {mask:?} selects no usable device from the {} enumerated \
+                 GPU(s); refusing to build FastVideo for a guessed architecture. Fix or unset \
+                 ROCR_VISIBLE_DEVICES/HIP_VISIBLE_DEVICES/CUDA_VISIBLE_DEVICES.",
+                detected_archs.len()
+            ));
+        }
+    }
+    Ok(resolve_gpu_archs(
+        &selected,
+        gpu_archs_env,
+        gpu_arch_env,
+        detected_primary,
+    ))
+}
+
 /// Resolve a canonical, ordered, semicolon-delimited architecture list.
 pub fn resolve_gpu_archs(
     sysfs_archs: &[String],
@@ -1835,6 +1888,47 @@ mod tests {
         assert_eq!(
             select_visible_gpu_archs(&archs, Some("1,9"), None, None),
             vec!["gfx1101".to_string()]
+        );
+    }
+
+    /// T1: an unusable visibility mask must FAIL, not silently become gfx1100.
+    #[test]
+    fn test_install_archs_refuse_unusable_mask() {
+        let gpus = vec!["gfx1101".to_string(), "gfx1102".to_string()];
+
+        // Malformed token: select_visible_gpu_archs fails closed, and the
+        // install path must surface that instead of falling back to gfx1100.
+        let err = resolve_install_gpu_archs(
+            &gpus,
+            Some("0,bad"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect_err("a malformed mask must not resolve to a guessed arch");
+        assert!(err.contains("selects no usable device"), "{err}");
+        assert!(err.contains("0,bad"), "the offending mask is named: {err}");
+
+        // Out-of-range ordinal: same story.
+        assert!(resolve_install_gpu_archs(&gpus, Some("9"), None, None, None, None, None).is_err());
+
+        // A usable mask still resolves normally.
+        assert_eq!(
+            resolve_install_gpu_archs(&gpus, Some("1"), None, None, None, None, None),
+            Ok("gfx1102".to_string())
+        );
+
+        // Nothing enumerated at all is NOT a contradiction: there is no mask
+        // vs. hardware conflict to report, so the env/default chain applies.
+        assert_eq!(
+            resolve_install_gpu_archs(&[], Some("0,bad"), None, None, None, None, None),
+            Ok("gfx1100".to_string())
+        );
+        assert_eq!(
+            resolve_install_gpu_archs(&[], None, None, None, Some("gfx1201"), None, None),
+            Ok("gfx1201".to_string())
         );
     }
 

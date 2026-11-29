@@ -6977,12 +6977,15 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         "fastvideo" => {
             use crate::installers::components::fastvideo::{
                 detect_discrete_gpu_archs_from_sysfs, fastvideo_build_warning, post_checkout_plan,
-                resolve_gpu_archs, resolve_install_user, select_visible_gpu_archs, FastVideoConfig,
+                resolve_install_gpu_archs, resolve_install_user, FastVideoConfig,
                 FastVideoInstallStep, FastVideoInstaller,
             };
             let detected_archs =
                 detect_discrete_gpu_archs_from_sysfs(PathBuf::from("/sys/class/drm").as_path());
-            let selected_archs = select_visible_gpu_archs(
+            // Fallible on purpose: an unusable visibility mask must FAIL rather
+            // than fall back to the hardcoded `gfx1100` default and build
+            // FastVideo for an architecture nobody selected.
+            let gpu_archs = resolve_install_gpu_archs(
                 &detected_archs,
                 ctx.env_exports
                     .get("ROCR_VISIBLE_DEVICES")
@@ -6993,13 +6996,11 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 ctx.env_exports
                     .get("CUDA_VISIBLE_DEVICES")
                     .map(String::as_str),
-            );
-            let gpu_archs = resolve_gpu_archs(
-                &selected_archs,
                 ctx.env_exports.get("GPU_ARCHS").map(String::as_str),
                 ctx.env_exports.get("GPU_ARCH").map(String::as_str),
                 None,
-            );
+            )
+            .map_err(|reason| anyhow::anyhow!("{reason}"))?;
             let python_bin = ctx
                 .env_exports
                 .get("MLSTACK_PYTHON_BIN")
