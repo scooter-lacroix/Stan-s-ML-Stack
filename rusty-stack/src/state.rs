@@ -62,11 +62,18 @@ pub struct Component {
     /// Whether this component requires sudo to install
     pub needs_sudo: bool,
     /// Experimental / forward-only build (e.g. Flash Attention CK on RDNA3).
-    /// Rendered with an EXPERIMENTAL badge + `note`; still selectable +
-    /// installable — never greyed out or hidden.
+    /// Rendered with an EXPERIMENTAL badge; still selectable + installable —
+    /// never greyed out or hidden.
     pub experimental: bool,
-    /// Optional detail shown in the component panel (capability caveats,
-    /// what works vs. what falls back). Shown only when `experimental` is true.
+    /// Capability caveats and COMPATIBILITY constraints: what works on this
+    /// hardware and what falls back, or what simply is not supported.
+    ///
+    /// Displayed whenever it is set — experimental or not. It used to be
+    /// documented and rendered as experimental-only, which silently swallowed
+    /// the compatibility warnings of shipped components: FreeToken is NOT
+    /// experimental, and its "fp8/MXFP4/NVFP4 checkpoints are unsupported on
+    /// RDNA — use bf16 or Q4_K/Q6_K GGUF" note never reached a single user
+    /// before they spent hours downloading an unusable checkpoint.
     pub note: Option<String>,
 }
 
@@ -79,6 +86,17 @@ impl Component {
     /// - **VAL-INSTALL-038**: state.rs supports native module routing
     pub fn is_native(&self) -> bool {
         crate::installers::components::is_native_component(&self.id)
+    }
+
+    /// The panel note to render, if this component has one.
+    ///
+    /// Always the `note` when present: compatibility information is not
+    /// gated on `experimental`. `experimental` alone decides the badge; the
+    /// note means "read this before you install" and applies to shipped
+    /// components with hard hardware constraints too. Tying the two together is
+    /// what hid the compatibility warnings.
+    pub fn panel_note(&self) -> Option<&str> {
+        self.note.as_deref().filter(|note| !note.trim().is_empty())
     }
 }
 
@@ -875,5 +893,44 @@ mod tests {
             .expect("ONNX benchmark should be exposed in component list");
         assert_eq!(component.category, Category::Performance);
         assert_eq!(component.name, "ONNX Runtime Performance");
+    }
+
+    /// R25: compatibility information must reach the panel for a component that
+    /// is NOT experimental. FreeToken is the case that bit: shipped, no badge,
+    /// and a "fp8/MXFP4/NVFP4 are unsupported on RDNA" warning that the panel
+    /// only rendered inside the `experimental` branch — so nobody ever saw it.
+    #[test]
+    fn non_experimental_components_still_show_their_compatibility_note() {
+        let freetoken = default_components()
+            .into_iter()
+            .find(|component| component.id == "freetoken")
+            .expect("freetoken is in the default component list");
+        assert!(
+            !freetoken.experimental,
+            "the fix is only meaningful while FreeToken is NOT experimental"
+        );
+        let note = freetoken
+            .panel_note()
+            .expect("a non-experimental component's note must still render");
+        assert!(note.contains("NOT supported on RDNA"), "{note}");
+        assert!(
+            note.contains("bf16") && note.contains("Q4_K"),
+            "the note has to say what DOES work: {note}"
+        );
+
+        // An experimental component keeps both the badge and its note.
+        let experimental = default_components()
+            .into_iter()
+            .find(|component| component.experimental)
+            .expect("at least one experimental component");
+        assert!(experimental.experimental);
+        assert!(experimental.panel_note().is_some());
+
+        // A component with no note renders none — nothing is invented.
+        let bare = default_components()
+            .into_iter()
+            .find(|component| component.note.is_none())
+            .expect("at least one component without a note");
+        assert!(bare.panel_note().is_none());
     }
 }

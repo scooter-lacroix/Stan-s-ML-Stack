@@ -465,6 +465,19 @@ try:
             "CPUExecutionProvider",
         ],
     )
+    # ORT retries with CPU when an EP fails to initialise, and may retry on
+    # EPFail mid-run: without these two lines a GPU-less host prints OK and
+    # exits 0, silently defeating the one check that guards the compile-hang
+    # fix. (1) require MIGraphX to have been CLAIMED, then (2) forbid the
+    # fallback, so any runtime EP failure aborts instead of quietly running
+    # the graph on the CPU.
+    providers = sess.get_providers()
+    if "MIGraphXExecutionProvider" not in providers:
+        raise SystemExit(
+            "MIGraphX compile smoke test FAILED: session fell back away from "
+            f"MIGraphXExecutionProvider (providers={providers})"
+        )
+    sess.disable_fallback()
     sess.run(None, {"input": np.random.randn(1, 16, 32).astype(np.float32)})
     print("MIGraphX compile smoke test OK")
 finally:
@@ -1236,6 +1249,19 @@ mod tests {
         assert!(script.contains("migraphx_exhaustive_tune"));
         assert!(script.contains("sess.run")); // exercises lazy Compile()
         assert!(script.contains("CPUExecutionProvider"));
+        // R28: ORT's silent CPU retry must not be able to fake a pass. The
+        // provider must be claimed AND the fallback forbidden before run().
+        assert!(script.contains("sess.get_providers()"));
+        assert!(script.contains("sess.disable_fallback()"));
+        // guard must fire BEFORE inference, never after a CPU-run "OK".
+        let guard_at = script
+            .find("MIGraphXExecutionProvider\" not in providers")
+            .expect("provider-membership assertion present");
+        let fallback_at = script
+            .find("sess.disable_fallback()")
+            .expect("disable_fallback present");
+        let run_at = script.find("sess.run(").expect("sess.run present");
+        assert!(guard_at < run_at && fallback_at < run_at);
         // Skip semantics: missing onnx/numpy AND legacy ROCM-EP installs exit
         // 0 (never fail a healthy install), so the PrebuiltWheel path is safe.
         assert!(script.contains("SystemExit(0)"));

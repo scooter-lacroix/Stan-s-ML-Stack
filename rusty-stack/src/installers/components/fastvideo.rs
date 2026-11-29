@@ -57,14 +57,27 @@ fn is_network_url(source: &str) -> bool {
 /// value must be byte-identical in meaning for later audits: whatever wins,
 /// the immutable-source policy still verifies the checked-out tree against
 /// [`FASTVIDEO_COMMIT`] before a single byte compiles.
+///
+/// A local override is validated relative to the PROCESS cwd (`git_head_at`
+/// runs with `current_dir(path)`, which is what makes `.`/`../x` work), but
+/// `git_clone` resolves the returned string from
+/// [`FASTVIDEO_BUILD_DIR`], not the cwd. Returning it as-given therefore
+/// validated one repository and cloned from a different, nonexistent one.
+/// Accepted overrides are absolutized against the cwd before being returned.
 fn resolve_repo_source(
     search_roots: &[PathBuf],
     env_override: Option<&str>,
     commit: &str,
 ) -> String {
     if let Some(dir) = env_override.map(str::trim).filter(|dir| !dir.is_empty()) {
-        if git_head_at(Path::new(dir)).as_deref() == Some(commit) {
-            return dir.to_string();
+        let path = Path::new(dir);
+        if git_head_at(path).as_deref() == Some(commit) {
+            // Already absolute → unchanged. Relative → anchored to the cwd
+            // that just validated it. No canonicalize(): the accepted string
+            // must stay recognisable in install logs.
+            return std::env::current_dir()
+                .map(|cwd| cwd.join(path).to_string_lossy().into_owned())
+                .unwrap_or_else(|_| dir.to_string());
         }
     }
     for start in search_roots {
@@ -91,6 +104,23 @@ pub fn max_jobs_for_parallelism(nproc: usize) -> usize {
 fn is_valid_gpu_arch(arch: &str) -> bool {
     arch.strip_prefix("gfx")
         .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_hexdigit()))
+}
+
+/// Is this mask token a DEVICE identity rather than a position?
+///
+/// Only the `GPU-<uuid>` form qualifies: that is what `gpu.rs` writes into
+/// `ROCR_VISIBLE_DEVICES`/`HIP_VISIBLE_DEVICES` (sysfs `unique_id` prefixed
+/// with `GPU-`, matching rocminfo's `Uuid`). Everything else that is not a
+/// positional index is malformed, and `select_visible_gpu_archs` fails closed
+/// on it — this predicate must NOT be loosened into a "looks hexish" guess, or
+/// a typo like `bad` starts passing itself off as a device mask again.
+fn is_device_token(token: &str) -> bool {
+    token.strip_prefix("GPU-").is_some_and(|uuid| {
+        !uuid.is_empty()
+            && uuid
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+    })
 }
 
 fn push_normalized_archs(archs: &mut Vec<String>, value: &str) {
@@ -122,10 +152,29 @@ pub fn select_visible_gpu_archs(
     .map(str::trim)
     .find(|value| !value.is_empty());
 
+    // Three token kinds, three DIFFERENT outcomes. Conflating the last two is
+    // exactly what made a malformed mask (`"bad,9"`) return every enumerated
+    // arch instead of failing closed:
+    //
+    //   1. Device tokens (`GPU-<uuid>`) select DEVICES, not positions, so the
+    //      positional mapping is meaningless. Superset fallback to every
+    //      enumerated arch is correct: the per-device probe then covers
+    //      exactly the visible cards.
+    //   2. A malformed token (neither a `GPU-` UUID nor a number) is operator
+    //      error. FAIL CLOSED — empty result — matching the stale-UUID policy
+    //      in gpu.rs: an unresolvable mask must never widen the build to cards
+    //      nobody asked for.
+    //   3. Numeric indices that are ALL out of range resolve to nothing, and
+    //      that is kept deliberately: an index past the enumerated list is a
+    //      lying mask, and widening it would compile an arch the mask excluded.
+    //
+    // A UUID does NOT bless its numeric neighbours (`"GPU-abc,9"` is still case
+    // 2): one bad token rejects the whole mask.
     let mut selected = Vec::new();
     if let Some(mask) = mask {
         let mut saw_token = false;
-        let mut all_numeric = true;
+        let mut unusable = false;
+        let mut selects_devices = false;
         for value in mask
             .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
             .map(str::trim)
@@ -138,18 +187,14 @@ pub fn select_visible_gpu_archs(
                         push_normalized_archs(&mut selected, arch);
                     }
                 }
-                // Non-numeric tokens (GPU-<uuid> masks) select DEVICES, not
-                // positions — positional arch selection is meaningless. Any
-                // such token invalidates the whole positional mapping; fall
-                // back to every enumerated arch so the per-device probe still
-                // covers exactly the visible cards (superset, never wrong).
-                Err(_) => all_numeric = false,
+                Err(_) if is_device_token(value) => selects_devices = true,
+                Err(_) => unusable = true,
             }
         }
-        if saw_token && !all_numeric {
-            selected.clear();
+        if unusable {
+            return Vec::new();
         }
-        if !saw_token || !all_numeric {
+        if !saw_token || selects_devices {
             for arch in enumerated_archs {
                 push_normalized_archs(&mut selected, arch);
             }
@@ -1426,6 +1471,79 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_repo_source_absolutizes_accepted_relative_override() {
+        // The override is validated from the PROCESS cwd but cloned from
+        // FASTVIDEO_BUILD_DIR, so an accepted relative override must come back
+        // absolute or the clone silently misses. Proving that needs a relative
+        // override that really resolves: the cwd has to be the parent of the
+        // fake checkout, so the hop is serialized by lock_env (process-global
+        // state) and restored before any assertion can panic.
+        let cwd = std::env::current_dir().expect("test cwd");
+        let root = std::env::temp_dir().join(format!(
+            "rusty-fastvideo-source-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        let checkout = root.join("vendored-fastvideo");
+        std::fs::create_dir_all(checkout.join(".git")).expect("create fake .git");
+
+        // Off-path layout first (no stub on PATH): .git exists but rev-parse
+        // fails, so resolution falls through to the audited network URL — the
+        // fallback must stay untouched by the absolutizing.
+        let fallback = resolve_repo_source(
+            std::slice::from_ref(&root),
+            Some(checkout.to_str().expect("utf8 path")),
+            FASTVIDEO_COMMIT,
+        );
+
+        let _env = crate::test_support::lock_env();
+        // A stub git answering with the audited commit keeps the accept-path
+        // hermetic: no real repository, no network.
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).expect("create stub bin dir");
+        let git_stub = bin.join("git");
+        std::fs::write(&git_stub, format!("#!/bin/sh\necho {FASTVIDEO_COMMIT}\n"))
+            .expect("write stub git");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&git_stub, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub git");
+        }
+        let original_path = std::env::var_os("PATH");
+        let mut stub_path = bin.into_os_string();
+        if let Some(existing) = &original_path {
+            stub_path.push(":");
+            stub_path.push(existing);
+        }
+        std::env::set_var("PATH", &stub_path);
+        std::env::set_current_dir(&root).expect("enter fake parent dir");
+
+        let resolved = resolve_repo_source(
+            std::slice::from_ref(&root),
+            Some("vendored-fastvideo"),
+            FASTVIDEO_COMMIT,
+        );
+
+        let cwd_restore = std::env::set_current_dir(&cwd);
+        match original_path {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+
+        cwd_restore.expect("restore test cwd");
+        assert_eq!(fallback, FASTVIDEO_REPO);
+        assert!(
+            std::path::Path::new(&resolved).is_absolute(),
+            "accepted relative override must resolve absolute, got {resolved:?}"
+        );
+        assert_eq!(resolved, checkout.to_string_lossy());
+        std::fs::remove_dir_all(&root).expect("remove fake tree");
+    }
+
+    #[test]
     fn test_chown_build_dir_targets_install_user() {
         let inst = FastVideoInstaller::new(FastVideoConfig::default());
         let cmd = inst.chown_build_dir("ml-user");
@@ -1665,6 +1783,59 @@ mod tests {
             vec!["gfx1101".to_string()]
         );
         assert!(select_visible_gpu_archs(&archs, Some("bad,9"), None, None).is_empty());
+    }
+
+    #[test]
+    fn test_visibility_uuid_mask_selects_every_enumerated_arch() {
+        // A GPU-<uuid> mask names DEVICES, so the positional mapping is
+        // meaningless: the superset (every enumerated arch) is the intended
+        // answer, and it must stay that way while malformed tokens fail closed.
+        let archs = vec!["gfx1100".to_string(), "gfx1101".to_string()];
+        let uuid = "GPU-a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+        assert_eq!(
+            select_visible_gpu_archs(&archs, Some(uuid), None, None),
+            archs
+        );
+        // Mixed UUID + in-range ordinal: still a device mask, still a superset.
+        assert_eq!(
+            select_visible_gpu_archs(&archs, Some(&format!("{uuid},0")), Some("1"), Some("1")),
+            archs
+        );
+    }
+
+    #[test]
+    fn test_visibility_malformed_mask_fails_closed() {
+        // Not a UUID, not an index → operator error → empty. Widening to every
+        // arch here is what shipped a wrongly-arch'd build before.
+        let archs = vec!["gfx1100".to_string(), "gfx1101".to_string()];
+        for mask in ["bad", "bad,9", "0,bad", "GPU-", "gpu-a1b2c3", "gfx1100"] {
+            assert!(
+                select_visible_gpu_archs(&archs, Some(mask), None, None).is_empty(),
+                "mask {mask:?} must fail closed"
+            );
+        }
+        // A valid UUID does not bless a malformed neighbour.
+        assert!(select_visible_gpu_archs(
+            &archs,
+            Some("GPU-a1b2c3d4-e5f6-7890-abcd-ef1234567890,bad"),
+            None,
+            None
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn test_visibility_out_of_range_numeric_mask_selects_nothing() {
+        // Documented decision (see select_visible_gpu_archs): indices past the
+        // enumerated list are a lying mask, not an empty one — no widening.
+        let archs = vec!["gfx1100".to_string(), "gfx1101".to_string()];
+        assert!(select_visible_gpu_archs(&archs, Some("9"), None, None).is_empty());
+        assert!(select_visible_gpu_archs(&archs, Some("7,9"), None, None).is_empty());
+        // Partial in-range still narrows to what the mask actually named.
+        assert_eq!(
+            select_visible_gpu_archs(&archs, Some("1,9"), None, None),
+            vec!["gfx1101".to_string()]
+        );
     }
 
     #[test]

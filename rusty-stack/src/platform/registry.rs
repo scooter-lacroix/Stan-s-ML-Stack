@@ -17,6 +17,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use super::environment::resolve_user_home;
+use crate::installers::components::freetoken;
 
 // ===========================================================================
 // Public Types
@@ -378,6 +379,28 @@ fn detect_path_based(info: &ComponentInfo, home: &Path) -> bool {
 // Command-based detection
 // -----------------------------------------------------------------------
 
+/// Does `import freetoken` succeed under FreeToken's own interpreter?
+///
+/// The stack env prepends the RCCL overlay shim to PYTHONPATH, whose
+/// sitecustomize re-execs torch-bearing interpreters through ld.so and breaks
+/// the venv's site resolution. FreeToken never touches NCCL/RCCL, so the
+/// overlay is SHIELDED here rather than honoured — the honest signal is the
+/// import itself. Shared by detection and version lookup so both ask the same
+/// question through the same (resolver-chosen) interpreter.
+fn freetoken_import_ok(home: &Path) -> bool {
+    Command::new(freetoken::freetoken_resolved_venv_python(home))
+        .arg("-c")
+        .arg("import freetoken")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .env_remove("PYTHONPATH")
+        .env_remove("MLSTACK_RCCL_OVERLAY_LIB")
+        .env_remove("MLSTACK_RCCL_OVERLAY_SHA256")
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 /// Command-based detection for tools like rocm-smi.
 fn detect_command_based(info: &ComponentInfo, home: &Path) -> bool {
     match info.id.as_str() {
@@ -402,24 +425,19 @@ fn detect_command_based(info: &ComponentInfo, home: &Path) -> bool {
             // (never the global env). Sanitized env: the stack's RCCL
             // sitecustomize (found via PYTHONPATH) re-execs torch-bearing
             // interpreters through ld.so and breaks venv site resolution —
-            // freetoken never uses RCCL, so the overlay is shielded. The
-            // launcher shim is the install receipt for PATH-launched use.
-            let venv_python = home
-                .join(".mlstack")
-                .join("venvs")
-                .join("freetoken")
-                .join("bin")
-                .join("python");
-            Command::new(&venv_python)
-                .arg("-c")
-                .arg("import freetoken")
-                .env_remove("PYTHONPATH")
-                .env_remove("MLSTACK_RCCL_OVERLAY_LIB")
-                .env_remove("MLSTACK_RCCL_OVERLAY_SHA256")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-                || home.join(".mlstack").join("bin").join("ft").exists()
+            // freetoken never uses RCCL, so the overlay is shielded.
+            //
+            // R21: the fallback used to be `~/.mlstack/bin/ft`.exists(). The
+            // shim is a STUB that execs the venv entry point, so deleting the
+            // venv left a live +x file that reported "installed" here while
+            // `component_status` (a real import) reported not installed — a
+            // contradiction, and a launcher that could only fail. The receipt
+            // now demands the shim AND the venv it points at.
+            //
+            // R22: the venv comes from the shared resolver, so a
+            // `FREETOKEN_VENV_PYTHON` override is honoured here exactly as it
+            // is in `component_status`.
+            freetoken_import_ok(home) || freetoken::launcher_receipt_present(home)
         }
         _ => false,
     }
@@ -578,13 +596,11 @@ fn get_version_command_based(info: &ComponentInfo, home: &Path) -> String {
             "not installed".to_string()
         }
         "freetoken" => {
-            // Version lives in the dedicated venv, not the global env.
-            let venv_python = home
-                .join(".mlstack")
-                .join("venvs")
-                .join("freetoken")
-                .join("bin")
-                .join("python");
+            // Version lives in the dedicated venv, not the global env — and
+            // through the shared resolver, so a `FREETOKEN_VENV_PYTHON`
+            // override reports the version of the FreeToken that is ACTUALLY
+            // installed rather than "not installed" (R22).
+            let venv_python = freetoken::freetoken_resolved_venv_python(home);
             if let Ok(output) = Command::new(&venv_python)
                 .arg("-c")
                 .arg("import freetoken; print(freetoken.__version__)")
@@ -1485,6 +1501,100 @@ mod tests {
             println!("{}: {}", display_name(&c.id), version);
         }
         // Test passes if we get here without panicking
+    }
+
+    // -----------------------------------------------------------------------
+    // R21: a leftover `~/.mlstack/bin/ft` is not an install receipt
+    // -----------------------------------------------------------------------
+
+    /// The launcher shim, a venv layout and a stub interpreter that answers the
+    /// import probe. Everything is explicit about `home` — no `$HOME` reads.
+    fn freetoken_fixture(home: &Path, launcher: bool, venv: bool) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let venv_python = freetoken::freetoken_resolved_venv_python(home);
+        if launcher {
+            let path = freetoken::freetoken_launcher_path(home);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "#!/bin/sh\nexec \"$HOME/.mlstack/venvs/freetoken/bin/ft\" \"$@\"\n")
+                .unwrap();
+        }
+        if venv {
+            std::fs::create_dir_all(venv_python.parent().unwrap()).unwrap();
+            // Stands in for the venv interpreter: exit 0 iff import was asked
+            // for. `import freetoken` must succeed, the version probe must
+            // print something.
+            std::fs::write(
+                &venv_python,
+                "#!/bin/sh
+case \"$2\" in\n  'import freetoken') exit 0 ;;\n  *__version__*) echo 0.1.3 ;;\n  *) exit 1 ;;\nesac\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&venv_python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        venv_python
+    }
+
+    #[test]
+    fn test_freetoken_launcher_without_venv_is_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        // The exact contradiction the review found: launcher present, venv gone.
+        freetoken_fixture(home, true, false);
+        assert!(
+            !is_component_installed_with_home("freetoken", home),
+            "a launcher whose target is missing must not read as installed"
+        );
+    }
+
+    #[test]
+    fn test_freetoken_launcher_and_importing_venv_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        freetoken_fixture(home, true, true);
+        assert!(is_component_installed_with_home("freetoken", home));
+        // ... and the version query agrees, through the same interpreter.
+        assert_eq!(get_version_with_home("freetoken", home), "0.1.3");
+    }
+
+    #[test]
+    fn test_freetoken_nothing_present_is_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        freetoken_fixture(home, false, false);
+        assert!(!is_component_installed_with_home("freetoken", home));
+        assert_eq!(get_version_with_home("freetoken", home), "not installed");
+    }
+
+    // -----------------------------------------------------------------------
+    // R22: the registry honours FREETOKEN_VENV_PYTHON
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_freetoken_registry_uses_the_shared_venv_resolver() {
+        // The registry must not re-derive the venv path by hand: it has to ask
+        // the SAME resolver `component_status` uses, or the two surfaces
+        // disagree about which interpreter to probe (the review's R22).
+        //
+        // Asserted against the CURRENT environment rather than by mutating it:
+        // cargo runs these tests on parallel threads, so a `set_var` here would
+        // leak into whichever test happened to be running beside it. Both
+        // branches are real assertions — honours the override when set, falls
+        // back to the supplied `home` when not.
+        let home = PathBuf::from("/home/host");
+        let resolved = freetoken::freetoken_resolved_venv_python(&home);
+        match freetoken::freetoken_venv_python_override() {
+            Some(pinned) => assert_eq!(resolved, PathBuf::from(pinned)),
+            None => assert_eq!(
+                resolved,
+                freetoken::freetoken_venv_python_in(&home.join(".mlstack/venvs/freetoken")),
+                "without an override the caller's home is canonical"
+            ),
+        }
+        // The override-to-venv rule the registry relies on.
+        assert_eq!(
+            freetoken::freetoken_venv_dir_for(Some("/opt/ft/venv/bin/python"), &home),
+            PathBuf::from("/opt/ft/venv")
+        );
     }
 
     #[test]

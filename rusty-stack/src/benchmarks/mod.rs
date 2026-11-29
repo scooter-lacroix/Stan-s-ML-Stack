@@ -778,6 +778,166 @@ def _coerce_smi_value(entry, key):
     return raw
 
 
+def _normalize_pci_address(value):
+    """Canonical BBBB:DD.F for a PCI slot, or "" when it is not one.
+
+    Accepts rocm-smi's "0000:0C:00.0" / card-order "0C:00.0" and torch's
+    "0000:0c:00.0" alike, so a host can be matched regardless of which side
+    supplies the domain prefix or the hex case.
+    """
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    if text.startswith("pci bus "):
+        text = text[len("pci bus "):].strip()
+    parts = text.split(":")
+    if len(parts) == 3:
+        domain, bus, rest = parts
+    elif len(parts) == 2:
+        domain, bus, rest = "0000", parts[0], parts[1]
+    else:
+        return ""
+    if not rest or "." not in rest:
+        return ""
+    if not (all(c in "0123456789abcdef" for c in domain) and all(c in "0123456789abcdef" for c in bus)):
+        return ""
+    device, _function = rest.split(".", 1)
+    if not device or not all(c in "0123456789abcdef" for c in device):
+        return ""
+    return f"{int(domain, 16):04x}:{bus}:{device}"
+
+
+def _normalize_uuid(value):
+    """Bare lowercase hex UUID body (GPU- prefix stripped), or ""."""
+    text = str(value or "").strip().lower()
+    if text.startswith("gpu-"):
+        text = text[4:]
+    return text if len(text) > 4 and all(c in "0123456789abcdef" for c in text) else ""
+
+
+def _smi_device_identities(entry):
+    """(pci, uuid) identities a rocm-smi device entry claims, either may be ""."""
+    pci = ""
+    for key in ("PCI Bus", "Device ID (to PCIe slot)", "Device ID"):
+        if entry.get(key) is not None:
+            pci = _normalize_pci_address(_coerce_smi_value(entry, key))
+            if pci:
+                break
+    uuid = ""
+    explicit = _coerce_smi_value(entry, "Unique ID")
+    if explicit is None:
+        explicit = _coerce_smi_value(entry, "UUID")
+    if explicit is not None:
+        uuid = _normalize_uuid(explicit)
+    if not uuid:
+        # Older rocm-smi emits the UUID as the entry's only key.
+        for key in entry.keys():
+            if _normalize_uuid(key):
+                uuid = _normalize_uuid(key)
+                break
+    return pci, uuid
+
+
+def _enumerate_smi_devices(reading=None):
+    """Host-side rocm-smi map: {"<device key>": (identities, entry)}.
+
+    `reading=None` asks for EVERY device (the enumeration probe used for
+    identity matching); an integer asks for one device's metrics, which is what
+    the production path samples once per torch row.
+    """
+    if reading is None:
+        args = ["rocm-smi", "--showproductname", "--showuniqueid", "--json"]
+    else:
+        args = [
+            "rocm-smi",
+            "--showproductname",
+            "--showtemp",
+            "--showpower",
+            "--showuse",
+            "--showclocks",
+            "--json",
+            "-d",
+            str(reading),
+        ]
+    try:
+        smi = subprocess.run(args, check=False, capture_output=True, text=True)
+    except Exception:
+        return {}
+    if smi.returncode != 0 or not (smi.stdout or "").strip().startswith("{"):
+        return {}
+    try:
+        data = json.loads(smi.stdout)
+    except Exception:
+        return {}
+    return {key: (_smi_device_identities(entry), entry) for key, entry in data.items() if isinstance(entry, dict)}
+
+
+def _torch_device_identities(torch, props, visible_token):
+    """(pci, uuid) for a torch device, from the uevent node or the mask token."""
+    pci = ""
+    uuid = ""
+    try:
+        import re
+
+        for node in (
+            f"/sys/class/drm/card{visible_token}/device/uevent",
+            f"/sys/class/drm/card{visible_token}/device",
+        ):
+            try:
+                real = os.path.realpath(node)
+            except Exception:
+                continue
+            found = re.search(r"([0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7])", real)
+            if found:
+                pci = _normalize_pci_address(found.group(1))
+                if pci:
+                    break
+        if pci and not uuid:
+            slot = pci.split(":", 1)[1]
+            try:
+                with open(f"/sys/bus/pci/devices/0000:{slot}/unique_id", "r", encoding="utf-8") as handle:
+                    uuid = _normalize_uuid(handle.read())
+            except Exception:
+                uuid = ""
+        if not uuid and not pci:
+            logical = getattr(props, "pci_bus_id", None)
+            if isinstance(logical, str):
+                pci = _normalize_pci_address(logical)
+    except Exception:
+        pass
+    if not uuid:
+        uuid = _normalize_uuid(visible_token)
+    return pci, uuid
+
+
+def _smi_device_index(entry_key, fallback):
+    """rocm-smi's numeric device index for a JSON entry key ("card1" -> 1)."""
+    digits = "".join(c for c in str(entry_key) if c.isdigit())
+    if not digits:
+        return fallback
+    return int(digits)
+
+
+def _match_smi_device(smi_devices, torch_pci, torch_uuid):
+    """rocm-smi entry for this torch device, matched by identity ONLY.
+
+    Index pairing is unsafe: rocm-smi enumerates host devices independently of
+    ROCR_VISIBLE_DEVICES, so on an iGPU-at-SMI-0 host `cuda:0` (the dGPU) was
+    handed the iGPU's name/thermals (overwriting the row) — or the iGPU's
+    "integrated" hint DROPPED the row entirely. A device with no verified match
+    gets no SMI reading at all rather than another card's data.
+    """
+    if not smi_devices or not (torch_pci or torch_uuid):
+        return None
+    for identities, entry in smi_devices.values():
+        smi_pci, smi_uuid = identities
+        if torch_uuid and smi_uuid and torch_uuid == smi_uuid:
+            return entry
+        if torch_pci and smi_pci and torch_pci == smi_pci:
+            return entry
+    return None
+
+
 def _discrete_hint_from_name(name):
     if not name:
         return None
@@ -822,14 +982,12 @@ def _gpu_info():
 
     visible_indices = _parse_visible_gpu_indices()
     smi_available = shutil.which("rocm-smi") is not None
+    # Enumerate the HOST devices once, with identities. rocm-smi numbers cards
+    # independently of ROCR_VISIBLE_DEVICES, so its "-d N" is NOT torch's cuda:N.
+    smi_devices = _enumerate_smi_devices() if smi_available else {}
     devices = []
     for idx in range(torch.cuda.device_count()):
         global_idx = visible_indices[idx] if idx < len(visible_indices) else idx
-        # rocm-smi indexes the POST-FILTER visible set: its device N is the
-        # Nth visible device (the torch position). It cannot take mask tokens
-        # (argparse rejects GPU-<uuid>) and an ordinal token would still be
-        # wrong whenever the mask carries holes — pass the position, always.
-        smi_idx = idx
         device = torch.device(f"cuda:{idx}")
         props = torch.cuda.get_device_properties(device)
         info = {
@@ -846,26 +1004,20 @@ def _gpu_info():
         smi_discrete_hint = None
         if smi_available:
             try:
-                smi = subprocess.run(
-                    [
-                        "rocm-smi",
-                        "--showproductname",
-                        "--showtemp",
-                        "--showpower",
-                        "--showuse",
-                        "--showclocks",
-                        "--json",
-                        "-d",
-                        str(smi_idx),
-                    ],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                )
-                if smi.returncode == 0 and smi.stdout.strip().startswith("{"):
-                    data = json.loads(smi.stdout)
-                    first_key = next(iter(data.keys()))
-                    entry = data.get(first_key, {})
+                # Match the torch device to its rocm-smi entry by PCI address or
+                # UUID — never by index. With no verified match the row keeps the
+                # torch readings and gets NO SMI data (no foreign name/thermals).
+                torch_pci, torch_uuid = _torch_device_identities(torch, props, global_idx)
+                entry = _match_smi_device(smi_devices, torch_pci, torch_uuid)
+                if entry is not None:
+                    # The MATCHED device's index, never the torch row index: one
+                    # more call fetches its live thermals/clocks.
+                    entry_key = next(
+                        (k for k, (_, e) in smi_devices.items() if e is entry), None
+                    )
+                    reading = _enumerate_smi_devices(_smi_device_index(entry_key, idx)).get(entry_key)
+                    if reading is not None:
+                        entry = reading[1]
 
                     smi_name = (
                         _coerce_smi_value(entry, "Card Series")
@@ -2648,6 +2800,190 @@ mod tests {
         assert!(PY_HELPER.contains("def _ensure_cached_hf_model_weights"));
         assert!(PY_HELPER.contains("hf_hub_download"));
         assert!(PY_HELPER.contains(r#"filename="model.safetensors""#));
+    }
+
+    /// Execute the SHIPPED helper module against a fake torch and a fake
+    /// rocm-smi that enumerate devices in DIFFERENT orders — the R39 host shape
+    /// (iGPU at rocm-smi 0, only the dGPU visible to torch as cuda:0).
+    /// `realpath_card` is where the torch device's sysfs node resolves to; pass
+    /// an address no rocm-smi entry claims to exercise "no verified match".
+    ///
+    /// The helper is written out and IMPORTED (not exec'd as a snippet) so its
+    /// module globals are patched in place — patching a copied scope still left
+    /// its own helpers talking to the real host.
+    fn gpu_info_rows_with_stubs(realpath_card: &str) -> serde_json::Value {
+        let helper = PY_HELPER
+            .trim_start()
+            .replace("__INTEGRATED_TOKENS__", &integrated_tokens_py());
+        let script = format!(
+            r#"
+import json
+import sys
+
+import rusty_bench
+
+class _FakeProps:
+    def __init__(self, name, arch):
+        self.name = name
+        self.gcnArchName = arch
+        self.total_memory = 16 * 10 ** 9
+        self.multi_processor_count = 96
+        self.max_frequency = 2 * 10 ** 9
+
+class _FakeDevice:
+    def __init__(self, index):
+        self.index = index
+
+class _FakeCuda:
+    @staticmethod
+    def is_available():
+        return True
+
+    @staticmethod
+    def device_count():
+        return 1
+
+    @staticmethod
+    def get_device_properties(device):
+        return _FakeProps("AMD Radeon RX 7900 XTX", "gfx1100")
+
+class _FakeTorch:
+    cuda = _FakeCuda()
+
+    @staticmethod
+    def device(spec):
+        return _FakeDevice(int(str(spec).split(":")[-1]))
+
+# rocm-smi numbers HOST devices: -d 0 is the iGPU that ROCR filters out,
+# -d 1 is the dGPU torch sees as cuda:0.
+SMI_BY_INDEX = {{
+    "0": {{"card0": {{"Card series": "Radeon 780M Graphics",
+                     "PCI Bus": "0000:0B:00.0",
+                     "Temperature (Sensor die)": {{"value": "99.0"}}}}}},
+    "1": {{"card1": {{"Card series": "AMD Radeon RX 7900 XTX",
+                     "PCI Bus": "0000:0C:00.0",
+                     "Temperature (Sensor die)": {{"value": "45.0"}}}}}},
+}}
+ALL_SMI = {{"card0": SMI_BY_INDEX["0"]["card0"], "card1": SMI_BY_INDEX["1"]["card1"]}}
+
+class _FakeResult:
+    returncode = 0
+    stderr = ""
+
+    def __init__(self, payload):
+        self.stdout = json.dumps(payload)
+
+class _FakeSubprocess:
+    @staticmethod
+    def run(args, **kwargs):
+        if "-d" in args:
+            return _FakeResult(SMI_BY_INDEX[args[args.index("-d") + 1]])
+        return _FakeResult(ALL_SMI)
+
+class _FakeShutil:
+    @staticmethod
+    def which(name):
+        return "/usr/bin/" + name
+
+def _fake_realpath(path):
+    return {realpath_card} if "card0" in path else path
+
+def _fake_getenv(name, default=None):
+    return "0" if name == "ROCR_VISIBLE_DEVICES" else default
+
+# No sysfs on the test host: neither a PCI address nor a unique_id may leak in.
+rusty_bench.subprocess = _FakeSubprocess
+rusty_bench.shutil = _FakeShutil
+rusty_bench._load_torch = lambda: _FakeTorch()
+rusty_bench._probe_gpu_runtime = lambda: (True, "", {{}})
+rusty_bench.os = type("_O", (), {{
+    "environ": {{"ROCR_VISIBLE_DEVICES": "0"}},
+    "getenv": staticmethod(_fake_getenv),
+    "path": type("_P", (), {{
+        "realpath": staticmethod(_fake_realpath),
+        "isfile": staticmethod(lambda p: False),
+        "isdir": staticmethod(lambda p: False),
+        "join": staticmethod(__import__("os").path.join),
+        "dirname": staticmethod(__import__("os").path.dirname),
+        "exists": staticmethod(lambda p: False),
+        "expanduser": staticmethod(__import__("os").path.expanduser),
+    }}),
+}})
+
+ok, metrics, errors = rusty_bench._gpu_info()
+print(json.dumps(metrics.get("gpus", [])))
+"#,
+            realpath_card = format!("{:?}", realpath_card),
+        );
+        // The helper only needs SOME working interpreter: prefer the resolved
+        // managed python, but fall back to PATH when that path does not exist
+        // (an unconfigured env must not fail a pure stub test).
+        let resolved = resolve_benchmark_python();
+        let python = if Path::new(&resolved).is_file() {
+            resolved
+        } else {
+            "python3".to_string()
+        };
+        // Unique per call: the tests run in parallel, and a shared dir meant one
+        // test deleted the other's cwd out from under its interpreter.
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("rusty-bench-gpu-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("helper dir");
+        fs::write(dir.join("rusty_bench.py"), helper.trim()).expect("write helper module");
+        let output = Command::new(&python)
+            .args(["-c", &script])
+            .current_dir(&dir)
+            .output()
+            .expect("run stubbed helper");
+        let _ = fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let line = stdout
+            .lines()
+            .rev()
+            .find(|l| l.trim_start().starts_with('['))
+            .unwrap_or_else(|| panic!("no rows; stderr={stderr}"));
+        serde_json::from_str(line).expect("rows json")
+    }
+
+    #[test]
+    fn gpu_info_matches_smi_by_identity_not_by_index() {
+        // R39: index pairing handed cuda:0 (the dGPU at PCI 0000:0c:00.0) the
+        // iGPU's rocm-smi entry at -d 0 — replacing the name with "Radeon 780M
+        // Graphics" and DROPPING the row as integrated. Identity matching must
+        // attach the dGPU's OWN entry (rocm-smi's second device) and keep the row.
+        let rows = gpu_info_rows_with_stubs("/sys/devices/pci0000:00/0000:0c:00.0/drm/card0");
+        let rows = rows.as_array().expect("rows array");
+        assert_eq!(rows.len(), 1, "the dGPU row must survive: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(
+            row["gpu_model"], "AMD Radeon RX 7900 XTX",
+            "must not inherit the iGPU's rocm-smi name"
+        );
+        assert_eq!(
+            row["temperature_c"], 45.0,
+            "thermals must come from the matched device, not from -d <torch idx>"
+        );
+    }
+
+    #[test]
+    fn gpu_info_keeps_torch_row_when_no_smi_device_matches() {
+        // No verified match => NO SMI data at all. The row must survive on its
+        // torch readings rather than be dropped (the iGPU hint used to delete it)
+        // or borrow another card's readings.
+        let rows = gpu_info_rows_with_stubs("/sys/devices/pci0000:00/0000:0e:00.0/drm/card0");
+        let rows = rows.as_array().expect("rows array");
+        assert_eq!(rows.len(), 1, "row must survive without SMI data: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(row["gpu_model"], "AMD Radeon RX 7900 XTX");
+        assert!(
+            row.get("temperature_c").is_none(),
+            "no foreign thermals: {row:?}"
+        );
+        assert!(row.get("power_watts").is_none());
+        assert!(row.get("sclk_mhz").is_none());
     }
 
     #[test]

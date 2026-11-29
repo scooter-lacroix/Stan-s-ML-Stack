@@ -18,7 +18,7 @@
 //! - **VAL-INSTALL-054**: install-time HIP smoke test proves import + backend resolution + pinned memory + LRU kernel
 
 use crate::installers::common::RocmEnv;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // ===========================================================================
 // Types
@@ -28,6 +28,15 @@ use std::path::PathBuf;
 pub const DEFAULT_REPO_URL: &str = "https://github.com/scooter-lacroix/FreeToken.git";
 /// The ROCm/HIP integration branch on the fork.
 pub const DEFAULT_BRANCH: &str = "feature/rocm";
+
+/// The stack's onnxruntime build tree, relative to the user home.
+///
+/// The stack env prepends `$HOME/<this>` to PYTHONPATH, and it precedes the
+/// venv's site-packages — so it shadows the venv's imports (numpy/torch). The
+/// launcher shim exists to drop exactly this entry. ONE definition: the launcher
+/// script interpolates it and the tests derive the same path from it, so the
+/// script's idea of the entry and the tests' idea can never drift apart.
+const ONNX_BUILD_DIR_SUFFIX: &str = "onnxruntime_build/onnxruntime/build/Linux/Release";
 
 /// Configuration for the FreeToken installer.
 #[derive(Debug, Clone)]
@@ -67,16 +76,35 @@ impl Default for FreetokenConfig {
 }
 
 impl FreetokenConfig {
-    /// venv directory (`~/.mlstack/venvs/freetoken`).
+    /// venv directory (`~/.mlstack/venvs/freetoken`), or the `FREETOKEN_VENV_PYTHON`
+    /// override when an operator has pinned one.
+    ///
+    /// Precedence — explicit config, then the env pin, then `$HOME`:
+    /// the env pin is a statement about where FreeToken ACTUALLY lives, so an
+    /// override-built venv must be used by the builders here as well as by the
+    /// registry/status probes, which go through `freetoken_resolved_venv_python`
+    /// and land on the same `freetoken_venv_dir_for` rule. Without it this
+    /// module would silently build into `$HOME` while every probe reported the
+    /// pinned path.
     pub fn venv_dir(&self) -> PathBuf {
-        self.venv_dir
-            .clone()
-            .unwrap_or_else(|| dirs_home().join(".mlstack").join("venvs").join("freetoken"))
+        self.venv_dir.clone().unwrap_or_else(|| {
+            freetoken_venv_dir_for(freetoken_venv_python_override().as_deref(), &dirs_home())
+        })
     }
 
     /// venv python binary.
     pub fn venv_python(&self) -> PathBuf {
-        self.venv_dir().join("bin").join("python")
+        freetoken_venv_python_in(&self.venv_dir())
+    }
+
+    /// The `~/.mlstack/bin/ft` launcher shim the install writes.
+    pub fn launcher_path(&self) -> PathBuf {
+        freetoken_launcher_path(&dirs_home())
+    }
+
+    /// What the launcher `exec`s: the venv's `ft` entry point.
+    pub fn launcher_target(&self) -> PathBuf {
+        self.venv_dir().join("bin").join("ft")
     }
 
     /// Source clone directory (`~/.mlstack/freetoken`).
@@ -115,6 +143,201 @@ fn dirs_home() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/root"))
 }
+
+// ===========================================================================
+// FreeToken install locations — THE shared resolver
+// ===========================================================================
+//
+// FreeToken is the one component whose artifacts live OUTSIDE the shared env:
+// a dedicated venv plus a `~/.mlstack/bin/ft` shim. Every surface that asks
+// "where is FreeToken / is it installed" (registry.rs, component_status.rs,
+// uninstall.rs, the installer builders) must answer from the SAME paths, or a
+// working install reads as broken on one screen and healthy on another. The
+// functions below are that single source; nothing else in the crate may
+// re-derive these three paths by hand.
+
+/// The canonical dedicated venv: `<home>/.mlstack/venvs/freetoken`.
+pub fn freetoken_default_venv_dir(home: &Path) -> PathBuf {
+    home.join(".mlstack").join("venvs").join("freetoken")
+}
+
+/// The interpreter inside a FreeToken venv: `<venv>/bin/python`.
+pub fn freetoken_venv_python_in(venv_dir: &Path) -> PathBuf {
+    venv_dir.join("bin").join("python")
+}
+
+/// The `~/.mlstack/bin/ft` launcher shim for `home` (the install RECEIPT).
+pub fn freetoken_launcher_path(home: &Path) -> PathBuf {
+    home.join(".mlstack").join("bin").join("ft")
+}
+
+/// The venv root of an override INTERPRETER path.
+///
+/// `FREETOKEN_VENV_PYTHON` names the interpreter (`<venv>/bin/python` — the
+/// exact path `ComponentStatus` probes), so the venv is its grandparent. The
+/// intermediate directory is not assumed to be `bin`: a bare directory value
+/// resolves to itself, and a root path keeps itself.
+pub fn freetoken_venv_from_interpreter(interpreter: &Path) -> PathBuf {
+    match interpreter.parent().and_then(Path::parent) {
+        Some(root) => root.to_path_buf(),
+        None => interpreter.to_path_buf(),
+    }
+}
+
+/// THE precedence rule for FreeToken's venv: a non-empty override wins,
+/// otherwise the canonical `<home>/.mlstack/venvs/freetoken`.
+///
+/// Pure on purpose. The env read happens at the call sites, so the RULE is
+/// testable without mutating process-global state — cargo runs unit tests on
+/// parallel threads, and a `set_var` here would leak into whichever test
+/// happened to be running beside it.
+pub fn freetoken_venv_dir_for(override_python: Option<&str>, home: &Path) -> PathBuf {
+    match override_python.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(interpreter) => freetoken_venv_from_interpreter(Path::new(interpreter)),
+        None => freetoken_default_venv_dir(home),
+    }
+}
+
+/// The `FREETOKEN_VENV_PYTHON` override, when exported and non-empty.
+pub fn freetoken_venv_python_override() -> Option<String> {
+    std::env::var("FREETOKEN_VENV_PYTHON")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// FreeToken's real interpreter: the `FREETOKEN_VENV_PYTHON` override when set,
+/// else `<home>/.mlstack/venvs/freetoken/bin/python`.
+///
+/// `home` is the caller's already-resolved user home and stays the canonical
+/// fallback — the registry is probed with an explicit home, so this must never
+/// reach for `$HOME` on its own.
+pub fn freetoken_resolved_venv_python(home: &Path) -> PathBuf {
+    freetoken_venv_python_in(&freetoken_venv_dir_for(
+        freetoken_venv_python_override().as_deref(),
+        home,
+    ))
+}
+
+/// Is the `~/.mlstack/bin/ft` shim a real install RECEIPT for this home?
+///
+/// Not "does the file exist": the shim is a stub that `exec`s the venv entry
+/// point. Remove the venv and the stub survives, still `+x`, still on PATH — and
+/// a bare `.exists()` check reported FreeToken installed off a launcher that
+/// can only fail. A receipt therefore requires BOTH halves: the shim AND its
+/// target. (`registry.rs` ORs the import probe with this, so a launcher without
+/// its venv can never outvote a failed import.)
+pub fn launcher_receipt_present(home: &Path) -> bool {
+    let launcher = freetoken_launcher_path(home);
+    let venv_python = freetoken_resolved_venv_python(home);
+    launcher.is_file() && venv_python.is_file()
+}
+
+/// The device mask the install smoke test should run under: the operator's
+/// `ROCR_VISIBLE_DEVICES` when exported, else the canonical discrete mask.
+///
+/// `None` means "nothing discrete is exposed". The canonical mask is derived
+/// from the live discrete-GPU list and can refuse (a card with neither a uuid
+/// nor a rocminfo ordinal); that must not fail the INSTALL, so the error becomes
+/// `None` — the smoke test then runs with NO mask override instead of a
+/// fabricated physical 0 that would execute on the iGPU.
+pub fn freetoken_smoke_device_mask() -> Option<String> {
+    if let Ok(operator) = std::env::var("ROCR_VISIBLE_DEVICES") {
+        let operator = operator.trim().to_string();
+        if !operator.is_empty() {
+            return Some(operator);
+        }
+    }
+    let dgpus = crate::gpu::detect_discrete_amd_gpus();
+    crate::gpu::runtime_device_mask(&dgpus).ok()
+}
+
+/// Where FreeToken was actually installed, as a registry `location` string.
+///
+/// `installer.rs` records `install_target_location()` (the named or global env)
+/// for every component, but FreeToken never touches that env — its site lives
+/// in the dedicated venv. Recording the global env made the registry claim a
+/// location that holds no FreeToken at all (and `uninstall`/dep-reuse reasoned
+/// about the wrong place). `home` is the caller's resolved user home.
+pub fn freetoken_install_location(home: &Path) -> String {
+    freetoken_venv_dir_for(freetoken_venv_python_override().as_deref(), home)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Device env for the install smoke test.
+///
+/// Why this is not a constant: the smoke test used to pin
+/// `ROCR_VISIBLE_DEVICES=0` — a raw PHYSICAL ordinal. On a host whose ROCr
+/// enumeration lists the iGPU at 0 and the dGPU the stack selected at 1, that
+/// runs the smoke on the iGPU (or on nothing), so the test passed or failed for
+/// reasons unrelated to the serving device.
+///
+/// The mask is therefore the caller's — the operator's `ROCR_VISIBLE_DEVICES`
+/// when set, else the canonical discrete-device mask
+/// (`crate::gpu::runtime_device_mask`). "Visible device 0" is then a position
+/// INSIDE that mask, and that is exactly how it is expressed:
+///
+/// - a comma-free (single-device) mask IS already the position, so it is used
+///   verbatim — this is the common one-dGPU case, including `ROCR=1`, which the
+///   old code replaced with the iGPU;
+/// - a multi-device mask is narrowed to its FIRST token (a probe needs one card,
+///   and it must never be a device the mask does not expose);
+/// - an EMPTY mask means "nothing discrete is exposed" — no `ROCR` override is
+///   emitted at all, rather than a fabricated 0 that would run on the iGPU.
+fn smoke_test_device_env(discrete_mask: Option<&str>) -> Vec<(String, String)> {
+    let Some(mask) = discrete_mask.map(str::trim).filter(|m| !m.is_empty()) else {
+        return Vec::new();
+    };
+    let selected = mask.split(',').next().unwrap_or(mask).trim();
+    vec![
+        ("ROCR_VISIBLE_DEVICES".to_string(), selected.to_string()),
+        // HIP and CUDA are re-stated from the SAME mask: ROCr filtering alone
+        // leaves an inherited HIP/CUDA mask able to hide the very device the
+        // smoke test just selected. (crate::gpu reports mixed tokens as a layer
+        // skew; a single token is uniform and safe at every layer.)
+        ("HIP_VISIBLE_DEVICES".to_string(), selected.to_string()),
+        ("CUDA_VISIBLE_DEVICES".to_string(), selected.to_string()),
+    ]
+}
+
+/// Quote `value` as exactly ONE word for `/bin/sh`, quoting only when needed.
+///
+/// Why: every path this module interpolates into a script is user-controlled.
+/// `HOME=/home/ML User` rendered raw becomes TWO shell words, so the launcher's
+/// `exec /home/ML User/… ` ran `/home/ML` and `ft` never started. Paths made of
+/// shell-inert characters stay byte-identical to the old rendering; anything else
+/// gets POSIX single quotes, with embedded quotes closed-escaped-reopened.
+fn shell_quote(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._:@%+=,".contains(c));
+    if plain {
+        return value.to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The post-install torch check, run inside the venv.
+///
+/// `torch.version.hip` is the ONLY honest signal that the wheel pip resolved is
+/// a ROCm build: the version string, the index it came from and the filename all
+/// lie once a mirror is in play. A CUDA/CPU wheel sets `.cuda` (or neither) and
+/// must stop the install here — with the resolved version printed so the operator
+/// can see which candidate won — instead of surfacing 40 minutes later inside
+/// the FreeToken HIP smoke test.
+const TORCH_HIP_VERIFY_SNIPPET: &str = "import sys, torch
+if not torch.version.hip:
+    sys.exit(
+        '[freetoken] REFUSING to continue: the torch that resolved is '
+        + torch.__version__
+        + ', not a ROCm/HIP build (torch.version.cuda='
+        + str(torch.version.cuda)
+        + '). --isolated plus pinned index flags mean the ROCm index itself served '
+        'this wheel; clear a stale pip cache (PIP_NO_CACHE_DIR=1) and re-run.'
+    )
+print('[freetoken] torch', torch.__version__, 'is a HIP build', torch.version.hip)";
 
 /// A constructed shell command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,19 +465,52 @@ impl FreetokenInstaller {
     }
 
     /// Install ROCm torch into the venv FIRST so every later dependency
-    /// resolves against it (VAL-INSTALL-052: no CUDA wheel can satisfy torch).
+    /// resolves against it (VAL-INSTALL-052: no CUDA wheel can satisfy torch),
+    /// then PROVE the wheel is HIP before a single dependency is installed.
+    ///
+    /// Why the isolation dance: `--index-url` replaces pip's *primary* index
+    /// only. An inherited `extra-index-url` (site-wide `pip.conf`, a user config,
+    /// or `PIP_EXTRA_INDEX_URL` in the operator's shell) keeps participating in
+    /// resolution, and its non-HIP `torch` candidate can win — pip happily picks
+    /// a CPU/CUDA build off a mirror whose version string sorts higher, and the
+    /// failure only surfaces minutes later as a confusing import or timeout.
+    /// The package-name guard upstream cannot see resolved wheels either.
+    ///
+    /// So: `--isolated` (pip ignores config FILES and `PIP_*` env vars — verified
+    /// against pip's `Configuration`: isolated mode loads no kind at all),
+    /// `--no-cache-dir` (a cached wheel is selected without consulting any index,
+    /// so an earlier non-HIP download could be replayed silently), and both index
+    /// flags restated explicitly (an isolated run has no inherited index to add
+    /// one back) pin resolution to THE ROCm index. `--isolated` does NOT ignore
+    /// the command line — these flags still apply.
+    ///
+    /// `&&` and not a second command: the verification must gate the rest of the
+    /// install. A non-zero exit aborts the sequence (and `run_shell_command`
+    /// reports it), so a mismatched torch is an actionable failure here rather
+    /// than a mystery at smoke-test time.
     pub fn build_torch_install_command(&self) -> ShellCommand {
+        let venv_python = self.config.venv_python().to_string_lossy().to_string();
+        let index_url = self.config.torch_index_url();
         ShellCommand {
-            program: self.config.venv_python().to_string_lossy().to_string(),
+            program: "bash".to_string(),
             args: vec![
-                "-m".to_string(),
-                "pip".to_string(),
-                "install".to_string(),
-                "torch".to_string(),
-                "--index-url".to_string(),
-                self.config.torch_index_url(),
+                "-c".to_string(),
+                format!(
+                    "{python} -m pip install --isolated --no-cache-dir \
+                        --index-url {index} --extra-index-url {index} torch && \
+                     {python} -c {verify}",
+                    python = shell_quote(&venv_python),
+                    index = shell_quote(&index_url),
+                    verify = shell_quote(TORCH_HIP_VERIFY_SNIPPET),
+                ),
             ],
-            env: vec![("PYTHONPATH".to_string(), String::new())],
+            env: vec![
+                ("PYTHONPATH".to_string(), String::new()),
+                // Belt AND braces with --isolated: PIP_CONFIG_FILE is resolved
+                // inside the python process, after the flag parse that sets
+                // isolated mode, so neutralise the variable as well.
+                ("PIP_CONFIG_FILE".to_string(), "/dev/null".to_string()),
+            ],
             working_dir: None,
         }
     }
@@ -336,7 +592,17 @@ impl FreetokenInstaller {
     /// path, mapped pinned memory works (the MoE zero-copy substrate), and
     /// flashlib's Triton LRU admission kernel runs. Two-layer hang protection
     /// mirrors the MIGraphX smoke test: an internal SIGALRM plus GNU timeout.
+    ///
+    /// The device mask is DERIVED, never assumed: `freetoken_smoke_device_mask`
+    /// returns the operator's `ROCR_VISIBLE_DEVICES` when exported, else the
+    /// canonical discrete mask. `build_smoke_test_command_for` takes an explicit
+    /// mask for callers that already hold one (and for tests).
     pub fn build_smoke_test_command(&self) -> ShellCommand {
+        self.build_smoke_test_command_for(freetoken_smoke_device_mask().as_deref())
+    }
+
+    /// The smoke test under an EXPLICIT device mask.
+    pub fn build_smoke_test_command_for(&self, discrete_mask: Option<&str>) -> ShellCommand {
         let script = r#"
 import signal, sys
 
@@ -379,10 +645,11 @@ print("FREETOKEN_HIP_SMOKE_OK")
                 "-c".to_string(),
                 script.trim().to_string(),
             ],
-            env: vec![
-                ("PYTHONPATH".to_string(), String::new()),
-                ("ROCR_VISIBLE_DEVICES".to_string(), "0".to_string()),
-            ],
+            env: {
+                let mut env = vec![("PYTHONPATH".to_string(), String::new())];
+                env.extend(smoke_test_device_env(discrete_mask));
+                env
+            },
             working_dir: None,
         }
     }
@@ -395,14 +662,45 @@ print("FREETOKEN_HIP_SMOKE_OK")
     /// and `--tensor-parallel-size 2` needs the repaired RCCL preloaded. The
     /// overlay sitecustomize re-execs through ld.so with inhibit-rpath, which
     /// is safe for the venv (verified: TP gloo+RCCL all_reduce on 2 GPUs).
+    ///
+    /// Two things in here are load-bearing and were both wrong:
+    ///
+    /// 1. **`for d in $PYTHONPATH`** (UNQUOTED) with `IFS=:`. The quoted form
+    ///    `for d in "$PYTHONPATH"` is ONE word no matter what IFS says, so the
+    ///    loop never split and the ONNX entry was never dropped. Unquoted, with
+    ///    IFS restricted to ':' and pathname expansion DISABLED (`set -f`), the
+    ///    expansion splits on colons only — a ':'-bearing entry can contain
+    ///    nothing that needs globbing, and a '*'`/'?'` in a PYTHONPATH segment
+    ///    stays literal instead of matching unrelated directories.
+    /// 2. **The entry point is shell-quoted** (R16). `exec {} "$@"` with a raw
+    ///    path made `HOME="/home/ML User"` run `/home/ML`; `"$@"` stays a
+    ///    separate word so the wrapper still forwards argv verbatim.
     pub fn launcher_script(&self) -> String {
         format!(
-            "#!/bin/sh\n# rusty-stack freetoken launcher: exec the dedicated venv entry point.\n# Strip ONLY the onnxruntime-build PYTHONPATH entry (it shadows venv imports);\n# keep the RCCL overlay shim + vars -- the stock system librccl is broken for\n# multi-GPU collectives, and TP>1 needs the stack's repaired RCCL preloaded.\nMLSTACK_PY=\"$MLSTACK_PYTHON_BIN\"; [ -n \"$MLSTACK_PY\" ] || MLSTACK_PY=\"$HOME/.mlstack/global/bin/python\"\nORPATH=\"$HOME/onnxruntime_build/onnxruntime/build/Linux/Release\"\nNEWPP=\"\"\nOLDIFS=\"$IFS\"; IFS=:\nfor d in \"$PYTHONPATH\"; do\n  [ -z \"$d\" ] && continue\n  [ \"$d\" = \"$ORPATH\" ] && continue\n  if [ -z \"$NEWPP\" ]; then NEWPP=\"$d\"; else NEWPP=\"$NEWPP:$d\"; fi\ndone\nIFS=\"$OLDIFS\"\nPYTHONPATH=\"$NEWPP\" exec {} \"$@\"\n",
-            self.config
-                .venv_dir()
-                .join("bin")
-                .join("ft")
-                .to_string_lossy()
+            r#"#!/bin/sh
+# rusty-stack freetoken launcher: exec the dedicated venv entry point.
+# Strip ONLY the onnxruntime-build PYTHONPATH entry (it shadows venv imports);
+# keep the RCCL overlay shim + vars -- the stock system librccl is broken for
+# multi-GPU collectives, and TP>1 needs the stack's repaired RCCL preloaded.
+MLSTACK_PY="$MLSTACK_PYTHON_BIN"; [ -n "$MLSTACK_PY" ] || MLSTACK_PY="$HOME/.mlstack/global/bin/python"
+ORPATH="$HOME/{onnx_build_dir}"
+NEWPP=""
+OLDIFS="$IFS"
+# Unquoted $PYTHONPATH is the WHOLE fix for R17: split on ':' only, and with
+# -f set no segment can be glob-expanded into unrelated directories.
+set -f
+IFS=:
+for d in $PYTHONPATH; do
+  [ -z "$d" ] && continue
+  [ "$d" = "$ORPATH" ] && continue
+  if [ -z "$NEWPP" ]; then NEWPP="$d"; else NEWPP="$NEWPP:$d"; fi
+done
+IFS="$OLDIFS"
+set +f
+PYTHONPATH="$NEWPP" exec {entry_point} "$@"
+"#,
+            onnx_build_dir = ONNX_BUILD_DIR_SUFFIX,
+            entry_point = shell_quote(&self.config.launcher_target().to_string_lossy()),
         )
     }
 
@@ -445,13 +743,20 @@ mod tests {
     /// the shared global env.
     #[test]
     fn test_venv_layout() {
+        let home = dirs_home();
         let inst = FreetokenInstaller::new(config());
-        let venv = inst.config.venv_dir().to_string_lossy().to_string();
-        // HOME-dependent on purpose (stack layout convention); assert structure,
-        // not an absolute path, so the test is host-independent.
-        assert!(venv.ends_with("/.mlstack/venvs/freetoken"), "{venv}");
-        assert!(
-            !venv.contains("/global"),
+        let venv = inst.config.venv_dir();
+        // HOME-dependent on purpose (stack layout convention); assert the
+        // structure RELATIVE to this home, not an absolute path.
+        assert_eq!(venv, freetoken_default_venv_dir(&home), "{venv:?}");
+        // R26: the old assertion was `!venv.contains("/global")`, which fails
+        // spuriously whenever the HOME ITSELF contains "global"
+        // (/home/globaluser -> /.mlstack/venvs/freetoken contains "/global").
+        // Compare against the shared global env by PATH, so the shared env is
+        // still rejected no matter what the home is called.
+        assert_ne!(
+            venv,
+            home.join(".mlstack").join("global"),
             "must NOT be the shared global env"
         );
         assert!(inst
@@ -480,20 +785,11 @@ mod tests {
             .contains(&"https://github.com/scooter-lacroix/FreeToken.git".to_string()));
     }
 
-    /// VAL-INSTALL-052: self-install is --no-deps; torch comes from the ROCm
-    /// index; the curated dep list contains no CUDA/NVIDIA artifacts.
+    /// VAL-INSTALL-052: self-install is --no-deps; the curated dep list
+    /// contains no CUDA/NVIDIA artifacts.
     #[test]
     fn test_dep_closure_is_cuda_free() {
         let inst = FreetokenInstaller::new(config());
-
-        let torch_cmd = inst.build_torch_install_command();
-        let torch_idx = torch_cmd
-            .args
-            .iter()
-            .position(|a| a == "--index-url")
-            .unwrap();
-        assert!(torch_cmd.args[torch_idx + 1].contains("download.pytorch.org/whl/rocm"));
-        assert!(!torch_cmd.args[torch_idx + 1].contains("cu1"));
 
         let pip_cmd = inst.build_pip_install_command("gfx1100", "11.0.0");
         assert!(pip_cmd.args.contains(&"--no-deps".to_string()));
@@ -529,7 +825,7 @@ mod tests {
     #[test]
     fn test_smoke_test_command() {
         let inst = FreetokenInstaller::new(config());
-        let cmd = inst.build_smoke_test_command();
+        let cmd = inst.build_smoke_test_command_for(Some("1"));
         assert_eq!(cmd.program, "timeout");
         assert_eq!(cmd.args[0], "480");
         let script = &cmd.args[cmd.args.len() - 1];
@@ -552,6 +848,287 @@ mod tests {
         assert!(script.contains("onnxruntime_build"));
         assert!(!script.contains("unset MLSTACK_RCCL"));
         assert!(script.contains(".mlstack/venvs/freetoken/bin/ft"));
+    }
+
+    /// R16: a venv path containing a space must reach `exec` as ONE word, and
+    /// `"$@"` must stay a separate word (argv forwarded verbatim).
+    #[test]
+    fn test_launcher_quotes_the_entry_point() {
+        let quoted_config = FreetokenConfig {
+            python_bin: "/home/test/.mlstack/global/bin/python".to_string(),
+            venv_dir: Some(PathBuf::from("/home/ML User/.mlstack/venvs/freetoken")),
+            ..Default::default()
+        };
+        let script = FreetokenInstaller::new(quoted_config).launcher_script();
+        // `&&` the argv: the header COMMENT also contains "exec ".
+        let exec_line = script
+            .lines()
+            .find(|l| l.contains("exec ") && l.contains("\"$@\""))
+            .expect("launcher has an exec line");
+        assert!(
+            exec_line.contains("'/home/ML User/.mlstack/venvs/freetoken/bin/ft' \"$@\""),
+            "path must be one quoted word and argv must stay a separate expansion: {exec_line}"
+        );
+        assert!(exec_line.ends_with("\"$@\""), "{exec_line}");
+
+        // An ordinary path stays UNQUOTED: the default rendering is unchanged
+        // (config() leaves venv_dir unset, so this is the resolved-home path).
+        let plain_inst = FreetokenInstaller::new(config());
+        let plain = plain_inst.launcher_script();
+        let plain_exec = plain
+            .lines()
+            .find(|l| l.contains("exec ") && l.contains("\"$@\""))
+            .unwrap();
+        assert_eq!(
+            plain_exec,
+            format!(
+                "PYTHONPATH=\"$NEWPP\" exec {} \"$@\"",
+                plain_inst.config.launcher_target().display()
+            ),
+            "an all-safe path must not be quoted"
+        );
+    }
+
+    /// R16/R17: run the generated launcher for real. `ft` is a stub that
+    /// reports its argv and the PYTHONPATH it was handed, which is exactly the
+    /// two things the shim exists to get right.
+    #[test]
+    fn test_launcher_runs_with_a_space_in_home() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("ML User");
+        let venv_bin = home.join(".mlstack/venvs/freetoken/bin");
+        std::fs::create_dir_all(&venv_bin).expect("venv bin");
+        let ft = venv_bin.join("ft");
+        std::fs::write(&ft, "#!/bin/sh\nprintf '%s|' \"$PYTHONPATH\" \"$@\"\n").expect("write ft");
+        std::fs::set_permissions(&ft, std::fs::Permissions::from_mode(0o755)).expect("chmod ft");
+
+        let inst = FreetokenInstaller::new(FreetokenConfig {
+            python_bin: "/home/test/.mlstack/global/bin/python".to_string(),
+            venv_dir: Some(home.join(".mlstack/venvs/freetoken")),
+            ..Default::default()
+        });
+        let launcher = dir.path().join("ft-launcher");
+        std::fs::write(&launcher, inst.launcher_script()).expect("write launcher");
+
+        let output = std::process::Command::new("/bin/sh")
+            .arg(&launcher)
+            .arg("serve")
+            .arg("--flag")
+            .env("HOME", &home)
+            .env("PYTHONPATH", "/keep/a")
+            .output()
+            .expect("run launcher");
+        assert!(
+            output.status.success(),
+            "launcher failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // argv forwarded as separate words; PYTHONPATH still carries the
+        // ':'-split entry (the split/rebuild path must not mangle it).
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "/keep/a|serve|--flag|");
+    }
+
+    /// R17: the multi-entry split, executed for real against the ONNX entry the
+    /// script derives from `$HOME` (so the fixture and the script cannot drift).
+    #[test]
+    fn test_launcher_pythonpath_split_keeps_order_and_drops_only_onnx() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let venv_bin = home.join(".mlstack/venvs/freetoken/bin");
+        std::fs::create_dir_all(&venv_bin).expect("venv bin");
+        let ft = venv_bin.join("ft");
+        std::fs::write(&ft, "#!/bin/sh\nprintf '%s\\n' \"$PYTHONPATH\"\n").expect("write ft");
+        std::fs::set_permissions(&ft, std::fs::Permissions::from_mode(0o755)).expect("chmod ft");
+        let launcher = dir.path().join("ft-launcher");
+        std::fs::write(
+            &launcher,
+            FreetokenInstaller::new(FreetokenConfig {
+                python_bin: "/home/test/.mlstack/global/bin/python".to_string(),
+                venv_dir: Some(home.join(".mlstack/venvs/freetoken")),
+                ..Default::default()
+            })
+            .launcher_script(),
+        )
+        .expect("write launcher");
+
+        // A '*' that WOULD expand in the temp cwd must survive as a literal.
+        let star_dir = dir.path().join("star");
+        std::fs::create_dir_all(&star_dir).expect("star dir");
+        std::fs::write(star_dir.join("globbed"), "").expect("star file");
+        let onnx = home
+            .join(ONNX_BUILD_DIR_SUFFIX)
+            .to_string_lossy()
+            .into_owned();
+        let star_path = format!("{}/../star/globbed*", star_dir.display());
+        let cases = [
+            (format!("{onnx}:/keep/b"), "/keep/b".to_string()),
+            (format!("/keep/a:{onnx}:/keep/b"), "/keep/a:/keep/b".to_string()),
+            ("/keep/a:/keep/b".to_string(), "/keep/a:/keep/b".to_string()),
+            (format!("/keep/a:{onnx}"), "/keep/a".to_string()),
+            (format!(":{onnx}::/keep/b:"), "/keep/b".to_string()),
+            (onnx.clone(), String::new()),
+            // A real '*' next to a matching file: without `set -f` the split
+            // would hand the entry point the EXPANDED name.
+            (format!("{star_path}:/keep/b"), format!("{star_path}:/keep/b")),
+        ];
+        for (pythonpath, want) in cases {
+            let output = std::process::Command::new("/bin/sh")
+                .arg(&launcher)
+                .current_dir(&star_dir)
+                .env("HOME", &home)
+                .env("PYTHONPATH", &pythonpath)
+                .output()
+                .expect("run launcher");
+            assert!(
+                output.status.success(),
+                "launcher failed for {pythonpath:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim_end_matches('\n'),
+                want,
+                "PYTHONPATH {pythonpath:?}"
+            );
+        }
+    }
+
+    /// R18: the smoke env carries the SUPPLIED discrete mask; no physical 0.
+    #[test]
+    fn test_smoke_test_uses_the_supplied_mask() {
+        let inst = FreetokenInstaller::new(config());
+        let env_of = |mask: Option<&str>| {
+            inst.build_smoke_test_command_for(mask)
+                .env
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+
+        // Single-device mask: used verbatim — including a non-zero ordinal,
+        // which the old hardcoded "0" replaced with the iGPU.
+        let rocr = env_of(Some("1"));
+        assert_eq!(rocr.get("ROCR_VISIBLE_DEVICES").map(String::as_str), Some("1"));
+        assert_eq!(rocr.get("HIP_VISIBLE_DEVICES").map(String::as_str), Some("1"));
+
+        // Multi-device mask narrows to its FIRST token — a device the mask
+        // exposes, never a raw physical 0.
+        let multi = env_of(Some("GPU-aaaa,GPU-bbbb"));
+        assert_eq!(
+            multi.get("ROCR_VISIBLE_DEVICES").map(String::as_str),
+            Some("GPU-aaaa")
+        );
+
+        // Nothing discrete exposed: NO override at all, not a fabricated 0.
+        let none = env_of(None);
+        assert!(!none.contains_key("ROCR_VISIBLE_DEVICES"), "{none:?}");
+        assert!(!none.contains_key("HIP_VISIBLE_DEVICES"), "{none:?}");
+        assert!(!env_of(Some("   ")).contains_key("ROCR_VISIBLE_DEVICES"));
+
+        // The no-argument builder — what the installer calls — derives the same
+        // thing from the operator env; it never emits a bare physical 0.
+        let derived = inst.build_smoke_test_command();
+        assert_eq!(derived.program, "timeout");
+        assert!(derived
+            .env
+            .iter()
+            .any(|(k, v)| k == "PYTHONPATH" && v.is_empty()));
+    }
+
+    /// R19: the torch step isolates itself from inherited index config and
+    /// PROVES the wheel is HIP before the rest of the install runs.
+    #[test]
+    fn test_torch_install_is_isolated_and_verifies_hip() {
+        let inst = FreetokenInstaller::new(config());
+        let cmd = inst.build_torch_install_command();
+        assert_eq!(cmd.program, "bash", "verification must be chained, not a 2nd command");
+        let script = &cmd.args[cmd.args.len() - 1];
+
+        // Isolation: pip must not read config files or PIP_* index vars, and a
+        // cached wheel must not be replayed.
+        assert!(script.contains("--isolated"), "{script}");
+        assert!(script.contains("--no-cache-dir"), "{script}");
+        // Both index flags restated explicitly, pinned at the ROCm index.
+        let index = inst.config.torch_index_url();
+        assert!(index.contains("download.pytorch.org/whl/rocm"));
+        assert_eq!(script.matches(&index).count(), 2, "primary + extra restated: {script}");
+        assert!(!index.contains("cu1"));
+
+        // HIP verification gates the sequence (`&&`), not a subsequent step.
+        let verify_at = script.find("torch.version.hip").expect("HIP check present");
+        assert!(
+            script[verify_at..].contains("sys.exit"),
+            "a missing hip version must fail: {script}"
+        );
+        assert!(
+            script.find("&&").expect("chained") < verify_at,
+            "verification must run after the install: {script}"
+        );
+        // PIP_CONFIG_FILE neutralised in the command env as well.
+        assert!(cmd
+            .env
+            .iter()
+            .any(|(k, v)| k == "PIP_CONFIG_FILE" && v == "/dev/null"));
+    }
+
+    /// R22: one resolver, override-first, `home` as the canonical fallback.
+    #[test]
+    fn test_freetoken_venv_resolver_honours_the_override() {
+        let home = PathBuf::from("/home/host");
+        // No override: the canonical layout under the SUPPLIED home.
+        assert_eq!(
+            freetoken_venv_dir_for(None, &home),
+            home.join(".mlstack").join("venvs").join("freetoken")
+        );
+        // A blank/absent override must not win over the canonical layout.
+        assert_eq!(freetoken_venv_dir_for(Some("   "), &home), freetoken_default_venv_dir(&home));
+        // Override: the interpreter's venv root, so the builders and the
+        // registry/status probes agree on where FreeToken actually lives.
+        assert_eq!(
+            freetoken_venv_dir_for(Some("/opt/ft/venv/bin/python"), &home),
+            PathBuf::from("/opt/ft/venv")
+        );
+        // Ugly but legal: the intermediate dir is not assumed to be `bin`.
+        assert_eq!(
+            freetoken_venv_dir_for(Some("/opt/ft/venv/posix/python"), &home),
+            PathBuf::from("/opt/ft/venv")
+        );
+
+        // R24: the registry `location` is the DEDICATED VENV, never the shared
+        // env `install_target_location()` reports — FreeToken is not installed
+        // there at all. (installer.rs must record this for the freetoken id.)
+        assert_eq!(
+            freetoken_install_location(&home),
+            home.join(".mlstack/venvs/freetoken").to_string_lossy()
+        );
+    }
+
+    /// R21: a launcher whose TARGET is missing is not an install receipt.
+    #[test]
+    fn test_launcher_receipt_requires_the_venv_it_points_at() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().to_path_buf();
+        let venv_python = freetoken_venv_python_in(&freetoken_default_venv_dir(&home));
+
+        // Nothing at all.
+        assert!(!launcher_receipt_present(&home));
+
+        // The launcher alone: exactly the contradictory state the registry used
+        // to read as "installed" while component_status said not installed.
+        std::fs::create_dir_all(home.join(".mlstack/bin")).expect("bin dir");
+        std::fs::write(freetoken_launcher_path(&home), "#!/bin/sh\n").expect("launcher");
+        assert!(!launcher_receipt_present(&home), "launcher without its venv is not a receipt");
+
+        // The venv alone (broken launch path, but the install is intact).
+        std::fs::create_dir_all(venv_python.parent().unwrap()).expect("venv bin");
+        std::fs::write(&venv_python, "").expect("venv python");
+        assert!(launcher_receipt_present(&home));
+
+        // Back to launcher-only.
+        std::fs::remove_dir_all(home.join(".mlstack/venvs")).expect("remove venv");
+        assert!(!launcher_receipt_present(&home));
     }
 
     /// flashlib installs --no-deps (its CUDA-target metadata would violate

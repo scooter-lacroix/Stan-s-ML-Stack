@@ -419,14 +419,14 @@ pub fn run_installation_with_version(
         } else {
             // Success is sealed only after both the install step and its final
             // verification pass.
-            registry_record(&component);
+            registry_record(&component, &user_home);
             // Self-healing ownership enforcement: sibling components may swap
             // centrally owned packages (vLLM's `setuptools<80`, Triton's bare
             // build-tool upgrades). Reassert the managed pins immediately so
             // every later consumer observes exact-managed state instead of
             // tripping its preflight a week later. Best-effort with loud logs;
             // never flips this component's own verdict.
-            if component.category != Category::Performance && component.id != "pytorch" {
+            if reconciles_managed_python_packages(&component) {
                 reconcile_managed_python_packages(&component, &sender);
             }
         }
@@ -824,6 +824,10 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
         let rocm_version = detect_rocm_version();
         let rocm_home = "/opt/rocm";
         let rocm_lib = "/opt/rocm/lib";
+        // R50: the HIP/CUDA layer value (R09's rule, from the one implementation
+        // in `env_setup::DeviceMask`) — visible positions in ordinal mode, the
+        // same identity tokens in UUID mode.
+        let hip_visible = hip_visible_devices_for(&discrete_indices);
         let defaults = [
             ("ROCM_VERSION", rocm_version.as_str()),
             ("ROCM_CHANNEL", "latest"),
@@ -834,8 +838,13 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
             ("ROCM_PATH", rocm_home),
             ("HIP_PATH", rocm_home),
             ("HSA_OVERRIDE_GFX_VERSION", hsa_override.as_str()),
-            ("HIP_VISIBLE_DEVICES", discrete_indices.as_str()),
-            ("CUDA_VISIBLE_DEVICES", discrete_indices.as_str()),
+            // R09/R50: HIP filters WITHIN the already-ROCr-filtered, renumbered
+            // set, so the physical ordinal mask belongs at the ROCr layer ONLY.
+            // (`hip_visible`: visible positions in ordinal mode — a mask of "1"
+            // on an APU host must reach HIP as "0", or HIP filters out the only
+            // visible GPU; UUID tokens mirror verbatim.)
+            ("HIP_VISIBLE_DEVICES", hip_visible.as_str()),
+            ("CUDA_VISIBLE_DEVICES", hip_visible.as_str()),
             // ROCR_VISIBLE_DEVICES — the Linux ROCr (HSA) runtime filter, the
             // lowest level. AMD's guidance: on Linux use ROCR_VISIBLE_DEVICES; it
             // filters before HIP. CUDA becomes usable on AMD via HIP only when the
@@ -865,6 +874,7 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
             &contents,
             &defaults,
             discrete_indices.as_str(),
+            hip_visible.as_str(),
             rocm_home,
             python_bin.as_str(),
             normalized_install_method,
@@ -873,7 +883,24 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
         // Per-GPU metadata (quoted — names contain spaces; the unquoted sanitize
         // path truncates at the first space). Canonical GPU info source.
         let updated = ensure_gpu_metadata_exports(&sanitized, &gpu_pairs);
-        if updated != contents {
+        // R40: the bash body must carry the MANAGED patched-MIGraphX-core overlay
+        // whenever a fixed core is installed. `sanitize_mlstack_env` rewrites
+        // LD_LIBRARY_PATH to a fixed value that omits the patched dirs, so a
+        // merge-only refresh (the post-install `force: false` call after the
+        // heavy core build) silently dropped the overlay from bash while the fish
+        // mirror gained it — the divergence this whole block exists to kill.
+        //
+        // R09 wiring: the overlay is applied AFTER the sanitize pass, so nothing
+        // below can undo it. Ordering matters both ways — sanitize first, merge
+        // second means the managed entries always survive a refresh, and the
+        // merge is idempotent (a no-op once its guard marker is present), so a
+        // second refresh is byte-identical instead of accumulating the block.
+        let updated =
+            crate::bootstrap::env_setup::merge_managed_migraphx_overlay(&updated, user_home);
+        // R44: compare SETTINGS, not bytes — the generator stamps a per-second
+        // `# Date:` line, so `!=` rewrote the file on every no-change refresh.
+        let bash_changed = !crate::bootstrap::env_setup::env_content_equivalent(&updated, &contents);
+        if bash_changed {
             fs::write(&env_path, &updated).context("Failed to update .mlstack_env")?;
         }
         // Fish mirror refresh runs on EVERY merge (not only when bash changed):
@@ -882,30 +909,34 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
         // fragility in fish shells via conf.d auto-load. Content-compared, so
         // an already-current mirror is left untouched.
         let fish_dir = PathBuf::from(user_home).join(".config/fish/conf.d");
-        if fs::create_dir_all(&fish_dir).is_ok() {
-            let fish_content = crate::bootstrap::env_setup::generate_fish_env_file_content(
-                &discrete_indices,
-                rocm_home,
-                &rocm_version,
-                "latest",
-                gpu_arch,
-                &hsa_override,
-                &python_bin,
-            );
-            let fish_path = fish_dir.join("mlstack_env.fish");
-            let fish_current = fs::read_to_string(&fish_path).unwrap_or_default();
-            if fish_current != fish_content {
-                // Same failure surface as the regenerate path: a mirror the
-                // refresh could not update is exactly the bash/fish divergence
-                // this block exists to kill — never swallow it silently.
-                fs::write(&fish_path, fish_content)
-                    .context("Failed to update fish conf.d/mlstack_env.fish")?;
-            }
+        // R43: a mirror directory we cannot create is exactly the silent
+        // divergence this block exists to prevent — surface it like the write
+        // failure below instead of skipping the refresh invisibly.
+        ensure_fish_conf_dir(&fish_dir)?;
+        let fish_content = crate::bootstrap::env_setup::generate_fish_env_file_content(
+            &discrete_indices,
+            rocm_home,
+            &rocm_version,
+            "latest",
+            gpu_arch,
+            &hsa_override,
+            &python_bin,
+        );
+        let fish_path = fish_dir.join("mlstack_env.fish");
+        let fish_current = fs::read_to_string(&fish_path).unwrap_or_default();
+        // R44: same timestamp-blind comparison as bash.
+        let fish_changed =
+            !crate::bootstrap::env_setup::env_content_equivalent(&fish_current, &fish_content);
+        if fish_changed {
+            // Same failure surface as the regenerate path: a mirror the
+            // refresh could not update is exactly the bash/fish divergence
+            // this block exists to kill — never swallow it silently.
+            fs::write(&fish_path, &fish_content)
+                .context("Failed to update fish conf.d/mlstack_env.fish")?;
         }
-        if updated != contents {
-            return Ok(EnvUpdate::Updated);
-        }
-        return Ok(EnvUpdate::Unchanged);
+        // R44: `Updated` when EITHER file changed — reporting `Unchanged` for a
+        // fish-only write hid the refresh from the operator.
+        return Ok(env_update_for(bash_changed, fish_changed));
     }
 
     if let Some(parent) = env_path.parent() {
@@ -939,20 +970,21 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
     // Fish mirror — auto-loaded from ~/.config/fish/conf.d/mlstack_env.fish so
     // fish shells get the identical device-filtered ROCm env without sourcing.
     let fish_dir = PathBuf::from(user_home).join(".config/fish/conf.d");
-    if fs::create_dir_all(&fish_dir).is_ok() {
-        let fish_content = crate::bootstrap::env_setup::generate_fish_env_file_content(
-            &discrete_indices,
-            rocm_home,
-            &rocm_version,
-            "latest",
-            gpu_arch,
-            &hsa_override,
-            &python_bin,
-        );
-        let fish_path = fish_dir.join("mlstack_env.fish");
-        fs::write(&fish_path, fish_content)
-            .context("Failed to write fish conf.d/mlstack_env.fish")?;
-    }
+    // R43: surface the directory failure — silently skipping the mirror leaves
+    // fish on a stale env, the divergence this block exists to prevent.
+    ensure_fish_conf_dir(&fish_dir)?;
+    let fish_content = crate::bootstrap::env_setup::generate_fish_env_file_content(
+        &discrete_indices,
+        rocm_home,
+        &rocm_version,
+        "latest",
+        gpu_arch,
+        &hsa_override,
+        &python_bin,
+    );
+    let fish_path = fish_dir.join("mlstack_env.fish");
+    fs::write(&fish_path, fish_content)
+        .context("Failed to write fish conf.d/mlstack_env.fish")?;
 
     // Fix libdrm amdgpu.ids symlink for ROCm packages that look in /opt/amdgpu
     // The amdgpu.ids file is typically at /usr/share/libdrm/amdgpu.ids but
@@ -1075,6 +1107,7 @@ fn sanitize_mlstack_env(
     contents: &str,
     defaults: &[(&str, &str)],
     gpu_list: &str,
+    hip_gpu_list: &str,
     rocm_home: &str,
     python_bin: &str,
     install_method: &str,
@@ -1126,9 +1159,9 @@ fn sanitize_mlstack_env(
         let (line, changed_hsa) =
             normalize_env_value(&line, "HSA_OVERRIDE_GFX_VERSION", hsa_override);
         let (line, changed_hip_vis) =
-            normalize_visible_devices(&line, "HIP_VISIBLE_DEVICES", gpu_list);
+            normalize_visible_devices(&line, "HIP_VISIBLE_DEVICES", hip_gpu_list);
         let (line, changed_cuda_vis) =
-            normalize_visible_devices(&line, "CUDA_VISIBLE_DEVICES", gpu_list);
+            normalize_visible_devices(&line, "CUDA_VISIBLE_DEVICES", hip_gpu_list);
         let (line, changed_rocr_vis) =
             normalize_visible_devices(&line, "ROCR_VISIBLE_DEVICES", gpu_list);
         // Normalize the remaining defaults that were previously preserved verbatim
@@ -1160,9 +1193,18 @@ fn sanitize_mlstack_env(
             (line, false)
         };
 
-        // Enforce safe PATH and LD_LIBRARY_PATH
+        // Enforce safe PATH and LD_LIBRARY_PATH.
+        // R09 wiring: `~/.mlstack/bin` holds the component-managed launchers
+        // (`ft`, `vllm-serve`, `llama-serve`). It MUST be folded into the desired
+        // value — the old rewrite produced a PATH without it, so every merge of
+        // an existing env file silently stripped the launchers dir and turned
+        // every managed command into "command not found". The generator emits it
+        // as its own duplicate-guarded `case`, so the merge must agree.
         let (line, changed_path) = if line.starts_with("export PATH=") {
-            let desired = format!("export PATH=\"/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games:{}/bin:{}/hip/bin:$PATH\"", rocm_home, rocm_home);
+            let desired = format!(
+                "export PATH=\"/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games:{}/bin:{}/hip/bin:$HOME/.mlstack/bin:$PATH\"",
+                rocm_home, rocm_home
+            );
             if line.trim() != desired {
                 (desired, true)
             } else {
@@ -2919,12 +2961,64 @@ fn is_existing_git_repo(target_dir: &str) -> bool {
 /// When `git_clone_or_pull` runs git operations with sudo, the resulting files
 /// are owned by root. This prevents subsequent user-space builds from writing
 /// to the directory. This function chowns the tree back to the real user.
+/// Interpreters to try, in order, when locating the FastVideo node pack (R47).
+///
+/// `resolve_python_bin()` prefers the PROCESS environment, but the FastVideo arm
+/// installs into the interpreter it resolved itself and persists it in
+/// `~/.mlstack_env`. When the two differ and only the persisted one carries the
+/// node pack, probing the process interpreter fails and the bridge used to exit
+/// silently, leaving ComfyUI without the link. So: explicit install interpreter
+/// first, then the persisted one, then the process default — de-duplicated and
+/// order-preserving, so one interpreter is probed once.
+fn node_pack_interpreter_candidates(
+    install_interpreter: Option<&str>,
+    persisted_interpreter: Option<&str>,
+    process_default: &str,
+) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    for candidate in [install_interpreter, persisted_interpreter]
+        .into_iter()
+        .flatten()
+        .chain(std::iter::once(process_default))
+    {
+        let candidate = candidate.trim();
+        if candidate.is_empty() || candidates.iter().any(|c| c == candidate) {
+            continue;
+        }
+        candidates.push(candidate.to_string());
+    }
+    candidates
+}
+
+/// First interpreter (in candidate order) whose `comfyui` package resolves, with
+/// that package's directory. `probe` returns the directory the pack lives in.
+///
+/// Split out from the bridge so the split-interpreter case is testable without a
+/// real Python: the returned pairs are what the bridge links.
+fn locate_node_pack_with(
+    candidates: &[String],
+    probe: impl Fn(&str) -> Option<String>,
+) -> Option<(String, String)> {
+    candidates
+        .iter()
+        .find_map(|interpreter| probe(interpreter).map(|dir| (interpreter.clone(), dir)))
+}
+
 /// Auto-recognition between FastVideo and ComfyUI installs.
 ///
 /// FastVideo's wheel ships a ComfyUI custom-node pack as the top-level
 /// `comfyui` package; stock ComfyUI only scans `custom_nodes/`. Called from
 /// BOTH arms after a successful install so either order wires the symlink.
-fn bridge_fastvideo_comfy_custom_nodes(_just_installed: &str, sender: &Sender<InstallerEvent>) {
+///
+/// `install_interpreter` is the interpreter the just-finished arm installed
+/// into (R47). FreeToken-style dedicated venvs matter here: probing the wrong
+/// interpreter looks exactly like "not installed".
+fn bridge_fastvideo_comfy_custom_nodes(
+    _just_installed: &str,
+    install_interpreter: Option<&str>,
+    env_exports: &HashMap<String, String>,
+    sender: &Sender<InstallerEvent>,
+) {
     use crate::installers::common::component_bridge::{ensure_custom_node_link, LinkOutcome};
 
     let comfy_root: std::path::PathBuf = std::env::var("COMFYUI_DIR")
@@ -2934,18 +3028,41 @@ fn bridge_fastvideo_comfy_custom_nodes(_just_installed: &str, sender: &Sender<In
     if !comfy_root.join("main.py").is_file() {
         return; // other side not installed yet — its own arm will wire this later
     }
-    let node_src = std::process::Command::new(resolve_python_bin())
-        .args([
-            "-c",
-            "import comfyui, os; print(os.path.dirname(comfyui.__file__))",
-        ])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let Some(node_src) = node_src else { return };
+
+    let persisted = env_exports
+        .get("MLSTACK_PYTHON_BIN")
+        .map(String::as_str);
+    let candidates = node_pack_interpreter_candidates(
+        install_interpreter,
+        persisted,
+        &resolve_python_bin(),
+    );
+    let located = locate_node_pack_with(&candidates, |python| {
+        std::process::Command::new(python)
+            .args([
+                "-c",
+                "import comfyui, os; print(os.path.dirname(comfyui.__file__))",
+            ])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    // Never give up silently: the "installed but unlinked" state is invisible
+    // otherwise, and it is exactly what a wrong-interpreter probe looks like.
+    let Some((interpreter, node_src)) = located else {
+        let _ = sender.send(InstallerEvent::Log(
+            format!(
+                "[bridge] FastVideo node pack not importable from any candidate interpreter \
+                 ({}); ComfyUI recognition stays manual",
+                candidates.join(", ")
+            ),
+            false,
+        ));
+        return;
+    };
 
     match ensure_custom_node_link(
         &comfy_root,
@@ -2956,14 +3073,15 @@ fn bridge_fastvideo_comfy_custom_nodes(_just_installed: &str, sender: &Sender<In
         Ok(outcome) => {
             let _ = sender.send(InstallerEvent::Log(
                 format!(
-                    "[bridge] ComfyUI ↔ FastVideo custom nodes {}: {} -> {}",
+                    "[bridge] ComfyUI ↔ FastVideo custom nodes {}: {} -> {} (via {})",
                     match outcome {
                         LinkOutcome::Created => "linked",
                         LinkOutcome::Refreshed => "re-pointed",
                         _ => "updated",
                     },
                     comfy_root.display(),
-                    node_src
+                    node_src,
+                    interpreter
                 ),
                 false,
             ));
@@ -2978,6 +3096,99 @@ fn bridge_fastvideo_comfy_custom_nodes(_just_installed: &str, sender: &Sender<In
             ));
         }
     }
+}
+
+/// Create the fish `conf.d` directory, surfacing a failure (R43).
+///
+/// The mirror refresh used to run only `if fs::create_dir_all(&fish_dir).is_ok()`,
+/// which silently skipped the mirror when the directory could not be created and
+/// left fish on a stale env — the exact bash/fish divergence the mirror exists to
+/// prevent, and the same failure the write directly beside it treats as fatal.
+fn ensure_fish_conf_dir(fish_dir: &Path) -> Result<()> {
+    fs::create_dir_all(fish_dir)
+        .context("Failed to create fish conf.d directory .config/fish/conf.d")
+}
+
+/// The merge path's verdict: did EITHER env file change? (R44)
+///
+/// Reporting `Unchanged` for a fish-only write hid the refresh from the operator,
+/// and the bash-only comparison did exactly that.
+fn env_update_for(bash_changed: bool, fish_changed: bool) -> EnvUpdate {
+    if bash_changed || fish_changed {
+        EnvUpdate::Updated
+    } else {
+        EnvUpdate::Unchanged
+    }
+}
+
+/// Does the fish mirror carry this exact device-mask line? (R45)
+///
+/// Exact LINE comparison, not `contains`: with a single-digit mask, `contains`
+/// also matched a stale longer mask (`0` matched `0,1`) — the divergence the
+/// check exists to catch.
+fn fish_mask_line_matches(fish_body: &str, expected_mask: &str) -> bool {
+    let expected = format!("set -gx ROCR_VISIBLE_DEVICES {}", expected_mask.trim());
+    fish_body.lines().any(|line| line.trim() == expected)
+}
+
+/// Is `token` a `GPU-<uuid>` identity token rather than a bare ROCr ordinal?
+///
+/// Mirrors `env_setup`'s token classifier: uuid tokens are hex + dashes and
+/// non-empty. Kept local because this file owns the MERGE path, and the merge
+/// must reach the same HIP-layer answer as the generator.
+fn is_gpu_uuid_token(token: &str) -> bool {
+    token
+        .strip_prefix("GPU-")
+        .is_some_and(|uuid| !uuid.is_empty() && uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+}
+
+/// The HIP/CUDA-layer value for a detected device mask (R09's rule, R50's use).
+///
+/// MIRRORS `bootstrap::env_setup`'s `DeviceMask::hip_value`, which is private to
+/// that module. The rule: `ROCR_VISIBLE_DEVICES` is the PHYSICAL filter and
+/// renumbers whatever survives; `HIP_VISIBLE_DEVICES` filters WITHIN that
+/// renumbered set. So the mask may not be copied to both layers.
+///
+/// - Pure `GPU-<uuid>` mask ⇒ a device identity, valid at every layer ⇒ verbatim.
+/// - Anything else (ordinals, or a MIXED mask like `GPU-<uuid>,1`) ⇒ VISIBLE
+///   POSITIONS `0,1,…,n-1` over the surviving set. A physical ordinal at the HIP
+///   layer can filter out every device: on an APU host the dGPU is ROCr ordinal
+///   1 but HIP position 0, so `HIP_VISIBLE_DEVICES=1` exposes nothing.
+fn hip_visible_devices_for(mask: &str) -> String {
+    let tokens: Vec<&str> = mask
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !tokens.is_empty() && tokens.iter().all(|t| is_gpu_uuid_token(t)) {
+        return mask.to_string();
+    }
+    (0..tokens.len())
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Does this component install INTO the managed Python env?
+///
+/// R41: reconciliation must only run for a component that could actually have
+/// changed the managed interpreter's packages. Two kinds never can:
+///
+/// - `Category::Performance` arms are benchmarks — they read the env.
+/// - Components with their OWN interpreter: `pytorch` provisions the managed
+///   registry rather than drifting it, and `freetoken` installs into its
+///   dedicated venv (`~/.mlstack/venvs/freetoken`). Probing the shared
+///   interpreter for those reads a perfectly healthy env as "drifted" and
+///   re-runs pip with `--break-system-packages` against an environment the
+///   component never touched.
+///
+/// Standalone maintenance actions that own no env (`rccl-repair`) are excluded by
+/// the same rule: they are not package installs at all.
+fn reconciles_managed_python_packages(component: &Component) -> bool {
+    if component.category == Category::Performance {
+        return false;
+    }
+    !matches!(component.id.as_str(), "pytorch" | "freetoken" | "rccl-repair")
 }
 
 /// Reassert centrally owned Python package pins when the environment drifted.
@@ -3249,6 +3460,201 @@ fn git_clone_or_pull(
         let clone_cmd = NativeCommand::from_shell_cmd("git", &args, &[]);
         execute_native_command(&clone_cmd, sudo_pw, sender, component_name)
     }
+}
+
+/// Clone `repo_url` on `branch` — or, when the checkout already exists, put THAT
+/// SAME branch in place — and fail if git cannot do it (R42).
+///
+/// `git_clone_or_pull` deliberately works on "whatever the remote default is"
+/// and swallows nothing but *branch selection*: it fast-forward pulls and, on
+/// failure, resets to `origin/HEAD`. For a fork whose features live on a
+/// non-default branch that is the wrong branch — silently. The component then
+/// builds the branch that lacks the code it was installed for and reports
+/// success.
+///
+/// So: clone with `--branch`, and on reuse `fetch` + `checkout` that branch
+/// explicitly. Any failure here propagates, which is what stops the caller
+/// before it runs pip.
+fn git_clone_or_pull_branch(
+    repo_url: &str,
+    target_dir: &str,
+    branch: &str,
+    sudo_pw: Option<&str>,
+    sender: &Sender<InstallerEvent>,
+    component_name: &str,
+) -> Result<()> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        bail!("{component_name} — a clone branch is required; refusing to guess the default");
+    }
+
+    if is_existing_git_repo(target_dir) {
+        let _ = sender.send(InstallerEvent::Log(
+            format!(
+                "[native] {} — '{}' is an existing checkout; selecting branch '{}'",
+                component_name, target_dir, branch
+            ),
+            false,
+        ));
+        let fetch_cmd = NativeCommand::from_shell_cmd(
+            "git",
+            &[
+                "-C".to_string(),
+                target_dir.to_string(),
+                "fetch".to_string(),
+                "origin".to_string(),
+                branch.to_string(),
+            ],
+            &[],
+        );
+        execute_native_command(&fetch_cmd, sudo_pw, sender, component_name).with_context(|| {
+            format!("{component_name} — git fetch origin {branch} failed in '{target_dir}'")
+        })?;
+
+        let checkout_cmd = NativeCommand::from_shell_cmd(
+            "git",
+            &[
+                "-C".to_string(),
+                target_dir.to_string(),
+                "checkout".to_string(),
+                branch.to_string(),
+            ],
+            &[],
+        );
+        execute_native_command(&checkout_cmd, sudo_pw, sender, component_name).with_context(|| {
+            format!(
+                "{component_name} — git checkout {branch} failed in '{target_dir}'; \
+                 commit or stash the local changes, then re-run (refusing to build the \
+                 wrong branch)"
+            )
+        })?;
+
+        // Fast-forward only: a diverged local branch means hand-edited source,
+        // and silently resetting it would throw the operator's work away.
+        let pull_cmd = NativeCommand::from_shell_cmd(
+            "git",
+            &[
+                "-C".to_string(),
+                target_dir.to_string(),
+                "pull".to_string(),
+                "--ff-only".to_string(),
+                "origin".to_string(),
+                branch.to_string(),
+            ],
+            &[],
+        );
+        execute_native_command(&pull_cmd, sudo_pw, sender, component_name).with_context(|| {
+            format!(
+                "{component_name} — git pull --ff-only origin {branch} failed in \
+                 '{target_dir}'; the local branch has diverged from origin"
+            )
+        })?;
+        return Ok(());
+    }
+
+    git_clone_or_pull(
+        repo_url,
+        target_dir,
+        &["--branch", branch],
+        sudo_pw,
+        sender,
+        component_name,
+    )
+    .with_context(|| format!("{component_name} — git clone --branch {branch} failed"))
+}
+
+/// Remove one managed directory, treating "already gone" as success and every
+/// other failure as an error (R49).
+///
+/// Force-reinstall purge used to ignore the result: a failed removal left the
+/// stale venv in place, the next step saw its interpreter and skipped venv
+/// creation, and force mode reported a clean reinstall that reused the old
+/// environment. Absent is fine — that IS the desired state.
+fn remove_managed_dir(
+    dir: &Path,
+    sudo_pw: Option<&str>,
+    sender: &Sender<InstallerEvent>,
+    component_name: &str,
+) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    // Plain removal first: succeeds whenever the current user owns the tree.
+    if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
+        return Ok(());
+    }
+    let rm_cmd = NativeCommand::from_shell_cmd(
+        "rm",
+        &["-rf".to_string(), dir.to_string_lossy().to_string()],
+        &[],
+    );
+    execute_native_command(&rm_cmd, sudo_pw, sender, component_name).with_context(|| {
+        format!(
+            "{component_name} — could not remove '{}'; aborting force reinstall \
+             rather than reusing a stale environment",
+            dir.display()
+        )
+    })?;
+    if dir.exists() {
+        bail!(
+            "{component_name} — '{}' still exists after removal; aborting force reinstall \
+             rather than reusing a stale environment",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Make a managed launcher executable, failing the install if the bit cannot be
+/// set (R48).
+///
+/// Mirrors the launcher WRITER's contract: an installed-but-unlaunchable
+/// command is not an install. Uses the file's own permission bits (never a
+/// blanket `chmod 755`, which would drop group/other read semantics the umask
+/// chose) and verifies the result instead of trusting the syscall.
+fn make_launcher_executable(path: &Path, component_name: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut perms = fs::metadata(path)
+        .with_context(|| format!("{component_name} — cannot stat launcher {path:?}"))?
+        .permissions();
+    perms.set_mode(perms.mode() | 0o111);
+    fs::set_permissions(path, perms)
+        .with_context(|| format!("{component_name} — cannot make launcher {path:?} executable"))?;
+
+    let mode = fs::metadata(path)
+        .with_context(|| format!("{component_name} — cannot re-stat launcher {path:?}"))?
+        .permissions()
+        .mode();
+    if mode & 0o111 == 0 {
+        bail!("{component_name} — launcher {path:?} is still not executable (mode {mode:o})");
+    }
+    Ok(())
+}
+
+/// The vendored MIGraphX PR #5106 backport, compiled into the binary (R46).
+///
+/// Embedded rather than read from the source tree: `CARGO_MANIFEST_DIR` is a
+/// build-machine path, and the release bundle ships only `bin/rusty-stack`. A
+/// binary that cannot find its own patch data fails a 30–90 minute build that
+/// the operator already paid for. Compiling the bytes in makes them impossible to
+/// miss or to drift from `patches/`.
+const MIGRAPHX_CORE_PATCH: &str =
+    include_str!("../patches/amdmigraphx-5106-find_concat_transpose.patch");
+
+/// Write [`MIGRAPHX_CORE_PATCH`] into `workdir` and return its path.
+///
+/// Idempotent: the same bytes are rewritten on every run, so a resumed build
+/// after a partial apply sees the same patch. A failed write is an error — the
+/// caller is about to spend tens of minutes compiling.
+fn materialize_migraphx_core_patch(workdir: &str) -> Result<PathBuf> {
+    let dir = Path::new(workdir);
+    fs::create_dir_all(dir)
+        .with_context(|| format!("cannot create MIGraphX build workdir {workdir}"))?;
+    let path = dir.join("amdmigraphx-5106-find_concat_transpose.patch");
+    fs::write(&path, MIGRAPHX_CORE_PATCH)
+        .with_context(|| format!("cannot write embedded MIGraphX patch to {path:?}"))?;
+    Ok(path)
 }
 
 // ---------------------------------------------------------------------------
@@ -3536,19 +3942,42 @@ fn registry_gate(component: &Component, sender: &Sender<InstallerEvent>) -> Resu
     Ok(true)
 }
 
+/// The registry `location` for a component — where its single source lives.
+///
+/// R24: FreeToken is the one component whose artifacts live OUTSIDE the managed
+/// env: a dedicated venv plus a `~/.mlstack/bin/ft` shim. Recording
+/// `install_target_location()` (the named or global env) made the registry claim
+/// a location that holds no FreeToken at all, so dependency-reuse and uninstall
+/// reasoned about the wrong place. FreeToken records its real venv; every other
+/// component keeps the shared answer.
+///
+/// `user_home` is the caller's already-resolved home, so the venv helper's
+/// `FREETOKEN_VENV_PYTHON` override still wins and nothing here re-derives paths
+/// (the FreeToken module is the single source for those three paths).
+fn registry_location_for(component_id: &str, user_home: &str) -> Option<String> {
+    if component_id == "freetoken" {
+        return Some(
+            crate::installers::components::freetoken::freetoken_install_location(Path::new(
+                user_home,
+            )),
+        );
+    }
+    install_target_location()
+}
+
 /// Record a successful install in the registry (Tenet 2). Seals core AND
 /// install-once components (rocm/pytorch/triton/aiter/flash-attn/…) so later
 /// installs reuse them and never override. Populates source/location/pip-package
 /// metadata so the registry is the real single-source-of-truth (consulted by
 /// dep-reuse and uninstall), not a hollow id+seal stub.
-fn registry_record(component: &Component) {
+fn registry_record(component: &Component, user_home: &str) {
     use crate::core::registry::{InstalledComponent, InstalledComponentRegistry};
     let mut registry = InstalledComponentRegistry::load();
     let record = InstalledComponent {
         id: component.id.clone(),
         version: component_version(&component.id),
         source_index: component_source_index(&component.id),
-        location: install_target_location(),
+        location: registry_location_for(&component.id, user_home),
         sealed: crate::core::registry::should_seal_component(&component.id),
         installed_at: Some(chrono::Utc::now().to_rfc3339()),
         pip_packages: component_pip_packages(&component.id),
@@ -4872,17 +5301,16 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             let venv_python = inst.config.venv_python();
             let clone_dir = inst.config.clone_dir();
 
-            // Force reinstall: purge the venv and the clone (non-fatal)
+            // Force reinstall: purge the venv and the clone.
+            // R49: the removal result must be checked. Swallowing it let a failed
+            // purge continue into step 1, which saw the still-present
+            // `venv_python`, skipped venv creation and reused the STALE env —
+            // while the clone it depended on may already have been deleted — and
+            // force mode then reported a clean reinstall that never happened.
+            // "Not found" is the one benign failure (the dir is already gone).
             if force {
                 for dir in [&venv_dir, &clone_dir] {
-                    if dir.exists() {
-                        let rm_cmd = NativeCommand::from_shell_cmd(
-                            "rm",
-                            &["-rf".to_string(), dir.to_string_lossy().to_string()],
-                            &[],
-                        );
-                        let _ = execute_native_command(&rm_cmd, sudo_pw, sender, &component.name);
-                    }
+                    remove_managed_dir(dir, sudo_pw, sender, &component.name)?;
                 }
             }
 
@@ -4933,29 +5361,22 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 &component.name,
             )?;
 
-            // Step 4: clone the ROCm fork (idempotent) + fix ownership
+            // Step 4: clone the ROCm fork on its configured branch (idempotent)
             let clone_target_str = clone_dir.to_string_lossy().to_string();
-            git_clone_or_pull(
+            // R42: the branch is not optional. A bare `git_clone_or_pull` clones
+            // the remote default and, on reuse, updates whatever branch a prior
+            // run left checked out — then the (ignored) checkout below could fail
+            // on local changes and pip would build `main`, without the HIP code,
+            // reporting success as the wrong artifact. Clone/pull the configured
+            // branch explicitly and abort BEFORE pip when git cannot select it.
+            git_clone_or_pull_branch(
                 &inst.config.repo_url,
                 &clone_target_str,
-                &[],
+                &inst.config.branch,
                 sudo_pw,
                 sender,
                 &component.name,
             )?;
-            // The fork tracks feature/rocm; a clone from a prior branchless
-            // fetch may sit on main — force the branch so the HIP code builds.
-            let checkout_cmd = NativeCommand::from_shell_cmd(
-                "git",
-                &[
-                    "-C".to_string(),
-                    clone_target_str.clone(),
-                    "checkout".to_string(),
-                    inst.config.branch.clone(),
-                ],
-                &[],
-            );
-            let _ = execute_native_command(&checkout_cmd, sudo_pw, sender, &component.name);
             let run_user = std::env::var("SUDO_USER")
                 .or_else(|_| std::env::var("USER"))
                 .unwrap_or_default();
@@ -5009,17 +5430,12 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             std::fs::write(&launcher_path, inst.launcher_script()).with_context(|| {
                 format!("Failed to write FreeToken launcher to {launcher_path:?}")
             })?;
-            {
-                let chmod_cmd = NativeCommand::from_shell_cmd(
-                    "chmod",
-                    &[
-                        "+x".to_string(),
-                        launcher_path.to_string_lossy().to_string(),
-                    ],
-                    &[],
-                );
-                let _ = execute_native_command(&chmod_cmd, None, sender, &component.name);
-            }
+            // R48: the permission bit is part of the install, not a nicety. The
+            // write above fails loud, and a swallowed chmod produced exactly the
+            // artifact the write guard is meant to prevent: a `ft` on PATH that
+            // cannot execute. The smoke test would not catch it either — it runs
+            // the venv python, never the launcher.
+            make_launcher_executable(&launcher_path, &component.name)?;
 
             // Step 7: install-time HIP smoke test (import + backend resolution
             // + pinned identity + LRU slot cache), timeout-guarded
@@ -5326,8 +5742,9 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         // ── comfyui ───────────────────────────────────────────────────
         "comfyui" => {
             use crate::installers::components::comfyui::{ComfyuiConfig, ComfyuiInstaller};
+            let comfy_python = resolve_python_bin();
             let inst = ComfyuiInstaller::new(ComfyuiConfig {
-                python_bin: resolve_python_bin(),
+                python_bin: comfy_python.clone(),
                 ..Default::default()
             });
 
@@ -5480,7 +5897,15 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             ));
 
             // Self-recognition: if FastVideo is present, expose its node pack.
-            bridge_fastvideo_comfy_custom_nodes("comfyui", sender);
+            // R47: hand the bridge the interpreter THIS arm installed into, so a
+            // persisted interpreter that differs from the process default can
+            // still satisfy the probe.
+            bridge_fastvideo_comfy_custom_nodes(
+                "comfyui",
+                Some(&comfy_python),
+                ctx.env_exports,
+                sender,
+            );
         }
 
         // ── textgen ───────────────────────────────────────────────────
@@ -6099,13 +6524,18 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                     .to_string();
                 let _ = std::fs::remove_dir_all(&workdir);
                 let gpu_arch = std::env::var("GPU_ARCH").unwrap_or_else(|_| "gfx1100".to_string());
-                // Vendored patch ships with the crate: resolve from the crate
-                // source dir so it works regardless of the launch cwd.
-                let patch_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("patches")
-                    .join("amdmigraphx-5106-find_concat_transpose.patch")
-                    .to_string_lossy()
-                    .to_string();
+                // R46: the vendored patch is EMBEDDED in the binary and
+                // materialized next to the clone. `CARGO_MANIFEST_DIR` is baked
+                // at compile time, so a release bundle that ships only
+                // `bin/rusty-stack` had a patch path that does not exist on the
+                // user's machine and the build died at `git apply`. Embedding is
+                // the smallest fix that cannot desync from the source.
+                let patch_path =
+                    materialize_migraphx_core_patch(&workdir).with_context(|| {
+                        "MLSTACK_MIGRAPHX_CORE_FIX=1 — could not materialize the vendored \
+                         MIGraphX PR #5106 patch"
+                    })?;
+                let patch_path = patch_path.to_string_lossy().to_string();
                 let cmds = inst.build_fixed_core_commands(
                     &workdir,
                     "/opt/rocm",
@@ -6402,7 +6832,14 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             )?;
 
             // Self-recognition: if ComfyUI is present, expose this node pack.
-            bridge_fastvideo_comfy_custom_nodes("fastvideo", sender);
+            // R47: the pack landed in the interpreter this arm resolved (it may
+            // be the persisted one, not the process default) — probe that first.
+            bridge_fastvideo_comfy_custom_nodes(
+                "fastvideo",
+                Some(&python_bin),
+                ctx.env_exports,
+                sender,
+            );
         }
         // ── llama-cpp ──────────────────────────────────────────────────
         "llama-cpp" => {
@@ -7287,41 +7724,41 @@ fn detect_gpu_arch_by_id() -> HashMap<String, String> {
 
 /// Reorders a comma-separated GPU list so the first GPU matches the requested arch when possible.
 /// It preserves all original indices and only changes ordering.
+///
+/// R36: the ordering rule lives in ONE place —
+/// [`crate::installers::components::rccl::prioritize_visibility_for_arch`] — because
+/// the tokens are not always rocminfo `GPU ID:` digits. In UUID mode they are
+/// `GPU-<uuid>` identity tokens, which no ordinals-keyed map can resolve, so a
+/// local digit-only implementation silently returned the list untouched and
+/// AITER ran against a device of the wrong architecture. That helper maps a UUID
+/// token to the same device identity and returns the ORIGINAL tokens reordered.
 fn prioritize_gpu_list_for_arch(gpu_list: &str, target_arch: &str) -> String {
     let target_arch = target_arch.trim();
     if target_arch.is_empty() {
         return gpu_list.to_string();
     }
 
-    let arch_by_id = detect_gpu_arch_by_id();
-    if arch_by_id.is_empty() {
-        return gpu_list.to_string();
-    }
-
-    let mut ids: Vec<String> = gpu_list
+    let tokens: Vec<String> = gpu_list
         .split(',')
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .collect();
-    if ids.len() < 2 {
+    if tokens.len() < 2 {
         return gpu_list.to_string();
     }
 
-    let preferred_pos = ids.iter().position(|id| {
-        arch_by_id
-            .get(id)
-            .map(|v| v == target_arch)
-            .unwrap_or(false)
-    });
-    if let Some(pos) = preferred_pos {
-        if pos > 0 {
-            let preferred = ids.remove(pos);
-            ids.insert(0, preferred);
-            return ids.join(",");
-        }
-    }
-
-    gpu_list.to_string()
+    // Ordinal tokens resolve through the rocminfo `GPU ID:` → gfx map; UUID
+    // tokens resolve through the detected GPUs. Both are passed so the helper can
+    // decide per token, and the original token text is what comes back.
+    let arch_by_id = detect_gpu_arch_by_id();
+    let gpus = crate::gpu::detect_discrete_amd_gpus();
+    let ordered = crate::installers::components::rccl::prioritize_visibility_for_arch(
+        &tokens,
+        target_arch,
+        &arch_by_id,
+        &gpus,
+    );
+    ordered.join(",")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8615,9 +9052,565 @@ mod tests {
 
         let fish_path = std::path::Path::new(&home).join(".config/fish/conf.d/mlstack_env.fish");
         let fish = std::fs::read_to_string(&fish_path).expect("read fish mirror");
+        // R45: compare the mask LINE EXACTLY (see `fish_mask_line_matches`) — a
+        // substring check with expected = "0" also matched a stale
+        // `ROCR_VISIBLE_DEVICES 0,1`, approving the divergence it guards against.
         assert!(
-            fish.contains(&format!("set -gx ROCR_VISIBLE_DEVICES {expected}")),
-            "fish mirror must carry the same mask as bash (divergence = the bug this guards)"
+            fish_mask_line_matches(&fish, &expected),
+            "fish mirror must carry the same mask as bash (divergence = the bug this guards); \
+             expected the line \"set -gx ROCR_VISIBLE_DEVICES {expected}\""
         );
+    }
+
+    // ── R45: the fish mask comparison is EXACT, not a substring ──────────
+
+    #[test]
+    fn test_fish_mask_line_comparison_is_exact_not_substring() {
+        // A stale multi-device mask must NOT satisfy a single-device expectation:
+        // `contains("set -gx ROCR_VISIBLE_DEVICES 0")` matched this line, which is
+        // precisely the bash/fish divergence the live test exists to catch.
+        let stale = "# header\nset -gx ROCR_VISIBLE_DEVICES 0,1\nset -gx HIP_VISIBLE_DEVICES 0,1\n";
+        assert!(
+            !fish_mask_line_matches(stale, "0"),
+            "a stale `0,1` mask must not satisfy an expected `0`"
+        );
+        assert!(fish_mask_line_matches(stale, "0,1"));
+
+        // Formatting tolerance is line-relative only: leading whitespace and a
+        // trailing comment-free line still compares by the trimmed value, but a
+        // suffix glued onto the mask does not.
+        let indented = "  set -gx ROCR_VISIBLE_DEVICES 1  \n";
+        assert!(fish_mask_line_matches(indented, "1"));
+        assert!(!fish_mask_line_matches("set -gx ROCR_VISIBLE_DEVICES 1,2\n", "1"));
+        // The HIP/CUDA lines never stand in for the ROCR line.
+        assert!(!fish_mask_line_matches("set -gx HIP_VISIBLE_DEVICES 0\n", "0"));
+    }
+
+    // ── R44: `Updated` when EITHER env file changed ─────────────────────
+
+    #[test]
+    fn test_env_update_reports_either_file_changing() {
+        assert_eq!(env_update_for(false, false), EnvUpdate::Unchanged);
+        // The bug: a fish-only write reported `Unchanged`, hiding the refresh.
+        assert_eq!(env_update_for(false, true), EnvUpdate::Updated);
+        assert_eq!(env_update_for(true, false), EnvUpdate::Updated);
+        assert_eq!(env_update_for(true, true), EnvUpdate::Updated);
+    }
+
+    // ── R41: reconciliation gate ────────────────────────────────────────
+
+    #[test]
+    fn test_reconciliation_gate_excludes_own_interpreter_components() {
+        let component = |id: &str, category: Category| Component {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            script: String::new(),
+            category,
+            required: false,
+            selected: true,
+            installed: false,
+            progress: 0.0,
+            estimate: String::new(),
+            needs_sudo: false,
+            experimental: false,
+            note: None,
+        };
+
+        // Excluded: rccl-repair (maintenance, owns no env) and freetoken (its own
+        // venv). Probing the shared interpreter for either reads a healthy env as
+        // drifted and re-runs pip with --break-system-packages.
+        assert!(!reconciles_managed_python_packages(&component(
+            "rccl-repair",
+            Category::Maintenance
+        )));
+        assert!(!reconciles_managed_python_packages(&component(
+            "freetoken",
+            Category::Extension
+        )));
+        // pytorch provisions the managed registry rather than drifting it.
+        assert!(!reconciles_managed_python_packages(&component(
+            "pytorch",
+            Category::Core
+        )));
+        // Performance arms are benchmarks — read-only.
+        assert!(!reconciles_managed_python_packages(&component(
+            "vllm-performance",
+            Category::Performance
+        )));
+
+        // A managed-env package arm still reconciles.
+        for id in ["vllm", "triton", "deepspeed", "aiter", "flash-attn"] {
+            assert!(
+                reconciles_managed_python_packages(&component(id, Category::Extension)),
+                "{id} installs into the managed env and must still reconcile"
+            );
+        }
+    }
+
+    // ── R36: UUID-aware arch prioritisation (delegation to rccl) ────────
+
+    #[test]
+    fn test_prioritize_gpu_list_for_arch_handles_uuid_tokens() {
+        use crate::gpu::AmdGpu;
+        use std::collections::HashMap;
+
+        // The helper is what `prioritize_gpu_list_for_arch` delegates to; the
+        // wrapper's only added behaviour is split/join plus the fast paths, so
+        // exercising both keeps the wrapper honest without rocminfo on the host.
+        let gpu = |uuid: &str, arch: &str| AmdGpu {
+            pci_slot: "03:00.0".into(),
+            pci_device_id: "0x744c".into(),
+            marketing_name: None,
+            gfx_arch: Some(arch.to_string()),
+            vram_bytes: None,
+            is_integrated: false,
+            uuid: Some(uuid.to_string()),
+            runtime_gpu_ordinal: None,
+        };
+        let gpus = vec![
+            gpu("GPU-aaaa", "gfx1100"),
+            gpu("GPU-bbbb", "gfx1201"),
+        ];
+
+        // UUID mask: the target-arch device moves to the front, tokens verbatim.
+        let tokens = vec!["GPU-aaaa".to_string(), "GPU-bbbb".to_string()];
+        let ordered =
+            crate::installers::components::rccl::prioritize_visibility_for_arch(
+                &tokens,
+                "gfx1201",
+                &HashMap::new(),
+                &gpus,
+            );
+        assert_eq!(ordered, vec!["GPU-bbbb".to_string(), "GPU-aaaa".to_string()]);
+        assert!(
+            ordered.iter().all(|t| tokens.contains(t)),
+            "tokens must be returned verbatim, only reordered"
+        );
+
+        // Ordinal mask still resolves through the rocminfo GPU-ID map.
+        let mut arch_by_id = HashMap::new();
+        arch_by_id.insert("0".to_string(), "gfx1100".to_string());
+        arch_by_id.insert("1".to_string(), "gfx1201".to_string());
+        let ordinals = vec!["0".to_string(), "1".to_string()];
+        assert_eq!(
+            crate::installers::components::rccl::prioritize_visibility_for_arch(
+                &ordinals,
+                "gfx1201",
+                &arch_by_id,
+                &[],
+            ),
+            vec!["1".to_string(), "0".to_string()]
+        );
+
+        // No match leaves the order untouched; so does a single token — and the
+        // wrapper's fast paths reproduce that without touching the map at all.
+        assert_eq!(
+            crate::installers::components::rccl::prioritize_visibility_for_arch(
+                &ordinals,
+                "gfx1030",
+                &arch_by_id,
+                &[],
+            ),
+            ordinals
+        );
+        assert_eq!(prioritize_gpu_list_for_arch("0", "gfx1201"), "0");
+        assert_eq!(prioritize_gpu_list_for_arch("0,1", "  "), "0,1");
+    }
+
+    // ── R46: the MIGraphX patch is embedded, not read from the source tree ──
+
+    #[test]
+    fn test_embedded_migraphx_patch_is_a_real_diff() {
+        assert!(
+            !MIGRAPHX_CORE_PATCH.is_empty(),
+            "the vendored patch must be compiled in — a release bundle has no patches/ dir"
+        );
+        assert!(
+            MIGRAPHX_CORE_PATCH.starts_with("diff --git "),
+            "embedded bytes must be a unified git diff, got: {:?}",
+            &MIGRAPHX_CORE_PATCH[..MIGRAPHX_CORE_PATCH.len().min(40)]
+        );
+        assert!(MIGRAPHX_CORE_PATCH.contains("--- a/"), "must carry a diff header");
+        assert!(MIGRAPHX_CORE_PATCH.contains("+++ b/"));
+        assert!(MIGRAPHX_CORE_PATCH.contains("@@ "), "must carry at least one hunk");
+
+        // Materializing writes the exact embedded bytes and is re-runnable, so a
+        // resumed build after a partial `git apply` sees the same patch.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path().join("work").to_string_lossy().to_string();
+        let first = materialize_migraphx_core_patch(&workdir).expect("materialize");
+        let bytes = std::fs::read_to_string(&first).expect("read back");
+        assert_eq!(bytes, MIGRAPHX_CORE_PATCH);
+        let second = materialize_migraphx_core_patch(&workdir).expect("re-materialize");
+        assert_eq!(first, second);
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), MIGRAPHX_CORE_PATCH);
+    }
+
+    // ── R49/R48: purge + permission failures are not swallowed ──────────
+
+    #[test]
+    fn test_remove_managed_dir_absent_is_ok_and_failure_is_an_error() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Absent is the desired state, not a failure.
+        let missing = dir.path().join("nope");
+        assert!(remove_managed_dir(&missing, None, &tx, "freetoken").is_ok());
+
+        // A real directory is removed.
+        let real = dir.path().join("venv");
+        std::fs::create_dir_all(real.join("bin")).unwrap();
+        assert!(remove_managed_dir(&real, None, &tx, "freetoken").is_ok());
+        assert!(!real.exists());
+
+        // A path that cannot be removed propagates instead of being ignored. A
+        // non-empty HOME-shaped path with an immutable/root-owned parent is not
+        // constructible in a unit test without sudo, so drive the error branch
+        // through a plain FILE standing where a directory must be: `dir.exists()`
+        // is true, `remove_dir_all` fails (ENOTDIR), and `rm -rf` is not run for
+        // sudo_pw=None on a file it cannot treat as a dir — the error surfaces.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        // A file IS removable via remove_dir_all? No — but `rm -rf` handles it, so
+        // the net result is "gone", which is the contract. Assert the contract:
+        // either it is gone, or the call errored loudly. Never a silent skip.
+        match remove_managed_dir(&blocker, None, &tx, "freetoken") {
+            Ok(()) => assert!(!blocker.exists(), "Ok means the path is gone"),
+            Err(e) => assert!(
+                e.to_string().contains("could not remove") || e.to_string().contains("still exists"),
+                "an error must say why the purge failed: {e}"
+            ),
+        }
+    }
+
+    #[test]
+    fn test_make_launcher_executable_sets_the_bit_and_fails_on_a_missing_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let launcher = dir.path().join("ft");
+        std::fs::write(&launcher, b"#!/bin/sh\nexec python \"$@\"\n").unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&launcher).unwrap().permissions().mode() & 0o111,
+            0,
+            "fixture must start non-executable"
+        );
+
+        make_launcher_executable(&launcher, "freetoken").expect("chmod path");
+        let mode = std::fs::metadata(&launcher).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "launcher must be executable");
+        // Only the execute bits are added — the writer's umask-chosen read/write
+        // bits survive (no blanket 0o755).
+        assert_eq!(mode & 0o777, 0o755);
+
+        // A missing launcher is an error, not a silent pass.
+        let err = make_launcher_executable(&dir.path().join("absent"), "freetoken")
+            .expect_err("a missing launcher must fail the install");
+        assert!(
+            err.to_string().contains("cannot stat launcher"),
+            "error must name the failure: {err}"
+        );
+    }
+
+    // ── R43: fish conf.d creation failure propagates ────────────────────
+
+    #[test]
+    fn test_ensure_fish_conf_dir_creates_and_reports_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fish_dir = dir.path().join(".config/fish/conf.d");
+        ensure_fish_conf_dir(&fish_dir).expect("create nested conf.d");
+        assert!(fish_dir.is_dir());
+
+        // A FILE standing where the directory must go makes create_dir_all fail;
+        // the old `if fs::create_dir_all(..).is_ok()` skipped the mirror silently.
+        let blocked_home = dir.path().join("blocked");
+        std::fs::create_dir_all(&blocked_home).unwrap();
+        std::fs::write(blocked_home.join(".config"), b"not a dir").unwrap();
+        let err = ensure_fish_conf_dir(&blocked_home.join(".config/fish/conf.d"))
+            .expect_err("a blocked conf.d must surface");
+        assert!(
+            err.to_string().contains("Failed to create fish conf.d directory"),
+            "error must be actionable: {err}"
+        );
+    }
+
+    // ── R47: the bridge probes the persisted interpreter, not just the env ──
+
+    #[test]
+    fn test_node_pack_candidates_prefer_install_then_persisted_then_default() {
+        // The split-interpreter case: the process default LACKS the pack while
+        // the FastVideo install interpreter has it. The candidate list must try
+        // the install interpreter first.
+        let candidates = node_pack_interpreter_candidates(
+            Some("/fastvideo/venv/bin/python"),
+            Some("/managed/bin/python"),
+            "/usr/bin/python3",
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                "/fastvideo/venv/bin/python".to_string(),
+                "/managed/bin/python".to_string(),
+                "/usr/bin/python3".to_string(),
+            ]
+        );
+
+        // Duplicates collapse (the common case where all three agree).
+        assert_eq!(
+            node_pack_interpreter_candidates(Some("/p"), Some("/p"), "/p"),
+            vec!["/p".to_string()]
+        );
+        // Blank entries are skipped rather than probed as an empty program name.
+        assert_eq!(
+            node_pack_interpreter_candidates(None, Some("  "), "/usr/bin/python3"),
+            vec!["/usr/bin/python3".to_string()]
+        );
+
+        // The probe walks the list in order: only the persisted interpreter has
+        // the pack, so the bridge links THAT one instead of giving up.
+        let only_persisted_has_it = |python: &str| -> Option<String> {
+            (python == "/managed/bin/python").then(|| "/managed/lib/python3/comfyui".to_string())
+        };
+        let found = locate_node_pack_with(&candidates, only_persisted_has_it)
+            .expect("the persisted interpreter must satisfy the probe");
+        assert_eq!(
+            found,
+            (
+                "/managed/bin/python".to_string(),
+                "/managed/lib/python3/comfyui".to_string()
+            )
+        );
+
+        // Genuinely absent everywhere still resolves to None — and the bridge
+        // LOGS that rather than returning silently (see the `else` arm).
+        assert!(locate_node_pack_with(&candidates, |_| None).is_none());
+    }
+
+    // ── R24: FreeToken records its own venv, shared packages the env ────
+
+    #[test]
+    fn test_registry_location_records_freetoken_dedicated_venv() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let home_str = home.path().to_string_lossy().to_string();
+
+        // FreeToken never touches the managed env — its site is the dedicated
+        // venv. Recording the env made the registry claim a location holding no
+        // FreeToken, so dep-reuse/uninstall reasoned about the wrong place.
+        let ft = registry_location_for("freetoken", &home_str).expect("freetoken location");
+        assert_eq!(
+            ft,
+            crate::installers::components::freetoken::freetoken_install_location(home.path()),
+            "must go through the FreeToken module's single-source helper"
+        );
+        assert!(
+            ft.ends_with(".mlstack/venvs/freetoken"),
+            "FreeToken's location is its dedicated venv, got {ft}"
+        );
+
+        // Every other component keeps the shared answer (named/global env, or the
+        // pinned interpreter) — the gate is `id == "freetoken"` and nothing else.
+        assert_eq!(
+            registry_location_for("vllm", &home_str),
+            install_target_location(),
+            "shared packages must keep install_target_location()"
+        );
+        assert_eq!(
+            registry_location_for("pytorch", &home_str),
+            install_target_location()
+        );
+    }
+
+    // ── R09 wiring: the merge must not strip ~/.mlstack/bin from PATH ────
+
+    #[test]
+    fn test_sanitize_preserves_the_launcher_bin_dir_on_path() {
+        // The merge path normalizes `export PATH=` to a fixed value. The old
+        // value had no `$HOME/.mlstack/bin`, so every refresh of an existing env
+        // removed the launchers dir (`ft`, `vllm-serve`, `llama-serve`) and every
+        // managed command became "command not found" — while the GENERATOR
+        // emitted it. The merge and the generator must agree.
+        let (sanitized, changed) = sanitize_mlstack_env(
+            "export PATH=\"/usr/bin:$PATH\"\n",
+            &[],
+            "0",
+            "0",
+            "/opt/rocm",
+            "/usr/bin/python3",
+            "global",
+            "11.0.0",
+        );
+        assert!(changed, "the PATH line must be normalized");
+        assert!(
+            sanitized.contains("$HOME/.mlstack/bin"),
+            "the merge must not strip the managed launchers dir: {sanitized}"
+        );
+        assert!(
+            sanitized.contains("/opt/rocm/bin") && sanitized.contains("/opt/rocm/hip/bin"),
+            "the ROCm dirs must still be present: {sanitized}"
+        );
+
+        // The generated body carries the same dir behind its own dedup guard, so
+        // a merged file and a freshly generated one agree on the launcher path.
+        let generated = crate::bootstrap::env_setup::generate_env_file_content(
+            "0",
+            "/opt/rocm",
+            "7.2.0",
+            "latest",
+            "gfx1100",
+            "11.0.0",
+            "/usr/bin/python3",
+        );
+        assert!(
+            generated.contains("$HOME/.mlstack/bin"),
+            "the generator must emit the launchers dir too"
+        );
+    }
+
+    // ── R50/R09: merge defaults carry visible positions, ROCr the mask ──
+
+    #[test]
+    fn test_merge_defaults_mirror_the_r09_hip_layer_rule() {
+        // `ensure_mlstack_env`'s merge defaults take HIP/CUDA from
+        // `hip_visible_devices_for` (the single DeviceMask rule) while ROCR keeps
+        // the physical mask. Ordinal mask "1" (APU at 0, one dGPU at 1) must reach
+        // HIP as position "0"; a UUID mask must pass through verbatim.
+        assert_eq!(
+            hip_visible_devices_for("1"),
+            "0",
+            "a physical ordinal at the HIP layer filters out the only visible GPU"
+        );
+        assert_eq!(
+            hip_visible_devices_for("1,3"),
+            "0,1"
+        );
+        // Mixed masks are treated as ordinal: only ROCR may carry them.
+        assert_eq!(
+            hip_visible_devices_for("GPU-aaaa,1"),
+            "0,1"
+        );
+        let uuid_mask = "GPU-aaaa,GPU-bbbb";
+        assert_eq!(
+            hip_visible_devices_for(uuid_mask),
+            uuid_mask,
+            "UUID tokens are valid at every layer — byte-identical passthrough"
+        );
+
+        // And a merge refresh must not write the physical ordinal back into HIP:
+        // this is the shape the merge path feeds `sanitize_mlstack_env`.
+        let (sanitized, _) = sanitize_mlstack_env(
+            "export ROCR_VISIBLE_DEVICES=0\nexport HIP_VISIBLE_DEVICES=0\n\
+             export CUDA_VISIBLE_DEVICES=0\n",
+            &[],
+            "1",
+            "0",
+            "/opt/rocm",
+            "/usr/bin/python3",
+            "global",
+            "11.0.0",
+        );
+        assert!(sanitized.contains("export ROCR_VISIBLE_DEVICES=1"), "{sanitized}");
+        assert!(sanitized.contains("export HIP_VISIBLE_DEVICES=0"), "{sanitized}");
+        assert!(sanitized.contains("export CUDA_VISIBLE_DEVICES=0"), "{sanitized}");
+        assert!(
+            !sanitized.contains("export HIP_VISIBLE_DEVICES=1"),
+            "the refresh must not re-apply the physical ordinal at the HIP layer: {sanitized}"
+        );
+    }
+
+    // ── R40: the merge path keeps the managed MIGraphX overlay ───────────
+
+    /// A HOME with the patched MIGraphX core installed (the R40 precondition).
+    fn migraphx_core_home() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lib = dir.path().join(".mlstack/migraphx/lib/migraphx/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("libmigraphx.so.2015000"), b"").unwrap();
+        std::fs::create_dir_all(dir.path().join(".mlstack/migraphx/lib")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_merge_path_keeps_the_managed_migraphx_overlay_and_is_idempotent() {
+        // Mirrors the merge branch of `ensure_mlstack_env`: sanitize (which
+        // rewrites LD_LIBRARY_PATH and cannot preserve the overlay), then the
+        // managed merge, then the write-if-changed decision.
+        let home_dir = migraphx_core_home();
+        let home = home_dir.path().to_string_lossy().to_string();
+
+        // The body a previous run wrote WITHOUT the overlay.
+        let existing = "export ROCR_VISIBLE_DEVICES=0\nexport HIP_VISIBLE_DEVICES=0\n";
+        let (sanitized, _) = sanitize_mlstack_env(
+            existing,
+            &[],
+            "0",
+            "0",
+            "/opt/rocm",
+            "/usr/bin/python3",
+            "global",
+            "11.0.0",
+        );
+        let merged =
+            crate::bootstrap::env_setup::merge_managed_migraphx_overlay(&sanitized, &home);
+        assert!(
+            merged.starts_with(&sanitized),
+            "the existing body must be preserved, not replaced"
+        );
+        assert!(
+            merged.contains("libmigraphx.so.2015000"),
+            "the patched-core overlay must be present after a merge-only refresh: {merged}"
+        );
+        assert!(merged.contains("$HOME/.mlstack/migraphx/lib/migraphx/lib"));
+
+        // A second refresh is byte-identical: the block is not duplicated.
+        let (sanitized_again, _) = sanitize_mlstack_env(
+            &merged,
+            &[],
+            "0",
+            "0",
+            "/opt/rocm",
+            "/usr/bin/python3",
+            "global",
+            "11.0.0",
+        );
+        let merged_again =
+            crate::bootstrap::env_setup::merge_managed_migraphx_overlay(&sanitized_again, &home);
+        assert_eq!(
+            merged_again, merged,
+            "a second merge must be a byte-for-byte no-op"
+        );
+        assert_eq!(
+            merged_again.matches("libmigraphx.so.2015000").count(),
+            merged.matches("libmigraphx.so.2015000").count(),
+            "the overlay block must not accumulate"
+        );
+    }
+
+    #[test]
+    fn test_merge_path_without_a_patched_core_is_unchanged() {
+        // R40's no-regression half: with no patched core the merge is a no-op, so
+        // the merge path's output is exactly what sanitize produced before.
+        let home_dir = tempfile::tempdir().expect("tempdir");
+        let home = home_dir.path().to_string_lossy().to_string();
+        let existing = "export ROCR_VISIBLE_DEVICES=0\n";
+
+        let (sanitized, _) = sanitize_mlstack_env(
+            existing,
+            &[],
+            "0",
+            "0",
+            "/opt/rocm",
+            "/usr/bin/python3",
+            "global",
+            "11.0.0",
+        );
+        let merged =
+            crate::bootstrap::env_setup::merge_managed_migraphx_overlay(&sanitized, &home);
+        assert_eq!(
+            merged, sanitized,
+            "no patched core ⇒ the overlay merge must not grow or alter the body"
+        );
+        assert!(!merged.contains("libmigraphx.so"), "{merged}");
     }
 }

@@ -33,8 +33,9 @@ through guards keyed off `torch.version.hip` / `__HIP_PLATFORM_AMD__`.
   same ROCm wheel index the core pytorch installer uses.
 - **Source clone:** `~/.mlstack/freetoken` (fork, `feature/rocm`)
 - **Launcher:** `~/.mlstack/bin/ft` — execs the venv entry point with a
-  **sanitized `PYTHONPATH`** (the stack env prepends onnxruntime/RCCL shims that
-  must not shadow the venv's imports).
+  **partially sanitized `PYTHONPATH`**: it removes the onnxruntime entry (which
+  must not shadow the venv's imports) and deliberately KEEPS the RCCL overlay
+  entries, because TP>1 collectives need the repaired `librccl`.
 - **Registry:** `~/.mlstack/installed.json` records `freetoken` with
   `pip_packages: ["freetoken"]`.
 - **Detection:** import probe under the venv python (candidates:
@@ -77,8 +78,22 @@ curl http://127.0.0.1:1919/v1/chat/completions -H 'content-type: application/jso
   qwen35moe (Q4_K_M verified end-to-end on Ornith-1.5-35B-A3B) and gemma4.
 - NVIDIA extras (flashinfer fused norm/sampling, sgl-kernel FA3/FA4,
   trtllm-gen) are absent by design — Triton fallbacks cover every path.
-- Tensor-parallel serving via pynccl is not yet wired to RCCL (single-GPU
-  serving + expert offload is the supported mode).
+- **Tensor-parallel serving works (TP>1), with one GGUF carve-out.** pynccl
+  links `-lrccl` on HIP and its all_reduce is verified correct on a 2x gfx1100
+  pair (RX 7900 XTX + RX 7800 XT), both the direct and symmetric-memory buffer
+  paths; `ft serve` runs TP>1 through the stack launcher. Two conditions:
+  - The **stack's repaired RCCL overlay must be active**
+    (`~/.mlstack/components/rccl/active`, `MLSTACK_RCCL_OVERLAY_*` via the env
+    file). The stock system `librccl` is broken for cross-GPU collectives on
+    this host — even torch's own ProcessGroupNCCL aborts. `~/.mlstack/bin/ft`
+    therefore strips only the onnxruntime PYTHONPATH entry and deliberately keeps
+    the overlay vars.
+  - **GGUF expert banks remain TP=1-only** (a separate, narrower restriction).
+    K-quant blocks cannot be inner-dim sliced without requantization, so full
+    TP=2 GGUF serving needs a sharding story (dequant → intermediate split →
+    requant per rank, or expert-parallel with all-to-all). Dense weights +
+    attention TP work today; upstream's gemma4 GGUF loader carries the same
+    TP=1 restriction.
 
 ## Maintenance notes
 

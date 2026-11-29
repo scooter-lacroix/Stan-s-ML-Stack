@@ -73,19 +73,31 @@ pub fn runtime_device_mask(dgpus: &[AmdGpu]) -> anyhow::Result<String>
   ordinal — emit **runtime ordinals**: the compact 0-based position of each dGPU
   among GPU-type agents as the *runtime* enumerates them (CPU agents not
   numbered, iGPU GPU-agent counted). Derived by matching dgpus against a fresh
-  rocminfo agent scan in order.
+  rocminfo agent scan in order. **This tier is NOT topology-safe and must not be
+  documented as such:** an ordinal names a *position in today's enumeration*, not
+  a device, so enabling the iGPU re-points ordinal 0 at the iGPU the moment the
+  APU agent is enumerated first. The mask stays correct only until the next
+  refresh; after any device insertion/removal the env MUST be regenerated before
+  the mask is trusted (see the runbook in T7).
 - **Neither → `Err` (no compacted tier).** A card with neither identity
   (pre-RDNA2 without rocminfo) fails LOUD instead of silently emitting compacted
   `0..n` — probed on ROCm 7.2.4, compacted ordinals ARE the iGPU-unsafe token
   space, and a silent downgrade would reintroduce the bug at the exact moment a
   dGPU is pinned. Masks are UNIFORM, never mixed: `ROCR=GPU-<uuid>,1` resolves
   both devices, but HIP/torch resolve ONLY the UUID token (layer skew).
-- **Stale after topology change** (e.g. pinned dGPU): runtime filters resolve
-  fewer/zero devices — one valid + one stale UUID leaves the survivor alone
-  visible (correctly identified; the pinned card's workloads fail on their own
-  node); all-stale resolves to zero devices. ML workloads fail loud/clean;
-  **iGPU can never appear** (its UUID is not in the mask; ordinals are
-  re-derived at next refresh, not baked).
+- **Stale after topology change** (e.g. pinned dGPU): a stale mask resolves
+  fewer/zero devices and workloads fail loud — but do NOT read that as "the
+  survivors stay visible". ROCr stops at the first UNRESOLVABLE token in the
+  list rather than skipping it, so a mask of `GPU-<live-uuid>,GPU-<dead-uuid>`
+  hides the *live* card too: one stale token costs ALL survivors, not just
+  itself. `GPU-<dead-uuid>,GPU-<live-uuid>` (stale first) hides everything from
+  the first token onward. Consequence: after any device removal the mask MUST be
+  refreshed before it is trusted, and both orderings must be tested (stale-first
+  and stale-last) because they are separate code paths in the resolver, not
+  variations of one. ML workloads fail loud/clean and **the iGPU can never
+  appear** (its UUID is not in the mask; ordinals are re-derived at next refresh,
+  never baked) — that guarantee is what the UUID tier buys, and it is the only
+  guarantee it buys.
 - **Refresh surface:** any `rusty-stack` run that already writes the env
   (install/repair/verify-env paths) re-derives the mask from live topology. No
   new daemon, no cron.
@@ -128,7 +140,17 @@ stays `0` (post-filter visible set).
   `torch.cuda.device_count()==2`, names = [XTX, XT], iGPU absent under
   simulated APU-first ordinal space (unit-level), stale-UUID fail-closed.
 - **T7 operator runbook:** enable-iGPU checklist (re-run refresh → verify mask
-  shape), rollback note (env.bak timestamps already in place).
+  shape), rollback note (env.bak timestamps already in place). Two hard rules:
+  1. **Refresh after every topology change.** Adding the iGPU, pinning a dGPU to
+     vfio, or re-ordering cards invalidates the mask (ordinals immediately;
+     UUID masks stop resolving the removed card). Run the env refresh BEFORE
+     starting any ML workload — a committed mask is a snapshot, not a durable
+     identity. There is no topology-safe persisted form: ordinals are positional
+     and UUID masks go stale on removal.
+  2. **Verify both UUID orders.** Probe `ROCR_VISIBLE_DEVICES=GPU-<dead>,GPU-<live>`
+     AND `GPU-<live>,GPU-<dead>`. ROCr halts at the first unresolvable token, so
+     the stale-first order is the case that can hide an otherwise healthy card;
+     do not assume either order leaves survivors visible.
 
 ## 6. Explicitly out of scope
 - vfio/passthrough scripts themselves (user-owned tooling).

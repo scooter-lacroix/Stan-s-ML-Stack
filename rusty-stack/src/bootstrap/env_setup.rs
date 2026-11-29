@@ -576,6 +576,125 @@ pub fn create_env_file(
     EnvFileResult::success(env_path)
 }
 
+// ===========================================================================
+// Device-filter mask — physical ROCr tokens vs. what the HIP layer may see
+// ===========================================================================
+
+/// A device filter as it must appear at the ROCr layer, plus what (if anything)
+/// belongs at the HIP/CUDA layer underneath it.
+///
+/// The two layers do NOT take the same token space. `ROCR_VISIBLE_DEVICES` is
+/// the physical filter — it names real ROCr ordinals (or GPU-<uuid> tokens) and
+/// RENUMBERS whatever survives. `HIP_VISIBLE_DEVICES` filters WITHIN that
+/// already-ROCr-filtered, renumbered set.
+///
+/// So in ordinal mode the mask cannot be copied to both layers. Host with the
+/// iGPU at ROCr ordinal 0 and a single UUID-less dGPU at ordinal 1: the detected
+/// mask is "1". ROCR_VISIBLE_DEVICES=1 correctly exposes the dGPU — which then
+/// occupies HIP position 0 — and HIP_VISIBLE_DEVICES=1 then asks HIP for a
+/// position 1 that does not exist, filtering out the only GPU.
+/// PYTORCH_ROCM_DEVICE=0 does not undo that.
+///
+/// The fix is NOT to leave HIP unset (a user's stale HIP mask would then survive
+/// and still filter the wrong set), and NOT to copy the ordinal mask. HIP/CUDA
+/// carry VISIBLE POSITIONS — `0,1,…,n-1` over the surviving set. That is a
+/// faithful, always-correct filter: after ROCr renumbers, the surviving GPUs
+/// occupy exactly those positions, so the HIP layer keeps the same devices
+/// visible that ROCr selected, in the same order.
+///
+/// In UUID mode the same tokens are valid at EVERY layer (GPU-<uuid> is a device
+/// identity, not a position), so HIP/CUDA alias ROCR verbatim — that output must
+/// stay byte-identical to what it was before this type existed.
+enum DeviceMask<'a> {
+    /// Physical ROCr ordinals. Only ROCR may carry these verbatim; HIP/CUDA get
+    /// the derived visible positions instead (see \`hip_value\`).
+    Ordinal(&'a str),
+    /// GPU-<uuid> identity tokens — valid verbatim at every layer.
+    Uuid(&'a str),
+}
+
+impl<'a> DeviceMask<'a> {
+    /// Classify a detected mask: pure UUID tokens make it a UUID mask, which
+    /// HIP/CUDA can mirror verbatim; anything else (an ordinal, or a MIXED
+    /// mask like "GPU-<uuid>,1") is treated as ordinal. A mixed mask is NOT
+    /// uniform — ROCr resolves the UUID as identity and the ordinal as
+    /// physical, while HIP would read that same ordinal as a position — so
+    /// only ROCR may carry it.
+    fn detect(mask: &'a str) -> Self {
+        let mut any = false;
+        for token in mask.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            if !is_gpu_uuid_token(token) {
+                return Self::Ordinal(mask);
+            }
+            any = true;
+        }
+        if any {
+            Self::Uuid(mask)
+        } else {
+            Self::Ordinal(mask)
+        }
+    }
+
+    /// The value for ROCR_VISIBLE_DEVICES — the physical layer, in both modes.
+    fn rocr_value(&self) -> &'a str {
+        match self {
+            Self::Ordinal(mask) | Self::Uuid(mask) => mask,
+        }
+    }
+
+    /// The value that belongs at the HIP/CUDA layer — visible positions in
+    /// ordinal mode, the identical identity tokens in UUID mode.
+    fn hip_value(&self) -> String {
+        match self {
+            Self::Ordinal(mask) => {
+                // ROCr renumbers the survivors to 0..n-1, so HIP position i IS the
+                // i-th surviving GPU. Emitting the positions (not the physical
+                // ordinals) keeps the same devices visible instead of filtering
+                // out the only GPU on a mask like "1".
+                let count = mask.split(',').filter(|t| !t.trim().is_empty()).count();
+                (0..count)
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
+            Self::Uuid(mask) => mask.to_string(),
+        }
+    }
+
+    /// Comment tail for the GPU-selection header of the generated env. The
+    /// multi-line tail continues the header's `#` block, so each physical line
+    /// keeps its own `#` prefix.
+    fn hip_mask_comment(&self) -> String {
+        match self {
+            Self::Ordinal(_) => "HIP/CUDA carry VISIBLE POSITIONS (0,1,… over the\n\
+                # ROCr-filtered set), never the physical ordinals: HIP_VISIBLE_DEVICES\n\
+                # filters within the already-renumbered set, so a physical mask here\n\
+                # can filter out every device.".to_string(),
+            Self::Uuid(_) => "the same UUIDs are valid at every layer, so HIP/CUDA\n\
+                # alias ROCR verbatim.".to_string(),
+        }
+    }
+
+    /// The HIP/CUDA `export` lines for the bash env body.
+    fn bash_layer_export(&self) -> String {
+        let v = self.hip_value();
+        format!("export HIP_VISIBLE_DEVICES={v}\nexport CUDA_VISIBLE_DEVICES={v}\n")
+    }
+
+    /// The HIP/CUDA `set -gx` lines for the fish mirror.
+    fn fish_layer_export(&self) -> String {
+        let v = self.hip_value();
+        format!("set -gx HIP_VISIBLE_DEVICES {v}\nset -gx CUDA_VISIBLE_DEVICES {v}\n")
+    }
+}
+
+/// Is `token` a GPU-<uuid> identity token rather than a bare ROCr ordinal?
+fn is_gpu_uuid_token(token: &str) -> bool {
+    token
+        .strip_prefix("GPU-")
+        .is_some_and(|uuid| !uuid.is_empty() && uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+}
+
 /// Generate the environment file content.
 ///
 /// This produces a shell-sourceable file with all required environment
@@ -602,6 +721,10 @@ pub fn generate_env_file_content(
     // Patched MIGraphX core overlay (library-level compile-hang fix, opt-in via
     // MLSTACK_MIGRAPHX_CORE_FIX) — emitted only when the fixed core is present.
     let migx_block = migraphx_fixed_core_bash_block(&home);
+    // R09: the detected mask is a PHYSICAL ROCr filter. Only a pure UUID mask may
+    // be aliased down to the HIP/CUDA layer — see `DeviceMask` for why an ordinal
+    // mask there can filter out every GPU.
+    let mask = DeviceMask::detect(hip_visible_devices);
 
     format!(
         r#"# ML Stack Environment File
@@ -611,13 +734,12 @@ pub fn generate_env_file_content(
 # GPU Selection — device filter is MANAGED (unconditional). It must reflect the
 # detected discrete GPUs on every source so a stale override can never re-expose
 # an integrated GPU (the iGPU segfault). ROCR_VISIBLE_DEVICES is the authoritative
-# ROCr (HSA) runtime filter; HIP/CUDA alias it for the HIP + CUDA-compat layers.
+# ROCr (HSA) runtime filter; {hip_mask_comment}
 # Discrete GPUs only (iGPUs filtered) — enumeration-immune GPU-<uuid> tokens
 # (sysfs unique_id). After ANY topology change (iGPU enable, dGPU vfio pin):
 #   cargo test --lib live_refresh_mlstack_env -- --ignored --nocapture
-export ROCR_VISIBLE_DEVICES={hip_visible_devices}
-export HIP_VISIBLE_DEVICES={hip_visible_devices}
-export CUDA_VISIBLE_DEVICES={hip_visible_devices}
+export ROCR_VISIBLE_DEVICES={rocr_visible_devices}
+{hip_layer_export}
 # Post-filter PRIMARY device is always visible-slot 0 (the mask orders the
 # dGPUs); never the raw mask.
 export PYTORCH_ROCM_DEVICE=0
@@ -643,6 +765,12 @@ export AMDGPU_ASIC_ID_TABLE_PATHS=/usr/share/libdrm
 # re-sourcing the env never grows PATH/LD_LIBRARY_PATH (the old un-guarded
 # `:$PATH` form accumulated a duplicate entry per source).
 case ":${{PATH:-}}:" in *:"{rocm_path}/bin":*) ;; *) export PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games:{rocm_path}/bin:{rocm_path}/hip/bin:${{PATH:-}}";; esac
+# R04: ~/.mlstack/bin holds the component-managed launchers (ft, vllm-serve,
+# llama-serve). Prepended on EVERY source, guarded against duplicates, and kept
+# OUTSIDE the ROCm-bin case above — that guard skips its whole line on a host
+# which already has {rocm_path}/bin, which silently dropped the launchers from
+# PATH and made every managed command "command not found".
+case ":${{PATH:-}}:" in *:"$HOME/.mlstack/bin":*) ;; *) export PATH="$HOME/.mlstack/bin:${{PATH:-}}";; esac
 case ":${{LD_LIBRARY_PATH:-}}:" in *:"{rocm_path}/lib":*) ;; *) export LD_LIBRARY_PATH="$HOME/.mlstack/libmpi-compat:$HOME/.mlstack/libmpi-compat-user-$(id -u):{rocm_path}/lib:{rocm_path}/hip/lib:{rocm_path}/opencl/lib:${{LD_LIBRARY_PATH:-}}";; esac
 {rccl_block}
 {migx_block}
@@ -711,7 +839,6 @@ if ! echo "${{PYTHONPATH:-}}" | grep -q "{home}/onnxruntime_build/onnxruntime/bu
 fi
 "#,
         date = chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-        hip_visible_devices = hip_visible_devices,
         rocm_path = rocm_path,
         rocm_version = rocm_version,
         rocm_channel = rocm_channel,
@@ -719,6 +846,9 @@ fi
         hsa_override_gfx_version = hsa_override_gfx_version,
         home = home,
         python_bin = python_bin,
+        rocr_visible_devices = mask.rocr_value(),
+        hip_mask_comment = mask.hip_mask_comment(),
+        hip_layer_export = mask.bash_layer_export(),
         rccl_block = rccl_block,
         migx_block = migx_block,
     )
@@ -747,6 +877,9 @@ pub fn generate_fish_env_file_content(
     let rccl_block = rccl_overlay_fish_block(&home);
     // Patched MIGraphX core overlay — emitted only when the fixed core is present.
     let migx_block = migraphx_fixed_core_fish_block(&home);
+    // R09: same rule as the bash generator — a physical ordinal mask may only be
+    // emitted at the ROCr layer. See `DeviceMask`.
+    let mask = DeviceMask::detect(hip_visible_devices);
 
     format!(
         r##"# ML Stack Environment File — Fish Shell Native
@@ -757,13 +890,12 @@ pub fn generate_fish_env_file_content(
 
 # --- GPU Selection — device filter is MANAGED (unconditional) so a stale
 # override can never re-expose an integrated GPU. ROCR_VISIBLE_DEVICES is the
-# authoritative ROCr (HSA) filter. ---
+# authoritative ROCr (HSA) filter; {hip_mask_comment}
 # Discrete GPUs only (iGPUs filtered) — enumeration-immune GPU-<uuid> tokens
 # (sysfs unique_id). After ANY topology change (iGPU enable, dGPU vfio pin):
 #   cargo test --lib live_refresh_mlstack_env -- --ignored --nocapture
-set -gx ROCR_VISIBLE_DEVICES {hip_visible_devices}
-set -gx HIP_VISIBLE_DEVICES {hip_visible_devices}
-set -gx CUDA_VISIBLE_DEVICES {hip_visible_devices}
+set -gx ROCR_VISIBLE_DEVICES {rocr_visible_devices}
+{hip_layer_export}
 # Post-filter PRIMARY device is always visible-slot 0 (the mask orders the
 # dGPUs); never the raw mask.
 set -gx PYTORCH_ROCM_DEVICE 0
@@ -786,6 +918,12 @@ set -gx AMDGPU_ASIC_ID_TABLE_PATHS /usr/share/libdrm
 # Idempotent: prepend the ROCm bin/lib blocks only if not already on the var, so
 # re-sourcing never grows PATH/LD_LIBRARY_PATH (no per-source duplicate buildup).
 contains -- {rocm_path}/bin $PATH; or set -gx PATH /usr/local/bin /usr/bin /bin /usr/local/games /usr/games {rocm_path}/bin {rocm_path}/hip/bin $PATH
+# R04: ~/.mlstack/bin holds the component-managed launchers (ft, vllm-serve,
+# llama-serve). A fish session fed only by this conf.d mirror did not get the
+# dir on PATH — bash did, via the ROCm bin case — so every managed launcher was
+# "command not found" in fish alone. Guarded with `contains`, like the ROCm
+# entries, so re-sourcing never duplicates it.
+contains -- $HOME/.mlstack/bin $PATH; or set -gx PATH $HOME/.mlstack/bin $PATH
 contains -- {rocm_path}/lib $LD_LIBRARY_PATH; or set -gx LD_LIBRARY_PATH $HOME/.mlstack/libmpi-compat $HOME/.mlstack/libmpi-compat-user-(id -u) {rocm_path}/lib {rocm_path}/hip/lib {rocm_path}/opencl/lib $LD_LIBRARY_PATH
 {rccl_block}
 {migx_block}
@@ -848,7 +986,9 @@ if not string match -q '*{onnx_path}*' "$PYTHONPATH"
 end
 "##,
         date = chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-        hip_visible_devices = hip_visible_devices,
+        rocr_visible_devices = mask.rocr_value(),
+        hip_mask_comment = mask.hip_mask_comment(),
+        hip_layer_export = mask.fish_layer_export(),
         rocm_path = rocm_path,
         rocm_version = rocm_version,
         rocm_channel = rocm_channel,
@@ -995,7 +1135,7 @@ fn migraphx_fixed_core_lib_dir(home: &str) -> String {
 /// prepending the fixed-core `lib/migraphx/lib` dir makes the patched library
 /// win without modifying `/opt/rocm`. Guarded (idempotent): re-sourcing the env
 /// never accumulates a duplicate entry.
-fn migraphx_fixed_core_bash_block(home: &str) -> String {
+pub fn migraphx_fixed_core_bash_block(home: &str) -> String {
     let lib = migraphx_fixed_core_lib_dir(home);
     let so = format!("{lib}/libmigraphx.so.2015000");
     if !std::path::Path::new(&so).exists() {
@@ -1008,7 +1148,20 @@ fn migraphx_fixed_core_bash_block(home: &str) -> String {
 # RUNPATH-after-LD_LIBRARY_PATH precedence rule; /opt/rocm is untouched.
 # Paths are $HOME-relative (resolved at source-time; never a literal home).
 if [ -r "$HOME/.mlstack/migraphx/lib/migraphx/lib/libmigraphx.so.2015000" ]; then
-  case ":${LD_LIBRARY_PATH:-}:" in *:"$HOME/.mlstack/migraphx/lib/migraphx/lib":*) ;; *) export LD_LIBRARY_PATH="$HOME/.mlstack/migraphx/lib/migraphx/lib:$HOME/.mlstack/migraphx/lib:${LD_LIBRARY_PATH:-}";; esac
+  # R05: ORDERING is the whole point of this overlay, so "is the entry present"
+  # is the wrong question — an entry already in LD_LIBRARY_PATH but sitting AFTER
+  # the distro MIGraphX dir loses the loader race exactly as if it were absent.
+  # Strip every existing occurrence of BOTH managed entries, then re-prepend them
+  # in the required order (per-migraphx SONAMEs first, bare lib second). Result:
+  # the managed dir is always at position 0 and re-sourcing is byte-identical.
+  _mlstack_migx_rest=$(set -f; IFS=:; _mlstack_acc=""; for _mlstack_p in ${LD_LIBRARY_PATH:-}; do
+    case "$_mlstack_p" in
+      ""|"$HOME/.mlstack/migraphx/lib/migraphx/lib"|"$HOME/.mlstack/migraphx/lib") continue ;;
+    esac
+    _mlstack_acc="${_mlstack_acc:+$_mlstack_acc:}$_mlstack_p"
+  done; printf '%s' "$_mlstack_acc")
+  export LD_LIBRARY_PATH="$HOME/.mlstack/migraphx/lib/migraphx/lib:$HOME/.mlstack/migraphx/lib${_mlstack_migx_rest:+:$_mlstack_migx_rest}"
+  unset _mlstack_migx_rest
 fi
 "#
     .to_string()
@@ -1028,10 +1181,77 @@ fn migraphx_fixed_core_fish_block(home: &str) -> String {
 # the persistent-env generator; prepended to LD_LIBRARY_PATH; idempotent.
 # Paths are $HOME-relative (resolved at source-time; never a literal home). ---
 if test -r $HOME/.mlstack/migraphx/lib/migraphx/lib/libmigraphx.so.2015000
-    contains -- $HOME/.mlstack/migraphx/lib/migraphx/lib $LD_LIBRARY_PATH; or set -gx LD_LIBRARY_PATH $HOME/.mlstack/migraphx/lib/migraphx/lib $HOME/.mlstack/migraphx/lib $LD_LIBRARY_PATH
+    # R05: `contains` only answers "is it present", not "is it FIRST" — an entry
+    # sitting after the distro MIGraphX dir loses the loader race just like a
+    # missing one. Filter both managed entries out of LD_LIBRARY_PATH, then
+    # re-prepend them in the required order so the managed dir is always at
+    # position 0 and re-sourcing is byte-identical.
+    set -l _mlstack_migx $HOME/.mlstack/migraphx/lib/migraphx/lib $HOME/.mlstack/migraphx/lib
+    set -l _mlstack_rest
+    for _mlstack_p in $LD_LIBRARY_PATH
+        if not contains -- $_mlstack_p $_mlstack_migx
+            set -a _mlstack_rest $_mlstack_p
+        end
+    end
+    set -gx LD_LIBRARY_PATH $_mlstack_migx $_mlstack_rest
 end
 "#
     .to_string()
+}
+
+// ===========================================================================
+// Env-body comparison + managed MIGraphX overlay merge (helper mechanism)
+// ===========================================================================
+
+/// Do two generated env bodies carry the same SETTINGS, ignoring the
+/// generated `# Date:` line?
+///
+/// The env generators interpolate a per-second `{date}` stamp, so a caller
+/// comparing with `!=` rewrites the file on every no-change refresh. Comparing
+/// settings-only turns that into a true no-op write. Any other difference —
+/// device mask, arch, paths, block presence — still compares unequal.
+///
+/// The two date lines (one per body) are each dropped before a byte comparison,
+/// so this is exact: it never reports "equivalent" for bodies that differ in
+/// any non-timestamp byte.
+pub fn env_content_equivalent(a: &str, b: &str) -> bool {
+    let drop_date_line = |body: &str| {
+        body.lines()
+            .filter(|l| !l.trim_start().starts_with("# Date:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    drop_date_line(a) == drop_date_line(b)
+}
+
+/// Append the managed patched-MIGraphX-core LD_LIBRARY_PATH overlay to an
+/// existing env body, idempotently.
+///
+/// Returns the body unchanged when no patched core is installed for `home`
+/// (`migraphx_fixed_core_bash_block` is empty). Otherwise appends the block if
+/// its SONAME-gated `if [ -r ...` marker is not already present, so repeated
+/// merges stay idempotent (the block itself is also re-source idempotent).
+///
+/// The block is appended rather than merged inline because the caller owns the
+/// file's line structure; the block is self-contained (comment header, guard,
+/// export) and appends cleanly after any existing body.
+pub fn merge_managed_migraphx_overlay(contents: &str, home: &str) -> String {
+    let block = migraphx_fixed_core_bash_block(home);
+    if block.is_empty() {
+        // No patched core installed — nothing to merge; do not grow the file.
+        return contents.to_string();
+    }
+    // The block is always emitted with this guard line when non-empty; it is a
+    // stable marker for "this block is already in the body".
+    if contents.contains("\"$HOME/.mlstack/migraphx/lib/migraphx/lib/libmigraphx.so.2015000\"") {
+        return contents.to_string();
+    }
+    let mut out = contents.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&block);
+    out
 }
 
 // ===========================================================================
@@ -1678,18 +1898,18 @@ mod tests {
 
     #[test]
     fn test_rccl_overlay_block_is_centralized_and_idempotent() {
-        // No active RCCL overlay → generator emits nothing for it.
-        let tmp = std::env::temp_dir();
-        let home_no_rccl = tmp.join("rusty_rccl_no_active_test");
-        let _ = std::fs::remove_dir_all(&home_no_rccl);
-        assert_eq!(rccl_overlay_bash_block(&home_no_rccl.to_string_lossy()), "");
-        assert_eq!(rccl_overlay_fish_block(&home_no_rccl.to_string_lossy()), "");
+        // R08: fixtures live under a private tempfile::tempdir() — the old shared
+        // /tmp roots (rusty_rccl_*_test) let two concurrent test processes delete
+        // each other's fixture between creation and assertion.
+        let home_no_rccl = tempfile::tempdir().expect("Failed to create temp dir");
+        assert_eq!(rccl_overlay_bash_block(&home_no_rccl.path().to_string_lossy()), "");
+        assert_eq!(rccl_overlay_fish_block(&home_no_rccl.path().to_string_lossy()), "");
 
         // Active RCCL overlay → generator emits a guarded, idempotent block that
         // follows the `active` symlink (no component-written env file).
-        let home = tmp.join("rusty_rccl_active_test");
+        let home_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let home = home_dir.path().to_path_buf();
         let active = home.join(".mlstack/components/rccl/active");
-        let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(active.join("python")).unwrap();
         std::fs::create_dir_all(active.join("lib")).unwrap();
         std::fs::write(active.join("lib/librccl.so.1.0"), b"").unwrap();
@@ -1723,33 +1943,30 @@ mod tests {
             "invalid SHA must be omitted, not spliced: {bash_bad}"
         );
         assert!(bash_bad.contains("omitted"));
-
-        let _ = std::fs::remove_dir_all(&home);
-        let _ = std::fs::remove_dir_all(&home_no_rccl);
     }
 
     #[test]
     fn test_migraphx_fixed_core_overlay_block_is_centralized_and_idempotent() {
-        // No patched MIGraphX core → generator emits nothing for it.
-        let tmp = std::env::temp_dir();
-        let home_no_core = tmp.join("rusty_migx_no_core_test");
-        let _ = std::fs::remove_dir_all(&home_no_core);
+        // R08: fixtures live under a private tempfile::tempdir() — the old shared
+        // /tmp roots (rusty_migx_*_test) let two concurrent test processes delete
+        // each other's library between fixture creation and assertion.
+        let home_no_core = tempfile::tempdir().expect("Failed to create temp dir");
         assert_eq!(
-            migraphx_fixed_core_bash_block(&home_no_core.to_string_lossy()),
+            migraphx_fixed_core_bash_block(&home_no_core.path().to_string_lossy()),
             ""
         );
         assert_eq!(
-            migraphx_fixed_core_fish_block(&home_no_core.to_string_lossy()),
+            migraphx_fixed_core_fish_block(&home_no_core.path().to_string_lossy()),
             ""
         );
 
         // Patched core present → both blocks emit an idempotent LD_LIBRARY_PATH
         // prepend gated on the SONAME-matching lib file, at the `lib/migraphx/lib`
         // subpath the ORT provider's RUNPATH resolves (not the bare `lib`).
-        let home = tmp.join("rusty_migx_core_test");
+        let home_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let home = home_dir.path().to_path_buf();
         let lib = home.join(".mlstack/migraphx/lib/migraphx/lib");
         let lib_c = home.join(".mlstack/migraphx/lib");
-        let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&lib).unwrap();
         std::fs::write(lib.join("libmigraphx.so.2015000"), b"").unwrap();
         // Secondary entry: the bare `lib` holds libmigraphx_c.so.3 (the other
@@ -1759,14 +1976,19 @@ mod tests {
 
         let bash = migraphx_fixed_core_bash_block(&home.to_string_lossy());
         assert!(bash.contains("libmigraphx.so.2015000"));
-        // Idempotent: guard against duplicate accumulation on re-source.
-        assert!(bash.contains("case \":${LD_LIBRARY_PATH:-}:\""));
+        // R05: present-but-misordered is as broken as absent, so the block no
+        // longer keys off a presence `case` guard — it filters BOTH managed
+        // entries out and re-prepends them in order.
+        assert!(bash.contains("${LD_LIBRARY_PATH:-}"));
+        assert!(bash.contains("_mlstack_migx_rest"));
         // Must prepend the RUNPATH-mirror subpath (patched lib wins via
         // RUNPATH-after-LD_LIBRARY_PATH rule), with the bare lib dir second.
         // Paths are $HOME-relative at source-time — never the literal `home`
         // (a home with spaces/glob metacharacters must not break sourcing).
         assert!(bash.contains("$HOME/.mlstack/migraphx/lib/migraphx/lib"));
-        assert!(bash.contains("$HOME/.mlstack/migraphx/lib:"));
+        // The bare managed lib dir is the SECOND entry, appended right after the
+        // RUNPATH-mirror subpath in the same re-prepend.
+        assert!(bash.contains("\n  _mlstack_migx_rest=$(set -f; IFS=:;"));
         assert!(!bash.contains(&lib.to_string_lossy().as_ref().to_string()));
         assert!(!bash.contains(&lib_c.to_string_lossy().as_ref().to_string()));
 
@@ -1776,9 +1998,561 @@ mod tests {
         assert!(fish.contains("$HOME/.mlstack/migraphx/lib/migraphx/lib"));
         assert!(fish.contains("$HOME/.mlstack/migraphx/lib"));
         assert!(!fish.contains(&lib.to_string_lossy().as_ref().to_string()));
+    }
 
-        let _ = std::fs::remove_dir_all(&home);
-        let _ = std::fs::remove_dir_all(&home_no_core);
+    // --- R05: MIGraphX overlay ordering (real shells + real fixtures) ---
+
+    /// Run \`script\` in \`shell\` with \`home\` as \`$HOME\` and a clean
+    /// \`LD_LIBRARY_PATH\`, returning its stdout with terminal control
+    /// sequences removed.
+    ///
+    /// The MIGraphX blocks are shell SOURCE TEXT, so the only honest assertion
+    /// is to source them for real. bash is a hard dependency of this crate (the
+    /// bootstrap and installer paths shell out to it unconditionally), so a
+    /// missing bash is a failure. fish is optional — see [\`run_fish\`].
+    ///
+    /// The escapes matter: fish emits ANSI/OSC sequences ahead of its first
+    /// output line (observed: \`ESC[0m ESC]111 BEL ESC[49m\`), which would
+    /// otherwise glue themselves to the first tagged value we parse.
+    fn run_bash(script: &str, home: &std::path::Path) -> String {
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(script)
+            .env("HOME", home)
+            .env_remove("LD_LIBRARY_PATH")
+            .output()
+            .expect("bash must be runnable: this crate shells out to it everywhere");
+        assert!(
+            out.status.success(),
+            "bash failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        clean_terminal_escapes(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// Same as [\`run_bash\`] but for fish. Returns \`None\` when fish is not
+    /// installed, so the test suite stays host-independent.
+    fn run_fish(script: &str, home: &std::path::Path) -> Option<String> {
+        let out = match std::process::Command::new("fish")
+            .arg("-c")
+            .arg(script)
+            .env("HOME", home)
+            .env_remove("LD_LIBRARY_PATH")
+            .output()
+        {
+            Ok(o) => o,
+            Err(_) => return None,
+        };
+        assert!(
+            out.status.success(),
+            "fish failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(clean_terminal_escapes(&String::from_utf8_lossy(&out.stdout)))
+    }
+
+    /// Strip ANSI CSI (\`ESC [ … final\`) and OSC (\`ESC ] … BEL|ESC \\\`) sequences,
+    /// then trim. Fish's startup emits both ahead of the first real line.
+    fn clean_terminal_escapes(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\u{1b}' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                // CSI: parameters/intermediates then a final byte in @..~
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: terminated by BEL or ST (ESC \)
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                        if c == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.trim().to_string()
+    }
+
+    /// Pull the value following \`tag\` out of shell output (the value runs to
+    /// end of line).
+    fn tagged_value(output: &str, tag: &str) -> String {
+        output
+            .lines()
+            .find_map(|l| l.split_once(tag).map(|(_, v)| v.trim().to_string()))
+            .unwrap_or_else(|| panic!("missing {tag} in output: {output}"))
+    }
+
+    /// Build a fixture home with a patched MIGraphX core (both SONAMEs) and
+    /// return that home's tempdir.
+    fn migraphx_core_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let lib = dir.path().join(".mlstack/migraphx/lib/migraphx/lib");
+        let lib_c = dir.path().join(".mlstack/migraphx/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&lib_c).unwrap();
+        std::fs::write(lib.join("libmigraphx.so.2015000"), b"").unwrap();
+        std::fs::write(lib_c.join("libmigraphx_c.so.3"), b"").unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_migraphx_bash_block_reorders_existing_managed_entries() {
+        let home_dir = migraphx_core_fixture();
+        let home = home_dir.path();
+        let block = migraphx_fixed_core_bash_block(&home.to_string_lossy());
+        assert!(!block.is_empty(), "fixture must produce a block");
+        let block_path = home.join("overlay.sh");
+        std::fs::write(&block_path, &block).unwrap();
+
+        // R05: the managed bare lib dir is ALREADY on LD_LIBRARY_PATH but sits
+        // AFTER the distro MIGraphX dir. The old presence-only \`case\` guard saw
+        // "already present", skipped, and the loader resolved the DISTRO
+        // libmigraphx — reintroducing the compile hang the overlay exists to fix.
+        let script = format!(
+            "LD_LIBRARY_PATH='/opt/rocm/lib:/opt/rocm/lib/migraphx/lib:{h}/.mlstack/migraphx/lib'\n\
+             export LD_LIBRARY_PATH\n\
+             . '{b}'\n\
+             printf 'ONCE=%s\\n' \"$LD_LIBRARY_PATH\"\n\
+             . '{b}'\n\
+             printf 'TWICE=%s\\n' \"$LD_LIBRARY_PATH\"\n",
+            h = home.to_string_lossy(),
+            b = block_path.to_string_lossy()
+        );
+        let out = run_bash(&script, home);
+        let once = tagged_value(&out, "ONCE=");
+        let twice = tagged_value(&out, "TWICE=");
+        let entries: Vec<&str> = once.split(':').collect();
+
+        let managed_primary = format!(
+            "{}/.mlstack/migraphx/lib/migraphx/lib",
+            home.to_string_lossy()
+        );
+        let managed_secondary = format!("{}/.mlstack/migraphx/lib", home.to_string_lossy());
+        assert_eq!(
+            entries.first().copied(),
+            Some(managed_primary.as_str()),
+            "the patched core must be at position 0, got: {once}"
+        );
+        assert_eq!(
+            entries.get(1).copied(),
+            Some(managed_secondary.as_str()),
+            "the bare managed lib is second, got: {once}"
+        );
+        // No duplicates, and the distro entries survive in their original order.
+        assert_eq!(
+            entries.iter().filter(|e| **e == managed_secondary).count(),
+            1,
+            "managed entry must not accumulate: {once}"
+        );
+        assert_eq!(
+            entries.iter().filter(|e| **e == managed_primary).count(),
+            1,
+            "managed entry must not accumulate: {once}"
+        );
+        assert_eq!(
+            &entries[2..],
+            ["/opt/rocm/lib", "/opt/rocm/lib/migraphx/lib"],
+            "non-managed entries are preserved in order: {once}"
+        );
+        // Idempotent: sourcing twice is byte-identical.
+        assert_eq!(once, twice, "re-sourcing the block must be byte-identical");
+
+        // The absent case still prepends (no regression on a clean shell).
+        let script_clean = format!(
+            "LD_LIBRARY_PATH='/opt/rocm/lib'\nexport LD_LIBRARY_PATH\n\
+             . '{b}'\nprintf 'ONCE=%s\\n' \"$LD_LIBRARY_PATH\"\n",
+            b = block_path.to_string_lossy()
+        );
+        let out_clean = run_bash(&script_clean, home);
+        assert_eq!(
+            tagged_value(&out_clean, "ONCE="),
+            format!("{managed_primary}:{managed_secondary}:/opt/rocm/lib"),
+            "a clean LD_LIBRARY_PATH still gets the managed entries prepended"
+        );
+    }
+
+    #[test]
+    fn test_migraphx_fish_block_reorders_existing_managed_entries() {
+        let home_dir = migraphx_core_fixture();
+        let home = home_dir.path();
+        let block = migraphx_fixed_core_fish_block(&home.to_string_lossy());
+        assert!(!block.is_empty(), "fixture must produce a block");
+        let block_path = home.join("overlay.fish");
+        std::fs::write(&block_path, &block).unwrap();
+
+        let script = format!(
+            "set -gx LD_LIBRARY_PATH '/opt/rocm/lib:/opt/rocm/lib/migraphx/lib:{h}/.mlstack/migraphx/lib'\n\
+             source '{b}'\n\
+             echo ONCE=(string join : $LD_LIBRARY_PATH)\n\
+             source '{b}'\n\
+             echo TWICE=(string join : $LD_LIBRARY_PATH)\n",
+            h = home.to_string_lossy(),
+            b = block_path.to_string_lossy()
+        );
+        let Some(out) = run_fish(&script, home) else {
+            eprintln!("fish not installed — skipping the fish-overlay ordering check");
+            return;
+        };
+        let once = tagged_value(&out, "ONCE=");
+        let twice = tagged_value(&out, "TWICE=");
+        let entries: Vec<&str> = once.split(':').collect();
+        let managed_primary = format!(
+            "{}/.mlstack/migraphx/lib/migraphx/lib",
+            home.to_string_lossy()
+        );
+        let managed_secondary = format!("{}/.mlstack/migraphx/lib", home.to_string_lossy());
+        // R05, fish half: \`contains\` answers "is it present", not "is it FIRST",
+        // so the managed dir must be filtered out and re-prepended, exactly as
+        // in the bash block.
+        assert_eq!(
+            entries.first().copied(),
+            Some(managed_primary.as_str()),
+            "the patched core must be at position 0, got: {once}"
+        );
+        assert_eq!(
+            entries.get(1).copied(),
+            Some(managed_secondary.as_str()),
+            "the bare managed lib is second, got: {once}"
+        );
+        assert_eq!(
+            &entries[2..],
+            ["/opt/rocm/lib", "/opt/rocm/lib/migraphx/lib"],
+            "non-managed entries are preserved in order: {once}"
+        );
+        assert_eq!(once, twice, "re-sourcing the block must be byte-identical");
+    }
+
+    // --- R04: the fish mirror must expose the component launchers ---
+
+    #[test]
+    fn test_generated_env_files_put_mlstack_bin_on_path() {
+        // R04: ~/.mlstack/bin holds ft / vllm-serve / llama-serve. A fish session
+        // fed only by conf.d/mlstack_env.fish never got the dir on PATH, so every
+        // managed launcher was "command not found" in fish while bash worked.
+        let fish = generate_fish_env_file_content(
+            "0",
+            "/opt/rocm",
+            "7.2.0",
+            "latest",
+            "gfx1100",
+            "11.0.0",
+            "python3",
+        );
+        assert!(
+            fish.contains("contains -- $HOME/.mlstack/bin $PATH; or set -gx PATH $HOME/.mlstack/bin $PATH"),
+            "fish mirror must prepend $HOME/.mlstack/bin behind a contains guard: {fish}"
+        );
+        // The bash mirror needs its own line: the ROCm-bin \`case\` guard skips its
+        // whole line on a host that already has {rocm}/bin, which is exactly the
+        // silent PATH loss being fixed.
+        let bash = generate_env_file_content(
+            "0",
+            "/opt/rocm",
+            "7.2.0",
+            "latest",
+            "gfx1100",
+            "11.0.0",
+            "python3",
+        );
+        assert!(
+            bash.contains("$HOME/.mlstack/bin"),
+            "bash mirror must prepend $HOME/.mlstack/bin: {bash}"
+        );
+        assert!(
+            bash.contains("*:\"$HOME/.mlstack/bin\":*) ;; *) export PATH=\"$HOME/.mlstack/bin:$"),
+            "bash prepend must be behind an idempotent guard: {bash}"
+        );
+    }
+
+    // --- R07: settings-only equality for the generated env bodies ---
+
+    #[test]
+    fn test_env_content_equivalent_ignores_generated_date() {
+        let body = generate_fish_env_file_content(
+            "0",
+            "/opt/rocm",
+            "7.2.0",
+            "latest",
+            "gfx1100",
+            "11.0.0",
+            "python3",
+        );
+        let date_line = body
+            .lines()
+            .find(|l| l.starts_with("# Date:"))
+            .expect("generator emits a # Date: line")
+            .to_string();
+        // Two consecutive refreshes a second apart differ ONLY in the stamp.
+        let refreshed = body.replacen(&date_line, "# Date: 1999-01-01 00:00:00", 1);
+        assert_ne!(body, refreshed, "fixture must actually differ in timestamp");
+        assert!(
+            env_content_equivalent(&body, &refreshed),
+            "a no-change refresh must compare equivalent"
+        );
+
+        // Any real setting change still compares unequal — this is not a
+        // blanket "equal" that would hide a genuine update.
+        assert!(!env_content_equivalent(
+            &body,
+            &body.replace("gfx1100", "gfx1030")
+        ));
+        assert!(!env_content_equivalent(
+            &body,
+            &body.replace("set -gx GPU_ARCHS gfx1100\n", "")
+        ));
+
+        // The bash generator carries the same per-second stamp.
+        let bash = generate_env_file_content(
+            "0",
+            "/opt/rocm",
+            "7.2.0",
+            "latest",
+            "gfx1100",
+            "11.0.0",
+            "python3",
+        );
+        let bash_date = bash
+            .lines()
+            .find(|l| l.starts_with("# Date:"))
+            .expect("generator emits a # Date: line")
+            .to_string();
+        let bash_refreshed = bash.replacen(&bash_date, "# Date: 1999-01-01 00:00:00", 1);
+        assert!(env_content_equivalent(&bash, &bash_refreshed));
+        assert!(!env_content_equivalent(
+            &bash,
+            &bash.replace("gfx1100", "gfx1030")
+        ));
+    }
+
+    // --- R20: merge helper for the WP7 env merge path ---
+
+    #[test]
+    fn test_merge_managed_migraphx_overlay_appends_idempotently() {
+        let body = "# ML Stack Environment File\nexport PATH=/usr/bin:$PATH\n";
+
+        // No patched core → the body comes back untouched (no block, no growth).
+        let home_no_core = tempfile::tempdir().expect("Failed to create temp dir");
+        assert_eq!(
+            merge_managed_migraphx_overlay(body, &home_no_core.path().to_string_lossy()),
+            body
+        );
+
+        // Patched core present → the overlay is appended after the existing body.
+        let home_dir = migraphx_core_fixture();
+        let home = home_dir.path().to_string_lossy().to_string();
+        let merged = merge_managed_migraphx_overlay(body, &home);
+        assert!(merged.starts_with(body), "existing body must be preserved");
+        assert!(merged.contains("libmigraphx.so.2015000"));
+        assert!(merged.contains("$HOME/.mlstack/migraphx/lib/migraphx/lib"));
+
+        // Idempotent: merging again (or merging an already-merged body) is a
+        // byte-for-byte no-op.
+        assert_eq!(merge_managed_migraphx_overlay(&merged, &home), merged);
+    }
+
+    // --- R09: HIP/CUDA must not re-apply PHYSICAL ordinals ---
+
+    #[test]
+    fn test_ordinal_mask_never_filters_out_the_only_gpu() {
+        // Host shape: iGPU at physical ROCr ordinal 0, one UUID-less dGPU at 1.
+        // Detected mask "1". ROCR_VISIBLE_DEVICES=1 exposes the dGPU, which then
+        // occupies HIP position 0 — so HIP_VISIBLE_DEVICES=1 asks for a device
+        // that does not exist and filters out the only GPU.
+        let bash = generate_env_file_content(
+            "1",
+            "/opt/rocm",
+            "7.2.0",
+            "latest",
+            "gfx1100",
+            "11.0.0",
+            "python3",
+        );
+        assert!(
+            bash.contains("export ROCR_VISIBLE_DEVICES=1"),
+            "ROCr keeps the PHYSICAL ordinal — it is the physical filter: {bash}"
+        );
+        assert!(
+            bash.contains("export HIP_VISIBLE_DEVICES=0"),
+            "HIP must get visible POSITION 0: {bash}"
+        );
+        assert!(bash.contains("export CUDA_VISIBLE_DEVICES=0"), "{bash}");
+        assert!(
+            !bash.contains("export HIP_VISIBLE_DEVICES=1"),
+            "a physical ordinal at the HIP layer filters out the only visible GPU: {bash}"
+        );
+        assert!(!bash.contains("export CUDA_VISIBLE_DEVICES=1"), "{bash}");
+
+        // Same host shape in the fish mirror.
+        let fish = generate_fish_env_file_content(
+            "1",
+            "/opt/rocm",
+            "7.2.0",
+            "latest",
+            "gfx1100",
+            "11.0.0",
+            "python3",
+        );
+        assert!(fish.contains("set -gx ROCR_VISIBLE_DEVICES 1"), "{fish}");
+        assert!(fish.contains("set -gx HIP_VISIBLE_DEVICES 0"), "{fish}");
+        assert!(!fish.contains("set -gx HIP_VISIBLE_DEVICES 1"), "{fish}");
+
+        // Multi-GPU ordinals map to the full visible-position range: ROCr
+        // renumbers the survivors to 0..n-1, so positions are 0,1.
+        let multi = generate_env_file_content(
+            "1,3",
+            "/opt/rocm",
+            "7.2.0",
+            "latest",
+            "gfx1100",
+            "11.0.0",
+            "python3",
+        );
+        assert!(multi.contains("export ROCR_VISIBLE_DEVICES=1,3"));
+        assert!(multi.contains("export HIP_VISIBLE_DEVICES=0,1"));
+        assert!(!multi.contains("export HIP_VISIBLE_DEVICES=1,3"));
+    }
+
+    #[test]
+    fn test_uuid_mask_reaches_every_layer_verbatim() {
+        // UUID mode must be byte-identical to today's output: GPU-<uuid> is a
+        // device IDENTITY, valid at ROCR and at HIP/CUDA alike, so all three
+        // layers carry the exact detected token list.
+        let mask = "GPU-0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9,GPU-11223344-5566-7788-99aa-bbccddeeff00";
+        let bash = generate_env_file_content(
+            mask,
+            "/opt/rocm",
+            "7.2.0",
+            "latest",
+            "gfx1100",
+            "11.0.0",
+            "python3",
+        );
+        assert!(
+            bash.contains(&format!("export ROCR_VISIBLE_DEVICES={mask}")),
+            "{bash}"
+        );
+        assert!(
+            bash.contains(&format!("export HIP_VISIBLE_DEVICES={mask}")),
+            "{bash}"
+        );
+        assert!(
+            bash.contains(&format!("export CUDA_VISIBLE_DEVICES={mask}")),
+            "{bash}"
+        );
+
+        let fish = generate_fish_env_file_content(
+            mask,
+            "/opt/rocm",
+            "7.2.0",
+            "latest",
+            "gfx1100",
+            "11.0.0",
+            "python3",
+        );
+        assert!(
+            fish.contains(&format!("set -gx ROCR_VISIBLE_DEVICES {mask}")),
+            "{fish}"
+        );
+        assert!(
+            fish.contains(&format!("set -gx HIP_VISIBLE_DEVICES {mask}")),
+            "{fish}"
+        );
+        assert!(
+            fish.contains(&format!("set -gx CUDA_VISIBLE_DEVICES {mask}")),
+            "{fish}"
+        );
+
+        // A MIXED mask is not uniform — ROCr reads the ordinal as physical, HIP
+        // would read it as a position — so ROCR carries it verbatim and HIP gets
+        // the visible positions for however many devices survive.
+        let mixed_mask = "GPU-0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9,1";
+        let mixed = generate_env_file_content(
+            mixed_mask,
+            "/opt/rocm",
+            "7.2.0",
+            "latest",
+            "gfx1100",
+            "11.0.0",
+            "python3",
+        );
+        assert!(
+            mixed.contains(&format!("export ROCR_VISIBLE_DEVICES={mixed_mask}")),
+            "{mixed}"
+        );
+        assert!(
+            mixed.contains("export HIP_VISIBLE_DEVICES=0,1"),
+            "a mixed mask must not leak its physical ordinal into HIP: {mixed}"
+        );
+    }
+
+    #[test]
+    fn test_generated_env_bodies_parse_in_their_shells() {
+        // The generators are shell-source templates; a stray quote or a
+        // mis-nested \`case\` is invisible to \`contains\` assertions but breaks
+        // every shell that sources the file. Parse-only, no execution.
+        let bash = generate_env_file_content(
+            "0,1",
+            "/opt/rocm",
+            "7.2.0",
+            "latest",
+            "gfx1100",
+            "11.0.0",
+            "python3",
+        );
+        let bash_dir = tempfile::tempdir().unwrap();
+        let bash_path = bash_dir.path().join("env.sh");
+        std::fs::write(&bash_path, &bash).unwrap();
+        let out = std::process::Command::new("bash")
+            .arg("-n")
+            .arg(&bash_path)
+            .output()
+            .expect("bash must be runnable: this crate shells out to it everywhere");
+        assert!(
+            out.status.success(),
+            "generated bash env must parse: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let fish = generate_fish_env_file_content(
+            "0,1",
+            "/opt/rocm",
+            "7.2.0",
+            "latest",
+            "gfx1100",
+            "11.0.0",
+            "python3",
+        );
+        let fish_dir = tempfile::tempdir().unwrap();
+        let fish_path = fish_dir.path().join("env.fish");
+        std::fs::write(&fish_path, &fish).unwrap();
+        match std::process::Command::new("fish")
+            .arg("--no-execute")
+            .arg(&fish_path)
+            .output()
+        {
+            Ok(o) => assert!(
+                o.status.success(),
+                "generated fish env must parse: {}",
+                String::from_utf8_lossy(&o.stderr)
+            ),
+            // fish is optional on the host — skip rather than fail.
+            Err(_) => eprintln!("fish not installed — skipping the fish parse check"),
+        }
     }
 
     // --- setup_environment integration ---

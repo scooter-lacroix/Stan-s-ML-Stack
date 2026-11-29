@@ -112,19 +112,68 @@ pub const MANAGED_COMFY_EXTRAS: &[&str] = &[
 
 /// Append Rusty-managed extras to a filtered requirements body.
 ///
-/// Idempotent: skips insertion when any comfyui-manager requirement line is
+/// Idempotent: skips insertion when a requirement for the SAME package name is
 /// already present (e.g. re-running against an already-extended body).
+///
+/// Name comparison is EXACT, never prefix-based. Upstream ships
+/// `PyOpenGL>=3.1.8`, and a `starts_with("pyopengl")` check reads that
+/// range as "PyOpenGL is handled", silently dropping our `PyOpenGL==3.1.10`
+/// pin: pip then keeps an installed 3.1.8 (it satisfies `>=`) while
+/// `PyOpenGL-accelerate` is pinned to 3.1.10 — the pair drifts apart even
+/// though OpenGL_accelerate hard-rejects version mismatches at import time.
+/// Prefix matching also let a `PyOpenGL-accelerate` line suppress the CORE
+/// `PyOpenGL` pin.
+///
+/// So "already handled" means an exact `==` pin for that exact name, and
+/// nothing else. A RANGE cannot honour an exact-pin ownership claim, so an
+/// upstream range line for an owned name is dropped and the owned pin
+/// injected: exactly one requirement for the name survives. An explicit pin
+/// (operator edit, or our own line from a previous run) is respected as the
+/// ownership statement it is — that is also what keeps re-injection
+/// idempotent and what `test_inject_respects_existing_manager_line` pins down.
 pub fn inject_managed_extras(filtered_body: &str) -> String {
+    // Lowercased package name of a requirement line, up to the first version
+    // marker: `PyOpenGL>=3.1.8`, `pyopengl==3.1.8` and marker/extras forms all
+    // normalize to `pyopengl`, while `PyOpenGL-accelerate` normalizes to
+    // `pyopengl-accelerate` (so it can never shadow the core name).
+    fn owned_name(line: &str) -> String {
+        line.trim()
+            .to_ascii_lowercase()
+            .split(['=', '>', '<', '~', ';', '[', ' '])
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
     let mut body = String::from(filtered_body);
     for package in MANAGED_COMFY_EXTRAS {
-        let prefix = package
-            .split("==")
-            .next()
-            .unwrap_or(package)
-            .to_ascii_lowercase();
-        let present = body
+        let name = owned_name(package);
+        let mut present = false;
+        // Drop retained RANGE/directive lines for an owned name so pip cannot
+        // co-resolve them against the owned pin; keep an exact pin, which is
+        // an explicit ownership statement (ours from a previous run, or an
+        // operator edit) and makes re-injection idempotent.
+        let terminated = body.ends_with('\n');
+        body = body
             .lines()
-            .any(|line| line.trim().to_ascii_lowercase().starts_with(&prefix));
+            .filter(|line| {
+                if owned_name(line) != name {
+                    return true;
+                }
+                let is_exact_pin = line.trim().contains("==");
+                if is_exact_pin {
+                    present = true;
+                }
+                is_exact_pin
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Re-joining drops the final newline; restore it so a body that is
+        // already fully injected comes back byte-identical (true idempotence,
+        // not merely "no duplicate pins").
+        if terminated && !body.is_empty() {
+            body.push('\n');
+        }
         if present {
             continue;
         }
@@ -622,6 +671,56 @@ mod tests {
                 "re-injection of {package} must stay idempotent"
             );
         }
+    }
+
+    #[test]
+    fn test_upstream_pyopengl_range_is_replaced_by_exact_pin() {
+        // Upstream ships a RANGE; an exact-pin owner must win, and the range
+        // must not survive to co-resolve a version other than the pin.
+        let out = inject_managed_extras("PyOpenGL>=3.1.8\ncomfy-kitchen==0.2.31\n");
+        assert_eq!(
+            out.lines()
+                .filter(|line| line.contains("PyOpenGL=="))
+                .count(),
+            1,
+            "exactly one exact PyOpenGL pin expected: {out}"
+        );
+        assert!(out.contains(PYOPENGL_PACKAGE));
+        assert!(
+            !out.contains("PyOpenGL>="),
+            "upstream range must be gone: {out}"
+        );
+        assert!(out.contains(PYOPENGL_ACCELERATE_PACKAGE));
+        // unrelated upstream pins untouched
+        assert!(out.contains("comfy-kitchen==0.2.31"));
+        // And re-injection is byte-idempotent, not just duplicate-free.
+        assert_eq!(inject_managed_extras(&out), out);
+    }
+
+    #[test]
+    fn test_accelerator_line_does_not_suppress_core_pin() {
+        // Prefix matching let this line shadow the CORE PyOpenGL pin; names
+        // compare exactly, so both pins must be present afterwards.
+        let out = inject_managed_extras("PyOpenGL-accelerate==3.1.10\n");
+        assert!(out.contains(PYOPENGL_PACKAGE));
+        assert_eq!(
+            out.lines()
+                .filter(|line| line.contains("PyOpenGL=="))
+                .count(),
+            1,
+            "core pin must be injected alongside the accelerator: {out}"
+        );
+        assert_eq!(
+            out.trim_end()
+                .lines()
+                .filter(|line| line.contains("PyOpenGL-accelerate"))
+                .count(),
+            1,
+            "accelerator pin must not be duplicated: {out}"
+        );
+        // Reverse direction: the core pin must not suppress the accelerator.
+        let reversed = inject_managed_extras(&format!("{PYOPENGL_PACKAGE}\n"));
+        assert!(reversed.contains(PYOPENGL_ACCELERATE_PACKAGE));
     }
 
     #[test]

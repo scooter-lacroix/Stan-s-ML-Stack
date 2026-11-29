@@ -6,7 +6,7 @@
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -64,6 +64,10 @@ pub struct RcclInstaller {
     gpu_archs: Vec<String>,
     gpu_count: usize,
     rocr_tokens: Vec<String>,
+    /// Why the device mask could not be built (or was rejected), when it could
+    /// not. Kept so `prepare_remediation` can report the ACTIONABLE reason
+    /// (PCI slot + "install rocminfo") instead of collapsing it into "no tokens".
+    mask_error: Option<String>,
 }
 
 impl RcclInstaller {
@@ -82,26 +86,41 @@ impl RcclInstaller {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let rocr_tokens = rocr_visible_devices
-            .as_deref()
-            .map(parse_visibility_tokens)
-            .filter(|tokens| !tokens.is_empty())
-            .unwrap_or_else(|| {
-                // Canonical mask (GPU-<uuid> tokens when available, runtime
-                // ordinals otherwise) — opaque pass-through strings here, so
-                // UUID tokens survive into the probe env verbatim. An Err
-                // (a card with neither identity) yields NO tokens, which
-                // fails loud below ("requires at least two ROCr visibility
-                // tokens") instead of probing compacted ordinals.
-                match crate::gpu::runtime_device_mask(&gpus) {
-                    Ok(mask) => mask
-                        .split(',')
-                        .filter(|t| !t.trim().is_empty())
-                        .map(str::to_string)
-                        .collect(),
-                    Err(_) => Vec::new(),
+        // Captured instead of discarded: a mask that cannot be built is an
+        // actionable failure, and an empty token list alone cannot say why.
+        let mut mask_error: Option<String> = None;
+        let explicit = rocr_visible_devices.as_deref().map(|value| {
+            // A malformed mask is NOT "no mask": probe tokens are never guessed,
+            // so the rejection travels to the caller rather than degrading into
+            // an empty list and a misleading "need two tokens".
+            parse_visibility_tokens(value).map_err(|reason| {
+                format!("ROCR_VISIBLE_DEVICES is not a valid device mask: {reason}")
+            })
+        });
+        let rocr_tokens = match explicit {
+            Some(Ok(tokens)) if !tokens.is_empty() => tokens,
+            Some(Ok(_)) => Vec::new(),
+            Some(Err(reason)) => {
+                mask_error = Some(reason);
+                Vec::new()
+            }
+            // Canonical mask (GPU-<uuid> tokens when available, runtime ordinals
+            // otherwise) — opaque pass-through strings here, so UUID tokens
+            // survive into the probe env verbatim. An Err (a card with neither
+            // identity) yields NO tokens but IS preserved, so the caller reports
+            // the real cause instead of guessing compacted ordinals.
+            None => match crate::gpu::runtime_device_mask(&gpus) {
+                Ok(mask) => mask
+                    .split(',')
+                    .filter(|t| !t.trim().is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                Err(err) => {
+                    mask_error = Some(err.to_string());
+                    Vec::new()
                 }
-            });
+            },
+        };
         Self {
             home: home.into(),
             python_bin: python_bin.into(),
@@ -111,6 +130,7 @@ impl RcclInstaller {
             gpu_count: gpus.len(),
             gpu_archs,
             rocr_tokens,
+            mask_error,
         }
     }
 
@@ -125,6 +145,13 @@ impl RcclInstaller {
             );
         }
         if self.rocr_tokens.len() < 2 {
+            // Preserve the mask builder's own refusal when there is one: a
+            // two-GPU host with an unidentified card gets the PCI slot and the
+            // "install/locate rocminfo" instruction, not a bare token count.
+            // (<2 GPUs already returned above, so this is never a skip path.)
+            if let Some(reason) = &self.mask_error {
+                bail!("RCCL remediation requires a usable ROCr device mask: {reason}");
+            }
             bail!("RCCL remediation requires at least two ROCr visibility tokens");
         }
 
@@ -502,13 +529,107 @@ fn output_text(output: &Output) -> String {
     )
 }
 
-fn parse_visibility_tokens(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .collect()
+/// Split a `ROCR_VISIBLE_DEVICES` mask into its device tokens.
+///
+/// Tokens are opaque device identities (`GPU-<uuid>`) or runtime ordinals, so
+/// the split honours quoting and escaping: a naive `split(',')` shredded a
+/// quoted or escaped token (`'GPU-abc,def'`, `GPU-abc\,def`) into TWO bogus
+/// tokens, which the probe handed to ROCr as non-existent devices — and an
+/// unresolvable mask exposes NOTHING. Empty tokens (leading/trailing/doubled
+/// commas) are still skipped, since that is how a shell variable looks when it
+/// is set-but-blank; genuinely malformed input (unterminated quote or escape)
+/// is rejected with a clear error instead of being mis-parsed.
+fn parse_visibility_tokens(value: &str) -> Result<Vec<String>> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = value.chars();
+
+    fn push(current: &mut String, tokens: &mut Vec<String>) {
+        let token = current.trim();
+        if !token.is_empty() {
+            tokens.push(token.to_string());
+        }
+        current.clear();
+    }
+
+    while let Some(c) = chars.next() {
+        if let Some(open) = quote {
+            if c == open {
+                quote = None;
+            } else {
+                current.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\\' => match chars.next() {
+                Some(escaped) => current.push(escaped),
+                None => bail!("ROCR_VISIBLE_DEVICES ends with a dangling escape: {value:?}"),
+            },
+            '\'' | '"' if current.trim().is_empty() => {
+                current.clear();
+                quote = Some(c);
+            }
+            ',' => push(&mut current, &mut tokens),
+            _ => current.push(c),
+        }
+    }
+
+    if let Some(open) = quote {
+        bail!("ROCR_VISIBLE_DEVICES has an unterminated {open} quote: {value:?}");
+    }
+    push(&mut current, &mut tokens);
+    Ok(tokens)
+}
+
+/// Move the device whose gfx arch matches `target_arch` to the FRONT of an
+/// existing visibility mask, returning the ORIGINAL tokens (order only).
+///
+/// Why it exists: AITER device prioritisation resolved every mask token through
+/// rocminfo's numeric `GPU ID` map, whose keys are DIGITS. In UUID mode the
+/// tokens are `GPU-<uuid>`, so nothing ever matched, the preferred position was
+/// always `None`, and the mask came back unchanged — AITER then ran against a
+/// device of the wrong architecture whenever the target was not already first.
+///
+/// Identity mapping, never positional guessing:
+/// - `GPU-<uuid>` token -> the detected GPU carrying that uuid (its `gfx_arch`)
+/// - ordinal token -> the caller's rocminfo `GPU ID` -> gfx arch map
+///
+/// Tokens stay opaque and verbatim; no match (or fewer than two tokens) returns
+/// the input order untouched.
+pub fn prioritize_visibility_for_arch(
+    tokens: &[String],
+    target_arch: &str,
+    arch_by_id: &HashMap<String, String>,
+    gpus: &[crate::gpu::AmdGpu],
+) -> Vec<String> {
+    let mut ordered = tokens.to_vec();
+    let target_arch = target_arch.trim();
+    if target_arch.is_empty() || ordered.len() < 2 {
+        return ordered;
+    }
+
+    let arch_of = |token: &str| -> Option<String> {
+        if token.starts_with("GPU-") {
+            gpus.iter()
+                .find(|gpu| gpu.uuid.as_deref() == Some(token))
+                .and_then(|gpu| gpu.gfx_arch.clone())
+        } else {
+            arch_by_id.get(token).cloned()
+        }
+    };
+
+    if let Some(pos) = ordered
+        .iter()
+        .position(|token| arch_of(token).as_deref() == Some(target_arch))
+    {
+        if pos > 0 {
+            let preferred = ordered.remove(pos);
+            ordered.insert(0, preferred);
+        }
+    }
+    ordered
 }
 
 fn overlay_probe_succeeded(output: &Output) -> bool {
@@ -911,7 +1032,7 @@ mod tests {
         // the probe env must carry them through UNSPLIT (they are opaque
         // device identities, not positions). Guards a regression to numeric
         // parsing that would silently drop UUID masks.
-        let tokens = parse_visibility_tokens("GPU-36ebd038d4f13ef8,GPU-7e39f0afe2a07bc1");
+        let tokens = parse_visibility_tokens("GPU-36ebd038d4f13ef8,GPU-7e39f0afe2a07bc1").unwrap();
         assert_eq!(
             tokens,
             vec![
@@ -921,9 +1042,43 @@ mod tests {
         );
         // Ordinal masks parse identically to before (no behavior change).
         assert_eq!(
-            parse_visibility_tokens("0, 1"),
+            parse_visibility_tokens("0, 1").unwrap(),
             vec!["0".to_string(), "1".to_string()]
         );
+    }
+
+    #[test]
+    fn visibility_token_parsing_honours_quotes_and_escapes() {
+        // A naive split shredded a quoted token on its embedded comma and handed
+        // ROCr two non-existent devices — an unresolvable mask exposes NOTHING.
+        assert_eq!(
+            parse_visibility_tokens("'GPU-abc,def',1").unwrap(),
+            vec!["GPU-abc,def".to_string(), "1".to_string()]
+        );
+        assert_eq!(
+            parse_visibility_tokens(r#""GPU-abc,def" , 1"#).unwrap(),
+            vec!["GPU-abc,def".to_string(), "1".to_string()]
+        );
+        // Backslash-escaped comma: the escape is consumed, the comma survives.
+        assert_eq!(
+            parse_visibility_tokens(r"GPU-abc\,def,1").unwrap(),
+            vec!["GPU-abc,def".to_string(), "1".to_string()]
+        );
+        // A quote in the MIDDLE of a token is data, not a delimiter.
+        assert_eq!(
+            parse_visibility_tokens(r"a'b,c").unwrap(),
+            vec![r"a'b".to_string(), "c".to_string()]
+        );
+        // Malformed input is REJECTED rather than mis-parsed.
+        let unterminated_quote = parse_visibility_tokens("'GPU-abc,1")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unterminated_quote.contains("unterminated"),
+            "{unterminated_quote}"
+        );
+        let dangling = parse_visibility_tokens("0,1\\").unwrap_err().to_string();
+        assert!(dangling.contains("dangling escape"), "{dangling}");
     }
 
     #[test]
@@ -981,6 +1136,7 @@ mod tests {
             gpu_archs: vec!["gfx1100".into(), "gfx1101".into()],
             gpu_count: 2,
             rocr_tokens: vec!["2".into(), "5".into()],
+            mask_error: None,
         };
         assert_eq!(
             installer.overlay_root(),
@@ -1022,6 +1178,7 @@ mod tests {
             gpu_archs: vec!["gfx1100".into(), "gfx1101".into()],
             gpu_count: 2,
             rocr_tokens: vec!["0".into(), "1".into()],
+            mask_error: None,
         };
         assert_eq!(installer.repair_profile().unwrap().id, "rocm-7.2.x");
 
@@ -1036,9 +1193,113 @@ mod tests {
     #[test]
     fn visibility_tokens_are_trimmed_without_guessing() {
         assert_eq!(
-            parse_visibility_tokens(" 2, 5 ,,"),
+            parse_visibility_tokens(" 2, 5 ,,").unwrap(),
             vec!["2".to_string(), "5".to_string()]
         );
+    }
+
+    /// Small stand-in for a detected card; only the fields the helper reads.
+    fn fixture_gpu(slot: &str, uuid: Option<&str>, gfx: &str) -> crate::gpu::AmdGpu {
+        crate::gpu::AmdGpu {
+            pci_slot: slot.to_string(),
+            pci_device_id: "0x744c".to_string(),
+            marketing_name: Some("AMD Radeon RX 7900 XTX".to_string()),
+            gfx_arch: Some(gfx.to_string()),
+            vram_bytes: Some(24 * 1024 * 1024 * 1024),
+            is_integrated: false,
+            uuid: uuid.map(str::to_string),
+            runtime_gpu_ordinal: None,
+        }
+    }
+
+    #[test]
+    fn uuid_mask_tokens_prioritise_the_target_arch() {
+        // R36: the AITER prioritisation looked each mask token up in rocminfo's
+        // GPU-ID map (digits only), so GPU-<uuid> tokens NEVER matched and the
+        // mask came back unchanged — AITER then ran on the wrong architecture.
+        let gpus = vec![
+            fixture_gpu("0000:03:00.0", Some("GPU-aaaaaaaaaaaa"), "gfx1030"),
+            fixture_gpu("0000:0c:00.0", Some("GPU-bbbbbbbbbbbb"), "gfx1100"),
+        ];
+        let tokens = vec![
+            "GPU-aaaaaaaaaaaa".to_string(),
+            "GPU-bbbbbbbbbbbb".to_string(),
+        ];
+        // The numeric map cannot resolve UUID tokens; the uuid->arch mapping must.
+        let arch_by_id = HashMap::new();
+        assert_eq!(
+            prioritize_visibility_for_arch(&tokens, "gfx1100", &arch_by_id, &gpus),
+            vec![
+                "GPU-bbbbbbbbbbbb".to_string(),
+                "GPU-aaaaaaaaaaaa".to_string()
+            ]
+        );
+        // Original tokens only — order changes, identity never does.
+        assert!(
+            prioritize_visibility_for_arch(&tokens, "gfx1100", &arch_by_id, &gpus)
+                .iter()
+                .all(|token| tokens.contains(token))
+        );
+        // Ordinal mode keeps working through the caller's rocminfo map.
+        let ordinals = vec!["0".to_string(), "1".to_string()];
+        let mut ordinal_arch = HashMap::new();
+        ordinal_arch.insert("0".to_string(), "gfx1030".to_string());
+        ordinal_arch.insert("1".to_string(), "gfx1100".to_string());
+        assert_eq!(
+            prioritize_visibility_for_arch(&ordinals, "gfx1100", &ordinal_arch, &[]),
+            vec!["1".to_string(), "0".to_string()]
+        );
+        // No verifiable match, or a single token: order untouched.
+        assert_eq!(
+            prioritize_visibility_for_arch(&tokens, "gfx1200", &arch_by_id, &gpus),
+            tokens
+        );
+        assert_eq!(
+            prioritize_visibility_for_arch(&tokens[..1], "gfx1100", &arch_by_id, &gpus),
+            vec!["GPU-aaaaaaaaaaaa".to_string()]
+        );
+    }
+
+    #[test]
+    fn remediation_reports_the_mask_error_not_a_token_count() {
+        // R37: a two-GPU host whose card carries no identity has a perfectly
+        // actionable mask error (PCI slot + "install/locate rocminfo"). It used
+        // to be swallowed into an empty token vector, so the operator got the
+        // useless "requires at least two ROCr visibility tokens" instead.
+        let temp = tempfile::tempdir().unwrap();
+        let reason = "cannot build an enumeration-safe device mask: GPU(s) at PCI \
+                      [0000:03:00.0] lack a uuid (unique_id in sysfs) and GPU(s) at \
+                      PCI [] lack a rocminfo runtime ordinal; Install/locate rocminfo";
+        let installer = RcclInstaller {
+            home: temp.path().to_path_buf(),
+            python_bin: PathBuf::from("python3"),
+            rocm_path: PathBuf::from("/opt/rocm"),
+            rocm_version: "7.2.4".into(),
+            rocm_channel: "latest".into(),
+            gpu_archs: vec!["gfx1100".into()],
+            gpu_count: 2,
+            rocr_tokens: Vec::new(),
+            mask_error: Some(reason.to_string()),
+        };
+        let error = installer.prepare_remediation().unwrap_err().to_string();
+        assert!(
+            error.contains("0000:03:00.0"),
+            "PCI slot detail lost: {error}"
+        );
+        assert!(error.contains("rocminfo"), "actionable hint lost: {error}");
+        assert!(
+            !error.contains("at least two ROCr visibility tokens"),
+            "generic token-count error must not mask the real one: {error}"
+        );
+
+        // A host with fewer than two GPUs still skips silently — the error is
+        // never turned into a remediation requirement.
+        let single = RcclInstaller {
+            gpu_count: 1,
+            mask_error: Some("unused".to_string()),
+            ..installer
+        };
+        assert!(single.prepare_remediation().unwrap().is_none());
     }
 
     #[cfg(unix)]
@@ -1054,6 +1315,7 @@ mod tests {
             gpu_archs: vec!["gfx1100".into(), "gfx1101".into()],
             gpu_count: 2,
             rocr_tokens: vec!["0".into(), "1".into()],
+            mask_error: None,
         };
         fs::create_dir_all(installer.overlay_root()).unwrap();
         make_symlink("missing-version", &installer.overlay_root().join("active")).unwrap();

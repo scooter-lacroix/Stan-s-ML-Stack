@@ -151,6 +151,24 @@ impl ShellCommand {
     }
 }
 
+/// Quote a path/word for a POSIX shell, but only when it needs it.
+///
+/// Why it exists: the launcher interpolated `python_bin` raw, so a configured
+/// interpreter with a space in its path (`/home/ML User/venv/bin/python`)
+/// became TWO shell words — the shell ran `/home/ML` and the launcher died
+/// with "not found" instead of serving. Quoting only when necessary keeps the
+/// default rendering byte-identical for ordinary paths.
+fn shell_quote(value: &str) -> String {
+    let plain = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._:@%+=,".contains(c));
+    if plain {
+        return value.to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 /// The vLLM installer.
 pub struct VllmInstaller {
     config: VllmConfig,
@@ -178,13 +196,30 @@ impl VllmInstaller {
 
     /// Pure variant taking explicit GPU devices — unit-testable without probing.
     pub fn launcher_script_with_gpus(&self, gpus: &str) -> String {
-        let python = &self.config.python_bin;
+        let python = shell_quote(&self.config.python_bin);
         format!(
             r#"#!/bin/sh
 # rusty-stack vLLM launcher — sanitized environment for mp-spawn safety.
 # See VllmInstaller::launcher_script docs; bypass with raw `vllm` at your own risk.
 KEEP_RCCL="${{MLSTACK_VLLM_KEEP_RCCL:-}}"
-TP_REQUESTED=$(printf '%s\n' "$@" | grep -Eo 'tensor-parallel-size[= ][2-9]|--tp[= ][2-9]' | head -n1)
+TP_REQUESTED=""
+# Walk the argument vector directly (NOT `printf '%s\n' "$@"`, which puts an
+# option and its value on SEPARATE lines so `--tensor-parallel-size 2` never
+# matched the old one-line regex). Separate and `=` forms both count, and the
+# value is compared as a WHOLE INTEGER so `10` is TP>1 while `1` is not.
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --tensor-parallel-size|--tp)
+            if [ "$#" -gt 1 ]; then TP_VALUE="$2"; shift; fi
+            ;;
+        --tensor-parallel-size=*|--tp=*) TP_VALUE="${{1#*=}}" ;;
+    esac
+    shift
+done
+case "$TP_VALUE" in
+    ''|*[!0-9]*) ;;
+    *) if [ "$TP_VALUE" -gt 1 ]; then TP_REQUESTED="$TP_VALUE"; fi ;;
+esac
 if [ -n "$TP_REQUESTED" ] && [ -z "$KEEP_RCCL" ]; then
     KEEP_RCCL=1
     echo "[vllm-serve] TP>1 requested: keeping stack RCCL overlay (stock librccl broken)"
@@ -542,6 +577,20 @@ def closure(root, depth=2):
 mine = closure("vllm")
 proc = subprocess.run([sys.executable, "-m", "pip", "check"],
                       capture_output=True, text=True)
+
+# "pip check" exits 0 (consistent) or 1 (conflicts found). Anything else, or a
+# run that produced nothing at all, means the CHECKER failed — reading only
+# stdout turned that into "closure consistent" + exit 0, i.e. the previous
+# command's failure silently became a pass. Fail loudly on it.
+if proc.returncode not in (0, 1):
+    why = (proc.stderr or "").strip() or "exit code {}".format(proc.returncode)
+    print("[integrity] pip check could not run: " + why, file=sys.stderr)
+    sys.exit(1)
+if not (proc.stdout or "").strip():
+    why = (proc.stderr or "").strip() or "no output"
+    print("[integrity] pip check produced no result: " + why, file=sys.stderr)
+    sys.exit(1)
+
 relevant, noise = [], []
 for line in (proc.stdout or "").splitlines():
     if not line.strip():
@@ -1051,5 +1100,135 @@ mod tests {
             );
             assert!(script.contains("-m vllm.entrypoints.cli.main serve"));
         }
+
+        /// Run the launcher's TP detection exactly as /bin/sh will, with a stubbed
+        /// interpreter, and report whether the RCCL overlay was kept.
+        ///
+        /// The bug this guards (R32) was invisible to a string assertion: the old
+        /// `printf '%s\\n' "$@" | grep` put an option and its value on SEPARATE
+        /// lines, so the common `--tensor-parallel-size 2` form was never
+        /// detected and the launcher stripped the overlay TP>1 requires.
+        fn tp_kept(args: &[&str]) -> bool {
+            let script = VllmInstaller::new(VllmConfig {
+                python_bin: "/usr/bin/true".to_string(),
+                ..Default::default()
+            })
+            .launcher_script_with_gpus("0,1");
+            let dir = std::env::temp_dir().join(format!(
+                "rusty-vllm-tp-{}-{}",
+                std::process::id(),
+                args.len()
+            ));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let path = dir.join("launcher.sh");
+            std::fs::write(&path, script).expect("write launcher");
+            let output = std::process::Command::new("/bin/sh")
+                .arg(&path)
+                .args(args)
+                // MLSTACK_VLLM_KEEP_RCCL must be unset: the auto-detection is
+                // exactly what decides whether the overlay survives.
+                .env_remove("MLSTACK_VLLM_KEEP_RCCL")
+                .output()
+                .expect("run launcher");
+            let _ = std::fs::remove_dir_all(&dir);
+            String::from_utf8_lossy(&output.stdout).contains("TP>1 requested")
+        }
+
+        #[test]
+        fn tensor_parallel_detection_covers_every_argument_form() {
+            // All four forms the reviewer verified as FAILING or working, plus a
+            // multi-digit value (whole-integer compare, not a [2-9] digit match).
+            for args in [
+                vec!["model", "--tensor-parallel-size", "2"],
+                vec!["model", "--tensor-parallel-size=2"],
+                vec!["model", "--tp", "2"],
+                vec!["model", "--tp=2"],
+                vec!["model", "--tensor-parallel-size", "10"],
+            ] {
+                assert!(tp_kept(&args), "TP>1 not detected for {args:?}");
+            }
+            // No false positives: TP=1 and an absent flag both leave the stock
+            // (broken) librccl in place, which is the documented default.
+            for args in [
+                vec!["model"],
+                vec!["model", "--tensor-parallel-size", "1"],
+                vec!["model", "--tensor-parallel-size=1"],
+                vec!["model", "--tp", "1"],
+                vec!["model", "--tp=1"],
+            ] {
+                assert!(!tp_kept(&args), "false TP>1 positive for {args:?}");
+            }
+        }
+
+        #[test]
+        fn spaced_python_bin_stays_one_shell_word() {
+            // `/home/ML User/venv/bin/python` interpolated RAW became two words:
+            // the shell ran `/home/ML` and the launcher died before vLLM loaded.
+            let inst = VllmInstaller::new(VllmConfig {
+                python_bin: "/home/ML User/venv/bin/python".to_string(),
+                ..Default::default()
+            });
+            let script = inst.launcher_script_with_gpus("0,1");
+            assert!(
+                script.contains("exec '/home/ML User/venv/bin/python' -m vllm.entrypoints.cli.main serve \"$@\""),
+                "interpreter must be emitted as ONE quoted shell word"
+            );
+            // Module args and the caller's argv stay separate words.
+            assert!(!script.contains(
+                "'/home/ML User/venv/bin/python' -m vllm.entrypoints.cli.main serve '\"$@\"'"
+            ));
+            // An ordinary path renders unquoted — default output unchanged.
+            let plain = VllmInstaller::with_defaults().launcher_script_with_gpus("0,1");
+            assert!(plain.contains("exec python3 -m vllm.entrypoints.cli.main serve \"$@\""));
+        }
+    }
+
+    /// Run the integrity gate's embedded classifier exactly as the installer
+    /// will, against a stub `pip` on PYTHONPATH.
+    fn run_integrity_gate(stub_pip_main: &str) -> std::process::Output {
+        let installer = VllmInstaller::with_defaults();
+        let cmd = installer.build_integrity_check_command();
+        let dir = std::env::temp_dir().join(format!("rusty-vllm-integrity-{}", std::process::id()));
+        let stub = dir.join("fake-pip");
+        std::fs::create_dir_all(stub.join("pip")).expect("stub dir");
+        std::fs::write(stub.join("pip/__init__.py"), "").expect("stub init");
+        std::fs::write(stub.join("pip/__main__.py"), stub_pip_main).expect("stub main");
+        // The gate shells out to `<python> -m pip check`; the stub package on
+        // PYTHONPATH shadows the real one so the failure mode is reproducible.
+        let output = std::process::Command::new(&cmd.program)
+            .args(&cmd.args)
+            .env("PYTHONPATH", &stub)
+            .output()
+            .expect("run integrity gate");
+        let _ = std::fs::remove_dir_all(&dir);
+        output
+    }
+
+    #[test]
+    fn integrity_gate_fails_when_pip_check_cannot_run() {
+        // R33: a pip check that dies (diagnostic on stderr, EMPTY stdout) used to
+        // classify zero lines, print "closure consistent", and exit 0 — turning
+        // the failure into a pass.
+        let output = run_integrity_gate(
+            "import sys
+print('ModuleNotFoundError: No module named pip', file=sys.stderr)
+sys.exit(2)
+",
+        );
+        assert!(
+            !output.status.success(),
+            "checker failure must fail the gate; got {:?}",
+            output.status
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("[integrity] pip check could not run:"),
+            "stderr was {stderr:?}"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("closure consistent"),
+            "a failed checker must never report consistency; stdout was {stdout:?}"
+        );
     }
 }

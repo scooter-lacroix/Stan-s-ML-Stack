@@ -227,13 +227,18 @@ try:
     w = numpy_helper.from_array(np.random.randn(32, 32).astype(np.float32), "W")
     b = numpy_helper.from_array(np.random.randn(32).astype(np.float32), "B")
     idx = numpy_helper.from_array(np.array([0], dtype=np.int64), "IDX")
+    # Opset 13 removed Squeeze's `axes` ATTRIBUTE — it is an optional second
+    # INPUT now. Passing `axes=[1]` makes ORT reject the model at load
+    # (INVALID_GRAPH) before the compile path under test is ever exercised, so
+    # the smoke test would report a model-construction bug as a MIGraphX one.
+    axes = numpy_helper.from_array(np.array([1], dtype=np.int64), "AXES")
     nodes = [
         helper.make_node("Gather", ["input", "IDX"], ["g"], axis=1),
-        helper.make_node("Squeeze", ["g"], ["s"], axes=[1]),
+        helper.make_node("Squeeze", ["g", "AXES"], ["s"]),
         helper.make_node("MatMul", ["s", "W"], ["mm"]),
         helper.make_node("Add", ["mm", "B"], ["output"]),
     ]
-    graph = helper.make_graph(nodes, "smoke", [X], [Y], initializer=[w, b, idx])
+    graph = helper.make_graph(nodes, "smoke", [X], [Y], initializer=[w, b, idx, axes])
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
     model.ir_version = 8
 

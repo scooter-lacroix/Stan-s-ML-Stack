@@ -31,6 +31,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::core::registry::InstalledComponentRegistry;
+use crate::installers::components::freetoken;
 use crate::platform::environment::{
     command_on_path, mlstack_global_dir, resolve_canonical_python_bin, resolve_user_home,
 };
@@ -70,7 +71,10 @@ const ML_PIP_PACKAGES: &[&str] = &[
     "xformers",
     "accelerate",
     "transformers",
-    "freetoken",
+    // FreeToken is deliberately ABSENT: it lives in its own venv, so listing it
+    // here asked the SHARED interpreter to uninstall a package it never had and
+    // left the real install (venv + launcher) on disk. See
+    // `remove_freetoken_artifacts`.
 ];
 
 /// Options for [`uninstall_stack`].
@@ -140,6 +144,13 @@ pub fn uninstall_stack(opts: &UninstallOptions) -> anyhow::Result<UninstallRepor
     // uninstall consults it instead of relying solely on the hardcoded list).
     let mut pkgs: Vec<String> = ML_PIP_PACKAGES.iter().map(|s| s.to_string()).collect();
     pkgs.extend(crate::core::registry::InstalledComponentRegistry::load().all_pip_packages());
+    // FreeToken's `freetoken` package belongs to its dedicated venv, not this
+    // interpreter, so it must not reach the shared pip uninstall from EITHER
+    // source — the curated list above excludes it, and the registry records it
+    // as a pip package (installer.rs `component_pip_packages`), so filter the
+    // union rather than the constant. Its venv + launcher are removed as
+    // artifacts instead (`remove_freetoken_artifacts`).
+    pkgs.retain(|p| p != "freetoken");
     pkgs.sort();
     pkgs.dedup();
     report.pip_uninstall_attempted = pkgs.clone();
@@ -165,6 +176,16 @@ pub fn uninstall_stack(opts: &UninstallOptions) -> anyhow::Result<UninstallRepor
         )),
         Err(e) => report.note(format!("could not run {python} -m pip ({e})")),
     }
+
+    // 1b. FreeToken's dedicated venv + launcher.
+    //
+    // Its artifacts are NOT pip packages in the shared env: the venv lives at
+    // ~/.mlstack/venvs/freetoken and the shim at ~/.mlstack/bin/ft. Removing
+    // only the registry entry (step 5) left both behind, so "uninstall" left a
+    // runnable FreeToken that the registry no longer knew about. Remove the
+    // two managed artifacts; the clone at ~/.mlstack/freetoken, logs and caches
+    // are data, not install receipts, and stay unless --purge-mlstack-dir.
+    remove_freetoken_artifacts(&home, &mut report);
 
     // 2. ROCm/amdgpu system packages (cross-distro) unless --keep-rocm.
     if !opts.keep_rocm {
@@ -614,6 +635,49 @@ fn clean_corrupted_pip_distributions(
     }
 }
 
+/// Remove FreeToken's dedicated venv and its `~/.mlstack/bin/ft` launcher.
+///
+/// FreeToken is the one component installed OUTSIDE the shared env: a venv at
+/// `~/.mlstack/venvs/freetoken` plus a launcher shim at `~/.mlstack/bin/ft`.
+/// Neither is a pip package of the canonical interpreter, so the shared
+/// `pip uninstall` never touched them and both survived a normal uninstall.
+///
+/// Scope: the two ARTIFACTS only. The clone at `~/.mlstack/freetoken`, logs and
+/// caches are user data and are left alone (as `--purge-mlstack-dir` is what
+/// takes the whole data root).
+///
+/// The paths come from the shared FreeToken resolver (honouring
+/// `FREETOKEN_VENV_PYTHON`), so uninstall removes the install that is actually
+/// in use rather than the default one.
+fn remove_freetoken_artifacts(home: &std::path::Path, report: &mut UninstallReport) {
+    let venv = freetoken::freetoken_venv_dir_for(
+        freetoken::freetoken_venv_python_override().as_deref(),
+        home,
+    );
+    let launcher = freetoken::freetoken_launcher_path(home);
+    for target in [&venv, &launcher] {
+        // `symlink_metadata`: a symlinked venv is a pointer, and only the
+        // pointer belongs to the install directory.
+        let Ok(meta) = std::fs::symlink_metadata(target) else {
+            continue;
+        };
+        let removed = if meta.is_dir() {
+            std::fs::remove_dir_all(target)
+        } else {
+            std::fs::remove_file(target)
+        };
+        match removed {
+            Ok(()) => report
+                .env_files_removed
+                .push(format!("(freetoken) {}", target.display())),
+            Err(e) => report.note(format!(
+                "could not remove FreeToken artifact {}: {e}",
+                target.display()
+            )),
+        }
+    }
+}
+
 /// Remove the env files Rusty wrote.
 fn remove_env_files(home: &std::path::Path, report: &mut UninstallReport) {
     let targets = [
@@ -763,6 +827,46 @@ mod tests {
             after.contains("MLSTACK_ENV_FILE=.mlstack_env"),
             "assignment preserved: {after}"
         );
+    }
+
+    #[test]
+    fn remove_freetoken_artifacts_removes_venv_and_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let venv_bin = freetoken::freetoken_default_venv_dir(home).join("bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        std::fs::write(venv_bin.join("python"), "").unwrap();
+        std::fs::write(venv_bin.join("ft"), "").unwrap();
+        let launcher = freetoken::freetoken_launcher_path(home);
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
+        // Data that must SURVIVE an ordinary uninstall.
+        let clone = home.join(".mlstack/freetoken/README.md");
+        std::fs::create_dir_all(clone.parent().unwrap()).unwrap();
+        std::fs::write(&clone, "source").unwrap();
+        let log = home.join(".mlstack/logs/freetoken.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "log").unwrap();
+
+        let mut report = UninstallReport::default();
+        remove_freetoken_artifacts(home, &mut report);
+
+        assert!(!freetoken::freetoken_default_venv_dir(home).exists());
+        assert!(!launcher.exists());
+        assert_eq!(report.env_files_removed.len(), 2, "{:?}", report.env_files_removed);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        // Logs, caches and the clone are not install receipts.
+        assert!(clone.exists(), "the clone is user data");
+        assert!(log.exists(), "logs survive");
+    }
+
+    #[test]
+    fn remove_freetoken_artifacts_is_a_noop_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut report = UninstallReport::default();
+        remove_freetoken_artifacts(dir.path(), &mut report);
+        assert!(report.env_files_removed.is_empty());
+        assert!(report.warnings.is_empty(), "absent artifacts are not errors");
     }
 
     #[test]

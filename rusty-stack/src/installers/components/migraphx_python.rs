@@ -427,8 +427,14 @@ impl MigraphxPythonInstaller {
                 env: vec![],
             },
             // 4. Configure: GPU only (CK JIT lib absent from distro CK 7.2.4),
-            //    no MLIR (distro migraphx has no rocmlir dep), python/tests/
-            //    examples off, ROCm clang, GPU arch, user install prefix.
+            //    no MLIR (distro migraphx has no rocmlir dep), python/examples
+            //    off, ROCm clang, GPU arch, user install prefix. Tests are off
+            //    TWICE, deliberately: rocm-7.2.3 gates its test dir on
+            //    BUILD_TESTING (which CTest enables by default and which puts
+            //    the test targets in the default build), not on
+            //    MIGRAPHX_ENABLE_TEST — without BUILD_TESTING=OFF this
+            //    "core-only" build compiles the whole test suite anyway, on an
+            //    install that already takes 30-90 min.
             ShellCommand {
                 program: "cmake".to_string(),
                 args: vec![
@@ -448,6 +454,7 @@ impl MigraphxPythonInstaller {
                     "-DMIGRAPHX_ENABLE_CPU=Off".to_string(),
                     "-DMIGRAPHX_USE_COMPOSABLEKERNEL=Off".to_string(),
                     "-DMIGRAPHX_ENABLE_MLIR=Off".to_string(),
+                    "-DBUILD_TESTING=OFF".to_string(),
                     format!("-DCMAKE_INSTALL_PREFIX={prefix}"),
                 ],
                 env: vec![],
@@ -827,6 +834,13 @@ mod tests {
         assert!(cmds[3]
             .args
             .contains(&"-DMIGRAPHX_ENABLE_PYTHON=Off".to_string()));
+        // rocm-7.2.3 gates its test dir on BUILD_TESTING (CTest default ON),
+        // so MIGRAPHX_ENABLE_TEST=Off alone still compiles the whole suite.
+        assert!(
+            cmds[3].args.contains(&"-DBUILD_TESTING=OFF".to_string()),
+            "core-only build must not compile tests: {:?}",
+            cmds[3].args
+        );
         assert!(cmds[3]
             .args
             .iter()

@@ -921,6 +921,14 @@ pub fn normalize_mlstack_env(
 ) -> anyhow::Result<EnvUpdateResult> {
     let env_path = user_home.join(".mlstack_env");
 
+    // R06: BOTH branches below export ORT_MIGRAPHX_MODEL_CACHE_PATH, but nothing
+    // ever created the directory — MIGraphX writes compiled programs there and a
+    // failed save can fail inference inside the ORT MIGraphX EP. Creating it up
+    // front (ahead of the branch) covers the new-file AND the existing-file path
+    // in one place. The error is surfaced with `?`, never swallowed: a cache dir
+    // we cannot create is a silent inference failure later.
+    ensure_migraphx_cache_dir(user_home)?;
+
     let rocm_str = rocm_path.to_string_lossy();
     let rocm_lib_path = rocm_path.join("lib");
     let rocm_lib = rocm_lib_path.to_string_lossy();
@@ -1055,6 +1063,18 @@ export ORT_MIGRAPHX_MODEL_CACHE_PATH=\"{user_home}/.mlstack/migraphx_cache\"\n"
 // ===========================================================================
 // Private Helpers
 // ===========================================================================
+
+/// Create the MIGraphX compiled-program cache directory that
+/// `ORT_MIGRAPHX_MODEL_CACHE_PATH` points at.
+///
+/// The env exports the path ([`generate_env_file`] and
+/// [`normalize_env_contents`]), but MIGraphX does NOT create it — inside the ORT
+/// MIGraphX EP a failed save of a compiled program can fail inference. Called
+/// from [`normalize_mlstack_env`] so the directory exists whenever the path is
+/// exported.
+fn ensure_migraphx_cache_dir(user_home: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(user_home.join(".mlstack/migraphx_cache"))
+}
 
 /// Extract the variable key from an `export KEY=VALUE` line.
 fn extract_export_key(line: &str) -> Option<String> {
@@ -1444,6 +1464,49 @@ export LD_LIBRARY_PATH=\"/opt/rocm-6.0/lib:/opt/rocm-6.0/hip/lib:/opt/rocm-6.0/o
             contents.contains("export ROCM_PATH=/opt/rocm\n")
                 || contents.contains("export ROCM_PATH=/opt/rocm\r"),
             "Should update ROCM_PATH"
+        );
+    }
+
+    #[test]
+    fn test_normalize_mlstack_env_creates_migraphx_cache_both_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let rocm_path = Path::new("/opt/rocm");
+        let cache_dir = dir.path().join(".mlstack/migraphx_cache");
+        // The exported value the env file must carry for this user_home.
+        let expected_export = format!(
+            "export ORT_MIGRAPHX_MODEL_CACHE_PATH=\"{}/.mlstack/migraphx_cache\"",
+            dir.path().to_string_lossy()
+        );
+
+        // Branch 1 — NEW file. R06: the env exports the cache path, so the
+        // directory must already exist after normalization.
+        assert!(!cache_dir.exists());
+        let result = normalize_mlstack_env(dir.path(), "/usr/bin/python3", rocm_path).unwrap();
+        assert_eq!(result, EnvUpdateResult::Created);
+        assert!(
+            cache_dir.is_dir(),
+            "new-file branch must create ~/.mlstack/migraphx_cache"
+        );
+        let contents = fs::read_to_string(dir.path().join(".mlstack_env")).unwrap();
+        assert!(
+            contents.contains(&expected_export),
+            "exported cache path must match the created dir: {contents}"
+        );
+
+        // Branch 2 — EXISTING file, with the cache dir removed behind our back
+        // (an old install that exported the path but never created the dir).
+        fs::remove_dir_all(dir.path().join(".mlstack")).unwrap();
+        assert!(!cache_dir.exists());
+        let result = normalize_mlstack_env(dir.path(), "/usr/bin/python3", rocm_path).unwrap();
+        assert_eq!(result, EnvUpdateResult::Unchanged);
+        assert!(
+            cache_dir.is_dir(),
+            "existing-file branch must create ~/.mlstack/migraphx_cache"
+        );
+        let contents = fs::read_to_string(dir.path().join(".mlstack_env")).unwrap();
+        assert!(
+            contents.contains(&expected_export),
+            "exported cache path must match the created dir: {contents}"
         );
     }
 

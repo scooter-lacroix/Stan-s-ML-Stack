@@ -327,8 +327,14 @@ impl LlamaCppInstaller {
     /// installs whose binaries lack an embedded RPATH (e.g. prebuilt
     /// archives). Extra args pass straight through to llama-server.
     pub fn launcher_script(&self) -> String {
+        // Resolve the prefix from CONFIG, not a hardcoded default: a launcher
+        // pinned to ~/.mlstack/components/llama-cpp exec'd a missing binary for a
+        // custom install_prefix — or worse, a STALE older installation still
+        // sitting at the default path. The default prefix renders the exact same
+        // bytes as before.
+        let prefix = self.config.install_prefix();
         format!(
-            "#!/bin/sh\n# rusty-stack Rusty Llama launcher: run llama-server with the stack env.\n# Sources ~/.mlstack_env (ROCm device mask, iGPUs excluded) and puts the\n# component lib/ on LD_LIBRARY_PATH so it works even when the installed\n# binaries carry no embedded RPATH. Bypass with the raw binary at\n# ~/.mlstack/components/llama-cpp/bin/llama-server.\n[ -f \"$HOME/.mlstack_env\" ] && . \"$HOME/.mlstack_env\"\nLLAMA_HOME=\"$HOME/.mlstack/components/llama-cpp\"\ncase \":${{LD_LIBRARY_PATH:-}}:\" in\n    *:\"$LLAMA_HOME/lib\":*) ;;\n    *) export LD_LIBRARY_PATH=\"$LLAMA_HOME/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\" ;;\nesac\nexec \"$LLAMA_HOME/bin/llama-server\" \"$@\"\n"
+            "#!/bin/sh\n# rusty-stack Rusty Llama launcher: run llama-server with the stack env.\n# Sources ~/.mlstack_env (ROCm device mask, iGPUs excluded) and puts the\n# component lib/ on LD_LIBRARY_PATH so it works even when the installed\n# binaries carry no embedded RPATH. Bypass with the raw binary at\n# ~/{prefix}/bin/llama-server.\n[ -f \"$HOME/.mlstack_env\" ] && . \"$HOME/.mlstack_env\"\nLLAMA_HOME=\"$HOME/{prefix}\"\ncase \":${{LD_LIBRARY_PATH:-}}:\" in\n    *:\"$LLAMA_HOME/lib\":*) ;;\n    *) export LD_LIBRARY_PATH=\"$LLAMA_HOME/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\" ;;\nesac\nexec \"$LLAMA_HOME/bin/llama-server\" \"$@\"\n"
         )
     }
 
@@ -361,7 +367,10 @@ impl LlamaCppInstaller {
         }
         created.push(launcher_path.display().to_string());
 
-        let installed_bin = resolve_install_bin_dir(home);
+        // Symlink into the CONFIGURED bin dir — the same one the launcher and
+        // the build install into. resolve_install_bin_dir() is the fixed default
+        // and would leave every custom-prefix install with links to nothing.
+        let installed_bin = self.config.install_bin_dir(home);
         for name in PATH_BINARIES {
             let target = installed_bin.join(name);
             if !target.exists() {
@@ -2479,6 +2488,47 @@ mod tests {
         assert!(!bin_dir.join("llama-bench").exists());
         // Log mentions everything created (launcher + 2 symlinks)
         assert_eq!(created.len(), 3, "created = {created:?}");
+    }
+
+    #[test]
+    fn custom_install_prefix_drives_launcher_and_symlinks() {
+        // R35: the launcher hardcoded the default prefix and expose_on_path
+        // resolved symlink targets from the fixed default bin dir, so a custom
+        // install_prefix exec'd a missing binary — or a STALE older install at
+        // the default path. Launcher and link target must both follow the config.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_str().unwrap();
+        let inst = LlamaCppInstaller::new(LlamaCppConfig {
+            install_prefix: Some(".mlstack/custom-llama".to_string()),
+            ..Default::default()
+        });
+
+        let script = inst.launcher_script();
+        assert!(script.contains("LLAMA_HOME=\"$HOME/.mlstack/custom-llama\""));
+        assert!(script.contains("~/.mlstack/custom-llama/bin/llama-server"));
+        assert!(!script.contains("$HOME/.mlstack/components/llama-cpp"));
+
+        let custom_bin = inst.config.install_bin_dir(home);
+        assert_eq!(
+            custom_bin,
+            PathBuf::from(home).join(".mlstack/custom-llama/bin")
+        );
+        std::fs::create_dir_all(&custom_bin).unwrap();
+        std::fs::write(custom_bin.join("llama-server"), "#!/bin/sh\n").unwrap();
+
+        inst.expose_on_path(home).expect("expose_on_path failed");
+
+        let bin_dir = PathBuf::from(home).join(".mlstack").join("bin");
+        let link = bin_dir.join("llama-server");
+        let meta = std::fs::symlink_metadata(&link).expect("llama-server symlink missing");
+        assert!(
+            meta.file_type().is_symlink(),
+            "llama-server must be a symlink"
+        );
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            custom_bin.join("llama-server")
+        );
     }
 
     #[test]
