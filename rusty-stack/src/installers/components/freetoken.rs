@@ -184,6 +184,51 @@ pub fn freetoken_venv_from_interpreter(interpreter: &Path) -> PathBuf {
     }
 }
 
+/// Why a resolved FreeToken venv may NOT be deleted, or `None` if it may be.
+///
+/// THE ownership rule for recursive deletion, shared by every caller that
+/// removes a FreeToken venv — `uninstall.rs` and the installer's force-reinstall
+/// path. It lives here, next to the path resolver, because the resolver is what
+/// makes the danger: `freetoken_venv_from_interpreter` takes the GRANDPARENT of
+/// the override interpreter, so a uv alias at `~/.local/bin/python` resolves to
+/// `~/.local` and `remove_dir_all` would take the operator's whole tree.
+///
+/// The override is a PROBE hint — where to look for the interpreter — not an
+/// ownership claim. Two independent gates, both required:
+/// 1. strictly inside the managed root (`<home>/.mlstack`), the only place
+///    Rusty writes;
+/// 2. an actual virtualenv (`pyvenv.cfg` present).
+///
+/// `starts_with` is LEXICAL, so `<home>/.mlstack/../.local` satisfies the root
+/// prefix while resolving outside it. Traversal components are therefore
+/// rejected BEFORE the prefix test is allowed to mean anything.
+pub fn freetoken_venv_removal_refusal(home: &Path, target: &Path) -> Option<String> {
+    let managed_root = home.join(".mlstack");
+    if target
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Some(format!(
+            "refusing to remove FreeToken venv {}: path contains a '..' traversal",
+            target.display()
+        ));
+    }
+    if target == managed_root || !target.starts_with(&managed_root) {
+        return Some(format!(
+            "refusing to remove FreeToken venv {}: not strictly inside the managed root {}",
+            target.display(),
+            managed_root.display()
+        ));
+    }
+    if !target.join("pyvenv.cfg").is_file() {
+        return Some(format!(
+            "refusing to remove FreeToken venv {}: not a virtualenv (no pyvenv.cfg)",
+            target.display()
+        ));
+    }
+    None
+}
+
 /// THE precedence rule for FreeToken's venv: a non-empty override wins,
 /// otherwise the canonical `<home>/.mlstack/venvs/freetoken`.
 ///
@@ -1196,5 +1241,64 @@ mod tests {
         let plain_cmd = inst.build_venv_create_command(false);
         assert!(plain_cmd.program.contains("python"));
         assert!(plain_cmd.args.contains(&"-m".to_string()));
+    }
+
+    /// The force-reinstall path deletes the venv too, so it must apply the SAME
+    /// ownership rule as uninstall. It used to delete `inst.config.venv_dir()`
+    /// unconditionally: with a `FREETOKEN_VENV_PYTHON` override at
+    /// `~/.local/bin/python` the grandparent is `~/.local`, so `--force` wiped
+    /// the operator's whole tree before the install even started.
+    ///
+    /// This pins the rule both callers now share, across the exact override
+    /// shapes that resolve outside the managed root.
+    #[test]
+    fn force_reinstall_refuses_venv_outside_managed_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+
+        // A uv alias: grandparent is ~/.local, well outside ~/.mlstack.
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::write(local_bin.join("python"), "").unwrap();
+        let alias_venv = freetoken_venv_from_interpreter(&local_bin.join("python"));
+        assert_eq!(alias_venv, home.join(".local"));
+
+        let reason = freetoken_venv_removal_refusal(home, &alias_venv)
+            .expect("force reinstall must refuse a venv outside the managed root");
+        assert!(
+            reason.contains("not strictly inside the managed root"),
+            "the refusal must name the ownership gate: {reason}"
+        );
+
+        // The managed root itself is not a venv target even with pyvenv.cfg.
+        let managed_root = home.join(".mlstack");
+        std::fs::create_dir_all(&managed_root).unwrap();
+        std::fs::write(managed_root.join("pyvenv.cfg"), "").unwrap();
+        assert!(
+            freetoken_venv_removal_refusal(home, &managed_root).is_some(),
+            "the managed root itself must never be a removal target"
+        );
+
+        // Traversal is rejected before the (lexical) prefix test can pass.
+        let escaped = home.join(".mlstack/../.local/venv");
+        std::fs::create_dir_all(&escaped).unwrap();
+        std::fs::write(escaped.join("pyvenv.cfg"), "").unwrap();
+        let reason = freetoken_venv_removal_refusal(home, &escaped)
+            .expect("'..' must never authorise a recursive delete");
+        assert!(
+            reason.contains("'..' traversal"),
+            "the refusal must name the traversal: {reason}"
+        );
+
+        // A real managed venv IS removable — otherwise the guard would break
+        // force reinstall instead of protecting it.
+        let real_venv = freetoken_default_venv_dir(home);
+        std::fs::create_dir_all(&real_venv).unwrap();
+        std::fs::write(real_venv.join("pyvenv.cfg"), "").unwrap();
+        assert_eq!(
+            freetoken_venv_removal_refusal(home, &real_venv),
+            None,
+            "the canonical managed venv must stay removable"
+        );
     }
 }

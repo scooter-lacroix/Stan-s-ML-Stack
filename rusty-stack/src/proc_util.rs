@@ -62,6 +62,23 @@ fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>) -> JoinHandle<std::io
 /// (the [REGRESSION] this constant exists to prevent).
 const READER_EOF_GRACE: Duration = Duration::from_millis(200);
 
+/// The `sh -c` script that SIGKILLs a whole process group, given the leader pid
+/// as `$1`.
+///
+/// One definition, used by both the kill path and its test: the test must
+/// exercise the SHIPPED string, not a copy that can drift away from it.
+///
+/// NO `--` END-OF-OPTIONS MARKER. dash's builtin rejects it: `kill -KILL --
+/// -1234` prints `kill: Illegal number: -` and signals nothing. dash is /bin/sh
+/// on Debian/Ubuntu, which is most of where this stack installs, so the marker
+/// made the no-`unix-deps` path a no-op. The leader then survived, the
+/// following `child.wait()` blocked on the original command, and the deadline
+/// was bypassed entirely (a 100 ms probe of `sleep 1` took ~1 s). The pid is
+/// numeric by construction (it came from `Child::id`), so it can never be
+/// mistaken for an option and needs no marker.
+#[cfg(unix)]
+const GROUP_KILL_SH: &str = "kill -KILL -\"$1\"";
+
 /// SIGKILL the probe's whole process group.
 ///
 /// The leader is spawned with `process_group(0)`, so its pid doubles as its
@@ -91,7 +108,7 @@ fn kill_probe_group(leader_pid: u32) {
         // specific `kill` binary being on `PATH`.
         let _ = Command::new("sh")
             .arg("-c")
-            .arg("kill -KILL -- -\"$1\"")
+            .arg(GROUP_KILL_SH)
             .arg("sh")
             .arg(leader_pid.to_string())
             .stdin(std::process::Stdio::null())
@@ -364,5 +381,75 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         panic!("descendant {descendant} survived the timeout — the process group was never signalled");
+    }
+
+    /// The std-only group-kill form must actually signal, and must not use the
+    /// `--` end-of-options marker.
+    ///
+    /// `kill -KILL -- -PID` is accepted by bash's builtin but REJECTED by dash's
+    /// (`kill: Illegal number: -`), so a matrix run on a bash host hid the bug
+    /// entirely. dash is /bin/sh on Debian/Ubuntu — most of the install base —
+    /// and there the marker made the no-`unix-deps` path a silent no-op: the
+    /// leader survived, the following `child.wait()` blocked on the original
+    /// command, and the deadline was bypassed (a 100 ms probe of `sleep 1` took
+    /// ~1 s).
+    ///
+    /// Two arms, because they cover different hosts:
+    /// 1. PORTABLE — the shipped string must contain no `--` marker. Runs
+    ///    everywhere and is what fails on a bash-only machine.
+    /// 2. dash — when dash exists, run the shipped string and prove the target
+    ///    actually died. Skipped (with a note) where dash is not installed,
+    ///    because bash cannot disprove the dash behaviour.
+    #[cfg(unix)]
+    #[test]
+    fn group_kill_form_is_accepted_by_dash_builtin() {
+        use std::os::unix::process::CommandExt;
+
+        // Arm 1: the property itself, checkable on any host.
+        assert!(
+            !GROUP_KILL_SH.contains("--"),
+            "GROUP_KILL_SH must not pass an end-of-options marker, or dash's \
+             builtin rejects it and the group is never signalled: {GROUP_KILL_SH:?}"
+        );
+
+        // Arm 2: behavioural proof where dash actually exists.
+        let dash = ["/bin/dash", "/usr/bin/dash"]
+            .iter()
+            .find(|p| std::path::Path::new(p).exists());
+        let Some(dash) = dash else {
+            eprintln!(
+                "note: dash is not installed here (/bin/sh is not dash), so the \
+                 behavioural arm is skipped; arm 1 still guards the form"
+            );
+            return;
+        };
+
+        // Own process group, exactly like `run_command_timeout` sets up: the
+        // child's pgid is its pid, so `-pid` names it.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("60").process_group(0);
+        let mut leader = cmd.spawn().expect("sleep must spawn");
+        let pid = leader.id();
+
+        let out = Command::new(dash)
+            .arg("-c")
+            .arg(GROUP_KILL_SH)
+            .arg("sh")
+            .arg(pid.to_string())
+            .output()
+            .expect("dash must run");
+        assert!(
+            out.status.success(),
+            "dash rejected {GROUP_KILL_SH:?} ({}) — the probe would never die: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+
+        // Syntax acceptance is not the property we care about: the signal is.
+        let exited = leader.wait().expect("the leader must be reapable");
+        assert!(
+            !exited.success(),
+            "the leader survived a successful dash kill, so nothing was signalled"
+        );
     }
 }

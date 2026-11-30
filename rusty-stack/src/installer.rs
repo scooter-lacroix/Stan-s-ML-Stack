@@ -5618,10 +5618,33 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             // while the clone it depended on may already have been deleted — and
             // force mode then reported a clean reinstall that never happened.
             // "Not found" is the one benign failure (the dir is already gone).
+            //
+            // OWNERSHIP (P1): `venv_dir` comes from the FREETOKEN_VENV_PYTHON
+            // override when one is exported, and that override is resolved by
+            // taking the GRANDPARENT of the interpreter. A uv alias at
+            // `~/.local/bin/python` therefore resolves to `~/.local`, and an
+            // unguarded recursive delete would wipe the operator's whole tree
+            // before the install even starts. The same refusal the uninstall
+            // path uses is applied here — one rule, both caller sites.
             if force {
-                for dir in [&venv_dir, &clone_dir] {
-                    remove_managed_dir(dir, sudo_pw, sender, &component.name)?;
+                // `ctx.user_home` is the resolved MLStack home (the `.mlstack`
+                // owner), which is exactly the root the refusal test needs: the
+                // venv must live INSIDE it and look like a venv. See
+                // `freetoken_venv_removal_refusal` for both gates.
+                let user_home = std::path::PathBuf::from(ctx.user_home);
+                if let Some(reason) =
+                    crate::installers::components::freetoken::freetoken_venv_removal_refusal(
+                        &user_home,
+                        &venv_dir,
+                    )
+                {
+                    if venv_dir.exists() {
+                        bail!("{reason}");
+                    }
+                } else {
+                    remove_managed_dir(&venv_dir, sudo_pw, sender, &component.name)?;
                 }
+                remove_managed_dir(&clone_dir, sudo_pw, sender, &component.name)?;
             }
 
             // Step 1: create the dedicated venv (uv preferred: the managed

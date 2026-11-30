@@ -278,6 +278,24 @@ if [ -n "${{HIP_VISIBLE_DEVICES:-}}" ]; then
     if [ -z "${{ROCR_VISIBLE_DEVICES:-}}" ]; then
         unset ROCR_VISIBLE_DEVICES
     fi
+elif [ -n "${{ROCR_VISIBLE_DEVICES:-}}" ]; then
+    # ROCr-ONLY operator mask. This branch used to be unreachable: with HIP unset
+    # the launcher overwrote the export with the install-time list and unset
+    # ROCr, so on a shared multi-GPU host a launcher generated with both cards
+    # exposed BOTH even though the operator had pinned one — and vLLM could
+    # allocate on another workload's GPU. The operator's selection wins.
+    #
+    # Derive HIP from it rather than dropping it: ROCr filters and RENUMBERS, so
+    # a single selected ordinal is slot 0 to every later layer (the
+    # DeviceMask::hip_value rule). A GPU-<uuid> token is a device identity, not
+    # a position, and stays verbatim.
+    _sel="${{ROCR_VISIBLE_DEVICES%%,*}}"
+    _sel=$(printf '%s' "$_sel" | tr -d ' ')
+    case "$_sel" in
+        GPU-*) export HIP_VISIBLE_DEVICES="$_sel" ;;
+        *) export HIP_VISIBLE_DEVICES="0" ;;
+    esac
+    echo "[vllm-serve] deriving HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES from ROCR_VISIBLE_DEVICES=$ROCR_VISIBLE_DEVICES"
 else
     export HIP_VISIBLE_DEVICES="{gpus}"
     unset ROCR_VISIBLE_DEVICES
@@ -1110,6 +1128,111 @@ mod tests {
     #[cfg(test)]
     mod launcher_tests {
         use super::*;
+
+        /// Extract the GPU-visibility `if/elif/else` block verbatim, so the test
+        /// exercises the shipped text instead of a copy that can drift.
+        fn visibility_block(script: &str) -> String {
+            let start = script
+                .find("if [ -n \"${HIP_VISIBLE_DEVICES:-}\" ]")
+                .expect("the launcher must contain the visibility branch");
+            let tail = &script[start..];
+            let end = tail
+                .find("export HSA_ENABLE_SDMA=0")
+                .expect("the visibility branch must be followed by the SDMA guard");
+            tail[..end].to_string()
+        }
+
+        /// Run the shipped visibility block with the given operator mask and
+        /// report `${HIP_VISIBLE_DEVICES}/${ROCR_VISIBLE_DEVICES}` afterwards.
+        fn run_visibility_block(script: &str, hip: Option<&str>, rocr: Option<&str>) -> String {
+            let block = visibility_block(script);
+            // `{gpus}` is the format! placeholder the installer substitutes.
+            let block = block.replace("{gpus}", "0,1");
+            let body = format!(
+                "HIP_VISIBLE_DEVICES='{hip}'\nexport HIP_VISIBLE_DEVICES\n\
+                 ROCR_VISIBLE_DEVICES='{rocr}'\nexport ROCR_VISIBLE_DEVICES\n\
+                 unset HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES\n\
+                 {setup}\n{{ {block} }} >/dev/null 2>&1\n\
+                 printf '%s/%s' \"${{HIP_VISIBLE_DEVICES-}}\" \"${{ROCR_VISIBLE_DEVICES-}}\"",
+                hip = hip.unwrap_or(""),
+                rocr = rocr.unwrap_or(""),
+                setup = match (hip, rocr) {
+                    (Some(h), Some(r)) => format!(
+                        "export HIP_VISIBLE_DEVICES='{h}'; export ROCR_VISIBLE_DEVICES='{r}'"
+                    ),
+                    (Some(h), None) => format!("export HIP_VISIBLE_DEVICES='{h}'"),
+                    (None, Some(r)) => format!("export ROCR_VISIBLE_DEVICES='{r}'"),
+                    (None, None) => String::new(),
+                },
+            );
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&body)
+                .output()
+                .expect("sh must run the visibility block");
+            assert!(
+                out.status.success(),
+                "visibility block failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        }
+
+        /// A ROCr-ONLY operator mask must not be widened to the install-time GPU
+        /// list. Before this branch existed, HIP unset sent control to the
+        /// `else`, which exported `HIP_VISIBLE_DEVICES=<all install GPUs>` and
+        /// unset ROCr — so a launcher built on a two-GPU host exposed both cards
+        /// to vLLM even though the operator had pinned one, letting a shared
+        /// host allocate on a GPU running someone else's work.
+        ///
+        /// Non-vacuity: delete the `elif` branch and this returns `0,1/` instead
+        /// of `0/2`, which is exactly the widening being prevented.
+        #[test]
+        fn rocr_only_operator_mask_is_honored_not_widened() {
+            let script = VllmInstaller::new(VllmConfig {
+                python_bin: "/managed/python".to_string(),
+                ..Default::default()
+            })
+            .launcher_script_with_gpus("0,1");
+
+            // ROCr pins physical card 2, HIP is unset. ROCr filters and
+            // renumbers, so the single survivor is slot 0 downstream.
+            assert_eq!(
+                run_visibility_block(&script, None, Some("2")),
+                "0/2",
+                "a ROCr-only pin must keep ROCr and derive HIP slot 0, not fall \
+                 back to the install-time GPU list"
+            );
+
+            // A GPU uuid is an identity, not a position: it passes verbatim.
+            assert_eq!(
+                run_visibility_block(&script, None, Some("GPU-abc123")),
+                "GPU-abc123/GPU-abc123",
+                "a uuid token must not be renumbered to an ordinal"
+            );
+
+            // An explicit HIP pin still wins outright and needs no ROCr base.
+            assert_eq!(
+                run_visibility_block(&script, Some("1"), Some("2")),
+                "1/2",
+                "an operator HIP pin must be honored and an accompanying ROCr \
+                 base kept"
+            );
+            assert_eq!(
+                run_visibility_block(&script, Some("1"), None),
+                "1/",
+                "a HIP-only pin needs no ROCr base"
+            );
+
+            // No operator mask at all: the install-time list is the default.
+            assert_eq!(
+                run_visibility_block(&script, None, None),
+                "0,1/",
+                "with no operator mask the install-time GPU list applies and \
+                 ROCr must be cleared"
+            );
+        }
+
         #[test]
         fn launcher_sanitizes_spawn_environment() {
             let inst = VllmInstaller::new(VllmConfig {

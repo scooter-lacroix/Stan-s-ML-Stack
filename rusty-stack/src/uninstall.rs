@@ -639,52 +639,22 @@ fn clean_corrupted_pip_distributions(
     }
 }
 
-/// The FreeToken venv that uninstall may delete, or why it may not.
+/// Resolve the FreeToken venv and decide whether it may be deleted.
 ///
-/// Uninstall previously deleted whatever `FREETOKEN_VENV_PYTHON` resolved to,
-/// taking the grandparent of the override interpreter. A uv interpreter alias
-/// lives at `~/.local/bin/python`, whose grandparent is `~/.local` — so an
-/// ordinary `rm -rf` of "FreeToken's venv" destroyed the whole `~/.local` tree,
-/// including installs FreeToken never touched. The override is a PROBE hint, not
-/// an ownership claim, so it can never on its own authorize a recursive delete.
-///
-/// Two independent gates, both required:
-/// 1. strictly inside the managed root (`<home>/.mlstack`) — the only place
-///    Rusty writes;
-/// 2. an actual virtualenv (`pyvenv.cfg` present) — the thing we mean to remove.
-///
-/// `starts_with` is LEXICAL, so `~/.mlstack/../.local` satisfies the root prefix
-/// while resolving to `~/.local`. Traversal components are therefore rejected
-/// before the prefix test is allowed to mean anything.
-fn freetoken_venv_removal_target(
+/// The ownership RULE lives in `freetoken::freetoken_venv_removal_refusal` so the
+/// installer's force-reinstall path enforces exactly the same rule — one
+/// definition, two callers, no chance of one path being hardened and the other
+/// forgotten. The target is resolved ONCE and returned even on refusal, so the
+/// caller can tell "refused because it is not ours" (worth reporting, something
+/// is there) from "refused because it does not exist" (just not installed) and
+/// without a second, redundant resolution.
+fn freetoken_venv_removal_decision(
     home: &std::path::Path,
     override_python: Option<&str>,
-) -> Result<PathBuf, String> {
+) -> (PathBuf, Option<String>) {
     let target = freetoken::freetoken_venv_dir_for(override_python, home);
-    let managed_root = home.join(".mlstack");
-    if target
-        .components()
-        .any(|component| matches!(component, std::path::Component::ParentDir))
-    {
-        return Err(format!(
-            "refusing to remove FreeToken venv {}: path contains a '..' traversal",
-            target.display()
-        ));
-    }
-    if target == managed_root || !target.starts_with(&managed_root) {
-        return Err(format!(
-            "refusing to remove FreeToken venv {}: not strictly inside the managed root {}",
-            target.display(),
-            managed_root.display()
-        ));
-    }
-    if !target.join("pyvenv.cfg").is_file() {
-        return Err(format!(
-            "refusing to remove FreeToken venv {}: not a virtualenv (no pyvenv.cfg)",
-            target.display()
-        ));
-    }
-    Ok(target)
+    let refusal = freetoken::freetoken_venv_removal_refusal(home, &target);
+    (target, refusal)
 }
 
 /// Remove one managed artifact, distinguishing "absent" from "unremovable".
@@ -744,13 +714,14 @@ fn remove_freetoken_artifacts(
     override_python: Option<&str>,
     report: &mut UninstallReport,
 ) {
-    match freetoken_venv_removal_target(home, override_python) {
-        Ok(venv) => remove_managed_artifact(&venv, report),
-        Err(reason) => {
+    let (venv, refusal) = freetoken_venv_removal_decision(home, override_python);
+    match refusal {
+        None => remove_managed_artifact(&venv, report),
+        Some(reason) => {
             // A refusal for a venv that does not exist is just "not installed"
             // and must stay silent; a refusal for one that DOES exist means we
             // deliberately declined to touch it, which the operator must see.
-            if freetoken::freetoken_venv_dir_for(override_python, home).exists() {
+            if venv.exists() {
                 report.note(reason);
             }
         }
