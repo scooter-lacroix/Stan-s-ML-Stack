@@ -220,6 +220,28 @@ pub fn freetoken_venv_removal_refusal(home: &Path, target: &Path) -> Option<Stri
             managed_root.display()
         ));
     }
+    // Lexical containment is not PHYSICAL containment: an intermediate
+    // directory under `.mlstack` can be a symlink to anywhere, so
+    // `<home>/.mlstack/alias/unrelated-venv` passes the prefix test while
+    // resolving to a directory outside the root — and `remove_dir_all`
+    // follows it. (symlink_metadata on the target only sees the FINAL
+    // component, which is a real directory, so it does not catch this.)
+    // Resolve both sides and require containment to survive resolution.
+    // Failure to canonicalize means the path does not exist or is not
+    // walkable — the pyvenv.cfg gate below refuses that case anyway, so a
+    // resolution error here is not a permit.
+    if let (Ok(real_target), Ok(real_root)) =
+        (std::fs::canonicalize(target), std::fs::canonicalize(&managed_root))
+    {
+        if !real_target.starts_with(&real_root) {
+            return Some(format!(
+                "refusing to remove FreeToken venv {}: resolves to {} outside the managed root {} (symlinked ancestor)",
+                target.display(),
+                real_target.display(),
+                real_root.display()
+            ));
+        }
+    }
     if !target.join("pyvenv.cfg").is_file() {
         return Some(format!(
             "refusing to remove FreeToken venv {}: not a virtualenv (no pyvenv.cfg)",
@@ -1300,5 +1322,43 @@ mod tests {
             None,
             "the canonical managed venv must stay removable"
         );
+
+        // SYMLINKED ANCESTOR (P1): `.mlstack/alias -> ~/.local` makes the
+        // lexical prefix test pass for a directory that physically lives
+        // outside the root. `remove_dir_all` follows it — reproduced:
+        // `rm -rf .mlstack/alias/unrelated-venv` deleted the external venv,
+        // and `symlink_metadata` on the target sees only the final component
+        // (a real directory), so it does not catch this either. The resolved
+        // containment check must refuse.
+        #[cfg(unix)]
+        {
+            let external = home.join(".local/unrelated-venv");
+            std::fs::create_dir_all(&external).unwrap();
+            std::fs::write(external.join("pyvenv.cfg"), "").unwrap();
+            std::fs::write(external.join("data.txt"), "precious").unwrap();
+            let alias = home.join(".mlstack/alias");
+            std::os::unix::fs::symlink(home.join(".local"), &alias).unwrap();
+            let through_alias = alias.join("unrelated-venv");
+
+            // Lexically the alias path IS inside the root...
+            assert!(
+                through_alias.starts_with(home.join(".mlstack")),
+                "precondition: the alias path must pass the LEXICAL prefix test"
+            );
+            // ...and it IS a real directory with pyvenv.cfg, so every earlier
+            // gate passes...
+            assert!(through_alias.join("pyvenv.cfg").is_file());
+            // ...so only the resolved-containment gate can refuse it.
+            let reason = freetoken_venv_removal_refusal(home, &through_alias)
+                .expect("a symlinked ancestor outside the root must be refused");
+            assert!(
+                reason.contains("symlinked ancestor"),
+                "the refusal must name the resolved-containment gate: {reason}"
+            );
+            assert!(
+                external.exists(),
+                "the external venv must be untouched — this test never deletes"
+            );
+        }
     }
 }

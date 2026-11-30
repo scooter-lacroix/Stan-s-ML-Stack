@@ -6999,17 +6999,22 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         // ── FastVideo ──────────────────────────────────────────────────
         "fastvideo" => {
             use crate::installers::components::fastvideo::{
-                detect_discrete_gpu_archs_from_sysfs, fastvideo_build_warning, post_checkout_plan,
-                resolve_install_gpu_archs, resolve_install_user, FastVideoConfig,
-                FastVideoInstallStep, FastVideoInstaller,
+                detect_discrete_gpu_archs_from_sysfs, detect_gpu_archs_from_sysfs,
+                fastvideo_build_warning, post_checkout_plan, resolve_install_gpu_archs,
+                resolve_install_user, FastVideoConfig, FastVideoInstallStep, FastVideoInstaller,
             };
-            let detected_archs =
-                detect_discrete_gpu_archs_from_sysfs(PathBuf::from("/sys/class/drm").as_path());
+            let drm_root = PathBuf::from("/sys/class/drm");
+            let detected_archs = detect_discrete_gpu_archs_from_sysfs(drm_root.as_path());
+            // The FULL enumeration, APU included and in kernel order. A
+            // visibility mask carries PHYSICAL ROCr ordinals, so it must index
+            // this — not the compacted discrete-only list above.
+            let enumerated_gpus = detect_gpu_archs_from_sysfs(drm_root.as_path());
             // Fallible on purpose: an unusable visibility mask must FAIL rather
             // than fall back to the hardcoded `gfx1100` default and build
             // FastVideo for an architecture nobody selected.
             let gpu_archs = resolve_install_gpu_archs(
                 &detected_archs,
+                &enumerated_gpus,
                 ctx.env_exports
                     .get("ROCR_VISIBLE_DEVICES")
                     .map(String::as_str),

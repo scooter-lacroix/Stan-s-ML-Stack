@@ -232,6 +232,27 @@ fn discrete_pci_id_to_gfx(device_id: &str) -> Option<&'static str> {
 /// Matching known discrete PCI IDs excludes APUs without relying on the global
 /// HSA override, which can otherwise collapse heterogeneous GPUs to one arch.
 pub fn detect_discrete_gpu_archs_from_sysfs(drm_root: &Path) -> Vec<String> {
+    detect_gpu_archs_from_sysfs(drm_root)
+        .into_iter()
+        .filter_map(|(_ordinal, device_id)| discrete_pci_id_to_gfx(&device_id).map(str::to_string))
+        .collect()
+}
+
+/// Every AMD GPU in stable `cardN` order as `(ordinal, PCI device id)`,
+/// APUs included.
+///
+/// This is the list a GPU visibility mask indexes. The mask carries PHYSICAL
+/// ROCr ordinals, which count every DRM node starting at 0 — APU included —
+/// while [`detect_discrete_gpu_archs_from_sysfs`] returns only the cards it
+/// recognizes as discrete, COMPACTED. The two disagree as soon as an APU is
+/// present: on an APU+dGPU host the dGPU is ROCr ordinal 1 but index 0 of the
+/// compacted list, so resolving a legitimate `ROCR_VISIBLE_DEVICES=1` against
+/// the compacted list finds nothing.
+///
+/// Unknown discrete device ids are kept rather than dropped, because the ordinal
+/// has to stay in step with the kernel's enumeration even when this build has no
+/// arch mapping for that card.
+pub fn detect_gpu_archs_from_sysfs(drm_root: &Path) -> Vec<(usize, String)> {
     let mut cards = match std::fs::read_dir(drm_root) {
         Ok(entries) => entries
             .filter_map(Result::ok)
@@ -247,14 +268,14 @@ pub fn detect_discrete_gpu_archs_from_sysfs(drm_root: &Path) -> Vec<String> {
 
     cards
         .into_iter()
-        .filter_map(|(_, card)| {
+        .filter_map(|(index, card)| {
             let device = card.join("device");
             let vendor = std::fs::read_to_string(device.join("vendor")).ok()?;
             if vendor.trim() != "0x1002" {
                 return None;
             }
             let device_id = std::fs::read_to_string(device.join("device")).ok()?;
-            discrete_pci_id_to_gfx(&device_id).map(str::to_string)
+            Some((index, device_id))
         })
         .collect()
 }
@@ -274,8 +295,18 @@ pub fn detect_discrete_gpu_archs_from_sysfs(drm_root: &Path) -> Vec<String> {
 ///   unusable, and that is an ERROR the operator must see;
 /// - nothing was enumerated at all -> there is no contradiction to report, and
 ///   the env/default chain in [`resolve_gpu_archs`] still applies.
+///
+/// `detected_archs` is the DISCRETE list and is COMPACTED. A visibility mask
+/// carries PHYSICAL ROCr ordinals, which count every DRM node including an APU,
+/// so indexing the compacted list is wrong the moment an APU exists: on an
+/// APU+dGPU host the dGPU is ROCr ordinal 1 but index 0 here, and a legitimate
+/// `ROCR_VISIBLE_DEVICES=1` selected nothing — this function then aborted a
+/// perfectly valid install. [`detect_gpu_archs_from_sysfs`] preserves the
+/// kernel's positions, so masks are resolved against THAT; the discrete list
+/// stays what it always was, the architecture source.
 pub fn resolve_install_gpu_archs(
     detected_archs: &[String],
+    enumerated_gpus: &[(usize, String)],
     rocr_visible_devices: Option<&str>,
     hip_visible_devices: Option<&str>,
     cuda_visible_devices: Option<&str>,
@@ -283,8 +314,24 @@ pub fn resolve_install_gpu_archs(
     gpu_arch_env: Option<&str>,
     detected_primary: Option<&str>,
 ) -> Result<String, String> {
+    // Positional view of the REAL enumeration: ordinal N is the Nth AMD DRM
+    // node, APU included, which is exactly what ROCr numbers.
+    let positional_archs: Vec<String> = enumerated_gpus
+        .iter()
+        .map(|(ordinal, device_id)| {
+            discrete_pci_id_to_gfx(device_id)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("card{ordinal}"))
+        })
+        .collect();
+    let positional = if positional_archs.is_empty() {
+        detected_archs
+    } else {
+        &positional_archs
+    };
+
     let selected = select_visible_gpu_archs(
-        detected_archs,
+        positional,
         rocr_visible_devices,
         hip_visible_devices,
         cuda_visible_devices,
@@ -295,12 +342,12 @@ pub fn resolve_install_gpu_archs(
         .map(str::trim)
         .find(|value| !value.is_empty());
     if let Some(mask) = mask {
-        if selected.is_empty() && !detected_archs.is_empty() {
+        if selected.is_empty() && !positional.is_empty() {
             return Err(format!(
                 "GPU visibility mask {mask:?} selects no usable device from the {} enumerated \
                  GPU(s); refusing to build FastVideo for a guessed architecture. Fix or unset \
                  ROCR_VISIBLE_DEVICES/HIP_VISIBLE_DEVICES/CUDA_VISIBLE_DEVICES.",
-                detected_archs.len()
+                positional.len()
             ));
         }
     }
@@ -1900,6 +1947,7 @@ mod tests {
         // install path must surface that instead of falling back to gfx1100.
         let err = resolve_install_gpu_archs(
             &gpus,
+            &[],
             Some("0,bad"),
             None,
             None,
@@ -1912,23 +1960,87 @@ mod tests {
         assert!(err.contains("0,bad"), "the offending mask is named: {err}");
 
         // Out-of-range ordinal: same story.
-        assert!(resolve_install_gpu_archs(&gpus, Some("9"), None, None, None, None, None).is_err());
+        assert!(resolve_install_gpu_archs(&gpus, &[], Some("9"), None, None, None, None, None).is_err());
 
         // A usable mask still resolves normally.
         assert_eq!(
-            resolve_install_gpu_archs(&gpus, Some("1"), None, None, None, None, None),
+            resolve_install_gpu_archs(&gpus, &[], Some("1"), None, None, None, None, None),
             Ok("gfx1102".to_string())
         );
 
         // Nothing enumerated at all is NOT a contradiction: there is no mask
         // vs. hardware conflict to report, so the env/default chain applies.
         assert_eq!(
-            resolve_install_gpu_archs(&[], Some("0,bad"), None, None, None, None, None),
+            resolve_install_gpu_archs(&[], &[], Some("0,bad"), None, None, None, None, None),
             Ok("gfx1100".to_string())
         );
         assert_eq!(
-            resolve_install_gpu_archs(&[], None, None, None, Some("gfx1201"), None, None),
+            resolve_install_gpu_archs(&[], &[], None, None, None, Some("gfx1201"), None, None),
             Ok("gfx1201".to_string())
+        );
+    }
+
+    /// P2: mask ordinals are PHYSICAL ROCr positions, so they must index the
+    /// full enumeration — APU included — not the compacted discrete-only list.
+    ///
+    /// On an APU+dGPU host (`card0` = APU, `card1` = dGPU) the dGPU is ROCr
+    /// ordinal 1 while sitting at index 0 of the discrete list. Resolving the
+    /// managed env's legitimate `ROCR_VISIBLE_DEVICES=1` against the compacted
+    /// list found nothing, and the T1 refusal then ABORTED a valid install.
+    ///
+    /// Non-vacuity: pass the compacted list as the enumeration and this returns
+    /// the "selects no usable device" error instead of gfx1101.
+    #[test]
+    fn apu_plus_dgpu_mask_resolves_against_full_enumeration() {
+        // Discrete list: only the dGPU (APU excluded) -> index 0.
+        let discrete = vec!["gfx1101".to_string()];
+        // Full enumeration, kernel order: card0 is the APU (0x15bf, no discrete
+        // mapping), card1 is the dGPU.
+        let enumerated = vec![
+            (0usize, "0x15bf".to_string()),
+            (1usize, "0x747e".to_string()),
+        ];
+
+        // ROCr ordinal 1 == the dGPU. This is the managed-env pairing the
+        // installer generates (ROCR=1 physical, HIP=0 visible).
+        assert_eq!(
+            resolve_install_gpu_archs(
+                &discrete,
+                &enumerated,
+                Some("1"),
+                Some("0"),
+                None,
+                None,
+                None,
+                None
+            ),
+            Ok("gfx1101".to_string()),
+            "a legitimate APU+dGPU mask must not be refused"
+        );
+
+        // The compacted list alone is what used to break it: ordinal 1 is past
+        // its end, so nothing is selected.
+        assert!(
+            select_visible_gpu_archs(&discrete, Some("1"), Some("0"), None).is_empty(),
+            "precondition: the compacted list cannot resolve ordinal 1 — that \
+             is the mismatch this test guards"
+        );
+
+        // Ordinal 0 is the APU, which has no discrete arch. Resolving it leaves
+        // no usable arch, and THAT is a real contradiction worth refusing.
+        assert!(
+            resolve_install_gpu_archs(
+                &discrete,
+                &enumerated,
+                Some("0"),
+                None,
+                None,
+                None,
+                None,
+                None
+            )
+            .is_err(),
+            "pinning the APU selects no buildable arch and must be reported"
         );
     }
 
