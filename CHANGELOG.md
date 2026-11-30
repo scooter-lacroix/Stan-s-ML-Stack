@@ -4,6 +4,52 @@ All notable changes to Stan's ML Stack will be documented in this file.
 
 ## [Unreleased]
 
+### 0.4.2 — PR #48 review hardening
+
+Security and correctness fixes from the PR #48 review rounds, each backed by a
+test proven non-vacuous by reverting the fix and watching that test fail.
+
+- **P1 data loss — symlinked ancestors opened the FreeToken delete gate.** The
+  ownership rule refused paths outside `<home>/.mlstack`, but the check was
+  lexical: with `.mlstack/alias -> ~/.local`, the path
+  `.mlstack/alias/unrelated-venv` passed the prefix test, was a real directory,
+  and carried `pyvenv.cfg`, so `remove_dir_all` followed the symlink and deleted
+  an external venv. Reproduced: `rm -rf .mlstack/alias/unrelated-venv` removed
+  the target under `~/.local`; `symlink_metadata` cannot catch it because it only
+  inspects the FINAL component. Both callers (`uninstall`, force-reinstall) now
+  additionally require containment to survive `canonicalize`, and a
+  canonicalization failure is never treated as permission.
+- **P1 data loss — force-reinstall deleted `config.venv_dir()` unguarded.** That
+  path resolves from `FREETOKEN_VENV_PYTHON` by taking the GRANDPARENT of the
+  interpreter, so a uv alias at `~/.local/bin/python` resolved to `~/.local` and
+  `--force` wiped the operator's tree before the install started. The rule now
+  lives once, in `freetoken::freetoken_venv_removal_refusal`, and both the
+  uninstall and install paths use it.
+- **P2 — APU+dGPU visibility masks aborted valid installs.** Mask ordinals are
+  PHYSICAL ROCr positions (APU included), but FastVideo resolved them against
+  `detect_discrete_gpu_archs_from_sysfs`, which excludes the APU and is
+  therefore compacted. On an APU+dGPU host the dGPU is ordinal 1 yet index 0
+  there, so a legitimate `ROCR_VISIBLE_DEVICES=1` selected nothing and the
+  install refused a valid configuration. New `detect_gpu_archs_from_sysfs`
+  provides the positional, APU-included view used only for mask resolution; the
+  compacted discrete list stays the architecture source.
+- **vLLM launcher honoured no ROCr-only operator mask.** Whenever
+  `HIP_VISIBLE_DEVICES` was unset, the launcher overwrote the export with the
+  install-time GPU list and unset ROCr, so on a shared multi-GPU host a launcher
+  built with both cards exposed BOTH even though the operator had pinned one.
+  ROCr is now kept and HIP derived from it (single selected ordinal is slot 0
+  post-renumbering; `GPU-<uuid>` passes verbatim).
+- **Bounded probes could outlive their deadline under dash.** The std-only group
+  kill passed `kill -KILL -- -PID`, which dash's builtin rejects
+  (`kill: Illegal number: -`) while bash's accepts — and dash is `/bin/sh` on
+  Debian/Ubuntu. The group was never signalled, so the following `child.wait()`
+  blocked on the original command and the deadline was bypassed (a 100 ms probe
+  of `sleep 1` took ~1 s). The marker is gone; the string is one `GROUP_KILL_SH`
+  constant shared by the kill path and its test.
+- ONNX smoke misses no longer report success, and FastVideo no longer falls back
+  to a guessed `gfx1100` when a mask selects nothing from enumerated GPUs
+  (previous round, included here for completeness).
+
 2026-08-09 - feat(migraphx): library-level compile-hang fix shipped — env-gated patched-core build (`MLSTACK_MIGRAPHX_CORE_FIX=1` → `migraphx_python.rs::build_fixed_core_commands`, 6-step: vendor nlohmann-json, clone AMDMIGraphX `rocm-7.2.3`, `git apply` vendored PR #5106 backport `patches/amdmigraphx-5106-find_concat_transpose.patch`, configure with CK/MLIR off matching the distro package, build, install to `~/.mlstack/migraphx`). The patch (upstream commit `b90f58a7e63a`, merged 2026-07-31) rewrites `find_concat_transpose::apply` to read the permutation from the transpose op instead of `assert(s.transposed())` — the verified root cause of BOTH the `simplify_reshapes.cpp:845` crash and the `repeat_while_changes` non-convergence hang in MIGraphX 2.15.0. Same SONAME (`2015000`), so ORT's MIGraphX EP loads it unchanged; the persistent-env generator (env_setup.rs) now emits an idempotent guarded `LD_LIBRARY_PATH` prepend for `~/.mlstack/migraphx/lib/migraphx/lib` (bash + fish, `$HOME`-relative at source-time, mirroring the RCCL overlay block) — RUNPATH-after-LD_LIBRARY_PATH precedence means the patched lib wins without touching `/opt/rocm`. The native installer dispatch (`installer.rs` migraphx-python arm) runs the patched-core build when `MLSTACK_MIGRAPHX_CORE_FIX=1` (patch resolved from `CARGO_MANIFEST_DIR`; refreshes `~/.mlstack_env` afterward so the overlay is emitted). Build commands are idempotent (skip-if-present clone/apply guards, quoted paths). VERIFIED on this host: probe L1 (was TIMEOUT) + L2 (was CRASH at simplify_reshapes.cpp:845) now PASS against the patched core at batch 1 and 2. Also fixed the shipped model-optimizer command (`onnxruntime.rs::build_model_optimizer_command`) to run **CPU-only** pre-opt (probe L8 proof: an EP inside the pre-opt session bakes unserializable compiled nodes / can hang — the exact latent bug the earlier step shipped).
 
 2026-08-09 - fix(onnx,env,bench): MIGraphX compile-hang hardening + verified workaround (repeat_while_changes non-convergence / simplify_reshapes assertion, MIGraphX 2.15.0 / ROCm 7.2.4) — install-time MIGraphX compile smoke test (90s SIGALRM + GNU `timeout` hard kill) wired into ONNX verification (skips on legacy ROCMExecutionProvider); ORT_MIGRAPHX_EXHAUSTIVE_TUNE=0 + ORT_MIGRAPHX_MODEL_CACHE_PATH exported in ~/.mlstack_env (value-normalized, quoted cache path) as SECONDARY levers — real-model bisect (qwen3-embed-0.6b-dynamic-uint8) proved the levers alone do NOT dodge the defect, the working config is offline ORT pre-optimization (see docs/guides/troubleshooting_guide.md); ONNX benchmark sets the levers before session creation; onnxruntime-migraphx pinned to 1.27.1; new scripts/probe_migraphx_compile_hang.py timeout-guarded, multi-input-aware bisect harness (L8 pre-opt PASS, L2 crashes MIGraphX at simplify_reshapes.cpp:845).
