@@ -4,6 +4,8 @@ Comprehensive benchmark results for Rusty Stack's optimized llama.cpp runtime, *
 
 > **Rusty Llama** is our optimized llama.cpp runtime with TurboQuant compression, RDNA3 WMMA flash attention, and pre-built binary distribution for AMD GPUs. Install it through Rusty Stack: `rusty install llama-cpp`. Documentation: [github.com/scooter-lacroix/rusty-llama-docs](https://github.com/scooter-lacroix/rusty-llama-docs)
 
+> The current public Linux HIP prebuilt is packaged for `gfx1100` and `gfx1101`; the benchmark results below cover only the hardware explicitly named in each table. They do not imply prebuilt or runtime support on other GPU architectures.
+
 ---
 
 ## Table of Contents

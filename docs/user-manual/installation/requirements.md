@@ -95,8 +95,8 @@ Stan's ML Stack is designed to work with AMD GPUs and provides comprehensive mac
 |-----------|-------------|------|--------------|-------------|-------------|
 | RX 7900 XTX | GFX1100 | 24GB | ✅ Full | ⭐⭐⭐⭐⭐ | ✅ Yes |
 | RX 7900 XT | GFX1100 | 20GB | ✅ Full | ⭐⭐⭐⭐⭐ | ✅ Yes |
-| RX 7800 XT | GFX1100 | 16GB | ✅ Full | ⭐⭐⭐⭐ | ✅ Yes |
-| RX 7700 XT | GFX1100 | 12GB | ✅ Full | ⭐⭐⭐ | ✅ Yes |
+| RX 7800 XT | GFX1101 | 16GB | ✅ Full | ⭐⭐⭐⭐ | ✅ Yes |
+| RX 7700 XT | GFX1101 | 12GB | ✅ Full | ⭐⭐⭐ | ✅ Yes |
 | RX 6900 XT | GFX1030 | 16GB | ✅ Full | ⭐⭐⭐⭐ | ✅ Yes |
 | RX 6800 XT | GFX1030 | 16GB | ✅ Full | ⭐⭐⭐⭐ | ✅ Yes |
 | RX 6800 | GFX1030 | 16GB | ✅ Full | ⭐⭐⭐ | ✅ Yes |
@@ -124,6 +124,16 @@ Stan's ML Stack is designed to work with AMD GPUs and provides comprehensive mac
 - **macOS 12+ (Monterey)** - CPU-only support
 - **macOS 13+ (Ventura)** - CPU-only support
 - **Requirements**: Apple Silicon or Intel Mac with 16GB+ RAM
+
+### Rusty Llama public Linux HIP prebuilt
+
+General platform support above does not imply Rusty Llama prebuilt compatibility. The current anonymous Linux x86-64 HIP archive has GPU code objects for `gfx1100` and `gfx1101` only. Its binaries directly require at least the `GLIBC_2.34` and `GLIBCXX_3.4.30` symbol versions, and its HIP backend links to `libamdhip64.so.7`, `libhipblas.so.3`, and `librocblas.so.5`.
+
+Stock Ubuntu 20.04 and RHEL/CentOS 8 are below the glibc requirement. Ubuntu 22.04 exceeds that glibc minimum, but the C++ runtime, ROCm libraries, and GPU workload still need to work together. If the prebuilt fails its startup check, the managed installer tries the source path, which requires a ROCm channel that targets the GPU and operator access to the source. A compatible library version or a successful help command is not proof of GPU workload readiness.
+
+On a mixed-architecture host, to use this archive for a supported subset, install with `ROCR_VISIBLE_DEVICES` listing the selected cards’ canonical GPU UUIDs in order. Leave the HIP/CUDA visibility aliases unset, or set them to the same UUID list. A host with an integrated AMD GPU also needs this verified discrete GPU mask even if the build covers all its discrete cards. The stack’s generated UUID-mode masks already use this format.
+
+The generation keeps that ROCr UUID list for later launches. Launch with no visibility overrides, or inherit the same ROCr mask and matching UUID aliases. A conflicting or HIP/CUDA-only override is refused rather than exposing cards that were not covered or an integrated GPU. Reinstall with a verified selection to change the scope. On a host without an integrated GPU, if a subset cannot be durably pinned, the installer can still use a route whose exact targets cover every detected discrete GPU, such as a compatible source build with authorized source access.
 
 ### Kernel Requirements
 

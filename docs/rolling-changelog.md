@@ -270,7 +270,9 @@ pulling it — FA-Triton just benefits from it being present.
   `GITHUB_INSTALLER_TOKEN` → build-time embedded `LLAMA_CPP_DEPLOY_TOKEN`
   (`option_env!`) → none. Token is injected at build time, never committed; scope
   read-only to the single repo (still recoverable via `strings` — inherent to
-  client-side secrets).
+  client-side secrets). This describes the previous release path. The current
+  pinned public HIP archive downloads without installer credentials, and private
+  source builds use operator-provided access rather than an embedded token.
 - **Label fix:** llama.cpp component renamed "llama.cpp (HIP/ROCm)" →
   **"Rusty Llama (llama.cpp)"**.
 
