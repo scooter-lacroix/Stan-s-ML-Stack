@@ -2609,9 +2609,11 @@ fn parse_bench_tps(line: &str) -> Option<f64> {
 
 /// Return an actionable refusal when a source build's configured channel
 /// does not target the exact detected architecture. This deliberately does
-/// not gate prebuilt assets: those are selected separately from the release
-/// manifest by their declared architecture.
+/// not gate downloads of the pinned default prebuilt.
 fn source_build_target_error(gpu_arch: &str, channel: &str) -> Option<String> {
+    if gpu_arch.trim().is_empty() {
+        return Some("Source compilation requires a non-empty GPU_ARCH. Set GPU_ARCH to the target for this build.".into());
+    }
     let parsed_channel = RocmChannel::parse_channel(channel);
     let targets = HipArchs::from_gpu_arch(gpu_arch).gpu_targets_for_channel(parsed_channel.label());
     let contains_exact_arch = targets.split(';').any(|target| target == gpu_arch);
@@ -2930,6 +2932,21 @@ mod tests {
         // Unknown hardware must not compile for a different GPU target.
         assert!(flags.contains(&"-DGPU_TARGETS=".to_string()));
         assert_eq!(installer.expected_gpu_targets(), "");
+    }
+
+    #[test]
+    fn blank_source_target_fails_before_network_or_build_commands() {
+        for gpu_arch in ["", " ", "\t"] {
+            let installer = LlamaCppInstaller::new(LlamaCppConfig {
+                gpu_arch: gpu_arch.into(),
+                ..Default::default()
+            });
+            let commands = installer.build_commands("/tmp/test-home");
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0].program, "sh");
+            assert!(commands[0].args[1].contains("Source compilation requires a non-empty GPU_ARCH"));
+            assert!(!commands[0].args[1].contains("git clone"));
+        }
     }
 
     #[test]
