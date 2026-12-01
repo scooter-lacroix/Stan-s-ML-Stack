@@ -51,10 +51,15 @@ const DEFAULT_REPO_URL: &str = "https://github.com/scooter-lacroix/llama.cpp-tur
 
 /// Default branch to clone.
 const DEFAULT_BRANCH: &str = "main";
-/// Reviewed Bonsai fork revision. The current public branch tip is not the
-/// release contract; pin the verified open-PR head until the fork publishes a
-/// release/tag. Explicit caller branch/repository overrides remain untouched.
-const DEFAULT_SOURCE_REVISION: &str = "5705770c3c5e4dd4acdf28ec2ac5efa3cb19dd78";
+const PUBLIC_RELEASE_DOWNLOADS: &str =
+    "https://github.com/scooter-lacroix/Stan-s-ML-Stack/releases/download";
+
+/// Reviewed Bonsai fork revision with the CPU build fix used for the binary release.
+/// Explicit repository and branch overrides remain untouched.
+const DEFAULT_SOURCE_REVISION: &str = "8317454b64456fd372b21f6218f435376578b49c";
+#[cfg(any(unix, test))]
+const PUBLIC_RDNA3_SHA256: &str =
+    "2a72d51c7a251d8d5c9c4f8085da0874f5981096932b8ad09aae95ac0fec31a7";
 
 /// Build directory for CMake source builds.
 const DEFAULT_BUILD_DIR: &str = "/tmp/llama-cpp-rocm-build";
@@ -226,6 +231,79 @@ pub struct ReleaseArchs {
     pub gfx1030: ReleaseAsset,
     pub gfx1100: ReleaseAsset,
     pub gfx1200: ReleaseAsset,
+}
+
+/// Use system trust and proxy settings without reading curlrc or sending installer credentials.
+fn fetch_public_release_file(
+    url: &str,
+    destination: &Path,
+    timeout_secs: u16,
+    max_bytes: Option<usize>,
+) -> Result<(), String> {
+    let mut curl = std::process::Command::new("curl");
+    curl.args([
+        "-q",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+    ])
+    .arg(timeout_secs.to_string());
+    if let Some(max_bytes) = max_bytes {
+        curl.arg("--max-filesize").arg(max_bytes.to_string());
+    }
+    let output = curl
+        .arg("--output")
+        .arg(destination)
+        .arg(url)
+        .output()
+        .map_err(|err| format!("start public llama.cpp release download: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Public llama.cpp release download failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicLlamaManifest {
+    source_revision: String,
+    gpu_targets: Vec<String>,
+    sha256: String,
+}
+
+#[cfg(any(unix, test))]
+fn public_release_asset_names(gpu_arch: &str) -> Option<(&'static str, &'static str)> {
+    match gpu_arch {
+        "gfx1100" | "gfx1101" => Some((
+            "llama-hip-linux-x86_64-rdna3.tar.gz",
+            "llama-hip-linux-x86_64-rdna3.json",
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(any(unix, test))]
+fn verified_public_asset(
+    manifest: PublicLlamaManifest,
+    revision: &str,
+    gpu_arch: &str,
+) -> Option<String> {
+    (manifest.source_revision == revision
+        && manifest.gpu_targets.iter().any(|target| target == gpu_arch)
+        && manifest.sha256.eq_ignore_ascii_case(PUBLIC_RDNA3_SHA256))
+    .then_some(manifest.sha256)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -456,10 +534,12 @@ impl LlamaCppInstaller {
             )
         })?;
 
-        let manifest = self.check_latest_release();
         let mut generation = new_generation(&generations)?;
         let mut candidate = self.generation_config(generation.path())?;
-        let strategy = candidate.resolve_install_strategy(home, manifest.as_ref());
+        let strategy = candidate
+            .check_pinned_public_release(home)
+            .map(InstallStrategy::Prebuilt)
+            .unwrap_or_else(|| candidate.resolve_install_strategy(home, None));
         let build_source = match strategy {
             InstallStrategy::Prebuilt(plan) => {
                 progress(format!(
@@ -557,6 +637,18 @@ impl LlamaCppInstaller {
         bin_dir: &Path,
         generation: tempfile::TempDir,
     ) -> Result<Vec<String>, String> {
+        self.publish_generation_with(home, root, bin_dir, generation, PathPublication::publish)
+    }
+
+    #[cfg(unix)]
+    fn publish_generation_with(
+        &self,
+        home: &str,
+        root: &Path,
+        bin_dir: &Path,
+        generation: tempfile::TempDir,
+        publish_path: impl FnOnce(&mut PathPublication) -> Result<(), String>,
+    ) -> Result<Vec<String>, String> {
         let active = root.join(ACTIVE_GENERATION);
         let staged_pointer = tempfile::tempdir_in(root)
             .map_err(|e| format!("stage llama.cpp activation in {}: {e}", root.display()))?;
@@ -619,30 +711,15 @@ impl LlamaCppInstaller {
             changes.stage_symlink(entry, &target, previous.as_deref())?;
         }
         changes.stage_launcher(bin_dir.join(LAUNCHER_NAME), &self.launcher_script())?;
-        // All fallible staging and ownership checks precede activation. Retain
-        // the verified directory even on rollback error so a surviving pointer
-        // cannot become dangling. Inactive generations can be removed offline.
-        let _kept_generation = generation.keep();
-        if current.is_none() {
-            // First install / migration: no previous active symlink, so create
-            // it before PATH links start to point at it.
-            std::os::unix::fs::symlink(&_kept_generation, &active)
-                .map_err(|e| format!("activate llama.cpp generation: {e}"))?;
-            if let Err(err) = changes.publish() {
-                let rollback = changes.rollback();
-                // If rollback failed, a surviving new link may still need
-                // the generation. Keep the pointer instead of breaking it.
-                if let Err(restore) = rollback {
-                    return Err(format!("{err}; PATH rollback failed: {restore}"));
-                }
-                fs::remove_file(&active)
-                    .map_err(|e| format!("{err}; failed to roll back active symlink: {e}"))?;
-                return Err(err);
-            }
-        } else {
-            // Existing links keep pointing at the old generation throughout
-            // setup. The atomic rename is the only activation operation.
-            if let Err(err) = changes.publish().and_then(|_| {
+        // The pointer is the commit point for both migration and upgrades.
+        // The old and new launchers both fall back to the flat install until
+        // it exists, so a partially published PATH cannot activate a candidate.
+        if let Err(err) = publish_path(&mut changes).and_then(|_| {
+            if current.is_none() {
+                // Atomic creation also refuses to overwrite a late collision.
+                std::os::unix::fs::symlink(generation.path(), &active)
+                    .map_err(|e| format!("activate llama.cpp generation: {e}"))
+            } else {
                 if symlink_target(&active)? != current {
                     return Err(format!(
                         "refusing to replace modified active link {}",
@@ -651,10 +728,11 @@ impl LlamaCppInstaller {
                 }
                 fs::rename(&new_pointer, &active)
                     .map_err(|e| format!("activate llama.cpp generation: {e}"))
-            }) {
-                return Err(with_rollback(err, changes.rollback()));
             }
+        }) {
+            return Err(with_rollback(err, changes.rollback()));
         }
+        let _ = generation.keep();
         Ok(PATH_BINARIES
             .iter()
             .filter_map(|name| {
@@ -735,35 +813,53 @@ impl LlamaCppInstaller {
         &["rocm"]
     }
 
-    /// Resolve the auth token for cloning the private fork.
-    ///
-    /// Order: runtime `GITHUB_INSTALLER_TOKEN` (per-run override) → build-time
-    /// embedded `LLAMA_CPP_DEPLOY_TOKEN` (shipped in the binary so end-users
-    /// can clone the private fork without their own credentials) → none
-    /// (public repo / dev machine with stored git creds).
-    ///
-    /// The deploy token is injected at build time
-    /// (`LLAMA_CPP_DEPLOY_TOKEN=<readonly-pat> cargo build --release`) and is
-    /// never committed to source. It should be scoped read-only to this single
-    /// repo: any client-side secret is recoverable via `strings`, so scope
-    /// limits the blast radius if extracted.
+    /// Optional operator-provided token for an authorized private source build.
+    /// Public installers never carry a reusable credential.
     fn resolve_auth_token(&self) -> SealedToken {
-        let mut runtime = SealedToken::from_env();
-        if !runtime.as_str().is_empty() {
-            return runtime;
-        }
-        runtime.purge();
-        SealedToken::new(option_env!("LLAMA_CPP_DEPLOY_TOKEN").unwrap_or(""))
+        SealedToken::from_env()
     }
 
-    /// Fetch the latest release manifest from GitHub.
-    ///
-    /// Returns `None` for HTTP/API failures, including 404.
-    pub fn check_latest_release(&self) -> Option<ReleaseManifest> {
-        let mut token = self.resolve_auth_token();
-        let result = self.fetch_latest_release_manifest(token.as_str());
-        token.purge();
-        result
+    #[cfg(unix)]
+    fn check_pinned_public_release(&self, home: &str) -> Option<PrebuiltInstallPlan> {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            || self.config.repo_url() != DEFAULT_REPO_URL
+            || self.config.branch != DEFAULT_BRANCH
+            || RocmChannel::parse_channel(&self.config.channel) == RocmChannel::Legacy
+        {
+            return None;
+        }
+
+        let (archive, manifest) = public_release_asset_names(&self.config.gpu_arch)?;
+        let tag = format!("llama-hip-{DEFAULT_SOURCE_REVISION}");
+        let base = format!("{PUBLIC_RELEASE_DOWNLOADS}/{tag}");
+        const MANIFEST_LIMIT: usize = 16 * 1024;
+        let file = NamedTempFile::new().ok()?;
+        let url = format!("{base}/{manifest}");
+        fetch_public_release_file(&url, file.path(), 15, Some(MANIFEST_LIMIT)).ok()?;
+        let mut metadata = Vec::new();
+        file.reopen()
+            .ok()?
+            .take(MANIFEST_LIMIT as u64 + 1)
+            .read_to_end(&mut metadata)
+            .ok()?;
+        if metadata.len() > MANIFEST_LIMIT {
+            return None;
+        }
+        let metadata = serde_json::from_slice(&metadata).ok()?;
+        let sha256 =
+            verified_public_asset(metadata, DEFAULT_SOURCE_REVISION, &self.config.gpu_arch)?;
+        Some(PrebuiltInstallPlan {
+            manifest_version: tag,
+            arch: self.config.gpu_arch.clone(),
+            url: format!("{base}/{archive}"),
+            sha256,
+            install_prefix: self
+                .config
+                .install_prefix_path(home)
+                .to_string_lossy()
+                .into_owned(),
+            binary_path: self.config.detection_binary_path(home),
+        })
     }
 
     pub fn release_asset_for_arch<'a>(
@@ -859,32 +955,6 @@ impl LlamaCppInstaller {
             token.purge();
         }
         Ok(())
-    }
-
-    fn fetch_latest_release_manifest(&self, token: &str) -> Option<ReleaseManifest> {
-        let url =
-            "https://api.github.com/repos/scooter-lacroix/llama.cpp-turboquant-hip/releases/latest";
-        let response = ureq::get(url)
-            .header("Authorization", format!("Bearer {}", token))
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("User-Agent", "rusty-stack")
-            .call();
-
-        let mut response = match response {
-            Ok(response) => response,
-            Err(_) => return None,
-        };
-
-        if response.status() == 404 {
-            return None;
-        }
-
-        if !response.status().is_success() {
-            return None;
-        }
-
-        response.body_mut().read_json::<ReleaseManifest>().ok()
     }
 
     // -------------------------------------------------------------------
@@ -1033,27 +1103,27 @@ impl LlamaCppInstaller {
     pub fn download_prebuilt_binary(&self, plan: &PrebuiltInstallPlan) -> Result<(), String> {
         self.ensure_bin_dir_is_safe_to_write(&Path::new(&plan.install_prefix).join("bin"))?;
         let mut temp = NamedTempFile::new().map_err(|e| e.to_string())?;
-        let response = match ureq::get(&plan.url).call() {
-            Ok(response) => response,
-            Err(err) => {
+        if plan
+            .url
+            .strip_prefix(PUBLIC_RELEASE_DOWNLOADS)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+        {
+            fetch_public_release_file(&plan.url, temp.path(), 300, None)?;
+        } else {
+            let response = ureq::get(&plan.url).call().map_err(|err| {
                 log_warn(&format!(
-                    "Prebuilt llama.cpp download failed; falling back to source compile: {}",
-                    err
+                    "Prebuilt llama.cpp download failed; falling back to source compile: {err}"
                 ));
+                "download failed".to_string()
+            })?;
+            if !response.status().is_success() {
                 return Err("download failed".to_string());
             }
-        };
-
-        if !response.status().is_success() {
-            log_warn("Prebuilt llama.cpp download failed; falling back to source compile.");
-            return Err("download failed".to_string());
+            // Stream the archive instead of buffering it in memory.
+            std::io::copy(&mut response.into_body().into_reader(), &mut temp)
+                .map_err(|e| e.to_string())?;
+            temp.flush().map_err(|e| e.to_string())?;
         }
-
-        // The convenience read_to_vec buffers the entire archive and caps it
-        // at 10 MiB by default; ROCm assets can be much larger.
-        std::io::copy(&mut response.into_body().into_reader(), &mut temp)
-            .map_err(|e| e.to_string())?;
-        temp.flush().map_err(|e| e.to_string())?;
 
         if !Self::verify_sha256(temp.path(), &plan.sha256)? {
             let message = format!(
@@ -3084,6 +3154,75 @@ mod tests {
     }
 
     #[test]
+    fn public_release_requires_exact_source_target_and_digest() {
+        let digest = PUBLIC_RDNA3_SHA256.to_owned();
+        let metadata = |revision: &str, sha256: &str| PublicLlamaManifest {
+            source_revision: revision.into(),
+            gpu_targets: vec!["gfx1100".into(), "gfx1101".into()],
+            sha256: sha256.into(),
+        };
+        for target in ["gfx1100", "gfx1101"] {
+            assert!(public_release_asset_names(target).is_some());
+            assert_eq!(
+                verified_public_asset(
+                    metadata(DEFAULT_SOURCE_REVISION, &digest),
+                    DEFAULT_SOURCE_REVISION,
+                    target
+                ),
+                Some(digest.clone())
+            );
+        }
+        assert!(public_release_asset_names("gfx1200").is_none());
+        assert!(verified_public_asset(
+            metadata(DEFAULT_SOURCE_REVISION, &digest),
+            DEFAULT_SOURCE_REVISION,
+            "gfx1030"
+        )
+        .is_none());
+        assert!(verified_public_asset(
+            metadata("main", &digest),
+            DEFAULT_SOURCE_REVISION,
+            "gfx1100"
+        )
+        .is_none());
+        assert!(verified_public_asset(
+            metadata(DEFAULT_SOURCE_REVISION, &"f".repeat(64)),
+            DEFAULT_SOURCE_REVISION,
+            "gfx1100"
+        )
+        .is_none());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "downloads the pinned public GitHub release; no GPU runtime test"]
+    fn public_release_downloads_and_extracts_the_exact_archive() {
+        let prefix = tempfile::tempdir().unwrap();
+        let installer = LlamaCppInstaller::new(LlamaCppConfig {
+            gpu_arch: "gfx1100".into(),
+            channel: "stable".into(),
+            install_prefix: Some(prefix.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        let plan = installer
+            .check_pinned_public_release(prefix.path().to_str().unwrap())
+            .expect("public release metadata must be anonymously reachable and pinned");
+        assert_eq!(plan.sha256, PUBLIC_RDNA3_SHA256);
+        assert_eq!(plan.install_prefix, prefix.path().to_str().unwrap());
+
+        installer.download_prebuilt_binary(&plan).unwrap();
+        for file in [
+            "bin/llama-cli",
+            "bin/llama-server",
+            "bin/llama-bench",
+            "lib/libggml-hip.so",
+            "THIRD_PARTY_NOTICES",
+        ] {
+            assert!(prefix.path().join(file).is_file(), "missing {file}");
+        }
+    }
+
+    #[test]
     fn test_release_manifest_rejects_unknown_fields() {
         let json = r#"{
             "version": "v0.3.2",
@@ -3722,6 +3861,42 @@ printf '%s\n' "${ROCR_VISIBLE_DEVICES-UNSET}" "${HIP_VISIBLE_DEVICES-UNSET}" "${
         write_test_tool(&bin.join("llama-server"), body);
         write_test_tool(&bin.join(DETECTION_BINARY), body);
         generation
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_launcher_stays_on_old_binary_when_path_publication_fails() {
+        let _env = crate::test_support::lock_env();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_str().unwrap();
+        let inst = LlamaCppInstaller::with_defaults();
+        let root = inst.config.install_prefix_path(home);
+        let generations = root.join(GENERATIONS_DIR);
+        fs::create_dir_all(&generations).unwrap();
+        let old_bin = root.join("bin");
+        fs::create_dir_all(&old_bin).unwrap();
+        write_test_tool(&old_bin.join("llama-server"), "printf '%s' legacy");
+        inst.expose_on_path(home).unwrap();
+        let public = tmp.path().join(".mlstack/bin");
+        let launcher = public.join(LAUNCHER_NAME);
+        let server_link = public.join("llama-server");
+        let portable_candidate = fake_generation(&generations, "printf '%s' candidate");
+        let candidate_path = portable_candidate.path().to_owned();
+        let result =
+            inst.publish_generation_with(home, &root, &public, portable_candidate, |staged| {
+                assert_eq!(launch_test_tool(home, &launcher), b"legacy");
+                assert!(fs::symlink_metadata(root.join(ACTIVE_GENERATION)).is_err());
+                // Simulate an unrelated writer changing the server link after staging.
+                fs::remove_file(&server_link).unwrap();
+                fs::write(&server_link, b"unrelated writer").unwrap();
+                staged.publish()
+            });
+        assert!(result.unwrap_err().contains("recheck"));
+        assert_eq!(fs::read(&server_link).unwrap(), b"unrelated writer");
+        assert!(fs::symlink_metadata(public.join("llama-cli")).is_err());
+        assert!(fs::symlink_metadata(root.join(ACTIVE_GENERATION)).is_err());
+        assert!(!candidate_path.exists());
+        assert_eq!(launch_test_tool(home, &launcher), b"legacy");
     }
 
     #[cfg(unix)]
