@@ -58,7 +58,7 @@ const PUBLIC_RELEASE_DOWNLOADS: &str =
 /// Explicit repository and branch overrides remain untouched.
 const DEFAULT_SOURCE_REVISION: &str = "8317454b64456fd372b21f6218f435376578b49c";
 #[cfg(any(unix, test))]
-const PUBLIC_RDNA3_SHA256: &str =
+const PUBLIC_RELEASE_SHA256: &str =
     "2a72d51c7a251d8d5c9c4f8085da0874f5981096932b8ad09aae95ac0fec31a7";
 
 /// Build directory for CMake source builds.
@@ -233,6 +233,15 @@ pub struct ReleaseArchs {
     pub gfx1200: ReleaseAsset,
 }
 
+fn transient_public_download_failure(exit_code: Option<i32>, http_status: &str) -> bool {
+    match exit_code {
+        // DNS, connect, partial transfer, timeout, and transport interruptions.
+        Some(5 | 6 | 7 | 18 | 28 | 52 | 55 | 56 | 92) => true,
+        Some(22) => matches!(http_status, "408" | "429" | "500" | "502" | "503" | "504"),
+        _ => false,
+    }
+}
+
 /// Use system trust and proxy settings without reading curlrc or sending installer credentials.
 fn fetch_public_release_file(
     url: &str,
@@ -240,38 +249,66 @@ fn fetch_public_release_file(
     timeout_secs: u16,
     max_bytes: Option<usize>,
 ) -> Result<(), String> {
-    let mut curl = std::process::Command::new("curl");
-    curl.args([
-        "-q",
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--location",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-    ])
-    .arg(timeout_secs.to_string());
-    if let Some(max_bytes) = max_bytes {
-        curl.arg("--max-filesize").arg(max_bytes.to_string());
-    }
-    let output = curl
-        .arg("--output")
-        .arg(destination)
-        .arg(url)
-        .output()
-        .map_err(|err| format!("start public llama.cpp release download: {err}"))?;
-    if !output.status.success() {
-        return Err(format!(
+    use std::time::Duration;
+
+    const ATTEMPTS: usize = 3;
+    const RETRY_DELAY: Duration = Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.into());
+    let mut error = String::from("Public llama.cpp release download timed out");
+    for attempt in 0..ATTEMPTS {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_millis(1) {
+            break;
+        }
+
+        let mut curl = std::process::Command::new("curl");
+        curl.args([
+            "-q",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "5",
+            "--speed-limit",
+            "1",
+            "--speed-time",
+            "5",
+            "--write-out",
+            "%{http_code}",
+            "--max-time",
+        ])
+        .arg(format!("{:.3}", remaining.as_secs_f64()));
+        if let Some(max_bytes) = max_bytes {
+            curl.arg("--max-filesize").arg(max_bytes.to_string());
+        }
+        let output = curl
+            .arg("--output")
+            .arg(destination)
+            .arg(url)
+            .output()
+            .map_err(|err| format!("start public llama.cpp release download: {err}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        error = format!(
             "Public llama.cpp release download failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        );
+        let status = String::from_utf8_lossy(&output.stdout);
+        if attempt + 1 == ATTEMPTS
+            || !transient_public_download_failure(output.status.code(), status.trim())
+            || deadline.saturating_duration_since(Instant::now()) <= RETRY_DELAY
+        {
+            break;
+        }
+        std::thread::sleep(RETRY_DELAY);
     }
-    Ok(())
+    Err(error)
 }
 
 #[cfg(any(unix, test))]
@@ -279,30 +316,19 @@ fn fetch_public_release_file(
 #[serde(deny_unknown_fields)]
 struct PublicLlamaManifest {
     source_revision: String,
-    gpu_targets: Vec<String>,
+    #[serde(rename = "gpu_targets")]
+    _build_targets: Vec<String>,
     sha256: String,
 }
 
-#[cfg(any(unix, test))]
-fn public_release_asset_names(gpu_arch: &str) -> Option<(&'static str, &'static str)> {
-    match gpu_arch {
-        "gfx1100" | "gfx1101" => Some((
-            "llama-hip-linux-x86_64-rdna3.tar.gz",
-            "llama-hip-linux-x86_64-rdna3.json",
-        )),
-        _ => None,
-    }
+fn uses_default_llama_source(config: &LlamaCppConfig) -> bool {
+    config.repo_url() == DEFAULT_REPO_URL && config.branch == DEFAULT_BRANCH
 }
 
 #[cfg(any(unix, test))]
-fn verified_public_asset(
-    manifest: PublicLlamaManifest,
-    revision: &str,
-    gpu_arch: &str,
-) -> Option<String> {
+fn verified_public_asset(manifest: PublicLlamaManifest, revision: &str) -> Option<String> {
     (manifest.source_revision == revision
-        && manifest.gpu_targets.iter().any(|target| target == gpu_arch)
-        && manifest.sha256.eq_ignore_ascii_case(PUBLIC_RDNA3_SHA256))
+        && manifest.sha256.eq_ignore_ascii_case(PUBLIC_RELEASE_SHA256))
     .then_some(manifest.sha256)
 }
 
@@ -822,14 +848,13 @@ impl LlamaCppInstaller {
     #[cfg(unix)]
     fn check_pinned_public_release(&self, home: &str) -> Option<PrebuiltInstallPlan> {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            || self.config.repo_url() != DEFAULT_REPO_URL
-            || self.config.branch != DEFAULT_BRANCH
-            || RocmChannel::parse_channel(&self.config.channel) == RocmChannel::Legacy
+            || !uses_default_llama_source(&self.config)
         {
             return None;
         }
 
-        let (archive, manifest) = public_release_asset_names(&self.config.gpu_arch)?;
+        let archive = "llama-hip-linux-x86_64.tar.gz";
+        let manifest = "llama-hip-linux-x86_64.json";
         let tag = format!("llama-hip-{DEFAULT_SOURCE_REVISION}");
         let base = format!("{PUBLIC_RELEASE_DOWNLOADS}/{tag}");
         const MANIFEST_LIMIT: usize = 16 * 1024;
@@ -846,8 +871,7 @@ impl LlamaCppInstaller {
             return None;
         }
         let metadata = serde_json::from_slice(&metadata).ok()?;
-        let sha256 =
-            verified_public_asset(metadata, DEFAULT_SOURCE_REVISION, &self.config.gpu_arch)?;
+        let sha256 = verified_public_asset(metadata, DEFAULT_SOURCE_REVISION)?;
         Some(PrebuiltInstallPlan {
             manifest_version: tag,
             arch: self.config.gpu_arch.clone(),
@@ -1296,8 +1320,7 @@ impl LlamaCppInstaller {
         let mut commands = Vec::new();
         commands.push(self.mkdir_build_dir(&build_dir));
 
-        let uses_default_source_pin =
-            self.config.repo_url() == DEFAULT_REPO_URL && self.config.branch == DEFAULT_BRANCH;
+        let uses_default_source_pin = uses_default_llama_source(&self.config);
         if let Some(mut token) = token {
             let secret = token.as_str().to_string();
             commands.push(self.git_clone_with_auth(&build_dir, &secret));
@@ -1334,7 +1357,18 @@ impl LlamaCppInstaller {
 
     pub fn install(&self, home: &str, manifest: Option<&ReleaseManifest>) -> Result<(), String> {
         let start = Instant::now();
-        match self.resolve_install_strategy(home, manifest) {
+        #[cfg(unix)]
+        let public = if manifest.is_none() {
+            self.check_pinned_public_release(home)
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let public = None;
+        let strategy = public
+            .map(InstallStrategy::Prebuilt)
+            .unwrap_or_else(|| self.resolve_install_strategy(home, manifest));
+        match strategy {
             InstallStrategy::Prebuilt(plan) => match self.download_prebuilt_binary(&plan) {
                 Ok(()) => {
                     self.submit_telemetry(home, start, true, Some(&plan.binary_path))
@@ -3154,43 +3188,65 @@ mod tests {
     }
 
     #[test]
-    fn public_release_requires_exact_source_target_and_digest() {
-        let digest = PUBLIC_RDNA3_SHA256.to_owned();
+    fn public_release_retries_only_transient_download_errors() {
+        for (code, status) in [
+            (7, "000"),
+            (18, "200"),
+            (28, "200"),
+            (56, "000"),
+            (22, "503"),
+        ] {
+            assert!(transient_public_download_failure(Some(code), status));
+        }
+        for (code, status) in [(22, "404"), (22, "403"), (60, "000"), (63, "200")] {
+            assert!(!transient_public_download_failure(Some(code), status));
+        }
+    }
+
+    #[test]
+    fn public_release_requires_exact_source_and_digest() {
+        let digest = PUBLIC_RELEASE_SHA256.to_owned();
         let metadata = |revision: &str, sha256: &str| PublicLlamaManifest {
             source_revision: revision.into(),
-            gpu_targets: vec!["gfx1100".into(), "gfx1101".into()],
+            _build_targets: vec!["gfx1100".into(), "gfx1101".into()],
             sha256: sha256.into(),
         };
-        for target in ["gfx1100", "gfx1101"] {
-            assert!(public_release_asset_names(target).is_some());
-            assert_eq!(
-                verified_public_asset(
-                    metadata(DEFAULT_SOURCE_REVISION, &digest),
-                    DEFAULT_SOURCE_REVISION,
-                    target
-                ),
-                Some(digest.clone())
-            );
-        }
-        assert!(public_release_asset_names("gfx1200").is_none());
-        assert!(verified_public_asset(
-            metadata(DEFAULT_SOURCE_REVISION, &digest),
-            DEFAULT_SOURCE_REVISION,
-            "gfx1030"
-        )
-        .is_none());
-        assert!(verified_public_asset(
-            metadata("main", &digest),
-            DEFAULT_SOURCE_REVISION,
-            "gfx1100"
-        )
-        .is_none());
+        assert_eq!(
+            verified_public_asset(
+                metadata(DEFAULT_SOURCE_REVISION, &digest),
+                DEFAULT_SOURCE_REVISION
+            ),
+            Some(digest.clone())
+        );
+        assert!(
+            verified_public_asset(metadata("main", &digest), DEFAULT_SOURCE_REVISION).is_none()
+        );
         assert!(verified_public_asset(
             metadata(DEFAULT_SOURCE_REVISION, &"f".repeat(64)),
-            DEFAULT_SOURCE_REVISION,
-            "gfx1100"
+            DEFAULT_SOURCE_REVISION
         )
         .is_none());
+    }
+
+    #[test]
+    fn default_release_source_does_not_filter_gpu_models_or_channels() {
+        for arch in [
+            "", "gfx1030", "gfx1100", "gfx1101", "gfx1200", "gfx1201", "future",
+        ] {
+            for channel in ["legacy", "stable", "latest"] {
+                let config = LlamaCppConfig {
+                    gpu_arch: arch.into(),
+                    channel: channel.into(),
+                    ..Default::default()
+                };
+                assert!(uses_default_llama_source(&config));
+            }
+        }
+        let explicit_branch = LlamaCppConfig {
+            branch: "custom".into(),
+            ..Default::default()
+        };
+        assert!(!uses_default_llama_source(&explicit_branch));
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -3199,15 +3255,15 @@ mod tests {
     fn public_release_downloads_and_extracts_the_exact_archive() {
         let prefix = tempfile::tempdir().unwrap();
         let installer = LlamaCppInstaller::new(LlamaCppConfig {
-            gpu_arch: "gfx1100".into(),
-            channel: "stable".into(),
+            gpu_arch: "gfx1201".into(),
+            channel: "legacy".into(),
             install_prefix: Some(prefix.path().to_string_lossy().into_owned()),
             ..Default::default()
         });
         let plan = installer
             .check_pinned_public_release(prefix.path().to_str().unwrap())
             .expect("public release metadata must be anonymously reachable and pinned");
-        assert_eq!(plan.sha256, PUBLIC_RDNA3_SHA256);
+        assert_eq!(plan.sha256, PUBLIC_RELEASE_SHA256);
         assert_eq!(plan.install_prefix, prefix.path().to_str().unwrap());
 
         installer.download_prebuilt_binary(&plan).unwrap();

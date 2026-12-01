@@ -7646,7 +7646,9 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         // ── llama-cpp ──────────────────────────────────────────────────
         "llama-cpp" => {
             use crate::installers::components::llama_cpp::{LlamaCppConfig, LlamaCppInstaller};
-            let gpu_arch = require_install_gpu_arch(ctx.env_exports, "llama.cpp")?;
+            // The prebuilt release does not need a detected GPU model. A source
+            // fallback still checks for a concrete target before compiling.
+            let gpu_arch = require_install_gpu_arch(ctx.env_exports, "llama.cpp").unwrap_or_default();
             let channel = ctx
                 .env_exports
                 .get("ROCM_CHANNEL")
@@ -7654,8 +7656,8 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "latest".to_string());
             let inst = LlamaCppInstaller::new(LlamaCppConfig {
-                gpu_arch: gpu_arch.clone(),
-                channel: channel.clone(),
+                gpu_arch,
+                channel,
                 ..Default::default()
             });
             let (exposed, verification) = inst
