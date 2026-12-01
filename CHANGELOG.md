@@ -4,9 +4,9 @@ All notable changes to Stan's ML Stack will be documented in this file.
 
 ## [Unreleased]
 
-### 0.13.86 candidate
+### 0.13.88 candidate
 
-Starting from `v0.4.1`, count 9 distinct feature increments to the minor component and 86 distinct fixes from patch zero. Review retries, tests and refactors are not separate increments. A build-only Windows workflow is release validation, not a shipped feature. This draft does not attest to hardware or upstream verification.
+Starting from `v0.4.1`, count 9 distinct feature increments to the minor component and 88 distinct fixes from patch zero. Review retries, tests and refactors are not separate increments. A build-only Windows workflow is release validation, not a shipped feature. This draft does not attest to hardware or upstream verification.
 
 **Features:** Bonsai 2.5 RDNA3 quantized inference; Split-KV device placement; opt-in LoopCD for supported looped models; managed FreeToken serving; FreeToken SSD expert tier; FreeToken multi-GPU serving; managed ComfyUI/FastVideo integration; managed launchers on PATH; MIGraphX diagnostics and offline ONNX pre-optimization.
 
@@ -103,6 +103,8 @@ Follow-up release fixes (the same behavior across several call sites is counted 
 - Preserve malformed ownership records and avoid rewriting them during scoped named-environment uninstall.
 - Allow managed vLLM TP=2 on Python 3.11+ to verify and use healthy native RCCL without a repair overlay.
 - Make the recognized RCCL repair reachable on the detected pinned ROCm 7.2.4 runtime.
+- Reject unresolved llama.cpp shared dependencies in the same library search context used by its launcher; keep anonymous archive integrity checks separate from runtime readiness.
+- Refuse a source fallback before running source build commands when no concrete GPU architecture was detected.
 </details>
 
 ### PR #48 review hardening

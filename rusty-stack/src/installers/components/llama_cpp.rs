@@ -520,8 +520,9 @@ impl LlamaCppInstaller {
             format!("LLAMA_TOOL={}\n", shell_single_quote(tool))
         };
         let visibility_setup = llama_visibility_mask_shell("\"$HOME/.mlstack_env\"");
+        let library_setup = llama_library_path_setup();
         format!(
-            "#!/bin/sh\n# rusty-stack Rusty Llama launcher: run llama-server with the stack env.\n{visibility_setup}LLAMA_HOME={home_expr}\n{resolve_active}case \"${{LD_LIBRARY_PATH:-}}\" in\n    \"$LLAMA_HOME/lib\"|\"$LLAMA_HOME/lib\":*) ;;\n    *) export LD_LIBRARY_PATH=\"$LLAMA_HOME/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\" ;;\nesac\n{tool_select}exec \"$LLAMA_HOME/bin/$LLAMA_TOOL\" \"$@\"\n"
+            "#!/bin/sh\n# rusty-stack Rusty Llama launcher: run llama-server with the stack env.\n{visibility_setup}LLAMA_HOME={home_expr}\n{resolve_active}{library_setup}{tool_select}exec \"$LLAMA_HOME/bin/$LLAMA_TOOL\" \"$@\"\n"
         )
     }
 
@@ -573,7 +574,7 @@ impl LlamaCppInstaller {
                     plan.arch
                 ));
                 match candidate
-                    .download_prebuilt_binary(&plan)
+                    .download_prebuilt_binary_in_home(&plan, home)
                     .and_then(|_| candidate.verify_generation_startup(home))
                 {
                     Ok(()) => false,
@@ -1125,6 +1126,26 @@ impl LlamaCppInstaller {
     }
 
     pub fn download_prebuilt_binary(&self, plan: &PrebuiltInstallPlan) -> Result<(), String> {
+        let home = std::env::var("HOME").map_err(|_| {
+            "Cannot verify prebuilt runtime linkage without HOME; use the in-home installer path"
+                .to_string()
+        })?;
+        self.download_prebuilt_binary_in_home(plan, &home)
+    }
+
+    fn download_prebuilt_binary_in_home(
+        &self,
+        plan: &PrebuiltInstallPlan,
+        home: &str,
+    ) -> Result<(), String> {
+        self.extract_prebuilt_binary(plan)?;
+        verify_binary_linkage(home, &plan.binary_path)
+    }
+
+    /// Download, checksum, and extract an archive without asserting runtime
+    /// readiness. This allows delivery/extraction to be validated separately
+    /// from ROCm library availability on the current host.
+    fn extract_prebuilt_binary(&self, plan: &PrebuiltInstallPlan) -> Result<(), String> {
         self.ensure_bin_dir_is_safe_to_write(&Path::new(&plan.install_prefix).join("bin"))?;
         let mut temp = NamedTempFile::new().map_err(|e| e.to_string())?;
         if plan
@@ -1172,10 +1193,6 @@ impl LlamaCppInstaller {
         if !status.success() {
             return Err("failed to extract prebuilt archive".to_string());
         }
-
-        // VAL-GUARD-004: Post-build linkage verification rejects CUDA-linked binaries
-        // VAL-GUARD-005: prebuilt binaries must prove ROCm linkage before success.
-        verify_binary_linkage(&plan.binary_path)?;
 
         temp.close().map_err(|e| e.to_string())?;
         Ok(())
@@ -1369,7 +1386,7 @@ impl LlamaCppInstaller {
             .map(InstallStrategy::Prebuilt)
             .unwrap_or_else(|| self.resolve_install_strategy(home, manifest));
         match strategy {
-            InstallStrategy::Prebuilt(plan) => match self.download_prebuilt_binary(&plan) {
+            InstallStrategy::Prebuilt(plan) => match self.download_prebuilt_binary_in_home(&plan, home) {
                 Ok(()) => {
                     self.submit_telemetry(home, start, true, Some(&plan.binary_path))
                         .ok();
@@ -1383,8 +1400,10 @@ impl LlamaCppInstaller {
                     }
                     result
                 }
-                Err(_) => {
-                    log_warn("Prebuilt download unavailable; using source compile.");
+                Err(err) => {
+                    log_warn(&format!(
+                        "Prebuilt download or runtime verification failed; using source compile: {err}"
+                    ));
                     let result = self.run_source_install(home);
                     if result.is_ok() {
                         self.submit_telemetry(home, start, false, None).ok();
@@ -1502,7 +1521,7 @@ impl LlamaCppInstaller {
                 // VAL-GUARD-004: Post-build linkage verification rejects CUDA-linked binaries
                 // VAL-GUARD-005: source builds must prove ROCm linkage before success.
                 let bin_path = self.config.detection_binary_path(home);
-                verify_binary_linkage(&bin_path)?;
+                verify_binary_linkage(home, &bin_path)?;
             }
         }
 
@@ -2074,7 +2093,7 @@ pub fn has_partial_artifacts(home: &str) -> bool {
 ///
 /// - **VAL-GUARD-004**: Post-build linkage verification rejects CUDA-linked binaries
 /// - **VAL-GUARD-005**: Post-build linkage verification requires ROCm linkage
-fn verify_binary_linkage(binary_path: &Path) -> Result<(), String> {
+fn verify_binary_linkage(home: &str, binary_path: &Path) -> Result<(), String> {
     if !binary_path.exists() {
         return Err(format!(
             "Binary not found at {} — install may have failed",
@@ -2082,82 +2101,147 @@ fn verify_binary_linkage(binary_path: &Path) -> Result<(), String> {
         ));
     }
 
-    // The shared libs (libggml-hip.so, …) install to a sibling `lib/` dir, NOT
-    // beside the binary in `bin/`. Without LD_LIBRARY_PATH pointing there, ldd
-    // can't resolve them, so the ROCm linkage (amdhip64, pulled transitively via
-    // libggml-hip.so) is invisible → false "CPU-only build". Build an
-    // LD_LIBRARY_PATH covering the install lib/ + /opt/rocm/lib + the existing.
     let lib_dir = binary_path
         .parent()
-        .and_then(|bin| bin.parent())
-        .map(|prefix| prefix.join("lib"));
-    let mut ld_parts: Vec<String> = Vec::new();
-    if let Some(dir) = &lib_dir {
-        ld_parts.push(dir.to_string_lossy().into_owned());
-    }
-    ld_parts.push("/opt/rocm/lib".to_string());
-    if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
-        if !existing.trim().is_empty() {
-            ld_parts.push(existing);
-        }
-    }
-    let ld_path = ld_parts.join(":");
+        .and_then(Path::parent)
+        .map(|prefix| prefix.join("lib"))
+        .ok_or_else(|| format!("Cannot determine install lib directory for {}", binary_path.display()))?;
 
-    // ldd a path with LD_LIBRARY_PATH set → (cuda_contaminated, has_rocm_link).
-    let ldd_analyze = |path: &Path| -> Option<(bool, bool)> {
-        let out = std::process::Command::new("ldd")
-            .arg(path)
-            .env("LD_LIBRARY_PATH", &ld_path)
+    // Match the launcher's loader setup exactly. Injecting /opt/rocm/lib here
+    // could validate a different provider than the executable will actually use.
+    let env_file = Path::new(home).join(".mlstack_env");
+    let env_setup = format!(
+        "{}\nLLAMA_HOME={}\nexport LLAMA_HOME\n{}",
+        llama_visibility_mask_shell(&shell_single_quote(&env_file.display().to_string())),
+        shell_single_quote(&lib_dir.parent().unwrap_or(Path::new(".")).display().to_string()),
+        llama_library_path_setup(),
+    );
+
+    let ldd_output = |path: &Path| -> Result<String, String> {
+        let script = format!("{}export LC_ALL=C\nexec ldd -- {}", env_setup, shell_single_quote(&path.display().to_string()));
+        let output = std::process::Command::new("timeout")
+            .args(["--kill-after=10", "30", "sh", "-c"])
+            .arg(script)
+            .env("HOME", home)
             .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
+            .map_err(|error| format!("failed to run ldd for {}: {error}", path.display()))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            return Err(format!(
+                "ldd failed for {} ({}): {}{}",
+                path.display(), output.status, stdout.trim(),
+                if stderr.trim().is_empty() { String::new() } else { format!("; {}", stderr.trim()) }
+            ));
         }
-        let s = String::from_utf8_lossy(&out.stdout);
-        let cuda = ["libcuda.so", "libnvidia", "libcudart"]
-            .iter()
-            .any(|m| s.contains(m));
-        let rocm = s.contains("amdhip64") || s.contains("hipblas") || s.contains("libhip");
-        Some((cuda, rocm))
+        if !stderr.trim().is_empty() {
+            return Err(format!("ldd emitted loader diagnostics for {}: {}", path.display(), stderr.trim()));
+        }
+        let combined = stdout.into_owned();
+        let unresolved = combined.lines().filter(|line| {
+            line.split_once("=>").is_some_and(|(_, target)| target.trim() == "not found")
+                || (line.contains("version") && line.contains("not found"))
+        }).collect::<Vec<_>>();
+        if !unresolved.is_empty() {
+            return Err(format!("Unresolved shared library while checking {}: {}", path.display(), unresolved.join("; ")));
+        }
+        Ok(combined)
     };
 
-    // Check the binary AND the HIP backend lib. libggml-hip.so is what DIRECTLY
-    // links amdhip64; with ggml's backend dispatcher, the executable's ldd may
-    // not show it (the backend is dlopen'd at runtime), so verify both.
+    fn versioned_soname_matches(soname: &str, family: &str) -> bool {
+        soname == family || soname.strip_prefix(family).is_some_and(|suffix| {
+            suffix.strip_prefix('.').is_some_and(|version|
+                !version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+            )
+        })
+    }
+
+    fn has_resolved_rocm_provider(output: &str) -> bool {
+        output.lines().any(|line| {
+            let Some((soname, resolved)) = line.split_once("=>") else { return false; };
+            let soname = soname.trim().to_ascii_lowercase();
+            // Only the HIP runtime proves HIP linkage. ROCm siblings such as
+            // HSA or rocBLAS can be present without an actual HIP backend.
+            if !versioned_soname_matches(&soname, "libamdhip64.so") {
+                return false;
+            }
+            // glibc reports a mapped address for both absolute and relative
+            // provider paths. The sourced env can even change cwd, so validate
+            // the loader's reported mapping, not a file in this Rust cwd.
+            let Some((path, address)) = resolved.trim().rsplit_once(" (0x") else { return false; };
+            !path.trim().is_empty()
+                && address.strip_suffix(')').is_some_and(|hex| {
+                    u64::from_str_radix(hex, 16).is_ok_and(|address| address != 0)
+                })
+        })
+    }
+
+    fn has_cuda_provider(output: &str) -> bool {
+        output.lines().any(|line| {
+            line.split_once("=>").is_some_and(|(soname, _)| {
+                let soname = soname.trim().to_ascii_lowercase();
+                versioned_soname_matches(&soname, "libcuda.so")
+                    || versioned_soname_matches(&soname, "libcudart.so")
+                    || soname.starts_with("libnvidia-")
+            })
+        })
+    }
+
+    // Inspect every installed executable, not only llama-cli, since all of
+    // them are exposed to users and each can have distinct dependencies.
+    let hip_backend = lib_dir.join("libggml-hip.so");
+    let backend_present = match fs::symlink_metadata(&hip_backend) {
+        Ok(_) if hip_backend.is_file() => true,
+        Ok(_) => return Err(format!("HIP backend library is invalid: {}", hip_backend.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("cannot inspect HIP backend {}: {error}", hip_backend.display())),
+    };
+
     let mut paths = vec![binary_path.to_path_buf()];
-    if let Some(dir) = &lib_dir {
-        paths.push(dir.join("libggml-hip.so"));
+    for tool in ["llama-server", "llama-bench"] {
+        let path = lib_dir.parent().unwrap_or(Path::new(".")).join("bin").join(tool);
+        match fs::symlink_metadata(&path) {
+            Ok(_) if path.is_file() => paths.push(path),
+            Ok(_) => return Err(format!("llama.cpp executable is invalid: {}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(format!("cannot inspect llama.cpp executable {}: {error}", path.display())),
+        }
+    }
+    if backend_present {
+        paths.push(hip_backend.clone());
     }
 
-    let mut any_rocm = false;
+    let mut cli_has_rocm = false;
+    let mut backend_has_rocm = false;
     for path in &paths {
-        if !path.exists() {
-            continue;
+        let output = ldd_output(path)?;
+        if has_cuda_provider(&output) {
+            return Err(format!(
+                "CUDA contamination detected: {} links against libcuda/cudart. \
+                 The binary was built with CUDA instead of ROCm/HIP — check CMake.",
+                path.display()
+            ));
         }
-        if let Some((cuda, rocm)) = ldd_analyze(path) {
-            if cuda {
-                return Err(format!(
-                    "CUDA contamination detected: {} links against libcuda/cudart. \
-                     The binary was built with CUDA instead of ROCm/HIP — check CMake.",
-                    path.display()
-                ));
-            }
-            if rocm {
-                any_rocm = true;
+        if path == binary_path {
+            cli_has_rocm = has_resolved_rocm_provider(&output);
+        }
+        if backend_present && path == &hip_backend {
+            backend_has_rocm = has_resolved_rocm_provider(&output);
+            if !backend_has_rocm {
+                return Err(format!("HIP backend {} has no resolved ROCm runtime provider", path.display()));
             }
         }
     }
 
-    if any_rocm {
+    if cli_has_rocm || backend_has_rocm {
         Ok(())
     } else {
         Err(format!(
-            "ROCm/HIP linkage not found in {} (or its libggml-hip.so). The binary may \
-             be a CPU-only build or was built without GPU acceleration. Expected linkage \
-             to amdhip64 or hipblas.",
+            "ROCm/HIP linkage not found in {} or its HIP backend. Expected a resolved ROCm provider.",
             binary_path.display()
         ))
     }
+
 }
 
 /// Check if NVIDIA CUDA toolkit artifacts are present on the system.
@@ -2378,18 +2462,16 @@ fn run_rocm_tool_with_env(
     // (bin/../lib), NOT beside the binary. Without LD_LIBRARY_PATH pointing
     // there, the loader can't find them and `llama-cli --help` / `llama-bench`
     // fail to even start — false verification failures. Add the sibling lib/.
-    let lib_export = Path::new(program)
+    let library_setup = Path::new(program)
         .parent()
         .and_then(|p| p.parent())
-        .map(|p| p.join("lib"))
-        .filter(|d| d.exists())
-        .map(|d| {
-            // Single-quote-escape the lib dir: it derives from `home` and is
-            // interpolated into a `bash -c` script, so a home dir containing a
-            // `'` (or other shell-special char) would break the command. Same
-            // escaping strategy already used for args below.
-            let escaped = shell_single_quote(&d.display().to_string());
-            format!("export LD_LIBRARY_PATH={}:$LD_LIBRARY_PATH\n", escaped)
+        .filter(|prefix| prefix.join("lib").is_dir())
+        .map(|prefix| {
+            format!(
+                "LLAMA_HOME={}\nexport LLAMA_HOME\n{}",
+                shell_single_quote(&prefix.display().to_string()),
+                llama_library_path_setup()
+            )
         })
         .unwrap_or_default();
     // Single-quote every home-derived path interpolated into the bash script
@@ -2399,7 +2481,7 @@ fn run_rocm_tool_with_env(
     let mut script = format!(
         "{}\n{}exec {}",
         llama_visibility_mask_shell(&shell_single_quote(&env_file)),
-        lib_export,
+        library_setup,
         shell_single_quote(program)
     );
     for a in args {
@@ -2441,6 +2523,15 @@ fn llama_visibility_mask_shell(quoted_env_file: &str) -> String {
              exit 125\n\
          fi\n"
     )
+}
+
+/// Add the active install's library directory exactly as the public launcher
+/// does, retaining an existing path without creating an empty element.
+fn llama_library_path_setup() -> &'static str {
+    "case \"${LD_LIBRARY_PATH:-}\" in\n\
+     \"$LLAMA_HOME/lib\"|\"$LLAMA_HOME/lib\":*) ;;\n\
+     *) export LD_LIBRARY_PATH=\"$LLAMA_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\" ;;\n\
+     esac\n"
 }
 
 /// Wrap `s` in POSIX single quotes, escaping any embedded single quote via the
@@ -2634,6 +2725,9 @@ fn source_build_target_error(gpu_arch: &str, channel: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[path = "llama_cpp_linkage_tests.rs"]
+    mod linkage_tests;
     use super::*;
 
     #[test]
@@ -3283,7 +3377,7 @@ mod tests {
         assert_eq!(plan.sha256, PUBLIC_RELEASE_SHA256);
         assert_eq!(plan.install_prefix, prefix.path().to_str().unwrap());
 
-        installer.download_prebuilt_binary(&plan).unwrap();
+        installer.extract_prebuilt_binary(&plan).unwrap();
         for file in [
             "bin/llama-cli",
             "bin/llama-server",
@@ -3511,7 +3605,7 @@ mod tests {
     #[test]
     fn test_verify_binary_linkage_missing_binary() {
         // VAL-GUARD-004, VAL-GUARD-005
-        let result = verify_binary_linkage(std::path::Path::new("/nonexistent/binary"));
+        let result = verify_binary_linkage("/tmp", std::path::Path::new("/nonexistent/binary"));
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("not found"));
     }
@@ -3520,7 +3614,8 @@ mod tests {
     fn test_verify_binary_linkage_no_panic() {
         // Test with a known binary (bash) — should fail on ROCm linkage check
         // but should NOT panic
-        let result = verify_binary_linkage(std::path::Path::new("/usr/bin/bash"));
+        let home = tempfile::tempdir().unwrap();
+        let result = verify_binary_linkage(home.path().to_str().unwrap(), std::path::Path::new("/usr/bin/bash"));
         // bash won't have ROCm linkage, so this should be an Err
         assert!(result.is_err());
     }
