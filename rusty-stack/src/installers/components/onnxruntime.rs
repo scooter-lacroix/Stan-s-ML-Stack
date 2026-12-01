@@ -1098,12 +1098,15 @@ mod tests {
             return;
         }
         let fixture = concat!(
-            "__name__ = '__fixture__'\n",
+            "import hashlib\nif hasattr(hashlib, 'file_digest'): del hashlib.file_digest\n__name__ = '__fixture__'\n",
             include_str!("onnx_runtime_wheel.py"),
             r#"
 from types import SimpleNamespace
+from io import BytesIO
 
 package = "onnxruntime-migraphx"
+hash_fixture = b"onnx-runtime-wheel-" * 200000
+assert sha256_file(BytesIO(hash_fixture)) == sha256(hash_fixture).hexdigest()
 pin = Version("1.27.1")
 dists = []
 calls = []
@@ -1139,10 +1142,12 @@ with tempfile.TemporaryDirectory() as directory:
             dists.clear()
             return
         assert calls == ["prerequisites"]
-        assert args == ("install", "--no-index", "--no-deps", str(wheel.resolve()))
         calls.append("install")
         chosen = json.loads(token.read_text())
         assert chosen["name"] == package and chosen["url"] == wheel.resolve().as_uri()
+        assert chosen["archive_sha256"] == sha256(wheel.read_bytes()).hexdigest()
+        assert args == ("install", "--no-index", "--no-deps",
+                        f"{chosen['url']}#sha256={chosen['archive_sha256']}")
         dists.append(dist(package, origin={
             "url": chosen["url"], "archive_info": {"hashes": {"sha256": chosen["archive_sha256"]}},
         }))

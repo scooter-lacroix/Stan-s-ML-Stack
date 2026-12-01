@@ -1,7 +1,7 @@
 """Probe and install a single ONNX Runtime wheel without overlaying other providers."""
 
 from email.parser import BytesParser
-from hashlib import file_digest, sha256
+from hashlib import sha256
 from importlib import metadata, util
 import json
 from pathlib import Path
@@ -16,6 +16,14 @@ from pip._vendor.packaging.version import Version
 
 TARGETS = {"onnxruntime-migraphx", "onnxruntime-rocm"}
 KNOWN_RUNTIME_NAMES = TARGETS | {"onnxruntime", "onnxruntime-gpu", "ort-nightly", "ort-nightly-gpu"}
+
+
+def sha256_file(archive):
+    """Hash a file in bounded chunks (compatible with Python 3.10)."""
+    digest = sha256()
+    for chunk in iter(lambda: archive.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
 
 
 def detect_distribution(target, expected):
@@ -186,12 +194,14 @@ def install(directory, target, expected, guarded, token_path):
     if detect(target, version) is not None:
         return
     with wheel.open("rb") as archive:
-        digest = file_digest(archive, "sha256").hexdigest()
+        digest = sha256_file(archive)
     token = {"name": target, "version": str(version), "url": wheel.resolve().as_uri(), "archive_sha256": digest}
     # Save the unique intended artifact BEFORE pip, so a partial failed
     # installation can be inspected without ever deleting another variant.
     write_token(token_path, token)
-    guarded["pip"]("install", "--no-index", "--no-deps", str(wheel.resolve()))
+    # Older pip omits the archive hash for a bare local path. The URL
+    # fragment makes pip verify the digest and record it in direct_url.json.
+    guarded["pip"]("install", "--no-index", "--no-deps", f"{token['url']}#sha256={digest}")
     dist = detect_distribution(target, version)
     if dist is None or not matches_transaction(dist, token):
         raise SystemExit("Unable to prove pip installed the selected ONNX Runtime artifact")

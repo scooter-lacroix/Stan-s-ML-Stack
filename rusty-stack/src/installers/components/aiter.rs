@@ -520,6 +520,7 @@ def fixture():
             raise AssertionError("staged runtime failure was ignored")
         assert len(calls) == 1 and calls[0][0] == str(builder)
         assert calls[0][-4:-1] == ("install", "--no-index", "--no-deps")
+        assert calls[0][-1] == f"{wheel.as_uri()}#sha256={archive_digest(wheel)}"
         calls.clear()
 
         for concurrent_change in (False, True):
@@ -537,6 +538,8 @@ def fixture():
                 nonlocal current
                 calls.append(args)
                 if args[0] == "install":
+                    assert args == ("install", "--no-index", "--no-deps",
+                                    f"{wheel.as_uri()}#sha256={archive_digest(wheel)}")
                     current = ("0.1.20", (wheel.as_uri(), archive_digest(wheel)), "record")
                 else:
                     assert args == ("uninstall", "--yes", "amd-aiter")
@@ -558,6 +561,41 @@ def fixture():
         assert old.read_bytes() == b"existing selected wheel"
 
 fixture()
+
+class DirectOriginFixture:
+    def __init__(self, document):
+        self.document = document
+    def read_text(self, name):
+        return json.dumps(self.document)
+
+digest = "a" * 64
+assert direct_origin(DirectOriginFixture({
+    "url": "file:///staged.whl",
+    "archive_info": {"hashes": {"sha256": digest}, "hash": "sha256=" + digest.upper()},
+})) == ("file:///staged.whl", digest)
+assert direct_origin(DirectOriginFixture({
+    "url": "file:///legacy.whl",
+    "archive_info": {"hash": "sha256=" + digest},
+})) == ("file:///legacy.whl", digest)
+assert direct_origin(DirectOriginFixture({
+    "url": "file:///missing-hash.whl",
+    "archive_info": {},
+})) is None
+assert direct_origin(DirectOriginFixture({
+    "url": "file:///contradictory.whl",
+    "archive_info": {"hashes": {"sha256": "b" * 64}, "hash": "sha256=" + digest},
+})) is None
+for malformed in (
+    None, [], {"url": None, "archive_info": {"hash": "sha256=" + digest}},
+    {"url": "https://invalid.example/wheel.whl", "archive_info": {"hash": "sha256=" + digest}},
+    {"url": "file:///staged.whl#sha256=" + digest, "archive_info": {"hash": "sha256=" + digest}},
+    *({"url": "file:///staged.whl", "archive_info": invalid} for invalid in (
+        None, [], {"hashes": None}, {"hashes": []}, {"hash": None}, {"hash": 1}, {"hash": ""},
+        {"hashes": {"sha256": None}, "hash": "sha256=" + digest},
+        {"hashes": {"sha256": 42}}, {"hashes": {"sha256": "g" * 64}},
+    )),
+):
+    assert direct_origin(DirectOriginFixture(malformed)) is None, malformed
 "#
         );
         let output = Command::new("python3").args(["-I", "-c", script]).output().unwrap();

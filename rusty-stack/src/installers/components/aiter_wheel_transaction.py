@@ -34,7 +34,28 @@ MARKER = ".rusty-aiter-wheel.json"
 def direct_origin(dist):
     try:
         doc = json.loads(dist.read_text("direct_url.json") or "{}")
-        return doc["url"], doc["archive_info"]["hashes"]["sha256"]
+        url = doc["url"]
+        archive = doc["archive_info"]
+        if (not isinstance(url, str) or not url.startswith("file:///")
+                or "?" in url or "#" in url or any(char.isspace() for char in url)
+                or not isinstance(archive, dict)):
+            return None
+        hashes = archive.get("hashes", {})
+        if not isinstance(hashes, dict):
+            return None
+        legacy = None
+        if "hash" in archive:
+            raw = archive["hash"]
+            if not isinstance(raw, str) or not re.fullmatch(r"sha256=[a-fA-F0-9]{64}", raw):
+                return None
+            legacy = raw.removeprefix("sha256=").lower()
+        digest = hashes.get("sha256", legacy)
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+            return None
+        digest = digest.lower()
+        if legacy is not None and legacy != digest:
+            return None
+        return url, digest
     except (KeyError, OSError, TypeError, ValueError):
         return None
 
@@ -288,8 +309,9 @@ def install(stage, checkout, repo, expected, force, shared, guarded):
                         json.dumps(requirements)], env=probe_env, check=True)
     digest = archive_digest(wheel)
     origin = (wheel.as_uri(), digest)
+    wheel_uri = f"{wheel.as_uri()}#sha256={digest}"
     subprocess.run([str(build_python), "-I", "-B", "-m", "pip", "--isolated",
-                    "install", "--no-index", "--no-deps", str(wheel)],
+                    "install", "--no-index", "--no-deps", wheel_uri],
                    env=build_env, check=True)
     check_runtime(build_python, child, selected, version, stage, env=build_env)
     if incumbent(repo) is not None or archive_digest(wheel) != digest:
@@ -301,7 +323,7 @@ def install(stage, checkout, repo, expected, force, shared, guarded):
     if incumbent(repo) is not None:
         raise SystemExit("AITER target changed before installation; no install was attempted.")
     try:
-        guarded["pip"]("install", "--no-index", "--no-deps", str(wheel))
+        guarded["pip"]("install", "--no-index", "--no-deps", wheel_uri)
         installed = incumbent(repo, check_marker=False)
         if not installed_artifact_matches(installed, version, origin):
             raise SystemExit("Installed AITER wheel identity did not match the staged artifact.")

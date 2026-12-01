@@ -84,11 +84,84 @@ impl UninstallReport {
     }
 }
 
+/// An absent default is safe only when the managed path is genuinely absent.
+/// Never turn a substituted directory or an inspection failure into absence.
+fn managed_directory_exists(path: &Path, inspected: std::io::Result<std::fs::Metadata>) -> anyhow::Result<bool> {
+    match inspected {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => anyhow::bail!("{} is not a real directory", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn uninstall_registry(path: &Path) -> anyhow::Result<InstalledComponentRegistry> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(InstalledComponentRegistry::default())
+        }
+        Ok(metadata) if metadata.is_file() => {
+            let raw = std::fs::read_to_string(path)?;
+            let document: serde_json::Value = serde_json::from_str(&raw)?;
+            // Registry loading elsewhere is intentionally permissive, but a
+            // damaged document is not proof that recursive deletion is safe.
+            anyhow::ensure!(document.get("components").is_some_and(serde_json::Value::is_array),
+                "ownership registry has no components array");
+            // Parse the original text, not Value: Value collapses duplicate
+            // keys and could turn a malformed ledger into an empty ledger.
+            Ok(serde_json::from_str(&raw)?)
+        }
+        Ok(_) => anyhow::bail!("ownership registry is not a regular file"),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn unrequested_named_envs_absent_or_empty(root: &Path) -> anyhow::Result<bool> {
+    let envs = root.join("envs");
+    if !managed_directory_exists(&envs, std::fs::symlink_metadata(&envs))? {
+        return Ok(true);
+    }
+    Ok(std::fs::read_dir(envs)?.next().transpose()?.is_none())
+}
+
+/// Recheck real paths and the persisted ledger at the deletion boundary, not
+/// just the earlier in-memory cleanup verdict. This is not a filesystem lock.
+fn revalidate_data_purge(root: &Path, expects_absent_global: bool) -> anyhow::Result<bool> {
+    let exists = managed_directory_exists(root, std::fs::symlink_metadata(root))?;
+    if exists && expects_absent_global {
+        let global = root.join("global");
+        anyhow::ensure!(
+            !managed_directory_exists(&global, std::fs::symlink_metadata(&global))?,
+            "a global environment appeared during cleanup; preserving it"
+        );
+        anyhow::ensure!(unrequested_named_envs_absent_or_empty(root)?,
+            "managed named environments now exist; preserving them and the data root");
+        anyhow::ensure!(uninstall_registry(&root.join("installed.json"))?.is_empty(),
+            "ownership receipts now exist; preserving the data root");
+    }
+    Ok(exists)
+}
+
+fn save_uninstall_registry(path: &Path, registry: &InstalledComponentRegistry) -> anyhow::Result<()> {
+    let parent = path.parent().ok_or_else(|| anyhow::anyhow!("no registry parent"))?;
+    let staged = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(staged.as_file(), registry)?;
+    staged.persist(path)?;
+    Ok(())
+}
+
 /// Uninstall the Rusty-managed ML stack.
 ///
 /// See the module docs for what is removed. Never panics; sudo steps degrade
 /// gracefully when not root and sudo is unavailable.
 pub fn uninstall_stack(opts: &UninstallOptions) -> anyhow::Result<UninstallReport> {
+    uninstall_stack_with_host_cleanup(opts, purge_system_rocm)
+}
+
+fn uninstall_stack_with_host_cleanup(
+    opts: &UninstallOptions,
+    cleanup_host: impl FnOnce(&UninstallOptions, &mut UninstallReport),
+) -> anyhow::Result<UninstallReport> {
     let mut report = UninstallReport::default();
     let home = resolve_user_home();
 
@@ -104,56 +177,78 @@ pub fn uninstall_stack(opts: &UninstallOptions) -> anyhow::Result<UninstallRepor
     // uninstall fall through to a discovered system interpreter, ROCm package
     // manager, shared shell files, FreeToken's home-wide launcher, or the
     // registry records belonging to other environments.
-    if let Ok(name) = std::env::var("MLSTACK_ENV_NAME") {
-        let name = name.trim();
-        if !name.is_empty() {
-            let Some(name) = crate::platform::environment::validated_named_env_name(name) else {
-                report.note("invalid MLSTACK_ENV_NAME; refusing scoped uninstall outside the managed named-environment root");
-                return Ok(report);
-            };
-            let Some((location, python)) =
-                crate::platform::environment::managed_named_env_python(name)
-            else {
-                report.note("selected named environment is missing, symlinked, outside the managed env root, or does not resolve as its own Python venv; refusing scoped uninstall");
-                return Ok(report);
-            };
-            uninstall_named_environment(&python, &location, &mut report);
+    if let Some(selector) = std::env::var_os("MLSTACK_ENV_NAME") {
+        let Some(name) = selector.to_str()
+            .and_then(crate::platform::environment::validated_named_env_name)
+        else {
+            report.note("invalid MLSTACK_ENV_NAME; refusing scoped uninstall outside the managed named-environment root");
             return Ok(report);
-        }
+        };
+        let Some((location, python)) =
+            crate::platform::environment::managed_named_env_python(name)
+        else {
+            report.note("selected named environment is missing, symlinked, outside the managed env root, or does not resolve as its own Python venv; refusing scoped uninstall");
+            return Ok(report);
+        };
+        uninstall_named_environment(&python, &location, &mut report);
+        return Ok(report);
     }
 
     // A prior receipt is not enough if the current interpreter no longer
     // belongs to its recorded venv. Refuse an explicit invalid target or a
     // substituted global path before touching any Python or host state.
-    let explicit = std::env::var("MLSTACK_PYTHON_BIN").ok().filter(|value| !value.trim().is_empty());
-    let global_dir = std::fs::canonicalize(&home).map_or_else(|_| mlstack_global_dir(), |resolved| resolved.join(".mlstack/global"));
-    let global_python = global_dir.join("bin/python");
-    let requested = explicit.as_ref().map(|value| PathBuf::from(value.trim()))
-        .unwrap_or_else(|| global_python.clone());
-    let target = if explicit.is_some() || std::fs::symlink_metadata(&global_dir).is_ok() {
-        let Some(location) = crate::platform::environment::managed_venv_dir_for_python(&requested)
-            .filter(|location| validate_removal_target(&requested, location))
-        else {
-            report.note("selected interpreter is not a verified isolated Rusty-managed venv; no cleanup was performed and ownership receipts were retained");
-            return Ok(report);
+    let explicit = std::env::var_os("MLSTACK_PYTHON_BIN");
+    let selection = (|| -> anyhow::Result<_> {
+        let home = std::fs::canonicalize(&home)?;
+        anyhow::ensure!(home.is_dir(), "user home is not a directory");
+        let root = home.join(".mlstack");
+        let root_exists = managed_directory_exists(&root, std::fs::symlink_metadata(&root))?;
+        let global = root.join("global");
+        let requested = if let Some(value) = explicit.as_ref() {
+            let value = value.to_str().ok_or_else(|| anyhow::anyhow!("explicit Python path is not UTF-8"))?;
+            anyhow::ensure!(!value.trim().is_empty(), "explicit Python path is empty");
+            Some(PathBuf::from(value.trim()))
+        } else if root_exists && managed_directory_exists(&global, std::fs::symlink_metadata(&global))? {
+            Some(global.join("bin/python"))
+        } else {
+            None
         };
-        if location != global_dir {
-            // MLSTACK_PYTHON_BIN can explicitly name a managed named env.
-            // Its uninstall must be scoped exactly as --env, never global.
-            uninstall_named_environment(&requested, &location, &mut report);
+        let target = requested.map(|python| {
+            let location = crate::platform::environment::managed_venv_dir_for_python(&python)
+                .filter(|location| validate_removal_target(&python, location))
+                .ok_or_else(|| anyhow::anyhow!("selected interpreter is not a verified isolated Rusty-managed venv"))?;
+            Ok::<_, anyhow::Error>((python, location))
+        }).transpose()?;
+        Ok((root, global, target))
+    })();
+    let (root, global, target) = match selection {
+        Ok(selection) => selection,
+        Err(error) => {
+            report.note(format!("could not validate the managed Python target: {error:#}; no cleanup was performed and ownership receipts were retained"));
             return Ok(report);
         }
-        Some((requested.to_string_lossy().into_owned(), location.to_string_lossy().into_owned()))
-    } else {
-        None
+    };
+    if let Some((python, location)) = target.as_ref() {
+        if *location != global {
+            // A valid explicit named interpreter only authorizes its own scope.
+            uninstall_named_environment(python, location, &mut report);
+            return Ok(report);
+        }
+    }
+    let receipt_path = root.join("installed.json");
+    let registry = match uninstall_registry(&receipt_path) {
+        Ok(registry) => registry,
+        Err(error) => {
+            report.note(format!("could not verify ownership receipts at {}: {error:#}; no cleanup was performed", receipt_path.display()));
+            return Ok(report);
+        }
     };
     let pip_cleanup = if let Some((python, location)) = target.as_ref() {
-        uninstall_registered_packages(
-            Path::new(python), location, &InstalledComponentRegistry::load(), &mut report,
-        )
+        uninstall_registered_packages(python, &location.to_string_lossy(), &registry, &mut report)
     } else {
-        report.note("no Rusty-managed Python target found; skipping pip cleanup to avoid modifying an ambient system interpreter");
-        ScopedPythonRemoval::default()
+        // No default venv was requested or found. This is a complete no-op, not
+        // a pip error; independent FreeToken/SDK receipts still govern cleanup.
+        ScopedPythonRemoval { complete: true, ..Default::default() }
     };
     let pip_succeeded = pip_cleanup.complete;
 
@@ -165,45 +260,16 @@ pub fn uninstall_stack(opts: &UninstallOptions) -> anyhow::Result<UninstallRepor
     // runnable FreeToken that the registry no longer knew about. Remove the
     // two managed artifacts; the clone at ~/.mlstack/freetoken, logs and caches
     // are data, not install receipts, and stay unless --purge-mlstack-dir.
+    let freetoken_receipt = registry.get("freetoken").map(|entry| entry.location.clone());
     let freetoken_removed = remove_freetoken_artifacts(
         &home,
         freetoken::freetoken_venv_python_override().as_deref(),
-        InstalledComponentRegistry::load()
-            .get("freetoken")
-            .and_then(|entry| entry.location.clone()),
+        freetoken_receipt.clone().flatten(),
         &mut report,
     );
 
-    // 2. ROCm/amdgpu system packages (cross-distro) unless --keep-rocm.
     if !opts.keep_rocm {
-        // Pre-filter to only the installed packages: apt/pacman exit non-zero
-        // if ANY named package in the purge list is absent (e.g. amdgpu-dkms on
-        // a partial stack), which would abort the whole purge and leave valid
-        // packages (e.g. rocm-core) installed. dnf/yum tolerate missing names,
-        // but filtering is harmless there too. Only purge what's present.
-        let installed = filter_installed_system_packages(ROCM_SYSTEM_PACKAGES);
-        if installed.is_empty() {
-            report.note(
-                "no ROCm/amdgpu system packages are installed — skipping system-package purge",
-            );
-        } else if let Some((pm, purge_args)) = build_system_purge_cmd(&installed) {
-            println!("[uninstall] Purging ROCm/amdgpu system packages via {pm} …");
-            let ran = run_privileged(&pm, &purge_args, opts.sudo_password.as_deref(), &mut report);
-            report.system_packages_purged = ran;
-        } else {
-            report.note("no supported system package manager detected (apt/dnf/pacman/zypper) — skipping ROCm system-package purge");
-        }
-
-        // 3. /opt/rocm (sudo).
-        if PathBuf::from("/opt/rocm").exists() {
-            println!("[uninstall] Removing /opt/rocm …");
-            report.opt_rocm_removed = run_privileged(
-                "rm",
-                &["-rf".to_string(), "/opt/rocm".to_string()],
-                opts.sudo_password.as_deref(),
-                &mut report,
-            );
-        }
+        cleanup_host(opts, &mut report);
     } else {
         println!("[uninstall] --keep-rocm: leaving ROCm system packages and /opt/rocm in place");
     }
@@ -213,7 +279,16 @@ pub fn uninstall_stack(opts: &UninstallOptions) -> anyhow::Result<UninstallRepor
     strip_shell_sourcing(&home, &mut report);
 
     // 5. Registry.
-    let mut registry = InstalledComponentRegistry::load();
+    let mut registry = match managed_directory_exists(&root, std::fs::symlink_metadata(&root))
+        .and_then(|_| uninstall_registry(&receipt_path))
+    {
+        Ok(registry) => registry,
+        Err(error) => {
+            report.note(format!("could not recheck ownership receipts at {}: {error:#}; refusing the full purge", receipt_path.display()));
+            return Ok(report);
+        }
+    };
+    let mut registry_complete = true;
     let sdk_cleanup = if opts.keep_rocm {
         None
     } else {
@@ -222,14 +297,15 @@ pub fn uninstall_stack(opts: &UninstallOptions) -> anyhow::Result<UninstallRepor
         Some(remove_owned_therock_generations(&home, &locations, &mut report))
     };
     if !registry.is_empty() {
-        let freetoken_location = registry
-            .get("freetoken")
-            .and_then(|record| record.location.clone());
         for (id, location) in &pip_cleanup.removed_receipts {
             registry.remove_at(id, location.as_deref());
         }
         if freetoken_removed {
-            registry.remove_at("freetoken", freetoken_location.as_deref());
+            // Only clear the FreeToken receipt actually used for cleanup.
+            // A fresh receipt at a different path belongs to another install.
+            if let Some(location) = freetoken_receipt.as_ref() {
+                registry.remove_at("freetoken", location.as_deref());
+            }
         }
         if let Some((removed, _)) = sdk_cleanup.as_ref() {
             let path_removed = |location: &str| {
@@ -243,7 +319,8 @@ pub fn uninstall_stack(opts: &UninstallOptions) -> anyhow::Result<UninstallRepor
                 registry.remove_at("rocm", Some(&location));
             }
         }
-        if let Err(e) = registry.save() {
+        if let Err(e) = save_uninstall_registry(&receipt_path, &registry) {
+            registry_complete = false;
             report.note(format!("failed to update installed-component registry: {e}"));
         } else {
             report.registry_cleared = registry.is_empty();
@@ -252,35 +329,87 @@ pub fn uninstall_stack(opts: &UninstallOptions) -> anyhow::Result<UninstallRepor
 
     // Optional: ~/.mlstack data root.
     let sdk_clean = sdk_cleanup.as_ref().is_some_and(|(_, complete)| *complete);
-    if opts.purge_mlstack_dir && pip_succeeded && freetoken_removed && registry.is_empty() && sdk_clean {
-        let root = crate::platform::environment::mlstack_root();
-        if root.exists() {
-            // The global venv / cache may contain root-owned bits; try plain,
-            // then sudo if needed.
-            if std::fs::remove_dir_all(&root).is_ok() {
-                report
-                    .env_files_removed
-                    .push(format!("(dir) {}", root.display()));
-            } else {
-                let removed = run_privileged(
-                    "rm",
-                    &["-rf".to_string(), root.to_string_lossy().into_owned()],
-                    opts.sudo_password.as_deref(),
-                    &mut report,
-                );
-                if removed {
-                    report
-                        .env_files_removed
-                        .push(format!("(dir, sudo) {}", root.display()));
+    let named_scope_clear = if opts.purge_mlstack_dir && target.is_none() {
+        match unrequested_named_envs_absent_or_empty(&root) {
+            Ok(true) => true,
+            Ok(false) => {
+                report.note("managed named environments exist; preserving them and the data root");
+                false
+            }
+            Err(error) => {
+                report.note(format!("could not verify the named-environment directory: {error:#}; preserving the data root"));
+                false
+            }
+        }
+    } else {
+        true
+    };
+    let safe_to_purge = pip_succeeded && freetoken_removed && registry_complete && registry.is_empty()
+        && sdk_clean && named_scope_clear;
+    if opts.purge_mlstack_dir && safe_to_purge {
+        match revalidate_data_purge(&root, target.is_none()) {
+            Ok(false) => {}
+            Err(error) => report.note(format!("could not revalidate managed data root {}: {error:#}; refusing removal", root.display())),
+            Ok(true) => match std::fs::remove_dir_all(&root) {
+                Ok(()) => report.env_files_removed.push(format!("(dir) {}", root.display())),
+                // The absent-global path has no validated interpreter proving
+                // a full stack scope. Do not add a privileged deletion path.
+                Err(error) if target.is_none() => report.note(format!(
+                    "could not remove managed data root {}: {error}; no privileged deletion was attempted",
+                    root.display()
+                )),
+                Err(_) => {
+                    // Preserve the existing fallback for a verified global target.
+                    let removed = run_privileged(
+                        "rm",
+                        &["-rf".to_string(), root.to_string_lossy().into_owned()],
+                        opts.sudo_password.as_deref(),
+                        &mut report,
+                    );
+                    if removed {
+                        report.env_files_removed.push(format!("(dir, sudo) {}", root.display()));
+                    }
                 }
             }
         }
     }
-    if opts.purge_mlstack_dir && (!freetoken_removed || !pip_succeeded || !registry.is_empty() || !sdk_clean) {
-        report.note("skipping --purge-mlstack-dir because --keep-rocm is set, package removal failed, or ownership receipts remain; preserving state");
+    if opts.purge_mlstack_dir && !safe_to_purge {
+        report.note("skipping --purge-mlstack-dir because --keep-rocm is set, cleanup could not be proven, or environments or receipts remain; preserving state");
     }
 
     Ok(report)
+}
+
+fn purge_system_rocm(opts: &UninstallOptions, report: &mut UninstallReport) {
+    // 2. ROCm/amdgpu system packages (cross-distro) unless --keep-rocm.
+    // Pre-filter to only the installed packages: apt/pacman exit non-zero
+    // if ANY named package in the purge list is absent (e.g. amdgpu-dkms on
+    // a partial stack), which would abort the whole purge and leave valid
+    // packages (e.g. rocm-core) installed. dnf/yum tolerate missing names,
+    // but filtering is harmless there too. Only purge what's present.
+    let installed = filter_installed_system_packages(ROCM_SYSTEM_PACKAGES);
+    if installed.is_empty() {
+        report.note(
+            "no ROCm/amdgpu system packages are installed — skipping system-package purge",
+        );
+    } else if let Some((pm, purge_args)) = build_system_purge_cmd(&installed) {
+        println!("[uninstall] Purging ROCm/amdgpu system packages via {pm} …");
+        let ran = run_privileged(&pm, &purge_args, opts.sudo_password.as_deref(), report);
+        report.system_packages_purged = ran;
+    } else {
+        report.note("no supported system package manager detected (apt/dnf/pacman/zypper) — skipping ROCm system-package purge");
+    }
+
+    // 3. /opt/rocm (sudo).
+    if PathBuf::from("/opt/rocm").exists() {
+        println!("[uninstall] Removing /opt/rocm …");
+        report.opt_rocm_removed = run_privileged(
+            "rm",
+            &["-rf".to_string(), "/opt/rocm".to_string()],
+            opts.sudo_password.as_deref(),
+            report,
+        );
+    }
 }
 
 /// Remove only Rusty-created wheel SDKs while holding the same advisory lock
@@ -442,16 +571,63 @@ fn validate_removal_target(python: &std::path::Path, expected: &std::path::Path)
 /// Preserve any protected receipts; both uninstall entry points share the
 /// same scoped package decisions and only clear receipts known to be removed.
 fn uninstall_named_environment(python: &Path, location: &Path, report: &mut UninstallReport) {
-    let mut registry = InstalledComponentRegistry::load();
-    let removal = uninstall_registered_packages(python, &location.to_string_lossy(), &registry, report);
+    let Some(root) = location.parent().and_then(Path::parent) else {
+        report.note("could not locate the named environment's ownership registry; refusing scoped uninstall");
+        return;
+    };
+    let receipt_path = root.join("installed.json");
+    let load = || {
+        anyhow::ensure!(managed_directory_exists(root, std::fs::symlink_metadata(root))?,
+            "named environment's managed root disappeared");
+        uninstall_registry(&receipt_path)
+    };
+    let original = match load() {
+        Ok(registry) => registry,
+        Err(error) => {
+            report.note(format!("could not verify named environment ownership receipts at {}: {error:#}; no scoped cleanup was performed", receipt_path.display()));
+            return;
+        }
+    };
+    let removal = uninstall_registered_packages(python, &location.to_string_lossy(), &original, report);
+    if removal.removed_receipts.is_empty() {
+        report.registry_cleared = original.is_empty();
+        return;
+    }
+    let mut latest = match load() {
+        Ok(registry) => registry,
+        Err(error) => {
+            report.note(format!("could not recheck named environment ownership receipts at {}: {error:#}; registry was not written", receipt_path.display()));
+            return;
+        }
+    };
+    let mut changed = false;
     for (id, location) in removal.removed_receipts {
-        registry.remove_at(&id, location.as_deref());
+        let path = location.as_deref();
+        if let Some((before, now)) = original.get_at(&id, path).zip(latest.get_at(&id, path)) {
+            if same_uninstall_receipt(before, now) {
+                changed |= latest.remove_at(&id, path);
+            } else {
+                report.note(format!("{id} ownership changed during scoped uninstall; preserving its current receipt"));
+            }
+        }
     }
-    if let Err(error) = registry.save() {
-        report.note(format!("failed to update selected-environment ownership registry: {error}"));
-    } else {
-        report.registry_cleared = registry.is_empty();
+    if changed {
+        if let Err(error) = save_uninstall_registry(&receipt_path, &latest) {
+            report.note(format!("failed to update selected-environment ownership registry: {error}"));
+            return;
+        }
     }
+    report.registry_cleared = latest.is_empty();
+}
+
+fn same_uninstall_receipt(before: &InstalledComponent, after: &InstalledComponent) -> bool {
+    before.id == after.id
+        && before.location == after.location
+        && before.version == after.version
+        && before.source_index == after.source_index
+        && before.pip_packages == after.pip_packages
+        && before.sealed == after.sealed
+        && before.installed_at == after.installed_at
 }
 
 #[derive(Default)]
@@ -1257,6 +1433,350 @@ wheel(root / "unrelated", "unrelated-fixture", "unrelated_fixture", "unrelated")
         assert!(matching.complete);
         assert!(matching.removed_receipts.iter().any(|(id, _)| id == "onnx"));
         run(&["-I", "-c", "import importlib.util; assert importlib.util.find_spec('onnxruntime') is None"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn freetoken_only_purge_with_absent_global_preserves_other_ownership_guards() {
+        use std::{
+            cell::Cell,
+            fs,
+            os::unix::{ffi::OsStringExt, fs::{symlink, PermissionsExt}},
+        };
+
+        struct RestoreVars(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for RestoreVars {
+            fn drop(&mut self) {
+                for (key, old) in &self.0 {
+                    match old {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+
+        let _lock = crate::test_support::lock_env();
+        let _restore = RestoreVars(["HOME", "MLSTACK_USER_HOME", "MLSTACK_ENV_NAME",
+            "MLSTACK_PYTHON_BIN", "FREETOKEN_VENV_PYTHON", "PATH"]
+            .into_iter().map(|key| (key, std::env::var_os(key))).collect());
+        for key in ["MLSTACK_ENV_NAME", "MLSTACK_PYTHON_BIN", "FREETOKEN_VENV_PYTHON"] {
+            std::env::remove_var(key);
+        }
+        let sandbox = tempfile::tempdir().unwrap();
+        let fake_bin = sandbox.path().join("bin");
+        fs::create_dir(&fake_bin).unwrap();
+        let attempted = sandbox.path().join("ambient-executed");
+        let fake_python = fake_bin.join("python");
+        fs::write(&fake_python, format!("#!/bin/sh\nprintf attempted > '{}'\nexit 1\n", attempted.display())).unwrap();
+        fs::set_permissions(&fake_python, fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["python3", "pip", "pip3", "uv", "sudo", "apt", "rm"] {
+            symlink(&fake_python, fake_bin.join(name)).unwrap();
+        }
+        std::env::set_var("PATH", &fake_bin);
+
+        // This is the same user entry path except its host ROCm step is
+        // deliberately replaced by an observation-only callback.
+        let host_calls = Cell::new(0);
+        let run = |keep_rocm| uninstall_stack_with_host_cleanup(
+            &UninstallOptions { keep_rocm, yes: true, purge_mlstack_dir: true, ..Default::default() },
+            |_, _| host_calls.set(host_calls.get() + 1),
+        ).unwrap();
+        let make_home = |name: &str| {
+            let home = sandbox.path().join(name);
+            fs::create_dir(&home).unwrap();
+            std::env::set_var("HOME", &home);
+            std::env::set_var("MLSTACK_USER_HOME", &home);
+            home
+        };
+        let seed_freetoken = |home: &Path| {
+            let venv = freetoken::freetoken_default_venv_dir(home);
+            fs::create_dir_all(venv.join("bin")).unwrap();
+            fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+            fs::write(venv.join("bin/python"), "").unwrap();
+            fs::write(venv.join("bin/ft"), "").unwrap();
+            let launcher = freetoken::freetoken_launcher_path(home);
+            fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+            fs::write(launcher, "#!/bin/sh\n# rusty-stack freetoken launcher\n").unwrap();
+            fs::write(home.join(".mlstack/retained-data"), "owned fixture").unwrap();
+            let venv_path = venv.to_string_lossy().into_owned();
+            let mut registry = InstalledComponentRegistry::default();
+            registry.mark_installed(InstalledComponent {
+                id: "freetoken".into(),
+                version: None,
+                source_index: None,
+                location: Some(venv_path),
+                sealed: false,
+                installed_at: None,
+                pip_packages: vec![],
+            });
+            registry
+        };
+
+        let clear = make_home("clear");
+        seed_freetoken(&clear).save().unwrap();
+        fs::create_dir(clear.join(".mlstack/envs")).unwrap(); // a genuine empty root does not block purge
+        let report = run(false);
+        assert!(!clear.join(".mlstack").exists(), "{:?}", report.warnings);
+        assert!(report.registry_cleared);
+        assert!(report.pip_uninstall_attempted.is_empty());
+        assert_eq!(host_calls.get(), 1);
+
+        let retained = make_home("nonempty");
+        let mut registry = seed_freetoken(&retained);
+        registry.mark_installed(InstalledComponent {
+            id: "other-env-package".into(),
+            version: None,
+            source_index: None,
+            location: Some("some other isolated venv".into()),
+            sealed: false,
+            installed_at: None,
+            pip_packages: vec!["must-not-remove".into()],
+        });
+        registry.save().unwrap();
+        let report = run(false);
+        assert!(!report.registry_cleared);
+        assert!(report.pip_uninstall_attempted.is_empty());
+        assert!(retained.join(".mlstack/retained-data").is_file());
+        assert!(InstalledComponentRegistry::load().get("other-env-package").is_some());
+        assert!(InstalledComponentRegistry::load().get("freetoken").is_none());
+        assert_eq!(host_calls.get(), 2);
+
+        let keep = make_home("keep-rocm");
+        seed_freetoken(&keep).save().unwrap();
+        let report = run(true);
+        assert!(keep.join(".mlstack/retained-data").is_file());
+        assert!(report.warnings.iter().any(|warning| warning.contains("--keep-rocm")));
+        assert_eq!(host_calls.get(), 2);
+
+        let absent = make_home("absent-root");
+        assert!(run(false).pip_uninstall_attempted.is_empty());
+        assert!(!absent.join(".mlstack").exists());
+        assert_eq!(host_calls.get(), 3);
+
+        let blocked = make_home("blocked");
+        let _ = seed_freetoken(&blocked);
+        let refusal_before_cleanup = || {
+            let report = run(false);
+            assert!(!report.warnings.is_empty());
+            assert!(report.pip_uninstall_attempted.is_empty());
+            assert!(freetoken::freetoken_launcher_path(&blocked).is_file());
+            assert_eq!(host_calls.get(), 3);
+        };
+        std::env::set_var("MLSTACK_PYTHON_BIN", &fake_python);
+        refusal_before_cleanup();
+        std::env::set_var("MLSTACK_PYTHON_BIN", "");
+        refusal_before_cleanup();
+        std::env::remove_var("MLSTACK_PYTHON_BIN");
+        fs::write(blocked.join(".mlstack/global"), "not a venv").unwrap();
+        refusal_before_cleanup();
+        fs::remove_file(blocked.join(".mlstack/global")).unwrap();
+        symlink(blocked.join("nonexistent"), blocked.join(".mlstack/global")).unwrap();
+        refusal_before_cleanup();
+        fs::remove_file(blocked.join(".mlstack/global")).unwrap();
+        fs::rename(blocked.join(".mlstack"), blocked.join("other-root")).unwrap();
+        symlink(blocked.join("other-root"), blocked.join(".mlstack")).unwrap();
+        refusal_before_cleanup();
+        fs::remove_file(blocked.join(".mlstack")).unwrap();
+        fs::rename(blocked.join("other-root"), blocked.join(".mlstack")).unwrap();
+        for selector in [
+            std::ffi::OsString::from("../foreign"),
+            std::ffi::OsString::from(""),
+            std::ffi::OsString::from("   "),
+            std::ffi::OsString::from_vec(vec![b'q', 0xff, b'a']),
+        ] {
+            std::env::set_var("MLSTACK_ENV_NAME", selector);
+            refusal_before_cleanup();
+        }
+        std::env::remove_var("MLSTACK_ENV_NAME");
+        let locked_root = blocked.join(".mlstack");
+        fs::set_permissions(&locked_root, fs::Permissions::from_mode(0o000)).unwrap();
+        let access = fs::symlink_metadata(locked_root.join("global"));
+        if access.is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) {
+            let report = run(false);
+            assert!(report.warnings.iter().any(|warning| warning.contains("could not validate")));
+            assert!(report.pip_uninstall_attempted.is_empty());
+            assert_eq!(host_calls.get(), 3);
+        }
+        fs::set_permissions(&locked_root, fs::Permissions::from_mode(0o755)).unwrap();
+        let receipt = blocked.join(".mlstack/installed.json");
+        fs::write(&receipt, "{").unwrap();
+        refusal_before_cleanup();
+        fs::write(&receipt, "{}").unwrap();
+        refusal_before_cleanup();
+        fs::remove_file(&receipt).unwrap();
+        symlink(blocked.join("missing-receipt"), &receipt).unwrap();
+        refusal_before_cleanup();
+
+        let unwritable = make_home("registry-save-blocked");
+        seed_freetoken(&unwritable).save().unwrap();
+        let unwritable_root = unwritable.join(".mlstack");
+        fs::set_permissions(&unwritable_root, fs::Permissions::from_mode(0o555)).unwrap();
+        let test_write = fs::File::create_new(unwritable_root.join("write-probe"));
+        if test_write.is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) {
+            let report = run(false);
+            assert!(report.warnings.iter().any(|warning| warning.contains("failed to update installed-component registry")));
+            assert!(unwritable_root.join("retained-data").is_file());
+            assert!(InstalledComponentRegistry::load().get("freetoken").is_some());
+        }
+        fs::set_permissions(&unwritable_root, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let foreign = make_home("unreceipted-named");
+        seed_freetoken(&foreign).save().unwrap();
+        let named = foreign.join(".mlstack/envs/unreceipted");
+        fs::create_dir_all(&named).unwrap();
+        fs::write(named.join("pyvenv.cfg"), "keep this venv").unwrap();
+        let report = run(false);
+        assert!(report.pip_uninstall_attempted.is_empty());
+        assert!(named.join("pyvenv.cfg").is_file());
+        assert!(!freetoken::freetoken_launcher_path(&foreign).exists());
+        assert!(report.warnings.iter().any(|warning| warning.contains("named environments exist")));
+
+        let substituted = make_home("substituted-named-root");
+        seed_freetoken(&substituted).save().unwrap();
+        let named_link = substituted.join(".mlstack/envs");
+        symlink(&named, &named_link).unwrap();
+        let report = run(false);
+        assert!(named_link.is_symlink());
+        assert!(named.join("pyvenv.cfg").is_file());
+        assert!(!freetoken::freetoken_launcher_path(&substituted).exists());
+        assert!(report.warnings.iter().any(|warning| warning.contains("named-environment directory")));
+
+        let receipt_changed = make_home("changed-freetoken-receipt");
+        let original = seed_freetoken(&receipt_changed);
+        let mut new_freetoken = original.get("freetoken").unwrap().clone();
+        original.save().unwrap();
+        new_freetoken.location = Some(receipt_changed.join(".mlstack/new-freetoken").to_string_lossy().into_owned());
+        let new_location = new_freetoken.location.clone();
+        let report = uninstall_stack_with_host_cleanup(
+            &UninstallOptions { yes: true, purge_mlstack_dir: true, ..Default::default() },
+            |_, _| {
+                let mut later = InstalledComponentRegistry::default();
+                later.mark_installed(new_freetoken);
+                later.save().unwrap();
+            },
+        ).unwrap();
+        assert!(!report.registry_cleared);
+        assert!(receipt_changed.join(".mlstack/retained-data").is_file());
+        assert_eq!(InstalledComponentRegistry::load().get("freetoken").unwrap().location, new_location);
+
+        let concurrent_global = make_home("appearing-global");
+        seed_freetoken(&concurrent_global).save().unwrap();
+        let new_global = concurrent_global.join(".mlstack/global");
+        let report = uninstall_stack_with_host_cleanup(
+            &UninstallOptions { yes: true, purge_mlstack_dir: true, ..Default::default() },
+            |_, _| {
+                fs::create_dir(&new_global).unwrap();
+                fs::write(new_global.join("pyvenv.cfg"), "new unreceipted global fixture").unwrap();
+            },
+        ).unwrap();
+        assert!(report.pip_uninstall_attempted.is_empty());
+        assert!(new_global.join("pyvenv.cfg").is_file());
+        assert!(concurrent_global.join(".mlstack/retained-data").is_file());
+        assert!(report.warnings.iter().any(|warning| warning.contains("global environment appeared")));
+
+        let readonly_contents = make_home("no-privileged-absent-purge");
+        seed_freetoken(&readonly_contents).save().unwrap();
+        let locked = readonly_contents.join(".mlstack/nonempty-readonly");
+        fs::create_dir(&locked).unwrap();
+        let retained = locked.join("retained");
+        fs::write(&retained, "unremovable fixture").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::File::create_new(locked.join("write-probe")).is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied) {
+            let report = run(false);
+            assert!(report.warnings.iter().any(|warning| warning.contains("no privileged deletion was attempted")));
+            assert!(retained.is_file());
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let named_home = make_home("valid-named-selector");
+        let mut named_registry = seed_freetoken(&named_home);
+        let named_root = named_home.join(".mlstack/envs/project");
+        fs::create_dir_all(named_root.join("bin")).unwrap();
+        let named_root = named_root.canonicalize().unwrap();
+        fs::write(named_root.join("pyvenv.cfg"), "include-system-site-packages = false\n").unwrap();
+        // Fixture interpreter answers the normal private-prefix probe without
+        // touching any real package manager or interpreter.
+        let named_python = named_root.join("bin/python");
+        fs::write(&named_python, format!(
+            "#!/bin/sh\nif [ \"$1\" = '-I' ] && [ \"$2\" = '-c' ]; then\nprintf '%s\\n' '{}'\nelse\nprintf attempted > '{}'\nexit 1\nfi\n",
+            named_root.display(), attempted.display(),
+        )).unwrap();
+        fs::set_permissions(&named_python, fs::Permissions::from_mode(0o755)).unwrap();
+        named_registry.mark_installed(InstalledComponent {
+            id: "named-metadata-only".into(),
+            version: None,
+            source_index: None,
+            location: Some(named_root.to_string_lossy().into_owned()),
+            sealed: false,
+            installed_at: None,
+            pip_packages: vec![],
+        });
+        named_registry.save().unwrap();
+        let before_named = host_calls.get();
+        std::env::set_var("MLSTACK_ENV_NAME", " project ");
+        let report = run(false);
+        std::env::remove_var("MLSTACK_ENV_NAME");
+        assert!(report.pip_uninstall_attempted.is_empty());
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(host_calls.get(), before_named);
+        assert!(named_python.is_file());
+        assert!(freetoken::freetoken_launcher_path(&named_home).is_file());
+        let after_named = InstalledComponentRegistry::load();
+        assert!(after_named.get("named-metadata-only").is_none());
+        assert!(after_named.get("freetoken").is_some());
+
+        let named_ledger = named_home.join(".mlstack/installed.json");
+        let mut no_change = fs::read(&named_ledger).unwrap();
+        no_change.extend_from_slice(b"\n\n");
+        fs::write(&named_ledger, &no_change).unwrap();
+        std::env::set_var("MLSTACK_ENV_NAME", "project");
+        let report = run(false);
+        assert!(report.pip_uninstall_attempted.is_empty());
+        assert_eq!(fs::read(&named_ledger).unwrap(), no_change,
+            "a named no-op must not rewrite the ledger");
+
+        let malformed = b"{ invalid JSON: don't erase this evidence";
+        fs::write(&named_ledger, malformed).unwrap();
+        let report = run(false);
+        std::env::remove_var("MLSTACK_ENV_NAME");
+        assert!(report.pip_uninstall_attempted.is_empty());
+        assert!(report.warnings.iter().any(|warning| warning.contains("no scoped cleanup was performed")));
+        assert_eq!(fs::read(&named_ledger).unwrap(), malformed);
+        assert_eq!(host_calls.get(), before_named);
+        assert!(!attempted.exists(), "uninstall invoked an ambient interpreter or host command");
+    }
+
+    #[test]
+    fn uninstall_final_purge_revalidation_refuses_new_named_env_and_fresh_ledger() {
+        use std::fs;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".mlstack");
+        fs::create_dir(&root).unwrap();
+        let receipts = root.join("installed.json");
+        fs::write(&receipts, r#"{"components":[]}"#).unwrap();
+        assert!(revalidate_data_purge(&root, true).unwrap());
+
+        let new_env = root.join("envs/new-named");
+        fs::create_dir_all(&new_env).unwrap();
+        assert!(revalidate_data_purge(&root, true).unwrap_err().to_string().contains("named environments"));
+        fs::remove_dir(new_env).unwrap();
+
+        fs::write(&receipts, r#"{"components":[{"id":"fresh-receipt"}]}"#).unwrap();
+        assert!(revalidate_data_purge(&root, true).unwrap_err().to_string().contains("receipts now exist"));
+        fs::write(&receipts, b"{}").unwrap();
+        assert!(revalidate_data_purge(&root, true).unwrap_err().to_string().contains("no components array"));
+        fs::write(&receipts, r#"{"components":[{"id":"first"}],"components":[]}"#).unwrap();
+        assert!(revalidate_data_purge(&root, true).unwrap_err().to_string().contains("duplicate field"));
+    }
+
+    #[test]
+    fn uninstall_absence_classification_rejects_inspection_errors() {
+        use std::io::{Error, ErrorKind};
+        let path = Path::new("/fixture/.mlstack/global");
+        assert!(!managed_directory_exists(path, Err(Error::from(ErrorKind::NotFound))).unwrap());
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::NotADirectory, ErrorKind::Other] {
+            assert!(managed_directory_exists(path, Err(Error::from(kind))).is_err());
+        }
     }
 
     #[cfg(unix)]

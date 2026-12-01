@@ -4,9 +4,9 @@ All notable changes to Stan's ML Stack will be documented in this file.
 
 ## [Unreleased]
 
-### 0.13.80 candidate
+### 0.13.84 candidate
 
-Starting from `v0.4.1`, count 9 distinct feature increments to the minor component and 80 distinct fixes from patch zero. Review retries, tests and refactors are not separate increments. A build-only Windows workflow is release validation, not a shipped feature. This draft does not attest to hardware or upstream verification.
+Starting from `v0.4.1`, count 9 distinct feature increments to the minor component and 84 distinct fixes from patch zero. Review retries, tests and refactors are not separate increments. A build-only Windows workflow is release validation, not a shipped feature. This draft does not attest to hardware or upstream verification.
 
 **Features:** Bonsai 2.5 RDNA3 quantized inference; Split-KV device placement; opt-in LoopCD for supported looped models; managed FreeToken serving; FreeToken SSD expert tier; FreeToken multi-GPU serving; managed ComfyUI/FastVideo integration; managed launchers on PATH; MIGraphX diagnostics and offline ONNX pre-optimization.
 
@@ -97,6 +97,10 @@ Follow-up release fixes (the same behavior across several call sites is counted 
 - Verify AITER with the actual supported AMD RMSNorm operation, not a nonexistent import.
 - Omit shared-shell configuration tasks from named-environment installs instead of reporting a false failure.
 - Use shared GPU identification on Windows without depending on Linux-only modules.
+- Stream the ONNX wheel transaction hash on supported Python 3.10.
+- Verify and record staged local ONNX Runtime and AITER wheel digests with older supported pip.
+- Allow clearing FreeToken-only managed state when the unrequested global Python environment is absent.
+- Preserve malformed ownership records and avoid rewriting them during scoped named-environment uninstall.
 </details>
 
 ### PR #48 review hardening
