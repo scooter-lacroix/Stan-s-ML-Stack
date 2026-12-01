@@ -98,9 +98,13 @@ done | sort -rn | head
 #    (verified safe: logical swap debt ~10GB fits in free RAM).
 ```
 
-For tensor-parallel serving, the launcher keeps the RCCL overlay vars
-(see the extension guide) — the stock system librccl is broken for
-cross-GPU collectives.
+For tensor-parallel serving, the FreeToken launcher preserves the RCCL
+overlay environment if it is already active. A repaired overlay worked
+around a known collective failure on the ROCm 7.2.4 test setup; it is not
+required when native RCCL passes on the selected GPUs. Confirm a two-rank
+all-reduce and a small supported TP=2 serving workload with the selected
+FreeToken interpreter on the actual machine. An import check does not
+validate cross-GPU collectives.
 
 ## Troubleshooting
 

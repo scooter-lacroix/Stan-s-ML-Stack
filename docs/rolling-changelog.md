@@ -62,6 +62,12 @@ blocks cannot be inner-dim sliced without requantization).
   PYTHONPATH entry and keeps the RCCL overlay vars, so TP>1 works when
   invoked through the stack; single-GPU serving unaffected.
 
+**Scope of the RCCL workaround:** The result above describes that test setup,
+not a universal need for an overlay. A healthy native RCCL collective does
+not require the repair. An overlay is considered only for a recognized
+failure on a supported runtime. Validate an all-reduce on both intended GPUs
+and a small supported TP=2 serving workload on the target machine.
+
 ### Remaining for full TP=2 GGUF serving (scoped)
 The dense weights + attention TP machinery work via the engine; the
 GGUF k-quant expert banks need a sharding story: either dequant ->

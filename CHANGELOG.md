@@ -4,9 +4,9 @@ All notable changes to Stan's ML Stack will be documented in this file.
 
 ## [Unreleased]
 
-### 0.13.84 candidate
+### 0.13.86 candidate
 
-Starting from `v0.4.1`, count 9 distinct feature increments to the minor component and 84 distinct fixes from patch zero. Review retries, tests and refactors are not separate increments. A build-only Windows workflow is release validation, not a shipped feature. This draft does not attest to hardware or upstream verification.
+Starting from `v0.4.1`, count 9 distinct feature increments to the minor component and 86 distinct fixes from patch zero. Review retries, tests and refactors are not separate increments. A build-only Windows workflow is release validation, not a shipped feature. This draft does not attest to hardware or upstream verification.
 
 **Features:** Bonsai 2.5 RDNA3 quantized inference; Split-KV device placement; opt-in LoopCD for supported looped models; managed FreeToken serving; FreeToken SSD expert tier; FreeToken multi-GPU serving; managed ComfyUI/FastVideo integration; managed launchers on PATH; MIGraphX diagnostics and offline ONNX pre-optimization.
 
@@ -101,6 +101,8 @@ Follow-up release fixes (the same behavior across several call sites is counted 
 - Verify and record staged local ONNX Runtime and AITER wheel digests with older supported pip.
 - Allow clearing FreeToken-only managed state when the unrequested global Python environment is absent.
 - Preserve malformed ownership records and avoid rewriting them during scoped named-environment uninstall.
+- Allow managed vLLM TP=2 on Python 3.11+ to verify and use healthy native RCCL without a repair overlay.
+- Make the recognized RCCL repair reachable on the detected pinned ROCm 7.2.4 runtime.
 </details>
 
 ### PR #48 review hardening

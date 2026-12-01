@@ -194,8 +194,8 @@ impl VllmInstaller {
     /// before a single line of engine code ran (2026-08-26/27). This wrapper:
     /// - strips BOTH poison PYTHONPATH entries (onnxruntime build dir AND the
     ///   RCCL overlay python) plus the overlay env vars,
-    /// - auto-keeps the RCCL shim ONLY when tensor-parallelism >1 is actually
-    ///   requested (stock system librccl is broken; TP needs the overlay),
+    /// - verifies the managed RCCL shim when tensor parallelism may be needed,
+    ///   or proves the current native RCCL backend for an explicit TP=2,
     /// - pins HIP visibility and clears CUDA_* deprecation sources,
     /// - sets the standing dual-GPU guards (HSA_ENABLE_SDMA=0,
     ///   KMP_DUPLICATE_LIB_OK=TRUE).
@@ -211,11 +211,15 @@ impl VllmInstaller {
     /// Pure variant taking explicit GPU devices — unit-testable without probing.
     pub fn launcher_script_with_gpus(&self, gpus: &str) -> String {
         let python = shell_quote(&self.config.python_bin);
+        let native_probe = shell_quote(crate::installers::components::rccl::PROBE_SOURCE);
         format!(
             r#"#!/bin/sh
 # rusty-stack vLLM launcher — sanitized environment for mp-spawn safety.
 # See VllmInstaller::launcher_script docs; bypass with raw `vllm` at your own risk.
+# Native-only probe mode is set explicitly below; never trust an inherited switch.
+unset RUSTY_RCCL_NATIVE_LAUNCH_GATE RUSTY_RCCL_NATIVE_INSTALLER_PROBE
 KEEP_RCCL=""
+NATIVE_RCCL_GATE=0
 TP_REQUESTED=""
 TP_SEEN=""
 TP_VALUE=""
@@ -259,17 +263,31 @@ fi
 if [ "${{TP_VALUE:-}}" = 1 ]; then KEEP_RCCL=""; fi
 if [ -n "$TP_REQUESTED" ]; then
     KEEP_RCCL=1
-    echo "[vllm-serve] TP>1 requested: activating verified managed RCCL overlay"
+    echo "[vllm-serve] TP>1 requested: checking for a verified RCCL backend"
 fi
 if [ -n "$KEEP_RCCL" ]; then
     RCCL_ROOT="$HOME/.mlstack/components/rccl/active"
     RCCL_LIB="$RCCL_ROOT/lib/librccl.so.1.0"
     RCCL_PY="$RCCL_ROOT/python"
-    RCCL_SHA="$(sed -n 's/^sha256=//p' "$RCCL_ROOT/manifest" 2>/dev/null | head -n 1)"
-    RCCL_ACTUAL="$(sha256sum "$RCCL_LIB" 2>/dev/null | awk '{{print $1}}')"
-    if [ -z "$RCCL_SHA" ] || [ "$RCCL_SHA" != "$RCCL_ACTUAL" ] || [ ! -f "$RCCL_PY/sitecustomize.py" ]; then
-        echo "[vllm-serve] managed RCCL overlay is absent or invalid; refusing TP>1 launch" >&2
-        exit 125
+    if [ ! -e "$RCCL_ROOT" ] && [ ! -L "$RCCL_ROOT" ]; then
+        if [ "$TP_VALUE" = 2 ] && [ -z "$CONFIG_SEEN" ]; then
+            NATIVE_RCCL_GATE=1
+            KEEP_RCCL=""
+            unset MLSTACK_RCCL_OVERLAY_LIB MLSTACK_RCCL_OVERLAY_SHA MLSTACK_RCCL_OVERLAY_SHA256
+            unset MLSTACK_RCCL_OVERLAY_DIR MLSTACK_RCCL_OVERLAY_PRELOAD MLSTACK_RCCL_OVERLAY_WRAPPER
+            unset MLSTACK_RCCL_LOADER_PID
+            echo "[vllm-serve] no managed RCCL overlay; requiring a bounded native two-rank probe"
+        else
+            echo "[vllm-serve] managed RCCL overlay is absent; native proof only covers explicit TP=2" >&2
+            exit 125
+        fi
+    else
+        RCCL_SHA="$(sed -n 's/^sha256=//p' "$RCCL_ROOT/manifest" 2>/dev/null | head -n 1)"
+        RCCL_ACTUAL="$(sha256sum "$RCCL_LIB" 2>/dev/null | awk '{{print $1}}')"
+        if [ -z "$RCCL_SHA" ] || [ "$RCCL_SHA" != "$RCCL_ACTUAL" ] || [ ! -f "$RCCL_PY/sitecustomize.py" ]; then
+            echo "[vllm-serve] managed RCCL overlay is invalid; refusing TP>1 launch" >&2
+            exit 125
+        fi
     fi
 else
     unset MLSTACK_RCCL_OVERLAY_LIB MLSTACK_RCCL_OVERLAY_SHA256 MLSTACK_RCCL_OVERLAY_DIR MLSTACK_RCCL_OVERLAY_PRELOAD MLSTACK_RCCL_OVERLAY_WRAPPER
@@ -314,8 +332,56 @@ fi
 # has filtered and renumbered. Dropping ROCr while keeping an inherited HIP mask
 # re-points HIP slot 0 at the physical iGPU, i.e. the exact device the installer
 # excludes, so a relative HIP position is never left without its ROCr base.
+rocr_to_hip() {{
+    _sel=$1
+    _mode=$2
+    if [ "$_mode" = legacy-explicit ]; then
+        case "$_sel" in
+            "") return 0 ;;
+            GPU-*) printf '%s' "$_sel"; return 0 ;;
+            *GPU-*) return 1 ;;
+        esac
+    fi
+    _tail=$_sel
+    _positions=""
+    _kind=""
+    _i=0
+    while :; do
+        _piece=${{_tail%%,*}}
+        if [ "$_mode" = native ]; then
+            case "$_piece" in
+                GPU-*)
+                    _uuid=${{_piece#GPU-}}
+                    case "$_uuid" in ""|*[!0-9a-f]*) return 1 ;; esac
+                    _token_kind=uuid ;;
+                *)
+                    case "$_piece" in ""|*[!0-9]*|0[0-9]*) return 1 ;; esac
+                    _token_kind=ordinal ;;
+            esac
+            [ -z "$_kind" ] || [ "$_kind" = "$_token_kind" ] || return 1
+            _kind=$_token_kind
+        fi
+        [ -z "$_positions" ] && _positions=$_i || _positions="$_positions,$_i"
+        _i=$((_i + 1))
+        case "$_tail" in *,*) _tail=${{_tail#*,}} ;; *) break ;; esac
+    done
+    if [ "$_kind" = uuid ]; then printf '%s' "$_sel"; else printf '%s' "$_positions"; fi
+}}
 _mask_present=0
 _mask_nonempty=0
+_native_mask_kind=default
+if [ "${{CUDA_VISIBLE_DEVICES+x}}" = x ]; then
+    if [ "${{ROCR_VISIBLE_DEVICES+x}}" = x ] && [ -n "${{HIP_VISIBLE_DEVICES-}}" ] \
+        && [ -n "$CUDA_VISIBLE_DEVICES" ] && [ "$CUDA_VISIBLE_DEVICES" = "$HIP_VISIBLE_DEVICES" ]; then
+        _native_mask_kind=rocr
+    else
+        _native_mask_kind=unsupported
+    fi
+elif [ "${{ROCR_VISIBLE_DEVICES+x}}" = x ]; then
+    _native_mask_kind=rocr
+elif [ "${{HIP_VISIBLE_DEVICES+x}}" = x ]; then
+    _native_mask_kind=unsupported
+fi
 for _name in HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES; do
     eval "_is_set=\${{$_name+x}}; _value=\${{$_name-}}"
     if [ "$_is_set" = x ]; then
@@ -347,31 +413,12 @@ elif [ "${{ROCR_VISIBLE_DEVICES+x}}" = x ]; then
     # a single selected ordinal is slot 0 to every later layer (the
     # DeviceMask::hip_value rule). A GPU-<uuid> token is a device identity, not
     # a position, and stays verbatim.
-    _sel=${{ROCR_VISIBLE_DEVICES}}
-    if [ -z "$_sel" ]; then
-        export HIP_VISIBLE_DEVICES=""
+    _derive_mode=legacy-explicit
+    [ "$NATIVE_RCCL_GATE" = 1 ] && _derive_mode=native
+    if _hip_mask=$(rocr_to_hip "$ROCR_VISIBLE_DEVICES" "$_derive_mode"); then
+        export HIP_VISIBLE_DEVICES="$_hip_mask"
     else
-        case "$_sel" in
-            GPU-*) export HIP_VISIBLE_DEVICES="$_sel" ;;
-            *GPU-*)
-                # Mixed UUID/ordinal masks are not safely translatable to HIP's
-                # position namespace. Preserve ROCR and don't add a second
-                # filter that could silently drop or redirect a selected card.
-                unset HIP_VISIBLE_DEVICES ;;
-            *)
-                _count=1
-                _tail=$_sel
-                while :; do
-                    case "$_tail" in *,*) _count=$((_count + 1)); _tail=${{_tail#*,}} ;; *) break ;; esac
-                done
-                _positions=""
-                _i=0
-                while [ "$_i" -lt "$_count" ]; do
-                    [ -z "$_positions" ] && _positions=$_i || _positions="$_positions,$_i"
-                    _i=$((_i + 1))
-                done
-                export HIP_VISIBLE_DEVICES="$_positions" ;;
-        esac
+        unset HIP_VISIBLE_DEVICES
     fi
     echo "[vllm-serve] deriving HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES from ROCR_VISIBLE_DEVICES=$ROCR_VISIBLE_DEVICES"
 elif [ "${{CUDA_VISIBLE_DEVICES+x}}" = x ]; then
@@ -384,16 +431,90 @@ else
         exit 125
     fi
     export ROCR_VISIBLE_DEVICES="{gpus}"
-    _count=1; _tail="{gpus}"
-    while :; do case "$_tail" in *,*) _count=$((_count + 1)); _tail=${{_tail#*,}} ;; *) break ;; esac; done
-    _positions=""; _i=0
-    while [ "$_i" -lt "$_count" ]; do [ -z "$_positions" ] && _positions=$_i || _positions="$_positions,$_i"; _i=$((_i + 1)); done
-    export HIP_VISIBLE_DEVICES="$_positions"
+    _derive_mode=legacy-default
+    [ "$NATIVE_RCCL_GATE" = 1 ] && _derive_mode=native
+    if _hip_mask=$(rocr_to_hip "$ROCR_VISIBLE_DEVICES" "$_derive_mode"); then
+        export HIP_VISIBLE_DEVICES="$_hip_mask"
+    else
+        unset HIP_VISIBLE_DEVICES
+    fi
 fi
 unset PYTORCH_ROCM_DEVICE
 export HSA_ENABLE_SDMA=0
 export KMP_DUPLICATE_LIB_OK=TRUE
 export PYTHONPATH="$NEWPP"
+
+if [ "$NATIVE_RCCL_GATE" = 1 ]; then
+    if [ "$TP_VALUE" != 2 ] || [ -n "$CONFIG_SEEN" ] || [ "$_native_mask_kind" = unsupported ]; then
+        echo "[vllm-serve] native RCCL proof requires explicit TP=2 and an unambiguous physical ROCr mask" >&2
+        exit 125
+    fi
+    case "${{LD_LIBRARY_PATH-}}" in *"$HOME/.mlstack/components/rccl/"*)
+        echo "[vllm-serve] inherited LD_LIBRARY_PATH contains a managed RCCL path; refusing native proof" >&2
+        exit 125 ;;
+    esac
+    case "${{LD_PRELOAD-}}" in *"$HOME/.mlstack/components/rccl/"*)
+        echo "[vllm-serve] inherited LD_PRELOAD contains a managed RCCL path; refusing native proof" >&2
+        exit 125 ;;
+    esac
+    _native_tokens=${{ROCR_VISIBLE_DEVICES-}}
+    case "$_native_tokens" in *,*) _native_second=${{_native_tokens#*,}} ;; *)
+        echo "[vllm-serve] native RCCL proof requires exactly two ROCr-visible devices" >&2
+        exit 125 ;;
+    esac
+    case "$_native_second" in *,*|"") echo "[vllm-serve] native RCCL proof requires exactly two ROCr-visible devices" >&2; exit 125 ;; esac
+    case "$_native_tokens" in ,*|*,) echo "[vllm-serve] native RCCL proof received an empty ROCr token" >&2; exit 125 ;; esac
+    _native_first_token=${{_native_tokens%%,*}}
+    if ! _native_expected_hip=$(rocr_to_hip "$_native_tokens" native) \
+        || [ "${{HIP_VISIBLE_DEVICES-}}" != "$_native_expected_hip" ]; then
+        echo "[vllm-serve] HIP mask does not exactly match two homogeneous ROCr tokens" >&2
+        exit 125
+    fi
+    if [ -n "${{GPU_DEVICE_ORDINAL-}}" ]; then
+        echo "[vllm-serve] inherited GPU_DEVICE_ORDINAL makes the native proof scope ambiguous" >&2
+        exit 125
+    fi
+    unset GPU_DEVICE_ORDINAL
+    # Use the same isolated venv imports for proof and serving. Also remove
+    # Python overrides before spawning any workers that use plain Python.
+    unset PYTHONPATH PYTHONHOME
+    export PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1
+    _native_override_set=${{VLLM_NCCL_SO_PATH+x}}
+    _native_override=${{VLLM_NCCL_SO_PATH-}}
+    unset VLLM_NCCL_SO_PATH
+    if ! _native_output=$({python} -I -B -c {native_probe} --launch-gate 2>&1); then
+        echo "[vllm-serve] bounded native two-rank RCCL probe failed; refusing TP=2 launch" >&2
+        printf '%s\n' "$_native_output" >&2
+        exit 125
+    fi
+    for _rank in 0 1; do
+        if [ "$_rank" = 0 ]; then _native_token=$_native_first_token; else _native_token=$_native_second; fi
+        if ! printf '%s\n' "$_native_output" | grep -F "RCCL_NATIVE_OK rank=$_rank token=$_native_token " >/dev/null; then
+            echo "[vllm-serve] native RCCL probe omitted a required rank/token proof" >&2
+            exit 125
+        fi
+    done
+    _native_lib_count=$(printf '%s\n' "$_native_output" | grep -c '^RCCL_NATIVE_LIB=')
+    _native_library=$(printf '%s\n' "$_native_output" | sed -n 's/^RCCL_NATIVE_LIB=//p')
+    if [ "$_native_lib_count" != 1 ] || [ ! -f "$_native_library" ]; then
+        echo "[vllm-serve] native RCCL proof did not report one usable library path" >&2
+        exit 125
+    fi
+    case "$_native_library" in
+        /*) ;;
+        *) echo "[vllm-serve] native RCCL proof did not report an absolute library path" >&2; exit 125 ;;
+    esac
+    if [ "$_native_override_set" = x ] && [ "$_native_override" != "$_native_library" ]; then
+        echo "[vllm-serve] VLLM_NCCL_SO_PATH conflicts with the proven native RCCL library: $_native_library" >&2
+        exit 125
+    fi
+    # vLLM uses its own PyNccl loader; bind that loader to the exact RCCL
+    # library both ranks proved instead of letting vLLM choose a different one.
+    export VLLM_NCCL_SO_PATH="$_native_library"
+    printf '%s\n' "$_native_output"
+    echo "[vllm-serve] native RCCL passed two-rank TP=2 proof for current ROCr mask"
+    exec {python} -I -m vllm.entrypoints.cli.main serve "$@"
+fi
 
 exec {python} -m vllm.entrypoints.cli.main serve "$@"
 "#,
@@ -1276,7 +1397,7 @@ mod tests {
         /// exercises the shipped text instead of a copy that can drift.
         fn visibility_block(script: &str) -> String {
             let start = script
-                .find("if [ \"${HIP_VISIBLE_DEVICES+x}\" = x ]")
+                .find("rocr_to_hip() {")
                 .expect("the launcher must contain the visibility branch");
             let tail = &script[start..];
             let end = tail
@@ -1541,6 +1662,186 @@ printf '<%s>\n' "$@" >> "$REC"
                 "TP=1 must not inherit RCCL activation variables: {rec}"
             );
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn native_tp2_launch_requires_fresh_exact_probe_and_safe_mask() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("vllm-native-rccl-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let fake_python = dir.join("fake-python");
+            let home = dir.join("home");
+            let cache = home.join(".mlstack/cache");
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            // A forged cache entry must be irrelevant: the launcher embeds the
+            // same source that the RCCL installer uses, rather than executing
+            // a mutable on-disk helper.
+            std::fs::write(cache.join("rccl-two-rank-probe.py"), "print('forged')\n").unwrap();
+            let record = dir.join("record");
+            let library = dir.join("native library/librccl.so.1");
+            std::fs::create_dir_all(library.parent().unwrap()).unwrap();
+            std::fs::write(&library, b"shell fixture").unwrap();
+            std::fs::write(&fake_python, r#"#!/bin/sh
+[ "$1" = "-I" ] || exit 31
+shift
+[ "${RUSTY_RCCL_NATIVE_LAUNCH_GATE-__UNSET__}" = __UNSET__ ] || exit 49
+[ "${PYTHONPATH-__UNSET__}:${PYTHONHOME-__UNSET__}" = __UNSET__:__UNSET__ ] || exit 46
+[ "${PYTHONNOUSERSITE-}" = 1 ] || exit 50
+if [ "$1" = "-B" ]; then
+    [ "${ROCR_VISIBLE_DEVICES-}" = 0,1 ] || exit 32
+    [ "${HIP_VISIBLE_DEVICES-}" = 0,1 ] || exit 36
+    [ "${CUDA_VISIBLE_DEVICES-__UNSET__}" = __UNSET__ ] || exit 41
+    [ "$2" = "-c" ] || exit 37
+    [ "$4" = "--launch-gate" ] || exit 38
+    case "$3" in *"RCCL_NATIVE_OK"*) ;; *) exit 39 ;; esac
+    [ "${ROCM_PATH-}" = /opt/rocm ] || exit 40
+    [ -z "${MLSTACK_RCCL_OVERLAY_LIB-}" ] || exit 33
+    [ -z "${MLSTACK_RCCL_OVERLAY_SHA256-}" ] || exit 34
+    [ -z "${MLSTACK_RCCL_OVERLAY_DIR-}" ] || exit 42
+    [ -z "${MLSTACK_RCCL_OVERLAY_PRELOAD-}" ] || exit 43
+    [ -z "${MLSTACK_RCCL_OVERLAY_WRAPPER-}" ] || exit 44
+    [ -z "${MLSTACK_RCCL_LOADER_PID-}" ] || exit 45
+    case "${RCCL_P2P_DISABLE-}" in 1) exit 47 ;; esac
+    case "${NCCL_P2P_DISABLE-}" in 1) exit 48 ;; esac
+    case "${LD_LIBRARY_PATH-}:${LD_PRELOAD-}" in *".mlstack/components/rccl/"*) exit 35 ;; esac
+    [ "${VLLM_NCCL_SO_PATH+x}" != x ] || exit 51
+    printf 'RCCL_NATIVE_OK rank=0 token=0 name=Fixture0 sum=3.0 lib=/opt/rocm/lib/librccl.so.1\n'
+    printf 'RCCL_NATIVE_OK rank=1 token=1 name=Fixture1 sum=3.0 lib=/opt/rocm/lib/librccl.so.1\n'
+    case "${FIXTURE_PROOF-}" in
+        missing) ;;
+        duplicate) printf 'RCCL_NATIVE_LIB=%s\nRCCL_NATIVE_LIB=%s\n' "$LIBRARY" "$LIBRARY" ;;
+        relative) printf 'RCCL_NATIVE_LIB=launch.sh\n' ;;
+        absent) printf 'RCCL_NATIVE_LIB=%s/absent\n' "$HOME" ;;
+        *) printf 'RCCL_NATIVE_LIB=%s\n' "$LIBRARY" ;;
+    esac
+    exit 0
+fi
+[ "${VLLM_NCCL_SO_PATH-}" = "$LIBRARY" ] || exit 52
+printf 'LAUNCHED ROCR=%s HIP=%s RCCL=%s|%s PYTHONPATH=%s P2P=%s|%s argc=%s\n' "${ROCR_VISIBLE_DEVICES-}" "${HIP_VISIBLE_DEVICES-}" "${MLSTACK_RCCL_OVERLAY_LIB-__UNSET__}" "${MLSTACK_RCCL_OVERLAY_SHA256-__UNSET__}" "${PYTHONPATH-}" "${RCCL_P2P_DISABLE-}" "${NCCL_P2P_DISABLE-}" "$#" > "$REC"
+printf '<%s>\n' "$@" >> "$REC"
+"#).unwrap();
+            std::fs::set_permissions(&fake_python, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let script = VllmInstaller::new(VllmConfig {
+                python_bin: fake_python.to_string_lossy().into_owned(),
+                ..Default::default()
+            }).launcher_script_with_gpus("0,1");
+            let launcher = dir.join("launch.sh");
+            std::fs::write(&launcher, script).unwrap();
+            let run = |args: &[&str], vars: &[(&str, &str)]| {
+                let mut command = std::process::Command::new("sh");
+                command.arg(&launcher).args(args).current_dir(&dir).env_clear().env("HOME", &home)
+                    .env("LIBRARY", &library)
+                    .env("REC", &record).env("PATH", std::env::var_os("PATH").unwrap());
+                for (key, value) in vars { command.env(key, value); }
+                command.output().unwrap()
+            };
+            let output = run(&["--tensor-parallel-size", "2", "model"], &[
+                ("ROCM_PATH", "/opt/rocm"),
+                ("ROCR_VISIBLE_DEVICES", "0,1"),
+                ("HIP_VISIBLE_DEVICES", "0,1"),
+                ("CUDA_VISIBLE_DEVICES", "0,1"),
+                ("PYTHONPATH", "/keep"),
+                ("PYTHONHOME", "/stale/python"),
+                ("MLSTACK_RCCL_OVERLAY_LIB", "/stale/overlay/librccl.so"),
+                ("MLSTACK_RCCL_OVERLAY_SHA", "stale"),
+                ("MLSTACK_RCCL_OVERLAY_SHA256", "stale"),
+                ("MLSTACK_RCCL_OVERLAY_DIR", "/stale/overlay"),
+                ("MLSTACK_RCCL_OVERLAY_PRELOAD", "/stale/preload"),
+                ("MLSTACK_RCCL_OVERLAY_WRAPPER", "/stale/wrapper"),
+                ("MLSTACK_RCCL_LOADER_PID", "123"),
+                ("RUSTY_RCCL_NATIVE_LAUNCH_GATE", "1"),
+                ("RCCL_P2P_DISABLE", "operator-rccl"),
+                ("NCCL_P2P_DISABLE", "operator-nccl"),
+            ]);
+            assert!(output.status.success(), "native two-rank proof rejected: {}",
+                String::from_utf8_lossy(&output.stderr));
+            let receipt = std::fs::read_to_string(&record).unwrap();
+            assert!(receipt.contains("LAUNCHED ROCR=0,1 HIP=0,1 RCCL=__UNSET__|__UNSET__"));
+            assert!(receipt.contains("PYTHONPATH= P2P=operator-rccl|operator-nccl"),
+                "native mode must not add overlay Python or P2P settings: {receipt}");
+            assert!(receipt.contains("<--tensor-parallel-size>\n<2>\n<model>"));
+
+            let no_overlay_defaults = run(&["--tp=2", "model"], &[
+                ("ROCM_PATH", "/opt/rocm"),
+                ("ROCR_VISIBLE_DEVICES", "0,1"),
+                ("HIP_VISIBLE_DEVICES", "0,1"),
+                ("CUDA_VISIBLE_DEVICES", "0,1"),
+            ]);
+            assert!(no_overlay_defaults.status.success(), "normal equal mask aliases should pass");
+            let clean_receipt = std::fs::read_to_string(&record).unwrap();
+            assert!(clean_receipt.contains("PYTHONPATH= P2P=|"),
+                "native mode must not inject overlay Python or P2P defaults: {clean_receipt}");
+
+            // Explicitly narrowed HIP/CUDA visibility or TP>2 cannot be
+            // blessed by a two-rank physical-device proof.
+            let cuda = run(&["--tp", "2", "model"], &[("CUDA_VISIBLE_DEVICES", "0")]);
+            assert_eq!(cuda.status.code(), Some(125));
+            assert!(String::from_utf8_lossy(&cuda.stderr).contains("unambiguous physical ROCr mask"));
+            let mismatched_aliases = run(&["--tp", "2", "model"], &[
+                ("ROCR_VISIBLE_DEVICES", "0,1"),
+                ("HIP_VISIBLE_DEVICES", "0,1"),
+                ("CUDA_VISIBLE_DEVICES", "0"),
+                ("ROCM_PATH", "/opt/rocm"),
+            ]);
+            assert_eq!(mismatched_aliases.status.code(), Some(125));
+            let too_many = run(&["--tp", "3", "model"], &[]);
+            assert_eq!(too_many.status.code(), Some(125));
+            let configured = run(&["--tp", "2", "--config", "fixture.yaml"], &[]);
+            assert_eq!(configured.status.code(), Some(125));
+            let managed_ld = format!("/opt/rocm/lib:{}", home.join(".mlstack/components/rccl/active/lib").display());
+            let overlay_env = run(&["--tp", "2", "model"], &[
+                ("LD_LIBRARY_PATH", managed_ld.as_str()),
+                ("ROCM_PATH", "/opt/rocm"),
+            ]);
+            assert_eq!(overlay_env.status.code(), Some(125));
+            for mode in ["missing", "duplicate", "relative", "absent"] {
+                let bad_proof = run(
+                    &["--tp=2", "model"],
+                    &[("ROCM_PATH", "/opt/rocm"), ("FIXTURE_PROOF", mode)],
+                );
+                assert_eq!(bad_proof.status.code(), Some(125), "accepted {mode} proof");
+            }
+            assert_eq!(std::fs::read_to_string(&record).unwrap(), clean_receipt,
+                "a refusal path must stop before executing the serving module");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn native_tp2_real_python_import_mapping_and_timeout() {
+            let dir = tempfile::tempdir().unwrap();
+            let python = dir.path().join("managed venv/bin/python");
+            let make_launcher = |name: &str, gpus: &str| {
+                let path = dir.path().join(name);
+                let script = VllmInstaller::new(VllmConfig {
+                    python_bin: python.to_string_lossy().into_owned(),
+                    ..Default::default()
+                })
+                .launcher_script_with_gpus(gpus);
+                std::fs::write(&path, script).unwrap();
+                path
+            };
+            let ordinals = make_launcher("ordinal launcher", "0,1");
+            let uuids = make_launcher("UUID launcher", "GPU-ab12,GPU-cd34");
+            let probe = dir.path().join("installer probe.py");
+            std::fs::write(&probe, crate::installers::components::rccl::PROBE_SOURCE).unwrap();
+            let output = std::process::Command::new("python3")
+                .args(["-I", "-B", "-c"])
+                .arg(include_str!("../../../tests/fixtures/vllm_native_rccl_fixture.py"))
+                .arg(dir.path())
+                .arg(&ordinals)
+                .arg(&uuids)
+                .arg(&probe)
+                .output()
+                .expect("Linux integration fixture needs Python 3");
+            assert!(
+                output.status.success(),
+                "native RCCL fixture failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
 
         #[test]

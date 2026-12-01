@@ -9342,6 +9342,27 @@ mod tests {
         assert_eq!(active.desired_version, "7.14.1");
         assert_eq!(active.desired_channel, "latest");
         assert_eq!(active.effective_channel.as_deref(), Some("legacy"));
+        assert_eq!(
+            crate::installers::components::rccl::RcclInstaller::repair_profile_id_for_runtime(
+                active.actual_version.as_deref().unwrap(),
+                active.effective_channel.as_deref().unwrap(),
+            )
+            .unwrap(),
+            "rocm-7.2.x",
+            "the selected native 7.2.4 runtime must resolve the same pinned RCCL profile as production dispatch"
+        );
+        for (version, channel) in [
+            ("7.2.3", "legacy"),
+            ("7.2.5", "legacy"),
+            ("7.2.4", "latest"),
+            ("7.2.4", "stable"),
+            ("7.14.1", "latest"),
+        ] {
+            assert!(
+                crate::installers::components::rccl::RcclInstaller::repair_profile_id_for_runtime(version, channel).is_err(),
+                "unsupported RCCL repair profile for {version}/{channel}"
+            );
+        }
         restore_test_env("ROCM_CHANNEL", old_channel);
         restore_test_env("ROCM_VERSION", old_version);
         restore_test_env("ROCM_PATH", old_path);
