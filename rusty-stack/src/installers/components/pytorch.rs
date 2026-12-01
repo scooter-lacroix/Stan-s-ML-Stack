@@ -46,6 +46,8 @@ impl TorchChannel {
     }
 }
 
+/// AMD's PyTorch wheel index for ROCm 7.14 (TheRock) releases.
+pub const AMD_WHL_MULTI_ARCH_INDEX: &str = "https://repo.amd.com/rocm/whl-multi-arch/";
 /// AMD's PyTorch wheel index for ROCm 10.x (TheRock) releases.
 pub const AMD_WHL_NEXT_INDEX: &str = "https://stable.repo.amd.com/rocm/whl-next/";
 
@@ -117,6 +119,49 @@ impl PipCommand {
     }
 }
 
+// AMD installation guide documents the Linux triples on each TheRock runtime:
+// https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html
+// The audio release does not necessarily match the torch release.
+type TorchTriple = (&'static str, &'static str, &'static str);
+const ROCM_714: &[TorchTriple] = &[
+    ("2.12.0", "0.27.0", "2.11.0"),
+    ("2.11.0", "0.26.0", "2.11.0"),
+    ("2.10.0", "0.25.0", "2.10.0"),
+];
+const ROCM_100: &[TorchTriple] = &[
+    ("2.13.0", "0.28.0", "2.11.0.2"),
+    ("2.12.0", "0.27.0", "2.11.0"),
+    ("2.11.0", "0.26.0", "2.11.0"),
+];
+const ROCM_101: &[TorchTriple] = &[
+    ("2.14.0", "0.29.0a0", "2.11.0.3"),
+    ("2.13.0", "0.28.0", "2.11.0.2"),
+    ("2.12.0", "0.27.0", "2.11.0"),
+];
+const ROCM_102: &[TorchTriple] = &[
+    ("2.15.0", "0.29.2", "2.11.1"),
+    ("2.14.0", "0.29.0", "2.11.0.3"),
+    ("2.13.0", "0.28.0", "2.11.0.2"),
+];
+
+fn amd_wheel_matrix(rocm_version: &str) -> Option<(&'static str, &'static [TorchTriple])> {
+    match rocm_version {
+        "7.14.0" | "7.14.1" => Some((AMD_WHL_MULTI_ARCH_INDEX, ROCM_714)),
+        "10.0.0" => Some((AMD_WHL_NEXT_INDEX, ROCM_100)),
+        "10.1.0" => Some((AMD_WHL_NEXT_INDEX, ROCM_101)),
+        "10.2.0" => Some((AMD_WHL_NEXT_INDEX, ROCM_102)),
+        _ => None,
+    }
+}
+
+/// A validated wheel triple from one AMD index for one exact ROCm runtime.
+pub(crate) struct AmdTorchWheelPlan {
+    /// Used to prevent subsequent PyPI dependency resolution replacing ROCm Torch.
+    pub torch_pin: String,
+    pub install: PipCommand,
+    pub refresh: PipCommand,
+}
+
 /// The PyTorch installer.
 pub struct PyTorchInstaller {
     config: PyTorchConfig,
@@ -137,7 +182,8 @@ impl PyTorchInstaller {
     // Index URL construction (VAL-INSTALL-003)
     // -----------------------------------------------------------------------
 
-    /// Get the PyTorch index URL for a given ROCm major.minor version.
+    /// Get the PyTorch index URL for a classic ROCm major.minor version.
+    /// TheRock callers must use `amd_wheel_plan` with the full runtime version.
     ///
     /// Matches the logic in the original script:
     /// - ROCm 7.x: tries Radeon manylinux first, then PyTorch nightly
@@ -146,13 +192,9 @@ impl PyTorchInstaller {
     /// - ROCm 6.0-6.2: uses stable builds for 6.2
     /// - ROCm 5.x: uses stable builds for 5.7
     /// - Fallback: ROCm 6.3 stable
-    pub fn index_url_for_rocm(&self, rocm_mm: &str) -> String {
+    pub fn legacy_index_url_for_rocm(&self, rocm_mm: &str) -> String {
         let mm: f32 = rocm_mm.parse().unwrap_or(7.2);
-        if mm >= 10.0 {
-            // ROCm 10.x (TheRock) PyTorch wheels live on AMD's own PEP 503 index,
-            // tagged `+rocm10.x.y`, with per-GPU `[device-*]` extras.
-            AMD_WHL_NEXT_INDEX.to_string()
-        } else if mm >= 7.0 {
+        if mm >= 7.0 {
             // PyTorch's OWN PEP 503 simple index for ROCm 7.x. NOT AMD's Radeon
             // manylinux listing (repo.radeon.com/rocm/manylinux/rocm-rel-X.Y/) —
             // that is a flat --find-links directory with no per-package /torch/
@@ -192,7 +234,72 @@ impl PyTorchInstaller {
     // Command construction
     // -----------------------------------------------------------------------
 
-    /// Construct pip install command for PyTorch with ROCm support.
+    /// Resolve the exact AMD library set and construct interpreter-scoped
+    /// commands. No generic version or fallback index is safe for TheRock.
+    pub(crate) fn amd_wheel_plan(
+        &self,
+        rocm_version: &str,
+        target_version: Option<&str>,
+    ) -> Result<Option<AmdTorchWheelPlan>, String> {
+        let mut parts = rocm_version.split('.');
+        let major = parts.next().and_then(|v| v.parse::<u32>().ok());
+        let minor = parts.next().and_then(|v| v.parse::<u32>().ok());
+        let is_amd_wheel_family = matches!(major, Some(m) if m >= 10)
+            || matches!((major, minor), (Some(7), Some(m)) if m >= 13);
+        let Some((index, releases)) = amd_wheel_matrix(rocm_version) else {
+            if is_amd_wheel_family {
+                return Err(format!(
+                    "No verified AMD PyTorch wheel set for ROCm {rocm_version}; refusing to use a different ROCm release"
+                ));
+            }
+            return Ok(None);
+        };
+
+        let target_version = target_version.map(str::trim).filter(|v| !v.is_empty());
+        let local = format!("+rocm{rocm_version}");
+        let (torch, vision, audio) = match target_version {
+            Some(target) => {
+                let public = target.strip_suffix(&local).unwrap_or(target);
+                *releases.iter().find(|(torch, _, _)| *torch == public)
+                    .ok_or_else(|| {
+                        let supported = releases.iter().map(|(torch, _, _)| *torch)
+                            .collect::<Vec<_>>().join(", ");
+                        format!(
+                            "Planned PyTorch {target} has no verified wheel set for ROCm {rocm_version} (supported: {supported}); no packages were changed"
+                        )
+                    })?
+            }
+            None => releases[0],
+        };
+
+        // AMD's rocm selector is intentionally sdist-only; all other
+        // dependencies, including the trio, must remain wheels. Only the
+        // selector can build, using the already provisioned setuptools/wheel.
+        let mut args = ["-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
+            "--require-virtualenv", "install", "--no-cache-dir", "--only-binary=:all:",
+            "--no-binary=rocm", "--no-build-isolation", "--check-build-dependencies",
+            "--index-url", index]
+            .into_iter().map(str::to_string).collect::<Vec<_>>();
+        args.extend([
+            format!("torch[device-all]=={torch}{local}"),
+            format!("torchvision[device-all]=={vision}{local}"),
+            format!("torchaudio=={audio}{local}"),
+        ]);
+        let install = PipCommand { program: self.config.python_bin.clone(), args };
+        let mut refresh = install.clone();
+        // First resolve/install the exact dependency graph without a purge. A
+        // deliberate same-version refresh only reinstalls the three libraries,
+        // not every already-satisfied dependency in the managed environment.
+        refresh.args.extend(["--force-reinstall".into(), "--no-deps".into()]);
+        Ok(Some(AmdTorchWheelPlan {
+            torch_pin: format!("torch=={torch}{local}"),
+            install,
+            refresh,
+        }))
+    }
+
+
+    /// Construct the classic ROCm command (TheRock needs exact wheel triples).
     ///
     /// This matches the original script's pip install logic:
     /// - Uses `uv pip install` if uv is available
@@ -207,13 +314,13 @@ impl PyTorchInstaller {
     /// `None`/empty target (fresh TUI install) leaves torch unpinned → latest.
     /// PEP 440: `torch==2.13.0` matches the ROCm wheel `2.13.0+rocm7.2`, so the
     /// pin resolves on the PyTorch ROCm index.
-    pub fn build_install_command(
+    pub fn build_legacy_install_command(
         &self,
         rocm_mm: &str,
         use_uv: bool,
         target_version: Option<&str>,
     ) -> PipCommand {
-        let index_url = self.index_url_for_rocm(rocm_mm);
+        let index_url = self.legacy_index_url_for_rocm(rocm_mm);
         let is_global = self.config.method == InstallMethod::Global
             || self.config.method == InstallMethod::Auto;
 
@@ -248,12 +355,7 @@ impl PyTorchInstaller {
         }
         args.push("--index-url".to_string());
         args.push(index_url);
-        // ROCm 10.x wheels need the `[device-all]` extra to pull the ROCm runtime.
-        let torch_name = if rocm_mm.parse::<f32>().map(|m| m >= 10.0).unwrap_or(false) {
-            "torch[device-all]"
-        } else {
-            "torch"
-        };
+        let torch_name = "torch";
         match pin {
             Some(v) => args.push(format!("{torch_name}=={v}")),
             None => args.push(torch_name.to_string()),
@@ -328,7 +430,9 @@ impl PyTorchInstaller {
             args.push("-m".to_string());
             args.push("pip".to_string());
             args.push("install".to_string());
-            args.push("--break-system-packages".to_string());
+            if is_global {
+                args.push("--break-system-packages".to_string());
+            }
         }
         args.push("--no-cache-dir".to_string());
         args.push("--upgrade".to_string());
@@ -357,60 +461,95 @@ mod tests {
     #[test]
     fn test_index_url_rocm_72() {
         let installer = PyTorchInstaller::with_defaults();
-        let url = installer.index_url_for_rocm("7.2");
+        let url = installer.legacy_index_url_for_rocm("7.2");
         assert_eq!(url, "https://download.pytorch.org/whl/rocm7.2");
     }
 
     #[test]
-    fn test_index_url_rocm_101_uses_amd_whl_next() {
+    fn test_amd_wheel_plan_uses_verified_amd_index_and_exact_triple() {
+        let installer = PyTorchInstaller::new(PyTorchConfig {
+            python_bin: "/named/environment/bin/python".into(),
+            ..Default::default()
+        });
+        for rocm in ["7.14.0", "7.14.1"] {
+            let plan = installer.amd_wheel_plan(rocm, None).unwrap().unwrap();
+            assert_eq!(plan.install.program, "/named/environment/bin/python");
+            assert!(plan.install.args.contains(&AMD_WHL_MULTI_ARCH_INDEX.to_string()));
+            for policy in ["--only-binary=:all:", "--no-binary=rocm",
+                "--no-build-isolation", "--check-build-dependencies"] {
+                assert!(plan.install.args.iter().any(|arg| arg == policy));
+            }
+            for requirement in [
+                format!("torch[device-all]==2.12.0+rocm{rocm}"),
+                format!("torchvision[device-all]==0.27.0+rocm{rocm}"),
+                format!("torchaudio==2.11.0+rocm{rocm}"),
+            ] {
+                assert!(plan.install.args.contains(&requirement));
+            }
+            assert_eq!(plan.torch_pin, format!("torch==2.12.0+rocm{rocm}"));
+            assert!(!plan.install.args.iter().any(|arg| arg == "--break-system-packages"
+                || arg == "--extra-index-url" || arg == "--force-reinstall"));
+            assert!(plan.refresh.args.ends_with(&["--force-reinstall".into(), "--no-deps".into()]));
+        }
+
+        let plan = installer.amd_wheel_plan("10.1.0", Some("2.14.0+rocm10.1.0")).unwrap().unwrap();
+        assert!(plan.install.args.contains(&AMD_WHL_NEXT_INDEX.to_string()));
+        assert!(plan.install.args.contains(&"torchvision[device-all]==0.29.0a0+rocm10.1.0".into()));
+        assert!(plan.install.args.contains(&"torchaudio==2.11.0.3+rocm10.1.0".into()));
+        assert!(installer.amd_wheel_plan("10.0.0", Some("2.13.0")).is_ok());
+        assert!(installer.amd_wheel_plan("10.2.0", Some("2.15.0")).is_ok());
+        assert!(installer.amd_wheel_plan("7.2.4", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_amd_wheel_plan_rejects_wrong_build_and_unverified_updates() {
         let installer = PyTorchInstaller::with_defaults();
-        assert_eq!(installer.index_url_for_rocm("10.1"), AMD_WHL_NEXT_INDEX);
-        let cmd = installer.build_install_command("10.1", false, Some("2.14.0"));
-        assert!(cmd.args.contains(&AMD_WHL_NEXT_INDEX.to_string()));
-        assert!(cmd.args.contains(&"torch[device-all]==2.14.0".to_string()));
-        let old = installer.build_install_command("7.2", false, None);
-        assert!(old.args.contains(&"torch".to_string()));
+        assert!(installer.amd_wheel_plan("7.14.1", Some("2.13.0")).is_err());
+        assert!(installer.amd_wheel_plan("7.14.1", Some("2.12.0+rocm7.14.0")).is_err());
+        assert!(installer.amd_wheel_plan("7.14.9", None).is_err());
+        assert!(installer.amd_wheel_plan("10.1", None).is_err());
+        assert!(installer.amd_wheel_plan("10.3.0", None).is_err());
     }
 
     #[test]
     fn test_index_url_rocm_70() {
         let installer = PyTorchInstaller::with_defaults();
-        let url = installer.index_url_for_rocm("7.0");
+        let url = installer.legacy_index_url_for_rocm("7.0");
         assert_eq!(url, "https://download.pytorch.org/whl/rocm7.0");
     }
 
     #[test]
     fn test_index_url_rocm_64() {
         let installer = PyTorchInstaller::with_defaults();
-        let url = installer.index_url_for_rocm("6.4");
+        let url = installer.legacy_index_url_for_rocm("6.4");
         assert_eq!(url, "https://download.pytorch.org/whl/nightly/rocm6.4");
     }
 
     #[test]
     fn test_index_url_rocm_63() {
         let installer = PyTorchInstaller::with_defaults();
-        let url = installer.index_url_for_rocm("6.3");
+        let url = installer.legacy_index_url_for_rocm("6.3");
         assert_eq!(url, "https://download.pytorch.org/whl/rocm6.3");
     }
 
     #[test]
     fn test_index_url_rocm_62() {
         let installer = PyTorchInstaller::with_defaults();
-        let url = installer.index_url_for_rocm("6.2");
+        let url = installer.legacy_index_url_for_rocm("6.2");
         assert_eq!(url, "https://download.pytorch.org/whl/rocm6.2");
     }
 
     #[test]
     fn test_index_url_rocm_57() {
         let installer = PyTorchInstaller::with_defaults();
-        let url = installer.index_url_for_rocm("5.7");
+        let url = installer.legacy_index_url_for_rocm("5.7");
         assert_eq!(url, "https://download.pytorch.org/whl/rocm5.7");
     }
 
     #[test]
     fn test_index_url_fallback() {
         let installer = PyTorchInstaller::with_defaults();
-        let url = installer.index_url_for_rocm("4.0");
+        let url = installer.legacy_index_url_for_rocm("4.0");
         assert_eq!(url, "https://download.pytorch.org/whl/rocm6.3");
     }
 
@@ -436,7 +575,7 @@ mod tests {
             method: InstallMethod::Global,
             ..Default::default()
         });
-        let cmd = installer.build_install_command("7.2", true, None);
+        let cmd = installer.build_legacy_install_command("7.2", true, None);
         assert_eq!(cmd.program, "python3");
         assert!(cmd.args.contains(&"-m".to_string()));
         assert!(cmd.args.contains(&"pip".to_string()));
@@ -457,7 +596,7 @@ mod tests {
             python_bin: "python3".to_string(),
             ..Default::default()
         });
-        let cmd = installer.build_install_command("6.4", false, None);
+        let cmd = installer.build_legacy_install_command("6.4", false, None);
         assert_eq!(cmd.program, "python3");
         assert!(cmd.args.contains(&"-m".to_string()));
         assert!(cmd.args.contains(&"pip".to_string()));
@@ -471,7 +610,7 @@ mod tests {
             method: InstallMethod::Venv,
             ..Default::default()
         });
-        let cmd = installer.build_install_command("7.2", true, None);
+        let cmd = installer.build_legacy_install_command("7.2", true, None);
         assert!(!cmd.args.contains(&"--break-system-packages".to_string()));
         assert!(!cmd.args.contains(&"--system".to_string()));
     }
@@ -485,13 +624,13 @@ mod tests {
             method: InstallMethod::Global,
             ..Default::default()
         });
-        let cmd = installer.build_install_command("7.2", false, Some("2.13.0"));
+        let cmd = installer.build_legacy_install_command("7.2", false, Some("2.13.0"));
         assert!(cmd.args.contains(&"--upgrade".to_string()));
         assert!(cmd.args.contains(&"torch==2.13.0".to_string()));
         assert!(cmd.args.contains(&"torchvision".to_string()));
         assert!(cmd.args.contains(&"torchaudio".to_string()));
         // An empty/whitespace target is treated as "no target".
-        let cmd_empty = installer.build_install_command("7.2", false, Some("   "));
+        let cmd_empty = installer.build_legacy_install_command("7.2", false, Some("   "));
         assert!(!cmd_empty.args.contains(&"--upgrade".to_string()));
         assert!(cmd_empty.args.contains(&"torch".to_string()));
     }

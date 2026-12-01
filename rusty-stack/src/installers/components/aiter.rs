@@ -103,6 +103,36 @@ impl ShellCommand {
     }
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct AiterWheelIdentity {
+    pub(crate) version: String,
+    pub(crate) provenance: String,
+}
+
+pub(crate) fn aiter_wheel_ownership(
+    python: &std::path::Path,
+    removal: Option<(&str, &str)>,
+) -> anyhow::Result<String> {
+    use anyhow::Context;
+    let p = python.to_str().context("AITER interpreter path is not UTF-8")?;
+    let installer = AiterInstaller::new(AiterConfig { python_bin: p.into(), ..Default::default() });
+    let (mode, version) = removal.map_or(("identity", ""), |(version, _)| ("uninstall-owned", version));
+    let mut cmd = installer.build_wheel_transaction_command(mode, std::path::Path::new(""), version, false);
+    if let Some((_, proof)) = removal {
+        cmd.args.push(proof.into());
+    }
+    let mut command = std::process::Command::new(cmd.program);
+    command.args(cmd.args);
+    let output = crate::proc_util::run_command_timeout(
+        &mut command,
+        "verify AITER wheel ownership",
+        std::time::Duration::from_secs(if removal.is_some() { 120 } else { 15 }),
+    ).context("AITER ownership verification did not complete")?;
+    anyhow::ensure!(output.status.success(), "{}",
+        String::from_utf8_lossy(&output.stderr).trim());
+    Ok(String::from_utf8(output.stdout)?)
+}
+
 /// The AITER installer.
 pub struct AiterInstaller {
     config: AiterConfig,
@@ -169,74 +199,47 @@ impl AiterInstaller {
     // Command construction (VAL-INSTALL-016)
     // -----------------------------------------------------------------------
 
-    /// Construct the pip install command for AITER build dependencies.
-    ///
-    /// The original script installs: packaging, pybind11, pandas, einops,
-    /// psutil, numpy, setuptools, wheel, typing-extensions, cmake, ninja.
+    /// Construct the staged AITER prerequisite transaction for the selected venv.
+    /// The resolver sees the exact existing distributions as constraints and
+    /// may only add absent wheels; it cannot upgrade installed libraries/tools.
     pub fn build_deps_install_command(&self) -> ShellCommand {
-        let use_break = self.config.method == InstallMethod::Global
-            || self.config.method == InstallMethod::Auto;
-
-        let mut args = vec!["-m".to_string(), "pip".to_string(), "install".to_string()];
-        if use_break {
-            args.push("--break-system-packages".to_string());
-        }
-        args.extend(["--no-cache-dir".to_string(), "--upgrade".to_string()]);
-
-        let deps = [
-            "packaging",
-            "pybind11",
-            "pandas",
-            "einops",
-            "psutil",
-            "numpy",
-            "setuptools",
-            "wheel",
-            "typing-extensions",
-            "cmake",
-            "ninja",
-        ];
-        for dep in deps {
-            args.push(dep.to_string());
-        }
-
+        use crate::installers::common::managed_python_build_tools::guarded_component_prerequisites_command;
+        let cmd = guarded_component_prerequisites_command(
+            &self.config.python_bin,
+            "AITER",
+            &[
+                "packaging", "pybind11", "pandas", "einops", "psutil", "numpy",
+                "setuptools", "wheel", "typing-extensions", "cmake", "ninja",
+            ],
+        );
         ShellCommand {
-            program: self.config.python_bin.clone(),
-            args,
+            program: cmd.program,
+            args: cmd.args,
             env: vec![],
             working_dir: None,
         }
     }
 
-    /// Construct the pip install command for AITER from source.
-    ///
-    /// `pip install --no-cache-dir --no-deps .` — `--no-deps` is MANDATORY for
-    /// the hard-prime No-CUDA tenet: AITER's metadata declares torch/triton-family
-    /// deps, and without `--no-deps` pip would resolve/upgrade torch (a CUDA
-    /// build) from PyPI, overriding the ROCm torch. Runtime/build deps are
-    /// installed explicitly via `build_deps_install_command` (filtered). The
-    /// `--break-system-packages` flag is added for global installs.
-    ///
-    /// # Pip Target Directory
-    ///
-    /// The `src_dir` parameter must point to the AITER clone root containing
-    /// `setup.py`. The ROCm/aiter repository has `setup.py` at the repository
-    /// root (not in a subdirectory), so `src_dir` should equal the git clone
-    /// target directory.
-    pub fn build_pip_install_command(&self, src_dir: &str) -> ShellCommand {
-        let use_break = self.config.method == InstallMethod::Global
-            || self.config.method == InstallMethod::Auto;
-
-        let mut args = vec!["-m".to_string(), "pip".to_string(), "install".to_string()];
-        if use_break {
-            args.push("--break-system-packages".to_string());
-        }
-        args.extend([
-            "--no-cache-dir".to_string(),
-            "--no-deps".to_string(),
-            ".".to_string(),
-        ]);
-
+    /// Verify provenance, build a private wheel, and install it into the exact selected environment.
+    pub(crate) fn build_wheel_transaction_command(
+        &self,
+        mode: &str,
+        stage: &std::path::Path,
+        version: &str,
+        force: bool,
+    ) -> ShellCommand {
+        let args = vec![
+            "-I".into(),
+            "-B".into(),
+            "-c".into(),
+            include_str!("aiter_wheel_transaction.py").into(),
+            mode.into(),
+            stage.to_string_lossy().into_owned(),
+            self.git_clone_url().into(),
+            version.into(),
+            (if force { "1" } else { "0" }).into(),
+            include_str!("../common/component_python_wheels.py").into(),
+        ];
         let primary_arch = self.resolve_primary_arch();
         let rocm_path = "/opt/rocm".to_string();
 
@@ -244,6 +247,7 @@ impl AiterInstaller {
             program: self.config.python_bin.clone(),
             args,
             env: vec![
+                ("PIP_CONFIG_FILE".to_string(), "/dev/null".to_string()),
                 ("GPU_ARCH".to_string(), primary_arch.clone()),
                 ("PYTORCH_ROCM_ARCH".to_string(), primary_arch),
                 ("GPU_ARCHS".to_string(), self.config.gpu_arch.clone()),
@@ -265,7 +269,7 @@ impl AiterInstaller {
                         .unwrap_or_else(|| "11.0.0".to_string()),
                 ),
             ],
-            working_dir: Some(PathBuf::from(src_dir)),
+            working_dir: None,
         }
     }
     /// Construct the AITER JIT directory environment.
@@ -328,49 +332,251 @@ mod tests {
 
     #[test]
     fn test_deps_install_command() {
-        let installer = AiterInstaller::new(AiterConfig {
-            method: InstallMethod::Global,
-            ..Default::default()
-        });
-        let cmd = installer.build_deps_install_command();
-        assert_eq!(cmd.program, "python3");
-        assert!(cmd.args.contains(&"packaging".to_string()));
-        assert!(cmd.args.contains(&"pybind11".to_string()));
-        assert!(cmd.args.contains(&"pandas".to_string()));
-        assert!(cmd.args.contains(&"einops".to_string()));
-        assert!(cmd.args.contains(&"cmake".to_string()));
-        assert!(cmd.args.contains(&"ninja".to_string()));
-        assert!(cmd.args.contains(&"--break-system-packages".to_string()));
+        use crate::installers::common::managed_python_build_tools::MANAGED_PYTHON_PACKAGES;
+        for method in [InstallMethod::Global, InstallMethod::Venv, InstallMethod::Auto] {
+            let installer = AiterInstaller::new(AiterConfig {
+                python_bin: "/managed/env/bin/python".to_string(),
+                method,
+                ..Default::default()
+            });
+            let cmd = installer.build_deps_install_command();
+            assert_eq!(cmd.program, "/managed/env/bin/python");
+            assert_eq!(&cmd.args[..2], ["-I", "-c"]);
+            assert_eq!(cmd.args[3], "AITER");
+            let requirements: Vec<String> = serde_json::from_str(&cmd.args[4]).unwrap();
+            assert_eq!(
+                requirements,
+                ["packaging", "pybind11", "pandas", "einops", "psutil", "numpy",
+                 "setuptools", "wheel", "typing-extensions", "cmake", "ninja"]
+            );
+            assert_eq!(
+                &cmd.args[5..],
+                &MANAGED_PYTHON_PACKAGES.map(|(name, version)| format!("{name}=={version}"))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_aiter_deps_cannot_replace_installed_distributions() {
+        use std::process::Command;
+        if !matches!(
+            Command::new("python3").args(["-I", "-c", "import pip"]).output(),
+            Ok(output) if output.status.success()
+        ) {
+            // Rust-only hosts have no target Python packaging runtime.
+            return;
+        }
+        let script = concat!(
+            "__name__ = '__fixture__'\n",
+            include_str!("../common/component_python_wheels.py"),
+            r#"
+def resolved(name, version):
+    return {
+        "metadata": {"name": name, "version": version},
+        "download_info": {
+            "url": f"https://example.invalid/{name.replace('-', '_')}-{version}-py3-none-any.whl",
+            "archive_info": {"hashes": {"sha256": "a" * 64}},
+        },
+    }
+
+initial = {"numpy": Version("1.26.4"), "setuptools": Version("79.0.1"),
+           "torch": Version("2.11.0+rocm7.14")}
+for scenario in ("success", "reinstall", "conflict", "drift"):
+    installed = dict(initial)
+    installed_versions = lambda: dict(installed)
+    calls = []
+
+    def fake_pip(action, *args):
+        calls.append(action)
+        if "--dry-run" in args:
+            constraint = Path(args[args.index("--constraint") + 1]).read_text()
+            for name, version in initial.items():
+                assert f"{name}=={version}\n" in constraint
+            assert "--ignore-installed" not in args
+            if scenario == "conflict":
+                raise subprocess.CalledProcessError(1, "fixture resolver")
+            entry = resolved("numpy", "2.0") if scenario == "reinstall" else resolved("pandas", "2.1")
+            Path(args[args.index("--report") + 1]).write_text(json.dumps({"install": [entry]}))
+        elif action == "download":
+            assert "--no-deps" in args and "--require-hashes" in args
+            req = Path(args[args.index("--requirement") + 1]).read_text()
+            assert req.startswith("pandas @ https://") and "numpy" not in req
+            (Path(args[args.index("--dest") + 1]) / "pandas-2.1-py3-none-any.whl").touch()
+            if scenario == "drift":
+                installed["external"] = Version("1.0")
+        else:
+            assert scenario == "success"
+            assert args[:2] == ("--no-index", "--no-deps")
+            assert len(args) == 3 and args[2].endswith("/pandas-2.1-py3-none-any.whl")
+            installed["pandas"] = Version("2.1")
+
+    pip = fake_pip
+    try:
+        provision("AITER", ["numpy", "pandas"], {"setuptools": Version("79.0.1")})
+    except (SystemExit, subprocess.CalledProcessError):
+        assert scenario != "success"
+        assert "pandas" not in installed and calls.count("install") == 1
+    else:
+        assert scenario == "success" and installed["pandas"] == Version("2.1")
+        assert calls == ["install", "download", "install"]
+    assert {name: installed[name] for name in initial} == initial
+
+calls = []
+installed = dict(initial, setuptools=Version("81.0"))
+try:
+    provision("AITER", ["numpy"], {"setuptools": Version("79.0.1")})
+except SystemExit as error:
+    assert "requires managed pin" in str(error)
+    assert not calls
+else:
+    raise AssertionError("wrong managed pin was accepted")
+"#
+        );
+        let output = Command::new("python3")
+            .args(["-I", "-c", script])
+            .output()
+            .expect("run AITER staging fixture without network");
+        assert!(
+            output.status.success(),
+            "AITER staging fixture failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_aiter_build_or_wrong_wheel_preserves_existing_install() {
+        use std::process::Command;
+        if !matches!(
+            Command::new("python3").args(["-I", "-c", "import pip"]).output(),
+            Ok(output) if output.status.success()
+        ) {
+            return;
+        }
+        let script = concat!(
+            "__name__ = '__fixture__'\n",
+            include_str!("aiter_wheel_transaction.py"),
+            r#"
+
+def fixture():
+    with tempfile.TemporaryDirectory(prefix="aiter-transaction-fixture-") as tmp:
+        stage = Path(tmp)
+        old = stage / "old-aiter.so"
+        old.write_bytes(b"existing selected wheel")
+        old_identity = ("0.1.19", ("file:///old/amd_aiter.whl", "a" * 64), "old record")
+        calls = []
+        globals()["incumbent"] = lambda repo, check_marker=True: old_identity
+        try:
+            preflight(stage, "amd/source", "0.1.20", True)
+        except SystemExit as error:
+            assert "fresh managed venv" in str(error)
+        else:
+            raise AssertionError("existing incompatible wheel was not refused")
+        assert not calls and old.read_bytes() == b"existing selected wheel"
+        globals()["incumbent"] = lambda repo, check_marker=True: None
+
+        def failed(*args, **kwargs):
+            raise subprocess.CalledProcessError(8, "fixture wheel build")
+        globals()["stage_wheel"] = failed
+        try:
+            install(stage, stage, "amd/source", "0.1.20", True, "", {"pip": calls.append})
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            raise AssertionError("compiler failure was ignored")
+        assert not calls
+
+        wheels = stage / "wheels"
+        wheels.mkdir()
+        wheel = wheels / "amd_aiter-0.1.20-py3-none-any.whl"
+        builder = stage / "build-env/bin/python"
+        globals()["stage_wheel"] = lambda *args: (wheels, builder, {})
+        def make_wheel(version):
+            with ZipFile(wheel, "w") as archive:
+                archive.writestr("amd_aiter-0.1.20.dist-info/METADATA",
+                                 f"Name: amd-aiter\nVersion: {version}\n")
+                archive.writestr("aiter/__init__.py", "")
+        make_wheel("0.1.22")
+        try:
+            install(stage, stage, "amd/source", "0.1.20", True, "", {"pip": calls.append})
+        except SystemExit as error:
+            assert "metadata disagree" in str(error)
+        else:
+            raise AssertionError("wrong wheel metadata was accepted")
+        assert not calls
+
+        make_wheel("0.1.20")
+        actual_run = subprocess.run
+        subprocess.run = lambda command, **kwargs: calls.append(tuple(command))
+        globals()["check_runtime"] = failed
+        try:
+            install(stage, stage, "amd/source", "0.1.20", True, "",
+                    {"pip": lambda *args: (_ for _ in ()).throw(AssertionError("target pip ran"))})
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            raise AssertionError("staged runtime failure was ignored")
+        assert len(calls) == 1 and calls[0][0] == str(builder)
+        assert calls[0][-4:-1] == ("install", "--no-index", "--no-deps")
+        calls.clear()
+
+        for concurrent_change in (False, True):
+            current = None
+            def fake_incumbent(repo, check_marker=True):
+                return current
+            def target_probe(python, venv, dependency_root, version, stage, **kwargs):
+                nonlocal current
+                if str(python) == str(builder):
+                    return
+                if concurrent_change:
+                    current = old_identity
+                raise subprocess.CalledProcessError(9, "target-only runtime failure")
+            def target_pip(*args):
+                nonlocal current
+                calls.append(args)
+                if args[0] == "install":
+                    current = ("0.1.20", (wheel.as_uri(), archive_digest(wheel)), "record")
+                else:
+                    assert args == ("uninstall", "--yes", "amd-aiter")
+                    current = None
+            globals()["incumbent"] = fake_incumbent
+            globals()["check_runtime"] = target_probe
+            try:
+                install(stage, stage, "amd/source", "0.1.20", True, "", {"pip": target_pip})
+            except subprocess.CalledProcessError:
+                pass
+            else:
+                raise AssertionError("target-only runtime failure was ignored")
+            assert [call[0] for call in calls if call[0] in {"install", "uninstall"}] == (
+                ["install"] if concurrent_change else ["install", "uninstall"])
+            assert current == (old_identity if concurrent_change else None)
+            calls.clear()
+
+        subprocess.run = actual_run
+        assert old.read_bytes() == b"existing selected wheel"
+
+fixture()
+"#
+        );
+        let output = Command::new("python3").args(["-I", "-c", script]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
 
     #[test]
-    fn test_deps_install_command_venv() {
+    fn test_wheel_transaction_command_binds_expected_interpreter_and_variant() {
         let installer = AiterInstaller::new(AiterConfig {
-            method: InstallMethod::Venv,
+            python_bin: "/selected/env/bin/python".into(),
             ..Default::default()
         });
-        let cmd = installer.build_deps_install_command();
-        assert!(!cmd.args.contains(&"--break-system-packages".to_string()));
-    }
-
-    #[test]
-    fn test_pip_install_command() {
-        let installer = AiterInstaller::new(AiterConfig {
-            method: InstallMethod::Global,
-            ..Default::default()
-        });
-        let cmd = installer.build_pip_install_command("/tmp/aiter");
-        assert_eq!(cmd.program, "python3");
-        assert!(cmd.args.contains(&"--no-cache-dir".to_string()));
-        assert!(cmd.args.contains(&".".to_string()));
-        assert!(cmd.args.contains(&"--break-system-packages".to_string()));
-        // Must NOT use --no-build-isolation (build deps are needed)
-        assert!(!cmd.args.contains(&"--no-build-isolation".to_string()));
-        // Must set ROCm environment variables
-        assert!(cmd.env.iter().any(|(k, _)| k == "GPU_ARCH"));
+        let cmd = installer.build_wheel_transaction_command(
+            "install", std::path::Path::new("/tmp/private-aiter"), "0.1.20", true,
+        );
+        assert_eq!(cmd.program, "/selected/env/bin/python");
+        assert_eq!(&cmd.args[..3], ["-I", "-B", "-c"]);
+        assert_eq!(&cmd.args[4..9], ["install", "/tmp/private-aiter", "https://github.com/ROCm/aiter.git", "0.1.20", "1"]);
         assert!(cmd.env.iter().any(|(k, _)| k == "PYTORCH_ROCM_ARCH"));
-        assert!(cmd.env.iter().any(|(k, _)| k == "ROCM_PATH"));
-        assert!(cmd.env.iter().any(|(k, _)| k == "HSA_OVERRIDE_GFX_VERSION"));
     }
 
     #[test]

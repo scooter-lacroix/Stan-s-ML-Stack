@@ -3,7 +3,7 @@ use crate::benchmark_logs::{
 };
 use crate::component_status::{
     component_verification_commands, is_component_installed_by_id, modules_available,
-    python_interpreters, python_search_paths, verification_commands, VerificationCommand,
+    python_search_paths, verification_commands, VerificationCommand,
 };
 use crate::config::InstallerConfig;
 use crate::state::{Category, Component};
@@ -72,14 +72,52 @@ pub fn run_installation_with_version(
     input_rx: Receiver<String>,
     target_version: Option<String>,
 ) {
+    if let Err(error) = crate::platform::environment::ensure_current_user_managed_install() {
+        let _ = sender.send(InstallerEvent::Log(error.to_string(), true));
+        let _ = sender.send(InstallerEvent::Finished { success: false });
+        return;
+    }
+
     let scripts_dir = &config.scripts_dir;
     let batch_mode = config.batch_mode;
     let install_method = config.install_method.clone();
-    let total = components.len() as f32;
     let mut index = 0usize;
-    let mut python_candidates = python_interpreters();
     let user_home = resolve_mlstack_user_home();
     let input_rx = Arc::new(Mutex::new(input_rx));
+
+    // A selected environment is an explicit installation boundary. Reject it
+    // before env-file refreshes, pip/native commands, or receipt writes rather
+    // than allowing a malformed/missing selector to fall back to ambient Python.
+    let named_python = if let Ok(name) = std::env::var("MLSTACK_ENV_NAME") {
+        let valid = crate::platform::environment::validated_named_env_name(&name)
+            .and_then(crate::platform::environment::managed_named_env_python);
+        if valid.is_none() {
+            let _ = sender.send(InstallerEvent::Log(
+                "Invalid or untrusted MLSTACK_ENV_NAME; refusing installation outside the selected managed environment".into(),
+                true,
+            ));
+            let _ = sender.send(InstallerEvent::Finished { success: false });
+            return;
+        }
+        valid.map(|(_, python)| python.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
+    let mut components = components;
+    if named_python.is_some() {
+        components.retain(|component| {
+            if !is_shared_environment_action(&component.id) {
+                return true;
+            }
+            let _ = sender.send(InstallerEvent::Log(
+                format!("Skipping {}: it updates shared shell configuration and does not apply to a named environment.", component.name),
+                false,
+            ));
+            false
+        });
+    }
+    let total = components.len() as f32;
 
     // An explicit, concrete update target (from a confirmed update apply) is
     // the consent to override sealed components: the plan showed the version
@@ -99,6 +137,44 @@ pub fn run_installation_with_version(
     } else {
         None
     };
+
+    // Install and post-install verification must target the same isolated
+    // managed venv. An inherited UV_PYTHON or stale env file cannot authorize
+    // pip modifications to the operating system or another user's Python.
+    let explicit_python = ["MLSTACK_PYTHON_BIN", "UV_PYTHON"].iter().find_map(|key| {
+        std::env::var(key).ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
+    });
+    let is_global_install = named_python.is_none() && explicit_python.is_none();
+    let python_bin = if let Some(python) = named_python {
+        python
+    } else if let Some(python) = explicit_python {
+        let managed_global = Path::new(&user_home).canonicalize().ok().map(|home| home.join(".mlstack/global"));
+        if managed_global.is_none() || crate::platform::environment::managed_venv_dir_for_python(Path::new(&python)) != managed_global {
+            let _ = sender.send(InstallerEvent::Log(
+                "The configured Python is not the verified managed global environment. Use --env NAME to select a named environment; no package or shell state was changed.".into(),
+                true,
+            ));
+            let _ = sender.send(InstallerEvent::Finished { success: false });
+            return;
+        }
+        python
+    } else {
+        let bootstrap = resolve_python_bin();
+        match require_global_python(crate::platform::environment::ensure_global_venv(&bootstrap)) {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = sender.send(InstallerEvent::Log(
+                    format!("[native] refusing global install because managed global Python is unavailable: {err:#}"),
+                    true,
+                ));
+                let _ = sender.send(InstallerEvent::Finished { success: false });
+                return;
+            }
+        }
+    };
+    let python_candidates = vec![python_bin.clone()];
+    let _ = sender.send(InstallerEvent::Log(format!("Selected Python interpreter: {python_bin}"), false));
+
 
     match ensure_mlstack_env(&user_home, &install_method, false) {
         Ok(EnvUpdate::Created) => {
@@ -150,75 +226,16 @@ pub fn run_installation_with_version(
         }
     }
 
-    // Tenet 1: anchor bare-`rusty` installs to the SINGLE managed global env
-    // (~/.mlstack/global) when the user did not request a named env and did not
-    // pin an explicit interpreter. Previously the bare TUI fell through to a
-    // *discovered* interpreter, so "global installs ALL install to a SINGLE
-    // default env" only held for `rusty install --global`. Best-effort: if venv
-    // creation fails (no bootstrap python), resolution falls back to discovery.
-    let no_named_env = std::env::var("MLSTACK_ENV_NAME")
-        .map(|v| v.trim().is_empty())
-        .unwrap_or(true);
-    let no_explicit_python = std::env::var("MLSTACK_PYTHON_BIN")
-        .map(|v| v.trim().is_empty())
-        .unwrap_or(true);
-    // A "global" install = no named env requested AND no interpreter pinned.
-    // Captured here (before MLSTACK_PYTHON_BIN is set below) so the post-install
-    // auto-source step can gate on it.
-    let is_global_install = no_named_env && no_explicit_python;
-    if is_global_install {
-        let bootstrap = resolve_python_bin();
-        if let Ok(global_py) = crate::platform::environment::ensure_global_venv(&bootstrap) {
-            std::env::set_var(
-                "MLSTACK_PYTHON_BIN",
-                global_py.to_string_lossy().to_string(),
-            );
-        } else if std::env::var("MLSTACK_PYTHON_BIN").is_err() {
-            // ensure failed and nothing pinned — surface it so the user knows
-            // the install is landing on a discovered interpreter, not global.
-            let _ = sender.send(InstallerEvent::Log(
-                "[native] could not create managed global venv (~/.mlstack/global); \
-                 falling back to a discovered interpreter"
-                    .into(),
-                false,
-            ));
-        }
-    }
-
     let mut overall_success = true;
     let env_exports = load_mlstack_env_exports(&user_home);
-    let persistent_python = env_exports
-        .get("MLSTACK_PYTHON_BIN")
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty());
-    // Tenet 1: MLSTACK_ENV_NAME (set by `rusty install --env <name>`) isolates
-    // ALL components into ~/.mlstack/envs/<name>/. Falls back to the persisted
-    // target, then discovery.
-    let python_bin = std::env::var("MLSTACK_ENV_NAME")
-        .ok()
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty())
-        .map(|n| {
-            crate::platform::environment::mlstack_env_dir(&n)
-                .join("bin")
-                .join("python")
-                .to_string_lossy()
-                .to_string()
-        })
-        .or(persistent_python)
-        .unwrap_or_else(resolve_python_bin);
-    python_candidates.retain(|candidate| candidate != &python_bin);
-    python_candidates.insert(0, python_bin.clone());
-    let _ = sender.send(InstallerEvent::Log(
-        format!("Selected python interpreter: {}", python_bin),
-        false,
-    ));
 
     // VAL-INSTALL-049: Sort components in dependency order so dependencies
     // are installed before dependents. Only sorts installer components;
     // verification and performance components maintain their original order.
     let components = sort_components_by_dependencies(components);
 
+    let mut rocm_runtime = std::cell::OnceCell::new();
+    let mut rocm_changed = false;
     for component in components {
         index += 1;
         let _ = sender.send(InstallerEvent::ComponentStart {
@@ -227,7 +244,7 @@ pub fn run_installation_with_version(
         });
 
         if component.category == Category::Maintenance && component.id.starts_with("verify-") {
-            let outcome = run_verification(&component, &python_candidates, &sender, &user_home);
+            let outcome = run_verification(&component, &python_candidates, &sender, &user_home, &rocm_runtime);
             let _ = sender.send(InstallerEvent::VerificationReport {
                 component_id: component.id.clone(),
                 lines: outcome.report_lines.clone(),
@@ -263,6 +280,8 @@ pub fn run_installation_with_version(
         let is_native = crate::installers::components::is_native_component(&component.id);
 
         let mut install_success = true;
+        let mut installed_rocm = false;
+        let mut onnx_outcome: Option<OnnxInstallOutcome> = None;
         let mut error_msg = String::new();
 
         if is_native {
@@ -280,29 +299,35 @@ pub fn run_installation_with_version(
                 vllm_version_lag: config.vllm_version_lag,
                 vllm_version_min_age_days: config.vllm_version_min_age_days,
                 target_version: target_version.clone(),
+                python_bin: &python_bin,
+                rocm_runtime: &rocm_runtime,
             };
             // T2: sealed-core no-override gate + registry population.
-            match registry_gate(&component, &sender) {
+            match registry_gate(&component, &ctx) {
                 Ok(false) => { /* sealed core already installed — reuse, skip reinstall */ }
                 Ok(true) => {
-                    if let Err(err) = run_native_installer(&component, &ctx) {
-                        install_success = false;
-                        let chain = err
-                            .chain()
-                            .map(|e| e.to_string())
-                            .collect::<Vec<_>>()
-                            .join(": ");
-                        error_msg = format_user_friendly_error(&component.id, &chain);
-                        // Log the full error chain for debugging
-                        let err_label = if component.category == Category::Performance {
-                            "benchmarks"
-                        } else {
-                            "installation"
-                        };
-                        let _ = sender.send(InstallerEvent::Log(
-                            format!("[ERROR] {} {} failed: {}", component.name, err_label, chain),
-                            false,
-                        ));
+                    installed_rocm = component.id == "rocm";
+                    match run_native_installer(&component, &ctx) {
+                        Ok(outcome) => onnx_outcome = outcome,
+                        Err(err) => {
+                            install_success = false;
+                            let chain = err
+                                .chain()
+                                .map(|e| e.to_string())
+                                .collect::<Vec<_>>()
+                                .join(": ");
+                            error_msg = format_user_friendly_error(&component.id, &chain);
+                            // Log the full error chain for debugging
+                            let err_label = if component.category == Category::Performance {
+                                "benchmarks"
+                            } else {
+                                "installation"
+                            };
+                            let _ = sender.send(InstallerEvent::Log(
+                                format!("[ERROR] {} {} failed: {}", component.name, err_label, chain),
+                                false,
+                            ));
+                        }
                     }
                 }
                 Err(blocked) => {
@@ -357,6 +382,19 @@ pub fn run_installation_with_version(
             }
         }
 
+        // Refresh after any ROCm mutation, even a partial or failed install.
+        if matches!(component.id.as_str(), "rocm" | "purge-rocm") {
+            rocm_runtime.take();
+            rocm_changed = false;
+        }
+        if installed_rocm && install_success {
+            let exact_channel = update_rocm_channel(target_version.as_deref());
+            rocm_runtime.get_or_init(|| {
+                resolve_active_rocm_runtime_for(&user_home, &env_exports, Some(exact_channel))
+            });
+            rocm_changed = true;
+        }
+
         let verify_label = if component.category == Category::Performance {
             "Validating"
         } else {
@@ -402,8 +440,18 @@ pub fn run_installation_with_version(
                     component.name
                 )],
             }
+        } else if is_native && component.id == "aiter" {
+            // The native transaction proved the selected import, HIP backend,
+            // and an AMD kernel while ownership-checked rollback was live.
+            VerificationOutcome {
+                success: true,
+                report_lines: vec!["AITER passed selected-environment HIP/Triton RMSNorm verification".into()],
+            }
+        } else if let Some(onnx) = onnx_outcome.as_ref() {
+            // ONNX already ran this exact strict check while rollback was live.
+            onnx.verification.clone()
         } else {
-            run_component_verification(&component, &python_candidates, &sender, &user_home)
+            run_component_verification(&component, &python_candidates, &sender, &user_home, &rocm_runtime)
         };
         let _ = sender.send(InstallerEvent::VerificationReport {
             component_id: component.id.clone(),
@@ -438,7 +486,12 @@ pub fn run_installation_with_version(
         } else {
             // Success is sealed only after both the install step and its final
             // verification pass.
-            registry_record(&component, &user_home);
+            let runtime = (component.id == "rocm").then(|| {
+                let fresh = load_mlstack_env_exports(&user_home);
+                rocm_runtime.get_or_init(|| resolve_active_rocm_runtime(&user_home, &fresh))
+            });
+            registry_record(&component, &user_home, &python_bin, runtime,
+                onnx_outcome.as_ref().map(|outcome| &outcome.identity));
             // Self-healing ownership enforcement: sibling components may swap
             // centrally owned packages (vLLM's `setuptools<80`, Triton's bare
             // build-tool upgrades). Reassert the managed pins immediately so
@@ -446,7 +499,7 @@ pub fn run_installation_with_version(
             // tripping its preflight a week later. Best-effort with loud logs;
             // never flips this component's own verdict.
             if reconciles_managed_python_packages(&component) {
-                reconcile_managed_python_packages(&component, &sender);
+                reconcile_managed_python_packages(&component, &python_bin, &sender);
             }
         }
 
@@ -509,7 +562,8 @@ pub fn run_installation_with_version(
     // Re-running here re-derives ROCM_VERSION / GPU_ARCH / HSA_OVERRIDE /
     // HIP_VISIBLE_DEVICES / MLSTACK_PYTHON_BIN from the now-installed reality.
     // Best-effort: never fail the install over an env refresh.
-    match ensure_mlstack_env(&user_home, &install_method, false) {
+    match ensure_mlstack_env_using(&user_home, &install_method, false,
+        if rocm_changed { rocm_runtime.get() } else { None }) {
         Ok(EnvUpdate::Created) | Ok(EnvUpdate::Updated) => {
             let _ = sender.send(InstallerEvent::Log(
                 "[post-install] Refreshed ~/.mlstack_env from installed state \
@@ -645,6 +699,11 @@ struct VerificationOutcome {
     report_lines: Vec<String>,
 }
 
+struct OnnxInstallOutcome {
+    identity: crate::installers::components::onnxruntime::OnnxWheelIdentity,
+    verification: VerificationOutcome,
+}
+
 /// Create a symlink so libdrm can find amdgpu.ids at /opt/amdgpu/share/libdrm/.
 ///
 /// ROCm packages (comgr, etc.) compile libdrm with a custom prefix of /opt/amdgpu,
@@ -768,7 +827,20 @@ fn reassert_managed_env_overlays(contents: &str, user_home: &str) -> String {
     crate::bootstrap::env_setup::merge_managed_rccl_overlay(&out, user_home)
 }
 
+fn require_global_python(result: Result<PathBuf>) -> Result<String> {
+    result.map(|path| path.to_string_lossy().to_string())
+}
+
 fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Result<EnvUpdate> {
+    ensure_mlstack_env_using(user_home, install_method, force, None)
+}
+
+fn ensure_mlstack_env_using(user_home: &str, install_method: &str, force: bool, active: Option<&ActiveRocmRuntime>) -> Result<EnvUpdate> {
+    // ~/.mlstack_env and shell startup files are shared user state. A named
+    // environment must never rewrite them with its interpreter or settings.
+    if std::env::var("MLSTACK_ENV_NAME").map(|n| !n.trim().is_empty()).unwrap_or(false) {
+        return Ok(EnvUpdate::Unchanged);
+    }
     let env_path = PathBuf::from(user_home).join(".mlstack_env");
     let normalized_install_method = match install_method.trim().to_ascii_lowercase().as_str() {
         "global" => "global",
@@ -855,14 +927,12 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
     // Precise HSA override: use GpuArchInfo mapping for gfx1101→11.0.1 etc.
     // TheRock runtimes (7.14+/10.x) fail HSA init when the override is set, so
     // an empty value means "keep it unset" (it is removed from existing files).
+    let runtime = active.cloned().unwrap_or_else(|| resolve_active_rocm_runtime(user_home, &env_exports));
+    let rocm_version = runtime.actual_version.unwrap_or_default();
+    let rocm_home = runtime.prefix;
+    let channel = runtime.desired_channel;
     let hsa_override =
-        if crate::bootstrap::env_setup::rocm_version_is_therock(&detect_rocm_version())
-            || std::env::var("ROCM_CHANNEL")
-                .ok()
-                .and_then(|c| crate::installers::components::rocm::RocmChannel::parse(&c))
-                .map(|c| c.is_therock() && rocm_sdk_venv_active())
-                .unwrap_or(false)
-        {
+        if crate::bootstrap::env_setup::rocm_version_is_therock(&rocm_version) {
             String::new()
         } else {
             crate::bootstrap::env_setup::GpuArchInfo::from_arch(gpu_arch).hsa_override_gfx_version
@@ -875,22 +945,20 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
     // no user files outside rusty's control are touched.
     if env_path.exists() && !force {
         let contents = fs::read_to_string(&env_path).context("Failed to read .mlstack_env")?;
-        let rocm_version = detect_rocm_version();
-        let rocm_home = "/opt/rocm";
-        let rocm_lib = "/opt/rocm/lib";
+        let rocm_lib = format!("{rocm_home}/lib");
         // R50: the HIP/CUDA layer value (R09's rule, from the one implementation
         // in `env_setup::DeviceMask`) — visible positions in ordinal mode, the
         // same identity tokens in UUID mode.
         let hip_visible = hip_visible_devices_for(&discrete_indices);
         let defaults = [
             ("ROCM_VERSION", rocm_version.as_str()),
-            ("ROCM_CHANNEL", "latest"),
+            ("ROCM_CHANNEL", channel.as_str()),
             ("GPU_ARCH", gpu_arch),
             ("PYTORCH_ROCM_ARCH", gpu_arch),
             ("GPU_ARCHS", gpu_arch),
-            ("ROCM_HOME", rocm_home),
-            ("ROCM_PATH", rocm_home),
-            ("HIP_PATH", rocm_home),
+            ("ROCM_HOME", rocm_home.as_str()),
+            ("ROCM_PATH", rocm_home.as_str()),
+            ("HIP_PATH", rocm_home.as_str()),
             ("HSA_OVERRIDE_GFX_VERSION", hsa_override.as_str()),
             // R09/R50: HIP filters WITHIN the already-ROCr-filtered, renumbered
             // set, so the physical ordinal mask belongs at the ROCr layer ONLY.
@@ -909,7 +977,7 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
             ("UV_PYTHON", python_bin.as_str()),
             ("MLSTACK_INSTALL_METHOD", normalized_install_method),
             ("INSTALL_METHOD", normalized_install_method),
-            ("PYTHONPATH", rocm_lib),
+            ("PYTHONPATH", rocm_lib.as_str()),
             // PYTORCH_CUDA_ALLOC_CONF — PyTorch's REAL caching-allocator var (the
             // ROCm backend reads it as-is via the HIP shim; there is no _HIP_ or
             // bare-ALLOC variant that works). Append-on-missing only — NOT
@@ -929,7 +997,7 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
             &defaults,
             discrete_indices.as_str(),
             hip_visible.as_str(),
-            rocm_home,
+            &rocm_home,
             python_bin.as_str(),
             normalized_install_method,
             hsa_override.as_str(),
@@ -969,9 +1037,9 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
         ensure_fish_conf_dir(&fish_dir)?;
         let fish_content = crate::bootstrap::env_setup::generate_fish_env_file_content(
             &discrete_indices,
-            rocm_home,
+            &rocm_home,
             &rocm_version,
-            "latest",
+            &channel,
             gpu_arch,
             &hsa_override,
             &python_bin,
@@ -997,17 +1065,15 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
         fs::create_dir_all(parent).context("Failed to create home directory")?;
     }
 
-    let rocm_version = detect_rocm_version();
-    let rocm_home = "/opt/rocm";
 
     // Single canonical env generator (bash) — shared with the bootstrap path so
     // there is ONE source of truth for the ROCm env (device filter, arch, paths,
     // perf/triton/vLLM/MPI). Only rusty-stack install metadata is appended.
     let mut content = crate::bootstrap::env_setup::generate_env_file_content(
         &discrete_indices,
-        rocm_home,
+        &rocm_home,
         &rocm_version,
-        "latest",
+        &channel,
         gpu_arch,
         &hsa_override,
         &python_bin,
@@ -1029,9 +1095,9 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
     ensure_fish_conf_dir(&fish_dir)?;
     let fish_content = crate::bootstrap::env_setup::generate_fish_env_file_content(
         &discrete_indices,
-        rocm_home,
+        &rocm_home,
         &rocm_version,
-        "latest",
+        &channel,
         gpu_arch,
         &hsa_override,
         &python_bin,
@@ -1205,8 +1271,8 @@ fn sanitize_mlstack_env(
             changed = true;
             continue;
         }
-        let (line, changed_hip) = normalize_env_value(line, "HIP_PATH", "/opt/rocm");
-        let (line, changed_rocm) = normalize_env_value(&line, "ROCM_PATH", "/opt/rocm");
+        let (line, changed_hip) = normalize_env_value(line, "HIP_PATH", rocm_home);
+        let (line, changed_rocm) = normalize_env_value(&line, "ROCM_PATH", rocm_home);
         let (line, changed_python) = normalize_env_value(&line, "MLSTACK_PYTHON_BIN", python_bin);
         let (line, changed_uv_python) = normalize_env_value(&line, "UV_PYTHON", python_bin);
         let (line, changed_method) =
@@ -1229,6 +1295,12 @@ fn sanitize_mlstack_env(
         // cluster is the same class.
         let (line, changed_rocm_ver) =
             normalize_env_value(&line, "ROCM_VERSION", default_for("ROCM_VERSION"));
+        let (line, changed_rocm_channel) = if let Some((_, channel)) =
+            defaults.iter().find(|(key, _)| *key == "ROCM_CHANNEL") {
+            normalize_env_value(&line, "ROCM_CHANNEL", channel)
+        } else {
+            (line, false)
+        };
         let (line, changed_gpu_arch) =
             normalize_env_value(&line, "GPU_ARCH", default_for("GPU_ARCH"));
         let (line, changed_pytorch_arch) =
@@ -1243,7 +1315,8 @@ fn sanitize_mlstack_env(
             default_for("PYTORCH_ROCM_DEVICE"),
         );
         let (line, changed_pythonpath) = if line.starts_with("export PYTHONPATH=") {
-            let desired = format!("export PYTHONPATH={}/lib:$PYTHONPATH", rocm_home);
+            let lib = crate::bootstrap::env_setup::bash_quote(&format!("{rocm_home}/lib"));
+            let desired = format!("export PYTHONPATH={lib}:${{PYTHONPATH:-}}");
             if line.trim() != desired {
                 (desired, true)
             } else {
@@ -1261,9 +1334,9 @@ fn sanitize_mlstack_env(
         // every managed command into "command not found". The generator emits it
         // as its own duplicate-guarded `case`, so the merge must agree.
         let (line, changed_path) = if line.starts_with("export PATH=") {
+            let bins = crate::bootstrap::env_setup::bash_quote(&format!("{rocm_home}/bin:{rocm_home}/hip/bin"));
             let desired = format!(
-                "export PATH=\"/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games:{}/bin:{}/hip/bin:$HOME/.mlstack/bin:$PATH\"",
-                rocm_home, rocm_home
+                "export PATH={bins}:\"$HOME/.mlstack/bin:${{PATH:-}}\""
             );
             if line.trim() != desired {
                 (desired, true)
@@ -1275,9 +1348,11 @@ fn sanitize_mlstack_env(
         };
 
         let (line, changed_ld) = if line.starts_with("export LD_LIBRARY_PATH=") {
+            let libs = crate::bootstrap::env_setup::bash_quote(&format!(
+                "{rocm_home}/lib:{rocm_home}/hip/lib:{rocm_home}/opencl/lib"
+            ));
             let desired = format!(
-                "export LD_LIBRARY_PATH=\"$HOME/.mlstack/libmpi-compat:$HOME/.mlstack/libmpi-compat-user-$(id -u):{}/lib:{}/hip/lib:{}/opencl/lib:$LD_LIBRARY_PATH\"",
-                rocm_home, rocm_home, rocm_home
+                "export LD_LIBRARY_PATH=\"$HOME/.mlstack/libmpi-compat:$HOME/.mlstack/libmpi-compat-user-$(id -u)\":{libs}:\"${{LD_LIBRARY_PATH:-}}\""
             );
             if line.trim() != desired {
                 (desired, true)
@@ -1299,6 +1374,7 @@ fn sanitize_mlstack_env(
             || changed_cuda_vis
             || changed_rocr_vis
             || changed_rocm_ver
+            || changed_rocm_channel
             || changed_gpu_arch
             || changed_pytorch_arch
             || changed_gpu_archs
@@ -1312,7 +1388,7 @@ fn sanitize_mlstack_env(
 
     for (key, value) in defaults {
         if !seen.contains(*key) {
-            lines.push(format!("export {}={}", key, value));
+            lines.push(format!("export {}={}", key, crate::bootstrap::env_setup::bash_quote(value)));
             changed = true;
         }
     }
@@ -1334,12 +1410,11 @@ fn normalize_env_value(line: &str, key: &str, desired: &str) -> (String, bool) {
     // Use rfind to handle both direct exports and if-guarded exports
     if let Some(export_idx) = line.rfind(&marker) {
         let after_marker = &line[export_idx + marker.len()..];
-        let current = after_marker.trim().trim_matches('"');
-        // Strip shell suffixes before comparing
-        let current = strip_shell_suffixes_from_value(current);
-        if current != desired {
+        let current = strip_shell_suffixes_from_value(after_marker.trim());
+        let quoted = crate::bootstrap::env_setup::bash_quote(desired);
+        if current != quoted && current.trim_matches('"') != desired {
             // Replace the entire line with a direct export (removing if-guard)
-            return (format!("export {}={}", key, desired), true);
+            return (format!("export {}={}", key, quoted), true);
         }
     }
     (line.to_string(), false)
@@ -1375,56 +1450,10 @@ fn normalize_visible_devices(line: &str, key: &str, desired: &str) -> (String, b
 /// Remove `HSA_OVERRIDE_GFX_VERSION` from a child process when the active ROCm
 /// runtime is TheRock (7.14+/10.x): it breaks HSA init there. Also clears any
 /// value inherited from the parent shell.
-fn strip_hsa_override_for_therock(command: &mut Command, env_exports: &HashMap<String, String>) {
-    let version = env_exports
-        .get("ROCM_VERSION")
-        .cloned()
-        .unwrap_or_else(detect_rocm_version);
-    if crate::bootstrap::env_setup::rocm_version_is_therock(&version)
-        || crate::bootstrap::env_setup::rocm_version_is_therock(&detect_rocm_version())
-    {
+fn strip_hsa_override_for_therock(command: &mut Command, runtime: &ActiveRocmRuntime) {
+    if runtime.actual_version.as_deref().is_some_and(crate::bootstrap::env_setup::rocm_version_is_therock) {
         command.env_remove("HSA_OVERRIDE_GFX_VERSION");
     }
-}
-
-/// True when a user-space ROCm SDK (TheRock) venv is installed under
-/// `~/.mlstack/rocm/`, i.e. the runtime in use is not the system /opt/rocm.
-fn rocm_sdk_venv_python() -> Option<std::path::PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let entries = match fs::read_dir(format!("{home}/.mlstack/rocm")) {
-        Ok(d) => d,
-        Err(_) => return None,
-    };
-    entries
-        .flatten()
-        .map(|e| e.path().join("bin/python"))
-        .find(|p| p.exists())
-}
-
-fn rocm_sdk_venv_active() -> bool {
-    rocm_sdk_venv_python().is_some()
-}
-
-fn detect_rocm_version() -> String {
-    if let Ok(version) = fs::read_to_string("/opt/rocm/.info/version") {
-        return version.trim().to_string();
-    }
-    // No system ROCm: fall back to the user-space TheRock SDK venv, if any.
-    if let Some(py) = rocm_sdk_venv_python() {
-        if let Ok(out) = Command::new(py)
-            .args([
-                "-c",
-                "import importlib.metadata as m; print(m.version('rocm'))",
-            ])
-            .output()
-        {
-            let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if out.status.success() && !v.is_empty() {
-                return v;
-            }
-        }
-    }
-    "7.2.0".to_string()
 }
 
 fn run_verification(
@@ -1432,8 +1461,10 @@ fn run_verification(
     python_candidates: &[String],
     sender: &Sender<InstallerEvent>,
     user_home: &str,
+    rocm_runtime: &std::cell::OnceCell<ActiveRocmRuntime>,
 ) -> VerificationOutcome {
     let steps = verification_commands(&component.id, python_candidates);
+    let env_exports = load_mlstack_env_exports(user_home);
     let mut results: HashMap<String, VerificationCheckResult> = HashMap::new();
     let mut executed = 0usize;
     let mut failed = 0usize;
@@ -1466,7 +1497,7 @@ fn run_verification(
             continue;
         }
 
-        if !is_component_installed_by_id(&step.target_id, python_candidates) {
+        if step.target_id != "rocm" && !is_component_installed_by_id(&step.target_id, python_candidates) {
             results.insert(
                 step.target_id.clone(),
                 VerificationCheckResult {
@@ -1502,7 +1533,8 @@ fn run_verification(
             format!("Verifying {}...", step.label),
             false,
         ));
-        match run_verification_command(step, sender) {
+        match run_verification_command(step, sender, user_home, &env_exports,
+            rocm_runtime.get_or_init(|| resolve_active_rocm_runtime(user_home, &env_exports))) {
             Ok((success, output)) => {
                 if success {
                     results.insert(
@@ -1606,8 +1638,10 @@ fn run_component_verification(
     python_candidates: &[String],
     sender: &Sender<InstallerEvent>,
     user_home: &str,
+    rocm_runtime: &std::cell::OnceCell<ActiveRocmRuntime>,
 ) -> VerificationOutcome {
     let steps = component_verification_commands(&component.id, python_candidates);
+    let env_exports = load_mlstack_env_exports(user_home);
     let mut results: HashMap<String, VerificationCheckResult> = HashMap::new();
     let mut executed = 0usize;
     let mut failed = 0usize;
@@ -1650,7 +1684,8 @@ fn run_component_verification(
             continue;
         }
         executed += 1;
-        match run_verification_command(step, sender) {
+        match run_verification_command(step, sender, user_home, &env_exports,
+            rocm_runtime.get_or_init(|| resolve_active_rocm_runtime(user_home, &env_exports))) {
             Ok((success, output)) => {
                 if success {
                     results.insert(
@@ -2011,11 +2046,7 @@ fn collect_env_info(user_home: &str) -> Vec<(String, String)> {
 
     keys.iter()
         .map(|key| {
-            let default_val = if *key == "ROCM_HOME" || *key == "ROCM_PATH" || *key == "HIP_PATH" {
-                "/opt/rocm".to_string()
-            } else {
-                "unknown".to_string()
-            };
+            let default_val = "unknown".to_string();
             (
                 key.to_string(),
                 values.get(*key).cloned().unwrap_or(default_val),
@@ -2025,18 +2056,14 @@ fn collect_env_info(user_home: &str) -> Vec<(String, String)> {
 }
 
 fn load_mlstack_env_exports(user_home: &str) -> HashMap<String, String> {
-    let mut values: HashMap<String, String> = HashMap::new();
-    for home in candidate_mlstack_homes(user_home) {
-        let env_path = PathBuf::from(home).join(".mlstack_env");
-        if let Ok(contents) = fs::read_to_string(&env_path) {
-            for line in contents.lines() {
-                if let Some((key, value)) = parse_env_export(line) {
-                    values.entry(key).or_insert(value);
-                }
-            }
+    let path = Path::new(user_home).join(".mlstack_env");
+    let Ok(contents) = fs::read_to_string(path) else { return HashMap::new() };
+    let mut values = HashMap::new();
+    for line in contents.lines() {
+        if let Some((key, value)) = parse_env_export(line) {
+            values.entry(key).or_insert(value);
         }
     }
-
     values
 }
 
@@ -2072,13 +2099,12 @@ fn strip_shell_suffixes_from_value(value: &str) -> String {
 }
 
 fn detect_onnx_rocm_provider(python: &str) -> Option<String> {
-    let output = Command::new(python)
-        .arg("-c")
-        .arg(
-            "import onnxruntime, pathlib; base=pathlib.Path(onnxruntime.__file__).parent; libs=list(base.rglob('libonnxruntime_providers_rocm.so')); print(libs[0] if libs else '')",
-        )
-        .output()
-        .ok()?;
+    let mut command = Command::new(python);
+    command.args(["-I", "-c",
+        "import onnxruntime, pathlib; base=pathlib.Path(onnxruntime.__file__).parent; libs=list(base.rglob('libonnxruntime_providers_rocm.so')); print(libs[0] if libs else '')",
+    ]).stdout(Stdio::piped()).stderr(Stdio::null());
+    let output = crate::proc_util::run_command_timeout(&mut command,
+        "locate selected ONNX Runtime provider", std::time::Duration::from_secs(10))?;
     if !output.status.success() {
         return None;
     }
@@ -2214,27 +2240,13 @@ pub(crate) fn candidate_mlstack_homes(preferred_home: &str) -> Vec<String> {
 }
 
 fn resolve_mlstack_user_home() -> String {
-    let fallback = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    let candidates = candidate_mlstack_homes(&fallback);
-
-    for home in &candidates {
-        if Path::new(home).join(".mlstack_env").is_file() {
-            return home.clone();
-        }
-    }
-    for home in &candidates {
-        if Path::new(home).join(".mlstack").is_dir() {
-            return home.clone();
-        }
-    }
-
-    candidates.into_iter().next().unwrap_or(fallback)
+    crate::platform::environment::resolve_user_home().to_string_lossy().into_owned()
 }
 
 fn mlstack_mpi_compat_dirs(user_home: &str) -> Vec<String> {
     let mut dirs = Vec::new();
-    for home in candidate_mlstack_homes(user_home) {
-        let mlstack_dir = PathBuf::from(home).join(".mlstack");
+    {
+        let mlstack_dir = Path::new(user_home).join(".mlstack");
 
         let primary = mlstack_dir.join("libmpi-compat");
         if primary.is_dir() {
@@ -2262,16 +2274,21 @@ fn mlstack_mpi_compat_dirs(user_home: &str) -> Vec<String> {
     dirs
 }
 
-fn build_verification_ld_library_path(user_home: &str) -> String {
+fn build_verification_ld_library_path(user_home: &str, rocm_prefix: &str) -> String {
     let mut paths: Vec<String> = Vec::new();
 
     for compat_dir in mlstack_mpi_compat_dirs(user_home) {
         push_unique_env_path(&mut paths, &compat_dir);
     }
 
-    for rocm_path in ["/opt/rocm/lib", "/opt/rocm/hip/lib", "/opt/rocm/opencl/lib"] {
-        if Path::new(rocm_path).exists() {
-            push_unique_env_path(&mut paths, rocm_path);
+    for rocm_path in [
+        PathBuf::from(&rocm_prefix).join("lib"),
+        PathBuf::from(&rocm_prefix).join("lib64"),
+        PathBuf::from(&rocm_prefix).join("hip/lib"),
+        PathBuf::from(&rocm_prefix).join("opencl/lib"),
+    ] {
+        if rocm_path.exists() {
+            push_unique_env_path(&mut paths, &rocm_path.to_string_lossy());
         }
     }
 
@@ -2284,38 +2301,107 @@ fn build_verification_ld_library_path(user_home: &str) -> String {
     paths.join(":")
 }
 
+#[cfg(test)]
+fn python_has_expected_prefix(program: &str, expected_env: &std::path::Path) -> bool {
+    let Some(expected_prefix) = std::fs::canonicalize(expected_env).ok() else {
+        return false;
+    };
+    let candidate = std::path::Path::new(program);
+    let Some(candidate_parent) = candidate.parent().and_then(|parent| std::fs::canonicalize(parent).ok()) else {
+        return false;
+    };
+    if !candidate.is_file() || !candidate_parent.starts_with(&expected_prefix) {
+        return false;
+    }
+    let mut probe = Command::new(program);
+    probe
+        .args(["-I", "-c", "import os,sys; print(os.path.realpath(sys.prefix))"])
+        .env_clear()
+        .env("HOME", resolve_mlstack_user_home())
+        .env("PATH", "/usr/bin:/bin");
+    let Some(output) = crate::proc_util::run_command_timeout(
+        &mut probe,
+        "validate verification interpreter environment",
+        std::time::Duration::from_secs(5),
+    ) else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(prefix) = String::from_utf8(output.stdout) else {
+        return false;
+    };
+    std::fs::canonicalize(prefix.trim()).ok().as_ref() == Some(&expected_prefix)
+}
+
+const GPU_VISIBILITY_KEYS: [&str; 3] = [
+    "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES",
+];
+
+fn gpu_visibility_with(
+    shared: &HashMap<String, String>,
+    process: impl Fn(&str) -> Option<String>,
+) -> [(&'static str, Option<String>); 3] {
+    let mut masks = GPU_VISIBILITY_KEYS.map(|name| (name, process(name)));
+    if masks.iter().all(|(_, value)| value.is_none()) {
+        masks = GPU_VISIBILITY_KEYS.map(|name| (name, shared.get(name).cloned()));
+    }
+    // HIP and CUDA are aliases. Keep the effective one without treating
+    // CUDA as a second relative filter. Keep explicit empty values intact.
+    match crate::gpu::effective_hip_mask(masks[1].1.as_deref(), masks[2].1.as_deref()) {
+        Some(("HIP_VISIBLE_DEVICES", _)) => masks[2].1 = None,
+        Some(("CUDA_VISIBLE_DEVICES", _)) => masks[1].1 = None,
+        _ => {}
+    }
+    masks
+}
+
+fn selected_gpu_visibility(shared: &HashMap<String, String>) -> [(&'static str, Option<String>); 3] {
+    gpu_visibility_with(shared, |name| std::env::var(name).ok())
+}
+
 fn run_verification_command(
     step: &VerificationCommand,
     sender: &Sender<InstallerEvent>,
+    user_home: &str,
+    env_exports: &HashMap<String, String>,
+    runtime: &ActiveRocmRuntime,
 ) -> Result<(bool, Vec<String>)> {
-    let user_home = resolve_mlstack_user_home();
     let user_name = std::env::var("USER").unwrap_or_else(|_| "user".into());
-    let env_exports = load_mlstack_env_exports(&user_home);
+    let rocm_prefix = runtime.prefix.as_str();
 
-    let mut command = Command::new(&step.program);
+    let scoped_env = match std::env::var("MLSTACK_ENV_NAME") {
+        Ok(name) => {
+            let name = crate::platform::environment::validated_named_env_name(&name)
+                .ok_or_else(|| anyhow::anyhow!("invalid MLSTACK_ENV_NAME; refusing unscoped verification"))?;
+            Some(
+                crate::platform::environment::managed_named_env_python(name)
+                    .ok_or_else(|| anyhow::anyhow!("MLSTACK_ENV_NAME does not resolve to a valid managed venv"))?
+                    .0,
+            )
+        }
+        Err(_) => None,
+    };
+    let program = if step.target_id == "rocm" {
+        runtime.rocminfo()?
+    } else {
+        PathBuf::from(&step.program)
+    };
+    let mut command = Command::new(program);
+    command.env("PATH", safe_rocm_path_for(&std::env::var("PATH").unwrap_or_default(), rocm_prefix))
+        .env("ROCM_VERSION", runtime.actual_version.as_deref().unwrap_or_default());
+    if !step.modules.is_empty() {
+        let verified = crate::platform::environment::managed_venv_dir_for_python(Path::new(&step.program))
+            .context("verification interpreter is not an isolated managed environment")?;
+        if scoped_env.as_ref().is_some_and(|expected| *expected != verified) {
+            anyhow::bail!("verification interpreter does not belong to the selected managed environment");
+        }
+        command.arg("-I").env_remove("PYTHONPATH").env_remove("PYTHONHOME");
+    }
     command.args(&step.args);
 
-    let extra_paths = python_search_paths();
-    let mut pythonpath = std::env::var("PYTHONPATH").unwrap_or_default();
-    if !extra_paths.is_empty() {
-        if !pythonpath.is_empty() {
-            pythonpath.push(':');
-        }
-        pythonpath.push_str(&extra_paths.join(":"));
-    }
-
-    // Clean PYTHONPATH of any /tmp paths to avoid importing from build dirs
-    pythonpath = pythonpath
-        .split(':')
-        .filter(|part| !part.starts_with("/tmp/"))
-        .collect::<Vec<_>>()
-        .join(":");
-
-    if !pythonpath.is_empty() {
-        command.env("PYTHONPATH", pythonpath);
-    }
-
-    let verification_ld = build_verification_ld_library_path(&user_home);
+    let verification_ld = build_verification_ld_library_path(user_home, rocm_prefix);
     if !verification_ld.is_empty() {
         command.env("LD_LIBRARY_PATH", verification_ld);
     }
@@ -2335,12 +2421,8 @@ fn run_verification_command(
         .get("GPU_ARCH")
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| {
-            detect_gpu_arch().unwrap_or_else(|| {
-                eprintln!("Warning: no GPU arch detected, falling back to gfx1100");
-                "gfx1100".to_string()
-            })
-        });
+        .or_else(detect_gpu_arch)
+        .unwrap_or_default();
     let py_rocm_arch = env_exports
         .get("PYTORCH_ROCM_ARCH")
         .map(|v| v.trim().to_string())
@@ -2359,30 +2441,7 @@ fn run_verification_command(
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| gpu_arch.clone());
     }
-    let mut hip_visible = env_exports
-        .get("HIP_VISIBLE_DEVICES")
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty());
-    let mut cuda_visible = env_exports
-        .get("CUDA_VISIBLE_DEVICES")
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .or_else(|| hip_visible.clone());
-    let mut rocr_visible = env_exports
-        .get("ROCR_VISIBLE_DEVICES")
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .or_else(|| hip_visible.clone());
-    if step.target_id == "aiter" {
-        let base_list = hip_visible
-            .clone()
-            .or_else(|| cuda_visible.clone())
-            .unwrap_or_else(detect_gpu_list);
-        let ordered = prioritize_gpu_list_for_arch(&base_list, &gpu_archs);
-        hip_visible = Some(ordered.clone());
-        cuda_visible = Some(ordered.clone());
-        rocr_visible = Some(ordered);
-    }
+    let masks = selected_gpu_visibility(env_exports);
     let hsa_override = env_exports
         .get("HSA_OVERRIDE_GFX_VERSION")
         .map(|v| v.trim().to_string())
@@ -2397,27 +2456,26 @@ fn run_verification_command(
         .env("UV_PYTHON", &selected_python)
         .env("PYTHONWARNINGS", "ignore")
         .env("PYTHONUNBUFFERED", "1")
-        .env("ROCM_HOME", "/opt/rocm")
-        .env("HIP_PATH", "/opt/rocm")
+        .env("ROCM_HOME", &rocm_prefix)
+        .env("ROCM_PATH", &rocm_prefix)
+        .env("HIP_PATH", &rocm_prefix)
         .env("GPU_ARCH", &gpu_arch)
         .env("PYTORCH_ROCM_ARCH", &py_rocm_arch)
         .env("GPU_ARCHS", &gpu_archs)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    if let Some(value) = hip_visible {
-        command.env("HIP_VISIBLE_DEVICES", value);
-    }
-    if let Some(value) = cuda_visible {
-        command.env("CUDA_VISIBLE_DEVICES", value);
-    }
-    if let Some(value) = rocr_visible {
-        command.env("ROCR_VISIBLE_DEVICES", value);
+    for (name, value) in masks {
+        if let Some(value) = value {
+            command.env(name, value);
+        } else {
+            command.env_remove(name);
+        }
     }
     if let Some(value) = hsa_override {
         command.env("HSA_OVERRIDE_GFX_VERSION", value);
     }
-    strip_hsa_override_for_therock(&mut command, &env_exports);
+    strip_hsa_override_for_therock(&mut command, runtime);
     if step.target_id == "aiter" {
         let aiter_jit_dir = PathBuf::from(&user_home)
             .join(".mlstack")
@@ -2435,9 +2493,13 @@ fn run_verification_command(
             .env("OMPI_MCA_opal_accelerator_rocm_enable", "0");
     }
 
-    let output = command
-        .output()
-        .with_context(|| format!("Failed to run verification for {}", step.label))?;
+    let output = if step.target_id == "onnx" {
+        crate::proc_util::run_command_timeout(
+            &mut command, "ONNX MIGraphX inference verification", std::time::Duration::from_secs(135),
+        ).context("ONNX MIGraphX inference verification exceeded its deadline or could not run")?
+    } else {
+        command.output().with_context(|| format!("Failed to run verification for {}", step.label))?
+    };
 
     let mut captured_output = Vec::new();
     const MAX_CAPTURED_OUTPUT_LINES: usize = 24;
@@ -2548,6 +2610,15 @@ struct NativeInstallerContext<'a> {
     vllm_version_min_age_days: u32,
     /// Exact manifest target for update-driven installs, when provided.
     target_version: Option<String>,
+    /// Exact interpreter validated/selected for this install invocation.
+    python_bin: &'a str,
+    rocm_runtime: &'a std::cell::OnceCell<ActiveRocmRuntime>,
+}
+
+impl NativeInstallerContext<'_> {
+    fn rocm_runtime(&self) -> &ActiveRocmRuntime {
+        self.rocm_runtime.get_or_init(|| resolve_active_rocm_runtime(self.user_home, self.env_exports))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2644,18 +2715,36 @@ fn is_up_to_date_output(output: &str) -> bool {
 ///
 /// Returns the inherited `PATH` unchanged when `/opt/rocm/bin` is absent (no
 /// system ROCm install to prefer).
+#[cfg(test)]
 fn safe_rocm_path(inherited: &str) -> String {
-    const ROCM_BINS: &[&str] = &["/opt/rocm/bin", "/opt/rocm/hip/bin"];
-    if !Path::new("/opt/rocm/bin").exists() {
-        return inherited.to_string();
+    let user_home = std::env::var("MLSTACK_USER_HOME")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_default();
+    let env_exports = HashMap::new();
+    let prefix = resolve_rocm_prefix(&user_home, &env_exports);
+    safe_rocm_path_for(inherited, &prefix)
+}
+
+fn safe_rocm_path_for_command(inherited: &str, prefix: &str, privileged: bool) -> Option<String> {
+    if privileged {
+        return None;
     }
-    let mut parts: Vec<&str> = ROCM_BINS.to_vec();
+    let bin = Path::new(prefix).join("bin");
+    if !bin.is_dir() || bin == Path::new("/usr/bin") || bin == Path::new("/bin") {
+        return Some(inherited.to_string());
+    }
+    let bins = [bin.to_string_lossy().to_string(), Path::new(prefix).join("hip/bin").to_string_lossy().to_string()];
+    let mut parts = bins.to_vec();
     for entry in inherited.split(':') {
-        if !entry.is_empty() && !ROCM_BINS.contains(&entry) {
-            parts.push(entry);
+        if !entry.is_empty() && !bins.iter().any(|b| b == entry) {
+            parts.push(entry.to_string());
         }
     }
-    parts.join(":")
+    Some(parts.join(":"))
+}
+
+fn safe_rocm_path_for(inherited: &str, prefix: &str) -> String {
+    safe_rocm_path_for_command(inherited, prefix, false).unwrap_or_else(|| inherited.to_string())
 }
 
 ///
@@ -2743,9 +2832,13 @@ fn execute_native_command(
     let already_sudo = program == "sudo";
     let mut command = if let Some(_pw) = sudo_pw {
         if already_sudo {
-            // Command already has sudo — just inject password via stdin
+            // The password is written to stdin below, so sudo must be told to
+            // read credentials from stdin (sudo's default is the controlling
+            // terminal). Prepend only sudo's options: preserve any existing
+            // sudo flags such as -E/-u/--preserve-env rather than ending option
+            // parsing with an injected `--`.
             let mut c = Command::new(&program);
-            c.args(&args);
+            c.args(already_sudo_password_args(&args));
             c
         } else {
             let mut c = Command::new("sudo");
@@ -2764,23 +2857,32 @@ fn execute_native_command(
         c
     };
 
-    // Inject environment variables (VAL-INSTALL-034)
+    // Inject environment variables (VAL-INSTALL-034). Do not override sudo's
+    // secure PATH with a user-provided command environment.
+    let privileged = sudo_pw.is_some() || already_sudo;
     for (key, value) in &envs {
+        if privileged && key == "PATH" {
+            continue;
+        }
         command.env(key, value);
     }
 
-    // Guarantee the real ROCm CLI tools precede any pip-installed shims on PATH.
-    // `rocm-sdk-core` (pip) drops shims for rocminfo/hipcc/hipconfig/rocm-smi
-    // into ~/.mlstack/global/bin; on this box its rocminfo shim exits 8
-    // (HSA_STATUS_ERROR_OUT_OF_RESOURCES) while /opt/rocm/bin/rocminfo works.
-    // Because ~/.mlstack/global/bin precedes /opt/rocm/bin on the inherited
-    // PATH, tools that resolve rocminfo via PATH — notably aiter's
-    // chip_info._detect_native at JIT time — hit the broken shim and crash.
-    // Prepend /opt/rocm/bin(+hip/bin) once here so every native command is safe.
-    command.env(
-        "PATH",
-        safe_rocm_path(&std::env::var("PATH").unwrap_or_default()),
-    );
+    // Common command env already carries the cached verified prefix. Bare
+    // package/system commands do not need to re-run hipcc or inherit SDK tools.
+    if !privileged {
+        if let Some((_, prefix)) = envs.iter().rev().find(|(key, _)| key == "ROCM_PATH") {
+            let inherited = envs.iter().rev().find(|(key, _)| key == "PATH")
+                .map(|(_, value)| value.clone())
+                .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+            command.env("PATH", safe_rocm_path_for(&inherited, prefix));
+        }
+    }
+
+    if let Some((_, version)) = envs.iter().rev().find(|(key, _)| key == "ROCM_VERSION") {
+        if crate::bootstrap::env_setup::rocm_version_is_therock(version) {
+            command.env_remove("HSA_OVERRIDE_GFX_VERSION");
+        }
+    }
 
     // Set working directory if specified (e.g., for pip install -e .)
     if let Some(ref dir) = working_dir {
@@ -2994,6 +3096,14 @@ fn execute_native_command(
     Ok(())
 }
 
+/// Args to add after `sudo` when a pre-prefixed native command must consume the
+/// installer-provided password from stdin. Existing sudo options remain intact.
+fn already_sudo_password_args(args: &[String]) -> Vec<String> {
+    let mut out = vec!["-S".into(), "-p".into(), "".into()];
+    out.extend_from_slice(args);
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Helper: build base env vars shared by all native installers
 // ---------------------------------------------------------------------------
@@ -3022,21 +3132,23 @@ fn build_common_env(ctx: &NativeInstallerContext) -> Vec<(String, String)> {
     ));
     env.push(("INSTALL_METHOD".into(), ctx.install_method.to_string()));
     env.push(("RUSTY_STACK".into(), "true".into()));
+    env.push(("MLSTACK_PYTHON_BIN".into(), ctx.python_bin.to_string()));
+    env.push(("UV_PYTHON".into(), ctx.python_bin.to_string()));
 
-    // ROCm / GPU environment from .mlstack_env exports
+    // Desired channel controls future installation. Runtime version/path describe
+    // the SDK actually selected for this child; never advertise the desired
+    // version when resolution fell back to a different native installation.
+    let runtime = ctx.rocm_runtime();
+    // Empty explicitly shadows an inherited selector when no runtime has yet
+    // been installed; the desired selector remains available via channel.
+    env.push(("ROCM_VERSION".into(), runtime.actual_version.clone().unwrap_or_default()));
+    env.push(("ROCM_CHANNEL".into(), runtime.desired_channel.clone()));
     for key in &[
-        "ROCM_VERSION",
-        "ROCM_CHANNEL",
         "GPU_ARCH",
         "GPU_ARCHS",
         "PYTORCH_ROCM_ARCH",
-        "HIP_VISIBLE_DEVICES",
-        "CUDA_VISIBLE_DEVICES",
-        "ROCR_VISIBLE_DEVICES",
         "PYTORCH_ROCM_DEVICE",
         "HSA_OVERRIDE_GFX_VERSION",
-        "MLSTACK_PYTHON_BIN",
-        "UV_PYTHON",
     ] {
         if let Some(value) = ctx.env_exports.get(*key) {
             let trimmed = value.trim();
@@ -3046,22 +3158,263 @@ fn build_common_env(ctx: &NativeInstallerContext) -> Vec<(String, String)> {
         }
     }
 
-    // ROCm paths (always set)
-    env.push(("ROCM_HOME".into(), "/opt/rocm".into()));
-    env.push(("ROCM_PATH".into(), "/opt/rocm".into()));
-    env.push(("HIP_PATH".into(), "/opt/rocm".into()));
-    env.push(("HIP_ROOT_DIR".into(), "/opt/rocm".into()));
-    env.push(("ROCM_ROOT".into(), "/opt/rocm".into()));
-    env.push(("HIPCC_BIN_DIR".into(), "/opt/rocm/bin".into()));
+    for (key, value) in selected_gpu_visibility(ctx.env_exports) {
+        if let Some(value) = value {
+            env.push((key.to_string(), value));
+        }
+    }
 
-    // Python/pip settings
-    env.push(("PIP_BREAK_SYSTEM_PACKAGES".into(), "1".into()));
-    env.push(("PIP_ROOT_USER_ACTION".into(), "ignore".into()));
-    env.push(("UV_PIP_BREAK_SYSTEM_PACKAGES".into(), "1".into()));
-    env.push(("UV_SYSTEM_PYTHON".into(), "1".into()));
+    // One active prefix is passed to every native component. Prefer an
+    // installed channel-matched TheRock wheel SDK on Arch, then the generated
+    // canonical environment, then the host detector.
+    for key in ["ROCM_HOME", "ROCM_PATH", "HIP_PATH", "HIP_ROOT_DIR", "ROCM_ROOT"] {
+        env.push((key.into(), runtime.prefix.clone()));
+    }
+    env.push(("HIPCC_BIN_DIR".into(), format!("{}/bin", runtime.prefix)));
+
+    // Do not globally opt pip/uv out of PEP 668: managed installs target their
+    // explicit venv interpreter and must not mutate the host Python.
     env.push(("PYTHONUNBUFFERED".into(), "1".into()));
 
     env
+}
+
+/// Bind the actual toolchain to the process doing native source code work.
+fn native_rocm_build_env(ctx: &NativeInstallerContext, additions: &[(String, String)]) -> Result<Vec<(String, String)>> {
+    let runtime = ctx.rocm_runtime();
+    let compiler = Path::new(&runtime.prefix).join("bin/hipcc");
+    if runtime.actual_version.is_none() || !compiler.is_file() {
+        anyhow::bail!("A verified ROCm compiler is required at {} before building; install a complete ROCm SDK first", compiler.display());
+    }
+    let common = build_common_env(ctx);
+    let mut env = common;
+    for (key, value) in additions {
+        if !matches!(key.as_str(), "ROCM_VERSION" | "ROCM_HOME" | "ROCM_PATH" | "HIP_PATH" | "HIP_ROOT_DIR" | "ROCM_ROOT" | "HIPCC_BIN_DIR") {
+            env.retain(|(common_key, _)| common_key != key);
+            env.push((key.clone(), value.clone()));
+        }
+    }
+    let libs = build_verification_ld_library_path(ctx.user_home, &runtime.prefix);
+    env.push(("LD_LIBRARY_PATH".into(), libs));
+    env.push(("HIPCC".into(), compiler.to_string_lossy().into_owned()));
+    let cmake_prefix = std::env::var("CMAKE_PREFIX_PATH").unwrap_or_default();
+    env.push(("CMAKE_PREFIX_PATH".into(), if cmake_prefix.is_empty() { runtime.prefix.clone() }
+        else { format!("{}:{cmake_prefix}", runtime.prefix) }));
+    Ok(env)
+}
+
+/// One coherent view of desired ROCm policy and the runtime actually selected.
+/// `actual_version` is absent when no version has been proven for `prefix`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveRocmRuntime {
+    prefix: String,
+    actual_version: Option<String>,
+    desired_version: String,
+    desired_channel: String,
+    effective_channel: Option<String>,
+}
+
+impl ActiveRocmRuntime {
+    fn rocminfo(&self) -> Result<PathBuf> {
+        let executable = Path::new(&self.prefix).join("bin/rocminfo");
+        if !executable.is_file() {
+            anyhow::bail!("selected ROCm runtime has no rocminfo at {}", executable.display());
+        }
+        Ok(executable)
+    }
+}
+
+fn version_at_rocm_prefix(prefix: &Path) -> Option<String> {
+    [".info/version", "version"].iter()
+        .filter_map(|name| fs::read_to_string(prefix.join(name)).ok())
+        .find_map(|raw| {
+            let release = raw.trim();
+            let version = release.split_once('-').map_or(release, |(semver, _revision)| semver);
+            let fields = version.split('.').collect::<Vec<_>>();
+            (fields.len() == 3 && fields.iter().all(|part| part.parse::<u32>().is_ok()))
+                .then(|| version.to_string())
+        })
+}
+
+/// Resolve a verified wheel runtime first, then a native prefix paired with
+/// version metadata from that exact prefix. Desired selectors remain separate
+/// from actual runtime identity, so a fallback cannot masquerade as the target.
+fn effective_rocm_selector(
+    env_exports: &HashMap<String, String>,
+) -> (String, String) {
+    use crate::installers::components::rocm::RocmChannel;
+    // A non-empty process value is authoritative over the named env file.
+    // Channel selectors map to their concrete version; explicit version is
+    // accepted as a selector when no channel is supplied at that priority.
+    let process_channel = std::env::var("ROCM_CHANNEL").ok().filter(|v| !v.trim().is_empty());
+    let process_version = std::env::var("ROCM_VERSION").ok().filter(|v| !v.trim().is_empty());
+    let shared_channel = env_exports.get("ROCM_CHANNEL").cloned().filter(|v| !v.trim().is_empty());
+    let shared_version = env_exports.get("ROCM_VERSION").cloned().filter(|v| !v.trim().is_empty());
+    let (version, channel) = if let Some(value) = process_channel {
+        let selected = RocmChannel::parse(&value).unwrap_or(RocmChannel::Latest);
+        (selected.version().to_string(), selected.to_string())
+    } else if let Some(value) = process_version {
+        let selected = RocmChannel::for_version_to_channel(&value).unwrap_or(RocmChannel::Latest);
+        (value.trim().to_string(), selected.to_string())
+    } else if let Some(value) = shared_channel {
+        let selected = RocmChannel::parse(&value).unwrap_or(RocmChannel::Latest);
+        (selected.version().to_string(), selected.to_string())
+    } else if let Some(value) = shared_version {
+        let selected = RocmChannel::for_version_to_channel(&value).unwrap_or(RocmChannel::Latest);
+        (value.trim().to_string(), selected.to_string())
+    } else {
+        (RocmChannel::Latest.version().to_string(), RocmChannel::Latest.to_string())
+    };
+    (version, channel)
+}
+
+fn resolve_active_rocm_runtime(
+    user_home: &str,
+    env_exports: &HashMap<String, String>,
+) -> ActiveRocmRuntime {
+    resolve_active_rocm_runtime_for(user_home, env_exports, None)
+}
+
+fn resolve_active_rocm_runtime_for(
+    user_home: &str,
+    env_exports: &HashMap<String, String>,
+    channel: Option<crate::installers::components::rocm::RocmChannel>,
+) -> ActiveRocmRuntime {
+    use crate::installers::components::rocm::RocmChannel;
+    let (desired_version, desired_channel) = channel
+        .map(|exact| (exact.version().to_string(), exact.to_string()))
+        .unwrap_or_else(|| effective_rocm_selector(env_exports));
+    let wheel = crate::component_status::therock_sdk_functional(Path::new(user_home), &desired_version);
+    if let Some(sdk) = wheel {
+        return ActiveRocmRuntime {
+            prefix: sdk.prefix.to_string_lossy().into_owned(),
+            actual_version: Some(sdk.version.clone()),
+            effective_channel: RocmChannel::for_version_to_channel(&sdk.version).map(|c| c.to_string()),
+            desired_version,
+            desired_channel,
+        };
+    }
+
+    let home = Path::new(user_home);
+    let managed_sdk_root = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()).join(".mlstack/rocm");
+    let explicit_path = std::env::var("ROCM_PATH").ok().filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("ROCM_HOME").ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| env_exports.get("ROCM_PATH").cloned().filter(|v| !v.trim().is_empty()))
+        .or_else(|| env_exports.get("ROCM_HOME").cloned().filter(|v| !v.trim().is_empty()))
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .and_then(|path| fs::canonicalize(path).ok())
+        .filter(|path| path.is_dir() && !path.starts_with(&managed_sdk_root));
+    if let Some(path) = explicit_path {
+        let version = version_at_rocm_prefix(&path);
+        let effective_channel = version
+            .as_deref()
+            .and_then(RocmChannel::for_version_to_channel)
+            .map(|c| c.to_string());
+        return ActiveRocmRuntime {
+            prefix: path.to_string_lossy().into_owned(),
+            actual_version: version,
+            desired_version,
+            desired_channel,
+            effective_channel,
+        };
+    }
+
+    // Do not take version from an unrelated rocminfo/rocm-smi on PATH:
+    // their reported versions need not refer to this selected installation.
+    #[cfg(unix)]
+    if let Some(path) = crate::platform::linux::detect_rocm_path() {
+        let path = fs::canonicalize(&path).unwrap_or(path);
+        if path.starts_with(&managed_sdk_root) {
+            return ActiveRocmRuntime {
+                prefix: "/opt/rocm".to_string(), actual_version: None,
+                desired_version, desired_channel, effective_channel: None,
+            };
+        }
+        let version = version_at_rocm_prefix(&path);
+        let effective_channel = version
+            .as_deref()
+            .and_then(RocmChannel::for_version_to_channel)
+            .map(|c| c.to_string());
+        return ActiveRocmRuntime {
+            prefix: path.to_string_lossy().into_owned(),
+            actual_version: version,
+            desired_version,
+            desired_channel,
+            effective_channel,
+        };
+    }
+
+    ActiveRocmRuntime {
+        prefix: "/opt/rocm".to_string(), actual_version: None,
+        desired_version, desired_channel, effective_channel: None,
+    }
+}
+
+pub(crate) fn active_rocm_settings_for(user_home: &str) -> (String, String, String) {
+    let exports = load_mlstack_env_exports(user_home);
+    let active = resolve_active_rocm_runtime(user_home, &exports);
+    (active.prefix, active.actual_version.unwrap_or_default(), active.desired_channel)
+}
+
+pub(crate) fn active_rocm_installed_for(user_home: &str) -> bool {
+    let exports = load_mlstack_env_exports(user_home);
+    let runtime = resolve_active_rocm_runtime(user_home, &exports);
+    if runtime.actual_version.is_none() {
+        return false;
+    }
+    // Verified TheRock compiler health suffices for installed inventory;
+    // the explicit Verify action actually runs the selected rocminfo.
+    let home = Path::new(user_home);
+    let root = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()).join(".mlstack/rocm");
+    if fs::canonicalize(&runtime.prefix).is_ok_and(|prefix| prefix.starts_with(root)) {
+        return true;
+    }
+    let Ok(program) = runtime.rocminfo() else { return false };
+    let mut command = Command::new(program);
+    command.env("ROCM_PATH", &runtime.prefix).env("HIP_PATH", &runtime.prefix)
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    crate::proc_util::run_command_timeout(&mut command, "probe native rocminfo", std::time::Duration::from_secs(3))
+        .is_some_and(|output| output.status.success())
+}
+
+/// Resolve the active ROCm SDK path for compatibility call sites.
+pub(crate) fn resolve_rocm_prefix(user_home: &str, env_exports: &HashMap<String, String>) -> String {
+    resolve_active_rocm_runtime(user_home, env_exports).prefix
+}
+
+/// Keep machine/project settings from changing the destination of either uv
+/// step. The explicit target is an unpublished venv; there is no reason to
+/// allow fallback to ambient/system interpreters or target/prefix installs.
+fn therock_uv_command(args: Vec<String>) -> NativeCommand {
+    let mut isolated = Vec::new();
+    for key in [
+        "VIRTUAL_ENV", "CONDA_PREFIX", "UV_PYTHON", "UV_SYSTEM_PYTHON", "UV_TARGET",
+        "UV_PREFIX", "UV_BREAK_SYSTEM_PACKAGES", "UV_VENV_CLEAR", "UV_VENV_ALLOW_EXISTING",
+        "UV_VENV_SEED", "UV_CONFIG_FILE", "UV_WORKING_DIR", "UV_PROJECT",
+        // AMD's repository is the sole source (including build requirements).
+        "UV_DEFAULT_INDEX", "UV_INDEX", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL",
+        "UV_INDEX_STRATEGY", "UV_FIND_LINKS", "UV_NO_INDEX", "UV_INSECURE_HOST",
+    ] {
+        isolated.extend(["-u".to_string(), key.to_string()]);
+    }
+    isolated.extend(["uv".to_string(), "--no-config".to_string()]);
+    isolated.extend(args);
+    NativeCommand::Shell {
+        program: "/usr/bin/env".into(),
+        args: isolated,
+        env: Vec::new(),
+        working_dir: None,
+    }
+}
+
+fn requires_native_therock_gpu_arch(
+    channel: crate::installers::components::rocm::RocmChannel,
+    is_arch: bool,
+) -> bool {
+    channel.is_therock()
+        && !is_arch
+        && channel != crate::installers::components::rocm::RocmChannel::Preview
 }
 
 // ---------------------------------------------------------------------------
@@ -3209,15 +3562,25 @@ fn bridge_fastvideo_comfy_custom_nodes(
         "fastvideo_nodes",
     ) {
         Ok(LinkOutcome::AlreadyLinked) => {}
-        Ok(outcome) => {
+        Ok(LinkOutcome::UnsupportedPlatform) => {
+            let _ = sender.send(InstallerEvent::Log(
+                "[bridge] Custom-node linking is not supported on this platform; configure it manually"
+                    .into(),
+                false,
+            ));
+        }
+        Ok(LinkOutcome::OccupiedByRealDir) => {
+            let _ = sender.send(InstallerEvent::Log(
+                "[bridge] Existing FastVideo custom-node directory preserved; automatic linking was skipped"
+                    .into(),
+                false,
+            ));
+        }
+        Ok(outcome @ (LinkOutcome::Created | LinkOutcome::Refreshed)) => {
+            let verb = if outcome == LinkOutcome::Created { "linked" } else { "re-pointed" };
             let _ = sender.send(InstallerEvent::Log(
                 format!(
-                    "[bridge] ComfyUI ↔ FastVideo custom nodes {}: {} -> {} (via {})",
-                    match outcome {
-                        LinkOutcome::Created => "linked",
-                        LinkOutcome::Refreshed => "re-pointed",
-                        _ => "updated",
-                    },
+                    "[bridge] ComfyUI ↔ FastVideo custom nodes {verb}: {} -> {} (via {})",
                     comfy_root.display(),
                     node_src,
                     interpreter
@@ -3337,10 +3700,10 @@ fn reconciles_managed_python_packages(component: &Component) -> bool {
 ///
 /// The managed registry is provisioned once during the pytorch arm and then
 /// assumed stable, but several components legitimately pip-install overlapping
-/// toolchain packages unpinned. This reconciliation runs read-only first; only
-/// on drift does it reinstall the exact owned set (`--no-deps`, resolver-free).
-fn reconcile_managed_python_packages(component: &Component, sender: &Sender<InstallerEvent>) {
-    let python_bin = resolve_python_bin();
+/// toolchain packages unpinned. On drift, this reconciliation performs a staged
+/// install and fails closed on conflicting preexisting distributions.
+fn reconcile_managed_python_packages(component: &Component, python_bin: &str, sender: &Sender<InstallerEvent>) {
+    let python_bin = python_bin.to_string();
     let verify = crate::installers::common::managed_python_verify_command(python_bin.clone());
     let verify_status = std::process::Command::new(&verify.program)
         .args(&verify.args)
@@ -3355,7 +3718,7 @@ fn reconcile_managed_python_packages(component: &Component, sender: &Sender<Inst
 
     let _ = sender.send(InstallerEvent::Log(
         "[managed-deps] Centrally owned Python packages drifted; \
-         reasserting Rusty-owned pins (--no-deps, resolver-free)"
+         staging and reconciling Rusty-owned pins without replacing existing distributions"
             .to_string(),
         false,
     ));
@@ -3857,174 +4220,143 @@ fn is_force_reinstall() -> bool {
         .unwrap_or(false)
 }
 
-/// Does the importable `triton` already satisfy the requested `target` version?
-///
-/// The triton dispatch arm skips the heavy from-source build when triton is
-/// already importable (PyTorch bundles `triton-rocm`). But an explicit
-/// `rusty-stack update triton` with a concrete target (e.g. `3.7.0`) must not
-/// be short-circuited by a bare import success if the installed triton is
-/// OLDER than the target — otherwise the post-install honesty guard marks the
-/// update failed because the version didn't advance.
-///
-/// Returns `true` (safe to skip) when:
-///   - `target` is `None`/empty/`latest` (no concrete version to satisfy), OR
-///   - force-reinstall is requested (the caller decides; this returns false so
-///     the build path runs), OR
-///   - the installed triton version is current-or-newer than `target`.
-fn triton_installed_satisfies_target(python_bin: &str, target: Option<&str>) -> bool {
-    let target = match target {
-        Some(t) => t.trim(),
-        None => return true, // no concrete target → bare import success is enough
-    };
-    // Opaque targets ("latest", "installed") → no concrete version to satisfy.
-    if target.is_empty() || target == "latest" || target == "installed" {
-        return true;
+/// Inspect Triton and its reverse requirements without changing the selected
+/// venv. The same guard validates the actual wheel immediately before pip.
+fn inspect_triton_install(python_bin: &str, args: &[&str]) -> Result<String> {
+    inspect_triton_with_env(python_bin, args, &[])
+}
+
+fn inspect_triton_with_env(python_bin: &str, args: &[&str], env: &[(String, String)]) -> Result<String> {
+    let mut probe = Command::new(python_bin);
+    probe.args(["-I", "-B", "-c", include_str!("installers/components/triton_guard.py")])
+        .args(args).envs(env.iter().map(|(key, value)| (key, value)))
+        .stdout(Stdio::piped()).stderr(Stdio::piped());
+    if env.iter().any(|(key, version)| key == "ROCM_VERSION"
+        && crate::bootstrap::env_setup::rocm_version_is_therock(version)) {
+        probe.env_remove("HSA_OVERRIDE_GFX_VERSION");
     }
-    // Force-reinstall overrides the skip in the caller; signal "do not skip".
-    if is_force_reinstall() {
-        return false;
+    let output = crate::proc_util::run_command_timeout(
+        &mut probe, "validate selected Triton provider or staged wheel", Duration::from_secs(30),
+    ).context("Triton validation did not complete; no packages were changed")?;
+    if !output.status.success() {
+        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
     }
-    // Query the installed triton version and compare against the target.
-    let installed = std::process::Command::new(python_bin)
-        .arg("-c")
-        .arg(
-            "try:\n    import triton, importlib.metadata as im\n    \
-             print(getattr(triton, '__version__', None) or im.version('triton') \
-             or im.version('triton-rocm') or im.version('pytorch-triton'))\n\
-             except Exception:\n    pass",
-        )
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                String::from_utf8(o.stdout).ok()
-            } else {
-                None
-            }
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    match installed {
-        Some(ver) => version_satisfies(&ver, target),
-        None => false, // can't determine → don't risk skipping a real update
+    Ok(std::str::from_utf8(&output.stdout)?.trim().to_string())
+}
+
+/// Build an uninstall command bound to the exact interpreter selected for this install.
+///
+/// Do not use a bare `uv`, `pip`, or `pip3`: those can resolve to a different
+/// Python environment than the one validated in `InstallContext` (or the active
+/// shell environment). `-I` prevents Python environment variables/user-site
+/// configuration from redirecting module resolution; the explicit interpreter
+/// remains the authority for the target environment.
+fn build_pip_uninstall(python_bin: &str, packages: &[&str]) -> NativeCommand {
+    let mut args = vec![
+        "-I".to_string(),
+        "-m".to_string(),
+        "pip".to_string(),
+        "--isolated".to_string(),
+        "uninstall".to_string(),
+        "-y".to_string(),
+    ];
+    for pkg in packages {
+        args.push(pkg.to_string());
+    }
+    NativeCommand::Pip {
+        program: python_bin.to_string(),
+        args,
     }
 }
 
-/// Is `installed` current-or-newer than `target` (loose semver-ish compare)?
-///
-/// Truncates at the first non-numeric segment (PEP 440 dev/local builds like
-/// `3.7.0.dev40+g6c48c5fa0` still compare as `3.7.0`) and compares
-/// major.minor.patch numerically. Returns `true` when installed >= target.
-fn version_satisfies(installed: &str, target: &str) -> bool {
-    fn parts(v: &str) -> Vec<u64> {
-        v.split('-')
-            .next()
-            .unwrap_or("")
-            .split('.')
-            .filter_map(|s| s.parse::<u64>().ok())
-            .collect()
-    }
-    let a = parts(installed.trim());
-    let b = parts(target.trim());
-    if a.is_empty() || b.is_empty() {
-        // Can't parse → be conservative, treat as NOT satisfying (don't skip).
-        return false;
-    }
-    for (ai, bi) in a.iter().zip(b.iter()) {
-        match ai.cmp(bi) {
-            std::cmp::Ordering::Greater => return true,
-            std::cmp::Ordering::Less => return false,
-            std::cmp::Ordering::Equal => continue,
-        }
-    }
-    // All compared equal so far. installed >= target if installed has at least
-    // as many components (e.g. 3.7.0 >= 3.7), else treat equal-length as equal.
-    a.len() >= b.len()
-}
-
-/// Build a pip uninstall command that works with both `uv` and `pip3`.
-///
-/// `uv` requires `uv pip uninstall` (not `uv uninstall` which doesn't exist).
-/// Note: `uv pip uninstall` does NOT accept `-y` — it's non-interactive by default.
-fn build_pip_uninstall(packages: &[&str]) -> NativeCommand {
-    let use_uv = crate::installers::common::utils::command_exists("uv");
-    if use_uv {
-        let mut args = vec!["pip".to_string(), "uninstall".to_string()];
-        for pkg in packages {
-            args.push(pkg.to_string());
-        }
-        NativeCommand::Pip {
-            program: "uv".to_string(),
-            args,
-        }
-    } else {
-        let mut args = vec!["uninstall".to_string(), "-y".to_string()];
-        for pkg in packages {
-            args.push(pkg.to_string());
-        }
-        NativeCommand::Pip {
-            program: "pip3".to_string(),
-            args,
-        }
-    }
-}
-
-/// Thoroughly purge a Python package and all its related packages.
-///
-/// This is the nuclear option for force-reinstall: removes the main package,
-/// its known aliases, related dist-info directories, and common build artifacts.
-/// Each uninstall is non-fatal (logged but doesn't fail the install).
+/// Thoroughly purge selected packages from the exact Python environment used by
+/// this install. The uninstall is non-fatal (logged but doesn't fail the install).
 fn purge_component_packages(
+    python_bin: &str,
     packages: &[&str],
     sender: &Sender<InstallerEvent>,
     component_name: &str,
 ) {
     let _ = sender.send(InstallerEvent::Log(
         format!(
-            "[native] {} — purging packages: {}",
+            "[native] {} — purging packages from {}: {}",
             component_name,
+            python_bin,
             packages.join(", ")
         ),
         false,
     ));
 
-    // Run the uninstall command (non-fatal)
-    let uninstall_cmd = build_pip_uninstall(packages);
+    // Run the uninstall command (non-fatal), scoped to the already-selected interpreter.
+    let uninstall_cmd = build_pip_uninstall(python_bin, packages);
     let _ = execute_native_command(&uninstall_cmd, None, sender, component_name);
 }
 
-/// Purge PyTorch and all related packages.
-fn purge_pytorch(sender: &Sender<InstallerEvent>, component_name: &str) {
-    purge_component_packages(
-        &[
-            "torch",
-            "torchvision",
-            "torchaudio",
-            "pytorch-triton-rocm",
-            "pytorch-triton",
-        ],
-        sender,
-        component_name,
-    );
-}
+/// Freeze the selected venv's unrelated distributions before pip resolves
+/// PyTorch. Only the explicitly owned trio may change during its install.
+/// The auxiliary phase freezes the trio too, avoiding a PyPI Torch fallback.
+fn pytorch_dependency_constraints(
+    python_bin: &str,
+    replace_trio: bool,
+    amd_rocm: Option<&str>,
+) -> Result<tempfile::NamedTempFile> {
+    const SNAPSHOT: &str = r#"
+import importlib.metadata as md
+import json
+import re
+import sys
+from pip._vendor.packaging.utils import canonicalize_name
+from pip._vendor.packaging.version import Version
 
-/// Purge Triton and related packages.
-fn purge_triton(sender: &Sender<InstallerEvent>, component_name: &str) {
-    purge_component_packages(
-        &["triton", "triton-rocm", "pytorch-triton-rocm"],
-        sender,
-        component_name,
-    );
-}
-
-/// Purge AITER and related packages.
-fn purge_aiter(sender: &Sender<InstallerEvent>, component_name: &str) {
-    purge_component_packages(&["aiter", "amd-aiter"], sender, component_name);
+existing = {}
+for dist in md.distributions():
+    raw_name = dist.metadata["Name"]
+    # pip 23/24 does not provide the newer canonicalize_name(validate=) API.
+    if not isinstance(raw_name, str) or re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", raw_name) is None:
+        raise SystemExit(f"Invalid distribution name {raw_name!r}; refusing PyTorch resolution")
+    name = canonicalize_name(raw_name)
+    if name in existing:
+        raise SystemExit(f"Duplicate installed metadata for {name}; refusing PyTorch resolution")
+    existing[name] = str(Version(dist.version))
+for pin in sys.argv[1:]:
+    name, expected = pin.split("==", 1)
+    if existing.get(name) != expected:
+        raise SystemExit(f"PyTorch requires managed pin {pin}; found {existing.get(name, 'missing')}; refusing to clobber")
+print(json.dumps(existing))
+"#;
+    let mut command = Command::new(python_bin);
+    command.args(["-I", "-B", "-c", SNAPSHOT])
+        .args(crate::installers::common::MANAGED_PYTHON_PACKAGES
+            .map(|(name, version)| format!("{name}=={version}")))
+        .stdout(Stdio::piped()).stderr(Stdio::piped());
+    let output = crate::proc_util::run_command_timeout(
+        &mut command, "snapshot PyTorch resolver constraints", Duration::from_secs(15),
+    ).context("Could not snapshot selected Python environment before PyTorch resolution")?;
+    if !output.status.success() {
+        bail!("Could not constrain PyTorch dependencies: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    let installed: std::collections::BTreeMap<String, String> = serde_json::from_slice(&output.stdout)
+        .context("Invalid selected Python package inventory")?;
+    let mut file = tempfile::NamedTempFile::new().context("Create PyTorch resolver constraints")?;
+    for (name, version) in installed {
+        if replace_trio && matches!(name.as_str(), "torch" | "torchvision" | "torchaudio") {
+            continue;
+        }
+        // === disallows even a different local build of the same public version.
+        writeln!(file, "{name}==={version}").context("Write PyTorch resolver constraint")?;
+    }
+    if let Some(rocm) = amd_rocm {
+        // TheRock's bare rocm package is a vendor selector sdist. Permit only
+        // the exact release chosen from the actual runtime, never another ABI.
+        writeln!(file, "rocm==={rocm}").context("Write exact AMD ROCm selector constraint")?;
+    }
+    Ok(file)
 }
 
 /// Purge Flash Attention and related packages.
-fn purge_flash_attn(sender: &Sender<InstallerEvent>, component_name: &str) {
+fn purge_flash_attn(python_bin: &str, sender: &Sender<InstallerEvent>, component_name: &str) {
     purge_component_packages(
+        python_bin,
         &["flash-attn", "flash_attn", "flash_attention_amd"],
         sender,
         component_name,
@@ -4032,8 +4364,8 @@ fn purge_flash_attn(sender: &Sender<InstallerEvent>, component_name: &str) {
 }
 
 /// Purge vLLM and related packages.
-fn purge_vllm(sender: &Sender<InstallerEvent>, component_name: &str) {
-    purge_component_packages(&["vllm"], sender, component_name);
+fn purge_vllm(python_bin: &str, sender: &Sender<InstallerEvent>, component_name: &str) {
+    purge_component_packages(python_bin, &["vllm"], sender, component_name);
 }
 
 /// ROCm channel for this installation run, in update parity with the planner.
@@ -4124,6 +4456,10 @@ fn unseal_core_requested() -> bool {
         .unwrap_or(false)
 }
 
+fn is_shared_environment_action(component_id: &str) -> bool {
+    matches!(component_id, "permanent-env" | "basic-env" | "enhanced-env")
+}
+
 /// Sealed-core no-override gate (Tenet 2). Called before each component install.
 ///
 /// Returns:
@@ -4132,9 +4468,17 @@ fn unseal_core_requested() -> bool {
 ///   REUSE it (skip reinstall) instead of overriding.
 /// - `Err`       — blocked: a force-reinstall targeted a sealed core without
 ///   `MLSTACK_UNSEAL_CORE=1` (refuse to clobber an installed core component).
-fn registry_gate(component: &Component, sender: &Sender<InstallerEvent>) -> Result<bool> {
+fn registry_gate(component: &Component, ctx: &NativeInstallerContext) -> Result<bool> {
+    if component.id == "aiter" {
+        // A stale seal alone cannot prove a working incumbent. This native
+        // path independently proves exact owned reuse and refuses replacement.
+        return Ok(true);
+    }
+    let sender = ctx.sender;
     let registry = crate::core::registry::InstalledComponentRegistry::load();
-    if !registry.is_sealed(&component.id) {
+    let runtime = (component.id == "rocm").then(|| ctx.rocm_runtime());
+    let target = registry_location_for(&component.id, ctx.user_home, Some(ctx.python_bin), runtime);
+    if !registry.is_sealed_at(&component.id, target.as_deref()) {
         return Ok(true);
     }
     if is_force_reinstall() && !unseal_core_requested() {
@@ -4179,12 +4523,24 @@ fn registry_gate(component: &Component, sender: &Sender<InstallerEvent>) -> Resu
 /// `user_home` is the caller's already-resolved home, so the venv helper's
 /// `FREETOKEN_VENV_PYTHON` override still wins and nothing here re-derives paths
 /// (the FreeToken module is the single source for those three paths).
-fn registry_location_for(component_id: &str, user_home: &str) -> Option<String> {
+fn registry_location_for(
+    component_id: &str,
+    user_home: &str,
+    python: Option<&str>,
+    runtime: Option<&ActiveRocmRuntime>,
+) -> Option<String> {
+    if component_id == "rocm" {
+        return runtime.filter(|r| r.actual_version.is_some()).map(|r| r.prefix.clone());
+    }
     if component_id == "freetoken" {
         return crate::installers::components::freetoken::freetoken_active_generation(
             Path::new(user_home),
         )
         .map(|(venv, _)| venv.to_string_lossy().into_owned());
+    }
+    if let Some(python) = python {
+        return Some(crate::platform::environment::managed_venv_dir_for_python(Path::new(python))
+            .map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|| python.to_string()));
     }
     install_target_location()
 }
@@ -4194,25 +4550,77 @@ fn registry_location_for(component_id: &str, user_home: &str) -> Option<String> 
 /// installs reuse them and never override. Populates source/location/pip-package
 /// metadata so the registry is the real single-source-of-truth (consulted by
 /// dep-reuse and uninstall), not a hollow id+seal stub.
-fn registry_record(component: &Component, user_home: &str) {
+fn registry_record(
+    component: &Component,
+    user_home: &str,
+    python: &str,
+    runtime: Option<&ActiveRocmRuntime>,
+    onnx: Option<&crate::installers::components::onnxruntime::OnnxWheelIdentity>,
+) {
     use crate::core::registry::{InstalledComponent, InstalledComponentRegistry};
     let mut registry = InstalledComponentRegistry::load();
+    let location = registry_location_for(&component.id, user_home, Some(python), runtime);
+    let (version, pip_packages, source_index) = if matches!(component.id.as_str(), "onnx" | "onnxruntime") {
+        let Some(identity) = onnx else { return };
+        if !identity.newly_installed {
+            // Usage does not give Rusty destructive ownership of an existing
+            // distribution. Only keep an exact authenticated prior receipt.
+            if let Some(prior) = registry.get_at(&component.id, location.as_deref()) {
+                if onnx_receipt_matches(prior, identity) {
+                    return;
+                }
+            }
+            if registry.remove_at(&component.id, location.as_deref()) {
+                if let Err(err) = registry.save() {
+                    eprintln!("[WARN] Failed to clear stale ONNX Runtime ownership: {err}");
+                }
+            }
+            return;
+        }
+        let Some(source) = identity.provenance.clone() else {
+            eprintln!("[WARN] Not recording ONNX Runtime without ownership provenance");
+            return;
+        };
+        (Some(identity.version.clone()), vec![identity.distribution.clone()], Some(source))
+    } else if component.id == "aiter" {
+        use crate::installers::components::aiter::{aiter_wheel_ownership, AiterWheelIdentity};
+        let identity = aiter_wheel_ownership(Path::new(python), None)
+            .and_then(|proof| Ok(serde_json::from_str::<AiterWheelIdentity>(&proof)?));
+        let Ok(identity) = identity else {
+            eprintln!("[WARN] Not recording AITER without matching function-tested wheel provenance");
+            return;
+        };
+        (Some(identity.version), vec!["amd-aiter".into()], Some(identity.provenance))
+    } else {
+        (
+            runtime.and_then(|r| r.actual_version.clone()),
+            component_pip_packages(&component.id),
+            runtime.map(|r| r.prefix.clone()).or_else(|| component_source_index(&component.id)),
+        )
+    };
     let record = InstalledComponent {
         id: component.id.clone(),
-        version: component_version(&component.id),
-        source_index: component_source_index(&component.id),
-        location: registry_location_for(&component.id, user_home),
+        version,
+        source_index,
+        location,
         sealed: crate::core::registry::should_seal_component(&component.id),
         installed_at: Some(chrono::Utc::now().to_rfc3339()),
-        pip_packages: component_pip_packages(&component.id),
+        pip_packages,
     };
     registry.mark_installed(record);
     if let Err(e) = registry.save() {
-        // Tenet 2: a failed save means the component is NOT recorded, so a
-        // later install could override a sealed core. Surface it loudly rather
-        // than silently dropping the result.
         eprintln!("[WARN] Failed to save installed component registry: {e}");
     }
+}
+
+fn onnx_receipt_matches(
+    prior: &crate::core::registry::InstalledComponent,
+    identity: &crate::installers::components::onnxruntime::OnnxWheelIdentity,
+) -> bool {
+    identity.provenance.is_some()
+        && prior.source_index == identity.provenance
+        && prior.version.as_deref() == Some(identity.version.as_str())
+        && prior.pip_packages.as_slice() == [identity.distribution.as_str()]
 }
 
 /// The pip package names a component owns (for registry dep-tracking +
@@ -4229,12 +4637,10 @@ fn component_pip_packages(id: &str) -> Vec<String> {
         "flash-attn" | "flash-attn-triton" | "flash-attn-ck" | "flash_attention" => {
             vec!["flash-attn", "flash_attn"]
         }
-        "aiter" => vec!["aiter"],
-        "onnx" | "onnxruntime" => vec!["onnxruntime", "onnxruntime-rocm"],
         "migraphx" => vec!["migraphx"],
         "mpi4py" => vec!["mpi4py"],
         "wandb" => vec!["wandb"],
-        "fastvideo" => vec!["fastvideo"],
+        "fastvideo" => vec!["fastvideo", "fastvideo-kernel"],
         // FreeToken owns the `freetoken` package inside its dedicated venv
         // (~/.mlstack/venvs/freetoken), not the shared global env.
         "freetoken" => vec!["freetoken"],
@@ -4250,23 +4656,29 @@ fn component_pip_packages(id: &str) -> Vec<String> {
 /// truth for "where the single source lives" (Tenet 2).
 fn install_target_location() -> Option<String> {
     if let Ok(name) = std::env::var("MLSTACK_ENV_NAME") {
-        let name = name.trim();
-        if !name.is_empty() {
-            return Some(
-                crate::platform::environment::mlstack_env_dir(name)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+        let name = crate::platform::environment::validated_named_env_name(&name)?;
+        let (dir, _) = crate::platform::environment::managed_named_env_python(name)?;
+        return Some(dir.to_string_lossy().into_owned());
+    }
+    for key in ["MLSTACK_PYTHON_BIN", "UV_PYTHON"] {
+        if let Ok(value) = std::env::var(key) {
+            let value = value.trim();
+            if !value.is_empty() {
+                let python = Path::new(value);
+                return Some(
+                    crate::platform::environment::managed_venv_dir_for_python(python)
+                        .unwrap_or_else(|| python.to_path_buf())
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
         }
     }
-    let global = crate::platform::environment::mlstack_global_dir();
-    if global.exists() {
+    let global_python = crate::platform::environment::mlstack_global_python();
+    if let Some(global) = crate::platform::environment::managed_venv_dir_for_python(&global_python) {
         return Some(global.to_string_lossy().into_owned());
     }
-    std::env::var("MLSTACK_PYTHON_BIN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    Some(resolve_python_bin())
 }
 
 /// The wheel index / source a component was installed from, where statically
@@ -4278,24 +4690,6 @@ fn component_source_index(id: &str) -> Option<String> {
     match id {
         "pytorch" => Some("https://download.pytorch.org/whl/rocm".to_string()),
         "triton" => Some("triton-rocm (bundled with PyTorch)".to_string()),
-        "rocm" => Some("/opt/rocm".to_string()),
-        _ => None,
-    }
-}
-
-/// Best-effort installed version, where cheaply detectable. ROCm version from
-/// `/opt/rocm/.info/version`; `None` otherwise (version is not load-bearing for
-/// the seal/no-override gate — pip_packages/location/source_index are).
-fn component_version(id: &str) -> Option<String> {
-    match id {
-        "rocm" => {
-            let v = detect_rocm_version();
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        }
         _ => None,
     }
 }
@@ -4430,6 +4824,14 @@ fn ensure_user_in_groups(
         let envs = vec![("SUDO_ASKPASS".to_string(), ap.path().to_string())];
         let cmd = NativeCommand::from_shell_cmd("sudo", &args, &envs);
         execute_native_command(&cmd, None, sender, component_name).is_ok()
+    } else if sudo_pw == Some("") || !needs_sudo() {
+        let args = ["usermod", "-aG", csv.as_str(), user.as_str()].map(str::to_string);
+        if needs_sudo() {
+            let sudo_args = std::iter::once("-n".to_string()).chain(args).collect::<Vec<_>>();
+            execute_native_command(&NativeCommand::from_shell_cmd("sudo", &sudo_args, &[]), None, sender, component_name).is_ok()
+        } else {
+            execute_native_command(&NativeCommand::from_shell_cmd("usermod", &args[1..], &[]), None, sender, component_name).is_ok()
+        }
     } else {
         let _ = sender.send(InstallerEvent::Log(
             format!(
@@ -4452,27 +4854,32 @@ fn ensure_user_in_groups(
     }
 }
 
+fn ensure_rocm_device_access() -> Result<()> {
+    if ["/dev/kfd", "/dev/dxg"].iter().any(|path| {
+        std::fs::OpenOptions::new().read(true).write(true).open(path).is_ok()
+    }) {
+        return Ok(());
+    }
+    anyhow::bail!("Cannot access AMD GPU compute devices in this login (/dev/kfd or /dev/dxg). Check the AMD driver and render/video access; log out and back in after group changes, then retry. The SDK was not changed.")
+}
+
 /// Probe and repair RCCL without installing external dependencies.
 fn run_rccl_remediation(ctx: &NativeInstallerContext, component_name: &str) -> Result<()> {
     let sender = ctx.sender;
+    let runtime = ctx.rocm_runtime();
+    let actual_version = runtime.actual_version.clone().ok_or_else(|| anyhow::anyhow!(
+        "Cannot run RCCL remediation: no verified ROCm runtime version was found at {}. Install/configure ROCm or provide a valid ROCM_PATH.", runtime.prefix
+    ))?;
+    let [(_, rocr), (_, hip), (_, cuda)] = selected_gpu_visibility(ctx.env_exports);
     let rccl_remediation = crate::installers::components::rccl::RcclInstaller::new_with_visibility(
         ctx.user_home,
-        resolve_python_bin(),
-        ctx.env_exports
-            .get("ROCM_PATH")
-            .cloned()
-            .unwrap_or_else(|| "/opt/rocm".to_string()),
-        ctx.env_exports
-            .get("ROCM_VERSION")
-            .cloned()
-            .unwrap_or_else(|| "7.2.0".to_string()),
-        ctx.env_exports
-            .get("ROCM_CHANNEL")
-            .cloned()
-            .unwrap_or_else(|| "latest".to_string()),
-        ctx.env_exports.get("ROCR_VISIBLE_DEVICES").cloned(),
-        ctx.env_exports.get("HIP_VISIBLE_DEVICES").cloned(),
-        ctx.env_exports.get("CUDA_VISIBLE_DEVICES").cloned(),
+        ctx.python_bin.to_string(),
+        runtime.prefix.clone(),
+        actual_version,
+        runtime.effective_channel.clone().unwrap_or_else(|| runtime.desired_channel.clone()),
+        rocr,
+        hip,
+        cuda,
     );
 
     let _ = sender.send(InstallerEvent::Log(
@@ -4512,8 +4919,9 @@ fn run_rccl_remediation(ctx: &NativeInstallerContext, component_name: &str) -> R
 /// - **VAL-INSTALL-034**: Environment variable injection preserved
 /// - **VAL-INSTALL-035**: InstallerEvent progress reporting preserved
 /// - **VAL-INSTALL-036**: Error message format matches original scripts
-fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> Result<()> {
+fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> Result<Option<OnnxInstallOutcome>> {
     let sender = ctx.sender;
+    let mut onnx_outcome = None;
     let _ = sender.send(InstallerEvent::Log(
         format!("[native] Installing {} via Rust module...", component.name),
         false,
@@ -4551,6 +4959,13 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
     match component.id.as_str() {
         // ── permanent-env ──────────────────────────────────────────────
         "permanent-env" => {
+            if std::env::var_os("MLSTACK_ENV_NAME").is_some() {
+                let _ = sender.send(InstallerEvent::Log(
+                    "[native] Skipping global shell activation for a named environment".into(),
+                    false,
+                ));
+                return Ok(None);
+            }
             use crate::installers::components::permanent_env::PermanentEnvInstaller;
             // REGENERATE ~/.mlstack_env from current system state. This is the
             // component's namesake job: running it — even after initial creation,
@@ -4603,83 +5018,72 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             let rocm_force = is_force_reinstall();
             use crate::installers::components::rocm::RocmChannel;
             let rocm_channel = update_rocm_channel(ctx.target_version.as_deref());
+            let distro = crate::installers::common::DistroFacade::detect();
+            let is_arch = distro.is_arch_family();
+            let gpu_arch = detect_gpu_arch();
+            // Native TheRock repository packages are per-architecture. Refuse
+            // to guess an architecture before any repo/package mutation. The
+            // user-space wheel SDK path is architecture-agnostic.
+            if requires_native_therock_gpu_arch(rocm_channel, is_arch) && gpu_arch.is_none() {
+                bail!("Cannot install ROCm {} native packages: GPU architecture is unavailable; verify AMD GPU detection before retrying", rocm_channel.version());
+            }
             let inst = RocmInstaller::new(RocmConfig {
                 force_reinstall: rocm_force,
                 channel: rocm_channel,
-                gfx_arch: detect_gpu_arch().unwrap_or_else(|| "gfx1100".to_string()),
+                gfx_arch: gpu_arch.unwrap_or_default(),
                 legacy_fallback: std::env::var("ROCM_LEGACY_VERSION")
                     .map(|v| v.trim() == "7.2.3")
                     .unwrap_or(false),
                 ..RocmConfig::default()
             });
-            let distro = crate::installers::common::DistroFacade::detect();
-            let is_arch = distro.is_arch_family();
-            if rocm_channel.is_therock() && (is_arch || rocm_channel == RocmChannel::Preview) {
+            let wheel_sdk = rocm_channel.is_therock() && (is_arch || rocm_channel == RocmChannel::Preview);
+            if wheel_sdk {
+                // Staged rocminfo requires current device access. Prepare
+                // membership before downloading gigabytes, then fail early if
+                // the current login still cannot open the runtime device.
+                ensure_user_in_groups(&["render", "video"], sudo_pw, sender, &component.name);
+                ensure_rocm_device_access()?;
+
                 // TheRock (7.14+/10.x) has no pacman packages, and 10.x has no
-                // apt/rpm repo: install the ROCm SDK into a user-space venv.
-                let home = std::env::var("HOME").unwrap_or_default();
-                let venv = format!("{home}/.mlstack/rocm/{}", inst.effective_version());
+                // apt/rpm repo. Install a private SDK venv, verify it, and
+                // publish the new generation without altering the running SDK.
+                use crate::installers::components::rocm::StagedTheRockSdk;
+                let version = inst.effective_version();
                 let index = inst
                     .pip_index_url()
                     .ok_or_else(|| anyhow::anyhow!("TheRock channel has no pip index"))?
                     .to_string();
-                if !std::process::Command::new("uv")
-                    .arg("--version")
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false)
-                {
-                    bail!(
-                        "`uv` is required to install ROCm {} into a user-space environment; install it from https://docs.astral.sh/uv/ and retry",
-                        inst.effective_version()
-                    );
-                }
                 let venv_python =
                     std::env::var("ROCM_VENV_PYTHON").unwrap_or_else(|_| "3.12".to_string());
-                let req = inst.pip_requirement();
-                let steps: Vec<(&str, Vec<String>)> = vec![
-                    (
-                        "uv",
-                        vec![
-                            "venv".into(),
-                            "--python".into(),
-                            venv_python.clone(),
-                            venv.clone(),
-                        ],
-                    ),
-                    (
-                        "uv",
-                        vec![
-                            "pip".into(),
-                            "install".into(),
-                            "--python".into(),
-                            format!("{venv}/bin/python"),
-                            "--index-url".into(),
-                            index,
-                            "--extra-index-url".into(),
-                            "https://pypi.org/simple".into(),
-                            "--index-strategy".into(),
-                            "unsafe-best-match".into(),
-                            req,
-                        ],
-                    ),
-                ];
-                for (prog, args) in steps {
-                    execute_native_command(
-                        &NativeCommand::Pip {
-                            program: prog.to_string(),
-                            args,
-                        },
-                        None,
-                        sender,
-                        &component.name,
-                    )?;
-                }
+                let stage = StagedTheRockSdk::new(Path::new(ctx.user_home), version)?;
+                let venv = stage.venv();
+                let venv_arg = venv.to_str().context("ROCm SDK venv path is not UTF-8")?;
+                let python = venv.join("bin/python");
+                let python_arg = python.to_str().context("ROCm SDK Python path is not UTF-8")?;
+                execute_native_command(
+                    &therock_uv_command(vec!["venv".into(), "--python".into(), venv_python, venv_arg.into()]),
+                    None,
+                    sender,
+                    &component.name,
+                )?;
+                let python_site = stage.python_site()?;
+                execute_native_command(
+                    &therock_uv_command(vec![
+                        "pip".into(),
+                        "install".into(),
+                        "--python".into(),
+                        python_arg.into(),
+                        "--index-url".into(),
+                        index,
+                        inst.pip_requirement(),
+                    ]),
+                    None,
+                    sender,
+                    &component.name,
+                )?;
+                stage.publish_verified(&python_site)?;
                 let _ = sender.send(InstallerEvent::Log(
-                    format!(
-                        "[native] ROCm {} installed to {venv}",
-                        inst.effective_version()
-                    ),
+                    format!("[native] ROCm {version} activated from {}", venv.display()),
                     false,
                 ));
             } else if is_arch {
@@ -4702,7 +5106,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                             ),
                             false,
                         ));
-                        return Ok(());
+                        return Ok(None);
                     }
                     need_install
                 };
@@ -4783,13 +5187,16 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                         inst.therock_apt_commands(&distro)
                             .map_err(|e| anyhow::anyhow!(e))?
                     } else {
-                        inst.apt_install_commands()
+                        inst.apt_install_commands(&distro).map_err(|e| anyhow::anyhow!(e))?
                     }
                 } else if distro.uses_dnf() || distro.uses_yum() {
                     if therock {
                         inst.therock_rpm_commands(&distro)
                             .map_err(|e| anyhow::anyhow!(e))?
                     } else {
+                        // Validate actual support before constructing package URLs;
+                        // Fedora release numbers are not RHEL major versions.
+                        inst.repo_base_url(&distro).map_err(|e| anyhow::anyhow!(e))?;
                         let rhel_ver = distro.version().split('.').next().unwrap_or("9");
                         inst.dnf_install_commands(rhel_ver)
                     }
@@ -4835,94 +5242,114 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             // render/video if missing. The original install_rocm.sh did
             // `sudo usermod -aG render,video "$target_user"`; the Rust port had
             // dropped it. Idempotent + system-aware (skips absent groups).
-            ensure_user_in_groups(&["render", "video"], sudo_pw, sender, &component.name);
+            if !wheel_sdk {
+                ensure_user_in_groups(&["render", "video"], sudo_pw, sender, &component.name);
+            }
         }
 
         // ── pytorch ───────────────────────────────────────────────────
         "pytorch" => {
-            use crate::installers::components::pytorch::{PyTorchConfig, PyTorchInstaller};
+            use crate::installers::components::pytorch::{InstallMethod, PyTorchConfig, PyTorchInstaller};
             let force = is_force_reinstall();
-            let python_bin = resolve_python_bin();
-            let config = PyTorchConfig {
-                python_bin: python_bin.clone(),
-                force_reinstall: force,
+            let inst = PyTorchInstaller::new(PyTorchConfig {
+                method: InstallMethod::Venv,
+                python_bin: ctx.python_bin.to_string(),
                 ..PyTorchConfig::default()
+            });
+            let runtime = ctx.rocm_runtime();
+            let actual_version = runtime.actual_version.as_deref().ok_or_else(|| anyhow::anyhow!(
+                "Cannot select a ROCm PyTorch wheel: no verified ROCm runtime version was found at {}. Install/configure ROCm first or provide a valid ROCM_PATH.", runtime.prefix
+            ))?;
+            let target = ctx.target_version.as_deref().filter(|v| is_explicit_update_target(Some(v)));
+            let amd = inst.amd_wheel_plan(actual_version, target).map_err(anyhow::Error::msg)?;
+
+            // Keep all installations scoped to the selected venv and its own
+            // pip. Ignore config/env that could inject extra indexes or targets.
+            let mut pip_env = common_env.clone();
+            pip_env.retain(|(key, _)| key != "PIP_CONFIG_FILE");
+            pip_env.push(("PIP_CONFIG_FILE".into(), "/dev/null".into()));
+            // Own the build pins before Torch resolves its dependencies.
+            // In particular, the 7.14 AMD index only publishes setuptools 81,
+            // while the venv must keep its centrally owned 79.0.1.
+            let managed_install = crate::installers::common::managed_python_install_command(ctx.python_bin);
+            execute_native_command(
+                &NativeCommand::from_shell_cmd(&managed_install.program, &managed_install.args, &pip_env),
+                None, sender, &component.name,
+            )?;
+            let wheel_constraints = pytorch_dependency_constraints(
+                ctx.python_bin, true, amd.as_ref().map(|_| actual_version),
+            )?;
+            let run = |cmd: &crate::installers::components::pytorch::PipCommand,
+                       constraints: &tempfile::NamedTempFile| {
+                let mut args = cmd.args.clone();
+                args.extend(["--constraint".into(), constraints.path().to_string_lossy().into_owned()]);
+                execute_native_command(
+                    &NativeCommand::from_shell_cmd(&cmd.program, &args, &pip_env),
+                    None, sender, &component.name,
+                )
             };
-            let inst = PyTorchInstaller::new(config);
-            let use_uv = crate::installers::common::utils::command_exists("uv");
-            let rocm_mm = ctx
-                .env_exports
-                .get("ROCM_VERSION")
-                .map(|v| {
-                    let parts: Vec<&str> = v.split('.').collect();
-                    if parts.len() >= 2 {
-                        format!("{}.{}", parts[0], parts[1])
-                    } else {
-                        v.clone()
-                    }
-                })
-                .unwrap_or_else(|| "7.2".to_string());
+            let isolate_legacy = |args: &mut Vec<String>| {
+                args.insert(0, "-I".into());
+                args.splice(3..3, ["--isolated".into(), "--disable-pip-version-check".into(), "--require-virtualenv".into()]);
+            };
 
-            // Force reinstall: thoroughly purge previous PyTorch (non-fatal)
-            if force {
-                purge_pytorch(sender, &component.name);
-            }
+            // Do not purge first. Pip must resolve and prepare compatible
+            // wheels before it replaces anything in the managed environment.
+            let torch_pin = if let Some(plan) = amd {
+                run(&plan.install, &wheel_constraints)?;
+                if force && target.is_none() {
+                    run(&plan.refresh, &wheel_constraints)?;
+                }
+                plan.torch_pin
+            } else {
+                let (major, rest) = actual_version.split_once('.').context("ROCm version has no minor release")?;
+                let minor = rest.split('.').next().context("ROCm version has no minor release")?;
+                let rocm_mm = format!("{major}.{minor}");
+                let mut cmd = inst.build_legacy_install_command(&rocm_mm, false, target);
+                isolate_legacy(&mut cmd.args);
+                cmd.args.extend(["--only-binary".into(), "torch,torchvision,torchaudio".into()]);
+                run(&cmd, &wheel_constraints)?;
 
-            // Step 1: Install PyTorch FIRST, from the ROCm wheel index. This MUST
-            // precede the common-deps step: `torchsde` depends on `torch>=1.6.0`,
-            // and if torch isn't already installed, pip resolves that dep from the
-            // DEFAULT PyPI index — which is the CUDA build, dragging in the entire
-            // nvidia-*-cu13 / cuda-toolkit stack. Installing the ROCm torch first
-            // satisfies torchsde's dep so the deps step never pulls CUDA torch.
-            // (The original install_pytorch_rocm.sh installed torchsde/sentencepiece
-            // AFTER PyTorch — the port had inverted the order.)
-            let install_cmd =
-                inst.build_install_command(&rocm_mm, use_uv, ctx.target_version.as_deref());
-            execute_native_command(
-                &NativeCommand::Pip {
-                    program: install_cmd.program.clone(),
-                    args: install_cmd.args.clone(),
-                },
-                None,
-                sender,
-                &component.name,
-            )?;
+                // Preserve exact installed ROCm pins during the optional
+                // refresh and the subsequent PyPI auxiliary-dependency step.
+                let mut probe = Command::new(ctx.python_bin);
+                probe.args(["-I", "-B", "-c",
+                    r"from importlib.metadata import version; print(*(version(x) for x in ('torch','torchvision','torchaudio')), sep='\n')"
+                ]).stdout(Stdio::piped()).stderr(Stdio::piped());
+                let output = crate::proc_util::run_command_timeout(&mut probe, "read installed PyTorch wheel versions", Duration::from_secs(15))
+                    .filter(|out| out.status.success())
+                    .context("Could not read installed ROCm PyTorch wheel metadata")?;
+                let versions = std::str::from_utf8(&output.stdout)?.lines().collect::<Vec<_>>();
+                let pins = ["torch", "torchvision", "torchaudio"].iter().zip(versions.iter())
+                    .map(|(name, version)| format!("{name}=={version}")).collect::<Vec<_>>();
+                if versions.len() != 3
+                    || versions.iter().any(|v| v.is_empty() || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-_!".contains(&b)))
+                    || !versions[0].split_once('+').is_some_and(|(_, local)| local.starts_with("rocm"))
+                {
+                    bail!("Selected environment did not install ROCm PyTorch from {}", inst.legacy_index_url_for_rocm(&rocm_mm));
+                }
+                if force && target.is_none() {
+                    cmd.args.retain(|arg| !matches!(arg.as_str(), "torch" | "torchvision" | "torchaudio"));
+                    cmd.args.extend(pins.iter().cloned());
+                    cmd.args.extend(["--force-reinstall".into(), "--no-deps".into()]);
+                    run(&cmd, &wheel_constraints)?;
+                }
+                pins[0].clone()
+            };
 
-            // Step 2: Install common deps (torchsde, sentencepiece) from PyPI. With
-            // the ROCm torch already installed, torchsde's torch dep is satisfied —
-            // pip (default --upgrade-strategy=only-if-needed) won't replace it with
-            // the CUDA build.
-            let deps_cmd = inst.build_common_deps_command(use_uv);
-            let _ = common_env.clone(); // Available for future env injection
-            execute_native_command(
-                &NativeCommand::Pip {
-                    program: deps_cmd.program.clone(),
-                    args: deps_cmd.args.clone(),
-                },
-                None, // pip commands don't need sudo
-                sender,
-                &component.name,
-            )?;
-
-            // Step 3: Rusty centrally owns FastVideo's build/import prerequisites.
-            // Install exact pins without dependency resolution, then verify them
-            // read-only. Component installers may consume these packages but may
-            // never mutate or resolve the managed environment themselves.
-            let managed_python = resolve_python_bin();
-            let managed_install =
-                crate::installers::common::managed_python_install_command(managed_python.clone());
-            execute_native_command(
-                &NativeCommand::Pip {
-                    program: managed_install.program,
-                    args: managed_install.args,
-                },
-                None,
-                sender,
-                &component.name,
-            )?;
+            // Install auxiliary packages only after ROCm torch is present.
+            // Constraint prevents PyPI replacing the validated ROCm flavor if
+            // dependency resolution needs torch for torchsde.
+            let mut constraint = pytorch_dependency_constraints(ctx.python_bin, false, None)?;
+            writeln!(constraint, "{torch_pin}").context("Write ROCm Torch constraint")?;
+            let mut deps_cmd = inst.build_common_deps_command(false);
+            isolate_legacy(&mut deps_cmd.args);
+            deps_cmd.args.retain(|arg| arg != "--upgrade");
+            deps_cmd.args.push("--only-binary=:all:".into());
+            run(&deps_cmd, &constraint)?;
 
             let managed_verify =
-                crate::installers::common::managed_python_verify_command(managed_python);
+                crate::installers::common::managed_python_verify_command(ctx.python_bin);
             execute_native_command(
                 &NativeCommand::from_shell_cmd(&managed_verify.program, &managed_verify.args, &[]),
                 None,
@@ -4935,145 +5362,146 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         "triton" => {
             use crate::installers::components::triton::{TritonConfig, TritonInstaller};
 
-            // Skip the from-source build if `triton` is already importable AND
-            // the installed version satisfies the requested target.
-            // PyTorch's ROCm wheels bundle `triton-rocm` (the prebuilt ROCm
-            // triton), so once PyTorch is installed `import triton` already works.
-            // The ROCm/triton from-source build is heavy (pulls the NVIDIA
-            // toolchain, builds LLVM) and brittle (permission hazard on
-            // ~/.triton/llvm when prior steps ran under sudo), so it is both
-            // redundant and risky when triton-rocm already provides it.
-            //
-            // BUT: an explicit `rusty-stack update triton` with a pending version
-            // (ctx.target_version = e.g. "3.7.0") must NOT be short-circuited by a
-            // bare `import triton` success — the bundled triton may be older than
-            // the target, and skipping would leave the post-install honesty guard
-            // (apply.rs) to mark the update failed because the version didn't
-            // advance. So: skip only when (a) there is no concrete target, OR
-            // (b) the installed triton version already satisfies the target.
-            let python_bin = resolve_python_bin();
-            let triton_present = std::process::Command::new(&python_bin)
-                .arg("-c")
-                .arg("import triton")
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            let triton_satisfies_target = triton_present
-                && triton_installed_satisfies_target(&python_bin, ctx.target_version.as_deref());
-            if triton_satisfies_target {
+            let target = ctx.target_version.as_deref()
+                .filter(|v| is_explicit_update_target(Some(v))).unwrap_or_default().trim();
+            let state = inspect_triton_install(ctx.python_bin, &["check", target])?;
+            let managed = crate::installers::common::managed_python_verify_command(ctx.python_bin);
+            execute_native_command(
+                &NativeCommand::from_shell_cmd(&managed.program, &managed.args, &[]),
+                None, sender, &component.name,
+            )?;
+            if state.starts_with("reuse ") {
                 let _ = sender.send(InstallerEvent::Log(
-                    "[native] Triton — already importable (triton-rocm bundled with PyTorch) \
-                     and satisfies the requested target; skipping the redundant from-source \
-                     ROCm/triton build"
-                        .into(),
+                    "[native] Triton: reusing the verified ROCm provider and its exact dependency pins".into(),
                     false,
                 ));
-                return Ok(());
+                return Ok(None);
             }
+            let snapshot = state.strip_prefix("stage ")
+                .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+                .context("Invalid Triton preflight result; no packages were changed")?;
 
-            let triton_force = is_force_reinstall();
             let inst = TritonInstaller::new(TritonConfig {
-                python_bin: resolve_python_bin(),
+                python_bin: ctx.python_bin.to_string(),
+                gpu_arch: require_install_gpu_arch(ctx.env_exports, "Triton")?,
+                rocm_channel: ctx.rocm_runtime().effective_channel.clone()
+                    .unwrap_or_else(|| ctx.rocm_runtime().desired_channel.clone()),
                 ..Default::default()
             });
-            let target_dir = format!("{}/.mlstack/triton", ctx.user_home);
 
-            // Force reinstall: thoroughly purge previous Triton (non-fatal)
-            if triton_force {
-                purge_triton(sender, &component.name);
+            // Never use a user's existing clone or mutate global git config.
+            // Keep the build, wheelhouse, cache and Python build dependencies
+            // in one disposable directory on the installation filesystem.
+            let stack = Path::new(ctx.user_home).join(".mlstack");
+            let scratch = if stack.is_dir() { stack } else { std::env::temp_dir() };
+            let work = tempfile::Builder::new().prefix("rusty-triton-").tempdir_in(scratch)?;
+            let checkout = work.path().join("source");
+            let wheelhouse = work.path().join("wheels");
+            let build_env_dir = work.path().join("build-env");
+            let build_python = build_env_dir.join("bin/python");
+            let build_home = work.path().join("home");
+            let build_tmp = work.path().join("tmp");
+            for directory in [&wheelhouse, &build_home, &build_tmp] {
+                fs::create_dir(directory)?;
             }
-
-            // Step 1: git clone (idempotent — pulls if already exists)
-            // NOTE: git operations may use sudo for the clone/pull, but we fix
-            // ownership afterward so the build (which runs as the user) can succeed.
-            git_clone_or_pull(
-                inst.git_clone_url(),
-                &target_dir,
-                &[],
-                sudo_pw,
-                sender,
-                &component.name,
-            )?;
-
-            // Fix ownership: if the triton dir was created by sudo, the user can't build in it.
-            // Chown recursively to the real user.
-            fix_directory_ownership(&target_dir, sudo_pw, sender);
-
-            // Add safe.directory exception for dubious ownership (git runs under different uid)
-            let safe_dir_cmd = NativeCommand::from_shell_cmd(
-                "git",
-                &[
-                    "config".to_string(),
-                    "--global".to_string(),
-                    "--add".to_string(),
-                    "safe.directory".to_string(),
-                    target_dir.clone(),
-                ],
-                &[],
-            );
-            let _ = execute_native_command(&safe_dir_cmd, None, sender, &component.name);
-
-            // Step 2: git fetch the target branch
+            let private_env = vec![
+                ("HOME".into(), build_home.to_string_lossy().into_owned()),
+                ("TMPDIR".into(), build_tmp.to_string_lossy().into_owned()),
+                ("XDG_CACHE_HOME".into(), work.path().join("cache").to_string_lossy().into_owned()),
+                ("TRITON_HOME".into(), work.path().join("triton-cache").to_string_lossy().into_owned()),
+                ("PIP_CONFIG_FILE".into(), "/dev/null".into()),
+            ];
+            let checkout_arg = checkout.to_string_lossy();
             let branch = inst.select_branch().to_string();
-            let fetch_branch_cmd = NativeCommand::from_shell_cmd(
-                "git",
-                &[
-                    "-C".to_string(),
-                    target_dir.clone(),
-                    "fetch".to_string(),
-                    "origin".to_string(),
-                    branch.clone(),
-                ],
-                &[],
-            );
-            let _ = execute_native_command(&fetch_branch_cmd, None, sender, &component.name);
-
-            // Step 3: git checkout
-            let checkout_cmd = inst.build_git_checkout_command();
-            let mut checkout_args = vec!["-C".to_string(), target_dir.clone()];
-            checkout_args.extend(checkout_cmd.args.iter().cloned());
-            let checkout_result = execute_native_command(
-                &NativeCommand::from_shell_cmd(
-                    &checkout_cmd.program,
-                    &checkout_args,
-                    &checkout_cmd.env,
-                ),
-                None,
-                sender,
-                &component.name,
-            );
-            if let Err(err) = checkout_result {
-                let _ = sender.send(InstallerEvent::Log(
-                    format!(
-                        "[native] [WARN] {} git checkout failed (non-fatal): {}",
-                        component.name, err
-                    ),
-                    false,
-                ));
-            }
-
-            // Step 4: prerequisites — run WITHOUT sudo so pip targets the user's Python
-            let cmd = inst.build_prerequisites_command();
+            let clone_args = ["clone", "--depth", "1", "--single-branch", "--no-tags",
+                "--branch", &branch, inst.git_clone_url(), &checkout_arg].map(str::to_string);
             execute_native_command(
-                &NativeCommand::from_shell_cmd(&cmd.program, &cmd.args, &cmd.env),
-                None,
-                sender,
-                &component.name,
+                &NativeCommand::from_shell_cmd("git", &clone_args, &private_env),
+                None, sender, &component.name,
+            ).context("Could not check out the selected ROCm Triton branch")?;
+            let detach_args = ["-C", &checkout_arg, "checkout", "--detach", "HEAD"].map(str::to_string);
+            execute_native_command(
+                &NativeCommand::from_shell_cmd("git", &detach_args, &private_env),
+                None, sender, &component.name,
+            ).context("Could not detach the exact staged Triton source revision")?;
+
+            let build_env_arg = build_env_dir.to_string_lossy();
+            let create_args = ["-I", "-m", "venv", "--without-pip", &build_env_arg].map(str::to_string);
+            execute_native_command(
+                &NativeCommand::from_shell_cmd(ctx.python_bin, &create_args, &private_env),
+                None, sender, &component.name,
+            )?;
+            let python_arg = build_python.to_string_lossy();
+            let mut tools_args = ["-I", "-m", "pip", "--isolated", "--python", &python_arg, "install",
+                "--no-cache-dir", "--only-binary=:all:", "pip", "packaging", "pybind11"]
+                .map(str::to_string).to_vec();
+            tools_args.extend(crate::installers::common::MANAGED_PYTHON_PACKAGES.iter()
+                .filter(|(name, _)| matches!(*name, "setuptools" | "wheel" | "cmake" | "ninja" | "scikit-build-core" | "pathspec"))
+                .map(|(name, version)| format!("{name}=={version}")));
+            execute_native_command(
+                &NativeCommand::from_shell_cmd(ctx.python_bin, &tools_args, &private_env),
+                None, sender, &component.name,
             )?;
 
-            // Step 5: pip install — run WITHOUT sudo so it installs into user's Python
-            let cmd = inst.build_pip_install_command(&target_dir);
+            let mut build = inst.build_wheel_command(&checkout, &wheelhouse);
+            build.env.extend(private_env);
+            build.env.extend([
+                ("MLSTACK_PYTHON_BIN".into(), python_arg.to_string()),
+                ("UV_PYTHON".into(), python_arg.to_string()),
+                ("PATH".into(), format!("{}:{}", build_env_dir.join("bin").display(),
+                    std::env::var("PATH").unwrap_or_default())),
+            ]);
+            let build_env = native_rocm_build_env(ctx, &build.env)?;
             execute_native_command(
                 &NativeCommand::from_shell_cmd_with_dir(
-                    &cmd.program,
-                    &cmd.args,
-                    &cmd.env,
-                    cmd.working_dir.clone(),
+                    &python_arg, &build.args, &build_env, build.working_dir,
                 ),
-                None,
-                sender,
-                &component.name,
+                None, sender, &component.name,
+            ).context("Triton wheel build failed; the selected Python environment was not changed")?;
+
+            let wheels: Vec<_> = fs::read_dir(&wheelhouse)?.collect::<std::io::Result<Vec<_>>>()?;
+            let [wheel] = wheels.as_slice() else {
+                bail!("Triton build did not produce exactly one wheel; no packages were changed");
+            };
+            let artifact = wheel.path();
+            if !wheel.file_type()?.is_file()
+                || artifact.extension().and_then(|ext| ext.to_str()) != Some("whl") {
+                bail!("Triton build did not produce a regular wheel artifact");
+            }
+            let wheel = artifact.to_str().context("Triton wheel path is not valid UTF-8")?;
+            if inspect_triton_install(ctx.python_bin, &["wheel", wheel, target, snapshot])? != "wheel accepted" {
+                bail!("Triton wheel validation did not authorize installation");
+            }
+
+            let args = ["-I", "-m", "pip", "--isolated", "--require-virtualenv", "install",
+                "--no-index", "--no-deps", wheel].map(str::to_string);
+            let pip_env = [("PIP_CONFIG_FILE".into(), "/dev/null".into())];
+            // Prove the candidate imports before changing the selected venv.
+            execute_native_command(
+                &NativeCommand::from_shell_cmd(&python_arg, &args, &pip_env),
+                None, sender, &component.name,
             )?;
+            if !inspect_triton_with_env(&python_arg, &["check", target], &build_env)?.starts_with("reuse ") {
+                bail!("The privately staged Triton wheel could not expose a usable AMD backend; selected environment was not changed");
+            }
+            // Revalidate selected-env ownership after staging. After pip starts,
+            // rollback only the exact artifact just installed by this run.
+            inspect_triton_install(ctx.python_bin, &["wheel", wheel, target, snapshot])?;
+            let install = execute_native_command(
+                &NativeCommand::from_shell_cmd(ctx.python_bin, &args, &pip_env),
+                None, sender, &component.name,
+            ).and_then(|()| {
+                let target_env = native_rocm_build_env(ctx, &[])?;
+                let installed = inspect_triton_with_env(ctx.python_bin, &["check", target], &target_env)?;
+                anyhow::ensure!(installed.starts_with("reuse "), "The installed Triton wheel did not expose a usable AMD backend");
+                Ok(())
+            });
+            if let Err(error) = install {
+                match inspect_triton_install(ctx.python_bin, &["rollback", wheel]) {
+                    Ok(_) => return Err(error.context("failed Triton installation was rolled back")),
+                    Err(rollback) => bail!("{error:#}; Triton rollback refused: {rollback:#}"),
+                }
+            }
         }
 
         // ── mpi4py ────────────────────────────────────────────────────
@@ -5081,16 +5509,11 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             use crate::installers::components::mpi4py::{Mpi4PyConfig, Mpi4PyInstaller};
             let force = is_force_reinstall();
             let inst = Mpi4PyInstaller::new(Mpi4PyConfig {
-                python_bin: resolve_python_bin(),
+                python_bin: ctx.python_bin.to_string(),
                 force_reinstall: force,
                 ..Mpi4PyConfig::default()
             });
             let distro = crate::installers::common::DistroFacade::detect();
-
-            // Force reinstall: purge previous mpi4py (non-fatal)
-            if force {
-                purge_component_packages(&["mpi4py"], sender, &component.name);
-            }
 
             // Step 1: Install system MPI
             let cmd = inst.build_system_mpi_install_command(&distro);
@@ -5117,16 +5540,11 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             use crate::installers::components::deepspeed::{DeepSpeedConfig, DeepSpeedInstaller};
             let force = is_force_reinstall();
             let config = DeepSpeedConfig {
-                python_bin: resolve_python_bin(),
+                python_bin: ctx.python_bin.to_string(),
                 force_reinstall: force,
                 ..DeepSpeedConfig::default()
             };
             let inst = DeepSpeedInstaller::new(config);
-
-            // Force reinstall: purge previous deepspeed (non-fatal)
-            if force {
-                purge_component_packages(&["deepspeed"], sender, &component.name);
-            }
 
             // Step 1: Install dependencies
             let deps_cmd = inst.build_deps_install_command();
@@ -5162,7 +5580,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         "ml-stack-core" => {
             use crate::installers::components::ml_stack::{MlStackConfig, MlStackInstaller};
             let inst = MlStackInstaller::new(MlStackConfig {
-                python_bin: resolve_python_bin(),
+                python_bin: ctx.python_bin.to_string(),
                 ..Default::default()
             });
             let distro = crate::installers::common::DistroFacade::detect();
@@ -5251,10 +5669,9 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             let is_triton = matches!(component.id.as_str(), "flash-attn" | "flash-attn-triton");
             let backend_name = if is_triton { "triton" } else { "ck" };
 
-            // Force reinstall: thoroughly purge previous Flash Attention (non-fatal)
-            if force {
-                purge_flash_attn(sender, &component.name);
-            }
+            let gpu_arch = require_install_gpu_arch(ctx.env_exports, "Flash Attention")?;
+            let hsa_version = ctx.env_exports.get("HSA_OVERRIDE_GFX_VERSION")
+                .filter(|value| !value.trim().is_empty()).cloned();
 
             let target_dir = format!("{}/.mlstack/flash-attention", ctx.user_home);
 
@@ -5284,18 +5701,6 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             );
             let _ = execute_native_command(&safe_dir_cmd, None, sender, &component.name);
 
-            // Resolve GPU arch and HSA version from env
-            let gpu_arch = ctx
-                .env_exports
-                .get("GPU_ARCH")
-                .cloned()
-                .unwrap_or_else(|| "gfx1100".to_string());
-            let hsa_version = ctx
-                .env_exports
-                .get("HSA_OVERRIDE_GFX_VERSION")
-                .cloned()
-                .unwrap_or_else(|| "11.0.0".to_string());
-
             // Flash Attention's real build/runtime deps — einops, ninja, packaging,
             // psutil — are NOT guaranteed by the dep graph (get_dependencies =
             // [pytorch, rocm]; no deepspeed), so install them explicitly first.
@@ -5313,7 +5718,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             ];
             execute_native_command(
                 &NativeCommand::Shell {
-                    program: resolve_python_bin(),
+                    program: ctx.python_bin.to_string(),
                     args: fa_deps_args,
                     env: vec![],
                     working_dir: None,
@@ -5346,9 +5751,11 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             let mut pip_env = vec![
                 ("GPU_ARCH".to_string(), gpu_arch.clone()),
                 ("PYTORCH_ROCM_ARCH".to_string(), gpu_arch),
-                ("ROCM_PATH".to_string(), "/opt/rocm".to_string()),
-                ("HSA_OVERRIDE_GFX_VERSION".to_string(), hsa_version),
+                ("ROCM_PATH".into(), ctx.rocm_runtime().prefix.clone()),
             ];
+            if let Some(value) = hsa_version {
+                pip_env.push(("HSA_OVERRIDE_GFX_VERSION".to_string(), value));
+            }
             if is_triton {
                 // Triton backend opt-in (full forward + backward on RDNA3/4).
                 pip_env.push((
@@ -5370,9 +5777,9 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 &NativeCommand::Shell {
                     // Managed interpreter (~/.mlstack/global) — same value the
                     // config was built with. NEVER bare system python3.
-                    program: resolve_python_bin(),
+                    program: ctx.python_bin.to_string(),
                     args: pip_args,
-                    env: pip_env,
+                    env: native_rocm_build_env(ctx, &pip_env)?,
                     working_dir: Some(PathBuf::from(&target_dir)),
                 },
                 None, // pip must run as user, not sudo
@@ -5453,15 +5860,10 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             use crate::installers::components::megatron::{MegatronConfig, MegatronInstaller};
             let force = is_force_reinstall();
             let inst = MegatronInstaller::new(MegatronConfig {
-                python_bin: resolve_python_bin(),
+                python_bin: ctx.python_bin.to_string(),
                 force_reinstall: force,
                 ..MegatronConfig::default()
             });
-
-            // Force reinstall: purge previous megatron-core (non-fatal)
-            if force {
-                purge_component_packages(&["megatron-core", "megatron"], sender, &component.name);
-            }
 
             // Step 1: Install dependencies
             for dep_pkg in &["ninja", "packaging", "wheel"] {
@@ -5621,7 +6023,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             let install_venv = generation.venv_dir.clone();
             let install_clone = generation.clone_dir.clone();
             let inst = FreetokenInstaller::new(FreetokenConfig {
-                python_bin: resolve_python_bin(),
+                python_bin: ctx.python_bin.to_string(),
                 venv_dir: Some(install_venv),
                 clone_dir: Some(install_clone),
                 force_reinstall: force,
@@ -5719,17 +6121,18 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
 
             // Step 5: build + install freetoken (--no-deps; extensions compile
             // through the fork's HIP shim) with GPU arch identity from the env
-            let gpu_arch = ctx
-                .env_exports
-                .get("GPU_ARCH")
-                .cloned()
-                .unwrap_or_else(|| "gfx1100".to_string());
+            let gpu_arch = require_install_gpu_arch(&ctx.env_exports, "freetoken")?;
             let hsa_version = ctx
                 .env_exports
                 .get("HSA_OVERRIDE_GFX_VERSION")
-                .cloned()
-                .unwrap_or_else(|| "11.0.0".to_string());
-            let pip_cmd = inst.build_pip_install_command(&gpu_arch, &hsa_version);
+                .map(String::as_str)
+                .filter(|version| !version.trim().is_empty());
+            let rocm_prefix = ctx.rocm_runtime().prefix.clone();
+            let pip_cmd = inst.build_pip_install_command_for_runtime(
+                &gpu_arch,
+                hsa_version,
+                &rocm_prefix,
+            );
             execute_native_command(
                 &NativeCommand::from_shell_cmd_with_dir(
                     &pip_cmd.program,
@@ -5849,14 +6252,9 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             use crate::installers::components::vllm_multi::{VllmConfig, VllmInstaller};
             let vllm_force = is_force_reinstall();
             let inst = VllmInstaller::new(VllmConfig {
-                python_bin: resolve_python_bin(),
+                python_bin: ctx.python_bin.to_string(),
                 ..Default::default()
             });
-
-            // Force reinstall: thoroughly purge previous vLLM (non-fatal)
-            if vllm_force {
-                purge_vllm(sender, &component.name);
-            }
 
             // Step 0: build tools (cmake/ninja/wheel/setuptools/patchelf) for the
             // source compile of vLLM's C/HIP extensions.
@@ -5894,9 +6292,15 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             // never swaps torch; --no-build-isolation compiles against the
             // installed torch). Pinned + VLLM_VERSION_OVERRIDE so metadata matches
             // the sdist filename (no +rocmNNN cascade). Heavy compile.
-            let cmd = inst.build_source_install_command(&vllm_version);
+            let mut cmd = inst.build_source_install_command(&vllm_version);
+            if vllm_force {
+                // The no-deps resolver must build the replacement before it
+                // changes the existing installation; never remove it first.
+                cmd.args.push("--force-reinstall".into());
+            }
+            let build_env = native_rocm_build_env(ctx, &cmd.env)?;
             execute_native_command(
-                &NativeCommand::from_shell_cmd(&cmd.program, &cmd.args, &cmd.env),
+                &NativeCommand::from_shell_cmd(&cmd.program, &cmd.args, &build_env),
                 None,
                 sender,
                 &component.name,
@@ -5936,25 +6340,37 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             // Step 5: managed launcher `~/.mlstack/bin/vllm-serve` — a raw
             // `vllm serve` in the operator shell dies in mp-spawn unpickling
             // under the RCCL overlay sitecustomize (2026-08-27 EngineCore).
-            let bin_dir = std::env::var("HOME")
-                .map(|h| PathBuf::from(h).join(".mlstack").join("bin"))
-                .unwrap_or_else(|_| PathBuf::from("/root/.mlstack/bin"));
+            let python = Path::new(ctx.python_bin);
+            let managed = crate::platform::environment::managed_venv_dir_for_python(python)
+                .context("vLLM launcher requires a validated Rusty-managed target")?;
+            let global = Path::new(ctx.user_home).canonicalize()?.join(".mlstack/global");
+            let bin_dir = if managed == global {
+                global.parent().expect("managed global env has parent").join("bin")
+            } else {
+                managed.join("bin")
+            };
             std::fs::create_dir_all(&bin_dir)?;
             let launcher_path = bin_dir.join("vllm-serve");
-            std::fs::write(&launcher_path, {
-                let v_inst = crate::installers::components::vllm_multi::VllmInstaller::new(
-                    crate::installers::components::vllm_multi::VllmConfig {
-                        python_bin: resolve_python_bin(),
-                        ..Default::default()
-                    },
-                );
-                v_inst.launcher_script()
-            })?;
+            if let Ok(meta) = std::fs::symlink_metadata(&launcher_path) {
+                anyhow::ensure!(meta.is_file()
+                    && std::fs::read_to_string(&launcher_path)?.contains("rusty-stack vLLM launcher"),
+                    "refusing to replace an unrelated launcher {}", launcher_path.display());
+            }
+            let v_inst = crate::installers::components::vllm_multi::VllmInstaller::new(
+                crate::installers::components::vllm_multi::VllmConfig {
+                    python_bin: ctx.python_bin.to_string(),
+                    ..Default::default()
+                },
+            );
+            use std::io::Write;
+            let mut staged = tempfile::NamedTempFile::new_in(&bin_dir)?;
+            staged.write_all(v_inst.launcher_script().as_bytes())?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&launcher_path, std::fs::Permissions::from_mode(0o755))?;
+                staged.as_file().set_permissions(std::fs::Permissions::from_mode(0o755))?;
             }
+            staged.persist(&launcher_path)?;
             let _ = sender.send(InstallerEvent::Log(
                 format!(
                     "[native] vLLM managed launcher written to {}",
@@ -5967,119 +6383,53 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         // ── aiter ─────────────────────────────────────────────────────
         "aiter" => {
             use crate::installers::components::aiter::{AiterConfig, AiterInstaller};
-            // Source the build/HSA arch from the detector (env file) — NEVER default to
-            // gfx1100, which would mis-compile the wheel on RDNA2/RDNA4 hardware.
-            let detected_gpu_arch = ctx
-                .env_exports
-                .get("GPU_ARCH")
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| detect_gpu_arch().unwrap_or_else(|| "gfx1100".to_string()));
+            let detected_gpu_arch = require_install_gpu_arch(ctx.env_exports, "AITER")?;
             let inst = AiterInstaller::new(AiterConfig {
-                python_bin: resolve_python_bin(),
+                python_bin: ctx.python_bin.to_string(),
                 gpu_arch: detected_gpu_arch,
+                rocm_version: ctx.rocm_runtime().actual_version.clone().unwrap_or_default(),
                 ..Default::default()
             });
-            let target_dir = format!("{}/.mlstack/aiter", ctx.user_home);
-
-            // Force reinstall: thoroughly purge previous AITER (non-fatal)
-            if is_force_reinstall() {
-                purge_aiter(sender, &component.name);
-            }
-
-            // Step 1: git clone (idempotent — pulls if already exists)
-            git_clone_or_pull(
-                inst.git_clone_url(),
-                &target_dir,
-                &["--recursive"],
-                sudo_pw,
-                sender,
-                &component.name,
-            )?;
-
-            // Step 1b: Fix ownership of cloned directory.
-            // git_clone_or_pull may run with sudo, leaving files root-owned.
-            // pip install runs as the user and needs write access for metadata.
-            let run_user = std::env::var("SUDO_USER")
-                .or_else(|_| std::env::var("USER"))
-                .unwrap_or_default();
-            if !run_user.is_empty() {
-                let chown_cmd = NativeCommand::from_shell_cmd(
-                    "chown",
-                    &[
-                        "-R".to_string(),
-                        format!("{run_user}:{run_user}"),
-                        target_dir.clone(),
-                    ],
-                    &[],
-                );
-                let _ = execute_native_command(&chown_cmd, sudo_pw, sender, &component.name);
-            }
-
-            // Step 2: Install dependencies
-            let cmd = inst.build_deps_install_command();
+            // Verify managed pins before fetching source or beginning the AITER transaction.
+            let verify = crate::installers::common::managed_python_verify_command(ctx.python_bin);
             execute_native_command(
-                &NativeCommand::from_shell_cmd(&cmd.program, &cmd.args, &cmd.env),
-                sudo_pw,
-                sender,
-                &component.name,
-            )?;
-
-            // Step 3: pip install
-            let cmd = inst.build_pip_install_command(&target_dir);
-            execute_native_command(
-                &NativeCommand::from_shell_cmd_with_dir(
-                    &cmd.program,
-                    &cmd.args,
-                    &cmd.env,
-                    cmd.working_dir.clone(),
-                ),
+                &NativeCommand::from_shell_cmd(&verify.program, &verify.args, &[]),
                 None,
                 sender,
                 &component.name,
             )?;
-
-            // Step 4: Fix ownership of aiter directories unconditionally.
-            // AITER's JIT compiler writes to ~/.aiter/jit which fails if root-owned
-            // from a prior sudo install or if pip's subprocess created it as root.
-            let run_user = std::env::var("SUDO_USER")
-                .or_else(|_| std::env::var("USER"))
+            let expected = ctx.target_version.as_deref()
+                .filter(|_| is_explicit_update_target(ctx.target_version.as_deref()))
                 .unwrap_or_default();
-            if !run_user.is_empty() {
-                let user_home = &ctx.user_home;
-                for aiter_dir in [
-                    format!("{user_home}/.aiter"),
-                    format!("{user_home}/.mlstack/aiter"),
-                ] {
-                    let dir_path = PathBuf::from(&aiter_dir);
-                    if dir_path.exists() {
-                        // Check if we can't write to it — then fix permissions
-                        let needs_fix = std::fs::read_dir(&dir_path)
-                            .map(|mut entries| entries.next().is_some())
-                            .unwrap_or(false)
-                            && std::fs::write(dir_path.join(".permission_check"), b"").is_err();
-                        if needs_fix {
-                            let chown_cmd = NativeCommand::from_shell_cmd(
-                                "chown",
-                                &[
-                                    "-R".to_string(),
-                                    format!("{run_user}:{run_user}"),
-                                    aiter_dir.clone(),
-                                ],
-                                &[],
-                            );
-                            let _ = execute_native_command(
-                                &chown_cmd,
-                                sudo_pw,
-                                sender,
-                                &component.name,
-                            );
-                        } else {
-                            // Clean up the check file
-                            let _ = std::fs::remove_file(dir_path.join(".permission_check"));
-                        }
-                    }
+            let stage = tempfile::Builder::new().prefix("rusty-aiter-").tempdir()?;
+            let force = is_force_reinstall();
+            let run_transaction = |mode: &str| -> Result<()> {
+                let cmd = inst.build_wheel_transaction_command(mode, stage.path(), expected, force);
+                let build_env = native_rocm_build_env(ctx, &cmd.env)?;
+                execute_native_command(
+                    &NativeCommand::from_shell_cmd(&cmd.program, &cmd.args, &build_env),
+                    None, sender, &component.name,
+                )
+            };
+            // Check the selected environment before fetching any source. Clone
+            // into this transaction's directory: never reset an existing fork.
+            run_transaction("preflight")?;
+            if !stage.path().join("reuse").is_file() {
+                let mut clone = vec!["clone".into(), "--recursive".into()];
+                if !expected.is_empty() {
+                    let public = expected.split('+').next().unwrap_or(expected);
+                    clone.extend(["--branch".into(), format!("v{public}")]);
                 }
+                clone.extend([
+                    "--".into(),
+                    inst.git_clone_url().into(),
+                    stage.path().join("source").to_string_lossy().into_owned(),
+                ]);
+                execute_native_command(
+                    &NativeCommand::from_shell_cmd("git", &clone, &[]),
+                    None, sender, &component.name,
+                )?;
+                run_transaction("install")?;
             }
         }
         "vllm-studio" => {
@@ -6087,7 +6437,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 VllmStudioConfig, VllmStudioInstaller,
             };
             let inst = VllmStudioInstaller::new(VllmStudioConfig {
-                python_bin: resolve_python_bin(),
+                python_bin: ctx.python_bin.to_string(),
                 ..Default::default()
             });
 
@@ -6146,7 +6496,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         // ── comfyui ───────────────────────────────────────────────────
         "comfyui" => {
             use crate::installers::components::comfyui::{ComfyuiConfig, ComfyuiInstaller};
-            let comfy_python = resolve_python_bin();
+            let comfy_python = ctx.python_bin.to_string();
             let inst = ComfyuiInstaller::new(ComfyuiConfig {
                 python_bin: comfy_python.clone(),
                 ..Default::default()
@@ -6395,7 +6745,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             use crate::installers::components::textgen::{TextgenConfig, TextgenInstaller};
             // Route through the canonical managed interpreter (~/.mlstack/global),
             // NOT bare system python3 — every installer must respect the created env.
-            let textgen_python = resolve_python_bin();
+            let textgen_python = ctx.python_bin.to_string();
             // textgen: always use python -m pip --break-system-packages.
             // uv pip install --system fails on uv-managed Pythons ("externally managed");
             // in the managed venv `python -m pip` works and --break-system-packages is a
@@ -6525,15 +6875,15 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         // ── onnx ──────────────────────────────────────────────────────
         "onnx" => {
             use crate::installers::components::onnxruntime::{
-                install_method_from_env, prebuilt_version_from_env, OnnxInstallMethod,
-                OnnxRuntimeConfig, OnnxRuntimeInstaller,
+                install_method_from_env, prebuilt_version_from_env, validate_install_method,
+                OnnxInstallMethod, OnnxRuntimeConfig, OnnxRuntimeInstaller,
             };
 
-            let detected_rocm_version = detect_rocm_version();
-            let detected_gpu_arch = detect_gpu_arch().unwrap_or_else(|| {
-                eprintln!("Warning: no GPU arch detected for ONNX, falling back to gfx1100");
-                "gfx1100".to_string()
-            });
+            let install_method = install_method_from_env();
+            validate_install_method(install_method)?;
+
+            let detected_rocm_version = ctx.rocm_runtime().actual_version.clone().unwrap_or_default();
+            let detected_gpu_arch = require_install_gpu_arch(ctx.env_exports, "ONNX Runtime")?;
 
             // Install method + version are user-selectable (env vars today; the
             // TUI options screen will set these). Defaults: PyPI prebuilt
@@ -6541,8 +6891,11 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             // in lock-step with the manifest `onnx` target + DEFAULT_ONNXRUNTIME_VERSION
             // so the post-install honesty guard verifies the version the default
             // wheel path actually installs).
-            let install_method = install_method_from_env();
             let prebuilt_version = prebuilt_version_from_env();
+            let source_stage = (install_method == OnnxInstallMethod::SourceBuild)
+                .then(|| tempfile::Builder::new().prefix("rusty-onnx-source-").tempdir())
+                .transpose()
+                .context("Create fresh ONNX Runtime source build directory")?;
 
             // Build config with detected hardware info
             let config = OnnxRuntimeConfig {
@@ -6562,108 +6915,67 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                     }
                 }),
                 gpu_arch: Some(detected_gpu_arch),
-                python_bin: resolve_python_bin(),
+                python_bin: ctx.python_bin.to_string(),
                 install_method,
                 runtime_version: ctx.target_version.clone(),
+                workdir: source_stage.as_ref().map(|dir| dir.path().to_path_buf()),
                 prebuilt_version,
                 ..Default::default()
             };
             let inst = OnnxRuntimeInstaller::new(config);
 
-            // Step 1: Uninstall ALL existing onnxruntime variants
-            let cmd = inst.build_uninstall_command();
-            let _ = execute_native_command(
-                &NativeCommand::from_shell_cmd_with_dir(
-                    &cmd.program,
-                    &cmd.args,
-                    &cmd.env,
-                    cmd.working_dir.clone(),
-                ),
-                None,
-                sender,
-                &component.name,
-            );
-
-            // Step 2: install per the selected method (MLSTACK_ONNX_INSTALL_METHOD).
-            match install_method {
-                OnnxInstallMethod::MigraphxWheel => {
-                    // Default: pinned onnxruntime-migraphx from PyPI. The AMD
-                    // manylinux repo lags (1.23.2 at ROCm 7.2.4) and 404s on
-                    // newer versions. --no-deps honors the No-CUDA hard-prime.
+            let transaction = tempfile::Builder::new().prefix("rusty-onnx-transaction-").tempdir()
+                .context("Create ONNX Runtime transaction directory")?;
+            let token = transaction.path().join("artifact.json");
+            let install_and_verify = || -> Result<OnnxInstallOutcome> {
+                // Fail before download/build if another variant owns the same
+                // import, or if updating would replace an existing distribution.
+                if let Some(version) = inst.probe_selected_install()? {
                     let _ = sender.send(InstallerEvent::Log(
-                        format!(
-                            "[native] {} — installing onnxruntime-migraphx=={} from PyPI (ROCm {})",
-                            component.name,
-                            inst.prebuilt_version(),
-                            detected_rocm_version
-                        ),
+                        format!("[native] Reusing {}=={version}", inst.selected_distribution()),
                         false,
                     ));
-                    let cmd = inst.build_migraphx_install_command();
-                    execute_native_command(
-                        &NativeCommand::from_shell_cmd_with_dir(
-                            &cmd.program,
-                            &cmd.args,
-                            &cmd.env,
-                            cmd.working_dir.clone(),
-                        ),
-                        None,
-                        sender,
-                        &component.name,
-                    )?;
-                }
-                OnnxInstallMethod::PrebuiltWheel => {
-                    // Legacy: prebuilt onnxruntime-rocm from PyPI. May be
-                    // ABI-incompatible with the installed ROCm.
-                    let _ = sender.send(InstallerEvent::Log(
-                        format!(
-                            "[native] {} — installing prebuilt onnxruntime-rocm from PyPI \
-                             (legacy; may be ABI-incompatible with ROCm {})",
-                            component.name, detected_rocm_version
-                        ),
-                        false,
-                    ));
-                    let cmd = inst.build_prebuilt_install_command();
-                    execute_native_command(
-                        &NativeCommand::from_shell_cmd_with_dir(
-                            &cmd.program,
-                            &cmd.args,
-                            &cmd.env,
-                            cmd.working_dir.clone(),
-                        ),
-                        None,
-                        sender,
-                        &component.name,
-                    )?;
-                }
-                OnnxInstallMethod::SourceBuild => {
-                    // Build from source against /opt/rocm, targeting runtime_version.
-                    let _ = sender.send(InstallerEvent::Log(
-                        format!(
-                            "[native] {} — building from source (target {}, ROCm {}). Heavy build.",
-                            component.name,
-                            inst.runtime_version(),
-                            detected_rocm_version
-                        ),
-                        false,
-                    ));
-                    let rocm_env = crate::installers::common::RocmEnv::from_known(
-                        Some(std::path::PathBuf::from("/opt/rocm")),
-                        detected_rocm_version.clone(),
-                    );
-                    for cmd in [
-                        inst.build_git_clone_command(),
-                        inst.build_git_checkout_command(),
-                        inst.build_git_submodule_command(),
-                        inst.build_build_command(&rocm_env),
-                        inst.build_wheel_install_command(),
-                    ] {
+                } else {
+                    let commands = match install_method {
+                        OnnxInstallMethod::PrebuiltWheel => unreachable!("legacy method was rejected before install"),
+                        OnnxInstallMethod::MigraphxWheel => {
+                            let _ = sender.send(InstallerEvent::Log(
+                                format!(
+                                    "[native] Staging {} for ROCm {}",
+                                    inst.selected_distribution(), detected_rocm_version
+                                ),
+                                false,
+                            ));
+                            vec![inst.build_downloaded_wheel_command(&token)]
+                        }
+                        OnnxInstallMethod::SourceBuild => {
+                            let _ = sender.send(InstallerEvent::Log(
+                                format!(
+                                    "[native] ONNX Runtime source build (target {}, ROCm {}). Heavy build.",
+                                    inst.runtime_version(), detected_rocm_version
+                                ),
+                                false,
+                            ));
+                            let rocm_env = crate::installers::common::RocmEnv::from_known(
+                                Some(PathBuf::from(ctx.rocm_runtime().prefix.as_str())),
+                                detected_rocm_version.clone(),
+                            );
+                            vec![
+                                inst.build_git_clone_command(),
+                                inst.build_git_checkout_command(),
+                                inst.build_git_submodule_command(),
+                                inst.build_build_command(&rocm_env),
+                                inst.build_wheel_install_command(&token),
+                            ]
+                        }
+                    };
+                    for cmd in commands {
                         execute_native_command(
                             &NativeCommand::from_shell_cmd_with_dir(
                                 &cmd.program,
                                 &cmd.args,
                                 &cmd.env,
-                                cmd.working_dir.clone(),
+                                cmd.working_dir,
                             ),
                             None,
                             sender,
@@ -6671,106 +6983,115 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                         )?;
                     }
                 }
-            }
 
-            // Step 3: Validate AMD execution provider availability before accepting install
-            let cmd = inst.build_provider_validation_command();
-            execute_native_command(
-                &NativeCommand::from_shell_cmd_with_dir(
-                    &cmd.program,
-                    &cmd.args,
-                    &cmd.env,
-                    cmd.working_dir.clone(),
-                ),
-                None,
-                sender,
-                &component.name,
-            )?;
+                let before = inst.verified_wheel_identity(&token)?;
+                // Step 3: Validate AMD execution provider availability before accepting install
+                let cmd = inst.build_provider_validation_command();
+                execute_native_command(
+                    &NativeCommand::from_shell_cmd_with_dir(
+                        &cmd.program,
+                        &cmd.args,
+                        &cmd.env,
+                        cmd.working_dir.clone(),
+                    ),
+                    None,
+                    sender,
+                    &component.name,
+                )?;
 
-            // Step 3b: MIGraphX lazy-compile smoke test. Session build succeeds
-            // even when the FIRST inference would hang inside MIGraphX's
-            // program::compile -> repeat_while_changes pass loop (compile runs
-            // lazily in MIGraphXExecutionProvider::Compile on first run()). A
-            // 90s SIGALRM turns a non-converging compile into a failed install
-            // instead of a silent hang. Skips on legacy ROCMExecutionProvider.
-            let deps = inst.build_migraphx_smoke_dependencies_command();
-            execute_native_command(
-                &NativeCommand::from_shell_cmd_with_dir(
-                    &deps.program,
-                    &deps.args,
-                    &deps.env,
-                    deps.working_dir.clone(),
-                ),
-                None,
-                sender,
-                &component.name,
-            )?;
+                // Run the selected-interpreter strict inference exactly once and
+                // while rollback is still live. This also rejects provider-only
+                // legacy copies, as the previous outer verification did.
+                let verification = run_component_verification(
+                    component, &[ctx.python_bin.to_string()], sender, ctx.user_home, ctx.rocm_runtime,
+                );
+                if !verification.success {
+                    bail!("ONNX Runtime strict inference verification failed: {}",
+                        verification.report_lines.join("\n"));
+                }
 
-            let cmd = inst.build_migraphx_compile_smoke_command();
-            execute_native_command(
-                &NativeCommand::from_shell_cmd_with_dir(
-                    &cmd.program,
-                    &cmd.args,
-                    &cmd.env,
-                    cmd.working_dir.clone(),
-                ),
-                None,
-                sender,
-                &component.name,
-            )?;
-
-            // Step 4: Run model optimizer on known .onnx model paths
-            let model_dirs = [
-                dirs::home_dir().map(|h| h.join(".mlstack/models")),
-                dirs::home_dir().map(|h| h.join(".local/share/models")),
-            ];
-            for model_dir in model_dirs.iter().flatten() {
-                if model_dir.exists() {
-                    if let Ok(entries) = std::fs::read_dir(model_dir) {
-                        for entry in entries.flatten() {
-                            let path = entry.path();
-                            if path.extension().map(|e| e == "onnx").unwrap_or(false) {
-                                let model_path = path.to_string_lossy().to_string();
-                                // Skip already-optimized models
-                                if model_path.ends_with(".onnx.optimized") {
-                                    continue;
+                // Step 4: Run model optimizer on known .onnx model paths
+                let model_dirs = [
+                    dirs::home_dir().map(|h| h.join(".mlstack/models")),
+                    dirs::home_dir().map(|h| h.join(".local/share/models")),
+                ];
+                for model_dir in model_dirs.iter().flatten() {
+                    if model_dir.exists() {
+                        if let Ok(entries) = std::fs::read_dir(model_dir) {
+                            for entry in entries.flatten() {
+                                let path = entry.path();
+                                if path.extension().map(|e| e == "onnx").unwrap_or(false) {
+                                    let model_path = path.to_string_lossy().to_string();
+                                    // Skip already-optimized models
+                                    if model_path.ends_with(".onnx.optimized") {
+                                        continue;
+                                    }
+                                    let _ = sender.send(InstallerEvent::Log(
+                                        format!(
+                                            "[native] {} — optimizing model: {}",
+                                            component.name, model_path
+                                        ),
+                                        false,
+                                    ));
+                                    let cmd = inst.build_model_optimizer_command(&model_path);
+                                    let _ = execute_native_command(
+                                        &NativeCommand::from_shell_cmd_with_dir(
+                                            &cmd.program,
+                                            &cmd.args,
+                                            &cmd.env,
+                                            cmd.working_dir.clone(),
+                                        ),
+                                        None,
+                                        sender,
+                                        &component.name,
+                                    );
                                 }
-                                let _ = sender.send(InstallerEvent::Log(
-                                    format!(
-                                        "[native] {} — optimizing model: {}",
-                                        component.name, model_path
-                                    ),
-                                    false,
-                                ));
-                                let cmd = inst.build_model_optimizer_command(&model_path);
-                                let _ = execute_native_command(
-                                    &NativeCommand::from_shell_cmd_with_dir(
-                                        &cmd.program,
-                                        &cmd.args,
-                                        &cmd.env,
-                                        cmd.working_dir.clone(),
-                                    ),
-                                    None,
-                                    sender,
-                                    &component.name,
-                                );
                             }
                         }
                     }
                 }
+
+                let identity = inst.verified_wheel_identity(&token)?;
+                if identity != before {
+                    bail!("ONNX Runtime identity changed during verification");
+                }
+                let version = &identity.version;
+                let providers_output = std::process::Command::new(ctx.python_bin)
+                    .args(["-I", "-c", "import json, onnxruntime; print(json.dumps(onnxruntime.get_available_providers()))"])
+                    .output();
+                if let Ok(output) = providers_output {
+                    if output.status.success() {
+                        if let Ok(providers) = serde_json::from_slice::<Vec<String>>(&output.stdout) {
+                            let providers = providers.iter().map(String::as_str).collect::<Vec<_>>();
+                            persist_onnx_install_status(version, &providers);
+                        }
+                    }
+                }
+                let _ = sender.send(InstallerEvent::Log(
+                    format!("[native] {}=={version} passed AMD provider verification", inst.selected_distribution()),
+                    false,
+                ));
+                Ok(OnnxInstallOutcome { identity, verification })
+            };
+            match install_and_verify() {
+                Ok(outcome) => onnx_outcome = Some(outcome),
+                Err(error) => {
+                    if token.is_file() {
+                        let cmd = inst.build_wheel_rollback_command(&token);
+                        if let Err(rollback) = execute_native_command(
+                            &NativeCommand::from_shell_cmd(&cmd.program, &cmd.args, &cmd.env),
+                            None,
+                            sender,
+                            &component.name,
+                        ) {
+                            return Err(error.context(format!(
+                                "ONNX Runtime rollback did not safely complete; inspect the environment before retrying: {rollback:#}"
+                            )));
+                        }
+                    }
+                    return Err(error);
+                }
             }
-
-            persist_onnx_install_status(
-                inst.prebuilt_version(),
-                &["MIGraphXExecutionProvider", "CPUExecutionProvider"],
-            );
-
-            let _ = sender.send(InstallerEvent::Log(
-                format!("[native] {} — ONNX Runtime (MIGraphX) installed successfully. \
-                    Source build available via OnnxInstallMethod::SourceBuild for ROCMExecutionProvider.",
-                    component.name),
-                false,
-            ));
         }
 
         // ── bitsandbytes ──────────────────────────────────────────────
@@ -6779,15 +7100,10 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 BitsAndBytesConfig, BitsAndBytesInstaller,
             };
             let inst = BitsAndBytesInstaller::new(BitsAndBytesConfig {
-                python_bin: resolve_python_bin(),
+                python_bin: ctx.python_bin.to_string(),
                 ..Default::default()
             });
             let target_dir = format!("{}/.mlstack/bitsandbytes", ctx.user_home);
-
-            // Force reinstall: purge previous bitsandbytes (non-fatal)
-            if is_force_reinstall() {
-                purge_component_packages(&["bitsandbytes"], sender, &component.name);
-            }
 
             // Step 1: git clone (idempotent — pulls if already exists)
             git_clone_or_pull(
@@ -6801,11 +7117,14 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
 
             // Step 2: Install from PyPI
             let cmd = inst.build_pypi_install_command();
-            let cmd_args = pin_pip_requirement(
+            let mut cmd_args = pin_pip_requirement(
                 cmd.args.clone(),
                 "bitsandbytes",
                 ctx.target_version.as_deref(),
             );
+            if is_force_reinstall() {
+                cmd_args.push("--force-reinstall".into());
+            }
             execute_native_command(
                 &NativeCommand::from_shell_cmd(&cmd.program, &cmd_args, &cmd.env),
                 None,
@@ -6859,7 +7178,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 MigraphxConfig, MigraphxInstaller,
             };
             let inst = MigraphxInstaller::new(MigraphxConfig {
-                python_bin: resolve_python_bin(),
+                python_bin: ctx.python_bin.to_string(),
                 ..Default::default()
             });
             let distro = crate::installers::common::DistroFacade::detect();
@@ -6924,7 +7243,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 PytorchProfilerConfig, PytorchProfilerInstaller,
             };
             let inst = PytorchProfilerInstaller::new(PytorchProfilerConfig {
-                python_bin: resolve_python_bin(),
+                python_bin: ctx.python_bin.to_string(),
                 ..Default::default()
             });
 
@@ -6942,7 +7261,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         "wandb" => {
             use crate::installers::components::wandb::{WandbConfig, WandbInstaller};
             let inst = WandbInstaller::new(WandbConfig {
-                python_bin: resolve_python_bin(),
+                python_bin: ctx.python_bin.to_string(),
                 ..Default::default()
             });
 
@@ -7001,7 +7320,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 MigraphxPythonConfig, MigraphxPythonInstaller,
             };
             let inst = MigraphxPythonInstaller::new(MigraphxPythonConfig {
-                python_bin: resolve_python_bin(),
+                python_bin: ctx.python_bin.to_string(),
                 ..Default::default()
             });
 
@@ -7020,12 +7339,9 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                         .into(),
                     false,
                 ));
-                let workdir = std::env::temp_dir()
-                    .join("rusty-migraphx-core-fix")
-                    .to_string_lossy()
-                    .to_string();
-                let _ = std::fs::remove_dir_all(&workdir);
-                let gpu_arch = std::env::var("GPU_ARCH").unwrap_or_else(|_| "gfx1100".to_string());
+                let gpu_arch = require_install_gpu_arch(ctx.env_exports, "MIGraphX core")?;
+                let scratch = tempfile::Builder::new().prefix("rusty-migraphx-core-").tempdir()?;
+                let workdir = scratch.path().join("source").to_string_lossy().into_owned();
                 // R46: the vendored patch is EMBEDDED in the binary and
                 // materialized next to the clone. `CARGO_MANIFEST_DIR` is baked
                 // at compile time, so a release bundle that ships only
@@ -7039,7 +7355,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 let patch_path = patch_path.to_string_lossy().to_string();
                 let cmds = inst.build_fixed_core_commands(
                     &workdir,
-                    "/opt/rocm",
+                    &ctx.rocm_runtime().prefix.clone(),
                     &gpu_arch,
                     &source_branch(),
                     &patch_path,
@@ -7080,16 +7396,12 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                             .into(),
                         false,
                     ));
-                    let workdir = std::env::temp_dir()
-                        .join("rusty-migraphx-python")
-                        .to_string_lossy()
-                        .to_string();
-                    let _ = std::fs::remove_dir_all(&workdir);
-                    let gpu_arch =
-                        std::env::var("GPU_ARCH").unwrap_or_else(|_| "gfx1100".to_string());
+                    let gpu_arch = require_install_gpu_arch(ctx.env_exports, "MIGraphX Python")?;
+                    let scratch = tempfile::Builder::new().prefix("rusty-migraphx-python-").tempdir()?;
+                    let workdir = scratch.path().join("source").to_string_lossy().into_owned();
                     let cmds = inst.build_source_commands(
                         &workdir,
-                        "/opt/rocm",
+                        &ctx.rocm_runtime().prefix.clone(),
                         &gpu_arch,
                         &source_branch(),
                     );
@@ -7156,28 +7468,18 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             // Only ROCr-enriched identity inventory may resolve a physical
             // selection. DRM card order is not a device-identity namespace.
             let gpu_inventory = crate::gpu::detect_amd_gpus();
+            let [(_, rocr), (_, hip), (_, cuda)] = selected_gpu_visibility(ctx.env_exports);
             let gpu_archs = resolve_install_gpu_archs_with_visibility(
                 &gpu_inventory,
-                ctx.env_exports
-                    .get("ROCR_VISIBLE_DEVICES")
-                    .map(String::as_str),
-                ctx.env_exports
-                    .get("HIP_VISIBLE_DEVICES")
-                    .map(String::as_str),
-                ctx.env_exports
-                    .get("CUDA_VISIBLE_DEVICES")
-                    .map(String::as_str),
+                rocr.as_deref(),
+                hip.as_deref(),
+                cuda.as_deref(),
                 ctx.env_exports.get("GPU_ARCHS").map(String::as_str),
                 ctx.env_exports.get("GPU_ARCH").map(String::as_str),
                 None,
             )
             .map_err(|reason| anyhow::anyhow!("{reason}"))?;
-            let python_bin = ctx
-                .env_exports
-                .get("MLSTACK_PYTHON_BIN")
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(resolve_python_bin);
+            let python_bin = ctx.python_bin.to_string();
             let inst = FastVideoInstaller::new(FastVideoConfig {
                 gpu_archs: gpu_archs.clone(),
                 python_bin: python_bin.clone(),
@@ -7266,18 +7568,18 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                     }
                     FastVideoInstallStep::ManagedDependenciesPreflight => {
                         let cmd = inst.managed_dependencies_preflight();
-                        NativeCommand::from_shell_cmd(&cmd.program, &cmd.args, &cmd.env)
+                        NativeCommand::from_shell_cmd(&cmd.program, &cmd.args, &native_rocm_build_env(ctx, &cmd.env)?)
                     }
                     FastVideoInstallStep::FlashAttentionPreflight => {
                         let cmd = inst.flash_attention_preflight();
-                        NativeCommand::from_shell_cmd(&cmd.program, &cmd.args, &cmd.env)
+                        NativeCommand::from_shell_cmd(&cmd.program, &cmd.args, &native_rocm_build_env(ctx, &cmd.env)?)
                     }
                     FastVideoInstallStep::SourcePolicyPreflight => {
                         let cmd = inst.source_policy_preflight();
                         NativeCommand::from_shell_cmd_with_dir(
                             &cmd.program,
                             &cmd.args,
-                            &cmd.env,
+                            &native_rocm_build_env(ctx, &cmd.env)?,
                             cmd.working_dir,
                         )
                     }
@@ -7290,7 +7592,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                         NativeCommand::from_shell_cmd_with_dir(
                             &cmd.program,
                             &cmd.args,
-                            &cmd.env,
+                            &native_rocm_build_env(ctx, &cmd.env)?,
                             cmd.working_dir,
                         )
                     }
@@ -7299,7 +7601,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                         NativeCommand::from_shell_cmd_with_dir(
                             &cmd.program,
                             &cmd.args,
-                            &cmd.env,
+                            &native_rocm_build_env(ctx, &cmd.env)?,
                             cmd.working_dir,
                         )
                     }
@@ -7344,17 +7646,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         // ── llama-cpp ──────────────────────────────────────────────────
         "llama-cpp" => {
             use crate::installers::components::llama_cpp::{LlamaCppConfig, LlamaCppInstaller};
-            let gpu_arch = ctx
-                .env_exports
-                .get("GPU_ARCH")
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| {
-                    detect_gpu_arch().unwrap_or_else(|| {
-                        eprintln!("Warning: no GPU arch detected, falling back to gfx1100");
-                        "gfx1100".to_string()
-                    })
-                });
+            let gpu_arch = require_install_gpu_arch(ctx.env_exports, "llama.cpp")?;
             let channel = ctx
                 .env_exports
                 .get("ROCM_CHANNEL")
@@ -7423,7 +7715,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         message: format!("{} installation complete", component.name),
     });
 
-    Ok(())
+    Ok(onnx_outcome)
 }
 
 fn run_script(
@@ -7437,7 +7729,7 @@ fn run_script(
 ) -> Result<()> {
     let user_home = resolve_mlstack_user_home();
     let user_name = std::env::var("USER").unwrap_or_else(|_| "user".into());
-    let preserve_env = "HOME,USER,LOGNAME,PATH,MLSTACK_USER_HOME,MLSTACK_SKIP_TORCH_INSTALL,MLSTACK_PYTHON_BIN,MLSTACK_ENV_NAME,MLSTACK_INSTALL_METHOD,INSTALL_METHOD,PIP_BREAK_SYSTEM_PACKAGES,PIP_ROOT_USER_ACTION,UV_PIP_BREAK_SYSTEM_PACKAGES,UV_SYSTEM_PYTHON,PYTHONPATH,LD_LIBRARY_PATH,ROCM_HOME,ROCM_PATH,ROCM_VERSION,ROCM_CHANNEL,GPU_ARCH,GPU_ARCHS,PYTORCH_ROCM_ARCH,HSA_OVERRIDE_GFX_VERSION,HIP_VISIBLE_DEVICES,CUDA_VISIBLE_DEVICES,ROCR_VISIBLE_DEVICES,AITER_JIT_DIR,HIP_PATH,HIP_ROOT_DIR,ROCM_ROOT,HIPCC_BIN_DIR,VLLM_TARGET_DEVICE,VLLM_USE_ROCM,USE_ROCM,VLLM_VERSION,UV_PYTHON,DS_ACCELERATOR,FORCE,PYTORCH_REINSTALL,MLSTACK_FORCE_REINSTALL,MLSTACK_SUDO_PASSWORD,MLSTACK_TARGET_UID,MLSTACK_TARGET_GID";
+    let preserve_env = "HOME,USER,LOGNAME,PATH,MLSTACK_USER_HOME,MLSTACK_SKIP_TORCH_INSTALL,MLSTACK_PYTHON_BIN,MLSTACK_ENV_NAME,MLSTACK_INSTALL_METHOD,INSTALL_METHOD,PYTHONPATH,LD_LIBRARY_PATH,ROCM_HOME,ROCM_PATH,ROCM_VERSION,ROCM_CHANNEL,GPU_ARCH,GPU_ARCHS,PYTORCH_ROCM_ARCH,HSA_OVERRIDE_GFX_VERSION,HIP_VISIBLE_DEVICES,CUDA_VISIBLE_DEVICES,ROCR_VISIBLE_DEVICES,AITER_JIT_DIR,HIP_PATH,HIP_ROOT_DIR,ROCM_ROOT,HIPCC_BIN_DIR,VLLM_TARGET_DEVICE,VLLM_USE_ROCM,USE_ROCM,VLLM_VERSION,UV_PYTHON,DS_ACCELERATOR,FORCE,PYTORCH_REINSTALL,MLSTACK_FORCE_REINSTALL,MLSTACK_SUDO_PASSWORD,MLSTACK_TARGET_UID,MLSTACK_TARGET_GID";
 
     let venv_bin = PathBuf::from(&user_home).join("rocm_venv").join("bin");
     let local_bin = PathBuf::from(&user_home).join(".local").join("bin");
@@ -7467,6 +7759,15 @@ fn run_script(
     }
 
     let env_exports = load_mlstack_env_exports(&user_home);
+    let runtime = resolve_active_rocm_runtime(&user_home, &env_exports);
+    let rocm_prefix = &runtime.prefix;
+    let rocm_bin = PathBuf::from(&rocm_prefix).join("bin");
+    if rocm_bin.is_dir() {
+        let rocm_bin = rocm_bin.to_string_lossy();
+        if !path.split(':').any(|entry| entry == rocm_bin) {
+            path = if path.is_empty() { rocm_bin.to_string() } else { format!("{rocm_bin}:{path}") };
+        }
+    }
     let persistent_python = env_exports
         .get("MLSTACK_PYTHON_BIN")
         .map(|v| v.trim().to_string())
@@ -7521,7 +7822,7 @@ fn run_script(
     };
 
     let mut pythonpath = std::env::var("PYTHONPATH").unwrap_or_default();
-    let rocm_lib = "/opt/rocm/lib";
+    let rocm_lib = PathBuf::from(&rocm_prefix).join("lib").to_string_lossy().to_string();
     if !pythonpath.split(':').any(|entry| entry == rocm_lib) {
         if pythonpath.is_empty() {
             pythonpath = rocm_lib.to_string();
@@ -7537,11 +7838,7 @@ fn run_script(
         .collect::<Vec<_>>()
         .join(":");
 
-    let rocm_version = env_exports
-        .get("ROCM_VERSION")
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(detect_rocm_version);
+    let rocm_version = runtime.actual_version.as_deref().unwrap_or_default();
     let gpu_arch = env_exports
         .get("GPU_ARCH")
         .map(|v| v.trim().to_string())
@@ -7552,12 +7849,8 @@ fn run_script(
                 .map(|v| v.split(';').next().unwrap_or("").trim().to_string())
                 .filter(|v| !v.is_empty())
         })
-        .unwrap_or_else(|| {
-            detect_gpu_arch().unwrap_or_else(|| {
-                eprintln!("Warning: no GPU arch detected, falling back to gfx1100");
-                "gfx1100".to_string()
-            })
-        });
+        .or_else(detect_gpu_arch)
+        .unwrap_or_default();
     let py_rocm_arch = env_exports
         .get("PYTORCH_ROCM_ARCH")
         .map(|v| v.trim().to_string())
@@ -7611,27 +7904,23 @@ fn run_script(
         .env("MLSTACK_USER_HOME", &user_home)
         .env("MLSTACK_PYTHON_BIN", &python_bin)
         .env("UV_PYTHON", &python_bin)
-        .env("ROCM_HOME", "/opt/rocm")
-        .env("ROCM_PATH", "/opt/rocm")
+        .env("ROCM_HOME", &rocm_prefix)
+        .env("ROCM_PATH", &rocm_prefix)
         .env("ROCM_VERSION", &rocm_version)
         .env("ROCM_CHANNEL", "latest")
         .env("GPU_ARCH", &gpu_arch)
         .env("GPU_ARCHS", &gpu_archs)
         .env("PYTORCH_ROCM_ARCH", &py_rocm_arch)
-        .env("HIP_PATH", "/opt/rocm")
-        .env("HIP_ROOT_DIR", "/opt/rocm")
-        .env("ROCM_ROOT", "/opt/rocm")
-        .env("HIPCC_BIN_DIR", "/opt/rocm/bin")
+        .env("HIP_PATH", &rocm_prefix)
+        .env("HIP_ROOT_DIR", &rocm_prefix)
+        .env("ROCM_ROOT", &rocm_prefix)
+        .env("HIPCC_BIN_DIR", PathBuf::from(&rocm_prefix).join("bin"))
         .env("HIP_VISIBLE_DEVICES", &gpu_list)
         .env("CUDA_VISIBLE_DEVICES", &gpu_list)
         .env("ROCR_VISIBLE_DEVICES", &gpu_list)
         .env("MLSTACK_BATCH_MODE", if batch_mode { "1" } else { "0" })
         .env("MLSTACK_INSTALL_METHOD", install_method)
         .env("INSTALL_METHOD", install_method)
-        .env("PIP_BREAK_SYSTEM_PACKAGES", "1")
-        .env("PIP_ROOT_USER_ACTION", "ignore")
-        .env("UV_PIP_BREAK_SYSTEM_PACKAGES", "1")
-        .env("UV_SYSTEM_PYTHON", "1")
         .env("FORCE", force_env_value)
         .env("PYTORCH_REINSTALL", force_env_value)
         .env("MLSTACK_FORCE_REINSTALL", force_env_value)
@@ -7667,7 +7956,7 @@ fn run_script(
     if let Some(value) = hsa_override {
         command.env("HSA_OVERRIDE_GFX_VERSION", value);
     }
-    strip_hsa_override_for_therock(&mut command, &env_exports);
+    strip_hsa_override_for_therock(&mut command, &runtime);
     if component.id == "aiter" {
         command.env("AITER_JIT_DIR", aiter_jit_dir);
     }
@@ -8078,14 +8367,35 @@ fn format_user_friendly_error(component_id: &str, raw_error: &str) -> String {
     )
 }
 
+/// Resolve a build architecture without silently targeting a different GPU.
+fn require_install_gpu_arch(exports: &HashMap<String, String>, component: &str) -> Result<String> {
+    let normalize = |value: &str| {
+        let value = value.trim().to_ascii_lowercase();
+        let valid = value.strip_prefix("gfx").is_some_and(|suffix| {
+            (3..=4).contains(&suffix.len())
+                && suffix.as_bytes()[0].is_ascii_digit()
+                && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        valid.then_some(value)
+    };
+    if let Some(configured) = exports.get("GPU_ARCH").filter(|value| !value.trim().is_empty()) {
+        return normalize(configured).with_context(|| {
+            format!("{component} GPU_ARCH is not a concrete AMD GPU target: {configured:?}")
+        });
+    }
+    detect_gpu_arch()
+        .and_then(|arch| normalize(&arch))
+        .with_context(|| format!("{component} requires a detected AMD GPU architecture; refusing to guess"))
+}
+
 /// Detect GPU architecture via sysfs (NO rocminfo).
 ///
 /// Returns `None` if no discrete AMD GPU is detected or gfx arch cannot be resolved.
 /// Callers MUST handle the Option — NEVER silently default to gfx000.
 pub(crate) fn detect_gpu_arch() -> Option<String> {
     crate::gpu::detect_discrete_amd_gpus()
-        .first()
-        .and_then(|g| g.gfx_arch.clone())
+        .into_iter()
+        .find_map(|gpu| gpu.gfx_arch)
 }
 
 // NOTE (v0.3.0): iGPU classification is unified in `crate::gpu`. The former
@@ -8450,7 +8760,7 @@ fn parse_progress(line: &str) -> Option<f32> {
 fn needs_sudo() -> bool {
     #[cfg(unix)]
     {
-        unsafe { libc::geteuid() != 0 }
+        !crate::installers::common::utils::is_effective_root()
     }
     #[cfg(not(unix))]
     {
@@ -8710,6 +9020,145 @@ fn persist_benchmark_result(bench_name: &str, output: &crate::benchmark_runners:
 #[cfg(test)]
 mod tests {
     #[test]
+    fn package_purge_is_bound_to_selected_python_interpreter() {
+        let selected = "/managed/project-venv/bin/python";
+        let command = super::build_pip_uninstall(selected, &["torch", "torchvision"]);
+        match command {
+            super::NativeCommand::Pip { program, args } => {
+                assert_eq!(program, selected);
+                let expected: Vec<String> =
+                    ["-I", "-m", "pip", "--isolated", "uninstall", "-y", "torch", "torchvision"]
+                        .iter()
+                        .map(|arg| arg.to_string())
+                        .collect();
+                assert_eq!(args, expected);
+                assert!(!args.iter().any(|arg| arg == "uv" || arg == "pip3"));
+            }
+            _ => panic!("purge must use selected Python's pip module"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verification_interpreter_is_identified_by_venv_prefix_not_python_symlink() {
+        let home = tempfile::tempdir().unwrap();
+        let selected = home.path().join(".mlstack/envs/selected");
+        let other = home.path().join(".mlstack/envs/other");
+        for env_dir in [&selected, &other] {
+            let output = std::process::Command::new("python3")
+                .args(["-m", "venv", "--without-pip"])
+                .arg(env_dir)
+                .output()
+                .expect("python3 must be available to create venv verification fixtures");
+            assert!(
+                output.status.success(),
+                "venv fixture creation failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let selected_python = selected.join("bin/python");
+        let other_python = other.join("bin/python");
+        assert_eq!(
+            std::fs::canonicalize(&selected_python).unwrap(),
+            std::fs::canonicalize(&other_python).unwrap(),
+            "independent venv executables normally resolve to the same base Python"
+        );
+        assert!(super::python_has_expected_prefix(
+            selected_python.to_str().unwrap(),
+            &selected
+        ));
+        assert!(
+            !super::python_has_expected_prefix(other_python.to_str().unwrap(), &selected),
+            "another venv using the same base interpreter must not pass selected-scope verification"
+        );
+    }
+
+    #[test]
+    fn named_scope_skips_only_shared_shell_environment_actions() {
+        for id in ["permanent-env", "basic-env", "enhanced-env"] {
+            assert!(is_shared_environment_action(id));
+        }
+        for id in ["rocm", "pytorch", "aiter", "verify-basic"] {
+            assert!(!is_shared_environment_action(id));
+        }
+    }
+
+    #[test]
+    fn process_gpu_masks_are_not_combined_with_stale_shared_masks() {
+        let shared = HashMap::from([
+            ("ROCR_VISIBLE_DEVICES".into(), "2".into()),
+            ("HIP_VISIBLE_DEVICES".into(), "0".into()),
+        ]);
+        let configured = gpu_visibility_with(&shared, |_| None);
+        assert_eq!(configured[0].1.as_deref(), Some("2"));
+        assert_eq!(configured[1].1.as_deref(), Some("0"));
+        let process = gpu_visibility_with(&shared, |key|
+            (key == "HIP_VISIBLE_DEVICES").then(|| "1".into()));
+        assert_eq!(process[0].1, None, "never invent a physical ROCr mask from HIP position");
+        assert_eq!(process[1].1.as_deref(), Some("1"));
+        let explicit_clear = gpu_visibility_with(&shared, |key|
+            (key == "ROCR_VISIBLE_DEVICES").then(String::new));
+        assert_eq!(explicit_clear[0].1.as_deref(), Some(""));
+        assert_eq!(explicit_clear[1].1, None);
+    }
+
+    #[test]
+    fn native_python_env_is_bound_to_selected_install_target() {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let exports = std::collections::HashMap::from([
+            ("MLSTACK_PYTHON_BIN".to_string(), "/foreign/global/bin/python".to_string()),
+            ("UV_PYTHON".to_string(), "/foreign/global/bin/python".to_string()),
+        ]);
+        let ctx = super::NativeInstallerContext {
+            sudo_password: None,
+            batch_mode: true,
+            install_method: "venv",
+            sender: &sender,
+            user_home: "/tmp/mlstack-test-home",
+            env_exports: &exports,
+            vllm_version_lag: 0,
+            vllm_version_min_age_days: 0,
+            target_version: None,
+            python_bin: "/managed/named/bin/python",
+            rocm_runtime: &std::cell::OnceCell::new(),
+        };
+        let env = super::build_common_env(&ctx);
+        for key in ["MLSTACK_PYTHON_BIN", "UV_PYTHON"] {
+            assert_eq!(env.iter().filter(|(name, _)| name.as_str() == key).count(), 1);
+            assert_eq!(
+                env.iter().rev().find(|(candidate, _)| candidate.as_str() == key).map(|(_, value)| value.as_str()),
+                Some("/managed/named/bin/python"),
+                "native command env must override stale shared exports for {key}"
+            );
+        }
+        assert_eq!(ctx.python_bin, "/managed/named/bin/python");
+    }
+
+    #[test]
+    fn rejected_global_environment_cannot_fall_back_to_foreign_python() {
+        let result = super::require_global_python(Err(anyhow::anyhow!("untrusted global path")));
+        assert!(result.is_err(), "global setup errors must reach the fail-closed branch");
+    }
+
+    #[test]
+    fn named_env_does_not_rewrite_shared_mlstack_env() {
+        let _env = crate::test_support::lock_env();
+        let previous = std::env::var("MLSTACK_ENV_NAME").ok();
+        std::env::set_var("MLSTACK_ENV_NAME", "isolated-test");
+        let home = tempfile::tempdir().unwrap();
+        let shared = home.path().join(".mlstack_env");
+        std::fs::write(&shared, "# preserve shared user state\nexport KEEP_ME=1\n").unwrap();
+        let before = std::fs::read(&shared).unwrap();
+        let result = super::ensure_mlstack_env(home.path().to_str().unwrap(), "venv", true).unwrap();
+        assert!(matches!(result, super::EnvUpdate::Unchanged));
+        assert_eq!(std::fs::read(&shared).unwrap(), before);
+        match previous {
+            Some(value) => std::env::set_var("MLSTACK_ENV_NAME", value),
+            None => std::env::remove_var("MLSTACK_ENV_NAME"),
+        }
+    }
+
+    #[test]
     fn pin_pip_requirement_pins_target_and_drops_upgrade() {
         let a: Vec<String> = ["-m", "pip", "install", "--upgrade", "deepspeed", "einops"]
             .iter()
@@ -8842,14 +9291,134 @@ mod tests {
     }
 
     use super::*;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     // ── safe_rocm_path: real ROCm CLI tools must win over pip shims ────
     // Regression: rocm-sdk-core's rocminfo shim in ~/.mlstack/global/bin exits
     // 8 (HSA out of resources) but precedes /opt/rocm/bin on PATH, breaking
     // aiter's chip_info. safe_rocm_path must put /opt/rocm/bin first.
+
+    #[test]
+    fn process_rocm_channel_overrides_shared_latest() {
+        let mut exports = HashMap::new();
+        exports.insert("ROCM_CHANNEL".into(), "latest".into());
+        let _lock = crate::test_support::lock_env();
+        let old_channel = std::env::var("ROCM_CHANNEL").ok();
+        let old_version = std::env::var("ROCM_VERSION").ok();
+        std::env::set_var("ROCM_CHANNEL", "stable");
+        std::env::remove_var("ROCM_VERSION");
+        assert_eq!(effective_rocm_selector(&exports), ("7.14.0".into(), "stable".into()));
+        restore_test_env("ROCM_CHANNEL", old_channel);
+        restore_test_env("ROCM_VERSION", old_version);
+    }
+
+    #[test]
+    fn no_file_selector_defaults_to_latest() {
+        let _lock = crate::test_support::lock_env();
+        let old_channel = std::env::var("ROCM_CHANNEL").ok();
+        let old_version = std::env::var("ROCM_VERSION").ok();
+        std::env::remove_var("ROCM_CHANNEL");
+        std::env::remove_var("ROCM_VERSION");
+        assert_eq!(effective_rocm_selector(&HashMap::new()), ("7.14.1".into(), "latest".into()));
+        restore_test_env("ROCM_CHANNEL", old_channel);
+        restore_test_env("ROCM_VERSION", old_version);
+    }
+
+    #[test]
+    fn native_fallback_reports_version_from_selected_prefix_not_requested_target() {
+        let _lock = crate::test_support::lock_env();
+        let old_channel = std::env::var("ROCM_CHANNEL").ok();
+        let old_version = std::env::var("ROCM_VERSION").ok();
+        let old_path = std::env::var("ROCM_PATH").ok();
+        std::env::set_var("ROCM_CHANNEL", "latest");
+        std::env::remove_var("ROCM_VERSION");
+        let home = tempfile::tempdir().unwrap();
+        let native = home.path().join("native-rocm");
+        std::fs::create_dir_all(native.join(".info")).unwrap();
+        std::fs::write(native.join(".info/version"), "7.2.4\n").unwrap();
+        std::env::set_var("ROCM_PATH", &native);
+        let active = resolve_active_rocm_runtime(home.path().to_str().unwrap(), &HashMap::new());
+        assert_eq!(active.prefix, native.to_string_lossy());
+        assert_eq!(active.actual_version.as_deref(), Some("7.2.4"));
+        assert_eq!(active.desired_version, "7.14.1");
+        assert_eq!(active.desired_channel, "latest");
+        assert_eq!(active.effective_channel.as_deref(), Some("legacy"));
+        restore_test_env("ROCM_CHANNEL", old_channel);
+        restore_test_env("ROCM_VERSION", old_version);
+        restore_test_env("ROCM_PATH", old_path);
+    }
+
+    #[test]
+    fn native_prefix_without_proven_version_does_not_claim_default_selector() {
+        let _lock = crate::test_support::lock_env();
+        let old_channel = std::env::var("ROCM_CHANNEL").ok();
+        let old_version = std::env::var("ROCM_VERSION").ok();
+        let old_path = std::env::var("ROCM_PATH").ok();
+        std::env::set_var("ROCM_CHANNEL", "latest");
+        std::env::remove_var("ROCM_VERSION");
+        let home = tempfile::tempdir().unwrap();
+        let native = home.path().join("native-rocm");
+        std::fs::create_dir_all(&native).unwrap();
+        std::env::set_var("ROCM_PATH", &native);
+        let active = resolve_active_rocm_runtime(home.path().to_str().unwrap(), &HashMap::new());
+        assert_eq!(active.actual_version, None);
+        assert_eq!(active.desired_version, "7.14.1");
+        restore_test_env("ROCM_CHANNEL", old_channel);
+        restore_test_env("ROCM_VERSION", old_version);
+        restore_test_env("ROCM_PATH", old_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_file_selector_resolves_installed_default_wheel() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = crate::test_support::lock_env();
+        let old_channel = std::env::var("ROCM_CHANNEL").ok();
+        let old_version = std::env::var("ROCM_VERSION").ok();
+        std::env::remove_var("ROCM_CHANNEL");
+        std::env::remove_var("ROCM_VERSION");
+        let home = tempfile::tempdir().unwrap();
+        let venv = home.path().join(".mlstack/rocm/7.14.1");
+        let site = venv.join("lib/python3.12/site-packages");
+        let sdk = site.join("_rocm_sdk_core");
+        std::fs::create_dir_all(venv.join("bin")).unwrap();
+        std::fs::write(venv.join("bin/python"), "python").unwrap();
+        std::fs::create_dir_all(site.join("rocm_sdk_core-7.14.1.dist-info")).unwrap();
+        std::fs::create_dir_all(sdk.join(".info")).unwrap();
+        std::fs::write(sdk.join(".info/version"), "7.14.1\n").unwrap();
+        std::fs::create_dir_all(sdk.join("bin")).unwrap();
+        let hipcc = sdk.join("bin/hipcc");
+        std::fs::write(&hipcc, "#!/bin/sh\necho 'HIP version: 7.14.60850-0000000'\n").unwrap();
+        std::fs::set_permissions(&hipcc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(sdk.join("lib")).unwrap();
+        std::fs::write(sdk.join("lib/libamdhip64.so"), "library").unwrap();
+        let runtime = resolve_active_rocm_runtime(home.path().to_str().unwrap(), &HashMap::new());
+        assert_eq!(runtime.prefix, sdk.to_string_lossy());
+        assert_eq!(runtime.actual_version.as_deref(), Some("7.14.1"));
+        assert!(runtime.rocminfo().is_err(), "must not fall through to an ambient rocminfo");
+        let selected_info = sdk.join("bin/rocminfo");
+        std::fs::write(&selected_info, "#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(runtime.rocminfo().unwrap(), selected_info);
+        restore_test_env("ROCM_CHANNEL", old_channel);
+        restore_test_env("ROCM_VERSION", old_version);
+    }
+
+    fn restore_test_env(key: &str, value: Option<String>) {
+        if let Some(value) = value { std::env::set_var(key, value); } else { std::env::remove_var(key); }
+    }
+
+    #[test]
+    fn safe_path_preserves_selected_command_path_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("sdk");
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::create_dir_all(prefix.join("hip/bin")).unwrap();
+        let inherited = "/custom/cmd/bin:/usr/bin";
+        let result = safe_rocm_path_for_command(inherited, prefix.to_str().unwrap(), false).unwrap();
+        assert!(result.starts_with(&format!("{}:{}:", prefix.join("bin").display(), prefix.join("hip/bin").display())));
+        assert!(result.ends_with(inherited));
+        assert!(safe_rocm_path_for_command(inherited, prefix.to_str().unwrap(), true).is_none(),
+            "privileged commands must not receive user-managed ROCm bins in PATH");
+    }
 
     #[test]
     fn test_safe_rocm_path_prepends_rocm_bin() {
@@ -9033,7 +9602,6 @@ mod tests {
     #[test]
     fn test_persist_onnx_install_status_writes_clean_status_artifact() {
         let _global_env = crate::test_support::lock_env();
-        let _guard = ENV_LOCK.lock().unwrap();
         let old_home = std::env::var("HOME").ok();
         let old_tmpdir = std::env::var("TMPDIR").ok();
         let old_log_dir = std::env::var("MLSTACK_LOG_DIR").ok();
@@ -9095,7 +9663,6 @@ mod tests {
     #[test]
     fn test_persist_full_suite_keeps_nested_results() {
         let _global_env = crate::test_support::lock_env();
-        let _guard = ENV_LOCK.lock().unwrap();
         let old_home = std::env::var("HOME").ok();
         let old_tmpdir = std::env::var("TMPDIR").ok();
         let old_log_dir = std::env::var("MLSTACK_LOG_DIR").ok();
@@ -9294,6 +9861,26 @@ mod tests {
         let msg = format_user_friendly_error("rocm", "package not found: amdgpu-dkms");
         assert!(msg.contains("ROCm"), "Should mention ROCm specifically");
         assert!(msg.contains("repositories"), "Should mention repositories");
+    }
+
+    #[test]
+    fn already_sudo_password_is_configured_for_stdin() {
+        let args = vec!["apt-get".to_string(), "install".to_string(), "-y".to_string(), "rocm".to_string()];
+        assert_eq!(already_sudo_password_args(&args), vec![
+            "-S", "-p", "", "apt-get", "install", "-y", "rocm"
+        ]);
+        let sudo_flags = vec!["-E".to_string(), "-u".to_string(), "builder".to_string(), "apt-get".to_string()];
+        assert_eq!(already_sudo_password_args(&sudo_flags), vec!["-S", "-p", "", "-E", "-u", "builder", "apt-get"]);
+    }
+
+    #[test]
+    fn native_therock_preflight_requires_detected_gpu_arch() {
+        use crate::installers::components::rocm::RocmChannel;
+        assert!(requires_native_therock_gpu_arch(RocmChannel::Latest, false));
+        assert!(requires_native_therock_gpu_arch(RocmChannel::Stable, false));
+        assert!(!requires_native_therock_gpu_arch(RocmChannel::Latest, true));
+        assert!(!requires_native_therock_gpu_arch(RocmChannel::Preview, false));
+        assert!(!requires_native_therock_gpu_arch(RocmChannel::Legacy, false));
     }
 
     #[test]
@@ -9811,6 +10398,16 @@ mod tests {
     // ── R46: the MIGraphX patch is embedded, not read from the source tree ──
 
     #[test]
+    fn rejects_invalid_arch_override_and_preserves_exact_gfx_targets() {
+        let mut exports = HashMap::from([("GPU_ARCH".to_string(), " GFX90A ".to_string())]);
+        assert_eq!(require_install_gpu_arch(&exports, "fixture").unwrap(), "gfx90a");
+        exports.insert("GPU_ARCH".into(), "gfx1201".into());
+        assert_eq!(require_install_gpu_arch(&exports, "fixture").unwrap(), "gfx1201");
+        exports.insert("GPU_ARCH".into(), "unknown".into());
+        assert!(require_install_gpu_arch(&exports, "fixture").is_err());
+    }
+
+    #[test]
     fn test_embedded_migraphx_patch_is_a_real_diff() {
         assert!(
             !MIGRAPHX_CORE_PATCH.is_empty(),
@@ -9994,20 +10591,21 @@ mod tests {
 
     #[test]
     fn test_registry_location_records_freetoken_dedicated_venv() {
+        let _env = crate::test_support::lock_env();
         let home = tempfile::tempdir().expect("tempdir");
         let home_str = home.path().to_string_lossy().to_string();
 
         // No receipt means no verified install location. Once activated, the
         // exact path from the receipt is authoritative (not a reconstructed
         // default or a per-process candidate guess).
-        assert_eq!(registry_location_for("freetoken", &home_str), None);
+        assert_eq!(registry_location_for("freetoken", &home_str, None, None), None);
         let active_venv = home.path().join(".mlstack/generations/ft-v2/venv");
         let active_clone = home.path().join(".mlstack/generations/ft-v2/clone");
         crate::installers::components::freetoken::publish_freetoken_generation(
             home.path(), &active_venv, &active_clone, "registry-location",
         )
         .unwrap();
-        let ft = registry_location_for("freetoken", &home_str).expect("active receipt");
+        let ft = registry_location_for("freetoken", &home_str, None, None).expect("active receipt");
         assert_eq!(
             ft,
             crate::installers::components::freetoken::freetoken_install_location(home.path()),
@@ -10018,14 +10616,56 @@ mod tests {
         // Every other component keeps the shared answer (named/global env, or the
         // pinned interpreter) — the gate is `id == "freetoken"` and nothing else.
         assert_eq!(
-            registry_location_for("vllm", &home_str),
+            registry_location_for("vllm", &home_str, None, None),
             install_target_location(),
             "shared packages must keep install_target_location()"
         );
         assert_eq!(
-            registry_location_for("pytorch", &home_str),
+            registry_location_for("pytorch", &home_str, None, None),
             install_target_location()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_location_tracks_explicit_managed_venv_not_existing_global() {
+        let _env = crate::test_support::lock_env();
+        let previous = ["MLSTACK_USER_HOME", "MLSTACK_PYTHON_BIN", "MLSTACK_ENV_NAME"]
+            .map(|key| (key, std::env::var(key).ok()));
+        let home = tempfile::tempdir().unwrap();
+        let global = home.path().join(".mlstack/global");
+        let explicit = home.path().join(".mlstack/envs/explicit");
+        std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(explicit.parent().unwrap()).unwrap();
+        for directory in [&global, &explicit] {
+            let status = std::process::Command::new("python3")
+                .args(["-m", "venv"])
+                .arg(directory)
+                .status();
+            if !matches!(status, Ok(status) if status.success()) {
+                for (key, value) in previous {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+                return;
+            }
+        }
+        std::env::set_var("MLSTACK_USER_HOME", home.path());
+        std::env::set_var("MLSTACK_PYTHON_BIN", explicit.join("bin/python"));
+        std::env::remove_var("MLSTACK_ENV_NAME");
+        assert_eq!(
+            super::install_target_location().as_deref(),
+            Some(explicit.to_string_lossy().as_ref()),
+            "an existing default global venv must not capture seals for an explicit target"
+        );
+        for (key, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
     }
 
     // ── R09 wiring: the merge must not strip ~/.mlstack/bin from PATH ────
@@ -10229,6 +10869,7 @@ mod tests {
     /// fix an overlay installed after `~/.mlstack_env` already existed reached
     /// fish and never reached bash, silently downgrading multi-GPU collectives
     /// to the stock librccl on bash while fish worked.
+    #[cfg(unix)]
     #[test]
     fn test_merge_path_keeps_the_managed_rccl_overlay_and_is_idempotent() {
         use std::os::unix::fs::PermissionsExt;

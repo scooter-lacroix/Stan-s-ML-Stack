@@ -119,6 +119,7 @@ pub const MANAGED_COMFY_EXTRAS: &[&str] = &[
 /// requirement lines also fail closed rather than being silently lost.
 pub fn prepare_requirements(python_bin: &str, filtered_body: &str) -> std::io::Result<String> {
     const SCRIPT: &str = r##"
+import re
 import sys
 from pip._vendor.packaging.requirements import Requirement
 from pip._vendor.packaging.utils import canonicalize_name
@@ -156,7 +157,7 @@ for line in lines:
         )
     # pip accepts whitespace-delimited inline comments; don't confuse URL
     # fragments with comments.
-    requirement_text = s.split(" #", 1)[0].strip()
+    requirement_text = re.split(r"\s+#", s, maxsplit=1)[0].strip()
     try:
         req = Requirement(requirement_text)
     except Exception as e:
@@ -934,6 +935,13 @@ mod tests {
             .to_ascii_lowercase()
             .contains(&PYOPENGL_PACKAGE.to_ascii_lowercase()));
         assert!(!marker.contains("python_version"));
+        let tabbed = prepare_requirements(&py, "PyOpenGL==3.1.10\t# managed\n")
+            .expect("pip accepts tab-separated comments");
+        assert!(tabbed.contains("pyopengl==3.1.10"));
+        assert!(!tabbed.contains("# managed"));
+        let direct = "demo @ https://example.org/demo.whl#sha256=abcd\t# retained\n";
+        let prepared = prepare_requirements(&py, direct).expect("URL fragments are not comments");
+        assert!(prepared.contains(direct.trim_end()));
         let normal = prepare_requirements(&py, "other_pkg>=1 # retained\n")
             .expect("ordinary package requirements remain supported");
         assert!(normal.contains("other_pkg>=1 # retained"));

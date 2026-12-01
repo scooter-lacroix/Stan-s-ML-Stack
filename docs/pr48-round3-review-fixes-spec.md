@@ -454,17 +454,20 @@ Line 455 replaces ALL dims ≤ 0 with `batch`. Two problems: (a) a fixed `0` axi
 ONNX and replacing it feeds a shape the model does not declare; (b) dynamic axes other
 than batch (sequence, hidden) get the wrong value.
 
-**Required.** Substitute `batch` only for SYMBOLIC/unknown dims; keep integer dims
-unchanged including `0`. For other dynamic axes, allow the model's own declared dynamic
-value or leave the dimension to the model — do not force `batch`.
+**Accepted behavior.** Preserve concrete axes including zero. Infer the batch
+size only for a recognizable batch axis. Require an explicit symbolic-dimension
+assignment for other named dynamic axes, and report unnamed non-batch dynamic
+axes as unsupported.
 
 ### S3 — P3 — signed integer feeds never negative
 
 `info.min..info.max` ignored; values generated in `[0, min(1024, max+1))`. Signed types
 never see a negative input.
 
-**Required.** For signed integer types generate across a range that includes negatives
-(bounded, e.g. `[-min(1024,|min|), min(1024,max)]`); unsigned stays non-negative.
+**Accepted behavior.** The harness cannot assume whether a signed input is a
+tensor shape, token IDs, indices, or numerical data. Keep default synthesized
+integer values nonnegative for both signed and unsigned widths. A separate
+model-aware test can supply negative values where the model permits them.
 
 ### S4 — P3 — scalar (`shape []`) inputs crash the generator
 

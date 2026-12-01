@@ -35,6 +35,10 @@ The script builds ONE InferenceSession per lever and forces the first
 sess.run() (the point where MIGraphX EP compiles lazily). Session build time
 is reported separately so you can see the 6s-build / hang-on-run split.
 
+This diagnostic is Linux-only and uses process-group isolation. For a
+supplied model, specify non-batch dynamic axes with --symbolic-dim NAME=SIZE.
+Integer inputs remain nonnegative by default (shapes, indices, and token IDs).
+
 Output: a summary table plus a recommended working configuration.
 """
 
@@ -51,6 +55,10 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+
+if __name__ == "__main__" and not sys.platform.startswith("linux"):
+    raise SystemExit("The MIGraphX compile diagnostic requires Linux process-group isolation; "
+                     "run it on Linux or a ROCm-capable WSL2 instance.")
 
 import numpy as np
 
@@ -479,26 +487,35 @@ def build_feed_array(onnx_type: str, dims: list):
         values = np.arange(element_count, dtype=np.uint8).reshape(tuple(dims))
         return values % 2 == 0
     if np.issubdtype(dtype, np.floating):
-        values = np.arange(element_count, dtype=dtype).reshape(tuple(dims))
-        return values / max(1, element_count)
+        # Normalize before casting so a large float16 feed never overflows.
+        values = np.arange(element_count, dtype=np.float64) / max(1, element_count)
+        return values.astype(dtype).reshape(tuple(dims))
     if np.issubdtype(dtype, np.integer):
-        # Small deterministic values fit every supported width.
-        info = np.iinfo(dtype)
-        values = np.arange(element_count, dtype=dtype).reshape(tuple(dims))
-        # Use max (not max+1): NumPy 2 rejects a Python scalar outside uint8's
-        # representable range during modulo, even though the result would fit.
-        return values % min(1024, int(info.max))
+        # Modular arithmetic must happen before casting to a narrow dtype:
+        # int8 arange wraps after 127, corrupting otherwise shape-safe inputs.
+        limit = min(1024, int(np.iinfo(dtype).max) + 1)
+        values = np.arange(element_count, dtype=np.int32) % limit
+        return values.astype(dtype).reshape(tuple(dims))
     raise ValueError(f"unsupported input type {onnx_type}")
 
 
 def resolve_feed_dims(shape: list, batch: int, symbolic_dims: dict[str, int]) -> list[int]:
-    """Preserve static (including zero) axes and honor per-axis symbolic values."""
-    return [
-        d if isinstance(d, int) and d >= 0
-        else symbolic_dims.get(d, batch) if isinstance(d, str)
-        else batch
-        for d in shape
-    ]
+    """Preserve concrete axes; never invent values for non-batch dynamic axes."""
+    dims = []
+    for axis, d in enumerate(shape):
+        if isinstance(d, int) and d >= 0:
+            dims.append(d)
+        elif isinstance(d, str) and d in symbolic_dims:
+            dims.append(symbolic_dims[d])
+        elif axis == 0 and (d is None or isinstance(d, int)
+                            or (isinstance(d, str) and d.lower() in {"batch", "batch_size"})):
+            dims.append(batch)
+        elif isinstance(d, str) and d:
+            raise ValueError(f"dynamic axis {axis} ({d!r}) needs --symbolic-dim {d}=SIZE")
+        else:
+            raise ValueError(f"unnamed dynamic axis {axis}; give the axis a name in the model "
+                             "and pass --symbolic-dim NAME=SIZE")
+    return dims
 
 
 # ---------------------------------------------------------------------------
@@ -555,8 +572,11 @@ def run_lever(model_path: str, lever: Lever, work_dir: str) -> RunResult:
         batch = lever.dims[0]
         feed = {}
         for inp in session.get_inputs():
-            dims = resolve_feed_dims(inp.shape, batch, _SYMBOLIC_DIMS)
-            feed[inp.name] = build_feed_array(inp.type, dims)
+            try:
+                dims = resolve_feed_dims(inp.shape, batch, _SYMBOLIC_DIMS)
+                feed[inp.name] = build_feed_array(inp.type, dims)
+            except ValueError as exc:
+                raise ValueError(f"input {inp.name!r}: {exc}") from exc
 
         run_t0 = time.monotonic()
         session.run(None, feed)
@@ -697,6 +717,18 @@ def _selftest_dtype_mapping() -> None:
             "integer feed must be deterministic")
     _assert(resolve_feed_dims(["batch", 0, 7], 3, {"batch": 5}) == [5, 0, 7],
             "symbolic and static dimensions must be handled per-axis")
+    _assert(resolve_feed_dims(["batch", "sequence"], 2, {"sequence": 7}) == [2, 7],
+            "explicit non-batch shape must override the old batch guess")
+    try:
+        resolve_feed_dims(["batch", "sequence"], 2, {})
+    except ValueError as exc:
+        _assert("--symbolic-dim sequence=SIZE" in str(exc), "missing axis should be actionable")
+    else:
+        raise AssertionError("unmapped sequence must not use the batch size")
+    _assert(np.isfinite(build_feed_array("tensor(float16)", [400, 400])).all(),
+            "large half-precision feeds must remain finite")
+    _assert((build_feed_array("tensor(int8)", [300]) >= 0).all(),
+            "shape-safe integer values must stay nonnegative after wrap")
 
 
 def _selftest_shape_lever_gating() -> None:

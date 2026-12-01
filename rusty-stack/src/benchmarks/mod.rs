@@ -532,8 +532,12 @@ def _gpu_info_from_env():
                 selected.append(tokens[position])
         return selected
 
-    indices = apply_relative_mask(indices, os.environ.get("HIP_VISIBLE_DEVICES"))
-    indices = apply_relative_mask(indices, os.environ.get("CUDA_VISIBLE_DEVICES"))
+    # ROCm uses HIP_VISIBLE_DEVICES as its primary CUDA alias; do not apply
+    # the two spellings as sequential filters.
+    hip_mask = os.environ.get("HIP_VISIBLE_DEVICES")
+    cuda_mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    effective_mask = hip_mask if (hip_mask and hip_mask.strip()) or cuda_mask is None else cuda_mask
+    indices = apply_relative_mask(indices, effective_mask)
     if not indices:
         return [], [], [], [], ""
     names = [s.strip() for s in os.environ.get("MLSTACK_GPU_NAMES", "").split(",") if s.strip()]
@@ -805,27 +809,51 @@ def _load_torch():
 
 
 def _parse_visible_gpu_indices():
-    """Mask tokens (ordinals or GPU-<uuid>) from the first set visibility var.
+    """Physical ROCr identities after applying the effective visibility mask.
 
-    Returned VERBATIM as strings: with a UUID mask there is no numeric global
-    index — the Nth visible torch device simply corresponds to the Nth mask
-    entry, so the token itself is the device identity."""
-    for key in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
-        raw = os.environ.get(key, "").strip()
-        if not raw:
-            continue
+    Without a physical ROCr base, HIP/CUDA positions are runtime slots, not
+    DRM card indices; keep them only as labels, never as host PCI identities.
+    """
+    def parse(raw):
+        if raw is None:
+            return None
+        if raw == "":
+            return []
+        values = [part.strip() for part in raw.split(",")]
+        if any(not value or not (value.isdigit() or (value.startswith("GPU-") and len(value) > 4)) for value in values):
+            return []
+        return values
 
-        values = []
-        for token in raw.split(","):
-            token = token.strip()
-            if not token:
-                continue
-            if token.isdigit() or (token.startswith("GPU-") and len(token) > 4):
-                values.append(token)
-
-        if values:
-            return values
-    return []
+    rocr = parse(os.environ.get("ROCR_VISIBLE_DEVICES"))
+    if rocr is None:
+        # A HIP/CUDA position alone cannot establish a DRM card identity.
+        hip = parse(os.environ.get("HIP_VISIBLE_DEVICES"))
+        if hip is not None:
+            return hip
+        return parse(os.environ.get("CUDA_VISIBLE_DEVICES")) or []
+    if not rocr:
+        return []
+    hip = os.environ.get("HIP_VISIBLE_DEVICES")
+    mask = hip if hip is not None else os.environ.get("CUDA_VISIBLE_DEVICES")
+    if mask is None:
+        return rocr
+    if mask == "":
+        return []
+    selected = []
+    for item in mask.split(","):
+        item = item.strip()
+        if not item:
+            return []
+        if item.isdigit():
+            index = int(item)
+            if index >= len(rocr):
+                return []
+            selected.append(rocr[index])
+        elif item.startswith("GPU-") and item in rocr:
+            selected.append(item)
+        else:
+            return []
+    return selected
 
 
 def _coerce_smi_value(entry, key):
@@ -861,10 +889,11 @@ def _normalize_pci_address(value):
         return ""
     if not (all(c in "0123456789abcdef" for c in domain) and all(c in "0123456789abcdef" for c in bus)):
         return ""
-    device, _function = rest.split(".", 1)
-    if not device or not all(c in "0123456789abcdef" for c in device):
+    device, function = rest.split(".", 1)
+    if (not device or not all(c in "0123456789abcdef" for c in device)
+            or not function or not all(c in "0123456789abcdef" for c in function)):
         return ""
-    return f"{int(domain, 16):04x}:{bus}:{device}"
+    return f"{int(domain, 16):04x}:{bus}:{device}.{function}"
 
 
 def _normalize_uuid(value):
@@ -872,7 +901,11 @@ def _normalize_uuid(value):
     text = str(value or "").strip().lower()
     if text.startswith("gpu-"):
         text = text[4:]
-    return text if len(text) > 4 and all(c in "0123456789abcdef" for c in text) else ""
+    if text.startswith("0x"):
+        text = text[2:]
+    if not (1 <= len(text) <= 16 and all(c in "0123456789abcdef" for c in text)):
+        return ""
+    return text.zfill(16)
 
 
 def _smi_device_identities(entry):
@@ -906,7 +939,7 @@ def _enumerate_smi_devices(reading=None):
     the production path samples once per torch row.
     """
     if reading is None:
-        args = ["rocm-smi", "--showproductname", "--showuniqueid", "--json"]
+        args = ["rocm-smi", "--showproductname", "--showuniqueid", "--showbus", "--json"]
     else:
         args = [
             "rocm-smi",
@@ -933,39 +966,26 @@ def _enumerate_smi_devices(reading=None):
 
 
 def _torch_device_identities(torch, props, visible_token):
-    """(pci, uuid) for a torch device, from the uevent node or the mask token."""
+    """(pci, uuid) from the torch device's own properties or physical UUID.
+
+    A HIP/ROCr ordinal is not a DRM card index. Never use it to construct a
+    /sys/class/drm/cardN path; absent a verified PCI/UUID identity, leave SMI
+    telemetry unmatched instead of borrowing another card's values.
+    """
     pci = ""
     uuid = ""
-    try:
-        import re
-
-        for node in (
-            f"/sys/class/drm/card{visible_token}/device/uevent",
-            f"/sys/class/drm/card{visible_token}/device",
-        ):
+    logical = getattr(props, "pci_bus_id", None)
+    if isinstance(logical, str):
+        pci = _normalize_pci_address(logical)
+        if pci:
             try:
-                real = os.path.realpath(node)
-            except Exception:
-                continue
-            found = re.search(r"([0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7])", real)
-            if found:
-                pci = _normalize_pci_address(found.group(1))
-                if pci:
-                    break
-        if pci and not uuid:
-            slot = pci.split(":", 1)[1]
-            try:
-                with open(f"/sys/bus/pci/devices/0000:{slot}/unique_id", "r", encoding="utf-8") as handle:
+                with open(f"/sys/bus/pci/devices/{pci}/unique_id", "r", encoding="utf-8") as handle:
                     uuid = _normalize_uuid(handle.read())
             except Exception:
                 uuid = ""
-        if not uuid and not pci:
-            logical = getattr(props, "pci_bus_id", None)
-            if isinstance(logical, str):
-                pci = _normalize_pci_address(logical)
-    except Exception:
-        pass
     if not uuid:
+        uuid = _normalize_uuid(getattr(props, "uuid", ""))
+    if not uuid and str(visible_token).startswith("GPU-"):
         uuid = _normalize_uuid(visible_token)
     return pci, uuid
 
@@ -2961,6 +2981,7 @@ class _FakeProps:
         self.total_memory = 16 * 10 ** 9
         self.multi_processor_count = 96
         self.max_frequency = 2 * 10 ** 9
+        self.pci_bus_id = {torch_pci:?}
 
 class _FakeDevice:
     def __init__(self, index):
@@ -3006,8 +3027,12 @@ class _FakeResult:
         self.stdout = json.dumps(payload)
 
 class _FakeSubprocess:
+    last_args = []
+    saw_showbus = False
     @staticmethod
     def run(args, **kwargs):
+        _FakeSubprocess.last_args = list(args)
+        _FakeSubprocess.saw_showbus = _FakeSubprocess.saw_showbus or "--showbus" in args
         if "-d" in args:
             return _FakeResult(SMI_BY_INDEX[args[args.index("-d") + 1]])
         return _FakeResult(ALL_SMI)
@@ -3023,13 +3048,14 @@ def _fake_realpath(path):
 def _fake_getenv(name, default=None):
     return "0" if name == "ROCR_VISIBLE_DEVICES" else default
 
-# No sysfs on the test host: neither a PCI address nor a unique_id may leak in.
+# No sysfs on the test host: identity comes from torch's PCI properties, not
+# interpreting a runtime ordinal as a DRM card index.
 rusty_bench.subprocess = _FakeSubprocess
 rusty_bench.shutil = _FakeShutil
 rusty_bench._load_torch = lambda: _FakeTorch()
 rusty_bench._probe_gpu_runtime = lambda: (True, "", {{}})
 rusty_bench.os = type("_O", (), {{
-    "environ": {{"ROCR_VISIBLE_DEVICES": "0"}},
+    "environ": {{"ROCR_VISIBLE_DEVICES": "1", "HIP_VISIBLE_DEVICES": "0", "CUDA_VISIBLE_DEVICES": "1"}},
     "getenv": staticmethod(_fake_getenv),
     "path": type("_P", (), {{
         "realpath": staticmethod(_fake_realpath),
@@ -3042,10 +3068,15 @@ rusty_bench.os = type("_O", (), {{
     }}),
 }})
 
+visible = rusty_bench._parse_visible_gpu_indices()
 ok, metrics, errors = rusty_bench._gpu_info()
-print(json.dumps(metrics.get("gpus", [])))
+print(json.dumps([visible, metrics.get("gpus", []),
+                  rusty_bench._normalize_uuid("0x1234abcd"),
+                  rusty_bench._normalize_pci_address("0001:0C:00.0"),
+                  _FakeSubprocess.saw_showbus]))
 "#,
             realpath_card = format!("{:?}", realpath_card),
+            torch_pci = if realpath_card.contains("0e:00.0") { "0000:0e:00.0" } else { "0000:0C:00.0" },
         );
         // The helper only needs SOME working interpreter: prefer the resolved
         // managed python, but fall back to PATH when that path does not exist
@@ -3086,8 +3117,12 @@ print(json.dumps(metrics.get("gpus", [])))
         // iGPU's rocm-smi entry at -d 0 — replacing the name with "Radeon 780M
         // Graphics" and DROPPING the row as integrated. Identity matching must
         // attach the dGPU's OWN entry (rocm-smi's second device) and keep the row.
-        let rows = gpu_info_rows_with_stubs("/sys/devices/pci0000:00/0000:0c:00.0/drm/card0");
-        let rows = rows.as_array().expect("rows array");
+        let result = gpu_info_rows_with_stubs("/sys/devices/pci0000:00/0000:0c:00.0/drm/card0");
+        assert_eq!(result[0], serde_json::json!(["1"]), "HIP position must resolve against ROCr base; CUDA is only an alias");
+        assert_eq!(result[2], "000000001234abcd");
+        assert_eq!(result[3], "0001:0c:00.0");
+        assert_eq!(result[4], true, "host inventory must request `rocm-smi --showbus`");
+        let rows = result[1].as_array().expect("rows array");
         assert_eq!(rows.len(), 1, "the dGPU row must survive: {rows:?}");
         let row = &rows[0];
         assert_eq!(
@@ -3105,8 +3140,8 @@ print(json.dumps(metrics.get("gpus", [])))
         // No verified match => NO SMI data at all. The row must survive on its
         // torch readings rather than be dropped (the iGPU hint used to delete it)
         // or borrow another card's readings.
-        let rows = gpu_info_rows_with_stubs("/sys/devices/pci0000:00/0000:0e:00.0/drm/card0");
-        let rows = rows.as_array().expect("rows array");
+        let result = gpu_info_rows_with_stubs("/sys/devices/pci0000:00/0000:0e:00.0/drm/card0");
+        let rows = result[1].as_array().expect("rows array");
         assert_eq!(rows.len(), 1, "row must survive without SMI data: {rows:?}");
         let row = &rows[0];
         assert_eq!(row["gpu_model"], "AMD Radeon RX 7900 XTX");

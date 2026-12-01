@@ -61,6 +61,30 @@ const COLOR_DISABLED: Colors = Colors {
     reset: "",
 };
 
+/// Whether the installer has effective root privileges. Builds without the
+/// optional Unix libc feature can still verify privileges on Unix.
+pub(crate) fn is_effective_root() -> bool {
+    #[cfg(all(unix, feature = "unix-deps"))]
+    {
+        // SAFETY: geteuid has no pointer arguments and no failure mode.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(all(unix, not(feature = "unix-deps")))]
+    {
+        let mut id = std::process::Command::new("id");
+        id.arg("-u");
+        crate::proc_util::run_command_timeout(
+            &mut id, "effective uid", std::time::Duration::from_secs(1),
+        )
+        .is_some_and(|out| out.status.success()
+            && std::str::from_utf8(&out.stdout).is_ok_and(|value| value.trim() == "0"))
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Determine if color output should be used.
 ///
 /// Returns `false` if:
@@ -125,6 +149,13 @@ pub fn command_exists(cmd: &str) -> bool {
 /// 3. `/usr/lib/rocm/bin/rocminfo` (Arch AUR)
 /// 4. `rocminfo` bare (last resort, relies on PATH)
 pub fn resolve_rocminfo_path() -> String {
+    // Prefer the selected, verified TheRock SDK's own tool when available.
+    // A bare PATH lookup can otherwise select a host binary from a different
+    // ROCm installation (or fail entirely on an unsourced environment).
+    if let Some(path) = selected_therock_rocminfo_path() {
+        return path.to_string_lossy().into_owned();
+    }
+
     // Standard ROCm path
     let standard = Path::new("/opt/rocm/bin/rocminfo");
     if standard.exists() {
@@ -155,6 +186,34 @@ pub fn resolve_rocminfo_path() -> String {
     // Last resort: bare command (relies on PATH being set)
     "rocminfo".to_string()
 }
+
+fn selected_therock_rocminfo_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var("MLSTACK_USER_HOME")
+        .or_else(|_| std::env::var("HOME")).ok()?;
+    let configured = crate::installers::components::rocm::RocmChannel::configured();
+    let channel = std::env::var("ROCM_CHANNEL").ok()
+        .and_then(|value| crate::installers::components::rocm::RocmChannel::parse(&value))
+        .unwrap_or(configured);
+    let mut versions = Vec::new();
+    if channel.is_therock() {
+        versions.push(channel.version().to_string());
+    }
+    if let Ok(version) = std::env::var("ROCM_VERSION") {
+        if !version.trim().is_empty() && !versions.iter().any(|known| known == &version) {
+            versions.push(version);
+        }
+    }
+    therock_rocminfo_path_for_versions(Path::new(&home), &versions)
+}
+
+fn therock_rocminfo_path_for_versions(home: &Path, versions: &[String]) -> Option<std::path::PathBuf> {
+    versions.iter().find_map(|version| {
+        let sdk = crate::component_status::therock_sdk_functional(home, version)?;
+        let path = sdk.prefix.join("bin/rocminfo");
+        path.is_file().then_some(path)
+    })
+}
+
 
 /// Resolve the path to the ROCm rocprofiler SDK tool library.
 ///
@@ -651,6 +710,35 @@ mod tests {
 
     // --- resolve_rocminfo_path tests ---
 
+    #[cfg(unix)]
+    #[test]
+    fn therock_rocminfo_resolution_is_absolute_and_not_path_dependent() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let venv = home.join(".mlstack/rocm/7.14.1");
+        let site = venv.join("lib/python3.12/site-packages");
+        let sdk = site.join("_rocm_sdk_core");
+        std::fs::create_dir_all(venv.join("bin")).unwrap();
+        std::fs::write(venv.join("bin/python"), "fixture").unwrap();
+        std::fs::create_dir_all(site.join("rocm_sdk_core-7.14.1.dist-info")).unwrap();
+        std::fs::create_dir_all(sdk.join(".info")).unwrap();
+        std::fs::write(sdk.join(".info/version"), "7.14.1\n").unwrap();
+        std::fs::create_dir_all(sdk.join("lib")).unwrap();
+        std::fs::write(sdk.join("lib/libamdhip64.so"), "fixture").unwrap();
+        std::fs::create_dir_all(sdk.join("bin")).unwrap();
+        let hipcc = sdk.join("bin/hipcc");
+        std::fs::write(&hipcc, "#!/bin/sh\necho 'HIP version: 6.2.41133'\n").unwrap();
+        std::fs::set_permissions(&hipcc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rocminfo = sdk.join("bin/rocminfo");
+        std::fs::write(&rocminfo, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&rocminfo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resolved = therock_rocminfo_path_for_versions(home, &["7.14.1".to_string()]).unwrap();
+        assert_eq!(resolved, rocminfo);
+        assert!(resolved.is_absolute(), "the SDK tool must not depend on host PATH lookup");
+    }
+
     #[test]
     fn test_resolve_rocminfo_path_returns_string() {
         // Should return a string (either a full path or bare "rocminfo")
@@ -665,7 +753,7 @@ mod tests {
     fn test_resolve_rocminfo_path_prefers_standard_path() {
         // On a system with ROCm at /opt/rocm, should return full path
         let path = resolve_rocminfo_path();
-        if Path::new("/opt/rocm/bin/rocminfo").exists() {
+        if selected_therock_rocminfo_path().is_none() && Path::new("/opt/rocm/bin/rocminfo").exists() {
             assert_eq!(path, "/opt/rocm/bin/rocminfo");
         }
         // Otherwise just verify it returns something valid

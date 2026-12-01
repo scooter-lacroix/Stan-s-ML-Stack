@@ -187,7 +187,7 @@ pub struct App {
 impl App {
     pub fn new(scripts_dir: String) -> Self {
         #[cfg(unix)]
-        let entering_password = unsafe { libc::geteuid() != 0 };
+        let entering_password = !crate::installers::common::utils::is_effective_root();
         #[cfg(not(unix))]
         let entering_password = false;
         let mut config = InstallerConfig::load_or_default(&scripts_dir).unwrap_or_else(|_| {
@@ -2781,7 +2781,7 @@ impl App {
         // Only require sudo password if at least one selected component needs it
         let any_needs_sudo = selected.iter().any(|c| c.needs_sudo);
         #[cfg(unix)]
-        let is_non_root = unsafe { libc::geteuid() != 0 };
+        let is_non_root = !crate::installers::common::utils::is_effective_root();
         #[cfg(not(unix))]
         let is_non_root = false;
         if is_non_root && any_needs_sudo && self.sudo_password.is_none() {

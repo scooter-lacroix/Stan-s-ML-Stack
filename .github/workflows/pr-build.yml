@@ -1,0 +1,61 @@
+name: PR build verification
+
+on:
+  pull_request:
+    paths:
+      - 'rusty-stack/**'
+      - 'VERSION'
+      - '.github/workflows/pr-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-msvc:
+    name: Windows MSVC build and ZIP smoke
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      RUST_BACKTRACE: '1'
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Build exact PR head
+        shell: pwsh
+        working-directory: rusty-stack
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:EXPECTED_HEAD) { throw "Checkout is not the PR head: $actual" }
+          Write-Host "Verifying $actual"
+          rustup update stable --no-self-update
+          rustup target add --toolchain stable x86_64-pc-windows-msvc
+          cargo +stable build --locked --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package and verify extracted executables
+        shell: pwsh
+        working-directory: rusty-stack
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content ../VERSION -Raw).Trim()
+          $bundle = "rusty-stack-$version-windows-x86_64"
+          $bin = New-Item -ItemType Directory -Path "$bundle/bin" -Force
+          $target = 'target/x86_64-pc-windows-msvc/release'
+          $tools = @('rusty-stack')
+          if (Test-Path "$target/rusty.exe") { $tools += 'rusty' }
+          foreach ($tool in $tools) { Copy-Item "$target/$tool.exe" $bin.FullName }
+          Compress-Archive -Path $bundle -DestinationPath "$bundle.zip"
+          Expand-Archive -LiteralPath "$bundle.zip" -DestinationPath 'windows-smoke'
+          foreach ($tool in $tools) {
+            $exe = Join-Path 'windows-smoke' "$bundle/bin/$tool.exe"
+            $reported = & $exe --version
+            if ($LASTEXITCODE -ne 0 -or $reported -notmatch [regex]::Escape(" $version")) {
+              throw "$tool has unexpected version output: $reported"
+            }
+            & $exe --help
+            if ($LASTEXITCODE -ne 0) { throw "$tool --help failed" }
+          }
+          Get-FileHash -Algorithm SHA256 "$bundle.zip"

@@ -351,16 +351,7 @@ pub fn is_component_installed_with_home(id: &str, home: &Path) -> bool {
 /// Path-based detection for ROCm and permanent-env.
 fn detect_path_based(info: &ComponentInfo, home: &Path) -> bool {
     match info.id.as_str() {
-        "rocm" => {
-            // ROCm: version file must exist AND rocminfo must be runnable
-            let version_file_exists = Path::new("/opt/rocm/.info/version").exists();
-            let rocminfo_works = Command::new("rocminfo")
-                .arg("--version")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            version_file_exists && rocminfo_works
-        }
+        "rocm" => crate::installer::active_rocm_installed_for(&home.to_string_lossy()),
         "permanent-env" => {
             // Check for marker string in ~/.mlstack_env
             let env_file = home.join(".mlstack_env");
@@ -518,22 +509,8 @@ pub fn get_version_with_home(id: &str, home: &Path) -> String {
 fn get_version_path_based(info: &ComponentInfo, home: &Path) -> String {
     match info.id.as_str() {
         "rocm" => {
-            // Try version file first, then rocminfo fallback
-            if let Ok(content) = std::fs::read_to_string("/opt/rocm/.info/version") {
-                let v = content.trim().to_string();
-                if !v.is_empty() {
-                    return v;
-                }
-            }
-            if let Ok(output) = Command::new("rocminfo").arg("--version").output() {
-                if output.status.success() {
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    if let Some(line) = stdout.lines().next() {
-                        return line.trim().to_string();
-                    }
-                }
-            }
-            "unknown".to_string()
+            let (_, version, _) = crate::installer::active_rocm_settings_for(&home.to_string_lossy());
+            if version.is_empty() { "unknown".to_string() } else { version }
         }
         "permanent-env" => {
             if is_component_installed_with_home("permanent-env", home) {
@@ -579,25 +556,43 @@ fn get_version_command_based(info: &ComponentInfo, home: &Path) -> String {
             "not installed".to_string()
         }
         "freetoken" => {
-            // Version lives in the dedicated venv, not the global env — and
-            // through the shared resolver, so a `FREETOKEN_VENV_PYTHON`
-            // override reports the version of the FreeToken that is ACTUALLY
-            // installed rather than "not installed" (R22).
-            let venv_python = freetoken::freetoken_resolved_venv_python(home);
-            if let Ok(output) = Command::new(&venv_python)
-                .arg("-c")
-                .arg("import freetoken; print(freetoken.__version__)")
-                .output()
-            {
-                if output.status.success() {
-                    let v = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !v.is_empty() {
-                        return v;
+            // Report a version only from the receipt-owned runtime. A stale
+            // launcher or an arbitrary `FREETOKEN_VENV_PYTHON` is not proof of
+            // an install; bound execution and sanitize inherited Python env.
+            let active = freetoken::freetoken_active_generation(home);
+            let venv = freetoken::freetoken_resolved_venv_dir_from_snapshot(home, active.as_ref());
+            let python = freetoken::freetoken_venv_python_in(&venv);
+            let ready = freetoken::launcher_receipt_present_at_snapshot(home, &venv, active.as_ref());
+            if ready {
+                let mut cmd = freetoken::freetoken_probe_command(
+                    &python,
+                    home,
+                    "import freetoken; print(getattr(freetoken, '__version__', ''))",
+                );
+                if let Some(output) = crate::proc_util::run_command_timeout(
+                    &mut cmd,
+                    "query FreeToken version",
+                    std::time::Duration::from_secs(10),
+                ) {
+                    if output.status.success() {
+                        if output.stdout.len() > 256 {
+                            return "installed".to_string();
+                        }
+                        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                        if !value.is_empty() && value.chars().all(|c| !c.is_control()) {
+                            if let Some(version) = regex::Regex::new(
+                                r"^v?([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[-+][A-Za-z0-9.-]+)?)$",
+                            )
+                            .ok()
+                            .and_then(|re| re.captures(&value))
+                            .and_then(|captures| captures.get(1))
+                            {
+                                return version.as_str().to_string();
+                            }
+                        }
+                        return "installed".to_string();
                     }
                 }
-            }
-            if detect_command_based(info, home) {
-                return "installed".to_string();
             }
             "not installed".to_string()
         }
@@ -1504,6 +1499,7 @@ mod tests {
                 &path,
                 format!("#!/bin/sh\n# rusty-stack freetoken launcher\nexec \"{}\" \"$@\"\n", target.display()),
             ).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         if venv {
             std::fs::create_dir_all(venv_python.parent().unwrap()).unwrap();
@@ -1516,13 +1512,23 @@ mod tests {
                 "#!/bin/sh\nexit 0\n",
             )
             .unwrap();
+            std::fs::set_permissions(
+                freetoken::freetoken_venv_dir_for(
+                    freetoken::freetoken_venv_python_override().as_deref(),
+                    home,
+                )
+                .join("bin/ft"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
             // Stands in for the venv interpreter: exit 0 iff import was asked
             // for. `import freetoken` must succeed, the version probe must
             // print something.
             std::fs::write(
                 &venv_python,
                 "#!/bin/sh
-case \"$2\" in\n  'import freetoken') exit 0 ;;\n  *__version__*) echo 0.1.3 ;;\n  *) exit 1 ;;\nesac\n",
+probe=\"${3:-$2}\"
+case \"$probe\" in\n  *__version__*) echo 0.1.3 ;;\n  *'import freetoken'*) exit 0 ;;\n  *) exit 1 ;;\nesac\n",
             )
             .unwrap();
             std::fs::set_permissions(&venv_python, std::fs::Permissions::from_mode(0o755)).unwrap();

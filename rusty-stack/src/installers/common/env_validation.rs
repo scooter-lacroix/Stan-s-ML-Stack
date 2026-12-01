@@ -244,7 +244,10 @@ pub fn require_mlstack_env(script_name: Option<&str>) -> EnvValidationResult {
 /// (`if [ -z "${VAR:-}" ]; then export VAR=value; fi`). Shell suffixes are
 /// stripped to prevent `; fi` from appearing in environment variable values.
 pub fn load_mlstack_env() -> bool {
-    let env_path = default_env_path();
+    load_mlstack_env_at(&default_env_path())
+}
+
+fn load_mlstack_env_at(env_path: &std::path::Path) -> bool {
     if !env_path.exists() {
         return false;
     }
@@ -544,9 +547,10 @@ export ROCM_PATH=/opt/rocm
 
     #[test]
     fn test_load_mlstack_env_nonexistent() {
-        // Should return false without panicking
-        // This tests the actual default path which may or may not exist
-        let _ = load_mlstack_env();
+        // Never read the process test home: another suite can legitimately
+        // create a generated env with empty masks, leaking into launcher tests.
+        let isolated = tempfile::tempdir().unwrap();
+        assert!(!load_mlstack_env_at(&isolated.path().join("not-present")));
     }
 
     // --- detect_rocm_version_or_default ---

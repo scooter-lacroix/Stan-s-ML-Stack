@@ -19,6 +19,7 @@
 
 use crate::installers::common::RocmEnv;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 // ===========================================================================
 // Types
@@ -159,6 +160,7 @@ pub fn freetoken_default_venv_dir(home: &Path) -> PathBuf {
 /// verified venv therefore cannot be moved after creation.
 pub struct FreetokenGenerationCandidate {
     root: Option<tempfile::TempDir>,
+    ownership_receipt: PathBuf,
     pub venv_dir: PathBuf,
     pub clone_dir: PathBuf,
 }
@@ -170,10 +172,34 @@ impl FreetokenGenerationCandidate {
         let root = tempfile::Builder::new()
             .prefix("freetoken-generation-")
             .tempdir_in(parent)?;
+        std::fs::write(
+            root.path().join(".rusty-stack-freetoken-generation"),
+            "managed-generation-v1\n",
+        )?;
+        let owner_dir = home.join(".mlstack/freetoken-generation-owners");
+        std::fs::create_dir_all(&owner_dir)?;
+        let root_name = root.path().file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "generation root has no name")
+        })?;
+        let ownership_receipt = owner_dir.join(format!("{}.owned", root_name.to_string_lossy()));
+        let receipt_result = (|| {
+            let mut receipt = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&ownership_receipt)?;
+            use std::io::Write;
+            writeln!(receipt, "{}", root.path().display())?;
+            receipt.sync_all()
+        })();
+        if let Err(error) = receipt_result {
+            let _ = std::fs::remove_file(&ownership_receipt);
+            return Err(error);
+        }
         Ok(Self {
             venv_dir: root.path().join("venv"),
             clone_dir: root.path().join("clone"),
             root: Some(root),
+            ownership_receipt,
         })
     }
 
@@ -185,9 +211,36 @@ impl FreetokenGenerationCandidate {
     }
 }
 
+impl Drop for FreetokenGenerationCandidate {
+    fn drop(&mut self) {
+        // Failed/unpublished attempts must not leave a durable ownership claim.
+        // Retained generations deliberately keep the sidecar for retryable
+        // uninstall, including after a partial recursive removal.
+        if self.root.is_some() {
+            let _ = std::fs::remove_file(&self.ownership_receipt);
+        }
+    }
+}
+
 /// The interpreter inside a FreeToken venv: `<venv>/bin/python`.
 pub fn freetoken_venv_python_in(venv_dir: &Path) -> PathBuf {
     venv_dir.join("bin").join("python")
+}
+
+/// Construct the one isolated Python import environment used by FreeToken
+/// readiness and version probes. `-I` ignores ambient PYTHONPATH/user-site,
+/// while env_clear prevents RCCL/LD overlays from changing package resolution.
+pub fn freetoken_probe_command(python: &Path, home: &Path, code: &str) -> Command {
+    let mut command = Command::new(python);
+    command
+        .args(["-I", "-c", code])
+        .env_clear()
+        .env("HOME", home)
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        );
+    command
 }
 
 /// The `~/.mlstack/bin/ft` launcher shim for `home` (the install RECEIPT).
@@ -200,6 +253,75 @@ pub fn freetoken_launcher_path(home: &Path) -> PathBuf {
 /// this file. Replacing this one file is the generation switch.
 pub fn freetoken_generation_receipt_path(home: &Path) -> PathBuf {
     home.join(".mlstack").join("freetoken-active")
+}
+
+/// Enumerate superseded generation roots created by `FreetokenGenerationCandidate`.
+/// A durable sidecar (outside the venv tree) records ownership before install;
+/// direct-child and real-parent checks constrain recursive removal. Keeping the
+/// sidecar outside the target lets uninstall resume after a partial deletion
+/// removes `pyvenv.cfg` or the in-tree marker. Legacy/custom venvs are not
+/// inferred from a filename and remain governed by the active receipt.
+pub fn owned_freetoken_generation_roots(home: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mlstack_root = home.join(".mlstack");
+    let root = home.join(".mlstack/venvs");
+    let owner_dir = home.join(".mlstack/freetoken-generation-owners");
+    // Do not traverse a redirected managed-root ancestor during recursive
+    // deletion; the generation marker is meaningful only beneath real dirs.
+    for directory in [&mlstack_root, &root] {
+        let Ok(metadata) = std::fs::symlink_metadata(directory) else {
+            return Vec::new();
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Vec::new();
+        }
+    }
+    let _owner_metadata = match std::fs::symlink_metadata(&owner_dir) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => metadata,
+        _ => return Vec::new(),
+    };
+    let Ok(entries) = std::fs::read_dir(&owner_dir) else {
+        return Vec::new();
+    };
+    let Ok(canonical_root) = std::fs::canonicalize(&root) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let receipt_path = entry.path();
+            let name = entry.file_name();
+            let receipt_name = name.to_string_lossy();
+            let root_name = receipt_name.strip_suffix(".owned")?;
+            if !root_name.starts_with("freetoken-generation-") {
+                return None;
+            }
+            let receipt_meta = std::fs::symlink_metadata(&receipt_path).ok()?;
+            if !receipt_meta.is_file() || receipt_meta.file_type().is_symlink() {
+                return None;
+            }
+            let contents = std::fs::read_to_string(&receipt_path).ok()?;
+            let recorded = contents.strip_suffix('\n')?;
+            let path = PathBuf::from(recorded);
+            if path.parent() != Some(root.as_path())
+                || path.file_name().and_then(|value| value.to_str()) != Some(root_name)
+            {
+                return None;
+            }
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {}
+                Ok(metadata) if metadata.is_dir() => {
+                    let canonical = std::fs::canonicalize(&path).ok()?;
+                    if canonical.parent() != Some(canonical_root.as_path()) {
+                        return None;
+                    }
+                }
+                Ok(_) => return None,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+            Some((path, receipt_path))
+        })
+        .collect()
 }
 
 pub fn freetoken_active_generation(home: &Path) -> Option<(PathBuf, PathBuf)> {
@@ -253,12 +375,22 @@ pub fn publish_freetoken_generation(
     home: &Path,
     venv: &Path,
     clone: &Path,
-    nonce: &str,
+    staging_label: &str,
 ) -> std::io::Result<()> {
     let receipt = freetoken_generation_receipt_path(home);
     let parent = receipt.parent().expect("receipt path has parent");
     std::fs::create_dir_all(parent)?;
-    let staging = parent.join(format!(".freetoken-active-{nonce}.tmp"));
+    if staging_label.is_empty()
+        || !staging_label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "FreeToken receipt staging label must contain only ASCII letters, digits, '-' or '_'",
+        ));
+    }
+    let staging = parent.join(format!(".freetoken-active-{staging_label}.tmp"));
     if venv.to_string_lossy().contains('\n')
         || venv.to_string_lossy().contains('\r')
         || clone.to_string_lossy().contains('\n')
@@ -463,8 +595,19 @@ pub fn freetoken_resolved_venv_python(home: &Path) -> PathBuf {
 /// The receipt outranks a newly changed probe override so detection/uninstall
 /// continue to refer to the actual installation, including versioned upgrades.
 pub fn freetoken_resolved_venv_dir(home: &Path) -> PathBuf {
-    if let Some((venv, _)) = freetoken_active_generation(home) {
-        return venv;
+    let active = freetoken_active_generation(home);
+    freetoken_resolved_venv_dir_from_snapshot(home, active.as_ref())
+}
+
+/// Resolve a venv from a caller's already-read receipt snapshot. Readiness and
+/// version surfaces use this to avoid mixing two generations during an atomic
+/// receipt switch.
+pub fn freetoken_resolved_venv_dir_from_snapshot(
+    home: &Path,
+    active: Option<&(PathBuf, PathBuf)>,
+) -> PathBuf {
+    if let Some((venv, _)) = active {
+        return venv.clone();
     }
     let registry_home = crate::core::registry::InstalledComponentRegistry::path()
         .parent()
@@ -489,23 +632,36 @@ pub fn freetoken_resolved_venv_dir(home: &Path) -> PathBuf {
 /// target. (`registry.rs` ORs the import probe with this, so a launcher without
 /// its venv can never outvote a failed import.)
 pub fn launcher_receipt_present(home: &Path) -> bool {
-    launcher_receipt_present_at(home, &freetoken_resolved_venv_dir(home))
+    let active = freetoken_active_generation(home);
+    let venv = freetoken_resolved_venv_dir_from_snapshot(home, active.as_ref());
+    launcher_receipt_present_at_snapshot(home, &venv, active.as_ref())
 }
 
 /// Receipt check for the supplied installed venv (used to test non-default
 /// locations without changing process-global environment).
 pub fn launcher_receipt_present_at(home: &Path, venv_dir: &Path) -> bool {
+    let active = freetoken_active_generation(home);
+    launcher_receipt_present_at_snapshot(home, venv_dir, active.as_ref())
+}
+
+/// Check launcher readiness against the same receipt snapshot used to resolve
+/// `venv_dir`; legacy launchers remain supported when no active receipt exists.
+pub fn launcher_receipt_present_at_snapshot(
+    home: &Path,
+    venv_dir: &Path,
+    active: Option<&(PathBuf, PathBuf)>,
+) -> bool {
     let launcher = freetoken_launcher_path(home);
-    if !launcher.is_file()
-        || !freetoken_venv_python_in(venv_dir).is_file()
-        || !venv_dir.join("bin/ft").is_file()
+    if !is_executable_file(&launcher)
+        || !is_executable_file(&freetoken_venv_python_in(venv_dir))
+        || !is_executable_file(&venv_dir.join("bin/ft"))
     {
         return false;
     }
     let Ok(contents) = std::fs::read_to_string(&launcher) else {
         return false;
     };
-    match freetoken_active_generation(home) {
+    match active {
         Some((active, _)) => active == venv_dir && contents.contains("freetoken-active"),
         // Backwards-compatible read of pre-receipt installs: their launcher
         // embeds the venv path directly. New launchers require a valid receipt,
@@ -514,6 +670,24 @@ pub fn launcher_receipt_present_at(home: &Path, venv_dir: &Path) -> bool {
             !contents.contains("freetoken-active")
                 && contents.contains(&venv_dir.to_string_lossy().to_string())
         }
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 
@@ -747,20 +921,32 @@ impl FreetokenInstaller {
     /// HIP toolchain prefix. `__HIP_PLATFORM_AMD__` and `USE_ROCM` come from
     /// torch's cpp_extension on a HIP build; these are the stack-side inputs.
     pub fn build_env(&self, gpu_arch: &str, hsa_version: &str) -> Vec<(String, String)> {
-        vec![
+        self.build_env_for_runtime(gpu_arch, Some(hsa_version), "/opt/rocm")
+    }
+
+    /// Runtime-aware FreeToken build inputs. New callers pass the selected
+    /// ROCm prefix and only an explicitly verified HSA override; the legacy
+    /// `build_env` API above remains source-compatible for existing consumers.
+    pub fn build_env_for_runtime(
+        &self,
+        gpu_arch: &str,
+        hsa_version: Option<&str>,
+        rocm_prefix: &str,
+    ) -> Vec<(String, String)> {
+        let mut env = vec![
             ("GPU_ARCH".to_string(), gpu_arch.to_string()),
             ("PYTORCH_ROCM_ARCH".to_string(), gpu_arch.to_string()),
-            ("ROCM_PATH".to_string(), "/opt/rocm".to_string()),
-            ("ROCM_HOME".to_string(), "/opt/rocm".to_string()),
-            (
-                "HSA_OVERRIDE_GFX_VERSION".to_string(),
-                hsa_version.to_string(),
-            ),
+            ("ROCM_PATH".to_string(), rocm_prefix.to_string()),
+            ("ROCM_HOME".to_string(), rocm_prefix.to_string()),
             // The stack env prepends component shims (onnxruntime builds, the
             // RCCL overlay) to PYTHONPATH that must not leak into the venv's
             // import resolution.
             ("PYTHONPATH".to_string(), String::new()),
-        ]
+        ];
+        if let Some(version) = hsa_version.map(str::trim).filter(|value| !value.is_empty()) {
+            env.push(("HSA_OVERRIDE_GFX_VERSION".to_string(), version.to_string()));
+        }
+        env
     }
 
     // -----------------------------------------------------------------------
@@ -907,6 +1093,16 @@ impl FreetokenInstaller {
     /// the curated deps + venv torch make the closure CUDA-free by
     /// construction.
     pub fn build_pip_install_command(&self, gpu_arch: &str, hsa_version: &str) -> ShellCommand {
+        self.build_pip_install_command_for_runtime(gpu_arch, Some(hsa_version), "/opt/rocm")
+    }
+
+    /// Build against the resolved ROCm toolchain and verified device identity.
+    pub fn build_pip_install_command_for_runtime(
+        &self,
+        gpu_arch: &str,
+        hsa_version: Option<&str>,
+        rocm_prefix: &str,
+    ) -> ShellCommand {
         ShellCommand {
             program: self.config.venv_python().to_string_lossy().to_string(),
             args: vec![
@@ -918,7 +1114,7 @@ impl FreetokenInstaller {
                 "--no-deps".to_string(),
                 ".".to_string(),
             ],
-            env: self.build_env(gpu_arch, hsa_version),
+            env: self.build_env_for_runtime(gpu_arch, hsa_version, rocm_prefix),
             working_dir: Some(self.config.clone_dir()),
         }
     }
@@ -1119,6 +1315,23 @@ mod tests {
             std::fs::read_to_string(old.join("bin/python")).unwrap(),
             "old working interpreter"
         );
+    }
+
+    #[test]
+    fn only_marked_direct_generation_roots_are_considered_owned() {
+        let dir = tempfile::tempdir().unwrap();
+        let generation = FreetokenGenerationCandidate::new(dir.path()).unwrap();
+        let owned = generation.venv_dir.parent().unwrap().to_path_buf();
+        generation.retain();
+        let unmarked = dir
+            .path()
+            .join(".mlstack/venvs/freetoken-generation-user-data");
+        std::fs::create_dir_all(&unmarked).unwrap();
+
+        let roots = owned_freetoken_generation_roots(dir.path());
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].0, owned);
+        std::fs::remove_dir_all(owned).unwrap();
     }
 
     #[test]
@@ -1329,6 +1542,18 @@ mod tests {
                 "fi extra leaked into curated list: {dep}"
             );
         }
+    }
+
+    #[test]
+    fn runtime_build_inputs_use_selected_rocm_and_omit_unverified_hsa() {
+        let inst = FreetokenInstaller::new(config());
+        let env = inst.build_env_for_runtime("gfx1030", None, "/home/test/.mlstack/rocm/7.14.1");
+        let get = |key: &str| env.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str());
+        assert_eq!(get("GPU_ARCH"), Some("gfx1030"));
+        assert_eq!(get("ROCM_PATH"), Some("/home/test/.mlstack/rocm/7.14.1"));
+        assert_eq!(get("ROCM_HOME"), Some("/home/test/.mlstack/rocm/7.14.1"));
+        assert_eq!(get("HSA_OVERRIDE_GFX_VERSION"), None);
+        assert_eq!(get("PYTHONPATH"), Some(""));
     }
 
     /// VAL-INSTALL-053: dependency closure declares pytorch + rocm.
@@ -1748,8 +1973,10 @@ mod tests {
     }
 
     /// R21: a launcher whose TARGET is missing is not an install receipt.
+    #[cfg(unix)]
     #[test]
     fn test_launcher_receipt_requires_the_venv_it_points_at() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().to_path_buf();
         let venv_python = freetoken_venv_python_in(&freetoken_default_venv_dir(&home));
@@ -1769,6 +1996,11 @@ mod tests {
             ),
         )
         .expect("launcher");
+        std::fs::set_permissions(
+            freetoken_launcher_path(&home),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         assert!(
             !launcher_receipt_present(&home),
             "launcher without its venv is not a receipt"
@@ -1777,9 +2009,29 @@ mod tests {
         // The venv alone (broken launch path, but the install is intact).
         std::fs::create_dir_all(venv_python.parent().unwrap()).expect("venv bin");
         std::fs::write(&venv_python, "").expect("venv python");
-        std::fs::write(venv_python.parent().unwrap().join("ft"), "#!/bin/sh\n")
-            .expect("ft entry point");
+        std::fs::set_permissions(&venv_python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let entrypoint = venv_python.parent().unwrap().join("ft");
+        std::fs::write(&entrypoint, "#!/bin/sh\n").expect("ft entry point");
+        std::fs::set_permissions(entrypoint, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(launcher_receipt_present(&home));
+
+        std::fs::set_permissions(
+            freetoken_launcher_path(&home),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(!launcher_receipt_present(&home), "non-executable launcher is not ready");
+        std::fs::set_permissions(
+            freetoken_launcher_path(&home),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            venv_python.parent().unwrap().join("ft"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(!launcher_receipt_present(&home), "non-executable entry point is not ready");
 
         // Back to launcher-only.
         std::fs::remove_dir_all(home.join(".mlstack/venvs")).expect("remove venv");

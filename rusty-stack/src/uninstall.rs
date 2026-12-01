@@ -27,13 +27,13 @@
 //! stalls on a hidden prompt.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::core::registry::InstalledComponentRegistry;
+use crate::core::registry::{InstalledComponent, InstalledComponentRegistry};
 use crate::installers::components::freetoken;
 use crate::platform::environment::{
-    command_on_path, mlstack_global_dir, resolve_canonical_python_bin, resolve_user_home,
+    command_on_path, mlstack_global_dir, resolve_user_home,
 };
 
 /// ROCm/amdgpu system-package name candidates tried across distros. The package
@@ -46,35 +46,6 @@ const ROCM_SYSTEM_PACKAGES: &[&str] = &[
     "rocm-opencl-runtime",
     "amdgpu",
     "amdgpu-dkms",
-];
-
-/// Python ML packages Rusty installs (pip). Each uninstall is non-fatal.
-const ML_PIP_PACKAGES: &[&str] = &[
-    "torch",
-    "torchvision",
-    "torchaudio",
-    "triton",
-    "pytorch-triton-rocm",
-    "pytorch-triton",
-    "vllm",
-    "deepspeed",
-    "megatron-core",
-    "bitsandbytes",
-    "flash-attn",
-    "flash_attn",
-    "aiter",
-    "onnxruntime",
-    "onnxruntime-rocm",
-    "migraphx",
-    "mpi4py",
-    "wandb",
-    "xformers",
-    "accelerate",
-    "transformers",
-    // FreeToken is deliberately ABSENT: it lives in its own venv, so listing it
-    // here asked the SHARED interpreter to uninstall a package it never had and
-    // left the real install (venv + launcher) on disk. See
-    // `remove_freetoken_artifacts`.
 ];
 
 /// Options for [`uninstall_stack`].
@@ -129,53 +100,62 @@ pub fn uninstall_stack(opts: &UninstallOptions) -> anyhow::Result<UninstallRepor
         );
     }
 
-    // 1. pip uninstall ML packages via the canonical Python.
-    let python = resolve_canonical_python_bin();
-
-    // 1a. Remove pip's corrupted `~`-prefixed leftovers BEFORE the pip
-    // uninstall, so pip's own site-packages scan doesn't emit "Ignoring
-    // invalid distribution ~pkg" warnings. These are frequently root-owned
-    // (interrupted `sudo pip`), so this needs the privileged path.
-    clean_corrupted_pip_distributions(&python, opts.sudo_password.as_deref(), &mut report);
-
-    println!("[uninstall] Removing ML pip packages via {python} …");
-    // Union the curated list with the installed-component registry's recorded
-    // pip packages (Tenet 2: the registry is now populated at install time, so
-    // uninstall consults it instead of relying solely on the hardcoded list).
-    let mut pkgs: Vec<String> = ML_PIP_PACKAGES.iter().map(|s| s.to_string()).collect();
-    pkgs.extend(crate::core::registry::InstalledComponentRegistry::load().all_pip_packages());
-    // FreeToken's `freetoken` package belongs to its dedicated venv, not this
-    // interpreter, so it must not reach the shared pip uninstall from EITHER
-    // source — the curated list above excludes it, and the registry records it
-    // as a pip package (installer.rs `component_pip_packages`), so filter the
-    // union rather than the constant. Its venv + launcher are removed as
-    // artifacts instead (`remove_freetoken_artifacts`).
-    pkgs.retain(|p| p != "freetoken");
-    pkgs.sort();
-    pkgs.dedup();
-    report.pip_uninstall_attempted = pkgs.clone();
-    let mut pip_args = vec![
-        "-m".to_string(),
-        "pip".to_string(),
-        "uninstall".to_string(),
-        "-y".to_string(),
-        // Rusty manages these ML packages; the resolved interpreter may be a
-        // uv/system Python marked EXTERNALLY-MANAGED (PEP 668) — especially
-        // when the managed ~/.mlstack/global venv is absent and we fall back
-        // to a discovered interpreter holding legacy installs. Override the
-        // guard so the curated ML set is actually removed (mirrors the install
-        // side, which uses PIP_BREAK_SYSTEM_PACKAGES=1).
-        "--break-system-packages".to_string(),
-    ];
-    pip_args.extend(pkgs);
-    let pip_status = Command::new(&python).args(&pip_args).status();
-    match pip_status {
-        Ok(s) if s.success() => {}
-        Ok(s) => report.note(format!(
-            "pip uninstall exited non-zero ({s}) — some packages may not have been installed"
-        )),
-        Err(e) => report.note(format!("could not run {python} -m pip ({e})")),
+    // A named env is an explicit ownership boundary. Do not let a scoped
+    // uninstall fall through to a discovered system interpreter, ROCm package
+    // manager, shared shell files, FreeToken's home-wide launcher, or the
+    // registry records belonging to other environments.
+    if let Ok(name) = std::env::var("MLSTACK_ENV_NAME") {
+        let name = name.trim();
+        if !name.is_empty() {
+            let Some(name) = crate::platform::environment::validated_named_env_name(name) else {
+                report.note("invalid MLSTACK_ENV_NAME; refusing scoped uninstall outside the managed named-environment root");
+                return Ok(report);
+            };
+            let Some((location, python)) =
+                crate::platform::environment::managed_named_env_python(name)
+            else {
+                report.note("selected named environment is missing, symlinked, outside the managed env root, or does not resolve as its own Python venv; refusing scoped uninstall");
+                return Ok(report);
+            };
+            uninstall_named_environment(&python, &location, &mut report);
+            return Ok(report);
+        }
     }
+
+    // A prior receipt is not enough if the current interpreter no longer
+    // belongs to its recorded venv. Refuse an explicit invalid target or a
+    // substituted global path before touching any Python or host state.
+    let explicit = std::env::var("MLSTACK_PYTHON_BIN").ok().filter(|value| !value.trim().is_empty());
+    let global_dir = std::fs::canonicalize(&home).map_or_else(|_| mlstack_global_dir(), |resolved| resolved.join(".mlstack/global"));
+    let global_python = global_dir.join("bin/python");
+    let requested = explicit.as_ref().map(|value| PathBuf::from(value.trim()))
+        .unwrap_or_else(|| global_python.clone());
+    let target = if explicit.is_some() || std::fs::symlink_metadata(&global_dir).is_ok() {
+        let Some(location) = crate::platform::environment::managed_venv_dir_for_python(&requested)
+            .filter(|location| validate_removal_target(&requested, location))
+        else {
+            report.note("selected interpreter is not a verified isolated Rusty-managed venv; no cleanup was performed and ownership receipts were retained");
+            return Ok(report);
+        };
+        if location != global_dir {
+            // MLSTACK_PYTHON_BIN can explicitly name a managed named env.
+            // Its uninstall must be scoped exactly as --env, never global.
+            uninstall_named_environment(&requested, &location, &mut report);
+            return Ok(report);
+        }
+        Some((requested.to_string_lossy().into_owned(), location.to_string_lossy().into_owned()))
+    } else {
+        None
+    };
+    let pip_cleanup = if let Some((python, location)) = target.as_ref() {
+        uninstall_registered_packages(
+            Path::new(python), location, &InstalledComponentRegistry::load(), &mut report,
+        )
+    } else {
+        report.note("no Rusty-managed Python target found; skipping pip cleanup to avoid modifying an ambient system interpreter");
+        ScopedPythonRemoval::default()
+    };
+    let pip_succeeded = pip_cleanup.complete;
 
     // 1b. FreeToken's dedicated venv + launcher.
     //
@@ -234,21 +214,45 @@ pub fn uninstall_stack(opts: &UninstallOptions) -> anyhow::Result<UninstallRepor
 
     // 5. Registry.
     let mut registry = InstalledComponentRegistry::load();
+    let sdk_cleanup = if opts.keep_rocm {
+        None
+    } else {
+        let locations: Vec<_> = registry.iter().filter(|record| record.id == "rocm")
+            .filter_map(|record| record.location.clone()).collect();
+        Some(remove_owned_therock_generations(&home, &locations, &mut report))
+    };
     if !registry.is_empty() {
+        let freetoken_location = registry
+            .get("freetoken")
+            .and_then(|record| record.location.clone());
+        for (id, location) in &pip_cleanup.removed_receipts {
+            registry.remove_at(id, location.as_deref());
+        }
         if freetoken_removed {
-            registry.clear();
-        } else {
-            registry.retain_only_freetoken();
+            registry.remove_at("freetoken", freetoken_location.as_deref());
+        }
+        if let Some((removed, _)) = sdk_cleanup.as_ref() {
+            let path_removed = |location: &str| {
+                removed.iter().any(|root| std::path::Path::new(location).starts_with(root))
+                    || (report.opt_rocm_removed && std::path::Path::new(location) == std::path::Path::new("/opt/rocm"))
+            };
+            let removed_receipts: Vec<_> = registry.iter().filter(|record| record.id == "rocm")
+                .filter_map(|record| record.location.as_deref().filter(|location| path_removed(location)))
+                .map(str::to_owned).collect();
+            for location in removed_receipts {
+                registry.remove_at("rocm", Some(&location));
+            }
         }
         if let Err(e) = registry.save() {
-            report.note(format!("failed to clear registry: {e}"));
+            report.note(format!("failed to update installed-component registry: {e}"));
         } else {
             report.registry_cleared = registry.is_empty();
         }
     }
 
     // Optional: ~/.mlstack data root.
-    if opts.purge_mlstack_dir && freetoken_removed {
+    let sdk_clean = sdk_cleanup.as_ref().is_some_and(|(_, complete)| *complete);
+    if opts.purge_mlstack_dir && pip_succeeded && freetoken_removed && registry.is_empty() && sdk_clean {
         let root = crate::platform::environment::mlstack_root();
         if root.exists() {
             // The global venv / cache may contain root-owned bits; try plain,
@@ -272,11 +276,316 @@ pub fn uninstall_stack(opts: &UninstallOptions) -> anyhow::Result<UninstallRepor
             }
         }
     }
-    if opts.purge_mlstack_dir && !freetoken_removed {
-        report.note("skipping --purge-mlstack-dir because FreeToken artifacts were not completely removed; the receipt must remain available for retry");
+    if opts.purge_mlstack_dir && (!freetoken_removed || !pip_succeeded || !registry.is_empty() || !sdk_clean) {
+        report.note("skipping --purge-mlstack-dir because --keep-rocm is set, package removal failed, or ownership receipts remain; preserving state");
     }
 
     Ok(report)
+}
+
+/// Remove only Rusty-created wheel SDKs while holding the same advisory lock
+/// as staged installs. Return actual removed prefixes for receipt cleanup.
+fn remove_owned_therock_generations(
+    home: &std::path::Path,
+    registered_locations: &[String],
+    report: &mut UninstallReport,
+) -> (Vec<PathBuf>, bool) {
+    use crate::installers::components::rocm::{THEROCK_GENERATION_OWNER_MAGIC, THEROCK_GENERATION_OWNER_SUFFIX};
+    use std::{fs, io::ErrorKind, path::Path};
+    let mut removed = Vec::new();
+    let mut complete = true;
+    let mlstack = home.join(".mlstack");
+    let root = mlstack.join("rocm");
+    let real_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    match fs::symlink_metadata(&root) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return (removed, true),
+        Ok(metadata) if metadata.is_dir() && real_dir(&mlstack) => {}
+        _ => {
+            report.note("refusing to purge a non-directory or symlinked managed ROCm root");
+            return (removed, false);
+        }
+    }
+    let _lock = match crate::installers::components::rocm::lock_therock_sdk_root(&root) {
+        Ok(lock) => lock,
+        Err(error) => {
+            report.note(format!("could not lock managed ROCm SDKs for uninstall: {error:#}"));
+            return (removed, false);
+        }
+    };
+    let generations = root.join(".generations");
+    match fs::symlink_metadata(&generations) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Ok(meta) if meta.is_dir() => match fs::read_dir(&generations) {
+            Ok(entries) => for entry in entries {
+                let Ok(entry) = entry else { complete = false; continue };
+                let name = entry.file_name();
+                let Some(id) = name.to_str().and_then(|name| name.strip_suffix(THEROCK_GENERATION_OWNER_SUFFIX))
+                    else { continue };
+                let Some((version, nonce)) = id.split_once('-') else { continue };
+                if !strict_sdk_version(version) || nonce.is_empty()
+                    || !nonce.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+                    continue;
+                }
+                let marker = entry.path();
+                if !entry.file_type().is_ok_and(|ty| ty.is_file())
+                    || fs::read(&marker).ok().as_deref() != Some(THEROCK_GENERATION_OWNER_MAGIC) {
+                    report.note(format!("ignoring unverified ROCm ownership marker {}", marker.display()));
+                    complete = false;
+                    continue;
+                }
+                let candidate = generations.join(id);
+                if !remove_owned_sdk_directory(&candidate, report)
+                    || !finish_sdk_removal(&root, version, &PathBuf::from(".generations").join(id).join("venv"), Some(&marker), report) {
+                    complete = false;
+                    continue;
+                }
+                removed.push(candidate);
+            },
+            Err(error) => {
+                report.note(format!("could not enumerate managed ROCm SDKs: {error}"));
+                complete = false;
+            }
+        },
+        _ => {
+            report.note("refusing to purge a symlinked or invalid ROCm generation directory");
+            complete = false;
+        }
+    }
+    // Historic direct version folders have no ownership sidecar. Only the
+    // exact registered SDK and matching on-disk wheel layout prove ownership.
+    let canonical_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    for location in registered_locations {
+        let path = Path::new(location);
+        let Some(relative) = path.strip_prefix(&root).ok().or_else(|| path.strip_prefix(&canonical_root).ok())
+            else { continue };
+        let Some(version) = relative.components().next().and_then(|first| first.as_os_str().to_str())
+            else { continue };
+        if !strict_sdk_version(version) || !real_dir(&root.join(version)) {
+            continue;
+        }
+        let legacy = root.join(version);
+        let sdk = crate::installers::components::rocm::therock_sdk_in_venv(&legacy, version);
+        let proven = sdk.is_some_and(|sdk| {
+            let prefix = sdk.prefix;
+            prefix == path && fs::canonicalize(prefix).is_ok_and(|p| p.starts_with(canonical_root.join(version)))
+        });
+        if proven && remove_owned_sdk_directory(&legacy, report) {
+            removed.push(legacy);
+        } else {
+            report.note(format!("historic ROCm SDK ownership could not be verified or removed: {location}"));
+            complete = false;
+        }
+    }
+    if let Ok(canonical) = fs::canonicalize(&root) {
+        let alternate_paths: Vec<_> = removed.iter()
+            .filter_map(|path| path.strip_prefix(&root).ok().map(|suffix| canonical.join(suffix)))
+            .filter(|path| !removed.contains(path))
+            .collect();
+        removed.extend(alternate_paths);
+    }
+    (removed, complete)
+}
+
+fn strict_sdk_version(version: &str) -> bool {
+    let parts = version.split('.').collect::<Vec<_>>();
+    parts.len() == 3 && parts.iter().all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn remove_owned_sdk_directory(path: &std::path::Path, report: &mut UninstallReport) -> bool {
+    use std::{fs, io::ErrorKind};
+    let result = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Err(error) if error.kind() == ErrorKind::NotFound => return true,
+        Ok(_) => {
+            report.note(format!("refusing to remove non-directory SDK path {}", path.display()));
+            return false;
+        }
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            report.note(format!("failed to remove SDK {}: {error}", path.display()));
+            false
+        }
+    }
+}
+
+fn finish_sdk_removal(root: &std::path::Path, version: &str, target: &std::path::Path, marker: Option<&std::path::Path>, report: &mut UninstallReport) -> bool {
+    let active = root.join(format!("{version}.active"));
+    if std::fs::read_link(&active).as_deref().ok() == Some(target) {
+        if let Err(error) = std::fs::remove_file(&active) {
+            report.note(format!("could not clear active SDK pointer {}: {error}", active.display()));
+            return false;
+        }
+    }
+    if let Some(marker) = marker {
+        if let Err(error) = std::fs::remove_file(marker) {
+            report.note(format!("could not clear SDK ownership marker {}: {error}", marker.display()));
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_removal_target(python: &std::path::Path, expected: &std::path::Path) -> bool {
+    // Do not canonicalize the interpreter itself: venv bin/python normally
+    // symlinks to its base Python. Its enclosing bin and venv must be real.
+    let Some(bin) = python.parent() else { return false };
+    let Some(lexical_env) = bin.parent() else { return false };
+    bin.file_name().is_some_and(|name| name == "bin")
+        && std::fs::symlink_metadata(bin).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        && std::fs::symlink_metadata(lexical_env).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        && std::fs::canonicalize(lexical_env).ok().as_deref() == Some(expected)
+}
+
+/// Preserve any protected receipts; both uninstall entry points share the
+/// same scoped package decisions and only clear receipts known to be removed.
+fn uninstall_named_environment(python: &Path, location: &Path, report: &mut UninstallReport) {
+    let mut registry = InstalledComponentRegistry::load();
+    let removal = uninstall_registered_packages(python, &location.to_string_lossy(), &registry, report);
+    for (id, location) in removal.removed_receipts {
+        registry.remove_at(&id, location.as_deref());
+    }
+    if let Err(error) = registry.save() {
+        report.note(format!("failed to update selected-environment ownership registry: {error}"));
+    } else {
+        report.registry_cleared = registry.is_empty();
+    }
+}
+
+#[derive(Default)]
+struct ScopedPythonRemoval {
+    complete: bool,
+    removed_receipts: Vec<(String, Option<String>)>,
+}
+
+fn is_onnx_runtime_receipt(record: &InstalledComponent) -> bool {
+    matches!(record.id.as_str(), "onnx" | "onnxruntime")
+}
+
+fn is_onnx_runtime_package(package: &str) -> bool {
+    let canonical = package.to_ascii_lowercase().replace('_', "-");
+    canonical == "onnxruntime"
+        || (canonical.starts_with("onnxruntime-") && !matches!(canonical.as_str(), "onnxruntime-extensions" | "onnxruntime-tools"))
+        || matches!(canonical.as_str(), "ort-nightly" | "ort-nightly-gpu")
+}
+
+fn uninstall_onnx_receipt(python: &Path, record: &InstalledComponent) -> anyhow::Result<String> {
+    let [distribution] = record.pip_packages.as_slice() else {
+        anyhow::bail!("receipt does not name exactly one ONNX Runtime wheel");
+    };
+    let version = record.version.as_deref().ok_or_else(|| anyhow::anyhow!("receipt has no exact version"))?;
+    let provenance = record.source_index.as_deref().ok_or_else(|| anyhow::anyhow!("receipt has no wheel provenance"))?;
+    crate::installers::components::onnxruntime::uninstall_receipted_wheel(
+        python, distribution, version, provenance,
+    )?;
+    Ok(distribution.clone())
+}
+
+fn is_aiter_package(package: &str) -> bool {
+    matches!(package.to_ascii_lowercase().replace('_', "-").as_str(), "aiter" | "amd-aiter")
+}
+
+fn uninstall_aiter_receipt(python: &Path, record: &crate::core::registry::InstalledComponent) -> anyhow::Result<()> {
+    use anyhow::Context;
+    anyhow::ensure!(record.pip_packages.as_slice() == ["amd-aiter"],
+        "legacy or conflicting AITER package label");
+    let version = record.version.as_deref().context("AITER receipt has no installed version")?;
+    let provenance = record.source_index.as_deref().context("AITER receipt has no wheel provenance")?;
+    crate::installers::components::aiter::aiter_wheel_ownership(python, Some((version, provenance)))?;
+    Ok(())
+}
+
+/// ONNX is kept out of the bulk pip command. The isolated verifier checks
+/// the exact package/version + PEP 610 origin and RECORD before invoking pip.
+fn uninstall_registered_packages(
+    python: &Path,
+    location: &str,
+    registry: &InstalledComponentRegistry,
+    report: &mut UninstallReport,
+) -> ScopedPythonRemoval {
+    let mut removal = ScopedPythonRemoval { complete: true, ..Default::default() };
+    let mut ordinary_receipts = Vec::new();
+    let mut packages = Vec::new();
+    let mut protected_onnx = Vec::new();
+    let mut protected_aiter = Vec::new();
+    for record in registry.iter().filter(|record| record.location.as_deref() == Some(location)) {
+        if is_onnx_runtime_receipt(record) {
+            protected_onnx.push(record);
+            continue;
+        }
+        if record.id == "aiter" {
+            protected_aiter.push(record);
+            continue;
+        }
+        let blocked_alias = record.pip_packages.iter().any(|package| is_onnx_runtime_package(package) || is_aiter_package(package));
+        packages.extend(record.pip_packages.iter()
+            .filter(|package| *package != "freetoken" && !is_onnx_runtime_package(package) && !is_aiter_package(package))
+            .cloned());
+        if blocked_alias {
+            removal.complete = false;
+            report.note(format!("{} claims a protected ONNX Runtime or AITER package without its own receipt; preserving that package and the receipt", record.id));
+        } else {
+            ordinary_receipts.push((record.id.clone(), record.location.clone()));
+        }
+    }
+
+    packages.sort();
+    packages.dedup();
+    if packages.is_empty() {
+        removal.removed_receipts.extend(ordinary_receipts);
+    } else {
+        report.pip_uninstall_attempted.extend(packages.iter().cloned());
+        // Never bypass PEP 668 for a selected managed environment.
+        let result = Command::new(python)
+            .args(["-I", "-m", "pip", "--isolated", "uninstall", "-y"])
+            .args(&packages)
+            .status();
+        match result {
+            Ok(status) if status.success() => removal.removed_receipts.extend(ordinary_receipts),
+            Ok(status) => {
+                removal.complete = false;
+                report.note(format!("selected-environment pip uninstall failed ({status}); ownership receipts were retained for retry"));
+            }
+            Err(error) => {
+                removal.complete = false;
+                report.note(format!("could not run selected-environment pip ({error}); ownership receipts were retained for retry"));
+            }
+        }
+    }
+
+    for record in protected_onnx {
+        match uninstall_onnx_receipt(python, record) {
+            Ok(package) => {
+                report.pip_uninstall_attempted.push(package);
+                removal.removed_receipts.push((record.id.clone(), record.location.clone()));
+            }
+            Err(error) => {
+                removal.complete = false;
+                report.note(format!(
+                    "Preserving ONNX Runtime and its receipt in {location}: ownership could not be verified or safe uninstall did not complete ({error:#})"
+                ));
+            }
+        }
+    }
+    for record in protected_aiter {
+        match uninstall_aiter_receipt(python, record) {
+            Ok(()) => {
+                report.pip_uninstall_attempted.push("amd-aiter".into());
+                removal.removed_receipts.push((record.id.clone(), record.location.clone()));
+            }
+            Err(error) => {
+                removal.complete = false;
+                report.note(format!(
+                    "Preserving AITER and its receipt in {location}: ownership could not be verified or safe uninstall did not complete ({error:#})"
+                ));
+            }
+        }
+    }
+    report.pip_uninstall_attempted.sort();
+    report.pip_uninstall_attempted.dedup();
+    removal
 }
 
 /// Build a (program, args) purge command for the detected package manager, or
@@ -557,96 +866,8 @@ fn run_command_status(
     }
 }
 
-#[cfg(unix)]
 fn is_root() -> bool {
-    // SAFETY: geteuid is always safe on Unix.
-    unsafe { libc::geteuid() == 0 }
-}
-#[cfg(not(unix))]
-fn is_root() -> bool {
-    false
-}
-
-/// Remove pip's corrupted `~`-prefixed leftovers from interrupted uninstalls.
-///
-/// pip renames a package dir to `~pkg` (and `~pkg-VERSION.dist-info`) just
-/// before deleting it; if the delete is interrupted (OOM, signal, a file
-/// locked under a managed uv Python), those `~` entries survive and pip emits
-/// "Ignoring invalid distribution ~pkg" warnings on every later invocation.
-///
-/// These leftovers are frequently **root-owned** (the interrupted uninstall
-/// ran under `sudo pip`), so a user-level `remove_dir_all` silently fails. We
-/// try the user-level removal first and fall back to a single privileged
-/// `sudo rm -rf` (via askpass) for any that remain — typically all of them on
-/// a stack that was ever installed with sudo.
-fn clean_corrupted_pip_distributions(
-    python: &str,
-    sudo_password: Option<&str>,
-    report: &mut UninstallReport,
-) {
-    // Ask the interpreter for its site-packages dirs (global + user).
-    let sites_out = Command::new(python)
-        .args([
-            "-c",
-            "import site,sys; sys.stdout.write('\\n'.join(site.getsitepackages()+[site.getusersitepackages()]))",
-        ])
-        .output();
-    let sites: Vec<String> = match sites_out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-        _ => return,
-    };
-    let mut needs_sudo: Vec<String> = Vec::new();
-    for site_dir in &sites {
-        let Ok(entries) = std::fs::read_dir(site_dir) else {
-            continue;
-        };
-        for ent in entries.flatten() {
-            let file_name = ent.file_name();
-            let Some(name) = file_name.to_str() else {
-                continue;
-            };
-            if !name.starts_with('~') {
-                continue;
-            }
-            let path = ent.path();
-            // Try user-level removal first (covers user-owned leftovers).
-            let user_removed = match std::fs::metadata(&path) {
-                Ok(m) if m.is_dir() => std::fs::remove_dir_all(&path).is_ok(),
-                Ok(_) => std::fs::remove_file(&path).is_ok(),
-                Err(_) => false,
-            };
-            if user_removed {
-                report
-                    .env_files_removed
-                    .push(format!("(corrupted pip dist) {site_dir}/{name}"));
-            } else if let Some(p) = path.to_str() {
-                // User-level failed (likely root-owned) — defer to a privileged rm.
-                needs_sudo.push(p.to_string());
-            }
-        }
-    }
-    if needs_sudo.is_empty() {
-        return;
-    }
-    // Batch-remove the root-owned leftovers in one privileged transaction.
-    let count = needs_sudo.len();
-    let mut args = vec!["-rf".to_string()];
-    args.extend(needs_sudo.iter().cloned());
-    if run_privileged("rm", &args, sudo_password, report) {
-        for p in &needs_sudo {
-            report
-                .env_files_removed
-                .push(format!("(corrupted pip dist, sudo) {p}"));
-        }
-    } else {
-        report.note(format!(
-            "failed to remove {count} root-owned corrupted pip dist dir(s) — sudo required"
-        ));
-    }
+    crate::installers::common::utils::is_effective_root()
 }
 
 /// Resolve the FreeToken venv and decide whether it may be deleted.
@@ -746,23 +967,57 @@ fn remove_freetoken_artifacts(
 ) -> bool {
     let (venv, refusal) =
         freetoken_venv_removal_decision(home, override_python, recorded_location.as_deref());
-    let mut complete = match refusal {
-        None => remove_managed_artifact(&venv, report),
-        Some(reason) => match std::fs::symlink_metadata(&venv) {
-            Ok(_) => {
-                report.note(reason);
-                false
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-            Err(e) => {
-                report.note(format!(
-                    "could not inspect FreeToken venv {}: {e}; {reason}",
-                    venv.display()
-                ));
-                false
-            }
-        },
+    let owned_generations = freetoken::owned_freetoken_generation_roots(home);
+    let generation_receipt = owned_generations
+        .iter()
+        .any(|(root, _)| venv == root.join("venv"));
+    let mut complete = if generation_receipt {
+        // The installation-time sidecar is durable ownership evidence even if
+        // a prior partial remove_dir_all deleted pyvenv.cfg. Defer this exact
+        // venv to the owned-generation retry below; do not weaken first-time
+        // deletion checks for legacy/custom targets.
+        true
+    } else {
+        match refusal {
+            None => remove_managed_artifact(&venv, report),
+            Some(reason) => match std::fs::symlink_metadata(&venv) {
+                Ok(_) => {
+                    report.note(reason);
+                    false
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(e) => {
+                    report.note(format!(
+                        "could not inspect FreeToken venv {}: {e}; {reason}",
+                        venv.display()
+                    ));
+                    false
+                }
+            },
+        }
     };
+    // Every successful generation is retained under a unique, marked root.
+    // Removing only the active receipt's venv orphaned the previous generation
+    // (and its torch/ROCm payload) after an upgrade. Clean only direct roots
+    // carrying the installer ownership marker; legacy/custom paths are not
+    // inferred from their names.
+    for (generation, ownership_receipt) in owned_generations {
+        if remove_managed_artifact(&generation, report) {
+            if let Err(error) = std::fs::remove_file(&ownership_receipt) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    report.note(format!(
+                        "could not remove FreeToken generation ownership receipt {}: {error}",
+                        ownership_receipt.display()
+                    ));
+                    complete = false;
+                }
+            }
+        } else {
+            // The external sidecar survives partial recursive deletion and
+            // makes the exact owned path discoverable on the next retry.
+            complete = false;
+        }
+    }
     // A launcher is a single file/symlink, never a directory tree. In
     // particular, an unrelated directory at ~/.mlstack/bin/ft must survive.
     let launcher = freetoken::freetoken_launcher_path(home);
@@ -906,6 +1161,149 @@ pub fn global_env_dir() -> PathBuf {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn scoped_cleanup_keeps_externally_replaced_onnx_and_removes_other_owned_packages() {
+        const WHEELS: &str = r#"
+from pathlib import Path
+import sys
+from zipfile import ZipFile
+
+def wheel(directory, name, module, marker):
+    directory.mkdir()
+    dist = name.replace("-", "_")
+    info = dist + "-1.27.1.dist-info"
+    entries = {
+        f"{module}/__init__.py": f"raise RuntimeError({marker!r})\n",
+        info + "/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.27.1\n",
+        info + "/WHEEL": "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    with ZipFile(directory / f"{dist}-1.27.1-py3-none-any.whl", "w") as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+        archive.writestr(info + "/RECORD", "".join(name + ",,\n" for name in [*entries, info + "/RECORD"]))
+
+root = Path(sys.argv[1])
+wheel(root / "owned", "onnxruntime-migraphx", "onnxruntime", "Rusty")
+wheel(root / "external", "onnxruntime-migraphx", "onnxruntime", "operator replacement")
+wheel(root / "unrelated", "unrelated-fixture", "unrelated_fixture", "unrelated")
+"#;
+        let root = tempfile::tempdir().unwrap();
+        let venv = root.path().join("env");
+        if !matches!(
+            Command::new("python3").args(["-m", "venv"]).arg(&venv).output(),
+            Ok(output) if output.status.success()
+        ) {
+            return; // Rust-only hosts may lack bundled Python pip.
+        }
+        assert!(Command::new("python3").args(["-I", "-c", WHEELS])
+            .arg(root.path()).status().unwrap().success());
+        let python = venv.join("bin/python");
+        let location = venv.to_string_lossy();
+        let run = |args: &[&str]| {
+            let output = Command::new(&python).args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let local_install = |path: &Path| run(&[
+            "-I", "-m", "pip", "--isolated", "install", "--force-reinstall",
+            "--no-index", "--no-deps", path.to_str().unwrap(),
+        ]);
+        let wheel = "onnxruntime_migraphx-1.27.1-py3-none-any.whl";
+        local_install(&root.path().join("owned").join(wheel));
+        local_install(&root.path().join("unrelated/unrelated_fixture-1.27.1-py3-none-any.whl"));
+        let identity = || {
+            let current = run(&[
+                "-I", "-c", include_str!("installers/components/onnx_runtime_wheel.py"),
+                "identity", "onnxruntime-migraphx", "1.27.1",
+                include_str!("installers/common/component_python_wheels.py"),
+                root.path().join("no-token").to_str().unwrap(),
+            ]);
+            serde_json::from_str::<serde_json::Value>(&current).unwrap()
+        };
+        let mut registry = InstalledComponentRegistry::default();
+        let receipt = |id: &str, package: &str, provenance: Option<String>| InstalledComponent {
+            id: id.to_string(),
+            source_index: provenance,
+            version: Some("1.27.1".into()),
+            location: Some(location.to_string()),
+            pip_packages: vec![package.to_string()],
+            sealed: false,
+            installed_at: None,
+        };
+        registry.mark_installed(receipt(
+            "onnx", "onnxruntime-migraphx", identity()["provenance"].as_str().map(str::to_owned),
+        ));
+        registry.mark_installed(receipt("unrelated", "unrelated-fixture", None));
+
+        // Simulate the operator replacing Rusty's wheel with the same version
+        // from a different origin after the Rusty ownership receipt was saved.
+        local_install(&root.path().join("external").join(wheel));
+        let mut report = UninstallReport::default();
+        let removal = uninstall_registered_packages(&python, &location, &registry, &mut report);
+        assert!(!removal.complete);
+        assert_eq!(removal.removed_receipts, vec![("unrelated".to_string(), Some(location.to_string()))]);
+        assert_eq!(report.pip_uninstall_attempted, ["unrelated-fixture"]);
+        assert!(report.warnings.iter().any(|warning| warning.contains("Preserving ONNX Runtime")));
+        let selected = identity();
+        assert!(selected["provenance"].as_str().unwrap().contains("/external/"));
+
+        // The exact wheel can be removed when the receipt does match.
+        registry.mark_installed(receipt("onnx", "onnxruntime-migraphx",
+            selected["provenance"].as_str().map(str::to_owned)));
+        let matching = uninstall_registered_packages(
+            &python, &location, &registry, &mut UninstallReport::default(),
+        );
+        assert!(matching.complete);
+        assert!(matching.removed_receipts.iter().any(|(id, _)| id == "onnx"));
+        run(&["-I", "-c", "import importlib.util; assert importlib.util.find_spec('onnxruntime') is None"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_target_preserves_python_symlink_but_rejects_replaced_venv_and_bin() {
+        use std::{fs, os::unix::fs::symlink};
+        let home = tempfile::tempdir().unwrap();
+        let original = home.path().join("original");
+        fs::create_dir_all(original.join("bin")).unwrap();
+        let base = home.path().join("base-python");
+        fs::write(&base, "").unwrap();
+        symlink(base, original.join("bin/python")).unwrap();
+        let real = original.canonicalize().unwrap();
+        assert!(validate_removal_target(&original.join("bin/python"), &real));
+        let replaced = home.path().join("replaced");
+        symlink(&original, &replaced).unwrap();
+        assert!(!validate_removal_target(&replaced.join("bin/python"), &real));
+        let other = home.path().join("other");
+        fs::create_dir(&other).unwrap();
+        symlink(original.join("bin"), other.join("bin")).unwrap();
+        assert!(!validate_removal_target(&other.join("bin/python"), &other.canonicalize().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sdk_uninstall_respects_markers_and_exact_active_generation() {
+        use crate::installers::components::rocm::{THEROCK_GENERATION_OWNER_MAGIC, THEROCK_GENERATION_OWNER_SUFFIX};
+        use std::{fs, os::unix::fs::symlink};
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".mlstack/rocm");
+        let generations = root.join(".generations");
+        let removed = generations.join("7.14.1-abcd");
+        let retained = generations.join("7.14.1-userUnowned");
+        fs::create_dir_all(removed.join("venv")).unwrap();
+        fs::create_dir_all(retained.join("venv")).unwrap();
+        let marker = generations.join(format!("7.14.1-abcd{THEROCK_GENERATION_OWNER_SUFFIX}"));
+        fs::write(&marker, THEROCK_GENERATION_OWNER_MAGIC).unwrap();
+        let active = root.join("7.14.1.active");
+        symlink(".generations/7.14.1-abcd/venv", &active).unwrap();
+        let mut report = UninstallReport::default();
+        let (did_remove, complete) = remove_owned_therock_generations(home.path(), &[], &mut report);
+        assert!(complete, "{:?}", report.warnings);
+        assert_eq!(did_remove, vec![removed.clone()]);
+        assert!(!removed.exists() && !marker.exists() && fs::symlink_metadata(active).is_err());
+        assert!(retained.is_dir());
+    }
+
     #[test]
     fn build_system_purge_cmd_apt_when_present() {
         // Only meaningful on a Debian host; just ensure it doesn't panic and
@@ -1012,6 +1410,29 @@ mod tests {
         // Logs, caches and the clone are not install receipts.
         assert!(clone.exists(), "the clone is user data");
         assert!(log.exists(), "logs survive");
+    }
+
+    #[test]
+    fn freetoken_uninstall_removes_superseded_marked_generations_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let candidate = freetoken::FreetokenGenerationCandidate::new(home).unwrap();
+        let old_generation = candidate.venv_dir.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(candidate.venv_dir.join("bin")).unwrap();
+        std::fs::write(candidate.venv_dir.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        candidate.retain();
+        // Model an earlier partial removal that deleted in-tree markers/config
+        // before failing; the external ownership receipt must still enable retry.
+        std::fs::remove_file(old_generation.join(".rusty-stack-freetoken-generation")).unwrap();
+        std::fs::remove_file(old_generation.join("venv/pyvenv.cfg")).unwrap();
+        let unrelated = home.join(".mlstack/venvs/freetoken-generation-user");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::write(unrelated.join("important.txt"), "keep").unwrap();
+
+        let mut report = UninstallReport::default();
+        assert!(remove_freetoken_artifacts(home, None, None, &mut report));
+        assert!(!old_generation.exists(), "superseded Rusty generation remains");
+        assert_eq!(std::fs::read(unrelated.join("important.txt")).unwrap(), b"keep");
     }
 
     #[test]

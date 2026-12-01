@@ -146,6 +146,126 @@ pub fn mlstack_env_dir(name: &str) -> PathBuf {
     mlstack_envs_dir().join(name)
 }
 
+/// Resolve a named environment only when the managed root and selected env are
+/// real directories (not symlinks) and the canonical env remains beneath the
+/// canonical managed env root. Used by read-only status and destructive scoped
+/// operations to avoid following a foreign path through an env-name symlink.
+pub fn managed_named_env_dir(name: &str) -> Option<PathBuf> {
+    let name = validated_named_env_name(name)?;
+    let home = resolve_user_home();
+    let home = std::fs::canonicalize(home).ok()?;
+    let mlstack = home.join(".mlstack");
+    let envs = mlstack.join("envs");
+    for path in [&mlstack, &envs] {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let canonical_envs = std::fs::canonicalize(&envs).ok()?;
+    if canonical_envs != envs {
+        return None;
+    }
+    let selected = envs.join(name);
+    let metadata = std::fs::symlink_metadata(&selected).ok()?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return None;
+    }
+    let canonical_selected = std::fs::canonicalize(&selected).ok()?;
+    canonical_selected.starts_with(&canonical_envs).then_some(selected)
+}
+
+/// Resolve and verify a named environment's interpreter before status checks
+/// or uninstall. In addition to a real managed path and `pyvenv.cfg`, require
+/// Python's runtime `sys.prefix` to equal that environment. A symlink that
+/// merely points at `/usr/bin/python` must not turn ambient packages into
+/// selected-env installs or let uninstall modify OS Python.
+pub fn managed_named_env_python(name: &str) -> Option<(PathBuf, PathBuf)> {
+    let env_dir = managed_named_env_dir(name)?;
+    let python = env_dir.join("bin/python");
+    let verified = managed_venv_dir_for_python(&python)?;
+    (verified == env_dir).then_some((env_dir, python))
+}
+
+fn venv_includes_system_site_packages(cfg: &str) -> bool {
+    cfg.lines().any(|line| {
+        line.split_once('=').is_some_and(|(key, value)| {
+            key.trim().eq_ignore_ascii_case("include-system-site-packages")
+                && value.trim().eq_ignore_ascii_case("true")
+        })
+    })
+}
+
+/// Return the canonical managed venv directory that actually owns `python`.
+/// This allows receipts to follow an explicit interpreter instead of guessing
+/// from whether the default global directory happens to exist.
+pub fn managed_venv_dir_for_python(python: &Path) -> Option<PathBuf> {
+    if !python.is_absolute() || !python.is_file() {
+        return None;
+    }
+    let home = std::fs::canonicalize(resolve_user_home()).ok()?;
+    let root = home.join(".mlstack");
+    let bin = python.parent()?;
+    let lexical_env = bin.parent()?;
+    // Do not execute the interpreter until the requested path itself is in a
+    // real private managed venv. bin/python may be the standard symlink to
+    // its base Python; no enclosing managed directory may be a symlink.
+    let real_dir = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    };
+    if bin.file_name()? != "bin" || !real_dir(&root) || !real_dir(bin) || !real_dir(lexical_env) {
+        return None;
+    }
+    let expected = std::fs::canonicalize(lexical_env).ok()?;
+    let global = root.join("global");
+    if expected == global {
+        if lexical_env.file_name()? != "global" || !real_dir(lexical_env.parent()?) {
+            return None;
+        }
+    } else {
+        let envs = root.join("envs");
+        if expected.parent()? != envs || !real_dir(&envs) || !real_dir(lexical_env.parent()?) {
+            return None;
+        }
+    }
+    if std::fs::canonicalize(bin).ok()? != expected.join("bin") {
+        return None;
+    }
+    let cfg_path = expected.join("pyvenv.cfg");
+    if !std::fs::symlink_metadata(&cfg_path).ok()?.is_file()
+        || venv_includes_system_site_packages(&std::fs::read_to_string(cfg_path).ok()?) {
+        return None;
+    }
+    let mut command = std::process::Command::new(python);
+    command.args(["-I", "-c",
+            "import os,sys; sys.exit(1) if sys.base_prefix == sys.prefix else print(os.path.realpath(sys.prefix))"])
+        .env_clear().env("HOME", &home).env("PATH", "/usr/bin:/bin")
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let output = crate::proc_util::run_command_timeout(
+        &mut command, "validate managed Python environment identity",
+        std::time::Duration::from_secs(5),
+    )?;
+    if !output.status.success() {
+        return None;
+    }
+    let prefix = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
+    (std::fs::canonicalize(prefix).ok()? == expected).then_some(expected)
+}
+
+/// Validate and normalize a named managed environment identifier before it is
+/// used to construct a filesystem path. Returns the trimmed identifier.
+pub fn validated_named_env_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty()
+        && name != "."
+        && !name.contains(std::path::MAIN_SEPARATOR)
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.chars().any(char::is_control))
+    .then_some(name)
+}
+
 /// The cache directory: `~/.mlstack/cache/`.
 pub fn mlstack_cache_dir() -> PathBuf {
     mlstack_root().join("cache")
@@ -176,6 +296,27 @@ pub fn ensure_mlstack_dirs() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Never create or seed a user-owned Python environment as another user's
+/// root session. Rusty elevates only system package and device-group steps.
+pub fn ensure_current_user_managed_install() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if is_elevated_cross_user_install(
+        crate::installers::common::utils::is_effective_root(),
+        env::var("SUDO_USER").ok().as_deref(),
+    ) {
+        anyhow::bail!("Do not run Rusty through sudo. Rerun as the intended user; the managed environment was not changed.");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_elevated_cross_user_install(effective_root: bool, sudo_user: Option<&str>) -> bool {
+    effective_root && sudo_user.is_some_and(|user| {
+        let user = user.trim();
+        !user.is_empty() && user != "root"
+    })
+}
+
 /// Create the managed global venv at `~/.mlstack/global/` if it does not yet
 /// exist, using `bootstrap_python` (a discovered system/uv interpreter) as the
 /// base. Returns the path to the global venv's `python`.
@@ -184,22 +325,32 @@ pub fn ensure_mlstack_dirs() -> std::io::Result<()> {
 /// `python -m venv`. This is the deterministic anchor that replaces the old
 /// non-deterministic interpreter scan for global installs.
 pub fn ensure_global_venv(bootstrap_python: &str) -> anyhow::Result<PathBuf> {
-    let global_python = mlstack_global_python();
-    if !global_python.exists() {
-        ensure_mlstack_dirs()?;
-        let global_dir = mlstack_global_dir();
-        create_venv(&global_dir, bootstrap_python)?;
-        if !global_python.exists() {
-            anyhow::bail!(
-                "global venv creation reported success but {} is missing",
-                global_python.display()
-            );
-        }
+    ensure_current_user_managed_install()?;
+    ensure_managed_global_with(|dir| create_venv(dir, bootstrap_python))
+}
+
+fn ensure_managed_global_with(
+    create: impl FnOnce(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<PathBuf> {
+    let home = fs::canonicalize(resolve_user_home())?;
+    let root = home.join(".mlstack");
+    ensure_real_directory(&root)?;
+    let global = root.join("global");
+    match fs::symlink_metadata(&global) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => anyhow::bail!("managed global path is not a real environment: {}", global.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => create(&global)?,
+        Err(error) => return Err(error.into()),
     }
-    // Always ensure pip is present (uv venvs don't seed pip by default; a venv
-    // created before --seed may lack it). Every installer runs `python -m pip`.
-    ensure_pip_in_venv(&global_python)?;
-    Ok(global_python)
+    let python = global.join("bin/python");
+    if managed_venv_dir_for_python(&python).as_deref() != Some(global.as_path()) {
+        anyhow::bail!(
+            "global environment is not a valid managed virtualenv; preserving its contents: {}",
+            global.display()
+        );
+    }
+    ensure_pip_in_venv(&python)?;
+    Ok(python)
 }
 
 /// Create the managed NAMED env at `~/.mlstack/envs/<name>/` if absent
@@ -208,46 +359,81 @@ pub fn ensure_global_venv(bootstrap_python: &str) -> anyhow::Result<PathBuf> {
 /// `name` is validated (non-empty, no path separators / traversal) since it is
 /// interpolated into a filesystem path.
 pub fn ensure_named_venv(name: &str, bootstrap_python: &str) -> anyhow::Result<PathBuf> {
-    let name = name.trim();
-    if name.is_empty() {
-        anyhow::bail!("named env name must not be empty");
-    }
-    if name.contains(std::path::MAIN_SEPARATOR)
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains("..")
-    {
-        anyhow::bail!("invalid env name '{name}'");
-    }
-    ensure_mlstack_dirs()?;
-    let env_dir = mlstack_env_dir(name);
+    ensure_current_user_managed_install()?;
+    let Some(name) = validated_named_env_name(name) else {
+        anyhow::bail!("invalid named env name; expected one path-free environment name");
+    };
+    // Do not use ensure_mlstack_dirs here: create_dir_all follows existing
+    // symlinks, which could make a named environment live outside the user's
+    // managed root. Create and verify only the two required parent directories.
+    let home = fs::canonicalize(resolve_user_home())?;
+    let root = home.join(".mlstack");
+    ensure_real_directory(&root)?;
+    let envs = root.join("envs");
+    ensure_real_directory(&envs)?;
+    let env_dir = envs.join(name);
     let env_python = env_dir.join("bin").join("python");
-    if !env_python.exists() {
-        create_venv(&env_dir, bootstrap_python)?;
-        if !env_python.exists() {
-            anyhow::bail!(
-                "named venv creation reported success but {} is missing",
-                env_python.display()
-            );
+
+    // symlink_metadata catches dangling symlinks too. Never let a pre-existing
+    // env-name symlink redirect venv creation or pip into another directory.
+    match fs::symlink_metadata(&env_dir) {
+        Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
+            anyhow::bail!("named env path is not a real managed directory: {}", env_dir.display());
         }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            create_venv(&env_dir, bootstrap_python)?;
+        }
+        Err(error) => return Err(error.into()),
     }
-    // Always ensure pip is present (same rationale as the global venv).
-    ensure_pip_in_venv(&env_python)?;
-    Ok(env_python)
+    if !env_python.is_file() {
+        // Existing directory without a Python interpreter is not a fresh env;
+        // refuse to repair it in place because it may contain foreign data.
+        if env_dir.exists() {
+            anyhow::bail!("named env exists but has no bin/python: {}", env_dir.display());
+        }
+        create_venv(&env_dir, bootstrap_python)?;
+    }
+    // This validates the canonical managed path, pyvenv.cfg, and the Python
+    // runtime's sys.prefix. It intentionally accepts a normal venv bin/python
+    // symlink to its base interpreter, but rejects a symlink that runs ambient
+    // Python without the selected venv prefix. Do this before any pip writes.
+    let Some((validated_dir, validated_python)) = managed_named_env_python(name) else {
+        anyhow::bail!("named env is not a valid venv contained in the managed envs directory: {}", env_dir.display());
+    };
+    if validated_dir != env_dir || validated_python != env_python {
+        anyhow::bail!("named env resolved to an unexpected path: {}", env_dir.display());
+    }
+    ensure_pip_in_venv(&validated_python)?;
+    Ok(validated_python)
+}
+
+/// Ensure a single managed path is a real directory, creating it only when
+/// absent. Reject symlinks rather than following them, including dangling ones.
+fn ensure_real_directory(path: &Path) -> anyhow::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
+        Ok(_) => anyhow::bail!("managed environment parent is not a real directory: {}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(path)?;
+            let metadata = fs::symlink_metadata(path)?;
+            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                Ok(())
+            } else {
+                anyhow::bail!("managed environment parent was replaced during creation: {}", path.display());
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Create a venv at `dir` using `uv` when available, else `python -m venv`.
 fn create_venv(dir: &Path, bootstrap_python: &str) -> anyhow::Result<()> {
     if command_on_path("uv") {
-        // --seed installs pip/setuptools/wheel so `python -m pip` works in the
-        // venv. uv venvs ship WITHOUT pip by default, which breaks every
-        // installer (they all run `<python> -m pip install …`).
-        // Treat a uv SPAWN failure (e.g. uv on PATH but not executable / missing
-        // runtime) the same as a non-successful run: fall through to the
-        // `python -m venv` fallback rather than bailing with a spawn error.
+        // Bootstrap pip separately. uv --seed also installs versions of
+        // setuptools/wheel that may conflict with the managed stack pins.
         let uv_status = std::process::Command::new("uv")
             .arg("venv")
-            .arg("--seed")
             .arg("--python")
             .arg(bootstrap_python)
             .arg(dir)
@@ -261,6 +447,7 @@ fn create_venv(dir: &Path, bootstrap_python: &str) -> anyhow::Result<()> {
     let status = std::process::Command::new(bootstrap_python)
         .arg("-m")
         .arg("venv")
+        .arg("--without-pip")
         .arg(dir)
         .status()?;
     if !status.success() {
@@ -277,11 +464,12 @@ fn create_venv(dir: &Path, bootstrap_python: &str) -> anyhow::Result<()> {
 /// by default, and a venv created before `--seed` may lack it — but every
 /// installer runs `<python> -m pip install …`, so a pip-less venv breaks ALL of
 /// them. Bootstrap via `uv pip install pip` (preferred; works on uv-managed
-/// cpython, which may not ship `ensurepip`) or stdlib `ensurepip` as a fallback.
+/// CPython, which may not ship `ensurepip`) or the interpreter's own offline
+/// pip wheel. Do not call `ensurepip`: Python 3.10/3.11 also seed setuptools.
 fn ensure_pip_in_venv(venv_python: &Path) -> anyhow::Result<()> {
     // Fast path: pip already importable.
     let has_pip = std::process::Command::new(venv_python)
-        .args(["-m", "pip", "--version"])
+        .args(["-I", "-m", "pip", "--version"])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
@@ -291,7 +479,7 @@ fn ensure_pip_in_venv(venv_python: &Path) -> anyhow::Result<()> {
     // Prefer uv (uv-managed cpython may not ship ensurepip).
     if command_on_path("uv") {
         let s = std::process::Command::new("uv")
-            .args(["pip", "install", "--python"])
+            .args(["pip", "install", "--no-deps", "--python"])
             .arg(venv_python)
             .arg("pip")
             .status();
@@ -301,15 +489,23 @@ fn ensure_pip_in_venv(venv_python: &Path) -> anyhow::Result<()> {
             }
         }
     }
-    // Fallback: stdlib ensurepip.
+    // Seed only pip; central provisioning owns setuptools and the other pins.
+    bootstrap_pip_from_local_wheel(venv_python)
+}
+
+fn bootstrap_pip_from_local_wheel(venv_python: &Path) -> anyhow::Result<()> {
     let status = std::process::Command::new(venv_python)
-        .args(["-m", "ensurepip", "--upgrade"])
+        .args(["-I", "-c", include_str!("bootstrap_pip.py")])
         .status()?;
     if !status.success() {
-        anyhow::bail!(
-            "could not bootstrap pip into {} (tried `uv pip install pip` and `ensurepip`)",
-            venv_python.display()
-        );
+        anyhow::bail!("could not bootstrap pip into {} using the interpreter's local pip wheel; install your distribution's Python venv/pip-wheel package or use uv",
+            venv_python.display());
+    }
+    let check = std::process::Command::new(venv_python)
+        .args(["-I", "-m", "pip", "--version"])
+        .output()?;
+    if !check.status.success() {
+        anyhow::bail!("local pip wheel install did not produce a usable pip in {}", venv_python.display());
     }
     Ok(())
 }
@@ -667,63 +863,22 @@ fn parse_python_version_cap(version_str: &str) -> Option<(u32, u32)> {
 ///
 /// Returns the path to the global venv's `python` binary.
 pub fn create_global_env(backend: &crate::config::PythonBackend) -> anyhow::Result<PathBuf> {
+    use crate::config::PythonBackend;
     let bootstrap_python = resolve_managed_python(backend)?;
-    let global_dir = mlstack_global_dir();
-
-    if global_dir.exists() {
-        // Already exists — verify the python binary is present
-        let global_python = mlstack_global_python();
-        if global_python.exists() {
-            // Exists — but ensure pip is present (uv venvs don't seed pip by
-            // default; a venv created before --seed may lack it). Every installer
-            // runs `<python> -m pip install …`, so a pip-less venv breaks all of them.
-            ensure_pip_in_venv(&global_python)?;
-            return Ok(global_python);
+    ensure_managed_global_with(|dir| {
+        let status = match backend {
+            PythonBackend::Uv => std::process::Command::new("uv")
+                .arg("venv").arg("--python").arg(&bootstrap_python).arg(dir)
+                .status()?,
+            PythonBackend::Python => std::process::Command::new(&bootstrap_python)
+                .args(["-m", "venv", "--without-pip"]).arg(dir)
+                .status()?,
+        };
+        if !status.success() {
+            anyhow::bail!("could not create the managed global environment at {}", dir.display());
         }
-        // Corrupted — recreate
-        std::fs::remove_dir_all(&global_dir)?;
-    }
-
-    std::fs::create_dir_all(&global_dir)?;
-
-    match backend {
-        crate::config::PythonBackend::Uv => {
-            // --seed installs pip/setuptools/wheel so `python -m pip` works.
-            let status = std::process::Command::new("uv")
-                .arg("venv")
-                .arg("--seed")
-                .arg(&global_dir)
-                .arg("--python")
-                .arg(&bootstrap_python)
-                .status()?;
-            if !status.success() {
-                anyhow::bail!("uv venv failed for global env");
-            }
-        }
-        crate::config::PythonBackend::Python => {
-            let status = std::process::Command::new(&bootstrap_python)
-                .arg("-m")
-                .arg("venv")
-                .arg(&global_dir)
-                .status()?;
-            if !status.success() {
-                anyhow::bail!("python -m venv failed for global env");
-            }
-        }
-    }
-
-    let global_python = mlstack_global_python();
-    if !global_python.exists() {
-        anyhow::bail!(
-            "global env creation reported success but {} is missing",
-            global_python.display()
-        );
-    }
-    // Belt-and-suspenders: --seed should have installed pip, but verify/bootstrap
-    // (covers the `python -m venv` fallback path + any --seed shortcoming).
-    ensure_pip_in_venv(&global_python)?;
-
-    Ok(global_python)
+        Ok(())
+    })
 }
 
 /// Write activation snippets to `~/.mlstack/global/`.
@@ -1298,6 +1453,248 @@ pub fn command_on_path(cmd: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn refuses_only_cross_user_elevated_setup() {
+        assert!(is_elevated_cross_user_install(true, Some("operator")));
+        assert!(!is_elevated_cross_user_install(false, Some("operator")));
+        assert!(!is_elevated_cross_user_install(true, Some("root")));
+        assert!(!is_elevated_cross_user_install(true, None));
+    }
+
+    #[test]
+    fn invalid_existing_global_environment_is_preserved() {
+        let _env = crate::test_support::lock_env();
+        let home = tempfile::tempdir().unwrap();
+        let global = home.path().join(".mlstack/global");
+        std::fs::create_dir_all(&global).unwrap();
+        let canary = global.join("operator-canary");
+        std::fs::write(&canary, "unchanged").unwrap();
+        let previous = std::env::var_os("MLSTACK_USER_HOME");
+        std::env::set_var("MLSTACK_USER_HOME", home.path());
+        let result = ensure_managed_global_with(|_| panic!("must never rebuild a preexisting invalid global directory"));
+        if let Some(value) = previous {
+            std::env::set_var("MLSTACK_USER_HOME", value);
+        } else {
+            std::env::remove_var("MLSTACK_USER_HOME");
+        }
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(canary).unwrap(), "unchanged");
+    }
+
+    #[test]
+    fn fallback_bootstraps_only_local_pip_and_preserves_existing_setuptools() {
+        use std::process::Command;
+
+        if !matches!(Command::new("python3").args(["-I", "-c", "import ensurepip"]).output(),
+            Ok(output) if output.status.success()) {
+            return; // No local ensurepip wheel is available on this build host.
+        }
+        let dirs = tempfile::tempdir().unwrap();
+        for existing_setuptools in [false, true] {
+            let venv = dirs.path().join(if existing_setuptools { "existing" } else { "fresh" });
+            assert!(Command::new("python3")
+                .args(["-I", "-m", "venv", "--without-pip"])
+                .arg(&venv).status().unwrap().success());
+            let python = venv.join("bin/python");
+            let query = |code| {
+                let output = Command::new(&python).args(["-I", "-c", code]).output().unwrap();
+                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                String::from_utf8(output.stdout).unwrap().trim().to_string()
+            };
+            let sites = PathBuf::from(query("import sysconfig; print(sysconfig.get_path('purelib'))"));
+            let setuptools = sites.join("setuptools-79.0.1.dist-info");
+            if existing_setuptools {
+                fs::create_dir(&setuptools).unwrap();
+                fs::write(setuptools.join("METADATA"), "Name: setuptools\nVersion: 79.0.1\n").unwrap();
+            }
+            bootstrap_pip_from_local_wheel(&python).unwrap();
+            let expected = if existing_setuptools { "pip,setuptools" } else { "pip" };
+            assert_eq!(query("from importlib.metadata import distributions; print(','.join(sorted(d.metadata['Name'] for d in distributions())))"), expected);
+            if existing_setuptools {
+                assert_eq!(fs::read_to_string(setuptools.join("METADATA")).unwrap(),
+                           "Name: setuptools\nVersion: 79.0.1\n");
+            }
+        }
+    }
+
+    #[test]
+    fn distro_bootstrap_selects_pip_even_if_older_ensurepip_requires_setuptools() {
+        let script = concat!(
+            "__name__ = '__fixture__'\n",
+            include_str!("bootstrap_pip.py"),
+            r#"
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+with TemporaryDirectory() as temporary:
+    directory = Path(temporary)
+    (directory / "setuptools-65.5.0-py3-none-any.whl").touch()
+    pip = directory / "pip-23.0.1-py3-none-any.whl"
+    pip.touch()
+    # Only pip is selected, even though older ensurepip seeds both.
+    with local_pip_wheel(None, directory) as wheel:
+        assert wheel == pip
+    (directory / "pip-24.0-py3-none-any.whl").touch()
+    with local_pip_wheel(SimpleNamespace(version=lambda: "23.0.1"), directory) as wheel:
+        assert wheel == pip
+    try:
+        with local_pip_wheel(None, directory):
+            pass
+    except SystemExit as error:
+        assert "no unique" in str(error)
+    else:
+        raise AssertionError("ambiguous distro wheels were accepted")
+"#
+        );
+        match std::process::Command::new("python3").args(["-I", "-c", script]).output() {
+            Ok(output) => assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => panic!("could not run local pip-wheel fixture: {error}"),
+        }
+    }
+
+    #[test]
+    fn venv_include_system_site_packages_must_be_false_or_absent() {
+        assert!(venv_includes_system_site_packages(
+            "home = /tmp/env\ninclude-system-site-packages = TRUE\n"
+        ));
+        assert!(!venv_includes_system_site_packages(
+            "home = /tmp/env\ninclude-system-site-packages = false\n"
+        ));
+    }
+
+    #[test]
+    fn named_env_name_validation_rejects_path_escape_and_controls() {
+        assert_eq!(validated_named_env_name(" qa "), Some("qa"));
+        for invalid in ["", " ", ".", "..", "../other", "a/b", "a\\b", "bad\nname"] {
+            assert_eq!(validated_named_env_name(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_env_runtime_validation_requires_venv_prefix_and_real_path() {
+        let _env = crate::test_support::lock_env();
+        let prior = env::var("MLSTACK_USER_HOME").ok();
+        let home = tempfile::tempdir().unwrap();
+        let env_dir = home.path().join(".mlstack/envs/isolation");
+        std::fs::create_dir_all(env_dir.parent().unwrap()).unwrap();
+        let created = std::process::Command::new("python3")
+            .args(["-m", "venv"])
+            .arg(&env_dir)
+            .status();
+        if !matches!(created, Ok(status) if status.success()) {
+            match prior {
+                Some(value) => env::set_var("MLSTACK_USER_HOME", value),
+                None => env::remove_var("MLSTACK_USER_HOME"),
+            }
+            return;
+        }
+        env::set_var("MLSTACK_USER_HOME", home.path());
+        assert_eq!(
+            managed_named_env_python("isolation").map(|(dir, _)| dir),
+            Some(env_dir.clone())
+        );
+        let ambient = home.path().join("ambient");
+        std::fs::create_dir_all(ambient.join("mpi4py")).unwrap();
+        std::fs::write(ambient.join("mpi4py/__init__.py"), "# ambient-only fixture\n").unwrap();
+        let (_, python) = managed_named_env_python("isolation").unwrap();
+        let prior_pythonpath = env::var("PYTHONPATH").ok();
+        env::set_var("PYTHONPATH", &ambient);
+        assert!(
+            !crate::component_status::python_has_module_in_selected_prefix(
+                python.to_str().unwrap(),
+                "mpi4py",
+            ),
+            "ambient-only MPI4Py must not count for the selected environment"
+        );
+        match prior_pythonpath {
+            Some(value) => env::set_var("PYTHONPATH", value),
+            None => env::remove_var("PYTHONPATH"),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let foreign = home.path().join("foreign-env");
+            std::fs::create_dir_all(&foreign).unwrap();
+            symlink(&foreign, home.path().join(".mlstack/envs/escape")).unwrap();
+            assert!(managed_named_env_python("escape").is_none());
+        }
+        match prior {
+            Some(value) => env::set_var("MLSTACK_USER_HOME", value),
+            None => env::remove_var("MLSTACK_USER_HOME"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_named_venv_rejects_escaping_paths_before_touching_foreign_target() {
+        use std::os::unix::fs::symlink;
+
+        let _env = crate::test_support::lock_env();
+        let prior = env::var("MLSTACK_USER_HOME").ok();
+        let home = tempfile::tempdir().unwrap();
+        let foreign = tempfile::tempdir().unwrap();
+        let foreign_env = foreign.path().join("already-there");
+        std::fs::create_dir(&foreign_env).unwrap();
+        std::fs::write(foreign_env.join("sentinel"), b"unchanged").unwrap();
+
+        // A name symlink must be rejected before venv/pip operations.
+        std::fs::create_dir_all(home.path().join(".mlstack/envs")).unwrap();
+        symlink(&foreign_env, home.path().join(".mlstack/envs/escape")).unwrap();
+        env::set_var("MLSTACK_USER_HOME", home.path());
+        assert!(ensure_named_venv("escape", "python3").is_err());
+        assert_eq!(std::fs::read(foreign_env.join("sentinel")).unwrap(), b"unchanged");
+        assert!(!foreign_env.join("pyvenv.cfg").exists());
+
+        // A symlinked envs parent must not be used to create a new environment.
+        let other_home = tempfile::tempdir().unwrap();
+        let other_foreign = tempfile::tempdir().unwrap();
+        symlink(other_foreign.path(), other_home.path().join(".mlstack"))
+            .unwrap();
+        env::set_var("MLSTACK_USER_HOME", other_home.path());
+        assert!(ensure_named_venv("new-env", "python3").is_err());
+        assert!(!other_foreign.path().join("envs/new-env").exists());
+
+        match prior {
+            Some(value) => env::set_var("MLSTACK_USER_HOME", value),
+            None => env::remove_var("MLSTACK_USER_HOME"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_named_venv_accepts_fresh_venv_with_normal_base_python_link() {
+        let _env = crate::test_support::lock_env();
+        let prior = env::var("MLSTACK_USER_HOME").ok();
+        let home = tempfile::tempdir().unwrap();
+        env::set_var("MLSTACK_USER_HOME", home.path());
+
+        let result = ensure_named_venv("positive", "python3");
+        if let Err(error) = &result {
+            // Systems without a usable python3 cannot exercise the positive
+            // case; don't hide a validation failure when Python is available.
+            if !command_on_path("python3") {
+                match prior {
+                    Some(value) => env::set_var("MLSTACK_USER_HOME", value),
+                    None => env::remove_var("MLSTACK_USER_HOME"),
+                }
+                return;
+            }
+            panic!("fresh venv should validate: {error:#}");
+        }
+        let python = result.unwrap();
+        assert!(python.is_file());
+        assert!(managed_named_env_python("positive").is_some());
+
+        match prior {
+            Some(value) => env::set_var("MLSTACK_USER_HOME", value),
+            None => env::remove_var("MLSTACK_USER_HOME"),
+        }
+    }
 
     // -----------------------------------------------------------------------
     // VAL-PLAT-017: Home directory resolution handles sudo context

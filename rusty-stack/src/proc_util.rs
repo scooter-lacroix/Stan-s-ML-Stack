@@ -143,7 +143,7 @@ fn kill_probe_group(leader_pid: u32) -> bool {
         // `sh` parses `-"$1"` and calls kill(-pid, SIGKILL) in its own process,
         // so this std-only path reaches the whole group without depending on a
         // specific `kill` binary being on `PATH`.
-        Command::new("sh")
+        Command::new("/bin/sh")
             .arg("-c")
             .arg(GROUP_KILL_SH)
             .arg("sh")
@@ -507,6 +507,7 @@ pub fn run_command_timeout(cmd: &mut Command, label: &str, limit: Duration) -> O
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn returns_output_within_limit() {
         let mut cmd = Command::new("echo");
@@ -516,6 +517,7 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
     }
 
+    #[cfg(unix)]
     #[test]
     fn times_out_and_kills_runaway() {
         let mut cmd = Command::new("sleep");
@@ -526,6 +528,7 @@ mod tests {
         assert!(started.elapsed() < DETECTION_EXEC_TIMEOUT + Duration::from_secs(2));
     }
 
+    #[cfg(unix)]
     #[test]
     fn repeated_timeouts_drop_pipe_owners_and_later_capture_still_works() {
         for index in 0..3 {
@@ -562,6 +565,7 @@ mod tests {
 
     /// A probe that writes more than the kernel's ~64 KiB pipe buffer, but
     /// remains under our capture cap, must still return its complete output.
+    #[cfg(unix)]
     #[test]
     fn drains_complete_stdout_above_pipe_buffer() {
         const LINES: usize = 1 << 15; // 32_768 lines x 5 bytes = 160 KiB
@@ -580,6 +584,7 @@ mod tests {
     }
 
     /// Same complete-drain guarantee on stderr; stdout-only fixes must not pass.
+    #[cfg(unix)]
     #[test]
     fn drains_complete_stderr_above_pipe_buffer() {
         const LINES: usize = 1 << 15;
@@ -596,6 +601,7 @@ mod tests {
     }
 
     /// A truncated inventory is not an output result, on either stream.
+    #[cfg(unix)]
     #[test]
     fn rejects_truncated_stdout_and_stderr() {
         const LINES: usize = 1 << 18; // > 1 MiB on either pipe

@@ -234,8 +234,8 @@ CONFIG_SEEN=""
 tp_from_args() {{
     for arg in "$@"; do
         case "$arg" in
-            --tensor-parallel-size|--tp|-tp) TP_SEEN=1; _tp_expect=1 ;;
-            --tensor-parallel-size=*|--tp=*|-tp=*) TP_SEEN=1; TP_VALUE="${{arg#*=}}" ;;
+            --tensor-parallel-size|--tensor_parallel_size|--tp|-tp) TP_SEEN=1; _tp_expect=1 ;;
+            --tensor-parallel-size=*|--tensor_parallel_size=*|--tp=*|-tp=*) TP_SEEN=1; TP_VALUE="${{arg#*=}}" ;;
             --config) CONFIG_SEEN=1 ;;
             --config=*) CONFIG_SEEN=1 ;;
             *) if [ "${{_tp_expect:-}}" = 1 ]; then TP_VALUE="$arg"; _tp_expect=0; fi ;;
@@ -328,7 +328,8 @@ if [ "$_mask_present" = 1 ] && [ "$_mask_nonempty" = 0 ]; then
     exit 125
 elif [ "${{HIP_VISIBLE_DEVICES+x}}" = x ] && [ -n "$HIP_VISIBLE_DEVICES" ]; then
     echo "[vllm-serve] honoring operator mask HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES"
-    # A nonempty HIP mask is the highest-priority ROCm runtime filter.
+    # The CUDA variable is an alias, not an additional HIP filter.
+    unset CUDA_VISIBLE_DEVICES
 elif [ "${{CUDA_VISIBLE_DEVICES+x}}" = x ] && [ -n "$CUDA_VISIBLE_DEVICES" ]; then
     # CLR gives a nonempty HIP mask precedence over CUDA_VISIBLE_DEVICES. Keep
     # HIP unset when CUDA is the operator's active mask, including when ROCR is
@@ -715,7 +716,7 @@ def closure(root):
         for raw in (dist.requires or []):
             try:
                 req = Requirement(raw)
-                contexts = requested.get(key, {""})
+                contexts = {""} | requested.get(key, set())
                 active = False
                 for extra in contexts:
                     env = dict(base_env, extra=extra)
@@ -1432,10 +1433,10 @@ printf '<%s>\n' "$@" >> "$REC"
                 .unwrap()
                 .to_string();
             std::fs::write(active.join("manifest"), format!("sha256={sha}\n")).unwrap();
-            let run = |rocr: Option<&str>, hip: Option<&str>, cuda: Option<&str>| {
+            let run_with_tp = |rocr: Option<&str>, hip: Option<&str>, cuda: Option<&str>, tp: &str| {
                 let mut cmd = std::process::Command::new("sh");
                 cmd.arg(&launcher)
-                    .args(["--tensor-parallel-size", "2", "model", "--x", "a b"])
+                    .args([tp, "2", "model", "--x", "a b"])
                     .env_clear()
                     .env("HOME", &home)
                     .env("REC", &record)
@@ -1460,6 +1461,12 @@ printf '<%s>\n' "$@" >> "$REC"
                     )
                 }
             };
+            let run = |rocr, hip, cuda| run_with_tp(rocr, hip, cuda, "--tensor-parallel-size");
+            let alias = run_with_tp(Some("1,2"), Some("1"), Some("0"), "--tensor_parallel_size");
+            assert!(alias.contains("HIP=1|ROCR=1,2|CUDA=__UNSET__"));
+            assert!(alias.contains("<--tensor_parallel_size>\n<2>"));
+            assert!(alias.contains("RCCL_LIB=") && !alias.contains("RCCL_LIB=__UNSET__"),
+                "underscore tensor-parallel alias must retain managed RCCL");
             let multi = run(Some("1,2"), None, None);
             assert!(multi.contains("HIP=0,1|ROCR=1,2|CUDA=__UNSET__"), "{multi}");
             assert!(
@@ -1479,8 +1486,9 @@ printf '<%s>\n' "$@" >> "$REC"
                 clean.contains("HIP=0,1,2|ROCR=0,1,2"),
                 "clean shell must receive the verified fallback selection: {clean}"
             );
-            let uuid = run(Some("GPU-a,GPU-b"), None, None);
-            assert!(uuid.contains("HIP=GPU-a,GPU-b|ROCR=GPU-a,GPU-b"), "{uuid}");
+            let uuid_fixture = run(Some("GPU-a,GPU-b"), None, None);
+            assert!(uuid_fixture.contains("HIP=GPU-a,GPU-b|ROCR=GPU-a,GPU-b"),
+                "UUID-mask fixture did not preserve both GPU identities");
             let narrow = run(Some("1,2"), Some("1"), None);
             assert!(narrow.contains("HIP=1|ROCR=1,2"), "{narrow}");
             let empty = run(None, Some(""), None);
@@ -1649,8 +1657,8 @@ printf '<%s>\n' "$@" >> "$REC"
     ) -> std::process::Output {
         let installer = VllmInstaller::with_defaults();
         let cmd = installer.build_integrity_check_command();
-        let dir = std::env::temp_dir().join(format!("rusty-vllm-integrity-{}", std::process::id()));
-        let stub = dir.join("fake-pip");
+        let dir = tempfile::tempdir().expect("isolated integrity fixture");
+        let stub = dir.path().join("fake-pip");
         std::fs::create_dir_all(stub.join("pip")).expect("stub dir");
         for (dist, name, version, requirements) in [
             (
@@ -1698,7 +1706,6 @@ printf '<%s>\n' "$@" >> "$REC"
             .env("PYTHONPATH", &stub)
             .output()
             .expect("run integrity gate");
-        let _ = std::fs::remove_dir_all(&dir);
         output
     }
 
@@ -1754,6 +1761,20 @@ sys.exit(2)
             stderr.contains("[integrity][env-noise] inactive-leaf"),
             "inactive extra marker must stay outside active closure: {stderr}"
         );
+    }
+
+    #[test]
+    fn integrity_gate_checks_base_markers_when_an_extra_is_requested() {
+        let output = run_integrity_gate(
+            "print('No broken requirements found.')\n",
+            &[
+                ("fictional_a-1.0.dist-info", "fictional-a", "1.0",
+                    "Requires-Dist: missing-base-canary; extra == ''\nRequires-Dist: fictional-b; extra == 'serve'\n"),
+                ("fictional_b-1.0.dist-info", "fictional-b", "1.0", ""),
+            ],
+        );
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("missing-base-canary"));
     }
 
     #[test]

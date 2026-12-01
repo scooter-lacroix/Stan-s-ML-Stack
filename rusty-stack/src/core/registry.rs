@@ -105,7 +105,14 @@ impl InstalledComponentRegistry {
     /// that is already sealed, the seal is preserved (never accidentally
     /// unsealed via re-mark without explicit [`Self::unseal`]).
     pub fn mark_installed(&mut self, component: InstalledComponent) {
-        if let Some(existing) = self.components.iter_mut().find(|c| c.id == component.id) {
+        // Python components may be installed in more than one managed env.
+        // Keying only by id let an install in env B overwrite env A's durable
+        // ownership receipt (and let A's seal suppress B's install).
+        if let Some(existing) = self
+            .components
+            .iter_mut()
+            .find(|c| c.id == component.id && c.location == component.location)
+        {
             let preserve_seal = existing.sealed && !component.sealed;
             *existing = component;
             if preserve_seal {
@@ -142,6 +149,15 @@ impl InstalledComponentRegistry {
         self.components.iter().find(|c| c.id == id)
     }
 
+    /// Lookup an installation in an exact environment/location. Exact matching
+    /// intentionally treats a legacy record with no location as unscoped, not
+    /// as proof that an arbitrary selected environment owns the package.
+    pub fn get_at(&self, id: &str, location: Option<&str>) -> Option<&InstalledComponent> {
+        self.components
+            .iter()
+            .find(|c| c.id == id && c.location.as_deref() == location)
+    }
+
     /// Is a component with this id recorded as installed?
     pub fn is_installed(&self, id: &str) -> bool {
         self.components.iter().any(|c| c.id == id)
@@ -150,6 +166,12 @@ impl InstalledComponentRegistry {
     /// Is this a sealed core component?
     pub fn is_sealed(&self, id: &str) -> bool {
         self.get(id).is_some_and(|c| c.sealed)
+    }
+
+    /// Is a sealed record present at this exact target? Host-scoped ROCm
+    /// callers pass `/opt/rocm`; Python components pass the selected env path.
+    pub fn is_sealed_at(&self, id: &str, location: Option<&str>) -> bool {
+        self.get_at(id, location).is_some_and(|c| c.sealed)
     }
 
     /// All recorded component ids.
@@ -187,6 +209,14 @@ impl InstalledComponentRegistry {
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.components.len();
         self.components.retain(|c| c.id != id);
+        self.components.len() != before
+    }
+
+    /// Remove a record only when both component id and install location match.
+    pub fn remove_at(&mut self, id: &str, location: Option<&str>) -> bool {
+        let before = self.components.len();
+        self.components
+            .retain(|c| !(c.id == id && c.location.as_deref() == location));
         self.components.len() != before
     }
 
@@ -309,6 +339,30 @@ mod tests {
             Some("https://download.pytorch.org/whl/rocm7.6")
         );
         assert_eq!(got.pip_packages, vec!["torch", "torchvision"]);
+    }
+
+    #[test]
+    fn identical_component_ids_in_distinct_envs_keep_distinct_receipts() {
+        let mut registry = InstalledComponentRegistry::default();
+        let mut env_a = reg("pytorch", true);
+        env_a.location = Some("/home/test/.mlstack/envs/a".into());
+        let mut env_b = reg("pytorch", true);
+        env_b.location = Some("/home/test/.mlstack/envs/b".into());
+        registry.mark_installed(env_a);
+        registry.mark_installed(env_b);
+
+        assert_eq!(registry.len(), 2);
+        assert!(registry.is_sealed_at("pytorch", Some("/home/test/.mlstack/envs/a")));
+        assert!(registry.is_sealed_at("pytorch", Some("/home/test/.mlstack/envs/b")));
+        assert!(!registry.is_sealed_at("pytorch", Some("/home/test/.mlstack/global")));
+        assert_eq!(
+            registry
+                .get_at("pytorch", Some("/home/test/.mlstack/envs/a"))
+                .unwrap()
+                .location
+                .as_deref(),
+            Some("/home/test/.mlstack/envs/a")
+        );
     }
 
     #[test]

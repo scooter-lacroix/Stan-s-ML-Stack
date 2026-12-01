@@ -410,11 +410,13 @@ pub fn resolve_install_gpu_archs_with_visibility(
         }
         ordered.into_iter().map(|(_, identity)| identity).collect()
     };
-    for (layer, mask) in [
-        ("HIP_VISIBLE_DEVICES", hip_visible_devices),
-        ("CUDA_VISIBLE_DEVICES", cuda_visible_devices),
-    ] {
-        match crate::gpu::resolve_relative_selection(mask, &selected) {
+    // ROCm treats HIP_VISIBLE_DEVICES as the primary spelling and CUDA as
+    // its compatibility alias, not as a second relative filter. Applying
+    // both masks in sequence can turn a valid HIP selection into an invalid
+    // ordinal (or silently narrow the selected hardware).
+    let effective_mask = crate::gpu::effective_hip_mask(hip_visible_devices, cuda_visible_devices);
+    if let Some((layer, mask)) = effective_mask {
+        match crate::gpu::resolve_relative_selection(Some(mask), &selected) {
             crate::gpu::GpuSelection::Selected(next) => selected = next,
             crate::gpu::GpuSelection::ExplicitEmpty => {
                 return Err(format!(
@@ -572,8 +574,22 @@ def apply_relative_mask(tokens, value, label):
             raise SystemExit(f"{label} token {item!r} cannot be resolved against the ROCr-visible set")
     return selected
 
-devices = apply_relative_mask(devices, os.environ.get("HIP_VISIBLE_DEVICES"), "HIP_VISIBLE_DEVICES")
-devices = apply_relative_mask(devices, os.environ.get("CUDA_VISIBLE_DEVICES"), "CUDA_VISIBLE_DEVICES")
+hip_mask = os.environ.get("HIP_VISIBLE_DEVICES")
+cuda_mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+# ROCm uses HIP_VISIBLE_DEVICES as the primary spelling; CUDA is an alias,
+# not an additional filter. Preserve that precedence in this independent probe.
+use_hip = bool(hip_mask and hip_mask.strip()) or cuda_mask is None
+effective_mask = hip_mask if use_hip else cuda_mask
+effective_label = "HIP_VISIBLE_DEVICES" if use_hip else "CUDA_VISIBLE_DEVICES"
+devices = apply_relative_mask(devices, effective_mask, effective_label)
+# When the command supplied a detected fallback, ROCR_VISIBLE_DEVICES is the
+# complete verified physical inventory so relative HIP/CUDA indices retain
+# their physical meaning (including an APU at ordinal 0). Only after alias
+# resolution do we retain the verified discrete-device subset.
+fallback_dgpu = os.environ.get("FASTVIDEO_VERIFIED_DGPU_ROCR_DEVICES")
+if fallback_dgpu is not None:
+    allowed = {device.strip() for device in fallback_dgpu.split(",") if device.strip()}
+    devices = [device for device in devices if device in allowed]
 if not devices:
     raise SystemExit("FastVideo verification requires at least one visible ROCm GPU")
 
@@ -587,38 +603,90 @@ for device in devices:
     # libgomp; importing fastvideo before CUDA init double-loads a runtime
     # and SIGABRTs with recursive_init_error. Scoped to this probe only.
     env.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-    subprocess.run([sys.executable, "-c", probe], check=True, env=env)
+    subprocess.run([sys.executable, "-I", "-c", probe], check=True, env=env, timeout=30)
 "#
 }
 
-/// Canonical fallback for a fresh shell. An explicit ROCR mask (including an
-/// empty one) remains authoritative; otherwise use only verified dGPU UUIDs or
-/// ROCr ordinals, never the compacted DRM enumeration.
-pub fn fastvideo_rocr_fallback() -> Option<String> {
+/// Canonical fallback for a fresh shell. The first mask is the complete
+/// verified ROCr inventory, needed to preserve HIP/CUDA positional semantics;
+/// the second is the verified discrete subset applied only after those aliases
+/// are resolved. An explicit ROCR mask (including an empty one) stays intact.
+fn fastvideo_rocr_fallback_masks() -> Option<(String, String)> {
     if std::env::var_os("ROCR_VISIBLE_DEVICES").is_some() {
         return None;
     }
-    let dgpus = crate::gpu::detect_amd_gpus()
-        .into_iter()
-        .filter(|gpu| !gpu.is_integrated)
-        .collect::<Vec<_>>();
-    crate::gpu::runtime_device_mask(&dgpus)
-        .ok()
-        .filter(|mask| !mask.is_empty())
+    fastvideo_rocr_fallback_masks_from_inventory(&crate::gpu::detect_amd_gpus())
 }
 
-/// Wrap the shared smoke snippet so fresh-shell detection/Verify receive the
-/// same exact dGPU mask. Existing restrictions are deliberately not widened.
+fn fastvideo_rocr_fallback_masks_from_inventory(
+    devices: &[crate::gpu::AmdGpu],
+) -> Option<(String, String)> {
+    let mut inventory = devices.to_vec();
+    // HIP numeric indices address ROCr's physical order, not the compacted
+    // dGPU list. Require a proven ordinal for every device before emitting a
+    // positional fallback; otherwise fail closed instead of guessing.
+    inventory.sort_by_key(|gpu| gpu.runtime_gpu_ordinal);
+    if inventory.is_empty() || inventory.iter().enumerate().any(|(index, gpu)| {
+        gpu.runtime_gpu_ordinal.map(|ordinal| ordinal as usize) != Some(index)
+    }) {
+        // A gap can mean a physical GPU was not represented in the discovery
+        // inventory. Compressing it would shift an operator's relative mask.
+        return None;
+    }
+    let all_mask = crate::gpu::runtime_device_mask(&inventory).ok()?;
+    // Derive the subset from the same tokens after normalization. If one
+    // device lacks a UUID, the full mask uses ordinals even when every dGPU
+    // has a UUID; building a second mask independently would mix namespaces.
+    let discrete_mask = all_mask.split(',')
+        .zip(inventory.iter())
+        .filter_map(|(token, gpu)| (!gpu.is_integrated).then_some(token))
+        .collect::<Vec<_>>()
+        .join(",");
+    (!all_mask.is_empty() && !discrete_mask.is_empty()).then_some((all_mask, discrete_mask))
+}
+
+/// Compatibility accessor for callers that need the fallback ROCr inventory.
+pub fn fastvideo_rocr_fallback() -> Option<String> {
+    fastvideo_rocr_fallback_masks().map(|(all, _)| all)
+}
+
+/// Render the same physical/discrete validation for status and explicit Verify.
 pub fn fastvideo_verification_command() -> String {
-    fastvideo_verification_command_with_fallback(fastvideo_rocr_fallback().as_deref())
+    fastvideo_verification_probe().0
+}
+
+/// Return the smoke command and the maximum number of GPUs it can exercise.
+pub(crate) fn fastvideo_verification_probe() -> (String, usize) {
+    let fallback = fastvideo_rocr_fallback_masks();
+    let explicit = std::env::var("ROCR_VISIBLE_DEVICES").ok();
+    let mask = explicit.as_deref().or_else(|| fallback.as_ref().map(|(all, _)| all.as_str()));
+    let count = mask.map_or(1, |mask| mask.split(',')
+        .filter(|token| !token.trim().is_empty()).count().max(1));
+    let command = match fallback {
+        Some((all, discrete)) => fastvideo_verification_command_with_fallback_masks(
+            Some(&all), Some(&discrete),
+        ),
+        None => fastvideo_verification_command_with_fallback_masks(None, None),
+    };
+    (command, count)
 }
 
 pub fn fastvideo_verification_command_with_fallback(fallback: Option<&str>) -> String {
+    fastvideo_verification_command_with_fallback_masks(fallback, fallback)
+}
+
+fn fastvideo_verification_command_with_fallback_masks(
+    fallback: Option<&str>,
+    verified_discrete: Option<&str>,
+) -> String {
     let snippet = fastvideo_verification_snippet();
     match fallback {
-        Some(mask) => format!(
-            "import os\nos.environ.setdefault('ROCR_VISIBLE_DEVICES', {mask:?})\nexec({snippet:?})"
-        ),
+        Some(mask) => {
+            let discrete = verified_discrete.unwrap_or(mask);
+            format!(
+                "import os\nos.environ.setdefault('ROCR_VISIBLE_DEVICES', {mask:?})\nos.environ['FASTVIDEO_VERIFIED_DGPU_ROCR_DEVICES'] = {discrete:?}\nexec({snippet:?})"
+            )
+        }
         None => snippet.to_string(),
     }
 }
@@ -836,7 +904,7 @@ for relative in ("include/hip/hip_runtime.h", "include/hip/hip_fp16.h"):
     if not header.is_file():
         problems.append(f"ROCm header missing: {header}")
 
-scripts_dir = Path(sys.executable).resolve().parent
+scripts_dir = Path(sys.executable).parent
 for executable_name in ("cmake", "ninja"):
     executable = scripts_dir / executable_name
     if not executable.is_file() or not os.access(executable, os.X_OK):
@@ -1616,7 +1684,8 @@ mod tests {
             "torch.cuda.device_count()",
             "visible = os.environ.get(\"ROCR_VISIBLE_DEVICES\", \"\")",
             "devices = [device.strip() for device in visible.split(\",\") if device.strip()]",
-            "apply_relative_mask(devices, os.environ.get(\"HIP_VISIBLE_DEVICES\")",
+            "effective_mask = hip_mask if use_hip else cuda_mask",
+            "devices = apply_relative_mask(devices, effective_mask, effective_label)",
             "refusing guessed card indices",
             "for device in devices:",
             "env = os.environ.copy()",
@@ -1642,6 +1711,8 @@ mod tests {
                 "missing verification anchor: {anchor}"
             );
         }
+        assert!(!snippet.contains("devices = apply_relative_mask(devices, os.environ.get(\"CUDA_VISIBLE_DEVICES\")"),
+            "CUDA is an alias fallback, not a second relative filter");
 
         for forbidden in ["rocminfo", "/sys/class/drm"] {
             assert!(
@@ -2159,6 +2230,28 @@ mod tests {
             None
         )
         .is_err());
+        // HIP is ROCr's primary alias; CUDA is not a second relative filter.
+        assert_eq!(
+            resolve_install_gpu_archs_with_visibility(
+                &inventory, Some("1,2"), Some("1"), Some("1"), None, None, None
+            ),
+            Ok("gfx1101".into())
+        );
+        // CLR falls back to a selected CUDA mask when HIP is empty.
+        // An empty alias without a nonempty alternative never widens to all GPUs.
+        assert_eq!(resolve_install_gpu_archs_with_visibility(
+            &inventory, Some("1,2"), Some(""), Some("0"), None, None, None
+        ), Ok("gfx1100".into()));
+        assert!(resolve_install_gpu_archs_with_visibility(
+            &inventory, Some("1,2"), Some(""), None, None, None, None
+        ).is_err());
+        // CUDA also works when HIP is truly unset.
+        assert_eq!(
+            resolve_install_gpu_archs_with_visibility(
+                &inventory, Some("1,2"), None, Some("0"), None, None, None
+            ),
+            Ok("gfx1100".into())
+        );
         assert!(
             resolve_install_gpu_archs_from_inventory(&inventory, Some("9"), None, None, None)
                 .is_err()
@@ -2175,6 +2268,115 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    #[test]
+    fn fallback_keeps_full_rocr_order_before_filtering_discrete_devices() {
+        let gpu = |slot: &str, arch: &str, ordinal: u32, uuid: &str, integrated: bool| {
+            crate::gpu::AmdGpu {
+                pci_slot: slot.into(),
+                pci_device_id: "0x744c".into(),
+                marketing_name: None,
+                gfx_arch: Some(arch.into()),
+                vram_bytes: None,
+                is_integrated: integrated,
+                uuid: Some(uuid.into()),
+                runtime_gpu_ordinal: Some(ordinal),
+            }
+        };
+        // Deliberately provide dGPU first: fallback must sort by physical ROCr
+        // ordinal and include the APU while interpreting relative aliases.
+        let inventory = vec![
+            gpu("03:00.0", "gfx1100", 1, "GPU-dgpu", false),
+            gpu("00:08.1", "gfx1036", 0, "GPU-apu", true),
+        ];
+        let (full, discrete) = fastvideo_rocr_fallback_masks_from_inventory(&inventory)
+            .expect("identities cover all physical devices");
+        assert_eq!(full, "GPU-apu,GPU-dgpu");
+        assert_eq!(discrete, "GPU-dgpu");
+        let mut no_apu_uuid = inventory.clone();
+        no_apu_uuid[1].uuid = None;
+        let (ordinal_full, subset) = fastvideo_rocr_fallback_masks_from_inventory(&no_apu_uuid).unwrap();
+        assert_eq!((ordinal_full.as_str(), subset.as_str()), ("0,1", "1"));
+        let mut missing_physical = inventory.clone();
+        missing_physical[0].runtime_gpu_ordinal = Some(2);
+        assert!(fastvideo_rocr_fallback_masks_from_inventory(&missing_physical).is_none());
+
+
+        let resolve = |hip: Option<&str>, cuda: Option<&str>| {
+            resolve_install_gpu_archs_with_visibility(
+                &inventory,
+                Some(&full),
+                hip,
+                cuda,
+                None,
+                None,
+                None,
+            )
+        };
+        // HIP-only and CUDA-only position 1 identify the dGPU, not compacted
+        // fallback position 1 (which would be out of range).
+        assert_eq!(resolve(Some("1"), None), Ok("gfx1100".into()));
+        assert_eq!(resolve(None, Some("1")), Ok("gfx1100".into()));
+        // HIP is primary when both aliases exist; CUDA must not narrow/widen it.
+        assert_eq!(resolve(Some("1"), Some("0")), Ok("gfx1100".into()));
+        // UUID selectors are device identities, not positional indices.
+        assert_eq!(resolve(Some("GPU-dgpu"), None), Ok("gfx1100".into()));
+        assert_eq!(resolve(None, Some("GPU-dgpu")), Ok("gfx1100".into()));
+        assert_eq!(
+            resolve(Some("GPU-dgpu"), Some("GPU-apu")),
+            Ok("gfx1100".into())
+        );
+        // Selecting only the APU is not widened back to all discrete devices.
+        assert!(resolve(Some("0"), Some("1")).is_err());
+        assert_eq!(resolve(Some(""), Some("1")), Ok("gfx1100".into()));
+        assert!(resolve(Some(""), None).is_err());
+
+        let command = fastvideo_verification_command_with_fallback_masks(
+            Some(&full), Some(&discrete),
+        );
+        assert!(command.contains("ROCR_VISIBLE_DEVICES', \"GPU-apu,GPU-dgpu\""));
+        assert!(command.contains("FASTVIDEO_VERIFIED_DGPU_ROCR_DEVICES'] = \"GPU-dgpu\""));
+
+        // Ordinal-only systems use the same full physical ordering, rather
+        // than accidentally compacting the dGPU to relative slot zero.
+        let ordinal_inventory = inventory
+            .iter()
+            .cloned()
+            .map(|mut gpu| {
+                gpu.uuid = None;
+                gpu
+            })
+            .collect::<Vec<_>>();
+        let (full_ordinals, discrete_ordinal) =
+            fastvideo_rocr_fallback_masks_from_inventory(&ordinal_inventory)
+                .expect("physical ordinals cover every device");
+        assert_eq!(full_ordinals, "0,1");
+        assert_eq!(discrete_ordinal, "1");
+        assert_eq!(
+            resolve_install_gpu_archs_with_visibility(
+                &ordinal_inventory,
+                Some(&full_ordinals),
+                None,
+                Some("1"),
+                None,
+                None,
+                None,
+            ),
+            Ok("gfx1100".into())
+        );
+        assert_eq!(
+            resolve_install_gpu_archs_with_visibility(
+                &ordinal_inventory,
+                Some(&full_ordinals),
+                Some("1"),
+                None,
+                None,
+                None,
+                None,
+            ),
+            Ok("gfx1100".into())
+        );
     }
 
     #[test]

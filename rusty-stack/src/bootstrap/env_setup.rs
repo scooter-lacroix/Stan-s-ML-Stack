@@ -57,8 +57,10 @@ pub struct GpuArchInfo {
 impl Default for GpuArchInfo {
     fn default() -> Self {
         Self {
-            gpu_arch: "gfx1100".to_string(),
-            hsa_override_gfx_version: "11.0.0".to_string(),
+            gpu_arch: String::new(),
+            // Unknown architecture must not inherit an unrelated gfx11 HSA
+            // override. The env renderer leaves it unset when unmapped.
+            hsa_override_gfx_version: String::new(),
         }
     }
 }
@@ -77,7 +79,7 @@ impl GpuArchInfo {
             "gfx1030" => "10.3.0",
             "gfx1031" => "10.3.1",
             "gfx1032" => "10.3.2",
-            _ => "11.0.0", // default fallback
+            _ => "",
         };
         Self {
             gpu_arch: arch.to_string(),
@@ -89,9 +91,9 @@ impl GpuArchInfo {
 /// Result of GPU detection and filtering.
 #[derive(Debug, Clone)]
 pub struct GpuFilterResult {
-    /// Indices of discrete GPUs (integrated GPUs filtered out).
+    /// Proven physical ROCr ordinals, where available.
     pub discrete_gpu_indices: Vec<u32>,
-    /// Comma-separated string for HIP_VISIBLE_DEVICES.
+    /// Physical ROCr mask passed to the layered HIP/CUDA environment renderer.
     pub hip_visible_devices: String,
     /// Number of detected GPUs.
     pub gpu_count: usize,
@@ -177,240 +179,18 @@ impl EnvFileResult {
 // GPU Detection and Filtering (VAL-VBA-014)
 // ===========================================================================
 
-/// Detect discrete AMD GPUs, filtering out integrated GPUs.
-///
-/// Uses rocminfo to enumerate GPUs and filters out known integrated GPUs
-/// (Raphael, Ryzen Graphics, etc.). Falls back to lspci if rocminfo is
-/// unavailable.
-///
-/// # Validation
-///
-/// - **VAL-VBA-014**: GPU filtering detects AMD GPUs via ROCm, sets HIP_VISIBLE_DEVICES
+/// Detect and report only canonical, verified discrete AMD GPU identities.
 pub fn detect_discrete_gpus() -> GpuFilterResult {
-    let mut discrete_indices: Vec<u32> = Vec::new();
+    gpu_filter_result(&crate::gpu::detect_discrete_amd_gpus())
+}
 
-    // Try rocminfo first
-    let rocminfo_path = crate::installers::common::utils::resolve_rocminfo_path();
-    if command_exists(&rocminfo_path) || command_exists("rocminfo") {
-        discrete_indices = detect_gpus_from_rocminfo();
-    }
-
-    // Fallback to lspci
-    if discrete_indices.is_empty() {
-        discrete_indices = detect_gpus_from_lspci();
-    }
-
-    // Fallback to render nodes
-    if discrete_indices.is_empty() {
-        discrete_indices = detect_gpus_from_render_nodes();
-    }
-
-    // Default to GPU 0 if nothing detected
-    if discrete_indices.is_empty() {
-        discrete_indices.push(0);
-    }
-
-    let gpu_count = discrete_indices.len();
-    let hip_visible_devices = discrete_indices
-        .iter()
-        .map(|i| i.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-
+fn gpu_filter_result(devices: &[crate::gpu::AmdGpu]) -> GpuFilterResult {
     GpuFilterResult {
-        discrete_gpu_indices: discrete_indices,
-        hip_visible_devices,
-        gpu_count,
-    }
-}
-
-/// Detect GPUs from rocminfo output, filtering out integrated GPUs.
-fn detect_gpus_from_rocminfo() -> Vec<u32> {
-    let rocminfo_path = crate::installers::common::utils::resolve_rocminfo_path();
-    let output = match std::process::Command::new(&rocminfo_path).output() {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
-        _ => return Vec::new(),
-    };
-
-    let mut discrete_indices: Vec<u32> = Vec::new();
-    let mut current_gpu_id: Option<u32> = None;
-    let mut is_igpu = false;
-    let mut gpu_agent_counter = 0u32; // Fallback counter for systems without GPU ID lines
-
-    for line in output.lines() {
-        let trimmed = line.trim();
-
-        // Detect new Agent sections (lines like "Agent N")
-        if trimmed.starts_with("Agent") && trimmed.contains(char::is_numeric) {
-            // Don't increment here — only for GPU agents
-        }
-
-        if trimmed.starts_with("GPU ID:") {
-            // Save previous GPU if it was discrete
-            if let Some(id) = current_gpu_id {
-                if !is_igpu && !discrete_indices.contains(&id) {
-                    discrete_indices.push(id);
-                }
-            }
-
-            // Parse new GPU ID
-            current_gpu_id = trimmed
-                .strip_prefix("GPU ID:")
-                .and_then(|s| s.trim().parse::<u32>().ok());
-            is_igpu = false;
-        } else if trimmed.starts_with("Marketing Name:") {
-            let marketing_name = trimmed
-                .strip_prefix("Marketing Name:")
-                .map(|s| s.trim())
-                .unwrap_or("");
-
-            // Check if this is an integrated GPU
-            if is_integrated_gpu_name(marketing_name) {
-                is_igpu = true;
-            }
-
-            // If no GPU ID lines exist, track by agent counter
-            if current_gpu_id.is_none() {
-                // Only count GPU agents (those with Device Type: GPU)
-                // We'll finalize on Device Type line
-            }
-        } else if trimmed.starts_with("Device Type:") {
-            let device_type = trimmed
-                .strip_prefix("Device Type:")
-                .map(|s| s.trim())
-                .unwrap_or("");
-
-            // CPU devices are also not discrete GPUs
-            if device_type.contains("CPU") {
-                is_igpu = true;
-            }
-
-            // Finalize this GPU
-            if let Some(id) = current_gpu_id {
-                if !is_igpu && !discrete_indices.contains(&id) {
-                    discrete_indices.push(id);
-                }
-            } else if device_type.contains("GPU") {
-                // No GPU ID lines in this rocminfo output — use counter
-                if !is_igpu && !discrete_indices.contains(&gpu_agent_counter) {
-                    discrete_indices.push(gpu_agent_counter);
-                }
-                gpu_agent_counter += 1;
-            }
-        }
-    }
-
-    // Handle last GPU
-    if let Some(id) = current_gpu_id {
-        if !is_igpu && !discrete_indices.contains(&id) {
-            discrete_indices.push(id);
-        }
-    }
-
-    discrete_indices.sort();
-    discrete_indices.dedup();
-    discrete_indices
-}
-
-/// Detect GPUs from lspci output.
-fn detect_gpus_from_lspci() -> Vec<u32> {
-    if !command_exists("lspci") {
-        return Vec::new();
-    }
-
-    let output = match std::process::Command::new("lspci").output() {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
-        _ => return Vec::new(),
-    };
-
-    let mut discrete_count = 0u32;
-    for line in output.lines() {
-        let lower = line.to_lowercase();
-        if !((lower.contains("amd")
-            || lower.contains("radeon")
-            || lower.contains("advanced micro devices"))
-            && (lower.contains("vga") || lower.contains("3d") || lower.contains("display")))
-        {
-            continue;
-        }
-        // Filter out integrated GPUs
-        if is_integrated_gpu_name(line) {
-            continue;
-        }
-        discrete_count += 1;
-    }
-
-    if discrete_count > 0 {
-        (0..discrete_count).collect()
-    } else {
-        Vec::new()
-    }
-}
-
-/// Detect GPUs from /dev/dri/render* nodes.
-/// Filters out iGPU render nodes by checking the associated device description.
-fn detect_gpus_from_render_nodes() -> Vec<u32> {
-    let render_entries: Vec<_> = std::fs::read_dir("/dev/dri")
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .filter(|e| e.file_name().to_string_lossy().starts_with("render"))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if render_entries.is_empty() {
-        return Vec::new();
-    }
-
-    // Try to filter iGPUs via sysfs device description
-    let discrete_count = render_entries
-        .iter()
-        .filter(|entry| {
-            let name = entry.file_name().to_string_lossy().to_string();
-            // Extract render node number
-            let node_num: String = name
-                .trim_start_matches("render")
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if node_num.is_empty() {
-                return true; // Can't determine, include it
-            }
-
-            // Check sysfs for the associated device description
-            let sysfs_path = format!("/sys/class/drm/card{}-render/device/uevent", node_num);
-            if let Ok(uevent) = std::fs::read_to_string(&sysfs_path) {
-                // Look for PCI_ID to identify the device
-                for line in uevent.lines() {
-                    if line.starts_with("PCI_ID=") {
-                        // Could check specific IDs here if needed
-                        return true;
-                    }
-                }
-            }
-
-            // Alternative: check via /sys/class/drm/card<N>/device/device
-            let card_sysfs = format!("/sys/class/drm/card{}/device/device", node_num);
-            if let Ok(pci_id) = std::fs::read_to_string(&card_sysfs) {
-                let pci_id = pci_id.trim();
-                // 0x164e = Raphael iGPU (7800X3D)
-                if pci_id == "0x164e" {
-                    return false; // Skip iGPU
-                }
-            }
-
-            true // Include by default
-        })
-        .count();
-
-    if discrete_count > 0 {
-        (0..discrete_count as u32).collect()
-    } else if !render_entries.is_empty() {
-        // Fallback: use all render nodes (safer than returning empty)
-        (0..render_entries.len() as u32).collect()
-    } else {
-        Vec::new()
+        discrete_gpu_indices: devices.iter().filter_map(|gpu| gpu.runtime_gpu_ordinal).collect(),
+        // This compatibility field carries the physical ROCr mask; the env
+        // renderer derives the relative HIP/CUDA layer from that mask.
+        hip_visible_devices: crate::gpu::runtime_device_mask(devices).unwrap_or_default(),
+        gpu_count: devices.len(),
     }
 }
 
@@ -445,10 +225,9 @@ pub fn detect_correct_gpu_arch(marketing_name: Option<&str>) -> GpuArchInfo {
         return GpuArchInfo::default();
     }
 
-    // Delegate to canonical name→gfx lookup; default to gfx1100 for unknown
-    let arch = crate::gpu::gfx_from_marketing_name(name).unwrap_or("gfx1100");
-
-    GpuArchInfo::from_arch(arch)
+    crate::gpu::gfx_from_marketing_name(name)
+        .map(GpuArchInfo::from_arch)
+        .unwrap_or_default()
 }
 
 // ===========================================================================
@@ -738,7 +517,9 @@ pub fn generate_env_file_content(
     hsa_override_gfx_version: &str,
     python_bin: &str,
 ) -> String {
-    let hsa_override_line = if rocm_version_is_therock(rocm_version) {
+    let hsa_override_line = if rocm_version_is_therock(rocm_version)
+        || hsa_override_gfx_version.trim().is_empty()
+    {
         "# TheRock runtime (7.14+/10.x): HSA_OVERRIDE_GFX_VERSION breaks HSA init; keep it unset.\nunset HSA_OVERRIDE_GFX_VERSION".to_string()
     } else {
         format!(
@@ -749,6 +530,11 @@ pub fn generate_env_file_content(
     let home = std::env::var("HOME").unwrap_or_else(|_| "$HOME".to_string());
     let rocm_path_q = bash_quote(rocm_path);
     let rocm_version_q = bash_quote(rocm_version);
+    let rocm_version_line = if rocm_version.trim().is_empty() {
+        String::new()
+    } else {
+        format!("if [ -z \"${{ROCM_VERSION:-}}\" ]; then export ROCM_VERSION={rocm_version_q}; fi")
+    };
     let rocm_channel_q = bash_quote(rocm_channel);
     let gpu_arch_q = bash_quote(gpu_arch);
     let python_bin_q = bash_quote(python_bin);
@@ -790,7 +576,7 @@ if [ -z "${{ROCM_HOME:-}}" ]; then export ROCM_HOME={rocm_path_q}; fi
 if [ -z "${{ROCM_PATH:-}}" ]; then export ROCM_PATH={rocm_path_q}; fi
 if [ -z "${{HIP_PATH:-}}" ]; then export HIP_PATH={rocm_path_q}; fi
 if [ -z "${{CUDA_HOME:-}}" ]; then export CUDA_HOME={rocm_path_q}; fi
-if [ -z "${{ROCM_VERSION:-}}" ]; then export ROCM_VERSION={rocm_version_q}; fi
+{rocm_version_line}
 if [ -z "${{ROCM_CHANNEL:-}}" ]; then export ROCM_CHANNEL={rocm_channel_q}; fi
 # GPU arch identity is MANAGED (unconditional): must match detected hardware.
 export GPU_ARCH={gpu_arch_q}
@@ -868,9 +654,6 @@ export UCX_MEMTYPE_CACHE=no
 export UCX_LOG_LEVEL=error
 
 # Global flags for seamless pip installs (PEP 668 override)
-export PIP_BREAK_SYSTEM_PACKAGES=1
-export UV_PIP_BREAK_SYSTEM_PACKAGES=1
-export UV_SYSTEM_PYTHON=1
 
 # Python Interpreter
 # Canonical Python binary — all ML components install to this interpreter.
@@ -888,7 +671,7 @@ case ":${{PYTHONPATH:-}}:" in *:"${{_mlstack_onnx_path}}":*) ;; *) export PYTHON
 "#,
         date = chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
         rocm_path_q = rocm_path_q,
-        rocm_version_q = rocm_version_q,
+        rocm_version_line = rocm_version_line,
         rocm_channel_q = rocm_channel_q,
         gpu_arch_q = gpu_arch_q,
         hsa_override_line = hsa_override_line,
@@ -902,7 +685,7 @@ case ":${{PYTHONPATH:-}}:" in *:"${{_mlstack_onnx_path}}":*) ;; *) export PYTHON
     )
 }
 
-fn bash_quote(value: &str) -> String {
+pub(crate) fn bash_quote(value: &str) -> String {
     let safe = !value.is_empty()
         && value
             .chars()
@@ -932,7 +715,9 @@ pub fn generate_fish_env_file_content(
     fn fish_quote(value: &str) -> String {
         format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
     }
-    let hsa_override_line_fish = if rocm_version_is_therock(rocm_version) {
+    let hsa_override_line_fish = if rocm_version_is_therock(rocm_version)
+        || hsa_override_gfx_version.trim().is_empty()
+    {
         "# TheRock runtime (7.14+/10.x): HSA_OVERRIDE_GFX_VERSION breaks HSA init; keep it unset.\nset -e HSA_OVERRIDE_GFX_VERSION".to_string()
     } else {
         format!(
@@ -945,12 +730,16 @@ pub fn generate_fish_env_file_content(
     // Build ONNX Runtime PYTHONPATH check
     let onnx_path = format!("{home}/onnxruntime_build/onnxruntime/build/Linux/Release");
     let rocm_path_q = fish_quote(rocm_path);
+    let rocm_version_line = if rocm_version.trim().is_empty() {
+        String::new()
+    } else {
+        format!("if not set -q ROCM_VERSION; or test -z \"$ROCM_VERSION\"; set -gx ROCM_VERSION {}; end", fish_quote(rocm_version))
+    };
     let rocm_bin_q = fish_quote(&format!("{rocm_path}/bin"));
     let rocm_hip_bin_q = fish_quote(&format!("{rocm_path}/hip/bin"));
     let rocm_lib_q = fish_quote(&format!("{rocm_path}/lib"));
     let rocm_hip_lib_q = fish_quote(&format!("{rocm_path}/hip/lib"));
     let rocm_opencl_lib_q = fish_quote(&format!("{rocm_path}/opencl/lib"));
-    let rocm_version_q = fish_quote(rocm_version);
     let rocm_channel_q = fish_quote(rocm_channel);
     let gpu_arch_q = fish_quote(gpu_arch);
     let python_bin_q = fish_quote(python_bin);
@@ -987,7 +776,7 @@ if not set -q ROCM_HOME; or test -z "$ROCM_HOME"; set -gx ROCM_HOME {rocm_path_q
 if not set -q ROCM_PATH; or test -z "$ROCM_PATH"; set -gx ROCM_PATH {rocm_path_q}; end
 if not set -q HIP_PATH; or test -z "$HIP_PATH"; set -gx HIP_PATH {rocm_path_q}; end
 if not set -q CUDA_HOME; or test -z "$CUDA_HOME"; set -gx CUDA_HOME {rocm_path_q}; end
-if not set -q ROCM_VERSION; or test -z "$ROCM_VERSION"; set -gx ROCM_VERSION {rocm_version_q}; end
+{rocm_version_line}
 if not set -q ROCM_CHANNEL; or test -z "$ROCM_CHANNEL"; set -gx ROCM_CHANNEL {rocm_channel_q}; end
 # GPU arch identity is MANAGED (unconditional): must match detected hardware.
 set -gx GPU_ARCH {gpu_arch_q}
@@ -1047,9 +836,6 @@ set -q TRITON_OVERRIDE_DIR; or set -gx TRITON_OVERRIDE_DIR "$TRITON_HOME/overrid
 mkdir -p $TRITON_CACHE_DIR $TRITON_DUMP_DIR $TRITON_OVERRIDE_DIR 2>/dev/null; or true
 
 # --- Global flags for seamless pip installs (PEP 668 override) ---
-set -q PIP_BREAK_SYSTEM_PACKAGES; or set -gx PIP_BREAK_SYSTEM_PACKAGES 1
-set -q UV_PIP_BREAK_SYSTEM_PACKAGES; or set -gx UV_PIP_BREAK_SYSTEM_PACKAGES 1
-set -gx UV_SYSTEM_PYTHON 1
 
 # --- Python Interpreter ---
 # Canonical Python binary — all ML components install to this interpreter.
@@ -1087,7 +873,7 @@ end
         rocm_lib_q = rocm_lib_q,
         rocm_hip_lib_q = rocm_hip_lib_q,
         rocm_opencl_lib_q = rocm_opencl_lib_q,
-        rocm_version_q = rocm_version_q,
+        rocm_version_line = rocm_version_line,
         rocm_channel_q = rocm_channel_q,
         gpu_arch_q = gpu_arch_q,
         hsa_override_line_fish = hsa_override_line_fish,
@@ -1458,37 +1244,33 @@ pub fn setup_environment() -> (EnvFileResult, GpuFilterResult, GpuArchInfo) {
 
     // Step 1: Detect GPUs and filter
     print_step("Detecting AMD GPUs...");
-    let gpu_filter = detect_discrete_gpus();
-    if gpu_filter.gpu_count > 0 {
+    let devices = crate::gpu::detect_discrete_amd_gpus();
+    let gpu_filter = gpu_filter_result(&devices);
+    if !gpu_filter.hip_visible_devices.is_empty() {
         print_success(&format!(
             "Detected {} discrete GPU(s): {}",
             gpu_filter.gpu_count, gpu_filter.hip_visible_devices
         ));
+    } else if gpu_filter.gpu_count == 0 {
+        print_warning("No discrete AMD GPU was detected");
     } else {
-        print_warning("No discrete GPUs detected, using defaults");
+        print_warning("Discrete AMD devices were detected, but no verified runtime mask is available");
     }
 
     // Step 2: Detect ROCm
-    let rocm_env = crate::installers::common::rocm_env::RocmEnv::detect();
-    let rocm_path = rocm_env
-        .path()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "/opt/rocm".to_string());
-    let rocm_version = if rocm_env.version().is_empty() {
-        "7.2.0".to_string()
-    } else {
-        rocm_env.version().to_string()
-    };
-    let rocm_channel = std::env::var("ROCM_CHANNEL").unwrap_or_else(|_| "latest".to_string());
+    let home = crate::platform::environment::resolve_user_home();
+    let (rocm_path, rocm_version, rocm_channel) =
+        crate::installer::active_rocm_settings_for(&home.to_string_lossy());
 
-    if rocm_env.is_detected() {
+    if !rocm_version.is_empty() {
         print_success(&format!("ROCm {rocm_version} detected at {rocm_path}"));
     } else {
-        print_warning("ROCm not detected, using default paths");
+        print_warning("ROCm runtime not detected; no version was inferred");
     }
 
     // Step 3: Detect GPU architecture
-    let gpu_arch_info = detect_gpu_arch_from_system();
+    let gpu_arch_info = devices.iter().find_map(|gpu| gpu.gfx_arch.as_deref())
+        .map(GpuArchInfo::from_arch).unwrap_or_default();
 
     // Step 4: Resolve canonical Python and create environment file
     print_step("Creating environment file...");
@@ -1510,50 +1292,6 @@ pub fn setup_environment() -> (EnvFileResult, GpuFilterResult, GpuArchInfo) {
     (env_result, gpu_filter, gpu_arch_info)
 }
 
-/// Detect GPU architecture from the system (rocminfo-based).
-fn detect_gpu_arch_from_system() -> GpuArchInfo {
-    let rocminfo_path = crate::installers::common::utils::resolve_rocminfo_path();
-    if !command_exists(&rocminfo_path) && !command_exists("rocminfo") {
-        return GpuArchInfo::default();
-    }
-
-    let output = match std::process::Command::new(&rocminfo_path).output() {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
-        _ => return GpuArchInfo::default(),
-    };
-
-    let mut marketing_name = String::new();
-
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("Marketing Name:") {
-            let name = trimmed
-                .strip_prefix("Marketing Name:")
-                .map(|s| s.trim())
-                .unwrap_or("");
-
-            // Skip integrated GPUs
-            if is_integrated_gpu_name(name) {
-                continue;
-            }
-
-            if !name.is_empty() {
-                marketing_name = name.to_string();
-                break;
-            }
-        }
-    }
-
-    detect_correct_gpu_arch(if marketing_name.is_empty() {
-        None
-    } else {
-        Some(&marketing_name)
-    })
-}
-
-// ===========================================================================
-// Tests
-// ===========================================================================
 
 #[cfg(test)]
 mod tests {
@@ -1564,8 +1302,8 @@ mod tests {
     #[test]
     fn test_gpu_arch_info_default() {
         let info = GpuArchInfo::default();
-        assert_eq!(info.gpu_arch, "gfx1100");
-        assert_eq!(info.hsa_override_gfx_version, "11.0.0");
+        assert!(info.gpu_arch.is_empty());
+        assert!(info.hsa_override_gfx_version.is_empty());
     }
 
     #[test]
@@ -1579,7 +1317,7 @@ mod tests {
             ("gfx1030", "10.3.0"),
             ("gfx1031", "10.3.1"),
             ("gfx1032", "10.3.2"),
-            ("gfx9999", "11.0.0"), // unknown defaults
+            ("gfx9999", ""), // unknown architecture gets no HSA override
         ];
 
         for (arch, expected_hsa) in cases {
@@ -1621,25 +1359,11 @@ mod tests {
     // --- GPU Detection (VAL-VBA-014) ---
 
     #[test]
-    fn test_detect_discrete_gpus_returns_result() {
-        let result = detect_discrete_gpus();
-        // Should always return at least the default GPU 0
-        assert!(!result.hip_visible_devices.is_empty());
-        assert!(result.gpu_count >= 1);
-    }
-
-    #[test]
-    fn test_detect_gpus_from_lspci_returns_vec() {
-        // Just verify it doesn't panic
-        let result = detect_gpus_from_lspci();
-        // May be empty if no AMD GPUs, that's fine
-        let _ = result;
-    }
-
-    #[test]
-    fn test_detect_gpus_from_render_nodes_returns_vec() {
-        let result = detect_gpus_from_render_nodes();
-        let _ = result;
+    fn empty_discrete_inventory_does_not_invent_device_zero() {
+        let result = gpu_filter_result(&[]);
+        assert_eq!(result.gpu_count, 0);
+        assert!(result.discrete_gpu_indices.is_empty());
+        assert!(result.hip_visible_devices.is_empty());
     }
 
     // --- Marketing Name to Architecture (VAL-VBA-017) ---
@@ -1672,19 +1396,19 @@ mod tests {
     #[test]
     fn test_detect_correct_gpu_arch_none() {
         let info = detect_correct_gpu_arch(None);
-        assert_eq!(info.gpu_arch, "gfx1100"); // default
+        assert!(info.gpu_arch.is_empty());
     }
 
     #[test]
     fn test_detect_correct_gpu_arch_unknown() {
         let info = detect_correct_gpu_arch(Some("Unknown GPU Model"));
-        assert_eq!(info.gpu_arch, "gfx1100"); // default fallback
+        assert!(info.gpu_arch.is_empty());
     }
 
     #[test]
     fn test_detect_correct_gpu_arch_integrated_skipped() {
         let info = detect_correct_gpu_arch(Some("AMD Ryzen Graphics"));
-        assert_eq!(info.gpu_arch, "gfx1100"); // default (skipped iGPU)
+        assert!(info.gpu_arch.is_empty());
     }
 
     #[test]
@@ -1992,8 +1716,8 @@ mod tests {
         let content = std::fs::read_to_string(&path).expect("Should be able to read env file");
         assert!(content.contains("HIP_VISIBLE_DEVICES"));
         assert!(content.contains("ROCM_HOME"));
-        assert!(content.contains("PIP_BREAK_SYSTEM_PACKAGES=1"));
-        assert!(content.contains("UV_SYSTEM_PYTHON=1"));
+        assert!(!content.contains("PIP_BREAK_SYSTEM_PACKAGES"));
+        assert!(!content.contains("UV_SYSTEM_PYTHON"));
     }
 
     // --- Fish env file generation ---
@@ -2152,9 +1876,9 @@ mod tests {
         assert!(content.contains("ROCM_VERSION"));
         assert!(content.contains("GPU_ARCH"));
         assert!(content.contains("HSA_OVERRIDE_GFX_VERSION"));
-        assert!(content.contains("PIP_BREAK_SYSTEM_PACKAGES"));
-        assert!(content.contains("UV_PIP_BREAK_SYSTEM_PACKAGES"));
-        assert!(content.contains("UV_SYSTEM_PYTHON"));
+        assert!(!content.contains("PIP_BREAK_SYSTEM_PACKAGES"));
+        assert!(!content.contains("UV_PIP_BREAK_SYSTEM_PACKAGES"));
+        assert!(!content.contains("UV_SYSTEM_PYTHON"));
         assert!(content.contains("FLASH_ATTENTION_TRITON_AMD_ENABLE"));
         // Centralization: the generator must NOT source a component-written
         // env.fish — RCCL overlay env is emitted inline + idempotently by the
@@ -2181,7 +1905,7 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_bash_env_file_has_pip_break_system_packages() {
+    fn test_generate_bash_env_file_does_not_override_system_pip_policy() {
         let content = generate_env_file_content(
             "0",
             "/opt/rocm",
@@ -2191,13 +1915,20 @@ mod tests {
             "11.0.0",
             "python3",
         );
-        assert!(content.contains("export PIP_BREAK_SYSTEM_PACKAGES=1"));
-        assert!(content.contains("export UV_PIP_BREAK_SYSTEM_PACKAGES=1"));
-        assert!(content.contains("export UV_SYSTEM_PYTHON=1"));
+        assert!(!content.contains("PIP_BREAK_SYSTEM_PACKAGES"));
+        assert!(!content.contains("UV_SYSTEM_PYTHON"));
         assert!(content.contains("export FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE"));
         // Centralization: the generator must NOT source a component-written
         // env.sh — RCCL overlay env is emitted inline + idempotently here.
         assert!(!content.contains(". \"$HOME/.mlstack/components/rccl/active/env.sh\""));
+    }
+
+    #[test]
+    fn test_missing_rocm_version_is_not_fabricated_in_shell_env() {
+        let bash = generate_env_file_content("0", "/opt/rocm", "", "latest", "gfx1100", "", "python3");
+        let fish = generate_fish_env_file_content("0", "/opt/rocm", "", "latest", "gfx1100", "", "python3");
+        assert!(!bash.contains("export ROCM_VERSION="));
+        assert!(!fish.contains("set -gx ROCM_VERSION"));
     }
 
     #[test]
@@ -2910,8 +2641,14 @@ mod tests {
         let (env_result, gpu_result, gpu_arch) = setup_environment();
         // Should always return results without panicking
         let _ = env_result.success;
-        assert!(!gpu_result.hip_visible_devices.is_empty());
-        assert!(!gpu_arch.gpu_arch.is_empty());
+        if gpu_result.gpu_count == 0 {
+            assert!(gpu_result.hip_visible_devices.is_empty());
+        }
+        if gpu_arch.gpu_arch.is_empty() {
+            assert!(gpu_arch.hsa_override_gfx_version.is_empty());
+        } else {
+            assert!(gpu_arch.gpu_arch.starts_with("gfx"));
+        }
     }
     #[test]
     fn test_rocm_version_is_therock() {
@@ -2920,6 +2657,19 @@ mod tests {
         }
         for v in ["6.4.3", "7.2.3", "7.2.4", "7.13.0", "", "garbage"] {
             assert!(!rocm_version_is_therock(v), "{v}");
+        }
+    }
+
+    #[test]
+    fn unknown_architecture_does_not_get_gfx11_hsa_override() {
+        for arch in ["gfx1034", "gfx90a", "gfx1151", "unknown"] {
+            let info = GpuArchInfo::from_arch(arch);
+            assert!(info.hsa_override_gfx_version.is_empty(), "{arch}");
+            let bash = generate_env_file_content("0", "/opt/rocm", "7.2.4", "legacy", arch, &info.hsa_override_gfx_version, "python3");
+            let fish = generate_fish_env_file_content("0", "/opt/rocm", "7.2.4", "legacy", arch, &info.hsa_override_gfx_version, "python3");
+            assert!(bash.contains("unset HSA_OVERRIDE_GFX_VERSION"), "{arch}");
+            assert!(fish.contains("set -e HSA_OVERRIDE_GFX_VERSION"), "{arch}");
+            assert!(!bash.contains("export HSA_OVERRIDE_GFX_VERSION=11.0.0"), "{arch}");
         }
     }
 

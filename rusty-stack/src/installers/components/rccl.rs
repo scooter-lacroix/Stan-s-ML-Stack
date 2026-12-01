@@ -70,6 +70,72 @@ pub struct RcclInstaller {
     mask_error: Option<String>,
 }
 
+fn select_rccl_remediation_gpus(
+    inventory: &[crate::gpu::AmdGpu],
+    rocr_mask: Option<&str>,
+    hip_mask: Option<&str>,
+    cuda_mask: Option<&str>,
+) -> (Vec<crate::gpu::AmdGpu>, Option<String>) {
+    let discrete = inventory.iter().filter(|gpu| !gpu.is_integrated).cloned().collect::<Vec<_>>();
+    let mut error = None;
+    let mut visible = match rocr_mask {
+        Some(mask) => {
+            let identities = inventory.iter().map(|gpu| crate::gpu::GpuIdentity {
+                rocr_ordinal: gpu.runtime_gpu_ordinal, uuid: gpu.uuid.clone(), pci_bdf: None,
+            }).collect::<Vec<_>>();
+            match crate::gpu::resolve_rocr_selection(Some(mask), &identities) {
+                crate::gpu::GpuSelection::Selected(selected) => {
+                    let selected = selected.iter().filter_map(|identity| inventory.iter().find(|gpu|
+                        identity.rocr_ordinal == gpu.runtime_gpu_ordinal && identity.uuid == gpu.uuid
+                    )).cloned().collect::<Vec<_>>();
+                    if selected.is_empty() { error = Some("explicit ROCR mask selects no verified GPU".into()); }
+                    selected
+                }
+                crate::gpu::GpuSelection::ExplicitEmpty => { error = Some("ROCR_VISIBLE_DEVICES is explicitly empty".into()); Vec::new() }
+                crate::gpu::GpuSelection::Invalid(reason) => { error = Some(format!("ROCR_VISIBLE_DEVICES is not a verified device mask: {reason}")); Vec::new() }
+                crate::gpu::GpuSelection::Unspecified => unreachable!("mask was Some"),
+            }
+        }
+        None if hip_mask.is_some() || cuda_mask.is_some() => {
+            let mut ordered = inventory.to_vec();
+            let effective = hip_mask.or(cuda_mask).unwrap_or("");
+            let has_positions = effective.split(',').map(str::trim)
+                .any(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()));
+            if has_positions && ordered.iter().any(|gpu| gpu.runtime_gpu_ordinal.is_none()) {
+                error = Some("cannot resolve relative HIP/CUDA positions without a ROCr ordinal for every GPU".into());
+                Vec::new()
+            } else {
+                ordered.sort_by_key(|gpu| gpu.runtime_gpu_ordinal.unwrap_or(u32::MAX));
+                ordered
+            }
+        }
+        None => discrete,
+    };
+    // HIP is ROCm's primary alias; CUDA is fallback, not a second filter.
+    let effective_mask = crate::gpu::effective_hip_mask(hip_mask, cuda_mask);
+    if let Some((layer, mask)) = effective_mask {
+        let identities = visible.iter().map(|gpu| crate::gpu::GpuIdentity {
+            rocr_ordinal: gpu.runtime_gpu_ordinal, uuid: gpu.uuid.clone(), pci_bdf: None,
+        }).collect::<Vec<_>>();
+        match crate::gpu::resolve_relative_selection(Some(mask), &identities) {
+            crate::gpu::GpuSelection::Selected(selected) => {
+                visible = selected.iter().filter_map(|identity| visible.iter().find(|gpu|
+                    identity.rocr_ordinal == gpu.runtime_gpu_ordinal && identity.uuid == gpu.uuid
+                )).cloned().collect();
+            }
+            crate::gpu::GpuSelection::ExplicitEmpty => { error = Some(format!("{layer} is explicitly empty")); visible.clear(); }
+            crate::gpu::GpuSelection::Invalid(reason) => { error = Some(format!("{layer} is not resolvable against the verified ROCr-visible set: {reason}")); visible.clear(); }
+            crate::gpu::GpuSelection::Unspecified => unreachable!("relative selection receives Some"),
+        }
+    }
+    visible.retain(|gpu| !gpu.is_integrated);
+    if visible.is_empty() && (rocr_mask.is_some() || effective_mask.is_some()) {
+        error.get_or_insert_with(|| "effective visibility masks select no verified discrete GPU".into());
+    }
+    (visible, error)
+}
+
+
 impl RcclInstaller {
     pub fn new(
         home: impl Into<PathBuf>,
@@ -93,61 +159,12 @@ impl RcclInstaller {
         cuda_visible_devices: Option<String>,
     ) -> Self {
         let inventory = crate::gpu::detect_amd_gpus();
-        let gpus = inventory
-            .iter()
-            .filter(|gpu| !gpu.is_integrated)
-            .cloned()
-            .collect::<Vec<_>>();
-        // Captured instead of discarded: a mask that cannot be built is an
-        // actionable failure, and an empty token list alone cannot say why.
-        let mut mask_error: Option<String> = None;
-        let mut selected_gpus = match rocr_visible_devices.as_deref() {
-            Some(value) => {
-                let identities = inventory.iter().map(|gpu| crate::gpu::GpuIdentity {
-                    rocr_ordinal: gpu.runtime_gpu_ordinal,
-                    uuid: gpu.uuid.clone(),
-                    pci_bdf: None,
-                }).collect::<Vec<_>>();
-                match crate::gpu::resolve_rocr_selection(Some(value), &identities) {
-                    crate::gpu::GpuSelection::Selected(selected) => {
-                        let selected_gpus = selected.iter().filter_map(|identity| inventory.iter().find(|gpu| {
-                            identity.rocr_ordinal == gpu.runtime_gpu_ordinal && identity.uuid == gpu.uuid
-                        })).filter(|gpu| !gpu.is_integrated).cloned().collect::<Vec<_>>();
-                        if selected_gpus.is_empty() {
-                            mask_error = Some("explicit ROCR mask selects no verified discrete GPU".into());
-                            Vec::new()
-                        } else {
-                            selected_gpus
-                        }
-                    }
-                    crate::gpu::GpuSelection::ExplicitEmpty => {
-                        mask_error = Some("ROCR_VISIBLE_DEVICES is explicitly empty".into());
-                        Vec::new()
-                    }
-                    crate::gpu::GpuSelection::Invalid(reason) => {
-                        mask_error = Some(format!("ROCR_VISIBLE_DEVICES is not a verified device mask: {reason}"));
-                        Vec::new()
-                    }
-                    crate::gpu::GpuSelection::Unspecified => unreachable!("mask was Some"),
-                }
-            }
-            None => gpus,
-        };
-        for (layer, mask) in [("HIP_VISIBLE_DEVICES", hip_visible_devices.as_deref()), ("CUDA_VISIBLE_DEVICES", cuda_visible_devices.as_deref())] {
-            match crate::gpu::resolve_relative_selection(mask, &selected_gpus.iter().map(|gpu| crate::gpu::GpuIdentity {
-                rocr_ordinal: gpu.runtime_gpu_ordinal, uuid: gpu.uuid.clone(), pci_bdf: None,
-            }).collect::<Vec<_>>()) {
-                crate::gpu::GpuSelection::Selected(identities) => {
-                    selected_gpus = identities.iter().filter_map(|identity| selected_gpus.iter().find(|gpu|
-                        gpu.runtime_gpu_ordinal == identity.rocr_ordinal && gpu.uuid == identity.uuid
-                    ).cloned()).collect();
-                }
-                crate::gpu::GpuSelection::ExplicitEmpty => { mask_error = Some(format!("{layer} is explicitly empty")); selected_gpus.clear(); }
-                crate::gpu::GpuSelection::Invalid(reason) => { mask_error = Some(format!("{layer} is not resolvable against the verified visible set: {reason}")); selected_gpus.clear(); }
-                crate::gpu::GpuSelection::Unspecified => unreachable!("relative selection returns selected set for None"),
-            }
-            if selected_gpus.is_empty() { break; }
-        }
+        let (selected_gpus, mut mask_error) = select_rccl_remediation_gpus(
+            &inventory,
+            rocr_visible_devices.as_deref(),
+            hip_visible_devices.as_deref(),
+            cuda_visible_devices.as_deref(),
+        );
         let gpu_archs = selected_gpus.iter().filter_map(|gpu| gpu.gfx_arch.clone())
             .collect::<BTreeSet<_>>().into_iter().collect();
         let rocr_tokens = match crate::gpu::runtime_device_mask(&selected_gpus) {
@@ -1243,6 +1260,40 @@ mod tests {
             uuid: uuid.map(str::to_string),
             runtime_gpu_ordinal: None,
         }
+    }
+
+    #[test]
+    fn remediation_resolves_relative_masks_before_dropping_apu() {
+        let mut apu = fixture_gpu("00:08.1", Some("GPU-apu"), "gfx1036");
+        apu.is_integrated = true;
+        apu.runtime_gpu_ordinal = Some(0);
+        let mut gpu_a = fixture_gpu("03:00.0", Some("GPU-a"), "gfx1100");
+        gpu_a.runtime_gpu_ordinal = Some(1);
+        let mut gpu_b = fixture_gpu("0b:00.0", Some("GPU-b"), "gfx1101");
+        gpu_b.runtime_gpu_ordinal = Some(2);
+        // HIP position 0 is the APU and position 1 is GPU A. Filtering the
+        // APU before applying the mask would incorrectly select A and B.
+        let inventory = vec![apu, gpu_a, gpu_b];
+        let (selected, error) = select_rccl_remediation_gpus(&inventory, None, Some("0,1"), None);
+        assert!(error.is_none());
+        assert_eq!(selected.iter().map(|gpu| gpu.uuid.as_deref()).collect::<Vec<_>>(), vec![Some("GPU-a")]);
+    }
+
+    #[test]
+    fn remediation_uses_hip_precedence_and_keeps_rocr_base() {
+        let mut apu = fixture_gpu("00:08.1", Some("GPU-apu"), "gfx1036");
+        apu.is_integrated = true;
+        apu.runtime_gpu_ordinal = Some(0);
+        let mut gpu_a = fixture_gpu("03:00.0", Some("GPU-a"), "gfx1100");
+        gpu_a.runtime_gpu_ordinal = Some(1);
+        let mut gpu_b = fixture_gpu("0b:00.0", Some("GPU-b"), "gfx1101");
+        gpu_b.runtime_gpu_ordinal = Some(2);
+        let inventory = vec![apu, gpu_a, gpu_b];
+        // ROCR filters to GPU A and B; HIP slot 1 then selects B. CUDA's
+        // value is ignored as the CLR alias when HIP is present.
+        let (selected, error) = select_rccl_remediation_gpus(&inventory, Some("1,2"), Some("1"), Some("1"));
+        assert!(error.is_none());
+        assert_eq!(selected.iter().map(|gpu| gpu.uuid.as_deref()).collect::<Vec<_>>(), vec![Some("GPU-b")]);
     }
 
     #[test]

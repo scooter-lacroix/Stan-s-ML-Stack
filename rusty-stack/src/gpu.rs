@@ -275,29 +275,66 @@ pub fn device_is_integrated(
 
 /// Read a PCI device's `mem_info_vram_total` (bytes) from sysfs, if available.
 ///
-/// `pci_slot` is the `BB:DD.F` form (with or without a `0000:` domain prefix).
+/// `pci_slot` may be `BB:DD.F` or the full `DDDD:BB:DD.F`; nonzero PCI domains
+/// are preserved rather than reconstructed as domain 0000.
 pub fn read_vram_bytes(pci_slot: &str) -> Option<u64> {
-    let slot = pci_slot.trim().trim_start_matches("0000:");
-    let path = format!("/sys/bus/pci/devices/0000:{slot}/mem_info_vram_total");
+    let slot = normalize_pci_sysfs_address(pci_slot)?;
+    let path = format!("/sys/bus/pci/devices/{slot}/mem_info_vram_total");
     let value = std::fs::read_to_string(&path).ok()?;
     value.trim().parse::<u64>().ok()
 }
 
+/// Read a sysfs attribute through a canonical PCI device path.  This is used
+/// by discovery while it still has the resolved device directory, so PCI
+/// domains other than 0000 are never reconstructed or lost.
+fn read_vram_bytes_at(device: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(device.join("mem_info_vram_total"))
+        .ok()?.trim().parse::<u64>().ok()
+}
+
 /// Read a PCI device's stable `unique_id` from sysfs, if available.
 ///
-/// `pci_slot` is the `BB:DD.F` form (with or without a `0000:` domain prefix).
+/// `pci_slot` may be `BB:DD.F` or the full `DDDD:BB:DD.F`; nonzero PCI domains
+/// are preserved rather than reconstructed as domain 0000.
 /// The raw value matches rocminfo's `Uuid` body (RDNA2+ / ROCm ≥ 5.x expose
 /// it); the `GPU-` prefix is added here so the token is directly usable in
 /// `ROCR_VISIBLE_DEVICES` / `HIP_VISIBLE_DEVICES` / `CUDA_VISIBLE_DEVICES`.
 pub fn read_unique_id(pci_slot: &str) -> Option<String> {
-    let slot = pci_slot.trim().trim_start_matches("0000:");
-    let path = format!("/sys/bus/pci/devices/0000:{slot}/unique_id");
+    let slot = normalize_pci_sysfs_address(pci_slot)?;
+    let path = format!("/sys/bus/pci/devices/{slot}/unique_id");
     let value = std::fs::read_to_string(&path).ok()?;
     let value = value.trim();
     if value.is_empty() {
         None
     } else {
         Some(format!("GPU-{value}"))
+    }
+}
+
+fn normalize_pci_sysfs_address(pci_slot: &str) -> Option<String> {
+    let value = pci_slot.trim();
+    let colons = value.bytes().filter(|byte| *byte == b':').count();
+    match colons {
+        1 if value.contains('.') => Some(format!("0000:{value}")),
+        2 if value.contains('.') => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+fn read_unique_id_at(device: &std::path::Path) -> Option<String> {
+    let value = std::fs::read_to_string(device.join("unique_id")).ok()?;
+    let value = value.trim();
+    (!value.is_empty()).then(|| format!("GPU-{value}"))
+}
+
+fn is_supported_amd_gpu_pci_class(class: u32, pci_device_id: &str) -> bool {
+    const CLASS_MASK: u32 = 0xFFFF00;
+    match class & CLASS_MASK {
+        0x030000 | 0x030200 => true,
+        // Class 0x12 also covers non-GPU accelerators. Accept it only for a
+        // PCI ID explicitly mapped to a supported AMD GPU architecture.
+        0x120000 => pci_id_to_gfx(pci_device_id).is_some(),
+        _ => false,
     }
 }
 
@@ -384,6 +421,18 @@ pub fn resolve_rocr_selection(mask: Option<&str>, inventory: &[GpuIdentity]) -> 
         selected.push(identity.clone());
     }
     GpuSelection::Selected(selected)
+}
+
+/// Resolve ROCm's aliases without treating them as nested filters. CLR
+/// chooses a nonempty HIP mask, else CUDA. Rusty still treats a lone explicit
+/// empty alias as a refusal rather than allowing an implicit all-GPU launch.
+pub(crate) fn effective_hip_mask<'a>(
+    hip: Option<&'a str>, cuda: Option<&'a str>,
+) -> Option<(&'static str, &'a str)> {
+    hip.filter(|value| !value.trim().is_empty())
+        .map(|value| ("HIP_VISIBLE_DEVICES", value))
+        .or_else(|| cuda.map(|value| ("CUDA_VISIBLE_DEVICES", value)))
+        .or_else(|| hip.map(|value| ("HIP_VISIBLE_DEVICES", value)))
 }
 
 /// Apply HIP/CUDA masks to an already filtered, ordered visible-device set.
@@ -473,6 +522,13 @@ pub struct AmdGpu {
 /// Sourced from `/usr/share/hwdata/pci.ids`. ONLY dGPUs — iGPU IDs handled
 /// separately by [`INTEGRATED_PCI_DEVICE_IDS`].
 pub const DISCRETE_PCI_ID_TO_GFX: &[(&str, &str)] = &[
+    // CDNA accelerators (Instinct). These are PCI processing accelerators on
+    // some systems rather than display-class devices.
+    ("0x74a1", "gfx942"), // MI300X
+    ("0x74a2", "gfx942"), // MI308X
+    ("0x74a5", "gfx942"), // MI325X
+    ("0x75a0", "gfx950"), // MI350X
+    ("0x75a3", "gfx950"), // MI355X
     // RDNA4
     ("0x7550", "gfx1201"),
     ("0x7551", "gfx1201"),
@@ -733,7 +789,7 @@ fn parse_lspci_amd() -> Vec<LspciDevice> {
 /// Check if rocminfo is available and runnable.
 fn rocminfo_available() -> bool {
     crate::proc_util::run_with_detection_timeout(
-        std::process::Command::new("rocminfo").arg("--version"),
+        &mut std::process::Command::new(crate::installers::common::utils::resolve_rocminfo_path()),
         "rocminfo --version",
     )
     .map(|o| o.status.success())
@@ -756,6 +812,8 @@ pub struct RocmAgent {
     /// gfx architecture (`gfx1100`…): the agent's `Name:` when it looks like
     /// a gfx string, else the `gfx version:` line.
     pub gfx_arch: Option<String>,
+    /// Marketing label for platform reporting and integrated-GPU filtering.
+    pub marketing_name: Option<String>,
 }
 
 /// The `Uuid:` value as a usable mask token, or `None` when it is not one.
@@ -778,7 +836,7 @@ fn valid_gpu_uuid(raw: &str) -> Option<String> {
 }
 
 /// Parse rocminfo text into ordered [`RocmAgent`]s (pure — unit-testable).
-fn parse_rocminfo_text(text: &str) -> Vec<RocmAgent> {
+pub(crate) fn parse_rocminfo_text(text: &str) -> Vec<RocmAgent> {
     let mut agents = Vec::new();
 
     // rocminfo sections: banner, then "****" -delimited "Agent N" blocks.
@@ -786,6 +844,7 @@ fn parse_rocminfo_text(text: &str) -> Vec<RocmAgent> {
         let mut name: Option<String> = None; // FIRST `Name:` = kernel/gfx name
         let mut gfx_version: Option<String> = None;
         let mut uuid: Option<String> = None;
+        let mut marketing_name: Option<String> = None;
         let mut is_gpu = false;
         let mut has_device_type = false;
 
@@ -800,6 +859,9 @@ fn parse_rocminfo_text(text: &str) -> Vec<RocmAgent> {
             }
             if let Some(rest) = line.strip_prefix("gfx version:") {
                 gfx_version = Some(rest.trim().to_string());
+            }
+            if let Some(rest) = line.strip_prefix("Marketing Name:") {
+                marketing_name = Some(rest.trim().to_string());
             }
             if let Some(rest) = line.strip_prefix("Uuid:") {
                 // R11: rocminfo emits `Uuid: GPU-XX` whenever ROCr cannot read
@@ -839,6 +901,7 @@ fn parse_rocminfo_text(text: &str) -> Vec<RocmAgent> {
             is_gpu,
             uuid,
             gfx_arch,
+            marketing_name,
         });
     }
 
@@ -865,7 +928,7 @@ fn without_device_visibility(cmd: &mut std::process::Command) {
 
 /// Run rocminfo and parse its agent list (optional enrichment source).
 fn parse_rocminfo_agents() -> Vec<RocmAgent> {
-    let mut rocminfo_probe = std::process::Command::new("rocminfo");
+    let mut rocminfo_probe = std::process::Command::new(crate::installers::common::utils::resolve_rocminfo_path());
     // R12: the ordinals this probe reports must be PHYSICAL positions in the
     // runtime's GPU-agent sequence, never positions inside somebody's filtered
     // view — `*_VISIBLE_DEVICES` filters AND compacts, so an inherited
@@ -957,7 +1020,8 @@ pub fn detect_amd_gpus() -> Vec<AmdGpu> {
             continue;
         }
 
-        // Read class — VGA (0x030000) or 3D (0x030200) ONLY
+        // AMD Instinct accelerators can be exposed with PCI base class 0x12
+        // (processing accelerator), not just VGA/3D display class.
         let class_path = canonical.join("class");
         let class = match std::fs::read_to_string(&class_path) {
             Ok(c) => c.trim().to_lowercase(),
@@ -970,20 +1034,15 @@ pub fn detect_amd_gpus() -> Vec<AmdGpu> {
             },
             None => continue,
         };
-        const PCI_CLASS_VGA: u32 = 0x030000;
-        const PCI_CLASS_3D: u32 = 0x030200;
-        const CLASS_MASK: u32 = 0xFFFF00;
-        let masked_class = class_val & CLASS_MASK;
-        if masked_class != PCI_CLASS_VGA && masked_class != PCI_CLASS_3D {
-            continue;
-        }
-
         // Read PCI device ID from sysfs
         let device_path_id = canonical.join("device");
         let sysfs_pci_id = match std::fs::read_to_string(&device_path_id) {
             Ok(d) => d.trim().to_string(),
             Err(_) => continue,
         };
+        if !is_supported_amd_gpu_pci_class(class_val, &sysfs_pci_id) {
+            continue;
+        }
 
         // Read uevent for PCI_SLOT_NAME
         let uevent_path = canonical.join("uevent");
@@ -998,7 +1057,7 @@ pub fn detect_amd_gpus() -> Vec<AmdGpu> {
         };
 
         // Read VRAM total from sysfs
-        let vram_bytes = read_vram_bytes(&pci_slot);
+        let vram_bytes = read_vram_bytes_at(&canonical);
 
         // Get marketing name + PCI ID from lspci (primary source)
         let lspci_dev = lspci_map.get(&pci_slot);
@@ -1030,7 +1089,7 @@ pub fn detect_amd_gpus() -> Vec<AmdGpu> {
             vram_bytes,
         );
 
-        let unique_id = read_unique_id(&pci_slot);
+        let unique_id = read_unique_id_at(&canonical);
 
         gpus.push(AmdGpu {
             pci_slot,
@@ -1158,7 +1217,11 @@ fn enrich_gpus_from_agents(gpus: &mut [AmdGpu], agents: &[RocmAgent]) {
         let rivals = agents
             .iter()
             .enumerate()
-            .filter(|(j, a)| !claimed[*j] && a.uuid.is_none() && a.gfx_arch.as_deref() == Some(gfx))
+            // Any unmatched same-architecture GPU agent is a rival, even if
+            // it has a UUID that could not be matched to sysfs. Excluding
+            // UUID-bearing agents here can shift an ordinal onto the wrong
+            // physical card when the inventory is partial.
+            .filter(|(j, a)| !claimed[*j] && a.is_gpu && a.gfx_arch.as_deref() == Some(gfx))
             .count();
         if cards.len() == 1 && rivals == 1 {
             gpus[cards[0]].runtime_gpu_ordinal = ordinals[i];
@@ -1419,6 +1482,23 @@ mod tests {
     }
 
     #[test]
+    fn pci_inventory_includes_display_and_processing_accelerator_classes_only() {
+        assert!(is_supported_amd_gpu_pci_class(0x030000, "0x74a1"));
+        assert!(is_supported_amd_gpu_pci_class(0x030200, "0x74a1"));
+        assert!(is_supported_amd_gpu_pci_class(0x120000, "0x74a1"));
+        assert!(!is_supported_amd_gpu_pci_class(0x120000, "0xffff"));
+        assert!(!is_supported_amd_gpu_pci_class(0x120100, "0x74a1"));
+        assert!(!is_supported_amd_gpu_pci_class(0x060000, "0x74a1"));
+    }
+
+    #[test]
+    fn canonical_sysfs_unique_id_read_does_not_reconstruct_domain() {
+        let device = tempfile::tempdir().unwrap();
+        std::fs::write(device.path().join("unique_id"), "1234abcd\n").unwrap();
+        assert_eq!(read_unique_id_at(device.path()).as_deref(), Some("GPU-1234abcd"));
+    }
+
+    #[test]
     fn mask_errors_instead_of_compacting_or_mixing() {
         // ONE uuid-less, ordinal-less card must neither drag the mask to
         // compacted 0..n (the iGPU-unsafe token space) nor produce a mixed
@@ -1476,6 +1556,17 @@ Agent 3
     }
 
     #[test]
+    fn parse_rocminfo_preserves_alphanumeric_cdna_architecture() {
+        let text = "\
+*******\nAgent 1\n*******\n  Name:                    gfx90a\n  Marketing Name:          AMD Instinct MI200\n  Device Type:             GPU\n  gfx version:              gfx90a\n";
+        let agents = parse_rocminfo_text(text);
+        assert_eq!(agents.len(), 1);
+        assert!(agents[0].is_gpu);
+        assert_eq!(agents[0].gfx_arch.as_deref(), Some("gfx90a"));
+        assert_eq!(agents[0].marketing_name.as_deref(), Some("AMD Instinct MI200"));
+    }
+
+    #[test]
     fn enrich_assigns_runtime_ordinals_counting_every_gpu_agent() {
         // iGPU (Raphael) is a GPU-type agent and MUST consume ordinal 0.
         let agents = vec![
@@ -1483,21 +1574,25 @@ Agent 3
                 is_gpu: false,
                 uuid: Some("CPU-XX".into()),
                 gfx_arch: None,
+                marketing_name: None,
             },
             RocmAgent {
                 is_gpu: true,
                 uuid: Some("GPU-cccc".into()),
                 gfx_arch: Some("gfx1036".into()),
+                marketing_name: None,
             },
             RocmAgent {
                 is_gpu: true,
                 uuid: Some("GPU-aaaa".into()),
                 gfx_arch: Some("gfx1100".into()),
+                marketing_name: None,
             },
             RocmAgent {
                 is_gpu: true,
                 uuid: Some("GPU-bbbb".into()),
                 gfx_arch: Some("gfx1101".into()),
+                marketing_name: None,
             },
         ];
         let mut gpus = vec![
@@ -1527,11 +1622,13 @@ Agent 3
                 is_gpu: true,
                 uuid: Some("GPU-aaaa".into()),
                 gfx_arch: Some("gfx1100".into()),
+                marketing_name: None,
             },
             RocmAgent {
                 is_gpu: true,
                 uuid: None,
                 gfx_arch: Some("gfx1101".into()),
+                marketing_name: None,
             },
         ];
         let mut gpus = vec![
@@ -1544,6 +1641,31 @@ Agent 3
     }
 
     #[test]
+    fn enrich_does_not_assign_ordinal_when_same_arch_uuid_agent_is_unmatched() {
+        // A UUID-bearing rocminfo agent may be absent from sysfs. It still
+        // makes the arch-only pairing ambiguous; excluding it would assign
+        // the UUID-less card the ordinal of a different physical GPU.
+        let agents = vec![
+            RocmAgent {
+                is_gpu: true,
+                uuid: Some("GPU-not-in-sysfs".into()),
+                gfx_arch: Some("gfx1100".into()),
+                marketing_name: None,
+            },
+            RocmAgent {
+                is_gpu: true,
+                uuid: None,
+                gfx_arch: Some("gfx1100".into()),
+                marketing_name: None,
+            },
+        ];
+        let mut gpus = vec![dgpu("03:00.0", None, None, "gfx1100")];
+        enrich_gpus_from_agents(&mut gpus, &agents);
+        assert_eq!(gpus[0].runtime_gpu_ordinal, None);
+        assert!(runtime_device_mask(&gpus).is_err());
+    }
+
+    #[test]
     fn enrich_ignores_agents_absent_from_sysfs() {
         // vfio-pinned dGPU: rocminfo (here: a hypothetical stale list) may show
         // devices sysfs no longer has — unmatched agents are simply skipped.
@@ -1552,11 +1674,13 @@ Agent 3
                 is_gpu: true,
                 uuid: Some("GPU-zzzz".into()),
                 gfx_arch: Some("gfx1100".into()),
+                marketing_name: None,
             },
             RocmAgent {
                 is_gpu: true,
                 uuid: Some("GPU-bbbb".into()),
                 gfx_arch: Some("gfx1101".into()),
+                marketing_name: None,
             },
         ];
         let mut gpus = vec![dgpu("16:00.0", Some("GPU-bbbb"), None, "gfx1101")];
@@ -1608,11 +1732,13 @@ Agent 3
                 is_gpu: true,
                 uuid: None,
                 gfx_arch: Some("gfx1100".into()),
+                marketing_name: None,
             }, // B → ordinal 0
             RocmAgent {
                 is_gpu: true,
                 uuid: Some("GPU-aaaa".into()),
                 gfx_arch: Some("gfx1100".into()),
+                marketing_name: None,
             }, // A → ordinal 1
         ];
         let mut gpus = vec![
@@ -1646,11 +1772,13 @@ Agent 3
                 is_gpu: true,
                 uuid: None,
                 gfx_arch: Some("gfx1100".into()),
+                marketing_name: None,
             },
             RocmAgent {
                 is_gpu: true,
                 uuid: None,
                 gfx_arch: Some("gfx1100".into()),
+                marketing_name: None,
             },
         ];
         let mut gpus = vec![
@@ -1675,6 +1803,7 @@ Agent 3
             is_gpu: true,
             uuid: None,
             gfx_arch: Some("gfx1101".into()),
+                marketing_name: None,
         }];
         let mut gpus = vec![dgpu("16:00.0", None, None, "gfx1101")];
         enrich_gpus_from_agents(&mut gpus, &agents);
@@ -1733,35 +1862,23 @@ Agent 1
 
     #[test]
     fn rocminfo_probe_drops_inherited_visibility_masks() {
-        // R12: the visibility masks filter AND compact. With an iGPU at ordinal 0
-        // and `ROCR_VISIBLE_DEVICES=1` inherited, rocminfo renumbers the dGPU to
-        // 0; the mask persisted from that probe then selects the iGPU. The probe
-        // must observe PHYSICAL ordinals, so every alias is removed from the
-        // child's environment — and from the child's only.
-        std::env::set_var("ROCR_VISIBLE_DEVICES", "1");
-        std::env::set_var("HIP_VISIBLE_DEVICES", "1");
-        std::env::set_var("CUDA_VISIBLE_DEVICES", "1");
-
+        // The probe must use physical ordinals, not the compacted namespace
+        // from a user mask. Set simulated inherited values only on this child
+        // so parallel GPU and launcher test processes cannot see the fixture.
+        let _env = crate::test_support::lock_env();
         let mut probe = std::process::Command::new("rocminfo");
-        without_device_visibility(&mut probe);
-
+        probe.env("PATH", "/usr/bin:/bin");
+        let before: Vec<_> = DEVICE_VISIBILITY_VARS.iter().map(std::env::var_os).collect();
         for var in DEVICE_VISIBILITY_VARS {
-            // The parent really does carry it, so the assertion below is not
-            // passing on an empty environment.
-            assert_eq!(std::env::var(var).as_deref(), Ok("1"));
-            assert!(
-                !probe_env(&probe).iter().any(|(k, _)| k == var),
-                "{var} must not reach the rocminfo probe"
-            );
+            probe.env(var, "1");
         }
-        // The operator's own environment is untouched.
-        assert_eq!(std::env::var("ROCR_VISIBLE_DEVICES").as_deref(), Ok("1"));
-        // And the rest of the child env survives the scrub.
-        assert!(probe_env(&probe).iter().any(|(k, _)| k == "PATH"));
-
-        std::env::remove_var("ROCR_VISIBLE_DEVICES");
-        std::env::remove_var("HIP_VISIBLE_DEVICES");
-        std::env::remove_var("CUDA_VISIBLE_DEVICES");
+        without_device_visibility(&mut probe);
+        for var in DEVICE_VISIBILITY_VARS {
+            assert!(!probe_env(&probe).iter().any(|(key, _)| key == var));
+        }
+        assert!(probe_env(&probe).iter().any(|(key, _)| key == "PATH"));
+        let after: Vec<_> = DEVICE_VISIBILITY_VARS.iter().map(std::env::var_os).collect();
+        assert_eq!(before, after, "only the probe's environment may change");
     }
 
     #[test]
@@ -1775,6 +1892,7 @@ Agent 1
             is_gpu: true,
             uuid: Some("GPU-dddd".into()),
             gfx_arch: Some("gfx1103".into()),
+                marketing_name: None,
         }];
         let mut gpus = vec![AmdGpu {
             pci_slot: "05:00.0".to_string(),
@@ -1811,6 +1929,7 @@ Agent 1
             is_gpu: true,
             uuid: Some("GPU-aaaa".into()),
             gfx_arch: Some("gfx1100".into()),
+                marketing_name: None,
         }];
         let mut gpus = vec![dgpu("03:00.0", Some("GPU-aaaa"), None, "gfx1100")];
         enrich_gpus_from_agents(&mut gpus, &agents);

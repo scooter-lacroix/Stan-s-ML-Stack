@@ -91,20 +91,21 @@ pub enum HipArchs {
     Gfx1030,
     /// gfx1100 family (gfx1100-gfx1101, RDNA3).
     Gfx1100,
-    /// gfx1200 family (gfx1200-gfx1201, RDNA4).
+    /// Exact gfx1200 source-build target (RDNA4).
     Gfx1200,
-    /// Default fallback (gfx1030 — conservative).
+    /// The selected target is not in the installer’s explicit source-build
+    /// matrix. Never substitute a different GPU architecture.
     Default,
 }
 
 impl HipArchs {
     /// Detect HIP architecture from a GPU arch string.
     pub fn from_gpu_arch(gpu_arch: &str) -> Self {
-        if gpu_arch.starts_with("gfx103") {
+        if gpu_arch == "gfx1030" {
             HipArchs::Gfx1030
-        } else if gpu_arch.starts_with("gfx110") {
+        } else if gpu_arch == "gfx1100" || gpu_arch == "gfx1101" {
             HipArchs::Gfx1100
-        } else if gpu_arch.starts_with("gfx120") {
+        } else if gpu_arch == "gfx1200" {
             HipArchs::Gfx1200
         } else {
             HipArchs::Default
@@ -118,25 +119,25 @@ impl HipArchs {
     /// - Stable: gfx1030 + gfx1100/1101 (RDNA2+RDNA3)
     /// - Latest: gfx1030 + gfx1100/1101 + gfx1200 (RDNA2+RDNA3+RDNA4)
     ///
-    /// Unknown/indeterminate hardware degrades to conservative gfx1030.
+    /// Unsupported/indeterminate hardware has no source-build target. Callers
+    /// must refuse the source build rather than silently compiling for gfx1030.
     pub fn gpu_targets_for_channel(&self, channel: &str) -> String {
         // Multi-arch union is PRESERVED — the fork's vendors/hip.h arch gate
         // (RDNA3+ only for rocwmma/WMMA, RDNA2 cleanly excluded per pass) makes
         // the full union compile for RDNA2+3+4. Do NOT narrow this to a single
         // arch family: the whole point of the gate is that gfx1030 builds too.
         match (self, channel) {
+            (HipArchs::Default, _) => String::new(),
             // Legacy channel: RDNA2 only regardless of detected GPU
             (_, "legacy") => "gfx1030".to_string(),
             // Stable channel: RDNA2 + RDNA3
             (HipArchs::Gfx1030, "stable") => "gfx1030".to_string(),
             (HipArchs::Gfx1100, "stable") => "gfx1030;gfx1100;gfx1101".to_string(),
             (HipArchs::Gfx1200, "stable") => "gfx1030;gfx1100;gfx1101".to_string(),
-            (HipArchs::Default, "stable") => "gfx1030".to_string(),
             // Latest channel: RDNA2 + RDNA3 + RDNA4
             (HipArchs::Gfx1030, _) => "gfx1030".to_string(),
             (HipArchs::Gfx1100, _) => "gfx1030;gfx1100;gfx1101".to_string(),
             (HipArchs::Gfx1200, _) => "gfx1030;gfx1100;gfx1101;gfx1200".to_string(),
-            (HipArchs::Default, _) => "gfx1030".to_string(),
         }
     }
 }
@@ -416,7 +417,7 @@ impl LlamaCppInstaller {
         };
         let visibility_setup = llama_visibility_mask_shell("\"$HOME/.mlstack_env\"");
         format!(
-            "#!/bin/sh\n# rusty-stack Rusty Llama launcher: run llama-server with the stack env.\n{visibility_setup}LLAMA_HOME={home_expr}\n{resolve_active}case \":${{LD_LIBRARY_PATH:-}}:\" in\n    *:\"$LLAMA_HOME/lib\":*) ;;\n    *) export LD_LIBRARY_PATH=\"$LLAMA_HOME/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\" ;;\nesac\n{tool_select}exec \"$LLAMA_HOME/bin/$LLAMA_TOOL\" \"$@\"\n"
+            "#!/bin/sh\n# rusty-stack Rusty Llama launcher: run llama-server with the stack env.\n{visibility_setup}LLAMA_HOME={home_expr}\n{resolve_active}case \"${{LD_LIBRARY_PATH:-}}\" in\n    \"$LLAMA_HOME/lib\"|\"$LLAMA_HOME/lib\":*) ;;\n    *) export LD_LIBRARY_PATH=\"$LLAMA_HOME/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\" ;;\nesac\n{tool_select}exec \"$LLAMA_HOME/bin/$LLAMA_TOOL\" \"$@\"\n"
         )
     }
 
@@ -437,9 +438,17 @@ impl LlamaCppInstaller {
         let bin_dir = PathBuf::from(home).join(".mlstack/bin");
         fs::create_dir_all(&bin_dir).map_err(|e| format!("create {}: {e}", bin_dir.display()))?;
         // Serialize installs competing for the same public PATH entries.
-        // The directory descriptor has no stale lock file to recover.
-        let lock = fs::File::open(&bin_dir)
-            .map_err(|e| format!("open {} for installation lock: {e}", bin_dir.display()))?;
+        // Lock a stable writable inode. Opening a directory read-only works
+        // on local filesystems but fails on NFS servers requiring write access
+        // for advisory locks. Keep the lock file in place after unlock so
+        // competing installs always synchronize on the same inode.
+        let lock_path = bin_dir.join(".llama-cpp-install.lock");
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| format!("open {} for installation lock: {e}", lock_path.display()))?;
         lock.try_lock().map_err(|e| {
             format!(
                 "could not lock {} for llama.cpp install: {e}",
@@ -1190,8 +1199,22 @@ impl LlamaCppInstaller {
     pub fn build_commands_with_auth(
         &self,
         home: &str,
-        token: Option<SealedToken>,
+        mut token: Option<SealedToken>,
     ) -> Vec<ShellCommand> {
+        if let Some(error) = source_build_target_error(&self.config.gpu_arch, &self.config.channel) {
+            if let Some(token) = token.as_mut() {
+                token.purge();
+            }
+            return vec![ShellCommand {
+                program: "sh".into(),
+                args: vec!["-c".into(), format!(
+                    "echo '{}' >&2; exit 1",
+                    error.replace('\'', "")
+                )],
+                env: Vec::new(),
+                working_dir: None,
+            }];
+        }
         let build_dir = self.config.build_dir().to_string();
         let install_prefix = self
             .config
@@ -1281,6 +1304,13 @@ impl LlamaCppInstaller {
     }
 
     fn run_source_install_inner(&self, home: &str, legacy_cleanup: bool) -> Result<(), String> {
+        // Fail closed before touching the install prefix, downloading source, or
+        // creating build output. Channel target lists are unions, so a known
+        // GPU family is not enough: the selected exact architecture must occur
+        // in the effective CMake GPU_TARGETS list.
+        if let Some(error) = source_build_target_error(&self.config.gpu_arch, &self.config.channel) {
+            return Err(error);
+        }
         self.ensure_install_prefix_is_safe_to_write(home)?;
         // VAL-GUARD-002: CUDA toolkit presence is warning-only; build stays HIP-only.
         let cuda_artifacts = detect_cuda_toolkit_presence();
@@ -1684,6 +1714,8 @@ struct PublicationEntry {
     staged: PathBuf,
     backup: Option<PathBuf>,
     symlink: bool,
+    published_link: Option<PathBuf>,
+    published_contents: Option<Vec<u8>>,
 }
 
 #[cfg(unix)]
@@ -1732,6 +1764,8 @@ impl PathPublication {
             staged,
             backup,
             symlink: true,
+            published_link: Some(target.to_path_buf()),
+            published_contents: None,
         });
         Ok(())
     }
@@ -1775,6 +1809,8 @@ impl PathPublication {
             staged,
             backup,
             symlink: false,
+            published_link: None,
+            published_contents: Some(script.as_bytes().to_vec()),
         });
         Ok(())
     }
@@ -1813,6 +1849,20 @@ impl PathPublication {
     fn rollback(&self) -> Result<(), String> {
         let mut errors = vec![];
         for entry in self.entries[..self.published].iter().rev() {
+            let still_owned = if entry.symlink {
+                matches!(fs::symlink_metadata(&entry.dest), Ok(meta) if meta.file_type().is_symlink())
+                    && fs::read_link(&entry.dest).ok() == entry.published_link
+            } else {
+                matches!(fs::symlink_metadata(&entry.dest), Ok(meta) if meta.is_file())
+                    && fs::read(&entry.dest).ok() == entry.published_contents
+            };
+            if !still_owned {
+                errors.push(format!(
+                    "{}: refusing to roll back a PATH entry changed after publication",
+                    entry.dest.display()
+                ));
+                continue;
+            }
             let result = match &entry.backup {
                 Some(backup) => fs::rename(backup, &entry.dest),
                 None => fs::remove_file(&entry.dest),
@@ -2141,7 +2191,7 @@ fn find_verification_model(home: &str, clone_dir: &str) -> Option<PathBuf> {
             .join("models")
             .join(VERIFICATION_MODEL_FILENAME),
     ];
-    candidates.into_iter().find(|p| p.exists())
+    candidates.into_iter().find(|p| p.is_file() && is_gguf(p))
 }
 
 /// Hugging Face source for the verification model (official ggml-org GGUF repo).
@@ -2181,7 +2231,7 @@ pub fn ensure_default_gguf_model(home: &str) -> Option<PathBuf> {
     }
     let _ = fs::create_dir_all(dest.parent().unwrap_or(Path::new(".")));
     let ok = std::process::Command::new("curl")
-        .args(["-fLs", "--connect-timeout", "20", "--retry", "2", "-o"])
+        .args(["-fLs", "--connect-timeout", "20", "--max-time", "600", "--retry", "2", "-o"])
         .arg(&dest)
         .arg(VERIFICATION_MODEL_URL)
         .status()
@@ -2453,6 +2503,25 @@ fn parse_bench_tps(line: &str) -> Option<f64> {
     }
 }
 
+/// Return an actionable refusal when a source build's configured channel
+/// does not target the exact detected architecture. This deliberately does
+/// not gate prebuilt assets: those are selected separately from the release
+/// manifest by their declared architecture.
+fn source_build_target_error(gpu_arch: &str, channel: &str) -> Option<String> {
+    let parsed_channel = RocmChannel::parse_channel(channel);
+    let targets = HipArchs::from_gpu_arch(gpu_arch).gpu_targets_for_channel(parsed_channel.label());
+    let contains_exact_arch = targets.split(';').any(|target| target == gpu_arch);
+    if contains_exact_arch {
+        None
+    } else {
+        let targets_display = if targets.is_empty() { "<none>" } else { &targets };
+        Some(format!(
+            "Cannot source-build llama.cpp for GPU target {gpu_arch} with ROCm channel '{channel}' (effective channel '{}'): its CMake GPU_TARGETS are {targets_display}, which do not include the exact selected target. Choose a channel whose source-build target list includes {gpu_arch}, or use a verified matching prebuilt asset.",
+            parsed_channel.label()
+        ))
+    }
+}
+
 // ===========================================================================
 // Tests
 // ===========================================================================
@@ -2494,12 +2563,80 @@ mod tests {
     }
 
     #[test]
+    fn source_build_target_gate_requires_exact_channel_target() {
+        for (arch, channel) in [("gfx1200", "stable"), ("gfx1100", "legacy"), ("gfx1200", "legacy")] {
+            let error = source_build_target_error(arch, channel).unwrap();
+            assert!(error.contains(arch), "{error}");
+            assert!(error.contains(channel), "{error}");
+            assert!(error.contains("GPU_TARGETS"), "{error}");
+            assert!(error.contains("verified matching prebuilt"), "{error}");
+        }
+
+        for (arch, channel) in [
+            ("gfx1030", "legacy"),
+            ("gfx1100", "stable"),
+            ("gfx1101", "stable"),
+            ("gfx1200", "latest"),
+        ] {
+            assert_eq!(source_build_target_error(arch, channel), None);
+        }
+    }
+
+    #[test]
+    fn exact_manifest_prebuilt_remains_available_when_source_channel_lacks_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let installer = LlamaCppInstaller::new(LlamaCppConfig {
+            gpu_arch: "gfx1200".into(),
+            channel: "stable".into(),
+            ..Default::default()
+        });
+        let manifest = ReleaseManifest {
+            version: "v1.2.3".into(),
+            archs: ReleaseArchs {
+                gfx1030: ReleaseAsset { url: "https://example.invalid/gfx1030".into(), sha256: "a".into() },
+                gfx1100: ReleaseAsset { url: "https://example.invalid/gfx1100".into(), sha256: "b".into() },
+                gfx1200: ReleaseAsset { url: "https://example.invalid/gfx1200".into(), sha256: "c".into() },
+            },
+        };
+
+        assert!(source_build_target_error("gfx1200", "stable").is_some());
+        assert!(matches!(
+            installer.resolve_install_strategy(tmp.path().to_str().unwrap(), Some(&manifest)),
+            InstallStrategy::Prebuilt(PrebuiltInstallPlan { arch, url, .. })
+                if arch == "gfx1200" && url == "https://example.invalid/gfx1200"
+        ));
+    }
+
+    #[test]
+    fn refused_source_build_does_not_touch_existing_generation_or_start_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_str().unwrap();
+        let inst = LlamaCppInstaller::new(LlamaCppConfig {
+            gpu_arch: "gfx1200".into(),
+            channel: "stable".into(),
+            build_dir: Some(tmp.path().join("must-not-exist").to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        let active_generation = inst.config.install_prefix_path(home).join("active");
+        fs::create_dir_all(&active_generation).unwrap();
+        fs::write(active_generation.join("sentinel"), b"keep active generation").unwrap();
+
+        let error = inst.run_source_install(home).unwrap_err();
+        assert!(error.contains("gfx1200"));
+        assert!(error.contains("stable"));
+        assert_eq!(fs::read(active_generation.join("sentinel")).unwrap(), b"keep active generation");
+        assert!(!tmp.path().join("must-not-exist").exists());
+    }
+
+    #[test]
     fn test_hip_archs_from_gpu_arch() {
         assert_eq!(HipArchs::from_gpu_arch("gfx1030"), HipArchs::Gfx1030);
         assert_eq!(HipArchs::from_gpu_arch("gfx1100"), HipArchs::Gfx1100);
         assert_eq!(HipArchs::from_gpu_arch("gfx1101"), HipArchs::Gfx1100);
         assert_eq!(HipArchs::from_gpu_arch("gfx1200"), HipArchs::Gfx1200);
-        assert_eq!(HipArchs::from_gpu_arch("gfx1201"), HipArchs::Gfx1200);
+        assert_eq!(HipArchs::from_gpu_arch("gfx1201"), HipArchs::Default);
+        assert_eq!(HipArchs::from_gpu_arch("gfx1102"), HipArchs::Default);
+        assert_eq!(HipArchs::from_gpu_arch("gfx1031"), HipArchs::Default);
         assert_eq!(HipArchs::from_gpu_arch("gfx000"), HipArchs::Default);
         assert_eq!(HipArchs::from_gpu_arch("unknown"), HipArchs::Default);
     }
@@ -2521,7 +2658,7 @@ mod tests {
         );
         assert_eq!(
             HipArchs::Default.gpu_targets_for_channel("legacy"),
-            "gfx1030"
+            ""
         );
     }
 
@@ -2542,7 +2679,7 @@ mod tests {
         );
         assert_eq!(
             HipArchs::Default.gpu_targets_for_channel("stable"),
-            "gfx1030"
+            ""
         );
     }
 
@@ -2686,8 +2823,23 @@ mod tests {
         let installer = LlamaCppInstaller::new(config);
         let flags = installer.cmake_flags();
 
-        // Unknown GPU should degrade to conservative gfx1030
-        assert!(flags.contains(&"-DGPU_TARGETS=gfx1030".to_string()));
+        // Unknown hardware must not compile for a different GPU target.
+        assert!(flags.contains(&"-DGPU_TARGETS=".to_string()));
+        assert_eq!(installer.expected_gpu_targets(), "");
+    }
+
+    #[test]
+    fn unsupported_source_architecture_fails_before_network_or_build_commands() {
+        let installer = LlamaCppInstaller::new(LlamaCppConfig {
+            gpu_arch: "gfx90a".into(),
+            ..Default::default()
+        });
+        let commands = installer.build_commands("/tmp/test-home");
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].program, "sh");
+        assert!(commands[0].args[1].contains("Cannot source-build llama.cpp for GPU target gfx90a"));
+        assert!(commands[0].args[1].contains("do not include the exact selected target"));
+        assert!(!commands[0].args[1].contains("git clone"));
     }
 
     #[test]
@@ -3093,6 +3245,7 @@ mod tests {
 
     #[test]
     fn test_post_install_verification_cli_only() {
+        let _env = crate::test_support::lock_env();
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join(".mlstack/components/llama-cpp/bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
@@ -3189,6 +3342,48 @@ mod tests {
         assert!(script.contains("llama-cli) LLAMA_TOOL=llama-cli"));
         assert!(script.contains("llama-bench) LLAMA_TOOL=llama-bench"));
         assert!(script.contains("exec \"$LLAMA_HOME/bin/$LLAMA_TOOL\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launcher_prepends_selected_generation_lib_before_old_library_paths() {
+        let _env = crate::test_support::lock_env();
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let prefix = home.path().join("llama");
+        fs::create_dir_all(prefix.join("bin")).unwrap();
+        fs::create_dir_all(prefix.join("lib")).unwrap();
+        fs::write(home.path().join(".mlstack_env"), "").unwrap();
+        let server = prefix.join("bin/llama-server");
+        fs::write(&server, "#!/bin/sh\nprintf '%s' \"$LD_LIBRARY_PATH\" > \"$PATH_CAPTURE\"\n").unwrap();
+        fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+        let launcher = home.path().join("llama-serve");
+        let inst = LlamaCppInstaller::new(LlamaCppConfig {
+            install_prefix: Some(prefix.to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        fs::write(&launcher, inst.launcher_script()).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        let capture = home.path().join("loader-path");
+        let output = std::process::Command::new(&launcher)
+            .env("HOME", home.path())
+            .env("PATH_CAPTURE", &capture)
+            .env("LD_LIBRARY_PATH", "/old/lib:/new/lib")
+            .output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(fs::read_to_string(capture).unwrap(), format!("{}:/old/lib:/new/lib", prefix.join("lib").display()));
+    }
+
+    #[test]
+    fn cached_verification_model_must_have_gguf_magic() {
+        let home = tempfile::tempdir().unwrap();
+        let models = home.path().join(".mlstack/models");
+        fs::create_dir_all(&models).unwrap();
+        let cached = models.join(VERIFICATION_MODEL_FILENAME);
+        fs::write(&cached, []).unwrap();
+        assert!(find_verification_model(home.path().to_str().unwrap(), "/missing").is_none());
+        fs::write(&cached, b"GGUF\0\0\0\0").unwrap();
+        assert_eq!(find_verification_model(home.path().to_str().unwrap(), "/missing"), Some(cached));
     }
 
     #[cfg(unix)]
@@ -3371,6 +3566,7 @@ printf '%s\n' "${ROCR_VISIBLE_DEVICES-UNSET}" "${HIP_VISIBLE_DEVICES-UNSET}" "${
     #[cfg(unix)]
     #[test]
     fn test_expose_on_path_writes_launcher_and_symlinks() {
+        let _env = crate::test_support::lock_env();
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().to_str().unwrap();
         // Pretend-install the two tools we expose; llama-bench is absent to
@@ -3411,6 +3607,7 @@ printf '%s\n' "${ROCR_VISIBLE_DEVICES-UNSET}" "${HIP_VISIBLE_DEVICES-UNSET}" "${
     #[cfg(unix)]
     #[test]
     fn expose_on_path_refuses_unrelated_entries_without_clobbering() {
+        let _env = crate::test_support::lock_env();
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().to_str().unwrap();
         let installed_bin = resolve_install_bin_dir(home);
@@ -3466,6 +3663,7 @@ printf '%s\n' "${ROCR_VISIBLE_DEVICES-UNSET}" "${HIP_VISIBLE_DEVICES-UNSET}" "${
     #[cfg(unix)]
     #[test]
     fn custom_install_prefix_drives_launcher_and_symlinks() {
+        let _env = crate::test_support::lock_env();
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().to_str().unwrap();
         for prefix in [
@@ -3529,6 +3727,7 @@ printf '%s\n' "${ROCR_VISIBLE_DEVICES-UNSET}" "${HIP_VISIBLE_DEVICES-UNSET}" "${
     #[cfg(unix)]
     #[test]
     fn verified_generation_migrates_legacy_then_switches_one_pointer() {
+        let _env = crate::test_support::lock_env();
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().to_str().unwrap();
         let inst = LlamaCppInstaller::with_defaults();
@@ -3661,6 +3860,7 @@ printf '%s\n' "${ROCR_VISIBLE_DEVICES-UNSET}" "${HIP_VISIBLE_DEVICES-UNSET}" "${
     #[cfg(unix)]
     #[test]
     fn unrelated_late_path_collision_does_not_publish_candidate() {
+        let _env = crate::test_support::lock_env();
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().to_str().unwrap();
         let inst = LlamaCppInstaller::with_defaults();
@@ -3722,7 +3922,28 @@ printf '%s\n' "${ROCR_VISIBLE_DEVICES-UNSET}" "${HIP_VISIBLE_DEVICES-UNSET}" "${
 
     #[cfg(unix)]
     #[test]
+    fn rollback_does_not_overwrite_path_replaced_after_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path();
+        let old = bin.join("old-target");
+        let new = bin.join("candidate-target");
+        let foreign = bin.join("foreign-target");
+        let public = bin.join("llama-server");
+        std::os::unix::fs::symlink(&old, &public).unwrap();
+        let mut changes = PathPublication::new(bin).unwrap();
+        changes.stage_symlink(public.clone(), &new, Some(&old)).unwrap();
+        changes.publish().unwrap();
+        fs::remove_file(&public).unwrap();
+        std::os::unix::fs::symlink(&foreign, &public).unwrap();
+        let err = changes.rollback().unwrap_err();
+        assert!(err.contains("changed after publication"), "{err}");
+        assert_eq!(fs::read_link(public).unwrap(), foreign);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn test_expose_on_path_repoints_stale_symlink() {
+        let _env = crate::test_support::lock_env();
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().to_str().unwrap();
         let installed_bin = resolve_install_bin_dir(home);

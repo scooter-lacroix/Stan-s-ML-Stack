@@ -4,9 +4,9 @@ All notable changes to Stan's ML Stack will be documented in this file.
 
 ## [Unreleased]
 
-### 0.13.28 candidate
+### 0.13.79 candidate
 
-Starting from `v0.4.1`, count 9 distinct feature increments to the minor component and 28 distinct fixes from patch zero. Review retries, tests and refactors are not separate increments. This draft does not attest to hardware or upstream verification.
+Starting from `v0.4.1`, count 9 distinct feature increments to the minor component and 79 distinct fixes from patch zero. Review retries, tests and refactors are not separate increments. A build-only Windows workflow is release validation, not a shipped feature. This draft does not attest to hardware or upstream verification.
 
 **Features:** Bonsai 2.5 RDNA3 quantized inference; Split-KV device placement; opt-in LoopCD for supported looped models; managed FreeToken serving; FreeToken SSD expert tier; FreeToken multi-GPU serving; managed ComfyUI/FastVideo integration; managed launchers on PATH; MIGraphX diagnostics and offline ONNX pre-optimization.
 
@@ -42,6 +42,60 @@ Starting from `v0.4.1`, count 9 distinct feature increments to the minor compone
 - refresh the RCCL receipt on re-source.
 - isolate optional cache-directory failure.
 
+
+Follow-up release fixes (the same behavior across several call sites is counted once):
+
+- Resolve the active user-space or native ROCm SDK consistently across setup, builds, and status.
+- Route legacy Ubuntu correctly and refuse unimplemented Debian/Fedora legacy repository paths before mutation.
+- Configure signed TheRock RPM repositories without a DNF4-only command.
+- Use stdin password mode for the actual sudo dispatch path.
+- Keep OS-Python safety bypass flags out of persistent shells.
+- Stop synthesizing unsupported HSA overrides or a missing GPU architecture.
+- Recognize verified AMD PCI processing accelerators.
+- Preserve PCI domains when reading UUID and VRAM.
+- Refuse to assign a ROCr ordinal when unmatched GPU identities are ambiguous.
+- Count whole typed ROCr agents rather than matching incidental name lines.
+- Use HIP/CUDA alias precedence for FastVideo, RCCL, benchmarks, and managed launchers.
+- Map benchmark selections through the full physical ROCr inventory, never compacted card indices.
+- Normalize real SMI UUIDs and request PCI identities for telemetry.
+- Bound FastVideo verification per device, without cutting multi-device verification at the first budget.
+- Build llama.cpp for the exact supported HIP target or fail explicitly.
+- Prefer the selected llama.cpp generation's libraries and preserve publication/rollback ownership.
+- Use a writable installation lock on llama.cpp network filesystems.
+- Bound llama.cpp verification-model downloads and reject empty or invalid cached files.
+- Recognize vLLM's underscore tensor-parallel option without consuming arguments.
+- Check both base and active-extra package markers in vLLM's dependency closure.
+- Verify Python packages only in the selected named environment or declared component runtime.
+- Scope sealed receipts to their host or selected environment.
+- Constrain uninstall to the owned runtime, without using system Python or losing sibling receipts.
+- Retain ownership receipts for failed uninstall retries and avoid unsafe purge after partial removal.
+- Track and remove owned superseded FreeToken generations without deleting unowned directories.
+- Require a single consistent receipt and executable FreeToken launcher/entrypoint for readiness.
+- Bound FreeToken version lookup and use the same isolated interpreter context as readiness.
+- Keep the selected ROCm SDK and verified architecture in FreeToken builds.
+- Complete Diffusers runtime dependencies without replacing preinstalled distributions; fail on a real conflict.
+- Ship an embedded ONNX smoke graph instead of pip-installing model authoring packages during verification.
+- Pass the exact detected architecture and SDK to ONNX source builds.
+- Require concrete non-batch dimensions in the MIGraphX diagnostic.
+- Avoid numeric overflow while keeping shape-valued diagnostic fixtures nonnegative.
+- Make the optional no-libc build's privilege probes and process deadlines work on Unix.
+- Parse tab-separated inline requirement comments without stripping URL fragments.
+- Report unsupported or occupied FastVideo custom-node links without claiming an update.
+- Stage and test same-version ROCm repairs before atomically switching the active runtime.
+- Verify the precise AMD primary key in private staging before changing apt or RPM trust.
+- Install only missing AITER and Triton prerequisites; never replace existing dependencies.
+- Preserve unrelated ONNX Runtime providers and preflight the exact selected distribution.
+- Preserve operator GPU masks through actual install and verification dispatch.
+- Publish named vLLM launchers only in the selected environment.
+- Use documented, SDK-matched AMD PyTorch wheel sets rather than a guessed index.
+- Remove only SDK generations with verified ownership and retain receipts on failure.
+- Verify the explicit managed Python and user home before any install or shell writes.
+- Seed exact managed pins before Torch resolves and permit only the necessary vendor selector source distribution.
+- Keep working packages until a source replacement is built; protect exact Torch/Triton compatibility.
+- Refuse to create private managed SDKs and environments through cross-user sudo.
+- Seed only pip from older bundled wheels so bootstrap cannot conflict with managed build pins.
+- Verify AITER with the actual supported AMD RMSNorm operation, not a nonexistent import.
+- Omit shared-shell configuration tasks from named-environment installs instead of reporting a false failure.
 </details>
 
 ### PR #48 review hardening
