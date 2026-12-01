@@ -44,9 +44,7 @@ For a detailed guide to help you get started from the ground up, head over to [B
 >
 > Rusty Llama is our optimized llama.cpp runtime featuring TurboQuant compression, RDNA3 WMMA flash attention, pre-built binary distribution for AMD GPUs, and Rusty Stack-enforced CUDA isolation. Benchmarked on real hardware — see [docs/BENCHMARK_RESULTS.md](docs/BENCHMARK_RESULTS.md) for full results.
 
-The current public Linux HIP prebuilt contains code objects for `gfx1100` and `gfx1101` only. Other architectures require a separately verified compatible build; this archive does not establish support for them. Rusty Llama installation is only supported through Rusty Stack. The installer explicitly configures `GGML_HIP=ON`, `GGML_CUDA=OFF`, `GGML_VULKAN=OFF`, and `GGML_METAL=OFF`, validates `CMakeCache.txt`, warns when NVIDIA toolkits are present, and rejects binaries that do not show ROCm/HIP linkage.
-
-The prebuilt requires compatible ROCm runtime libraries and a Linux userspace with `GLIBC_2.34` and `GLIBCXX_3.4.30`. Stock Ubuntu 20.04 and RHEL/CentOS 8 do not meet its glibc requirement. See the [prebuilt compatibility note](docs/user-manual/installation/requirements.md#rusty-llama-public-linux-hip-prebuilt) for the library names and source fallback.
+Rusty Llama installation is only supported through Rusty Stack. The installer explicitly configures `GGML_HIP=ON`, `GGML_CUDA=OFF`, `GGML_VULKAN=OFF`, and `GGML_METAL=OFF`, validates `CMakeCache.txt`, warns when NVIDIA toolkits are present, and rejects binaries that do not show ROCm/HIP linkage.
 
 Docs: https://github.com/scooter-lacroix/rusty-llama-docs
 Install Rusty Stack first with `cargo install rusty-stack --locked`, then install Rusty Llama with `rusty update llama-cpp`.

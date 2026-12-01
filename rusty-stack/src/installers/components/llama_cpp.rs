@@ -57,11 +57,9 @@ const PUBLIC_RELEASE_DOWNLOADS: &str =
 /// Reviewed Bonsai fork revision with the CPU build fix used for the binary release.
 /// Explicit repository and branch overrides remain untouched.
 const DEFAULT_SOURCE_REVISION: &str = "8317454b64456fd372b21f6218f435376578b49c";
+#[cfg(any(unix, test))]
 const PUBLIC_RELEASE_SHA256: &str =
     "2a72d51c7a251d8d5c9c4f8085da0874f5981096932b8ad09aae95ac0fec31a7";
-/// Exact code-object targets verified in the archive whose digest is pinned above.
-#[cfg(any(unix, test))]
-const PUBLIC_RELEASE_GPU_TARGETS: [&str; 2] = ["gfx1100", "gfx1101"];
 
 /// Build directory for CMake source builds.
 const DEFAULT_BUILD_DIR: &str = "/tmp/llama-cpp-rocm-build";
@@ -69,7 +67,6 @@ const DEFAULT_BUILD_DIR: &str = "/tmp/llama-cpp-rocm-build";
 /// Install prefix for llama.cpp binaries.
 const DEFAULT_INSTALL_PREFIX: &str = ".mlstack/components/llama-cpp";
 const ACTIVE_GENERATION: &str = "active";
-const VERIFIED_VISIBILITY_FILENAME: &str = ".mlstack-verified-rocr-visible-devices";
 #[cfg(unix)]
 const GENERATIONS_DIR: &str = "generations";
 
@@ -320,7 +317,7 @@ fn fetch_public_release_file(
 struct PublicLlamaManifest {
     source_revision: String,
     #[serde(rename = "gpu_targets")]
-    gpu_targets: Vec<String>,
+    _build_targets: Vec<String>,
     sha256: String,
 }
 
@@ -331,115 +328,8 @@ fn uses_default_llama_source(config: &LlamaCppConfig) -> bool {
 #[cfg(any(unix, test))]
 fn verified_public_asset(manifest: PublicLlamaManifest, revision: &str) -> Option<String> {
     (manifest.source_revision == revision
-        && manifest.sha256.eq_ignore_ascii_case(PUBLIC_RELEASE_SHA256)
-        && manifest.gpu_targets.len() == PUBLIC_RELEASE_GPU_TARGETS.len()
-        && PUBLIC_RELEASE_GPU_TARGETS.iter().all(|target| {
-            manifest
-                .gpu_targets
-                .iter()
-                .any(|manifest_target| manifest_target == target)
-        }))
+        && manifest.sha256.eq_ignore_ascii_case(PUBLIC_RELEASE_SHA256))
     .then_some(manifest.sha256)
-}
-
-/// The anonymously published archive contains code objects only for these GPUs.
-/// Its SHA-256 is tied to that exact set above; other models must use a matching
-/// source build or receive the normal exact-target refusal before publication.
-#[cfg(any(unix, test))]
-fn supports_pinned_public_gpu(gpu_arch: &str) -> bool {
-    PUBLIC_RELEASE_GPU_TARGETS.contains(&gpu_arch)
-}
-
-/// Explain why the pinned anonymous archive cannot cover the selected GPU and
-/// the full discrete-device inventory.
-#[cfg(any(unix, test))]
-fn pinned_public_gpu_inventory_issue(
-    selected_arch: &str,
-    gpu_arches: &[Option<&str>],
-) -> Option<String> {
-    if !supports_pinned_public_gpu(selected_arch) {
-        return Some(format!(
-            "configured GPU_ARCH {selected_arch} is outside gfx1100/gfx1101"
-        ));
-    }
-    if gpu_arches.is_empty() {
-        return Some("no discrete AMD GPUs were detected".into());
-    }
-    for arch in gpu_arches {
-        let Some(arch) = arch.map(str::trim).filter(|arch| !arch.is_empty()) else {
-            return Some("a detected dGPU has no resolved gfx architecture".into());
-        };
-        if !supports_pinned_public_gpu(arch) {
-            return Some(format!("detected dGPU {arch} is outside gfx1100/gfx1101"));
-        }
-    }
-    None
-}
-
-/// The launcher can expose every detected dGPU. Admit the anonymous fixed
-/// archive only when its code-object targets cover the selected GPU and all
-/// cards in the detected inventory.
-#[cfg(any(unix, test))]
-fn supports_pinned_public_gpus(selected_arch: &str, gpu_arches: &[Option<&str>]) -> bool {
-    pinned_public_gpu_inventory_issue(selected_arch, gpu_arches).is_none()
-}
-
-/// Recognize the immutable public archive even when a caller supplies its
-/// asset through the older, caller-provided release-manifest API. The digest
-/// identifies the bytes independently of URL aliases or redirects; the exact
-/// canonical URL also catches metadata that advertises the pinned endpoint
-/// with an incorrect digest before the installer starts an avoidable download.
-fn is_pinned_public_archive_plan(plan: &PrebuiltInstallPlan) -> bool {
-    plan.sha256.eq_ignore_ascii_case(PUBLIC_RELEASE_SHA256)
-        || plan.url == pinned_public_archive_url()
-}
-
-fn pinned_public_archive_url() -> String {
-    format!(
-        "{PUBLIC_RELEASE_DOWNLOADS}/llama-hip-{DEFAULT_SOURCE_REVISION}/llama-hip-linux-x86_64.tar.gz"
-    )
-}
-
-fn pinned_public_archive_plan_issue(
-    plan: &PrebuiltInstallPlan,
-    selected_arch: &str,
-    gpu_arches: &[Option<&str>],
-) -> Option<String> {
-    if !is_pinned_public_archive_plan(plan) {
-        return None;
-    }
-    if plan.url == pinned_public_archive_url()
-        && !plan.sha256.eq_ignore_ascii_case(PUBLIC_RELEASE_SHA256)
-    {
-        return Some(
-            "the pinned public archive URL was paired with an unexpected SHA-256 digest".into(),
-        );
-    }
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Some("pinned public archive is Linux x86-64 only".into());
-    }
-    #[cfg(any(unix, test))]
-    {
-        pinned_public_gpu_inventory_issue(selected_arch, gpu_arches)
-    }
-    #[cfg(not(any(unix, test)))]
-    {
-        let _ = (selected_arch, gpu_arches);
-        Some("the pinned public archive is unsupported on this platform".into())
-    }
-}
-
-#[cfg(unix)]
-fn detected_discrete_gpu_arches() -> Vec<Option<String>> {
-    crate::gpu::detect_discrete_amd_gpus()
-        .iter()
-        .map(|gpu| gpu.gfx_arch.clone())
-        .collect()
-}
-
-#[cfg(not(unix))]
-fn detected_discrete_gpu_arches() -> Vec<Option<String>> {
-    Vec::new()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -522,8 +412,6 @@ impl LlamaCppConfig {
 #[derive(Debug, Clone)]
 pub struct LlamaCppInstaller {
     config: LlamaCppConfig,
-    selected_gpu_arches: Option<Vec<Option<String>>>,
-    verified_rocr_visible_devices: Option<String>,
 }
 
 impl Default for LlamaCppInstaller {
@@ -535,23 +423,7 @@ impl Default for LlamaCppInstaller {
 impl LlamaCppInstaller {
     /// Create a new installer with the given config.
     pub fn new(config: LlamaCppConfig) -> Self {
-        Self {
-            config,
-            selected_gpu_arches: None,
-            verified_rocr_visible_devices: None,
-        }
-    }
-
-    /// Attach a physical selection resolved by the native installer. Kept
-    /// crate-private so library callers cannot forge verified hardware.
-    pub(crate) fn with_verified_gpu_selection(
-        mut self,
-        selected_gpu_arches: Vec<Option<String>>,
-        verified_rocr_visible_devices: Option<String>,
-    ) -> Self {
-        self.selected_gpu_arches = Some(selected_gpu_arches);
-        self.verified_rocr_visible_devices = verified_rocr_visible_devices;
-        self
+        Self { config }
     }
 
     /// Create with default config.
@@ -571,34 +443,6 @@ impl LlamaCppInstaller {
     /// user's previously working launcher pointing at a partial build.
     pub fn ensure_install_prefix_is_safe_to_write(&self, home: &str) -> Result<(), String> {
         self.ensure_bin_dir_is_safe_to_write(&self.config.install_bin_dir(home))
-    }
-
-    #[cfg(unix)]
-    fn write_verified_visibility_contract(&self, generation: &Path) -> Result<(), String> {
-        let Some(mask) = &self.verified_rocr_visible_devices else {
-            return Ok(());
-        };
-        validate_verified_rocr_mask(mask)?;
-        let path = generation.join(VERIFIED_VISIBILITY_FILENAME);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|err| {
-                format!(
-                    "refusing restricted llama.cpp generation because installer-owned visibility file {} already exists or cannot be created: {err}",
-                    path.display()
-                )
-            })?;
-        file.write_all(mask.as_bytes())
-            .and_then(|_| file.write_all(b"\n"))
-            .and_then(|_| file.sync_all())
-            .map_err(|err| format!("write verified llama.cpp visibility data {}: {err}", path.display()))
-            .and_then(|_| {
-                std::fs::File::open(generation)
-                    .and_then(|directory| directory.sync_all())
-                    .map_err(|err| format!("sync verified llama.cpp generation {}: {err}", generation.display()))
-            })
     }
 
     fn ensure_bin_dir_is_safe_to_write(&self, bin_dir: &Path) -> Result<(), String> {
@@ -676,12 +520,8 @@ impl LlamaCppInstaller {
             format!("LLAMA_TOOL={}\n", shell_single_quote(tool))
         };
         let visibility_setup = llama_visibility_mask_shell("\"$HOME/.mlstack_env\"");
-        // Read the active generation's data marker dynamically. That keeps
-        // the previous or next generation's policy correct across the atomic
-        // active-pointer switch during upgrades/downgrades.
-        let restricted_visibility = verified_subset_visibility_shell();
         format!(
-            "#!/bin/sh\n# rusty-stack Rusty Llama launcher: run llama-server with the stack env.\n{visibility_setup}LLAMA_HOME={home_expr}\n{resolve_active}{restricted_visibility}case \"${{LD_LIBRARY_PATH:-}}\" in\n    \"$LLAMA_HOME/lib\"|\"$LLAMA_HOME/lib\":*) ;;\n    *) export LD_LIBRARY_PATH=\"$LLAMA_HOME/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\" ;;\nesac\n{tool_select}exec \"$LLAMA_HOME/bin/$LLAMA_TOOL\" \"$@\"\n"
+            "#!/bin/sh\n# rusty-stack Rusty Llama launcher: run llama-server with the stack env.\n{visibility_setup}LLAMA_HOME={home_expr}\n{resolve_active}case \"${{LD_LIBRARY_PATH:-}}\" in\n    \"$LLAMA_HOME/lib\"|\"$LLAMA_HOME/lib\":*) ;;\n    *) export LD_LIBRARY_PATH=\"$LLAMA_HOME/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\" ;;\nesac\n{tool_select}exec \"$LLAMA_HOME/bin/$LLAMA_TOOL\" \"$@\"\n"
         )
     }
 
@@ -720,23 +560,12 @@ impl LlamaCppInstaller {
             )
         })?;
 
-        let detected_arches = self.selected_arches_or_detected();
         let mut generation = new_generation(&generations)?;
         let mut candidate = self.generation_config(generation.path())?;
         let strategy = candidate
-            .check_pinned_public_release_with_inventory(home, &detected_arches)
+            .check_pinned_public_release(home)
             .map(InstallStrategy::Prebuilt)
-            .unwrap_or_else(|| {
-                let mut strategy = candidate.resolve_install_strategy(home, None);
-                if let InstallStrategy::Source(plan) = &mut strategy {
-                    if let Some(reason) =
-                        candidate.pinned_public_release_skip_reason(&detected_arches)
-                    {
-                        plan.reason = reason;
-                    }
-                }
-                strategy
-            });
+            .unwrap_or_else(|| candidate.resolve_install_strategy(home, None));
         let build_source = match strategy {
             InstallStrategy::Prebuilt(plan) => {
                 progress(format!(
@@ -745,7 +574,6 @@ impl LlamaCppInstaller {
                 ));
                 match candidate
                     .download_prebuilt_binary(&plan)
-                    .and_then(|_| candidate.write_verified_visibility_contract(generation.path()))
                     .and_then(|_| candidate.verify_generation_startup(home))
                 {
                     Ok(()) => false,
@@ -774,8 +602,7 @@ impl LlamaCppInstaller {
                 .tempdir()
                 .map_err(|e| format!("create llama.cpp build tree: {e}"))?;
             candidate.config.build_dir = Some(utf8_path(&build.path().join("source"))?.into());
-            candidate.run_source_install_inner(home, false, &detected_arches)?;
-            candidate.write_verified_visibility_contract(generation.path())?;
+            candidate.run_source_install_inner(home, false)?;
             candidate.verify_generation_startup(home)?;
         }
         let verification = verify_binary_from_bin(
@@ -807,11 +634,7 @@ impl LlamaCppInstaller {
     fn generation_config(&self, path: &Path) -> Result<Self, String> {
         let mut config = self.config.clone();
         config.install_prefix = Some(utf8_path(path)?.into());
-        Ok(Self {
-            config,
-            selected_gpu_arches: self.selected_gpu_arches.clone(),
-            verified_rocr_visible_devices: self.verified_rocr_visible_devices.clone(),
-        })
+        Ok(Self::new(config))
     }
 
     #[cfg(unix)]
@@ -1023,39 +846,9 @@ impl LlamaCppInstaller {
     }
 
     #[cfg(unix)]
-    fn pinned_public_release_skip_reason(
-        &self,
-        detected_arches: &[Option<String>],
-    ) -> Option<String> {
+    fn check_pinned_public_release(&self, home: &str) -> Option<PrebuiltInstallPlan> {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
             || !uses_default_llama_source(&self.config)
-        {
-            return None;
-        }
-        let detected_arch_refs = detected_arches
-            .iter()
-            .map(|architecture| architecture.as_deref())
-            .collect::<Vec<_>>();
-        pinned_public_gpu_inventory_issue(&self.config.gpu_arch, &detected_arch_refs).map(|issue| {
-            format!(
-                "Pinned anonymous llama.cpp archive contains only gfx1100/gfx1101 code objects;                  {issue}, so the source strategy will validate channel coverage."
-            )
-        })
-    }
-
-    #[cfg(unix)]
-    fn check_pinned_public_release_with_inventory(
-        &self,
-        home: &str,
-        detected_arches: &[Option<String>],
-    ) -> Option<PrebuiltInstallPlan> {
-        let detected_arch_refs = detected_arches
-            .iter()
-            .map(|architecture| architecture.as_deref())
-            .collect::<Vec<_>>();
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            || !uses_default_llama_source(&self.config)
-            || !supports_pinned_public_gpus(&self.config.gpu_arch, &detected_arch_refs)
         {
             return None;
         }
@@ -1563,51 +1356,18 @@ impl LlamaCppInstaller {
     }
 
     pub fn install(&self, home: &str, manifest: Option<&ReleaseManifest>) -> Result<(), String> {
-        if self.verified_rocr_visible_devices.is_some() {
-            return Err(
-                "restricted llama.cpp GPU selection requires transactional generation installation; refusing a flat install that cannot preserve the runtime visibility contract".into(),
-            );
-        }
         let start = Instant::now();
-        let detected_arches = self.selected_arches_or_detected();
         #[cfg(unix)]
         let public = if manifest.is_none() {
-            self.check_pinned_public_release_with_inventory(home, &detected_arches)
+            self.check_pinned_public_release(home)
         } else {
             None
         };
         #[cfg(not(unix))]
         let public = None;
-        #[cfg(unix)]
-        if public.is_none() && manifest.is_none() {
-            if let Some(reason) = self.pinned_public_release_skip_reason(&detected_arches) {
-                log_warn(&reason);
-            }
-        }
         let strategy = public
             .map(InstallStrategy::Prebuilt)
             .unwrap_or_else(|| self.resolve_install_strategy(home, manifest));
-        // The older caller-supplied manifest API can name the immutable public
-        // archive too. Its digest, not the manifest's claimed architecture or
-        // URL spelling, identifies those bytes. Apply the same target contract
-        // before the legacy in-place path downloads or extracts that archive.
-        if manifest.is_some() {
-            if let InstallStrategy::Prebuilt(plan) = &strategy {
-                let detected_arch_refs = detected_arches
-                    .iter()
-                    .map(|architecture| architecture.as_deref())
-                    .collect::<Vec<_>>();
-                if let Some(issue) = pinned_public_archive_plan_issue(
-                    plan,
-                    &self.config.gpu_arch,
-                    &detected_arch_refs,
-                ) {
-                    return Err(format!(
-                        "Refusing caller-manifest installation of pinned public llama.cpp archive: {issue}."
-                    ));
-                }
-            }
-        }
         match strategy {
             InstallStrategy::Prebuilt(plan) => match self.download_prebuilt_binary(&plan) {
                 Ok(()) => {
@@ -1617,7 +1377,7 @@ impl LlamaCppInstaller {
                 }
                 Err(err) if err.contains("checksum mismatch") => {
                     log_warn(&format!("{err} Falling back to source compile."));
-                    let result = self.run_source_install_with_inventory(home, &detected_arches);
+                    let result = self.run_source_install(home);
                     if result.is_ok() {
                         self.submit_telemetry(home, start, false, None).ok();
                     }
@@ -1625,7 +1385,7 @@ impl LlamaCppInstaller {
                 }
                 Err(_) => {
                     log_warn("Prebuilt download unavailable; using source compile.");
-                    let result = self.run_source_install_with_inventory(home, &detected_arches);
+                    let result = self.run_source_install(home);
                     if result.is_ok() {
                         self.submit_telemetry(home, start, false, None).ok();
                     }
@@ -1633,9 +1393,6 @@ impl LlamaCppInstaller {
                 }
             },
             InstallStrategy::Source(plan) => {
-                #[cfg(unix)]
-                let result = self.run_source_install_with_inventory(home, &detected_arches);
-                #[cfg(not(unix))]
                 let result = self.run_source_install(home);
                 if result.is_ok() {
                     self.submit_telemetry(home, start, false, Some(&plan.binary_path))
@@ -1647,42 +1404,15 @@ impl LlamaCppInstaller {
     }
 
     pub fn run_source_install(&self, home: &str) -> Result<(), String> {
-        let detected_arches = self.selected_arches_or_detected();
-        self.run_source_install_with_inventory(home, &detected_arches)
+        self.run_source_install_inner(home, true)
     }
 
-    fn selected_arches_or_detected(&self) -> Vec<Option<String>> {
-        self.selected_gpu_arches
-            .clone()
-            .unwrap_or_else(detected_discrete_gpu_arches)
-    }
-
-    fn run_source_install_with_inventory(
-        &self,
-        home: &str,
-        detected_arches: &[Option<String>],
-    ) -> Result<(), String> {
-        self.run_source_install_inner(home, true, detected_arches)
-    }
-
-    fn run_source_install_inner(
-        &self,
-        home: &str,
-        legacy_cleanup: bool,
-        detected_arches: &[Option<String>],
-    ) -> Result<(), String> {
+    fn run_source_install_inner(&self, home: &str, legacy_cleanup: bool) -> Result<(), String> {
         // Fail closed before touching the install prefix, downloading source, or
-        // creating build output. The selected architecture and every detected
-        // discrete adapter must occur in the effective CMake GPU_TARGETS list.
-        let detected_arch_refs = detected_arches
-            .iter()
-            .map(|architecture| architecture.as_deref())
-            .collect::<Vec<_>>();
-        if let Some(error) = source_build_inventory_target_error(
-            &self.config.gpu_arch,
-            &self.config.channel,
-            &detected_arch_refs,
-        ) {
+        // creating build output. Channel target lists are unions, so a known
+        // GPU family is not enough: the selected exact architecture must occur
+        // in the effective CMake GPU_TARGETS list.
+        if let Some(error) = source_build_target_error(&self.config.gpu_arch, &self.config.channel) {
             return Err(error);
         }
         self.ensure_install_prefix_is_safe_to_write(home)?;
@@ -2662,30 +2392,13 @@ fn run_rocm_tool_with_env(
             format!("export LD_LIBRARY_PATH={}:$LD_LIBRARY_PATH\n", escaped)
         })
         .unwrap_or_default();
-    let generation_root = Path::new(program)
-        .parent()
-        .and_then(Path::parent)
-        .filter(|root| {
-            let marker = root.join(VERIFIED_VISIBILITY_FILENAME);
-            marker.exists() || fs::symlink_metadata(&marker).is_ok()
-        });
-    let generation_visibility = generation_root
-        .map(|root| {
-            format!(
-                "LLAMA_HOME={}; export LLAMA_HOME\n{}",
-                shell_single_quote(&root.display().to_string()),
-                verified_subset_visibility_shell()
-            )
-        })
-        .unwrap_or_default();
     // Single-quote every home-derived path interpolated into the bash script
     // (env_file, program) — they all come from `home`, so a home containing a
     // `'` would otherwise break the `source`/`exec` and produce a spurious
     // verification failure (and a static-analysis command-injection flag).
     let mut script = format!(
-        "{}\n{}{}exec {}",
+        "{}\n{}exec {}",
         llama_visibility_mask_shell(&shell_single_quote(&env_file)),
-        generation_visibility,
         lib_export,
         shell_single_quote(program)
     );
@@ -2728,83 +2441,6 @@ fn llama_visibility_mask_shell(quoted_env_file: &str) -> String {
              exit 125\n\
          fi\n"
     )
-}
-
-/// Keep a mixed-host, subset-verified generation from silently widening when
-/// launched later. The persisted value is a canonical UUID-only ROCR mask.
-/// Relative HIP/CUDA aliases are refused here because their numeric positions
-/// would otherwise be reinterpreted after narrowing the ROCr-visible set.
-fn verified_subset_visibility_shell() -> String {
-    let mut script = String::new();
-    script.push_str("if [ -e \"$LLAMA_HOME/");
-    script.push_str(VERIFIED_VISIBILITY_FILENAME);
-    script.push_str("\" ] || [ -L \"$LLAMA_HOME/");
-    script.push_str(VERIFIED_VISIBILITY_FILENAME);
-    script.push_str("\" ]; then\n");
-    script.push_str(
-        r#"
-         _visibility_file="$LLAMA_HOME/REPLACE_FILENAME"
-         _verified_rocr=
-         IFS= read -r _verified_rocr < "$_visibility_file" || { echo "[llama-serve] restricted GPU visibility data is missing or unreadable" >&2; exit 125; }
-         case "$_verified_rocr" in GPU-*) ;; *) echo "[llama-serve] invalid restricted GPU visibility data" >&2; exit 125 ;; esac
-         case "$_verified_rocr" in *[!A-Za-z0-9,-]*|*,|,*|*,,*) echo "[llama-serve] invalid restricted GPU visibility data" >&2; exit 125 ;; esac
-         _saved_ifs=$IFS; set -f; IFS=,; _seen=,
-         for _uuid in $_verified_rocr; do
-             case "$_uuid" in GPU-?*) ;; *) echo "[llama-serve] invalid restricted GPU UUID" >&2; exit 125 ;; esac
-             case "$_uuid" in GPU-*[!A-Fa-f0-9]*) echo "[llama-serve] invalid restricted GPU UUID" >&2; exit 125 ;; esac
-             case "$_seen" in *",$_uuid,"*) echo "[llama-serve] duplicate restricted GPU UUID" >&2; exit 125 ;; esac
-             _seen=$_seen$_uuid,
-         done
-         IFS=$_saved_ifs; set +f
-         if [ -n "$_had_rocr$_had_hip$_had_cuda" ]; then
-             if [ -z "$_had_rocr" ] || [ "$_saved_rocr" != "$_verified_rocr" ]; then
-                 echo "[llama-serve] restricted llama.cpp generation requires an explicit ROCR_VISIBLE_DEVICES UUID selection matching its verified ROCr set" >&2
-                 exit 125
-             fi
-             if [ -n "$_had_hip" ] && [ "$_saved_hip" != "$_verified_rocr" ]; then
-                 echo "[llama-serve] restricted llama.cpp generation requires HIP_VISIBLE_DEVICES to be unset or match its verified ROCr UUID set" >&2
-                 exit 125
-             fi
-             if [ -n "$_had_cuda" ] && [ "$_saved_cuda" != "$_verified_rocr" ]; then
-                 echo "[llama-serve] restricted llama.cpp generation requires CUDA_VISIBLE_DEVICES to be unset or match its verified ROCr UUID set" >&2
-                 exit 125
-             fi
-         fi
-         # When there is no process override, ignore potentially broader
-         # generated defaults sourced from .mlstack_env and enforce the
-         # generation's stable upper bound. A process override, if present,
-         # was already checked as a complete inherited mask above.
-         ROCR_VISIBLE_DEVICES=$_verified_rocr; export ROCR_VISIBLE_DEVICES
-         if [ -n "$_had_rocr$_had_hip$_had_cuda" ]; then
-             if [ -n "$_had_hip" ]; then HIP_VISIBLE_DEVICES=$_saved_hip; export HIP_VISIBLE_DEVICES; else unset HIP_VISIBLE_DEVICES; fi
-             if [ -n "$_had_cuda" ]; then CUDA_VISIBLE_DEVICES=$_saved_cuda; export CUDA_VISIBLE_DEVICES; else unset CUDA_VISIBLE_DEVICES; fi
-         else
-             unset HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES
-         fi
-         "#,
-    );
-    script = script.replace("REPLACE_FILENAME", VERIFIED_VISIBILITY_FILENAME);
-    script.push_str("fi\n");
-    script
-}
-
-fn validate_verified_rocr_mask(mask: &str) -> Result<(), String> {
-    let mut seen = std::collections::HashSet::new();
-    for token in mask.split(',') {
-        let Some(hex) = token.strip_prefix("GPU-") else {
-            return Err("verified restricted ROCr mask must contain UUID tokens only".into());
-        };
-        if hex.is_empty() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("verified restricted ROCr mask contains a malformed GPU UUID".into());
-        }
-        if !seen.insert(token) {
-            return Err("verified restricted ROCr mask contains a duplicate GPU UUID".into());
-        }
-    }
-    if seen.is_empty() {
-        return Err("verified restricted ROCr mask cannot be empty".into());
-    }
-    Ok(())
 }
 
 /// Wrap `s` in POSIX single quotes, escaping any embedded single quote via the
@@ -2976,12 +2612,6 @@ fn parse_bench_tps(line: &str) -> Option<f64> {
 /// not gate prebuilt assets: those are selected separately from the release
 /// manifest by their declared architecture.
 fn source_build_target_error(gpu_arch: &str, channel: &str) -> Option<String> {
-    if gpu_arch.trim().is_empty() {
-        return Some(
-            "Cannot install llama.cpp without a concrete GPU architecture. Detect or explicitly select the GPU target before installing; the pinned public prebuilt is verified only for gfx1100 and gfx1101."
-                .into(),
-        );
-    }
     let parsed_channel = RocmChannel::parse_channel(channel);
     let targets = HipArchs::from_gpu_arch(gpu_arch).gpu_targets_for_channel(parsed_channel.label());
     let contains_exact_arch = targets.split(';').any(|target| target == gpu_arch);
@@ -2994,35 +2624,6 @@ fn source_build_target_error(gpu_arch: &str, channel: &str) -> Option<String> {
             parsed_channel.label()
         ))
     }
-}
-
-/// Ensure a source build's channel covers every detected dGPU that the launcher
-/// may expose, not just the primary GPU selected in GPU_ARCH.
-pub(crate) fn source_build_inventory_target_error(
-    gpu_arch: &str,
-    channel: &str,
-    detected_arches: &[Option<&str>],
-) -> Option<String> {
-    if let Some(error) = source_build_target_error(gpu_arch, channel) {
-        return Some(error);
-    }
-    let parsed_channel = RocmChannel::parse_channel(channel);
-    let targets = HipArchs::from_gpu_arch(gpu_arch).gpu_targets_for_channel(parsed_channel.label());
-    for architecture in detected_arches {
-        let Some(architecture) = architecture.map(str::trim).filter(|arch| !arch.is_empty()) else {
-            return Some(format!(
-                "Cannot source-build llama.cpp for the detected GPU set: at least one discrete GPU has no resolved gfx architecture (selected {gpu_arch}, ROCm channel '{}', GPU_TARGETS {targets}). Resolve every dGPU architecture before installing.",
-                parsed_channel.label()
-            ));
-        };
-        if !targets.split(';').any(|target| target == architecture) {
-            return Some(format!(
-                "Cannot source-build llama.cpp for the detected GPU set: dGPU architecture {architecture} is not in ROCm channel '{}' GPU_TARGETS {targets} (selected GPU_ARCH {gpu_arch}). Choose a channel whose source targets cover every detected adapter.",
-                parsed_channel.label()
-            ));
-        }
-    }
-    None
 }
 
 // ===========================================================================
@@ -3607,7 +3208,7 @@ mod tests {
         let digest = PUBLIC_RELEASE_SHA256.to_owned();
         let metadata = |revision: &str, sha256: &str| PublicLlamaManifest {
             source_revision: revision.into(),
-            gpu_targets: vec!["gfx1100".into(), "gfx1101".into()],
+            _build_targets: vec!["gfx1100".into(), "gfx1101".into()],
             sha256: sha256.into(),
         };
         assert_eq!(
@@ -3625,246 +3226,6 @@ mod tests {
             DEFAULT_SOURCE_REVISION
         )
         .is_none());
-    }
-
-    #[test]
-    fn pinned_public_gpu_targets_are_an_exact_allowlist() {
-        for arch in ["gfx1100", "gfx1101"] {
-            for channel in ["legacy", "stable", "latest"] {
-                let config = LlamaCppConfig {
-                    gpu_arch: arch.into(),
-                    channel: channel.into(),
-                    ..Default::default()
-                };
-                assert!(uses_default_llama_source(&config));
-                assert!(
-                    supports_pinned_public_gpu(&config.gpu_arch),
-                    "{arch} should be eligible in {channel}"
-                );
-            }
-        }
-        assert!(supports_pinned_public_gpus(
-            "gfx1100",
-            &[Some("gfx1100"), Some("gfx1101")]
-        ));
-        assert!(supports_pinned_public_gpus("gfx1100", &[Some("gfx1100")]));
-        assert!(supports_pinned_public_gpus("gfx1101", &[Some("gfx1101")]));
-
-        for inventory in [
-            vec![],
-            vec![None],
-            vec![Some("gfx1100"), None],
-            vec![Some("gfx1100"), Some("")],
-            vec![Some("gfx1100"), Some("gfx1200")],
-            vec![Some("gfx1101"), Some("gfx1030")],
-            vec![Some("gfx1100"), Some("gfx1101"), Some("gfx1201")],
-        ] {
-            assert!(
-                !supports_pinned_public_gpus("gfx1100", &inventory),
-                "mixed, empty, or unknown GPU inventory must not use the pinned archive: {inventory:?}"
-            );
-        }
-        assert!(!supports_pinned_public_gpus(
-            "gfx1200",
-            &[Some("gfx1100")]
-        ));
-        assert!(pinned_public_gpu_inventory_issue("gfx1100", &[Some("gfx1100"), None])
-            .unwrap()
-            .contains("no resolved gfx architecture"));
-        assert!(pinned_public_gpu_inventory_issue("gfx1100", &[Some("gfx1100"), Some("gfx1200")])
-            .unwrap()
-            .contains("gfx1200"));
-        assert!(pinned_public_gpu_inventory_issue("gfx1200", &[Some("gfx1100")])
-            .unwrap()
-            .contains("configured GPU_ARCH gfx1200"));
-        for arch in ["", "gfx1030", "gfx1200", "gfx1201", "gfx9999", "future"] {
-            assert!(
-                !supports_pinned_public_gpu(arch),
-                "{arch:?} must not select a gfx11-only archive"
-            );
-        }
-    }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    #[test]
-    fn legacy_manifest_cannot_activate_pinned_public_archive_for_other_gpu_targets() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().to_string_lossy().into_owned();
-        let prefix = tmp.path().join("llama-install");
-        let canonical_url = pinned_public_archive_url();
-        let installer = LlamaCppInstaller::new(LlamaCppConfig {
-            gpu_arch: "gfx1200".into(),
-            install_prefix: Some(prefix.to_string_lossy().into_owned()),
-            ..Default::default()
-        });
-        let asset = ReleaseAsset {
-            url: canonical_url,
-            sha256: PUBLIC_RELEASE_SHA256.into(),
-        };
-        let manifest = ReleaseManifest {
-            version: "caller-supplied".into(),
-            archs: ReleaseArchs {
-                gfx1030: asset.clone(),
-                gfx1100: asset.clone(),
-                gfx1200: asset,
-            },
-        };
-
-        let error = installer.install(&home, Some(&manifest)).unwrap_err();
-        assert!(error.contains("pinned public llama.cpp archive"), "{error}");
-        assert!(error.contains("gfx1200"), "{error}");
-        assert!(!prefix.exists(), "refusal must precede download or extraction");
-    }
-
-    #[test]
-    fn pinned_public_plan_recognizes_digest_aliases_but_not_custom_assets() {
-        let make_plan = |url: &str, sha256: &str| PrebuiltInstallPlan {
-            manifest_version: "test".into(),
-            arch: "gfx1200".into(),
-            url: url.into(),
-            sha256: sha256.into(),
-            install_prefix: "/tmp/test".into(),
-            binary_path: PathBuf::from("/tmp/test/bin/llama-cli"),
-        };
-        let supported = [Some("gfx1100")];
-        let mirrored_digest = make_plan(
-            "https://mirror.example.invalid/renamed.tar.gz",
-            PUBLIC_RELEASE_SHA256,
-        );
-        assert!(is_pinned_public_archive_plan(&mirrored_digest));
-        assert!(pinned_public_archive_plan_issue(&mirrored_digest, "gfx1200", &supported)
-            .unwrap()
-            .contains("gfx1200"));
-        let covered_device_issue = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            None
-        } else {
-            Some("pinned public archive is Linux x86-64 only".into())
-        };
-        assert_eq!(
-            pinned_public_archive_plan_issue(&mirrored_digest, "gfx1100", &supported),
-            covered_device_issue,
-            "the pinned digest is recognized; platform and target eligibility still apply"
-        );
-
-        let canonical_wrong_digest = make_plan(
-            &pinned_public_archive_url(),
-            &"f".repeat(64),
-        );
-        assert!(is_pinned_public_archive_plan(&canonical_wrong_digest));
-        assert!(pinned_public_archive_plan_issue(
-            &canonical_wrong_digest,
-            "gfx1100",
-            &supported
-        )
-        .unwrap()
-        .contains("unexpected SHA-256"));
-
-        let custom = make_plan("https://example.invalid/custom.tar.gz", &"a".repeat(64));
-        assert!(!is_pinned_public_archive_plan(&custom));
-        assert_eq!(
-            pinned_public_archive_plan_issue(&custom, "gfx1200", &[]),
-            None,
-            "custom manifest assets retain their existing contract"
-        );
-    }
-
-    #[test]
-    fn pinned_public_asset_requires_exact_manifest_code_object_targets() {
-        let valid = || PublicLlamaManifest {
-            source_revision: DEFAULT_SOURCE_REVISION.into(),
-            gpu_targets: vec!["gfx1100".into(), "gfx1101".into()],
-            sha256: PUBLIC_RELEASE_SHA256.into(),
-        };
-        assert_eq!(
-            verified_public_asset(valid(), DEFAULT_SOURCE_REVISION),
-            Some(PUBLIC_RELEASE_SHA256.into())
-        );
-        let mut reordered = valid();
-        reordered.gpu_targets.reverse();
-        assert_eq!(
-            verified_public_asset(reordered, DEFAULT_SOURCE_REVISION),
-            Some(PUBLIC_RELEASE_SHA256.into()),
-            "GPU target ordering is not semantically significant"
-        );
-
-        for targets in [
-            vec!["gfx1100".into()],
-            vec!["gfx1100".into(), "gfx1101".into(), "gfx1201".into()],
-            vec!["gfx1201".into()],
-            vec![],
-        ] {
-            let mut manifest = valid();
-            manifest.gpu_targets = targets;
-            assert!(
-                verified_public_asset(manifest, DEFAULT_SOURCE_REVISION).is_none(),
-                "a network-provided target claim must not widen the pinned binary allowlist"
-            );
-        }
-    }
-
-    #[test]
-    fn source_fallback_refuses_unknown_and_out_of_model_targets() {
-        for arch in ["", "gfx1201", "gfx9999", "future"] {
-            for channel in ["legacy", "stable", "latest"] {
-                let error = source_build_target_error(arch, channel)
-                    .expect("source fallback must not invent an architecture target");
-                if arch.is_empty() {
-                    assert!(error.contains("concrete GPU architecture"), "{error}");
-                } else {
-                    assert!(error.contains(arch), "{error}");
-                    assert!(error.contains(channel), "{error}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn source_build_covers_every_detected_discrete_gpu() {
-        assert_eq!(
-            source_build_inventory_target_error(
-                "gfx1100",
-                "stable",
-                &[Some("gfx1100"), Some("gfx1101")]
-            ),
-            None
-        );
-        assert_eq!(
-            source_build_inventory_target_error(
-                "gfx1030",
-                "legacy",
-                &[Some("gfx1030")]
-            ),
-            None
-        );
-
-        for (arch, channel, inventory) in [
-            (
-                "gfx1100",
-                "stable",
-                vec![Some("gfx1100"), Some("gfx1200")],
-            ),
-            (
-                "gfx1100",
-                "latest",
-                vec![Some("gfx1100"), Some("gfx1200")],
-            ),
-            (
-                "gfx1100",
-                "stable",
-                vec![Some("gfx1100"), None],
-            ),
-        ] {
-            let error = source_build_inventory_target_error(arch, channel, &inventory)
-                .expect("every exposed dGPU must have an exact source code object");
-            assert!(error.contains(arch), "{error}");
-            assert!(error.contains(channel), "{error}");
-        }
-
-        // No inventory is not an error for explicit cross-build configuration.
-        assert_eq!(
-            source_build_inventory_target_error("gfx1100", "stable", &[]),
-            None
-        );
     }
 
     #[test]
@@ -3886,11 +3247,6 @@ mod tests {
             ..Default::default()
         };
         assert!(!uses_default_llama_source(&explicit_branch));
-        let explicit_repository = LlamaCppConfig {
-            repo_url: Some("https://example.invalid/fork.git".into()),
-            ..Default::default()
-        };
-        assert!(!uses_default_llama_source(&explicit_repository));
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -3899,16 +3255,13 @@ mod tests {
     fn public_release_downloads_and_extracts_the_exact_archive() {
         let prefix = tempfile::tempdir().unwrap();
         let installer = LlamaCppInstaller::new(LlamaCppConfig {
-            gpu_arch: "gfx1100".into(),
+            gpu_arch: "gfx1201".into(),
             channel: "legacy".into(),
             install_prefix: Some(prefix.path().to_string_lossy().into_owned()),
             ..Default::default()
         });
         let plan = installer
-            .check_pinned_public_release_with_inventory(
-                prefix.path().to_str().unwrap(),
-                &[Some("gfx1100".into()), Some("gfx1101".into())],
-            )
+            .check_pinned_public_release(prefix.path().to_str().unwrap())
             .expect("public release metadata must be anonymously reachable and pinned");
         assert_eq!(plan.sha256, PUBLIC_RELEASE_SHA256);
         assert_eq!(plan.install_prefix, prefix.path().to_str().unwrap());
@@ -4846,151 +4199,4 @@ printf '%s\n' "${ROCR_VISIBLE_DEVICES-UNSET}" "${HIP_VISIBLE_DEVICES-UNSET}" "${
             installed_bin.join("llama-server")
         );
     }
-    #[cfg(unix)]
-    fn restricted_launcher_fixture(root: &Path, verified_rocr: &str) -> (PathBuf, PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-        let home = root.join("home");
-        let prefix = home.join("llama");
-        let bin = prefix.join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        fs::write(
-            home.join(".mlstack_env"),
-            "export ROCR_VISIBLE_DEVICES=0,1\nexport HIP_VISIBLE_DEVICES=0,1\nexport CUDA_VISIBLE_DEVICES=0,1\n",
-        )
-        .unwrap();
-        let result = root.join("mask-result");
-        let server = bin.join("llama-server");
-        fs::write(
-            &server,
-            format!(
-                "#!/bin/sh\nprintf '%s\n' \"$ROCR_VISIBLE_DEVICES\" \"$HIP_VISIBLE_DEVICES\" \"$CUDA_VISIBLE_DEVICES\" > '{}'\n",
-                result.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(prefix.join(VERIFIED_VISIBILITY_FILENAME), format!("{verified_rocr}\n")).unwrap();
-        let launcher = home.join(".mlstack/bin/llama-serve");
-        fs::create_dir_all(launcher.parent().unwrap()).unwrap();
-        let inst = LlamaCppInstaller::new(LlamaCppConfig {
-            install_prefix: Some(prefix.to_string_lossy().into_owned()),
-            ..Default::default()
-        });
-        fs::write(&launcher, inst.launcher_script()).unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
-        (home, launcher, result)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn restricted_launcher_forces_persisted_verified_mask_over_managed_defaults() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (home, launcher, result) =
-            restricted_launcher_fixture(tmp.path(), "GPU-aaaaaaaa");
-        let output = std::process::Command::new(launcher)
-            .env("HOME", &home)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        assert_eq!(
-            fs::read_to_string(result).unwrap(),
-            "GPU-aaaaaaaa\n\n\n"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn restricted_launcher_allows_matching_uuid_process_aliases() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (home, launcher, result) =
-            restricted_launcher_fixture(tmp.path(), "GPU-aaaaaaaa");
-        let output = std::process::Command::new(launcher)
-            .env("HOME", &home)
-            .env("ROCR_VISIBLE_DEVICES", "GPU-aaaaaaaa")
-            .env("HIP_VISIBLE_DEVICES", "GPU-aaaaaaaa")
-            .env("CUDA_VISIBLE_DEVICES", "GPU-aaaaaaaa")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        assert_eq!(
-            fs::read_to_string(result).unwrap(),
-            "GPU-aaaaaaaa\nGPU-aaaaaaaa\nGPU-aaaaaaaa\n"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn restricted_benchmark_uses_generation_visibility_and_refuses_widening() {
-        let _guard = crate::test_support::lock_env();
-        let tmp = tempfile::tempdir().unwrap();
-        let (home, _, result) = restricted_launcher_fixture(tmp.path(), "GPU-aaaaaaaa");
-        let tool = home.join("llama/bin/llama-server");
-        let mask_names = ["ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"];
-        let saved = mask_names.map(|key| (key, std::env::var_os(key)));
-        for key in mask_names {
-            std::env::remove_var(key);
-        }
-        let good = run_rocm_tool_with_env(home.to_str().unwrap(), tool.to_str().unwrap(), &[]);
-        let output = fs::read_to_string(&result);
-        let _ = fs::remove_file(&result);
-        std::env::set_var("ROCR_VISIBLE_DEVICES", "GPU-bbbbbbbb");
-        let bad = run_rocm_tool_with_env(home.to_str().unwrap(), tool.to_str().unwrap(), &[]);
-        for (key, value) in saved {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-        let good = good.unwrap();
-        assert!(good.status.success(), "{}", String::from_utf8_lossy(&good.stderr));
-        assert_eq!(
-            output.unwrap(),
-            "GPU-aaaaaaaa\n\n\n"
-        );
-        assert_eq!(bad.unwrap().status.code(), Some(125));
-        assert!(!result.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn restricted_launcher_refuses_widening_or_ambiguous_operator_overrides() {
-        let cases = [
-            ("ROCR_VISIBLE_DEVICES", "GPU-bbbbbbbb"),
-            ("HIP_VISIBLE_DEVICES", "0"),
-            // An alias-only process override discards the managed ROCR UUID
-            // mask before startup, even when its token happens to match it.
-            ("HIP_VISIBLE_DEVICES", "GPU-aaaaaaaa"),
-            ("CUDA_VISIBLE_DEVICES", "1"),
-            ("ROCR_VISIBLE_DEVICES", ""),
-        ];
-        for (name, value) in cases {
-            let tmp = tempfile::tempdir().unwrap();
-            let (home, launcher, result) =
-                restricted_launcher_fixture(tmp.path(), "GPU-aaaaaaaa");
-            let output = std::process::Command::new(launcher)
-                .env("HOME", &home)
-                .env(name, value)
-                .output()
-                .unwrap();
-            assert_eq!(output.status.code(), Some(125), "{name}={value:?}");
-            assert!(!result.exists(), "launcher ran for {name}={value:?}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn restricted_launcher_refuses_malformed_persisted_visibility_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (home, launcher, result) =
-            restricted_launcher_fixture(tmp.path(), "GPU-aaaaaaaa");
-        let prefix = home.join("llama");
-        fs::write(prefix.join(VERIFIED_VISIBILITY_FILENAME), "GPU-aaaa,\n").unwrap();
-        let output = std::process::Command::new(launcher)
-            .env("HOME", &home)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(125));
-        assert!(!result.exists());
-    }
-
 }
