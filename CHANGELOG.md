@@ -4,9 +4,9 @@ All notable changes to Stan's ML Stack will be documented in this file.
 
 ## [Unreleased]
 
-### 0.13.79 candidate
+### 0.13.80 candidate
 
-Starting from `v0.4.1`, count 9 distinct feature increments to the minor component and 79 distinct fixes from patch zero. Review retries, tests and refactors are not separate increments. A build-only Windows workflow is release validation, not a shipped feature. This draft does not attest to hardware or upstream verification.
+Starting from `v0.4.1`, count 9 distinct feature increments to the minor component and 80 distinct fixes from patch zero. Review retries, tests and refactors are not separate increments. A build-only Windows workflow is release validation, not a shipped feature. This draft does not attest to hardware or upstream verification.
 
 **Features:** Bonsai 2.5 RDNA3 quantized inference; Split-KV device placement; opt-in LoopCD for supported looped models; managed FreeToken serving; FreeToken SSD expert tier; FreeToken multi-GPU serving; managed ComfyUI/FastVideo integration; managed launchers on PATH; MIGraphX diagnostics and offline ONNX pre-optimization.
 
@@ -96,6 +96,7 @@ Follow-up release fixes (the same behavior across several call sites is counted 
 - Seed only pip from older bundled wheels so bootstrap cannot conflict with managed build pins.
 - Verify AITER with the actual supported AMD RMSNorm operation, not a nonexistent import.
 - Omit shared-shell configuration tasks from named-environment installs instead of reporting a false failure.
+- Use shared GPU identification on Windows without depending on Linux-only modules.
 </details>
 
 ### PR #48 review hardening

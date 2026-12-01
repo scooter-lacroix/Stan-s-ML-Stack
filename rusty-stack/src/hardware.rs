@@ -912,8 +912,9 @@ fn detect_gpu() -> GPUInfo {
                 }
                 if !integrated && info.architecture.is_empty() {
                     if let Some(arch) = agent.gfx_arch.as_deref() {
-                        let suffix = arch.strip_prefix("gfx").unwrap_or(arch);
-                        info.architecture = crate::platform::linux::get_correct_gfx_from_marketing_name(name, suffix);
+                        info.architecture = crate::gpu::gfx_from_marketing_name(name)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("gfx{}", arch.strip_prefix("gfx").unwrap_or(arch)));
                     }
                 }
             }
