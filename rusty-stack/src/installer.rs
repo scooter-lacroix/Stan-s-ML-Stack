@@ -952,7 +952,8 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
         let updated = reassert_managed_env_overlays(&updated, user_home);
         // R44: compare SETTINGS, not bytes — the generator stamps a per-second
         // `# Date:` line, so `!=` rewrote the file on every no-change refresh.
-        let bash_changed = !crate::bootstrap::env_setup::env_content_equivalent(&updated, &contents);
+        let bash_changed =
+            !crate::bootstrap::env_setup::env_content_equivalent(&updated, &contents);
         if bash_changed {
             fs::write(&env_path, &updated).context("Failed to update .mlstack_env")?;
         }
@@ -1036,8 +1037,7 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
         &python_bin,
     );
     let fish_path = fish_dir.join("mlstack_env.fish");
-    fs::write(&fish_path, fish_content)
-        .context("Failed to write fish conf.d/mlstack_env.fish")?;
+    fs::write(&fish_path, fish_content).context("Failed to write fish conf.d/mlstack_env.fish")?;
 
     // Fix libdrm amdgpu.ids symlink for ROCm packages that look in /opt/amdgpu
     // The amdgpu.ids file is typically at /usr/share/libdrm/amdgpu.ids but
@@ -1412,7 +1412,10 @@ fn detect_rocm_version() -> String {
     // No system ROCm: fall back to the user-space TheRock SDK venv, if any.
     if let Some(py) = rocm_sdk_venv_python() {
         if let Ok(out) = Command::new(py)
-            .args(["-c", "import importlib.metadata as m; print(m.version('rocm'))"])
+            .args([
+                "-c",
+                "import importlib.metadata as m; print(m.version('rocm'))",
+            ])
             .output()
         {
             let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -3170,14 +3173,9 @@ fn bridge_fastvideo_comfy_custom_nodes(
         return; // other side not installed yet — its own arm will wire this later
     }
 
-    let persisted = env_exports
-        .get("MLSTACK_PYTHON_BIN")
-        .map(String::as_str);
-    let candidates = node_pack_interpreter_candidates(
-        install_interpreter,
-        persisted,
-        &resolve_python_bin(),
-    );
+    let persisted = env_exports.get("MLSTACK_PYTHON_BIN").map(String::as_str);
+    let candidates =
+        node_pack_interpreter_candidates(install_interpreter, persisted, &resolve_python_bin());
     let located = locate_node_pack_with(&candidates, |python| {
         std::process::Command::new(python)
             .args([
@@ -3278,9 +3276,9 @@ fn fish_mask_line_matches(fish_body: &str, expected_mask: &str) -> bool {
 /// non-empty. Kept local because this file owns the MERGE path, and the merge
 /// must reach the same HIP-layer answer as the generator.
 fn is_gpu_uuid_token(token: &str) -> bool {
-    token
-        .strip_prefix("GPU-")
-        .is_some_and(|uuid| !uuid.is_empty() && uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+    token.strip_prefix("GPU-").is_some_and(|uuid| {
+        !uuid.is_empty() && uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    })
 }
 
 /// The HIP/CUDA-layer value for a detected device mask (R09's rule, R50's use).
@@ -3329,7 +3327,10 @@ fn reconciles_managed_python_packages(component: &Component) -> bool {
     if component.category == Category::Performance {
         return false;
     }
-    !matches!(component.id.as_str(), "pytorch" | "freetoken" | "rccl-repair")
+    !matches!(
+        component.id.as_str(),
+        "pytorch" | "freetoken" | "rccl-repair"
+    )
 }
 
 /// Reassert centrally owned Python package pins when the environment drifted.
@@ -3662,13 +3663,15 @@ fn git_clone_or_pull_branch(
             ],
             &[],
         );
-        execute_native_command(&checkout_cmd, sudo_pw, sender, component_name).with_context(|| {
-            format!(
-                "{component_name} — git checkout {branch} failed in '{target_dir}'; \
+        execute_native_command(&checkout_cmd, sudo_pw, sender, component_name).with_context(
+            || {
+                format!(
+                    "{component_name} — git checkout {branch} failed in '{target_dir}'; \
                  commit or stash the local changes, then re-run (refusing to build the \
                  wrong branch)"
-            )
-        })?;
+                )
+            },
+        )?;
 
         // Fast-forward only: a diverged local branch means hand-edited source,
         // and silently resetting it would throw the operator's work away.
@@ -3753,6 +3756,7 @@ fn remove_managed_dir(
 /// command is not an install. Uses the file's own permission bits (never a
 /// blanket `chmod 755`, which would drop group/other read semantics the umask
 /// chose) and verifies the result instead of trusting the syscall.
+#[cfg(unix)]
 fn make_launcher_executable(path: &Path, component_name: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3771,6 +3775,11 @@ fn make_launcher_executable(path: &Path, component_name: &str) -> Result<()> {
         bail!("{component_name} — launcher {path:?} is still not executable (mode {mode:o})");
     }
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_launcher_executable(_path: &Path, component_name: &str) -> Result<()> {
+    bail!("{component_name} launcher installation is unsupported on this platform (requires Unix executable permissions)");
 }
 
 /// The vendored MIGraphX PR #5106 backport, compiled into the binary (R46).
@@ -4094,7 +4103,9 @@ fn is_explicit_update_target(target: Option<&str>) -> bool {
     match target {
         Some(t) => {
             let t = t.trim();
-            !t.is_empty() && !t.eq_ignore_ascii_case("latest") && !t.eq_ignore_ascii_case("installed")
+            !t.is_empty()
+                && !t.eq_ignore_ascii_case("latest")
+                && !t.eq_ignore_ascii_case("installed")
         }
         None => false,
     }
@@ -4170,11 +4181,10 @@ fn registry_gate(component: &Component, sender: &Sender<InstallerEvent>) -> Resu
 /// (the FreeToken module is the single source for those three paths).
 fn registry_location_for(component_id: &str, user_home: &str) -> Option<String> {
     if component_id == "freetoken" {
-        return Some(
-            crate::installers::components::freetoken::freetoken_install_location(Path::new(
-                user_home,
-            )),
-        );
+        return crate::installers::components::freetoken::freetoken_active_generation(
+            Path::new(user_home),
+        )
+        .map(|(venv, _)| venv.to_string_lossy().into_owned());
     }
     install_target_location()
 }
@@ -4445,7 +4455,7 @@ fn ensure_user_in_groups(
 /// Probe and repair RCCL without installing external dependencies.
 fn run_rccl_remediation(ctx: &NativeInstallerContext, component_name: &str) -> Result<()> {
     let sender = ctx.sender;
-    let rccl_remediation = crate::installers::components::rccl::RcclInstaller::new(
+    let rccl_remediation = crate::installers::components::rccl::RcclInstaller::new_with_visibility(
         ctx.user_home,
         resolve_python_bin(),
         ctx.env_exports
@@ -4460,10 +4470,9 @@ fn run_rccl_remediation(ctx: &NativeInstallerContext, component_name: &str) -> R
             .get("ROCM_CHANNEL")
             .cloned()
             .unwrap_or_else(|| "latest".to_string()),
-        ctx.env_exports
-            .get("ROCR_VISIBLE_DEVICES")
-            .cloned()
-            .or_else(|| ctx.env_exports.get("HIP_VISIBLE_DEVICES").cloned()),
+        ctx.env_exports.get("ROCR_VISIBLE_DEVICES").cloned(),
+        ctx.env_exports.get("HIP_VISIBLE_DEVICES").cloned(),
+        ctx.env_exports.get("CUDA_VISIBLE_DEVICES").cloned(),
     );
 
     let _ = sender.send(InstallerEvent::Log(
@@ -5602,8 +5611,19 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         "freetoken" => {
             use crate::installers::components::freetoken::{FreetokenConfig, FreetokenInstaller};
             let force = is_force_reinstall();
+            // A TempDir gives every attempt a distinct final path (venv
+            // launchers embed it). Dropping it on any failure cleans only this
+            // attempt; retain it only after activation succeeds.
+            let generation = crate::installers::components::freetoken::FreetokenGenerationCandidate::new(
+                Path::new(ctx.user_home),
+            )
+            .context("Failed to allocate unique FreeToken generation directory")?;
+            let install_venv = generation.venv_dir.clone();
+            let install_clone = generation.clone_dir.clone();
             let inst = FreetokenInstaller::new(FreetokenConfig {
                 python_bin: resolve_python_bin(),
+                venv_dir: Some(install_venv),
+                clone_dir: Some(install_clone),
                 force_reinstall: force,
                 ..FreetokenConfig::default()
             });
@@ -5611,40 +5631,11 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             let venv_python = inst.config.venv_python();
             let clone_dir = inst.config.clone_dir();
 
-            // Force reinstall: purge the venv and the clone.
-            // R49: the removal result must be checked. Swallowing it let a failed
-            // purge continue into step 1, which saw the still-present
-            // `venv_python`, skipped venv creation and reused the STALE env —
-            // while the clone it depended on may already have been deleted — and
-            // force mode then reported a clean reinstall that never happened.
-            // "Not found" is the one benign failure (the dir is already gone).
-            //
-            // OWNERSHIP (P1): `venv_dir` comes from the FREETOKEN_VENV_PYTHON
-            // override when one is exported, and that override is resolved by
-            // taking the GRANDPARENT of the interpreter. A uv alias at
-            // `~/.local/bin/python` therefore resolves to `~/.local`, and an
-            // unguarded recursive delete would wipe the operator's whole tree
-            // before the install even starts. The same refusal the uninstall
-            // path uses is applied here — one rule, both caller sites.
-            if force {
-                // `ctx.user_home` is the resolved MLStack home (the `.mlstack`
-                // owner), which is exactly the root the refusal test needs: the
-                // venv must live INSIDE it and look like a venv. See
-                // `freetoken_venv_removal_refusal` for both gates.
-                let user_home = std::path::PathBuf::from(ctx.user_home);
-                if let Some(reason) =
-                    crate::installers::components::freetoken::freetoken_venv_removal_refusal(
-                        &user_home,
-                        &venv_dir,
-                    )
-                {
-                    if venv_dir.exists() {
-                        bail!("{reason}");
-                    }
-                } else {
-                    remove_managed_dir(&venv_dir, sudo_pw, sender, &component.name)?;
-                }
-                remove_managed_dir(&clone_dir, sudo_pw, sender, &component.name)?;
+            // Every install stages into a unique, versioned target. Never
+            // modify a working generation before candidate verification. A
+            // stale/colliding candidate from an interrupted run fails closed.
+            if venv_dir.exists() || clone_dir.exists() {
+                bail!("FreeToken candidate path unexpectedly exists; refusing destructive force reinstall");
             }
 
             // Step 1: create the dedicated venv (uv preferred: the managed
@@ -5751,26 +5742,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 &component.name,
             )?;
 
-            // Step 6: launcher shim at ~/.mlstack/bin/ft (sanitized PYTHONPATH;
-            // the stack env prepends onnxruntime/RCCL shims that must not
-            // shadow the venv's imports). Failure to write fails the install:
-            // an installed-but-unlaunchable engine is untrackable.
-            let bin_dir = std::env::var("HOME")
-                .map(|h| PathBuf::from(h).join(".mlstack").join("bin"))
-                .unwrap_or_else(|_| PathBuf::from("/root/.mlstack/bin"));
-            let _ = std::fs::create_dir_all(&bin_dir);
-            let launcher_path = bin_dir.join("ft");
-            std::fs::write(&launcher_path, inst.launcher_script()).with_context(|| {
-                format!("Failed to write FreeToken launcher to {launcher_path:?}")
-            })?;
-            // R48: the permission bit is part of the install, not a nicety. The
-            // write above fails loud, and a swallowed chmod produced exactly the
-            // artifact the write guard is meant to prevent: a `ft` on PATH that
-            // cannot execute. The smoke test would not catch it either — it runs
-            // the venv python, never the launcher.
-            make_launcher_executable(&launcher_path, &component.name)?;
-
-            // Step 7: install-time HIP smoke test (import + backend resolution
+            // Step 6: install-time HIP smoke test (import + backend resolution
             // + pinned identity + LRU slot cache), timeout-guarded
             let smoke_cmd = inst.build_smoke_test_command();
             execute_native_command(
@@ -5779,6 +5751,97 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 sender,
                 &component.name,
             )?;
+
+            // Publish the launcher only after the installed venv passes its
+            // smoke test. Stage beside the destination and rename atomically,
+            // so a failed chmod/write keeps any prior working launcher intact.
+            let bin_dir = PathBuf::from(ctx.user_home).join(".mlstack").join("bin");
+            std::fs::create_dir_all(&bin_dir).with_context(|| {
+                format!("Failed to create FreeToken launcher directory {bin_dir:?}")
+            })?;
+            let launcher_path = bin_dir.join("ft");
+            if let Ok(meta) = std::fs::symlink_metadata(&launcher_path) {
+                if !meta.is_file() {
+                    bail!(
+                        "refusing to replace non-file FreeToken launcher path {}",
+                        launcher_path.display()
+                    );
+                }
+                let current = std::fs::read_to_string(&launcher_path).with_context(|| {
+                    format!(
+                        "refusing to replace unreadable launcher {}",
+                        launcher_path.display()
+                    )
+                })?;
+                if !current.contains("rusty-stack freetoken launcher") {
+                    bail!(
+                        "refusing to replace unrelated FreeToken launcher {}",
+                        launcher_path.display()
+                    );
+                }
+            }
+            let staging = bin_dir.join(format!(".ft.{}.tmp", std::process::id()));
+            std::fs::write(&staging, inst.launcher_script())
+                .with_context(|| format!("Failed to stage FreeToken launcher at {staging:?}"))?;
+            if let Err(err) = make_launcher_executable(&staging, &component.name) {
+                let _ = std::fs::remove_file(&staging);
+                return Err(err);
+            }
+            let candidate_check = crate::installers::components::freetoken::freetoken_candidate_help_command(
+                &venv_dir,
+                Path::new(ctx.user_home),
+            );
+            if let Err(error) = execute_native_command(
+                &NativeCommand::from_shell_cmd(
+                    &candidate_check.program,
+                    &candidate_check.args,
+                    &candidate_check.env,
+                ),
+                None,
+                sender,
+                &component.name,
+            ) {
+                let _ = std::fs::remove_file(&staging);
+                return Err(error).context(format!(
+                    "FreeToken candidate entry point {:?} failed bounded --help verification",
+                    inst.config.launcher_target()
+                ));
+            }
+            // Adopt a working legacy install before replacing its direct shim
+            // with the receipt dispatcher. Failed receipt creation leaves the
+            // old launcher untouched; later publication failures keep a receipt
+            // for the old pair, so the dispatcher still routes to it.
+            let ft_home = Path::new(ctx.user_home);
+            if crate::installers::components::freetoken::freetoken_active_generation(ft_home).is_none() {
+                let legacy_venv = crate::installers::components::freetoken::freetoken_resolved_venv_dir(ft_home);
+                if crate::installers::components::freetoken::launcher_receipt_present_at(ft_home, &legacy_venv) {
+                    let legacy_clone = ft_home.join(".mlstack/freetoken");
+                    crate::installers::components::freetoken::publish_freetoken_generation(
+                        ft_home, &legacy_venv, &legacy_clone, &format!("{}-legacy", std::process::id()),
+                    ).with_context(|| "Failed to preserve legacy FreeToken generation before dispatcher upgrade".to_string())?;
+                }
+            }
+            std::fs::rename(&staging, &launcher_path).with_context(|| {
+                format!("Failed to atomically publish FreeToken launcher to {launcher_path:?}")
+            })?;
+            // One atomic receipt is the generation switch. The stable launcher,
+            // status probes, registry lookup and uninstall all resolve through
+            // this same verified venv/clone pair. A failed receipt write leaves
+            // the previous active generation intact.
+            crate::installers::components::freetoken::publish_freetoken_generation(
+                Path::new(ctx.user_home),
+                &venv_dir,
+                &clone_dir,
+                &std::process::id().to_string(),
+            )
+            .with_context(|| {
+                format!(
+                    "Failed to activate verified FreeToken generation (venv {}, clone {})",
+                    venv_dir.display(),
+                    clone_dir.display()
+                )
+            })?;
+            generation.retain();
         }
 
         // ── vllm ──────────────────────────────────────────────────────
@@ -6117,28 +6180,44 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             // stripped and reused, not reinstalled from a CUDA index.)
             let req_path = format!("{}/requirements.txt", target_dir);
             if std::path::Path::new(&req_path).exists() {
-                let filtered = match filter_cuda_requirements(&req_path) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let _ = sender.send(InstallerEvent::Log(
-                            format!(
-                                "[native] WARN: could not read ComfyUI requirements {req_path}: {e} — skipping requirements install"
-                            ),
-                            true,
-                        ));
-                        anyhow::bail!("failed to read ComfyUI requirements {req_path}: {e}");
-                    }
-                };
+                let requirements_snapshot = std::fs::read(&req_path).with_context(|| {
+                    format!("Failed to snapshot ComfyUI requirements {req_path}")
+                })?;
+                use sha2::Digest as _;
+                let requirements_hash = sha2::Sha256::digest(&requirements_snapshot)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                let snapshot_text = std::str::from_utf8(&requirements_snapshot)
+                    .with_context(|| format!("ComfyUI requirements are not UTF-8: {req_path}"))?;
+                // Filter and parse the immutable bytes already hashed above.
+                // Never re-open the source to construct pip's effective input.
+                let filtered =
+                    crate::installers::common::nvidia_blocklist::filter_requirements(snapshot_text);
                 // Rusty-owned extras (Node Manager) ride the same guarded
                 // pipeline: resolver co-satisfies them with upstream's own
                 // pins (comfy-kitchen etc.), reconcile restores any drift to
                 // centrally owned packages afterwards.
                 let combined_requirements =
-                    crate::installers::components::comfyui::inject_managed_extras(&filtered);
+                    crate::installers::components::comfyui::prepare_requirements(
+                        &comfy_python,
+                        &filtered,
+                    )
+                    .with_context(|| {
+                        "ComfyUI requirements could not be parsed by target Python packaging"
+                    })?;
                 {
-                    let tmp_dir = std::env::temp_dir().join("rusty-stack-comfyui");
-                    let _ = std::fs::create_dir_all(&tmp_dir);
-                    let filtered_path = tmp_dir.join("requirements_filtered.txt");
+                    // Keep the immutable, validated requirements beside the
+                    // source. The parser rejects pip directives, so no other
+                    // mutable file can bypass the checked input.
+                    let filtered_path = std::path::Path::new(&target_dir).join(format!(
+                        ".mlstack-requirements-{}-{}.txt",
+                        std::process::id(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos()
+                    ));
                     std::fs::write(&filtered_path, &combined_requirements).with_context(|| {
                         format!(
                             "Failed to write filtered requirements to {:?}",
@@ -6153,28 +6232,42 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                         ),
                         false,
                     ));
+                    // Close the check/install race: if the repo source moved
+                    // since the bytes used for this exact pip input were read,
+                    // refuse rather than install an already-obsolete snapshot.
+                    if std::fs::read(&req_path)? != requirements_snapshot {
+                        let _ = std::fs::remove_file(&filtered_path);
+                        anyhow::bail!("ComfyUI requirements changed before dependency installation; retry the install");
+                    }
                     let cmd = inst.build_pip_install_command(&filtered_path_str);
-                    execute_native_command(
+                    let install_result = execute_native_command(
                         &NativeCommand::from_shell_cmd(&cmd.program, &cmd.args, &cmd.env),
                         None,
                         sender,
                         &component.name,
-                    )?;
+                    );
                     let _ = std::fs::remove_file(&filtered_path);
+                    install_result?;
 
                     // Record requirements fingerprint so the launcher drift
                     // guard can refuse launches over un-synced source updates.
-                    let baseline_cmd = inst.build_record_requirements_baseline_command();
-                    execute_native_command(
-                        &NativeCommand::from_shell_cmd(
-                            &baseline_cmd.program,
-                            &baseline_cmd.args,
-                            &baseline_cmd.env,
-                        ),
-                        None,
-                        sender,
-                        &component.name,
-                    )?;
+                    let current = std::fs::read(&req_path).with_context(|| {
+                        format!("Failed to verify ComfyUI requirements {req_path}")
+                    })?;
+                    let current_hash = sha2::Sha256::digest(&current)
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
+                    if current_hash != requirements_hash {
+                        anyhow::bail!("ComfyUI requirements changed during dependency installation; preserving previous drift baseline");
+                    }
+                    crate::installers::components::comfyui::write_requirements_baseline(
+                        std::path::Path::new(&target_dir),
+                        &requirements_hash,
+                    )
+                    .with_context(|| {
+                        "Failed to atomically publish ComfyUI requirements baseline"
+                    })?;
                 } // managed-extras block
             } else {
                 let _ = sender.send(InstallerEvent::Log(
@@ -6184,10 +6277,14 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 // requirements.txt missing entirely: install ONLY the Rusty
                 // extra so node-manager presence never depends on upstream.
                 let combined_requirements =
-                    crate::installers::components::comfyui::inject_managed_extras("");
+                    crate::installers::components::comfyui::prepare_requirements(&comfy_python, "")
+                        .with_context(|| {
+                            "target Python packaging is unavailable for ComfyUI managed extras"
+                        })?;
                 let tmp_dir = std::env::temp_dir().join("rusty-stack-comfyui");
                 std::fs::create_dir_all(&tmp_dir)?;
-                let filtered_path = tmp_dir.join("requirements_filtered.txt");
+                let filtered_path =
+                    tmp_dir.join(format!("requirements-{}-empty.txt", std::process::id()));
                 std::fs::write(&filtered_path, &combined_requirements)?;
                 let cmd = inst.build_pip_install_command(&filtered_path.to_string_lossy());
                 execute_native_command(
@@ -6200,25 +6297,69 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
 
             // Step: (re)write the launcher shim + user unit on EVERY run so
             // existing boxes pick up the drift guard and shim-based ExecStart.
-            let gpu_devices = inst.detect_gpu_devices();
+            let gpu_devices = match crate::gpu::runtime_device_mask(
+                &crate::gpu::detect_discrete_amd_gpus(),
+            ) {
+                Ok(mask) => mask,
+                Err(error) => {
+                    let _ = sender.send(InstallerEvent::Log(format!("[native] WARN: ComfyUI launcher will not set a default GPU mask because selection could not be verified: {error}"), true));
+                    String::new()
+                }
+            };
             let local_bin = std::path::Path::new(ctx.user_home).join(".local/bin");
             std::fs::create_dir_all(&local_bin)?;
             let launcher_path = local_bin.join("comfy");
-            std::fs::write(
-                launcher_path.clone(),
-                inst.build_launcher_content(&gpu_devices),
-            )?;
+            if let Ok(meta) = std::fs::symlink_metadata(&launcher_path) {
+                if !meta.is_file() {
+                    anyhow::bail!(
+                        "refusing to replace non-file ComfyUI launcher {}",
+                        launcher_path.display()
+                    );
+                }
+                let existing = std::fs::read_to_string(&launcher_path)?;
+                if !existing.contains("# ComfyUI launcher for Stan's ML Stack") {
+                    anyhow::bail!(
+                        "refusing to replace unrelated ComfyUI launcher {}",
+                        launcher_path.display()
+                    );
+                }
+            }
+            let staged_launcher = local_bin.join(format!(".comfy.{}.tmp", std::process::id()));
+            std::fs::write(&staged_launcher, inst.build_launcher_content(&gpu_devices))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&launcher_path, std::fs::Permissions::from_mode(0o755))?;
+                std::fs::set_permissions(&staged_launcher, std::fs::Permissions::from_mode(0o755))?;
             }
+            #[cfg(not(unix))]
+            {
+                anyhow::bail!("ComfyUI launchers are unsupported on this platform");
+            }
+            std::fs::rename(&staged_launcher, &launcher_path)?;
             let unit_dir = std::path::Path::new(ctx.user_home).join(".config/systemd/user");
             std::fs::create_dir_all(&unit_dir)?;
+            let unit_path = unit_dir.join("comfyui.service");
+            if let Ok(meta) = std::fs::symlink_metadata(&unit_path) {
+                if !meta.is_file() {
+                    anyhow::bail!(
+                        "refusing to replace non-file ComfyUI service unit {}",
+                        unit_path.display()
+                    );
+                }
+                let existing = std::fs::read_to_string(&unit_path)?;
+                if !existing.contains("Description=ComfyUI - Node-based UI for Stable Diffusion") {
+                    anyhow::bail!(
+                        "refusing to replace unrelated ComfyUI service unit {}",
+                        unit_path.display()
+                    );
+                }
+            }
+            let staged_unit = unit_dir.join(format!(".comfyui.{}.tmp", std::process::id()));
             std::fs::write(
-                unit_dir.join("comfyui.service"),
+                &staged_unit,
                 inst.build_systemd_service(&gpu_devices, ctx.user_home),
             )?;
+            std::fs::rename(&staged_unit, &unit_path)?;
             let _ = execute_native_command(
                 &NativeCommand::from_shell_cmd(
                     "systemctl",
@@ -6552,6 +6693,19 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
             // lazily in MIGraphXExecutionProvider::Compile on first run()). A
             // 90s SIGALRM turns a non-converging compile into a failed install
             // instead of a silent hang. Skips on legacy ROCMExecutionProvider.
+            let deps = inst.build_migraphx_smoke_dependencies_command();
+            execute_native_command(
+                &NativeCommand::from_shell_cmd_with_dir(
+                    &deps.program,
+                    &deps.args,
+                    &deps.env,
+                    deps.working_dir.clone(),
+                ),
+                None,
+                sender,
+                &component.name,
+            )?;
+
             let cmd = inst.build_migraphx_compile_smoke_command();
             execute_native_command(
                 &NativeCommand::from_shell_cmd_with_dir(
@@ -6794,11 +6948,8 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
 
             // Step 1: pip install
             let cmd = inst.build_install_command();
-            let cmd_args = pin_pip_requirement(
-                cmd.args.clone(),
-                "wandb",
-                ctx.target_version.as_deref(),
-            );
+            let cmd_args =
+                pin_pip_requirement(cmd.args.clone(), "wandb", ctx.target_version.as_deref());
             execute_native_command(
                 &NativeCommand::from_shell_cmd(&cmd.program, &cmd_args, &cmd.env),
                 None,
@@ -6881,11 +7032,10 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 // `bin/rusty-stack` had a patch path that does not exist on the
                 // user's machine and the build died at `git apply`. Embedding is
                 // the smallest fix that cannot desync from the source.
-                let patch_path =
-                    materialize_migraphx_core_patch(&workdir).with_context(|| {
-                        "MLSTACK_MIGRAPHX_CORE_FIX=1 — could not materialize the vendored \
+                let patch_path = materialize_migraphx_core_patch(&workdir).with_context(|| {
+                    "MLSTACK_MIGRAPHX_CORE_FIX=1 — could not materialize the vendored \
                          MIGraphX PR #5106 patch"
-                    })?;
+                })?;
                 let patch_path = patch_path.to_string_lossy().to_string();
                 let cmds = inst.build_fixed_core_commands(
                     &workdir,
@@ -6999,22 +7149,15 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         // ── FastVideo ──────────────────────────────────────────────────
         "fastvideo" => {
             use crate::installers::components::fastvideo::{
-                detect_discrete_gpu_archs_from_sysfs, detect_gpu_archs_from_sysfs,
-                fastvideo_build_warning, post_checkout_plan, resolve_install_gpu_archs,
-                resolve_install_user, FastVideoConfig, FastVideoInstallStep, FastVideoInstaller,
+                fastvideo_build_warning, post_checkout_plan,
+                resolve_install_gpu_archs_with_visibility, resolve_install_user, FastVideoConfig,
+                FastVideoInstallStep, FastVideoInstaller,
             };
-            let drm_root = PathBuf::from("/sys/class/drm");
-            let detected_archs = detect_discrete_gpu_archs_from_sysfs(drm_root.as_path());
-            // The FULL enumeration, APU included and in kernel order. A
-            // visibility mask carries PHYSICAL ROCr ordinals, so it must index
-            // this — not the compacted discrete-only list above.
-            let enumerated_gpus = detect_gpu_archs_from_sysfs(drm_root.as_path());
-            // Fallible on purpose: an unusable visibility mask must FAIL rather
-            // than fall back to the hardcoded `gfx1100` default and build
-            // FastVideo for an architecture nobody selected.
-            let gpu_archs = resolve_install_gpu_archs(
-                &detected_archs,
-                &enumerated_gpus,
+            // Only ROCr-enriched identity inventory may resolve a physical
+            // selection. DRM card order is not a device-identity namespace.
+            let gpu_inventory = crate::gpu::detect_amd_gpus();
+            let gpu_archs = resolve_install_gpu_archs_with_visibility(
+                &gpu_inventory,
                 ctx.env_exports
                     .get("ROCR_VISIBLE_DEVICES")
                     .map(String::as_str),
@@ -7223,67 +7366,19 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 channel: channel.clone(),
                 ..Default::default()
             });
-            let home = ctx.user_home;
-            let manifest = inst.check_latest_release();
-            let strategy = inst.resolve_install_strategy(home, manifest.as_ref());
-            match &strategy {
-                crate::installers::components::llama_cpp::InstallStrategy::Prebuilt(plan) => {
-                    let _ = sender.send(InstallerEvent::Log(
-                        format!(
-                            "llama-cpp install strategy selected: prebuilt ({})",
-                            plan.arch
-                        ),
-                        false,
-                    ));
-                    if let Err(err) = inst.download_prebuilt_binary(plan) {
-                        let _ = sender.send(InstallerEvent::Log(
-                            format!(
-                                "llama-cpp prebuilt download failed; falling back to source: {}",
-                                err
-                            ),
-                            false,
-                        ));
-                        inst.run_source_install(home).map_err(|source_err| {
-                            anyhow::anyhow!(
-                                "llama-cpp prebuilt install failed and source fallback failed: {}",
-                                source_err
-                            )
-                        })?;
-                    }
-                }
-                crate::installers::components::llama_cpp::InstallStrategy::Source(plan) => {
-                    let _ = sender.send(InstallerEvent::Log(
-                        format!(
-                            "llama-cpp install strategy selected: source ({})",
-                            plan.reason
-                        ),
-                        false,
-                    ));
-                    inst.run_source_install(home).map_err(|err| {
-                        anyhow::anyhow!("llama-cpp source install failed: {}", err)
-                    })?;
-                }
-            }
-
-            // ── PATH exposure (launcher + symlinks) ────────────────────
-            // Write ~/.mlstack/bin/llama-serve and symlink the installed
-            // tools there BEFORE verification, so verification and the
-            // user's shell see the same surface. ~/.mlstack/bin is on PATH
-            // via the stack env (same mechanism as vllm-serve/ft).
-            let exposed = inst.expose_on_path(home).map_err(|err| {
-                anyhow::anyhow!("llama-cpp failed to expose binaries on PATH: {}", err)
-            })?;
+            let (exposed, verification) = inst
+                .install_generation(ctx.user_home, |message| {
+                    let _ = sender.send(InstallerEvent::Log(message, false));
+                })
+                .map_err(|err| anyhow::anyhow!("llama-cpp install failed: {err}"))?;
             let _ = sender.send(InstallerEvent::Log(
-                format!("llama-cpp exposed on PATH: {}", exposed.join(", ")),
+                format!(
+                    "llama-cpp verified and exposed on PATH: {}",
+                    exposed.join(", ")
+                ),
                 false,
             ));
 
-            // ── Post-install verification (VAL-CROSS-008/009/010/011) ──
-            // Binaries resolve from the managed install dir inside verify; the
-            // clone dir is only a best-effort search root for a verification model.
-            let clone_dir = inst.build_dir_path().to_string();
-            let verification =
-                crate::installers::components::llama_cpp::verify_installed_binary(home, &clone_dir);
             let _ = sender.send(InstallerEvent::Log(
                 format!(
                     "llama-cpp post-install verification: {}",
@@ -8617,11 +8712,16 @@ mod tests {
     #[test]
     fn pin_pip_requirement_pins_target_and_drops_upgrade() {
         let a: Vec<String> = ["-m", "pip", "install", "--upgrade", "deepspeed", "einops"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let out = super::pin_pip_requirement(a.clone(), "deepspeed", Some(" 0.19.7 "));
         assert_eq!(out, ["-m", "pip", "install", "deepspeed==0.19.7", "einops"]);
         assert_eq!(super::pin_pip_requirement(a.clone(), "deepspeed", None), a);
-        assert_eq!(super::pin_pip_requirement(a.clone(), "deepspeed", Some("")), a);
+        assert_eq!(
+            super::pin_pip_requirement(a.clone(), "deepspeed", Some("")),
+            a
+        );
     }
 
     #[test]
@@ -8629,21 +8729,51 @@ mod tests {
         // A planned pin replaces any specifier already on the requirement
         // token instead of coexisting with it (e.g. `name>=old name==new`).
         let a: Vec<String> = ["-m", "pip", "install", "deepspeed>=0.18", "einops"]
-            .iter().map(|s| s.to_string()).collect();
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let out = super::pin_pip_requirement(a, "deepspeed", Some("0.19.7"));
         assert_eq!(out, ["-m", "pip", "install", "deepspeed==0.19.7", "einops"]);
         // Extras and sibling packages sharing the prefix are left alone.
-        let b: Vec<String> = ["-m", "pip", "install", "deepspeed[extra]==0.18", "deepspeed-tools"]
-            .iter().map(|s| s.to_string()).collect();
+        let b: Vec<String> = [
+            "-m",
+            "pip",
+            "install",
+            "deepspeed[extra]==0.18",
+            "deepspeed-tools",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         let out = super::pin_pip_requirement(b, "deepspeed", Some("0.19.7"));
-        assert_eq!(out, ["-m", "pip", "install", "deepspeed==0.19.7", "deepspeed-tools"]);
+        assert_eq!(
+            out,
+            [
+                "-m",
+                "pip",
+                "install",
+                "deepspeed==0.19.7",
+                "deepspeed-tools"
+            ]
+        );
         // Opaque targets are not versions: the unversioned upgrade command
         // stays intact instead of becoming an invalid `name==latest` pin.
         let c: Vec<String> = ["-m", "pip", "install", "--upgrade", "deepspeed"]
-            .iter().map(|s| s.to_string()).collect();
-        assert_eq!(super::pin_pip_requirement(c.clone(), "deepspeed", Some("latest")), c);
-        assert_eq!(super::pin_pip_requirement(c.clone(), "deepspeed", Some("installed")), c);
-        assert_eq!(super::pin_pip_requirement(c.clone(), "deepspeed", Some(" Latest ")), c);
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            super::pin_pip_requirement(c.clone(), "deepspeed", Some("latest")),
+            c
+        );
+        assert_eq!(
+            super::pin_pip_requirement(c.clone(), "deepspeed", Some("installed")),
+            c
+        );
+        assert_eq!(
+            super::pin_pip_requirement(c.clone(), "deepspeed", Some(" Latest ")),
+            c
+        );
     }
 
     #[test]
@@ -8669,13 +8799,22 @@ mod tests {
         let _guard = crate::test_support::lock_env();
         // Concrete planned target → its own channel, regardless of env vars.
         std::env::set_var("ROCM_CHANNEL", "bogus");
-        assert_eq!(super::update_rocm_channel(Some("7.14.1")), RocmChannel::Latest);
-        assert_eq!(super::update_rocm_channel(Some("7.2.4")), RocmChannel::Legacy);
+        assert_eq!(
+            super::update_rocm_channel(Some("7.14.1")),
+            RocmChannel::Latest
+        );
+        assert_eq!(
+            super::update_rocm_channel(Some("7.2.4")),
+            RocmChannel::Legacy
+        );
         // Without a concrete target the planner's shared resolver applies —
         // including the invalid-value-is-authoritative precedence (Latest,
         // never the env file's channel).
         assert_eq!(super::update_rocm_channel(None), RocmChannel::Latest);
-        assert_eq!(super::update_rocm_channel(Some("latest")), RocmChannel::Latest);
+        assert_eq!(
+            super::update_rocm_channel(Some("latest")),
+            RocmChannel::Latest
+        );
         std::env::remove_var("ROCM_CHANNEL");
     }
 
@@ -9527,9 +9666,15 @@ mod tests {
         // suffix glued onto the mask does not.
         let indented = "  set -gx ROCR_VISIBLE_DEVICES 1  \n";
         assert!(fish_mask_line_matches(indented, "1"));
-        assert!(!fish_mask_line_matches("set -gx ROCR_VISIBLE_DEVICES 1,2\n", "1"));
+        assert!(!fish_mask_line_matches(
+            "set -gx ROCR_VISIBLE_DEVICES 1,2\n",
+            "1"
+        ));
         // The HIP/CUDA lines never stand in for the ROCR line.
-        assert!(!fish_mask_line_matches("set -gx HIP_VISIBLE_DEVICES 0\n", "0"));
+        assert!(!fish_mask_line_matches(
+            "set -gx HIP_VISIBLE_DEVICES 0\n",
+            "0"
+        ));
     }
 
     // ── R44: `Updated` when EITHER env file changed ─────────────────────
@@ -9614,21 +9759,20 @@ mod tests {
             uuid: Some(uuid.to_string()),
             runtime_gpu_ordinal: None,
         };
-        let gpus = vec![
-            gpu("GPU-aaaa", "gfx1100"),
-            gpu("GPU-bbbb", "gfx1201"),
-        ];
+        let gpus = vec![gpu("GPU-aaaa", "gfx1100"), gpu("GPU-bbbb", "gfx1201")];
 
         // UUID mask: the target-arch device moves to the front, tokens verbatim.
         let tokens = vec!["GPU-aaaa".to_string(), "GPU-bbbb".to_string()];
-        let ordered =
-            crate::installers::components::rccl::prioritize_visibility_for_arch(
-                &tokens,
-                "gfx1201",
-                &HashMap::new(),
-                &gpus,
-            );
-        assert_eq!(ordered, vec!["GPU-bbbb".to_string(), "GPU-aaaa".to_string()]);
+        let ordered = crate::installers::components::rccl::prioritize_visibility_for_arch(
+            &tokens,
+            "gfx1201",
+            &HashMap::new(),
+            &gpus,
+        );
+        assert_eq!(
+            ordered,
+            vec!["GPU-bbbb".to_string(), "GPU-aaaa".to_string()]
+        );
         assert!(
             ordered.iter().all(|t| tokens.contains(t)),
             "tokens must be returned verbatim, only reordered"
@@ -9677,9 +9821,15 @@ mod tests {
             "embedded bytes must be a unified git diff, got: {:?}",
             &MIGRAPHX_CORE_PATCH[..MIGRAPHX_CORE_PATCH.len().min(40)]
         );
-        assert!(MIGRAPHX_CORE_PATCH.contains("--- a/"), "must carry a diff header");
+        assert!(
+            MIGRAPHX_CORE_PATCH.contains("--- a/"),
+            "must carry a diff header"
+        );
         assert!(MIGRAPHX_CORE_PATCH.contains("+++ b/"));
-        assert!(MIGRAPHX_CORE_PATCH.contains("@@ "), "must carry at least one hunk");
+        assert!(
+            MIGRAPHX_CORE_PATCH.contains("@@ "),
+            "must carry at least one hunk"
+        );
 
         // Materializing writes the exact embedded bytes and is re-runnable, so a
         // resumed build after a partial `git apply` sees the same patch.
@@ -9690,7 +9840,10 @@ mod tests {
         assert_eq!(bytes, MIGRAPHX_CORE_PATCH);
         let second = materialize_migraphx_core_patch(&workdir).expect("re-materialize");
         assert_eq!(first, second);
-        assert_eq!(std::fs::read_to_string(&second).unwrap(), MIGRAPHX_CORE_PATCH);
+        assert_eq!(
+            std::fs::read_to_string(&second).unwrap(),
+            MIGRAPHX_CORE_PATCH
+        );
     }
 
     // ── R49/R48: purge + permission failures are not swallowed ──────────
@@ -9724,12 +9877,14 @@ mod tests {
         match remove_managed_dir(&blocker, None, &tx, "freetoken") {
             Ok(()) => assert!(!blocker.exists(), "Ok means the path is gone"),
             Err(e) => assert!(
-                e.to_string().contains("could not remove") || e.to_string().contains("still exists"),
+                e.to_string().contains("could not remove")
+                    || e.to_string().contains("still exists"),
                 "an error must say why the purge failed: {e}"
             ),
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_make_launcher_executable_sets_the_bit_and_fails_on_a_missing_file() {
         use std::os::unix::fs::PermissionsExt;
@@ -9777,7 +9932,8 @@ mod tests {
         let err = ensure_fish_conf_dir(&blocked_home.join(".config/fish/conf.d"))
             .expect_err("a blocked conf.d must surface");
         assert!(
-            err.to_string().contains("Failed to create fish conf.d directory"),
+            err.to_string()
+                .contains("Failed to create fish conf.d directory"),
             "error must be actionable: {err}"
         );
     }
@@ -9841,19 +9997,23 @@ mod tests {
         let home = tempfile::tempdir().expect("tempdir");
         let home_str = home.path().to_string_lossy().to_string();
 
-        // FreeToken never touches the managed env — its site is the dedicated
-        // venv. Recording the env made the registry claim a location holding no
-        // FreeToken, so dep-reuse/uninstall reasoned about the wrong place.
-        let ft = registry_location_for("freetoken", &home_str).expect("freetoken location");
+        // No receipt means no verified install location. Once activated, the
+        // exact path from the receipt is authoritative (not a reconstructed
+        // default or a per-process candidate guess).
+        assert_eq!(registry_location_for("freetoken", &home_str), None);
+        let active_venv = home.path().join(".mlstack/generations/ft-v2/venv");
+        let active_clone = home.path().join(".mlstack/generations/ft-v2/clone");
+        crate::installers::components::freetoken::publish_freetoken_generation(
+            home.path(), &active_venv, &active_clone, "registry-location",
+        )
+        .unwrap();
+        let ft = registry_location_for("freetoken", &home_str).expect("active receipt");
         assert_eq!(
             ft,
             crate::installers::components::freetoken::freetoken_install_location(home.path()),
             "must go through the FreeToken module's single-source helper"
         );
-        assert!(
-            ft.ends_with(".mlstack/venvs/freetoken"),
-            "FreeToken's location is its dedicated venv, got {ft}"
-        );
+        assert_eq!(ft, active_venv.to_string_lossy());
 
         // Every other component keeps the shared answer (named/global env, or the
         // pinned interpreter) — the gate is `id == "freetoken"` and nothing else.
@@ -9927,15 +10087,9 @@ mod tests {
             "0",
             "a physical ordinal at the HIP layer filters out the only visible GPU"
         );
-        assert_eq!(
-            hip_visible_devices_for("1,3"),
-            "0,1"
-        );
+        assert_eq!(hip_visible_devices_for("1,3"), "0,1");
         // Mixed masks are treated as ordinal: only ROCR may carry them.
-        assert_eq!(
-            hip_visible_devices_for("GPU-aaaa,1"),
-            "0,1"
-        );
+        assert_eq!(hip_visible_devices_for("GPU-aaaa,1"), "0,1");
         let uuid_mask = "GPU-aaaa,GPU-bbbb";
         assert_eq!(
             hip_visible_devices_for(uuid_mask),
@@ -9956,9 +10110,18 @@ mod tests {
             "global",
             "11.0.0",
         );
-        assert!(sanitized.contains("export ROCR_VISIBLE_DEVICES=1"), "{sanitized}");
-        assert!(sanitized.contains("export HIP_VISIBLE_DEVICES=0"), "{sanitized}");
-        assert!(sanitized.contains("export CUDA_VISIBLE_DEVICES=0"), "{sanitized}");
+        assert!(
+            sanitized.contains("export ROCR_VISIBLE_DEVICES=1"),
+            "{sanitized}"
+        );
+        assert!(
+            sanitized.contains("export HIP_VISIBLE_DEVICES=0"),
+            "{sanitized}"
+        );
+        assert!(
+            sanitized.contains("export CUDA_VISIBLE_DEVICES=0"),
+            "{sanitized}"
+        );
         assert!(
             !sanitized.contains("export HIP_VISIBLE_DEVICES=1"),
             "the refresh must not re-apply the physical ordinal at the HIP layer: {sanitized}"
@@ -9997,8 +10160,7 @@ mod tests {
             "global",
             "11.0.0",
         );
-        let merged =
-            crate::bootstrap::env_setup::merge_managed_migraphx_overlay(&sanitized, &home);
+        let merged = crate::bootstrap::env_setup::merge_managed_migraphx_overlay(&sanitized, &home);
         assert!(
             merged.starts_with(&sanitized),
             "the existing body must be preserved, not replaced"
@@ -10051,8 +10213,7 @@ mod tests {
             "global",
             "11.0.0",
         );
-        let merged =
-            crate::bootstrap::env_setup::merge_managed_migraphx_overlay(&sanitized, &home);
+        let merged = crate::bootstrap::env_setup::merge_managed_migraphx_overlay(&sanitized, &home);
         assert_eq!(
             merged, sanitized,
             "no patched core ⇒ the overlay merge must not grow or alter the body"
@@ -10100,7 +10261,10 @@ mod tests {
             "RCCL_P2P_DISABLE=1",
             "components/rccl/active/python",
         ] {
-            assert!(merged.contains(anchor), "overlay merge dropped {anchor}: {merged}");
+            assert!(
+                merged.contains(anchor),
+                "overlay merge dropped {anchor}: {merged}"
+            );
         }
         // The original body must survive intact.
         assert!(merged.contains("export ROCR_VISIBLE_DEVICES=0"));
@@ -10157,7 +10321,10 @@ mod tests {
             "RCCL_P2P_DISABLE",
             "components/rccl/active/python",
         ] {
-            assert!(sanitized.contains(anchor), "sanitize dropped {anchor}: {sanitized}");
+            assert!(
+                sanitized.contains(anchor),
+                "sanitize dropped {anchor}: {sanitized}"
+            );
         }
         // The indented PYTHONPATH prepend is NOT the managed top-level export,
         // so it must not be rewritten into a bare `export PYTHONPATH=/opt/rocm/lib`.

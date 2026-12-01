@@ -1,6 +1,6 @@
 [package]
 name = "rusty-stack"
-version = "0.4.2"
+version = "0.13.28"
 edition = "2021"
 description = "A comprehensive ML environment installer and platform toolkit optimized for AMD GPUs with ROCm support"
 repository = "https://github.com/scooter-lacroix/Stan-s-ML-Stack"
@@ -16,6 +16,7 @@ include = [
     "/build.rs",
     "/src/**",
     "/tests/**",
+    "/patches/amdmigraphx-5106-find_concat_transpose.patch",
 ]
 
 [features]

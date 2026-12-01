@@ -384,6 +384,35 @@ print(f"ONNX Runtime AMD provider ready: {selected}; available={available}")
     // MIGraphX compile smoke test (repeat_while_changes hang detection)
     // -----------------------------------------------------------------------
 
+    /// Ensure only the ONNX model-authoring dependencies needed by the
+    /// MIGraphX smoke exist in the managed Python environment. Legacy ROCm EP
+    /// installs are a no-op; the provider check precedes any install attempt.
+    /// Pin the minimal authoring stack so an install-time smoke cannot pull an
+    /// unbounded future dependency into the user's managed Python environment.
+    pub fn build_migraphx_smoke_dependencies_command(&self) -> ShellCommand {
+        let script = r#"
+import importlib.util
+import subprocess
+import sys
+import onnxruntime as ort
+
+if "MIGraphXExecutionProvider" in ort.get_available_providers():
+    required = (("numpy", "numpy==1.26.4"), ("onnx", "onnx==1.17.0"))
+    missing = [package for name, package in required if importlib.util.find_spec(name) is None]
+    if missing:
+        print("Provisioning managed MIGraphX smoke dependencies: " + ", ".join(missing), flush=True)
+        subprocess.check_call([sys.executable, "-m", "pip", "install", *missing])
+else:
+    print("MIGraphX smoke dependency provisioning skipped (legacy/non-MIGraphX provider)")
+"#;
+        ShellCommand {
+            program: self.config.python_bin.clone(),
+            args: vec!["-c".to_string(), script.trim().to_string()],
+            env: vec![],
+            working_dir: None,
+        }
+    }
+
     /// Construct a Python compile-smoke command for the MIGraphX EP.
     ///
     /// Builds a small dynamic-batch ONNX model in memory, creates a session with
@@ -405,6 +434,10 @@ print(f"ONNX Runtime AMD provider ready: {selected}; available={available}")
     pub fn build_migraphx_compile_smoke_command(&self) -> ShellCommand {
         let script = r#"
 import signal
+import json
+import os
+import re
+import sys
 
 class CompileTimeout(Exception):
     pass
@@ -418,30 +451,27 @@ signal.signal(signal.SIGALRM, _handler)
 signal.setitimer(signal.ITIMER_REAL, 90.0)
 
 try:
-    import numpy as np
     import onnxruntime as ort
-    from onnx import TensorProto, helper, numpy_helper
 except ImportError as exc:
-    # FAIL, do not skip. This step's whole purpose is to prove the MIGraphX
-    # graph actually compiles and RUNS; exiting 0 without building it made the
-    # installer record MIGraphXExecutionProvider as available on the strength
-    # of a check that never ran (onnx/numpy can be absent from the managed
-    # interpreter because components install with --no-deps). A skipped check
-    # that reports success is worse than no check: it is the only guard against
-    # the repeat_while_changes compile hang, and it would always "pass".
-    raise SystemExit(
-        f"MIGraphX compile smoke test FAILED: required module missing ({exc}); "
-        "install onnx and numpy in the managed environment and re-run"
-    )
+    raise SystemExit(f"MIGraphX compile smoke test FAILED: onnxruntime unavailable: {exc}")
 
 try:
-    if "MIGraphXExecutionProvider" not in ort.get_available_providers():
-        # Legacy/prebuilt ORT exposes ROCMExecutionProvider instead; the
-        # MIGraphX lazy-compile hang cannot occur there, so skip rather than
-        # fail (provider validation already enforced an AMD EP).
+    available = ort.get_available_providers()
+    if "MIGraphXExecutionProvider" not in available and "ROCMExecutionProvider" in available:
         print("MIGraphX compile smoke test SKIPPED (no MIGraphXExecutionProvider; "
               "legacy ROCMExecutionProvider path)")
         raise SystemExit(0)
+    if "MIGraphXExecutionProvider" not in available:
+        raise SystemExit(f"MIGraphX compile smoke test FAILED: no MIGraphX or legacy ROCm provider: {available}")
+
+    # Only the MIGraphX path needs model-authoring dependencies. Check them
+    # after provider discovery so legacy ROCm installations remain supported.
+    try:
+        import numpy as np
+        from onnx import TensorProto, helper, numpy_helper
+    except ImportError as exc:
+        raise SystemExit(f"MIGraphX compile smoke test FAILED: model dependencies missing: {exc}; "
+                         "install numpy==1.26.4 and onnx==1.17.0 in the managed Python environment")
 
     x = helper.make_tensor_value_info("input", TensorProto.FLOAT, [None, 16, 32])
     y = helper.make_tensor_value_info("output", TensorProto.FLOAT, [None, 32])
@@ -464,6 +494,7 @@ try:
 
     opts = ort.SessionOptions()
     opts.log_severity_level = 3
+    opts.enable_profiling = True
     sess = ort.InferenceSession(
         model.SerializeToString(),
         opts,
@@ -485,8 +516,66 @@ try:
             f"MIGraphXExecutionProvider (providers={providers})"
         )
     sess.disable_fallback()
-    sess.run(None, {"input": np.random.randn(1, 16, 32).astype(np.float32)})
-    print("MIGraphX compile smoke test OK")
+    try:
+        sess.run(None, {"input": np.random.randn(1, 16, 32).astype(np.float32)})
+    finally:
+        profile_path = sess.end_profiling()
+    try:
+        with open(profile_path, encoding="utf-8") as profile_file:
+            profile = json.load(profile_file)
+    finally:
+        try:
+            os.remove(profile_path)
+        except OSError:
+            pass
+    # ORT's MIGraphX GetSubGraph names its MetaDef with the graph name, model
+    # hash and partition id. GraphPartitioner uses that name as the fused
+    # KernelDef's op name and adds a provider prefix and index to the node
+    # name. The profiler emits that node name plus `_kernel_time` and records
+    # the kernel's op/provider. A shorter MGXKernel op label is only evidence
+    # when paired with the same smoke graph's fused execution event.
+    graph_kernel = re.compile(
+        r"(?:MIGraphXExecutionProvider_)?(MGXKernel_graph_smoke_[0-9]+_[0-9]+)"
+        r"(?:_[0-9]+)?_kernel_time"
+    )
+    if not isinstance(profile, list):
+        raise SystemExit("MIGraphX compile smoke test FAILED: malformed ORT profile")
+    node_events = [
+        event for event in profile
+        if isinstance(event, dict)
+        and event.get("cat") == "Node"
+        and isinstance(event.get("args"), dict)
+    ]
+    migraphx_nodes = []
+    for event in node_events:
+        name = event.get("name")
+        args = event["args"]
+        if args.get("provider") != "MIGraphXExecutionProvider" or not isinstance(name, str):
+            continue
+        match = graph_kernel.fullmatch(name)
+        if match and args.get("op_name") in ("MGXKernel", match[1]):
+            migraphx_nodes.append(event)
+    if not migraphx_nodes:
+        assigned = sorted({
+            f"{event['args'].get('provider', '<missing>')}:{event['args'].get('op_name', '<unknown>')} "
+            f"name={event.get('name', '<missing>')}"
+            for event in node_events
+        })
+        raise SystemExit(
+            "MIGraphX compile smoke test FAILED: profiler did not show this graph's "
+            "MGXKernel partition assigned to MIGraphXExecutionProvider "
+            f"(node provider:op:name assignments={assigned})"
+        )
+    # A partial MIGraphX partition of Gather/Squeeze alone cannot exercise
+    # matrix compilation if ORT assigned MatMul (or its fusion) elsewhere.
+    if any(event["args"].get("provider") != "MIGraphXExecutionProvider"
+           and event["args"].get("op_name") in ("MatMul", "Gemm", "FusedMatMul")
+           for event in node_events):
+        raise SystemExit(
+            "MIGraphX compile smoke test FAILED: smoke matrix compute still executed outside MIGraphX"
+        )
+    print("MIGraphX compile smoke test VERIFIED: profiler confirms "
+          f"{len(migraphx_nodes)} node(s) assigned to MIGraphXExecutionProvider")
 finally:
     signal.setitimer(signal.ITIMER_REAL, 0)
 "#;
@@ -496,7 +585,8 @@ finally:
             // External hard kill (see doc comment): 120s wall clock, generous
             // vs the script's internal 90s SIGALRM.
             args: vec![
-                "120".to_string(),
+                "--kill-after=5s".to_string(),
+                "120s".to_string(),
                 self.config.python_bin.clone(),
                 "-c".to_string(),
                 script.trim().to_string(),
@@ -1247,12 +1337,18 @@ mod tests {
         // External hard kill first: GNU timeout wraps python -c script. A bare
         // SIGALRM cannot preempt a hang inside MIGraphX's C++ compile.
         assert_eq!(cmd.program, "timeout");
-        assert_eq!(cmd.args[0], "120");
-        assert_eq!(cmd.args[1], "python3");
+        assert_eq!(cmd.args[0], "--kill-after=5s");
+        assert_eq!(cmd.args[1], "120s");
+        assert_eq!(cmd.args[2], "python3");
         assert!(cmd.args.contains(&"-c".to_string()));
-        let script = &cmd.args[3];
+        let script = &cmd.args[4];
         assert!(script.contains("signal.SIGALRM")); // in-process guard
         assert!(script.contains("MIGraphXExecutionProvider"));
+        assert!(
+            script.find("get_available_providers").unwrap()
+                < script.find("from onnx import").unwrap(),
+            "legacy provider detection must precede authoring dependency import"
+        );
         assert!(script.contains("migraphx_exhaustive_tune"));
         assert!(script.contains("sess.run")); // exercises lazy Compile()
         assert!(script.contains("CPUExecutionProvider"));
@@ -1260,6 +1356,12 @@ mod tests {
         // provider must be claimed AND the fallback forbidden before run().
         assert!(script.contains("sess.get_providers()"));
         assert!(script.contains("sess.disable_fallback()"));
+        assert!(script.contains("opts.enable_profiling = True"));
+        assert!(script.contains("sess.end_profiling()"));
+        assert!(script.contains("MIGraphXExecutionProvider\" not in providers"));
+        assert!(script.contains("event.get(\"cat\") == \"Node\""));
+        assert!(script.contains("MGXKernel_graph_smoke_"));
+        assert!(script.contains("did not show this graph's"));
         // guard must fire BEFORE inference, never after a CPU-run "OK".
         let guard_at = script
             .find("MIGraphXExecutionProvider\" not in providers")
@@ -1276,7 +1378,7 @@ mod tests {
         // Assert structurally rather than by string: the import handler must
         // raise, and it must come before anything that could claim success.
         let import_fail_at = script
-            .find("required module missing")
+            .find("model dependencies missing")
             .expect("missing-module failure present");
         let assert_at = script
             .find("sess.disable_fallback()")
@@ -1303,6 +1405,159 @@ mod tests {
         );
         assert!(script.contains("SKIPPED"));
         assert!(cmd.env.is_empty());
+    }
+
+    #[test]
+    fn test_migraphx_smoke_dependency_provisioning_is_provider_gated() {
+        let cmd = OnnxRuntimeInstaller::with_defaults().build_migraphx_smoke_dependencies_command();
+        assert_eq!(cmd.program, "python3");
+        let script = &cmd.args[1];
+        assert!(
+            script.find("get_available_providers").unwrap()
+                < script.find("subprocess.check_call").unwrap()
+        );
+        assert!(script.contains("importlib.util.find_spec"));
+        assert!(script.contains("onnxruntime as ort"));
+        assert!(script.contains("numpy==1.26.4"));
+        assert!(script.contains("onnx==1.17.0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn smoke_requires_profiler_evidence_of_migraphx_node_placement() {
+        use serde_json::json;
+        use std::process::Command;
+
+        let root = tempfile::tempdir().unwrap();
+        let installer = OnnxRuntimeInstaller::with_defaults();
+        let smoke = installer.build_migraphx_compile_smoke_command();
+        let run = |profile: &serde_json::Value| {
+            Command::new(&smoke.program)
+                .args(&smoke.args)
+                .env("PYTHONPATH", root.path())
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .env("ONNX_SMOKE_TEST_PROFILE", profile.to_string())
+                .output()
+                .expect("timeout/python should execute")
+        };
+
+        // No numpy/onnx test doubles are present. A legacy ROCm runtime must
+        // skip before importing either optional authoring dependency.
+        std::fs::write(
+            root.path().join("onnxruntime.py"),
+            "__version__='test'\ndef get_available_providers(): return ['ROCMExecutionProvider']\n",
+        )
+        .unwrap();
+        let legacy = run(&json!([]));
+        assert!(
+            legacy.status.success(),
+            "legacy path should skip: {}",
+            String::from_utf8_lossy(&legacy.stderr)
+        );
+        assert!(String::from_utf8_lossy(&legacy.stdout).contains("SKIPPED"));
+
+        std::fs::write(
+            root.path().join("numpy.py"),
+            r#"
+class A:
+ def astype(self, *_): return self
+class R:
+ def randn(self, *args): return A()
+random=R()
+def array(*args, **kwargs): return A()
+float32=object(); int64=object()
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("onnx.py"),
+            r#"
+class T: FLOAT=1
+TensorProto=T()
+class H:
+ def make_tensor_value_info(self,*a): return object()
+ def make_node(self,*a,**k): return object()
+ def make_graph(self,*a,**k): return object()
+ def make_model(self,*a,**k):
+  class M:
+   ir_version=0
+   def SerializeToString(self): return b'x'
+  return M()
+ def make_opsetid(self,*a): return object()
+helper=H()
+class NH:
+ def from_array(self,*a,**k): return object()
+numpy_helper=NH()
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("onnxruntime.py"),
+            r#"
+__version__='test'
+def get_available_providers(): return ['MIGraphXExecutionProvider','CPUExecutionProvider']
+class SessionOptions: pass
+class S:
+ def get_providers(self): return ['MIGraphXExecutionProvider','CPUExecutionProvider']
+ def disable_fallback(self): self.fallback_disabled = True
+ def run(self,*a): assert self.fallback_disabled
+ def end_profiling(self):
+  import os, tempfile
+  with tempfile.NamedTemporaryFile(mode='w', delete=False) as f:
+   f.write(os.environ['ONNX_SMOKE_TEST_PROFILE'])
+   return f.name
+def InferenceSession(model, options, **kwargs):
+ assert options.enable_profiling is True
+ return S()
+"#,
+        )
+        .unwrap();
+
+        let gpu = "MIGraphXExecutionProvider";
+        let cpu = "CPUExecutionProvider";
+        let name = "MIGraphXExecutionProvider_MGXKernel_graph_smoke_12345_0_1_kernel_time";
+        let op = "MGXKernel_graph_smoke_12345_0";
+        let event = |cat: &str, name: &str, provider: &str, op: &str| json!({"cat": cat, "name": name, "args": {"provider": provider, "op_name": op}});
+        let fused = event("Node", name, gpu, op);
+        let cpu_matmul = event("Node", "MatMul_0_kernel_time", cpu, "MatMul");
+        for valid in [&fused, &event("Node", name, gpu, "MGXKernel")] {
+            let output = run(&json!([valid]));
+            assert!(
+                output.status.success(),
+                "MIGraphX node assignment must pass: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("profiler confirms"));
+        }
+
+        // An unrelated MIGraphX partition and a provider-owned copy/control
+        // op are not evidence that this smoke graph reached the fused kernel.
+        for invalid in [
+            cpu_matmul.clone(),
+            event("Node", name, cpu, op),
+            event(
+                "Node",
+                "MGXKernel_graph_other_12345_0_kernel_time",
+                gpu,
+                "MGXKernel_graph_other_12345_0",
+            ),
+            event("Node", "MemcpyToHost_0_kernel_time", gpu, "MemcpyToHost"),
+            event("Node", name, gpu, "Shape"),
+            event("Node", name, gpu, "MGXKernel_graph_smoke_12345_9"),
+            event("Node", "MGXKernel_graph_smoke_12345_0", gpu, op),
+            event("Session", name, gpu, op),
+        ] {
+            let output = run(&json!([invalid]));
+            assert!(
+                !output.status.success(),
+                "unrelated profile evidence must fail: {invalid}"
+            );
+            assert!(String::from_utf8_lossy(&output.stderr).contains("did not show this graph's"));
+        }
+        let partial_partition = run(&json!([fused, cpu_matmul]));
+        assert!(!partial_partition.status.success());
+        assert!(String::from_utf8_lossy(&partial_partition.stderr)
+            .contains("smoke matrix compute still executed outside MIGraphX"));
     }
 
     #[test]

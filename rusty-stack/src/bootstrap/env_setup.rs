@@ -691,9 +691,11 @@ impl<'a> DeviceMask<'a> {
             Self::Ordinal(_) => "HIP/CUDA carry VISIBLE POSITIONS (0,1,… over the\n\
                 # ROCr-filtered set), never the physical ordinals: HIP_VISIBLE_DEVICES\n\
                 # filters within the already-renumbered set, so a physical mask here\n\
-                # can filter out every device.".to_string(),
+                # can filter out every device."
+                .to_string(),
             Self::Uuid(_) => "the same UUIDs are valid at every layer, so HIP/CUDA\n\
-                # alias ROCR verbatim.".to_string(),
+                # alias ROCR verbatim."
+                .to_string(),
         }
     }
 
@@ -712,9 +714,9 @@ impl<'a> DeviceMask<'a> {
 
 /// Is `token` a GPU-<uuid> identity token rather than a bare ROCr ordinal?
 fn is_gpu_uuid_token(token: &str) -> bool {
-    token
-        .strip_prefix("GPU-")
-        .is_some_and(|uuid| !uuid.is_empty() && uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+    token.strip_prefix("GPU-").is_some_and(|uuid| {
+        !uuid.is_empty() && uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    })
 }
 
 /// Generate the environment file content.
@@ -739,9 +741,20 @@ pub fn generate_env_file_content(
     let hsa_override_line = if rocm_version_is_therock(rocm_version) {
         "# TheRock runtime (7.14+/10.x): HSA_OVERRIDE_GFX_VERSION breaks HSA init; keep it unset.\nunset HSA_OVERRIDE_GFX_VERSION".to_string()
     } else {
-        format!("export HSA_OVERRIDE_GFX_VERSION={hsa_override_gfx_version}")
+        format!(
+            "export HSA_OVERRIDE_GFX_VERSION={}",
+            bash_quote(hsa_override_gfx_version)
+        )
     };
     let home = std::env::var("HOME").unwrap_or_else(|_| "$HOME".to_string());
+    let rocm_path_q = bash_quote(rocm_path);
+    let rocm_version_q = bash_quote(rocm_version);
+    let rocm_channel_q = bash_quote(rocm_channel);
+    let gpu_arch_q = bash_quote(gpu_arch);
+    let python_bin_q = bash_quote(python_bin);
+    let onnx_path_q = bash_quote(&format!(
+        "{home}/onnxruntime_build/onnxruntime/build/Linux/Release"
+    ));
     // RCCL overlay env is MANAGED here (the persistent-env generator is the
     // single source of truth for env vars — components no longer write env files).
     let rccl_block = rccl_overlay_bash_block(&home);
@@ -773,16 +786,16 @@ export PYTORCH_ROCM_DEVICE=0
 
 # ROCm Settings
 # Only set if not already set
-if [ -z "${{ROCM_HOME:-}}" ]; then export ROCM_HOME={rocm_path}; fi
-if [ -z "${{ROCM_PATH:-}}" ]; then export ROCM_PATH={rocm_path}; fi
-if [ -z "${{HIP_PATH:-}}" ]; then export HIP_PATH={rocm_path}; fi
-if [ -z "${{CUDA_HOME:-}}" ]; then export CUDA_HOME={rocm_path}; fi
-if [ -z "${{ROCM_VERSION:-}}" ]; then export ROCM_VERSION={rocm_version}; fi
-if [ -z "${{ROCM_CHANNEL:-}}" ]; then export ROCM_CHANNEL={rocm_channel}; fi
+if [ -z "${{ROCM_HOME:-}}" ]; then export ROCM_HOME={rocm_path_q}; fi
+if [ -z "${{ROCM_PATH:-}}" ]; then export ROCM_PATH={rocm_path_q}; fi
+if [ -z "${{HIP_PATH:-}}" ]; then export HIP_PATH={rocm_path_q}; fi
+if [ -z "${{CUDA_HOME:-}}" ]; then export CUDA_HOME={rocm_path_q}; fi
+if [ -z "${{ROCM_VERSION:-}}" ]; then export ROCM_VERSION={rocm_version_q}; fi
+if [ -z "${{ROCM_CHANNEL:-}}" ]; then export ROCM_CHANNEL={rocm_channel_q}; fi
 # GPU arch identity is MANAGED (unconditional): must match detected hardware.
-export GPU_ARCH={gpu_arch}
-export PYTORCH_ROCM_ARCH={gpu_arch}
-export GPU_ARCHS={gpu_arch}
+export GPU_ARCH={gpu_arch_q}
+export PYTORCH_ROCM_ARCH={gpu_arch_q}
+export GPU_ARCHS={gpu_arch_q}
 # libdrm amdgpu ASIC id table (ROCm's amdgpu.ids lookup)
 export AMDGPU_ASIC_ID_TABLE_PATH=/usr/share/libdrm/amdgpu.ids
 export AMDGPU_ASIC_ID_TABLE_PATHS=/usr/share/libdrm
@@ -791,14 +804,23 @@ export AMDGPU_ASIC_ID_TABLE_PATHS=/usr/share/libdrm
 # Idempotent: prepend the ROCm bin/lib blocks only if not already on the var, so
 # re-sourcing the env never grows PATH/LD_LIBRARY_PATH (the old un-guarded
 # `:$PATH` form accumulated a duplicate entry per source).
-case ":${{PATH:-}}:" in *:"{rocm_path}/bin":*) ;; *) export PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games:{rocm_path}/bin:{rocm_path}/hip/bin:${{PATH:-}}";; esac
+_mlstack_rocm_path={rocm_path_q}
+case ":${{PATH:-}}:" in *:"${{_mlstack_rocm_path}}/hip/bin":*) ;; *) export PATH="${{_mlstack_rocm_path}}/hip/bin:${{PATH:-}}";; esac
+case ":${{PATH:-}}:" in *:"${{_mlstack_rocm_path}}/bin":*) ;; *) export PATH="${{_mlstack_rocm_path}}/bin:${{PATH:-}}";; esac
+case ":${{PATH:-}}:" in *:/usr/games:*) ;; *) export PATH="/usr/games:${{PATH:-}}";; esac
+case ":${{PATH:-}}:" in *:/usr/local/games:*) ;; *) export PATH="/usr/local/games:${{PATH:-}}";; esac
+case ":${{PATH:-}}:" in *:/bin:*) ;; *) export PATH="/bin:${{PATH:-}}";; esac
+case ":${{PATH:-}}:" in *:/usr/bin:*) ;; *) export PATH="/usr/bin:${{PATH:-}}";; esac
+case ":${{PATH:-}}:" in *:/usr/local/bin:*) ;; *) export PATH="/usr/local/bin:${{PATH:-}}";; esac
 # R04: ~/.mlstack/bin holds the component-managed launchers (ft, vllm-serve,
 # llama-serve). Prepended on EVERY source, guarded against duplicates, and kept
 # OUTSIDE the ROCm-bin case above — that guard skips its whole line on a host
 # which already has {rocm_path}/bin, which silently dropped the launchers from
 # PATH and made every managed command "command not found".
 case ":${{PATH:-}}:" in *:"$HOME/.mlstack/bin":*) ;; *) export PATH="$HOME/.mlstack/bin:${{PATH:-}}";; esac
-case ":${{LD_LIBRARY_PATH:-}}:" in *:"{rocm_path}/lib":*) ;; *) export LD_LIBRARY_PATH="$HOME/.mlstack/libmpi-compat:$HOME/.mlstack/libmpi-compat-user-$(id -u):{rocm_path}/lib:{rocm_path}/hip/lib:{rocm_path}/opencl/lib:${{LD_LIBRARY_PATH:-}}";; esac
+case ":${{LD_LIBRARY_PATH:-}}:" in *:"${{_mlstack_rocm_path}}/opencl/lib":*) ;; *) export LD_LIBRARY_PATH="${{_mlstack_rocm_path}}/opencl/lib:${{LD_LIBRARY_PATH:-}}";; esac
+case ":${{LD_LIBRARY_PATH:-}}:" in *:"${{_mlstack_rocm_path}}/hip/lib":*) ;; *) export LD_LIBRARY_PATH="${{_mlstack_rocm_path}}/hip/lib:${{LD_LIBRARY_PATH:-}}";; esac
+case ":${{LD_LIBRARY_PATH:-}}:" in *:"${{_mlstack_rocm_path}}/lib":*) ;; *) export LD_LIBRARY_PATH="$HOME/.mlstack/libmpi-compat:$HOME/.mlstack/libmpi-compat-user-$(id -u):${{_mlstack_rocm_path}}/lib:${{LD_LIBRARY_PATH:-}}";; esac
 {rccl_block}
 {migx_block}
 
@@ -853,32 +875,43 @@ export UV_SYSTEM_PYTHON=1
 # Python Interpreter
 # Canonical Python binary — all ML components install to this interpreter.
 # Ensures a single unified environment regardless of how many Pythons exist.
-export MLSTACK_PYTHON_BIN={python_bin}
-export UV_PYTHON={python_bin}
+export MLSTACK_PYTHON_BIN={python_bin_q}
+export UV_PYTHON={python_bin_q}
 
 # Flash Attention AMD
 export FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE
 
 # ONNX Runtime Settings
 # Only add if not already in PYTHONPATH
-if ! echo "${{PYTHONPATH:-}}" | grep -q "{home}/onnxruntime_build/onnxruntime/build/Linux/Release"; then
-  export PYTHONPATH={home}/onnxruntime_build/onnxruntime/build/Linux/Release:${{PYTHONPATH:-}}
-fi
+_mlstack_onnx_path={onnx_path_q}
+case ":${{PYTHONPATH:-}}:" in *:"${{_mlstack_onnx_path}}":*) ;; *) export PYTHONPATH="${{_mlstack_onnx_path}}${{PYTHONPATH:+:${{PYTHONPATH}}}}";; esac
 "#,
         date = chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-        rocm_path = rocm_path,
-        rocm_version = rocm_version,
-        rocm_channel = rocm_channel,
-        gpu_arch = gpu_arch,
+        rocm_path_q = rocm_path_q,
+        rocm_version_q = rocm_version_q,
+        rocm_channel_q = rocm_channel_q,
+        gpu_arch_q = gpu_arch_q,
         hsa_override_line = hsa_override_line,
-        home = home,
-        python_bin = python_bin,
+        onnx_path_q = onnx_path_q,
+        python_bin_q = python_bin_q,
         rocr_visible_devices = mask.rocr_value(),
         hip_mask_comment = mask.hip_mask_comment(),
         hip_layer_export = mask.bash_layer_export(),
         rccl_block = rccl_block,
         migx_block = migx_block,
     )
+}
+
+fn bash_quote(value: &str) -> String {
+    let safe = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._:@%+=,-".contains(c));
+    if safe {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
 }
 
 /// Generate a fish-compatible environment file.
@@ -896,15 +929,32 @@ pub fn generate_fish_env_file_content(
     hsa_override_gfx_version: &str,
     python_bin: &str,
 ) -> String {
+    fn fish_quote(value: &str) -> String {
+        format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
+    }
     let hsa_override_line_fish = if rocm_version_is_therock(rocm_version) {
         "# TheRock runtime (7.14+/10.x): HSA_OVERRIDE_GFX_VERSION breaks HSA init; keep it unset.\nset -e HSA_OVERRIDE_GFX_VERSION".to_string()
     } else {
-        format!("set -gx HSA_OVERRIDE_GFX_VERSION {hsa_override_gfx_version}")
+        format!(
+            "set -gx HSA_OVERRIDE_GFX_VERSION {}",
+            fish_quote(hsa_override_gfx_version)
+        )
     };
     let home = std::env::var("HOME").unwrap_or_else(|_| "$HOME".to_string());
 
     // Build ONNX Runtime PYTHONPATH check
     let onnx_path = format!("{home}/onnxruntime_build/onnxruntime/build/Linux/Release");
+    let rocm_path_q = fish_quote(rocm_path);
+    let rocm_bin_q = fish_quote(&format!("{rocm_path}/bin"));
+    let rocm_hip_bin_q = fish_quote(&format!("{rocm_path}/hip/bin"));
+    let rocm_lib_q = fish_quote(&format!("{rocm_path}/lib"));
+    let rocm_hip_lib_q = fish_quote(&format!("{rocm_path}/hip/lib"));
+    let rocm_opencl_lib_q = fish_quote(&format!("{rocm_path}/opencl/lib"));
+    let rocm_version_q = fish_quote(rocm_version);
+    let rocm_channel_q = fish_quote(rocm_channel);
+    let gpu_arch_q = fish_quote(gpu_arch);
+    let python_bin_q = fish_quote(python_bin);
+    let onnx_path_q = fish_quote(&onnx_path);
     // RCCL overlay env is MANAGED here (single source of truth — no component env files).
     let rccl_block = rccl_overlay_fish_block(&home);
     // Patched MIGraphX core overlay — emitted only when the fixed core is present.
@@ -933,30 +983,40 @@ set -gx ROCR_VISIBLE_DEVICES {rocr_visible_devices}
 set -gx PYTORCH_ROCM_DEVICE 0
 
 # --- ROCm Settings ---
-set -q ROCM_HOME; or set -gx ROCM_HOME {rocm_path}
-set -q ROCM_PATH; or set -gx ROCM_PATH {rocm_path}
-set -q HIP_PATH; or set -gx HIP_PATH {rocm_path}
-set -q CUDA_HOME; or set -gx CUDA_HOME {rocm_path}
-set -q ROCM_VERSION; or set -gx ROCM_VERSION {rocm_version}
-set -q ROCM_CHANNEL; or set -gx ROCM_CHANNEL {rocm_channel}
+if not set -q ROCM_HOME; or test -z "$ROCM_HOME"; set -gx ROCM_HOME {rocm_path_q}; end
+if not set -q ROCM_PATH; or test -z "$ROCM_PATH"; set -gx ROCM_PATH {rocm_path_q}; end
+if not set -q HIP_PATH; or test -z "$HIP_PATH"; set -gx HIP_PATH {rocm_path_q}; end
+if not set -q CUDA_HOME; or test -z "$CUDA_HOME"; set -gx CUDA_HOME {rocm_path_q}; end
+if not set -q ROCM_VERSION; or test -z "$ROCM_VERSION"; set -gx ROCM_VERSION {rocm_version_q}; end
+if not set -q ROCM_CHANNEL; or test -z "$ROCM_CHANNEL"; set -gx ROCM_CHANNEL {rocm_channel_q}; end
 # GPU arch identity is MANAGED (unconditional): must match detected hardware.
-set -gx GPU_ARCH {gpu_arch}
-set -gx PYTORCH_ROCM_ARCH {gpu_arch}
-set -gx GPU_ARCHS {gpu_arch}
+set -gx GPU_ARCH {gpu_arch_q}
+set -gx PYTORCH_ROCM_ARCH {gpu_arch_q}
+set -gx GPU_ARCHS {gpu_arch_q}
 set -gx AMDGPU_ASIC_ID_TABLE_PATH /usr/share/libdrm/amdgpu.ids
 set -gx AMDGPU_ASIC_ID_TABLE_PATHS /usr/share/libdrm
 
 # --- Path Settings ---
 # Idempotent: prepend the ROCm bin/lib blocks only if not already on the var, so
 # re-sourcing never grows PATH/LD_LIBRARY_PATH (no per-source duplicate buildup).
-contains -- {rocm_path}/bin $PATH; or set -gx PATH /usr/local/bin /usr/bin /bin /usr/local/games /usr/games {rocm_path}/bin {rocm_path}/hip/bin $PATH
+# Each managed ROCm entry is guarded independently. Grouping HIP with the
+# prefix bin made an already-present HIP path get prepended a second time.
+contains -- {rocm_hip_bin_q} $PATH; or set -gx PATH {rocm_hip_bin_q} $PATH
+contains -- {rocm_bin_q} $PATH; or set -gx PATH {rocm_bin_q} $PATH
+contains -- /usr/games $PATH; or set -gx PATH /usr/games $PATH
+contains -- /usr/local/games $PATH; or set -gx PATH /usr/local/games $PATH
+contains -- /bin $PATH; or set -gx PATH /bin $PATH
+contains -- /usr/bin $PATH; or set -gx PATH /usr/bin $PATH
+contains -- /usr/local/bin $PATH; or set -gx PATH /usr/local/bin $PATH
 # R04: ~/.mlstack/bin holds the component-managed launchers (ft, vllm-serve,
 # llama-serve). A fish session fed only by this conf.d mirror did not get the
 # dir on PATH — bash did, via the ROCm bin case — so every managed launcher was
 # "command not found" in fish alone. Guarded with `contains`, like the ROCm
 # entries, so re-sourcing never duplicates it.
 contains -- $HOME/.mlstack/bin $PATH; or set -gx PATH $HOME/.mlstack/bin $PATH
-contains -- {rocm_path}/lib $LD_LIBRARY_PATH; or set -gx LD_LIBRARY_PATH $HOME/.mlstack/libmpi-compat $HOME/.mlstack/libmpi-compat-user-(id -u) {rocm_path}/lib {rocm_path}/hip/lib {rocm_path}/opencl/lib $LD_LIBRARY_PATH
+contains -- {rocm_opencl_lib_q} $LD_LIBRARY_PATH; or set -gx LD_LIBRARY_PATH {rocm_opencl_lib_q} $LD_LIBRARY_PATH
+contains -- {rocm_hip_lib_q} $LD_LIBRARY_PATH; or set -gx LD_LIBRARY_PATH {rocm_hip_lib_q} $LD_LIBRARY_PATH
+contains -- {rocm_lib_q} $LD_LIBRARY_PATH; or set -gx LD_LIBRARY_PATH "$HOME/.mlstack/libmpi-compat" "$HOME/.mlstack/libmpi-compat-user-$(id -u)" {rocm_lib_q} $LD_LIBRARY_PATH
 {rccl_block}
 {migx_block}
 
@@ -994,8 +1054,8 @@ set -gx UV_SYSTEM_PYTHON 1
 # --- Python Interpreter ---
 # Canonical Python binary — all ML components install to this interpreter.
 # Ensures a single unified environment regardless of how many Pythons exist.
-set -gx MLSTACK_PYTHON_BIN {python_bin}
-set -gx UV_PYTHON {python_bin}
+set -gx MLSTACK_PYTHON_BIN {python_bin_q}
+set -gx UV_PYTHON {python_bin_q}
 
 # --- Flash Attention AMD ---
 set -gx FLASH_ATTENTION_TRITON_AMD_ENABLE TRUE
@@ -1013,21 +1073,26 @@ set -gx UCX_MEMTYPE_CACHE no
 set -gx UCX_LOG_LEVEL error
 
 # --- ONNX Runtime Settings ---
-if not string match -q '*{onnx_path}*' "$PYTHONPATH"
-    set -gx PYTHONPATH {onnx_path} $PYTHONPATH
+if not contains -- {onnx_path_q} (string split : -- "$PYTHONPATH")
+    set -gx PYTHONPATH {onnx_path_q} $PYTHONPATH
 end
 "##,
         date = chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
         rocr_visible_devices = mask.rocr_value(),
         hip_mask_comment = mask.hip_mask_comment(),
         hip_layer_export = mask.fish_layer_export(),
-        rocm_path = rocm_path,
-        rocm_version = rocm_version,
-        rocm_channel = rocm_channel,
-        gpu_arch = gpu_arch,
+        rocm_path_q = rocm_path_q,
+        rocm_bin_q = rocm_bin_q,
+        rocm_hip_bin_q = rocm_hip_bin_q,
+        rocm_lib_q = rocm_lib_q,
+        rocm_hip_lib_q = rocm_hip_lib_q,
+        rocm_opencl_lib_q = rocm_opencl_lib_q,
+        rocm_version_q = rocm_version_q,
+        rocm_channel_q = rocm_channel_q,
+        gpu_arch_q = gpu_arch_q,
         hsa_override_line_fish = hsa_override_line_fish,
-        python_bin = python_bin,
-        onnx_path = onnx_path,
+        python_bin_q = python_bin_q,
+        onnx_path_q = onnx_path_q,
         rccl_block = rccl_block,
         migx_block = migx_block,
     )
@@ -1086,12 +1151,14 @@ pub fn rccl_overlay_bash_block(home: &str) -> String {
     if !std::path::Path::new(&rccl_active_dir(home)).exists() {
         return String::new();
     }
-    let sha_line = match rccl_overlay_sha256(&rccl_active_dir(home)) {
-        // Quoted for defense-in-depth (the value is already validated 64-hex
-        // upstream, so it carries no metacharacters — but quoting keeps the
-        // sourced line robust if the validation contract ever loosens).
-        Some(sha) => format!("  export MLSTACK_RCCL_OVERLAY_SHA256=\"{sha}\""),
-        None => "  # MLSTACK_RCCL_OVERLAY_SHA256 omitted (manifest missing or invalid)".to_string(),
+    let sha_line = if rccl_overlay_sha256(&rccl_active_dir(home)).is_some() {
+        // Read the *current* receipt at source time. The active symlink can be
+        // switched by a later component refresh without rewriting ~/.mlstack_env.
+        r#"  unset MLSTACK_RCCL_OVERLAY_SHA256
+  _mlstack_rccl_sha=$(sed -n 's/^sha256=//p' "$HOME/.mlstack/components/rccl/active/manifest" 2>/dev/null | head -n 1)
+  case "$_mlstack_rccl_sha" in *[!0-9a-fA-F]*|'') ;; *) if [ "${#_mlstack_rccl_sha}" -eq 64 ]; then export MLSTACK_RCCL_OVERLAY_SHA256="$_mlstack_rccl_sha"; fi;; esac"#.to_string()
+    } else {
+        "  # MLSTACK_RCCL_OVERLAY_SHA256 omitted (manifest missing or invalid)".to_string()
     };
     format!(
         r#"
@@ -1250,13 +1317,41 @@ end
 /// so this is exact: it never reports "equivalent" for bodies that differ in
 /// any non-timestamp byte.
 pub fn env_content_equivalent(a: &str, b: &str) -> bool {
-    let drop_date_line = |body: &str| {
-        body.lines()
-            .filter(|l| !l.trim_start().starts_with("# Date:"))
-            .collect::<Vec<_>>()
-            .join("\n")
+    let drop_generated_date = |body: &str| {
+        let mut lines = body.lines().collect::<Vec<_>>();
+        // Only ignore the timestamp at the known generated-header position.
+        // User comments elsewhere (including hand-written `# Date:` notes) are
+        // content and must continue to participate in equivalence.
+        let generated_header = lines.first() == Some(&"# ML Stack Environment File")
+            || lines.first() == Some(&"# ML Stack Environment File — Fish Shell Native");
+        let date_index = if lines.first() == Some(&"# ML Stack Environment File") {
+            2
+        } else if lines.first() == Some(&"# ML Stack Environment File — Fish Shell Native") {
+            2
+        } else {
+            usize::MAX
+        };
+        if generated_header
+            && lines.get(date_index).is_some_and(|line| {
+                line.strip_prefix("# Date: ").is_some_and(|stamp| {
+                    stamp.len() == 19
+                        && stamp.as_bytes()[4] == b'-'
+                        && stamp.as_bytes()[7] == b'-'
+                        && stamp.as_bytes()[10] == b' '
+                        && stamp.as_bytes()[13] == b':'
+                        && stamp.as_bytes()[16] == b':'
+                        && stamp
+                            .chars()
+                            .enumerate()
+                            .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16) || c.is_ascii_digit())
+                })
+            })
+        {
+            lines.remove(date_index);
+        }
+        lines.join("\n")
     };
-    drop_date_line(a) == drop_date_line(b)
+    drop_generated_date(a) == drop_generated_date(b)
 }
 
 /// Append the managed patched-MIGraphX-core LD_LIBRARY_PATH overlay to an
@@ -1613,8 +1708,14 @@ mod tests {
     fn test_check_system_dependency_git() {
         let result = check_system_dependency("git");
         assert_eq!(result.package, "git");
-        // git should be installed on any dev system
-        assert!(result.installed, "git should be installed");
+        // A working executable can be supplied outside the distro package
+        // database (e.g. /usr/local/bin/git). Match the production detector's
+        // package-database answer instead of assuming every CI image owns it
+        // through dpkg/rpm/pacman.
+        assert_eq!(
+            result.installed,
+            check_package_installed(&result.mapped_name)
+        );
     }
 
     #[test]
@@ -1920,6 +2021,122 @@ mod tests {
     }
 
     #[test]
+    fn test_generated_shell_paths_are_literal_and_path_prepend_is_idempotent() {
+        let home = tempfile::Builder::new()
+            .prefix("ML home '$ space ")
+            .tempdir()
+            .unwrap();
+        let rocm = "/opt/ROCm Root/$build's";
+        let python = "/opt/Python Root/$bin's";
+        let bash =
+            generate_env_file_content("0", rocm, "7.2.0", "latest", "gfx1100", "11.0.0", python);
+        let bash_file = home.path().join("env.sh");
+        std::fs::write(&bash_file, &bash).unwrap();
+        let shell_script = format!(
+            "unset ROCM_PATH; PATH={}; . {} || exit 1; printf 'ROCM=<%s>\\nPY=<%s>\\nFIRST=%s\\n' \"$ROCM_PATH\" \"$MLSTACK_PYTHON_BIN\" \"$PATH\"; . {} || exit 1; printf 'REPEAT=%s\\n' \"$PATH\"",
+            bash_quote(&format!("{rocm}/bin")),
+            bash_quote(&bash_file.to_string_lossy()),
+            bash_quote(&bash_file.to_string_lossy()),
+        );
+        let out = run_bash(&shell_script, home.path());
+        assert!(out.contains(&format!("ROCM=<{rocm}>")), "{out}");
+        assert!(out.contains(&format!("PY=<{python}>")), "{out}");
+        let first = tagged_value(&out, "FIRST=");
+        let repeat = tagged_value(&out, "REPEAT=");
+        assert_eq!(
+            first, repeat,
+            "sourcing twice must not duplicate managed PATH entries"
+        );
+        let hip_bin = format!("{rocm}/hip/bin");
+        assert_eq!(
+            first.split(':').filter(|entry| *entry == hip_bin).count(),
+            1
+        );
+
+        let fish = generate_fish_env_file_content(
+            "0", rocm, "7.2.0", "latest", "gfx1100", "11.0.0", python,
+        );
+        assert!(fish.contains("if not set -q ROCM_PATH; or test -z \"$ROCM_PATH\"; set -gx ROCM_PATH '/opt/ROCm Root/$build\\'s'; end"));
+        assert!(fish.contains("set -gx MLSTACK_PYTHON_BIN '/opt/Python Root/$bin\\'s'"));
+        assert!(fish.contains("contains -- '/opt/ROCm Root/$build\\'s/bin' $PATH"));
+        let fish_file = home.path().join("env.fish");
+        std::fs::write(&fish_file, fish).unwrap();
+        let shell_path = fish_quote_for_test(&fish_file.to_string_lossy());
+        let fish_script = format!(
+            "set -e ROCM_PATH; set -gx PATH {} /usr/bin; source {shell_path}; or exit 1; printf 'ROCM=<%s>\\nPY=<%s>\\nFIRST=%s\\n' \"$ROCM_PATH\" \"$MLSTACK_PYTHON_BIN\" (string join : $PATH); source {shell_path}; or exit 1; printf 'REPEAT=%s\\n' (string join : $PATH)",
+            fish_quote_for_test(&format!("{rocm}/bin")),
+        );
+        if let Some(out) = run_fish(&fish_script, home.path()) {
+            assert!(out.contains(&format!("ROCM=<{rocm}>")), "{out}");
+            assert!(out.contains(&format!("PY=<{python}>")), "{out}");
+            let first = tagged_value(&out, "FIRST=");
+            assert_eq!(
+                first,
+                tagged_value(&out, "REPEAT="),
+                "Fish PATH grew on re-source"
+            );
+            assert_eq!(
+                first.split(':').filter(|entry| *entry == hip_bin).count(),
+                1
+            );
+        } else {
+            eprintln!("fish not installed; Bash fixture executed, Fish fixture skipped");
+        }
+    }
+
+    #[test]
+    fn generated_shells_default_explicit_empty_rocm_vars_and_do_not_duplicate_hip_paths() {
+        let home = tempfile::tempdir().unwrap();
+        let rocm = "/opt/rocm-fixture";
+        let hip_bin = format!("{rocm}/hip/bin");
+        let hip_lib = format!("{rocm}/hip/lib");
+        let opencl_lib = format!("{rocm}/opencl/lib");
+        let expected_vars_line =
+            "VARS=</opt/rocm-fixture|/opt/rocm-fixture|/opt/rocm-fixture|/opt/rocm-fixture|7.2.0|latest>";
+        let bash =
+            generate_env_file_content("0", rocm, "7.2.0", "latest", "gfx1100", "11.0.0", "python3");
+        let bash_file = home.path().join("env.sh");
+        std::fs::write(&bash_file, bash).unwrap();
+        let script = format!(
+            "export ROCM_HOME= ROCM_PATH= HIP_PATH= CUDA_HOME= ROCM_VERSION= ROCM_CHANNEL=; PATH={hip_bin}:/usr/bin; LD_LIBRARY_PATH={hip_lib}:{opencl_lib}:/custom; . {}; printf 'VARS=<%s|%s|%s|%s|%s|%s>\\nPATH=<%s>\\nLIBS=<%s>\\n' \"$ROCM_HOME\" \"$ROCM_PATH\" \"$HIP_PATH\" \"$CUDA_HOME\" \"$ROCM_VERSION\" \"$ROCM_CHANNEL\" \"$PATH\" \"$LD_LIBRARY_PATH\"",
+            bash_quote(&bash_file.to_string_lossy())
+        );
+        let out = run_bash(&script, home.path());
+        assert!(
+            out.contains(expected_vars_line),
+            "Bash empty-value policy: {out}"
+        );
+        let bash_path = tagged_value(&out, "PATH=");
+        assert_eq!(bash_path.split(':').filter(|p| *p == hip_bin).count(), 1);
+        let bash_libs = tagged_value(&out, "LIBS=");
+        assert_eq!(bash_libs.split(':').filter(|p| *p == hip_lib).count(), 1);
+        assert_eq!(bash_libs.split(':').filter(|p| *p == opencl_lib).count(), 1);
+
+        let fish = generate_fish_env_file_content(
+            "0", rocm, "7.2.0", "latest", "gfx1100", "11.0.0", "python3",
+        );
+        let fish_file = home.path().join("env.fish");
+        std::fs::write(&fish_file, fish).unwrap();
+        let fish_script = format!(
+            "set -gx ROCM_HOME ''; set -gx ROCM_PATH ''; set -gx HIP_PATH ''; set -gx CUDA_HOME ''; set -gx ROCM_VERSION ''; set -gx ROCM_CHANNEL ''; set -gx PATH '{hip_bin}' /usr/bin; set -gx LD_LIBRARY_PATH '{hip_lib}' '{opencl_lib}' /custom; source {}; or exit 1; printf 'VARS=<%s|%s|%s|%s|%s|%s>\\nPATH=<%s>\\nLIBS=<%s>\\n' \"$ROCM_HOME\" \"$ROCM_PATH\" \"$HIP_PATH\" \"$CUDA_HOME\" \"$ROCM_VERSION\" \"$ROCM_CHANNEL\" (string join : $PATH) (string join : $LD_LIBRARY_PATH)",
+            fish_quote_for_test(&fish_file.to_string_lossy())
+        );
+        if let Some(out) = run_fish(&fish_script, home.path()) {
+            assert!(
+                out.contains(expected_vars_line),
+                "Fish empty-value policy: {out}"
+            );
+            let fish_path = tagged_value(&out, "PATH=");
+            assert_eq!(fish_path.split(':').filter(|p| *p == hip_bin).count(), 1);
+            let fish_libs = tagged_value(&out, "LIBS=");
+            assert_eq!(fish_libs.split(':').filter(|p| *p == hip_lib).count(), 1);
+            assert_eq!(fish_libs.split(':').filter(|p| *p == opencl_lib).count(), 1);
+        } else {
+            eprintln!("fish not installed; Bash fixture executed, Fish fixture skipped");
+        }
+    }
+
+    #[test]
     fn test_generate_fish_env_file_has_required_vars() {
         let content = generate_fish_env_file_content(
             "0,1",
@@ -1989,8 +2206,14 @@ mod tests {
         // /tmp roots (rusty_rccl_*_test) let two concurrent test processes delete
         // each other's fixture between creation and assertion.
         let home_no_rccl = tempfile::tempdir().expect("Failed to create temp dir");
-        assert_eq!(rccl_overlay_bash_block(&home_no_rccl.path().to_string_lossy()), "");
-        assert_eq!(rccl_overlay_fish_block(&home_no_rccl.path().to_string_lossy()), "");
+        assert_eq!(
+            rccl_overlay_bash_block(&home_no_rccl.path().to_string_lossy()),
+            ""
+        );
+        assert_eq!(
+            rccl_overlay_fish_block(&home_no_rccl.path().to_string_lossy()),
+            ""
+        );
 
         // Active RCCL overlay → generator emits a guarded, idempotent block that
         // follows the `active` symlink (no component-written env file).
@@ -2008,8 +2231,10 @@ mod tests {
 
         let bash = rccl_overlay_bash_block(&home.to_string_lossy());
         assert!(bash.contains("MLSTACK_RCCL_OVERLAY_LIB"));
-        // SHA is quoted + validated (64-hex). An invalid SHA would be omitted.
-        assert!(bash.contains(&format!("MLSTACK_RCCL_OVERLAY_SHA256=\"{valid_sha}\"")));
+        // The block resolves the validated receipt when sourced, not only when
+        // generated, so a later active-link refresh cannot leave a stale SHA.
+        assert!(bash.contains("_mlstack_rccl_sha=$(sed -n"));
+        assert!(bash.contains("MLSTACK_RCCL_OVERLAY_SHA256=\"$_mlstack_rccl_sha\""));
         // Idempotent guard present (no bare un-guarded prepend).
         assert!(bash.contains("grep -qF"));
         // Single source of truth: does NOT delegate to a component env file.
@@ -2020,6 +2245,21 @@ mod tests {
         assert!(fish.contains(&format!("MLSTACK_RCCL_OVERLAY_SHA256 \"{valid_sha}\"")));
         assert!(fish.contains("contains --"));
         assert!(!fish.contains("env.fish"));
+
+        let updated_sha = "b".repeat(64);
+        std::fs::write(active.join("manifest"), format!("sha256={updated_sha}\n")).unwrap();
+        // The first generated block contains the dynamic reader; source it to
+        // verify a changed receipt is observed without a ~/.mlstack_env rewrite.
+        let block_path = home.join("overlay.sh");
+        std::fs::write(&block_path, &bash).unwrap();
+        let sourced = run_bash(
+            &format!(
+                "source {}; printf 'SHA=%s\\n' \"$MLSTACK_RCCL_OVERLAY_SHA256\"",
+                bash_quote(&block_path.to_string_lossy())
+            ),
+            &home,
+        );
+        assert_eq!(tagged_value(&sourced, "SHA="), updated_sha);
 
         // Invalid SHA (not 64-hex) → omitted, never spliced into the sourced
         // block. Guards against a corrupted/tampered manifest injecting shell.
@@ -2135,7 +2375,13 @@ mod tests {
             "fish failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        Some(clean_terminal_escapes(&String::from_utf8_lossy(&out.stdout)))
+        Some(clean_terminal_escapes(&String::from_utf8_lossy(
+            &out.stdout,
+        )))
+    }
+
+    fn fish_quote_for_test(path: &str) -> String {
+        format!("'{}'", path.replace('\\', "\\\\").replace('\'', "\\'"))
     }
 
     /// Strip ANSI CSI (\`ESC [ … final\`) and OSC (\`ESC ] … BEL|ESC \\\`) sequences,
@@ -2341,7 +2587,9 @@ mod tests {
             "python3",
         );
         assert!(
-            fish.contains("contains -- $HOME/.mlstack/bin $PATH; or set -gx PATH $HOME/.mlstack/bin $PATH"),
+            fish.contains(
+                "contains -- $HOME/.mlstack/bin $PATH; or set -gx PATH $HOME/.mlstack/bin $PATH"
+            ),
             "fish mirror must prepend $HOME/.mlstack/bin behind a contains guard: {fish}"
         );
         // The bash mirror needs its own line: the ROCm-bin \`case\` guard skips its
@@ -2400,7 +2648,7 @@ mod tests {
         ));
         assert!(!env_content_equivalent(
             &body,
-            &body.replace("set -gx GPU_ARCHS gfx1100\n", "")
+            &body.replace("set -gx GPU_ARCHS 'gfx1100'\n", "")
         ));
 
         // The bash generator carries the same per-second stamp.
@@ -2423,6 +2671,18 @@ mod tests {
         assert!(!env_content_equivalent(
             &bash,
             &bash.replace("gfx1100", "gfx1030")
+        ));
+
+        // The timestamp exception is limited to the generated header slot.
+        // A hand-authored Date comment elsewhere remains significant.
+        let with_note = body.replace(
+            "# This file is auto-generated.",
+            "# This file is auto-generated.\n# Date: my deployment note",
+        );
+        assert!(!env_content_equivalent(&body, &with_note));
+        assert!(!env_content_equivalent(
+            &body,
+            &body.replace("# Date: ", "# Date: hand-edited ")
         ));
     }
 
@@ -2519,7 +2779,8 @@ mod tests {
         // UUID mode must be byte-identical to today's output: GPU-<uuid> is a
         // device IDENTITY, valid at ROCR and at HIP/CUDA alike, so all three
         // layers carry the exact detected token list.
-        let mask = "GPU-0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9,GPU-11223344-5566-7788-99aa-bbccddeeff00";
+        let mask =
+            "GPU-0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9,GPU-11223344-5566-7788-99aa-bbccddeeff00";
         let bash = generate_env_file_content(
             mask,
             "/opt/rocm",

@@ -388,17 +388,9 @@ fn detect_path_based(info: &ComponentInfo, home: &Path) -> bool {
 /// import itself. Shared by detection and version lookup so both ask the same
 /// question through the same (resolver-chosen) interpreter.
 fn freetoken_import_ok(home: &Path) -> bool {
-    Command::new(freetoken::freetoken_resolved_venv_python(home))
-        .arg("-c")
-        .arg("import freetoken")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .env_remove("PYTHONPATH")
-        .env_remove("MLSTACK_RCCL_OVERLAY_LIB")
-        .env_remove("MLSTACK_RCCL_OVERLAY_SHA256")
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    crate::component_status::freetoken_import_bounded(
+        &freetoken::freetoken_resolved_venv_python(home),
+    )
 }
 
 /// Command-based detection for tools like rocm-smi.
@@ -410,15 +402,14 @@ fn detect_command_based(info: &ComponentInfo, home: &Path) -> bool {
             .map(|o| o.status.success())
             .unwrap_or(false),
         "llama-cpp" => {
-            // Prefer installer contract: binary under ~/.mlstack/components/llama-cpp/bin
-            // must be functional. Fall back to PATH lookup for manual/system installs.
+            use crate::installers::components::llama_cpp::{
+                has_active_generation, is_llama_cli_functional, is_llama_cli_on_path,
+            };
+            // An active generation is authoritative, including a failed check.
+            // PATH fallback is only for manual/system installs.
             let home_str = home.to_string_lossy();
-            crate::installers::components::llama_cpp::is_llama_cli_functional(&home_str)
-                || Command::new("llama-cli")
-                    .arg("--help")
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false)
+            is_llama_cli_functional(&home_str)
+                || (!has_active_generation(&home_str) && is_llama_cli_on_path())
         }
         "freetoken" => {
             // Dedicated venv: the import only exists under the venv python
@@ -427,17 +418,9 @@ fn detect_command_based(info: &ComponentInfo, home: &Path) -> bool {
             // interpreters through ld.so and breaks venv site resolution —
             // freetoken never uses RCCL, so the overlay is shielded.
             //
-            // R21: the fallback used to be `~/.mlstack/bin/ft`.exists(). The
-            // shim is a STUB that execs the venv entry point, so deleting the
-            // venv left a live +x file that reported "installed" here while
-            // `component_status` (a real import) reported not installed — a
-            // contradiction, and a launcher that could only fail. The receipt
-            // now demands the shim AND the venv it points at.
-            //
-            // R22: the venv comes from the shared resolver, so a
-            // `FREETOKEN_VENV_PYTHON` override is honoured here exactly as it
-            // is in `component_status`.
-            freetoken_import_ok(home) || freetoken::launcher_receipt_present(home)
+            // Readiness is verified launch capability, not mere file presence.
+            // Keep the status and registry on the same bounded import contract.
+            freetoken_import_ok(home) && freetoken::launcher_receipt_present(home)
         }
         _ => false,
     }
@@ -1509,17 +1492,30 @@ mod tests {
 
     /// The launcher shim, a venv layout and a stub interpreter that answers the
     /// import probe. Everything is explicit about `home` — no `$HOME` reads.
+    #[cfg(unix)]
     fn freetoken_fixture(home: &Path, launcher: bool, venv: bool) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let venv_python = freetoken::freetoken_resolved_venv_python(home);
         if launcher {
             let path = freetoken::freetoken_launcher_path(home);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, "#!/bin/sh\nexec \"$HOME/.mlstack/venvs/freetoken/bin/ft\" \"$@\"\n")
-                .unwrap();
+            let target = venv_python.parent().unwrap().join("ft");
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\n# rusty-stack freetoken launcher\nexec \"{}\" \"$@\"\n", target.display()),
+            ).unwrap();
         }
         if venv {
             std::fs::create_dir_all(venv_python.parent().unwrap()).unwrap();
+            std::fs::write(
+                freetoken::freetoken_venv_dir_for(
+                    freetoken::freetoken_venv_python_override().as_deref(),
+                    home,
+                )
+                .join("bin/ft"),
+                "#!/bin/sh\nexit 0\n",
+            )
+            .unwrap();
             // Stands in for the venv interpreter: exit 0 iff import was asked
             // for. `import freetoken` must succeed, the version probe must
             // print something.
@@ -1534,6 +1530,7 @@ case \"$2\" in\n  'import freetoken') exit 0 ;;\n  *__version__*) echo 0.1.3 ;;\
         venv_python
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_freetoken_launcher_without_venv_is_not_installed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1546,6 +1543,7 @@ case \"$2\" in\n  'import freetoken') exit 0 ;;\n  *__version__*) echo 0.1.3 ;;\
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_freetoken_launcher_and_importing_venv_is_installed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1556,6 +1554,7 @@ case \"$2\" in\n  'import freetoken') exit 0 ;;\n  *__version__*) echo 0.1.3 ;;\
         assert_eq!(get_version_with_home("freetoken", home), "0.1.3");
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_freetoken_nothing_present_is_not_installed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1569,6 +1568,7 @@ case \"$2\" in\n  'import freetoken') exit 0 ;;\n  *__version__*) echo 0.1.3 ;;\
     // R22: the registry honours FREETOKEN_VENV_PYTHON
     // -----------------------------------------------------------------------
 
+    #[cfg(unix)]
     #[test]
     fn test_freetoken_registry_uses_the_shared_venv_resolver() {
         // The registry must not re-derive the venv path by hand: it has to ask

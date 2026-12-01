@@ -22,6 +22,8 @@ pub enum LinkOutcome {
     AlreadyLinked,
     /// A real directory/file occupies the slot; left untouched.
     OccupiedByRealDir,
+    /// Symlink installation is not implemented on this platform.
+    UnsupportedPlatform,
 }
 
 /// Ensure `<comfy_install_dir>/custom_nodes/<name>` is a symlink to `node_src`.
@@ -45,15 +47,24 @@ pub fn ensure_custom_node_link(
             if std::fs::read_link(&link)?.as_path() == node_src {
                 return Ok(LinkOutcome::AlreadyLinked);
             }
-            std::fs::remove_file(&link)?;
             #[cfg(unix)]
-            std::os::unix::fs::symlink(node_src, &link)?;
-            Ok(LinkOutcome::Refreshed)
+            {
+                let temp = custom_dir.join(format!(".{name}.link.{}.tmp", std::process::id()));
+                let _ = std::fs::remove_file(&temp);
+                std::os::unix::fs::symlink(node_src, &temp)?;
+                // Rename over the existing symlink atomically. If this fails,
+                // the old working link is retained.
+                std::fs::rename(&temp, &link)?;
+                Ok(LinkOutcome::Refreshed)
+            }
+            #[cfg(not(unix))]
+            { let _ = node_src; Ok(LinkOutcome::UnsupportedPlatform) }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(node_src, &link)?;
-            Ok(LinkOutcome::Created)
+            { std::os::unix::fs::symlink(node_src, &link)?; Ok(LinkOutcome::Created) }
+            #[cfg(not(unix))]
+            { let _ = node_src; Ok(LinkOutcome::UnsupportedPlatform) }
         }
         Err(err) => Err(err),
     }

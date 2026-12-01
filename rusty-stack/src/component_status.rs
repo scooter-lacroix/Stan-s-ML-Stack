@@ -291,7 +291,7 @@ pub fn is_component_installed_by_id(component_id: &str, python_candidates: &[Str
         "fastvideo" => python_candidates.iter().any(|python| {
             python_exec_bounded(
                 python,
-                crate::installers::components::fastvideo::fastvideo_verification_snippet(),
+                &crate::installers::components::fastvideo::fastvideo_verification_command(),
                 std::time::Duration::from_secs(30),
                 "detect fastvideo kernel smoke",
             )
@@ -494,7 +494,7 @@ pub fn component_verification_commands(
             "fastvideo",
             &["fastvideo"],
             python_candidates,
-            crate::installers::components::fastvideo::fastvideo_verification_snippet(),
+            &crate::installers::components::fastvideo::fastvideo_verification_command(),
         )],
         "llama-cpp" => vec![shell_command(
             "llama.cpp",
@@ -641,13 +641,18 @@ pub fn component_verification_commands(
 
 /// The dedicated freetoken venv python (env override or canonical layout).
 fn freetoken_venv_python() -> Option<String> {
+    let home = resolve_component_user_home();
+    let recorded = crate::installers::components::freetoken::freetoken_resolved_venv_dir(Path::new(&home));
+    let recorded_python = crate::installers::components::freetoken::freetoken_venv_python_in(&recorded);
+    if recorded_python.exists() {
+        return Some(recorded_python.to_string_lossy().to_string());
+    }
     if let Ok(value) = env::var("FREETOKEN_VENV_PYTHON") {
         let value = value.trim().to_string();
         if !value.is_empty() {
             return Some(value);
         }
     }
-    let home = resolve_component_user_home();
     let candidate = Path::new(&home)
         .join(".mlstack")
         .join("venvs")
@@ -670,17 +675,32 @@ fn freetoken_installed() -> bool {
     let Some(python) = freetoken_venv_python() else {
         return false;
     };
-    Command::new(&python)
-        .arg("-c")
+    let home = resolve_component_user_home();
+    crate::installers::components::freetoken::launcher_receipt_present_at(
+        Path::new(&home),
+        &crate::installers::components::freetoken::freetoken_venv_from_interpreter(Path::new(&python)),
+    )
+        && freetoken_import_bounded(Path::new(&python))
+}
+
+/// The import is both the readiness signal and bounded, so a stale/broken venv
+/// cannot make component status hang indefinitely.
+pub(crate) fn freetoken_import_bounded(python: &Path) -> bool {
+    let mut cmd = Command::new(python);
+    cmd.arg("-c")
         .arg("import freetoken")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .env_remove("PYTHONPATH")
         .env_remove("MLSTACK_RCCL_OVERLAY_LIB")
-        .env_remove("MLSTACK_RCCL_OVERLAY_SHA256")
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .env_remove("MLSTACK_RCCL_OVERLAY_SHA256");
+    crate::proc_util::run_command_timeout(
+        &mut cmd,
+        "detect FreeToken import",
+        std::time::Duration::from_secs(45),
+    )
+    .map(|output| output.status.success())
+    .unwrap_or(false)
 }
 
 pub fn modules_available(modules: &[String], python_candidates: &[String]) -> bool {
@@ -1520,7 +1540,7 @@ mod tests {
             command.args,
             vec![
                 "-c".to_string(),
-                crate::installers::components::fastvideo::fastvideo_verification_snippet()
+                crate::installers::components::fastvideo::fastvideo_verification_command()
                     .to_string(),
             ]
         );
@@ -1528,7 +1548,6 @@ mod tests {
         let snippet = &command.args[1];
         for anchor in [
             "from fastvideo_kernel import int8_quant",
-            "range(int(discovered.stdout.strip()))",
             "int8_quant(source)",
             "torch.cuda.synchronize()",
             "raise SystemExit",
@@ -1547,9 +1566,27 @@ mod tests {
         assert_eq!(enhanced_fastvideo.len(), 1);
         assert_eq!(
             enhanced_fastvideo[0].args[1],
-            crate::installers::components::fastvideo::fastvideo_verification_snippet()
+            crate::installers::components::fastvideo::fastvideo_verification_command()
         );
         assert_eq!(enhanced_fastvideo[0].modules, vec!["fastvideo".to_string()]);
+
+        let generated =
+            crate::installers::components::fastvideo::fastvideo_verification_command_with_fallback(
+                Some("1,2"),
+            );
+        assert!(
+            generated.contains("setdefault('ROCR_VISIBLE_DEVICES', \"1,2\")"),
+            "fresh-shell Verify must pass canonical physical selection: {generated}"
+        );
+        let explicit =
+            crate::installers::components::fastvideo::fastvideo_verification_command_with_fallback(
+                None,
+            );
+        assert_eq!(
+            explicit,
+            crate::installers::components::fastvideo::fastvideo_verification_snippet(),
+            "explicit masks, including empty, must not be overwritten"
+        );
     }
 
     #[test]

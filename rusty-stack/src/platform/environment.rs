@@ -921,13 +921,19 @@ pub fn normalize_mlstack_env(
 ) -> anyhow::Result<EnvUpdateResult> {
     let env_path = user_home.join(".mlstack_env");
 
-    // R06: BOTH branches below export ORT_MIGRAPHX_MODEL_CACHE_PATH, but nothing
-    // ever created the directory — MIGraphX writes compiled programs there and a
-    // failed save can fail inference inside the ORT MIGraphX EP. Creating it up
-    // front (ahead of the branch) covers the new-file AND the existing-file path
-    // in one place. The error is surfaced with `?`, never swallowed: a cache dir
-    // we cannot create is a silent inference failure later.
-    ensure_migraphx_cache_dir(user_home)?;
+    // The model cache is optional. Do not let an unwritable cache path prevent
+    // the rest of the environment file from being repaired, and do not export
+    // a cache path that we know cannot be created (the EP may fail on writes).
+    let cache_available = match ensure_migraphx_cache_dir(user_home) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!(
+                "Warning: MIGraphX model cache is unavailable at {}: {error}; continuing without enabling it",
+                user_home.join(".mlstack/migraphx_cache").display()
+            );
+            false
+        }
+    };
 
     let rocm_str = rocm_path.to_string_lossy();
     let rocm_lib_path = rocm_path.join("lib");
@@ -941,8 +947,14 @@ pub fn normalize_mlstack_env(
     if env_path.exists() {
         let contents = fs::read_to_string(&env_path)?;
 
-        let (normalized, changed) =
-            normalize_env_contents(&contents, python_bin, &rocm_str, &rocm_lib, &user_home_str);
+        let (normalized, changed) = normalize_env_contents_with_cache(
+            &contents,
+            python_bin,
+            &rocm_str,
+            &rocm_lib,
+            &user_home_str,
+            cache_available,
+        );
 
         if changed {
             fs::write(&env_path, normalized)?;
@@ -956,7 +968,10 @@ pub fn normalize_mlstack_env(
         fs::create_dir_all(parent)?;
     }
 
-    let content = generate_env_file(python_bin, &rocm_str, &rocm_lib, &user_home_str);
+    let mut content = generate_env_file(python_bin, &rocm_str, &rocm_lib, &user_home_str);
+    if !cache_available {
+        content = without_cache_export(&content);
+    }
     fs::write(&env_path, content)?;
     Ok(EnvUpdateResult::Created)
 }
@@ -970,6 +985,17 @@ pub fn normalize_env_contents(
     rocm_home: &str,
     rocm_lib: &str,
     user_home: &str,
+) -> (String, bool) {
+    normalize_env_contents_with_cache(contents, python_bin, rocm_home, rocm_lib, user_home, true)
+}
+
+fn normalize_env_contents_with_cache(
+    contents: &str,
+    python_bin: &str,
+    rocm_home: &str,
+    rocm_lib: &str,
+    user_home: &str,
+    cache_available: bool,
 ) -> (String, bool) {
     let mut changed = false;
     let mut lines: Vec<String> = Vec::new();
@@ -985,6 +1011,13 @@ pub fn normalize_env_contents(
         if let Some(key) = extract_export_key(trimmed) {
             seen_keys.insert(key.clone());
 
+            if key == "ORT_MIGRAPHX_MODEL_CACHE_PATH" && !cache_available {
+                // This is a managed setting. Omitting it is safer than leaving
+                // a stale/unwritable cache export active after mkdir failed.
+                changed = true;
+                continue;
+            }
+
             let (normalized_line, line_changed) =
                 normalize_env_line(line, &key, python_bin, rocm_home, rocm_lib, user_home);
             changed |= line_changed;
@@ -995,12 +1028,15 @@ pub fn normalize_env_contents(
     }
 
     // Ensure required keys are present
-    let required = [
+    let mut required = vec![
         (
             "MLSTACK_PYTHON_BIN",
-            format!("export MLSTACK_PYTHON_BIN={}", python_bin),
+            format!("export MLSTACK_PYTHON_BIN={}", sh_quote(python_bin)),
         ),
-        ("ROCM_PATH", format!("export ROCM_PATH={}", rocm_home)),
+        (
+            "ROCM_PATH",
+            format!("export ROCM_PATH={}", sh_quote(rocm_home)),
+        ),
         (
             "ORT_MIGRAPHX_FP16_ENABLE",
             "export ORT_MIGRAPHX_FP16_ENABLE=0".to_string(),
@@ -1014,14 +1050,16 @@ pub fn normalize_env_contents(
             "ORT_MIGRAPHX_EXHAUSTIVE_TUNE",
             "export ORT_MIGRAPHX_EXHAUSTIVE_TUNE=0".to_string(),
         ),
-        (
+    ];
+    if cache_available {
+        required.push((
             "ORT_MIGRAPHX_MODEL_CACHE_PATH",
             format!(
-                "export ORT_MIGRAPHX_MODEL_CACHE_PATH=\"{}/.mlstack/migraphx_cache\"",
-                user_home
+                "export ORT_MIGRAPHX_MODEL_CACHE_PATH={}",
+                sh_double_quote_literal(&format!("{user_home}/.mlstack/migraphx_cache"))
             ),
-        ),
-    ];
+        ));
+    }
 
     for (key, line) in &required {
         if !seen_keys.contains(*key) {
@@ -1031,6 +1069,20 @@ pub fn normalize_env_contents(
     }
 
     (lines.join("\n"), changed)
+}
+
+fn without_cache_export(contents: &str) -> String {
+    let mut output = contents
+        .lines()
+        .filter(|line| {
+            extract_export_key(line.trim()).as_deref() != Some("ORT_MIGRAPHX_MODEL_CACHE_PATH")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if contents.ends_with('\n') {
+        output.push('\n');
+    }
+    output
 }
 
 /// Generate a new `.mlstack_env` file from scratch.
@@ -1044,19 +1096,53 @@ pub fn generate_env_file(
     rocm_lib: &str,
     user_home: &str,
 ) -> String {
+    let py = sh_quote(python_bin);
+    let rh = sh_quote(rocm_home);
+    let rl = sh_quote(rocm_lib);
+    let ml = sh_quote(&format!("{user_home}/.mlstack/lib-compat"));
+    let bin = sh_quote(&format!("{rocm_home}/bin"));
+    let hip_bin = sh_quote(&format!("{rocm_home}/hip/bin"));
+    let ml_bin = sh_quote(&format!("{user_home}/.mlstack/bin"));
+    let rocm_lib_path = sh_quote(&format!("{rocm_home}/lib"));
+    let rocm_hip_lib = sh_quote(&format!("{rocm_home}/hip/lib"));
+    let rocm_opencl_lib = sh_quote(&format!("{rocm_home}/opencl/lib"));
+    let cache = sh_double_quote_literal(&format!("{user_home}/.mlstack/migraphx_cache"));
     format!(
         "# ML Stack Environment File (generated by Rusty-Stack)\n\
-export MLSTACK_PYTHON_BIN={python_bin}\n\
-export UV_PYTHON={python_bin}\n\
-export ROCM_HOME={rocm_home}\n\
-export ROCM_PATH={rocm_home}\n\
-export HIP_PATH={rocm_home}\n\
-export PYTHONPATH={rocm_lib}:$PYTHONPATH\n\
-export PATH=\"{rocm_home}/bin:{rocm_home}/hip/bin:{user_home}/.mlstack/bin:$PATH\"\n\
-export LD_LIBRARY_PATH=\"{rocm_home}/lib:{rocm_home}/hip/lib:{rocm_home}/opencl/lib:{user_home}/.mlstack/lib-compat:$LD_LIBRARY_PATH\"\n\
+export MLSTACK_PYTHON_BIN={py}\n\
+export UV_PYTHON={py}\n\
+export ROCM_HOME={rh}\n\
+export ROCM_PATH={rh}\n\
+export HIP_PATH={rh}\n\
+export PYTHONPATH={rl}:$PYTHONPATH\n\
+export PATH={bin}:{hip_bin}:{ml_bin}:$PATH\n\
+export LD_LIBRARY_PATH={rocm_lib_path}:{rocm_hip_lib}:{rocm_opencl_lib}:{ml}:$LD_LIBRARY_PATH\n\
 export ORT_MIGRAPHX_FP16_ENABLE=0\n\
 export ORT_MIGRAPHX_EXHAUSTIVE_TUNE=0\n\
-export ORT_MIGRAPHX_MODEL_CACHE_PATH=\"{user_home}/.mlstack/migraphx_cache\"\n"
+export ORT_MIGRAPHX_MODEL_CACHE_PATH={cache}\n"
+    )
+}
+
+fn sh_quote(value: &str) -> String {
+    let safe = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._:@%+=,-".contains(c));
+    if safe {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn sh_double_quote_literal(value: &str) -> String {
+    format!(
+        "\"{}\"",
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+            .replace('`', "\\`")
     )
 }
 
@@ -1095,7 +1181,7 @@ fn normalize_env_line(
 ) -> (String, bool) {
     match key {
         "MLSTACK_PYTHON_BIN" | "UV_PYTHON" => {
-            let desired = format!("export {}={}", key, python_bin);
+            let desired = format!("export {}={}", key, sh_quote(python_bin));
             let trimmed = line.trim();
             if trimmed != desired {
                 (desired, true)
@@ -1104,7 +1190,7 @@ fn normalize_env_line(
             }
         }
         "ROCM_PATH" | "ROCM_HOME" | "HIP_PATH" => {
-            let desired = format!("export {}={}", key, rocm_home);
+            let desired = format!("export {}={}", key, sh_quote(rocm_home));
             let trimmed = line.trim();
             if trimmed != desired {
                 (desired, true)
@@ -1113,7 +1199,7 @@ fn normalize_env_line(
             }
         }
         "PYTHONPATH" => {
-            let desired = format!("export PYTHONPATH={}:$PYTHONPATH", rocm_lib);
+            let desired = format!("export PYTHONPATH={}:$PYTHONPATH", sh_quote(rocm_lib));
             let trimmed = line.trim();
             if trimmed != desired {
                 (desired, true)
@@ -1123,8 +1209,10 @@ fn normalize_env_line(
         }
         "PATH" => {
             let desired = format!(
-                "export PATH=\"{}/bin:{}/hip/bin:{}/.mlstack/bin:$PATH\"",
-                rocm_home, rocm_home, user_home
+                "export PATH={}:{}:{}:$PATH",
+                sh_quote(&format!("{rocm_home}/bin")),
+                sh_quote(&format!("{rocm_home}/hip/bin")),
+                sh_quote(&format!("{user_home}/.mlstack/bin"))
             );
             let trimmed = line.trim();
             if trimmed != desired {
@@ -1135,8 +1223,11 @@ fn normalize_env_line(
         }
         "LD_LIBRARY_PATH" => {
             let desired = format!(
-                "export LD_LIBRARY_PATH=\"{}/lib:{}/hip/lib:{}/opencl/lib:{}/.mlstack/lib-compat:$LD_LIBRARY_PATH\"",
-                rocm_home, rocm_home, rocm_home, user_home
+                "export LD_LIBRARY_PATH={}:{}:{}:{}:$LD_LIBRARY_PATH",
+                sh_quote(&format!("{rocm_home}/lib")),
+                sh_quote(&format!("{rocm_home}/hip/lib")),
+                sh_quote(&format!("{rocm_home}/opencl/lib")),
+                sh_quote(&format!("{user_home}/.mlstack/lib-compat"))
             );
             let trimmed = line.trim();
             if trimmed != desired {
@@ -1159,8 +1250,8 @@ fn normalize_env_line(
         }
         "ORT_MIGRAPHX_MODEL_CACHE_PATH" => {
             let desired = format!(
-                "export ORT_MIGRAPHX_MODEL_CACHE_PATH=\"{}/.mlstack/migraphx_cache\"",
-                user_home
+                "export ORT_MIGRAPHX_MODEL_CACHE_PATH={}",
+                sh_double_quote_literal(&format!("{user_home}/.mlstack/migraphx_cache"))
             );
             let trimmed = line.trim();
             if trimmed != desired {
@@ -1343,6 +1434,27 @@ mod tests {
 
     #[test]
     fn test_python_interpreters_for_home_with_component_venvs() {
+        let _env = crate::test_support::lock_env();
+        struct RestoreEnv(Vec<(&'static str, Option<String>)>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (key, value) in &self.0 {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let saved = RestoreEnv(
+            ["MLSTACK_PYTHON_BIN", "UV_PYTHON"]
+                .into_iter()
+                .map(|key| (key, std::env::var(key).ok()))
+                .collect(),
+        );
+        std::env::remove_var("MLSTACK_PYTHON_BIN");
+        std::env::remove_var("UV_PYTHON");
+
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
 
@@ -1370,6 +1482,7 @@ mod tests {
         if let (Some(rv), Some(sp)) = (rocm_venv_pos, system_pos) {
             assert!(rv < sp, "Component venvs should come before system Pythons");
         }
+        drop(saved);
     }
 
     #[test]
@@ -1511,6 +1624,41 @@ export LD_LIBRARY_PATH=\"/opt/rocm-6.0/lib:/opt/rocm-6.0/hip/lib:/opt/rocm-6.0/o
     }
 
     #[test]
+    fn test_unavailable_optional_cache_does_not_block_env_normalization() {
+        let dir = tempfile::tempdir().unwrap();
+        // Make the cache parent impossible to create while leaving the home and
+        // target env file writable.
+        fs::write(dir.path().join(".mlstack"), "not a directory").unwrap();
+        let env_path = dir.path().join(".mlstack_env");
+        fs::write(
+            &env_path,
+            "export ORT_MIGRAPHX_MODEL_CACHE_PATH=/stale/unwritable/cache\n",
+        )
+        .unwrap();
+
+        let result = normalize_mlstack_env(dir.path(), "/usr/bin/python3", Path::new("/opt/rocm"))
+            .expect("optional cache failure must not block unrelated env repair");
+        assert_eq!(result, EnvUpdateResult::Updated);
+        let contents = fs::read_to_string(env_path).unwrap();
+        assert!(
+            contents.contains("export ROCM_PATH=/opt/rocm"),
+            "{contents}"
+        );
+        assert!(
+            contents.contains("export MLSTACK_PYTHON_BIN=/usr/bin/python3"),
+            "{contents}"
+        );
+        assert!(
+            !contents.contains("ORT_MIGRAPHX_MODEL_CACHE_PATH"),
+            "must not advertise a cache which could not be created: {contents}"
+        );
+
+        let second = normalize_mlstack_env(dir.path(), "/usr/bin/python3", Path::new("/opt/rocm"))
+            .expect("subsequent normalization should remain successful");
+        assert_eq!(second, EnvUpdateResult::Unchanged);
+    }
+
+    #[test]
     fn test_normalize_mlstack_env_adds_missing_keys() {
         let dir = tempfile::tempdir().unwrap();
         let env_path = dir.path().join(".mlstack_env");
@@ -1591,6 +1739,21 @@ export LD_LIBRARY_PATH=\"/opt/rocm-6.0/lib:/opt/rocm-6.0/hip/lib:/opt/rocm-6.0/o
             ),
             "model cache path must use the passed user_home: {content}"
         );
+    }
+
+    #[test]
+    fn test_generate_env_file_quotes_shell_sensitive_paths_literally() {
+        let content = generate_env_file(
+            "/home/ML User/$python",
+            "/opt/ROCm Root",
+            "/opt/ROCm Root/lib",
+            "/home/ML User",
+        );
+        assert!(content.contains("export MLSTACK_PYTHON_BIN='/home/ML User/$python'"));
+        assert!(content.contains("export ROCM_HOME='/opt/ROCm Root'"));
+        assert!(content.contains(
+            "export ORT_MIGRAPHX_MODEL_CACHE_PATH=\"/home/ML User/.mlstack/migraphx_cache\""
+        ));
     }
 
     #[test]

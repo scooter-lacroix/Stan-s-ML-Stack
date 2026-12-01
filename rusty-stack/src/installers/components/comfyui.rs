@@ -110,6 +110,117 @@ pub const MANAGED_COMFY_EXTRAS: &[&str] = &[
     PYOPENGL_ACCELERATE_PACKAGE,
 ];
 
+/// Normalize requirements and reconcile Rusty-owned extras using the same
+/// `packaging` implementation bundled with pip in the target Python. Keeping
+/// this in the target interpreter avoids a second, subtly different PEP 508
+/// parser in Rust. Pip directives (including nested requirements/constraints)
+/// are rejected: only this top-level file is snapshotted and filtered, so
+/// passing directives through would bypass both controls. Malformed
+/// requirement lines also fail closed rather than being silently lost.
+pub fn prepare_requirements(python_bin: &str, filtered_body: &str) -> std::io::Result<String> {
+    const SCRIPT: &str = r##"
+import sys
+from pip._vendor.packaging.requirements import Requirement
+from pip._vendor.packaging.utils import canonicalize_name
+
+owned = {
+    "comfyui-manager": "4.2.2",
+    "matrix-nio": "0.26.0",
+    "pyopengl": "3.1.10",
+    "pyopengl-accelerate": "3.1.10",
+}
+lines = sys.stdin.read().splitlines()
+out = []
+seen = set()
+for line in lines:
+    s = line.strip()
+    if not s or s.startswith("#"):
+        out.append(line)
+        continue
+    # Requirements-file options can alter the install source/selection or
+    # recursively load unfiltered files. This covers pip's short, attached,
+    # long, and --option=value forms, as well as other directives (editable,
+    # index, find-links, binary-selection, etc.). We intentionally reject all
+    # option directives rather than trying to maintain an incomplete allowlist.
+    # A bare '-' cannot begin a valid PEP 508 project name.
+    if s.startswith("-"):
+        raise SystemExit(
+            "unsupported pip directive in ComfyUI requirements (refusing install): %r; "
+            "use direct package requirements only (nested -r/-c files and pip options are not supported)"
+            % line
+        )
+    if s.endswith("\\"):
+        raise SystemExit(
+            "continued requirements lines are unsupported in ComfyUI requirements (refusing install): %r"
+            % line
+        )
+    # pip accepts whitespace-delimited inline comments; don't confuse URL
+    # fragments with comments.
+    requirement_text = s.split(" #", 1)[0].strip()
+    try:
+        req = Requirement(requirement_text)
+    except Exception as e:
+        raise SystemExit("invalid ComfyUI requirement (refusing install): %r: %s" % (line, e))
+    name = canonicalize_name(req.name)
+    if name not in owned:
+        out.append(line)
+        continue
+    # A PEP 508 marker is evaluated by this target interpreter's packaging
+    # implementation, so only an active pin can constrain the install here.
+    # Inactive conditional pins are discarded along with other managed-name
+    # constraints; active pair pins must agree with the canonical versions.
+    active = req.marker is None or req.marker.evaluate()
+    specs = list(req.specifier)
+    exact = (active and not req.url and len(specs) == 1 and
+             specs[0].operator == "==" and "*" not in specs[0].version)
+    if exact and name in ("pyopengl", "pyopengl-accelerate"):
+        version = specs[0].version
+        if version != owned[name]:
+            raise SystemExit(
+                "incompatible ComfyUI OpenGL pair pin (refusing install): %s==%s; "
+                "PyOpenGL and PyOpenGL-accelerate must both match the managed version %s. "
+                "Remove the override or update both pins together."
+                % (name, version, owned[name])
+            )
+    if exact:
+        # Keep existing ownership semantics for other extras. For the coupled
+        # OpenGL pair, normalize to the unconditional managed pins below.
+        if name in ("pyopengl", "pyopengl-accelerate"):
+            out.append("%s==%s" % (name, owned[name]))
+        else:
+            out.append(line)
+        seen.add(name)
+    # Ranges, exclusions, URLs, and marker-scoped entries for an owned package
+    # are dropped so they cannot conflict with the unconditional managed pin.
+for name, version in owned.items():
+    if name not in seen:
+        out.append("%s==%s" % (name, version))
+sys.stdout.write("\n".join(out) + ("\n" if out else ""))
+"##;
+    let output = std::process::Command::new(python_bin)
+        .args(["-c", SCRIPT])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let mut child = output;
+    use std::io::Write as _;
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(filtered_body.as_bytes())?;
+    let result = child.wait_with_output()?;
+    if !result.status.success() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            String::from_utf8_lossy(&result.stderr).trim().to_owned(),
+        ));
+    }
+    String::from_utf8(result.stdout)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// Append Rusty-managed extras to a filtered requirements body.
 ///
 /// Idempotent: skips insertion when a requirement for the SAME package name is
@@ -137,12 +248,28 @@ pub fn inject_managed_extras(filtered_body: &str) -> String {
     // normalize to `pyopengl`, while `PyOpenGL-accelerate` normalizes to
     // `pyopengl-accelerate` (so it can never shadow the core name).
     fn owned_name(line: &str) -> String {
-        line.trim()
+        // PEP 508 distribution-name token ends before extras, specifiers,
+        // direct-reference marker, or the environment marker. Normalize the
+        // three equivalent separators mandated by PEP 503/508.
+        let requirement = line.split(';').next().unwrap_or(line).trim();
+        let name_end = requirement
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            .unwrap_or(requirement.len());
+        requirement[..name_end]
             .to_ascii_lowercase()
-            .split(['=', '>', '<', '~', ';', '[', ' '])
-            .next()
-            .unwrap_or_default()
-            .to_string()
+            .chars()
+            .fold((String::new(), false), |(mut out, dash), c| {
+                if matches!(c, '-' | '_' | '.') {
+                    if !dash {
+                        out.push('-');
+                    }
+                    (out, true)
+                } else {
+                    out.push(c);
+                    (out, false)
+                }
+            })
+            .0
     }
 
     let mut body = String::from(filtered_body);
@@ -160,7 +287,16 @@ pub fn inject_managed_extras(filtered_body: &str) -> String {
                 if owned_name(line) != name {
                     return true;
                 }
-                let is_exact_pin = line.trim().contains("==");
+                let spec = line.split(';').next().unwrap_or(line).trim();
+                let is_exact_pin = spec.contains("==")
+                    && !spec.contains("!=")
+                    && !spec.contains(">=")
+                    && !spec.contains("<=")
+                    && !spec.contains("~=")
+                    && !spec.contains(">")
+                    && !spec.contains("<")
+                    && !spec.contains('@')
+                    && !line.contains(';');
                 if is_exact_pin {
                     present = true;
                 }
@@ -191,20 +327,76 @@ pub fn inject_managed_extras(filtered_body: &str) -> String {
 /// dependencies were last installed by Rusty.
 pub const DEPS_BASELINE_FILE: &str = ".mlstack-requirements.sha256";
 
+/// Atomically publish a hash captured before dependency installation. The
+/// caller checks that the source file is unchanged after pip succeeds.
+pub fn write_requirements_baseline(
+    install_dir: &std::path::Path,
+    digest: &str,
+) -> std::io::Result<()> {
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "requirements fingerprint must be a 64-character SHA-256 hex digest",
+        ));
+    }
+    let baseline = install_dir.join(DEPS_BASELINE_FILE);
+    let temp = install_dir.join(format!("{DEPS_BASELINE_FILE}.{}.tmp", std::process::id()));
+    std::fs::write(&temp, format!("{digest}\n"))?;
+    if let Err(error) = std::fs::rename(&temp, &baseline) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Exit code used by the launcher when ComfyUI sources drifted past the last
 /// managed dependency install (78 = EX_CONFIG convention).
 pub const DRIFT_EXIT_CODE: u32 = 78;
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Convert one verified physical ROCr mask to a consistent three-layer mask.
+/// Ordinals are physical only at ROCr; HIP/CUDA use positions after ROCr's
+/// filtering. Stable GPU UUIDs remain valid unchanged at every layer.
+pub fn paired_visibility_masks(rocr_mask: &str) -> (String, String, String) {
+    let tokens: Vec<&str> = rocr_mask
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return (String::new(), String::new(), String::new());
+    }
+    let rocr = tokens.join(",");
+    let uuid_mode = tokens.iter().all(|t| t.starts_with("GPU-") && t.len() > 4);
+    if uuid_mode {
+        return (rocr.clone(), rocr.clone(), rocr);
+    }
+    if tokens.iter().all(|t| t.bytes().all(|b| b.is_ascii_digit())) {
+        let relative = (0..tokens.len())
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        return (rocr, relative.clone(), relative);
+    }
+    // Mixed/unverified identities must never be translated by guessing.
+    (String::new(), String::new(), String::new())
+}
 
 /// Bash snippet enforcing that `requirements.txt` still matches the baseline
 /// recorded at managed-install time. Out-of-band repo updates change the file;
 /// without re-running Rusty's dependency step, imports inside newer code fail
 /// at launch with missing modules (e.g. sqlalchemy/alembic for the asset DB).
 pub fn drift_guard_snippet(install_dir: &str) -> String {
+    let requirements = shell_quote(&format!("{install_dir}/requirements.txt"));
+    let baseline = shell_quote(&format!("{install_dir}/{DEPS_BASELINE_FILE}"));
     format!(
         r#"# Drift guard: requirements changed since Rusty's last managed install?
-if [ -f "{dir}/requirements.txt" ]; then
-    CUR_REQS=$(sha256sum "{dir}/requirements.txt" 2>/dev/null | cut -d' ' -f1)
-    OLD_REQS=$(cat "{dir}/{baseline}" 2>/dev/null)
+if [ -f {requirements} ]; then
+    CUR_REQS=$(sha256sum {requirements} 2>/dev/null | cut -d' ' -f1)
+    OLD_REQS=$(cat {baseline} 2>/dev/null)
     if [ -n "$CUR_REQS" ] && [ "$CUR_REQS" != "$OLD_REQS" ]; then
         echo "ComfyUI sources drifted since the last managed install (requirements fingerprint mismatch)." >&2
         echo "Dependencies were NOT refreshed; launch refuses to avoid import-time breakage." >&2
@@ -213,8 +405,8 @@ if [ -f "{dir}/requirements.txt" ]; then
     fi
 fi
 "#,
-        dir = install_dir,
-        baseline = DEPS_BASELINE_FILE,
+        requirements = requirements,
+        baseline = baseline,
         code = DRIFT_EXIT_CODE
     )
 }
@@ -412,14 +604,43 @@ impl ComfyuiInstaller {
     /// `cd "$COMFYUI_DIR" && HIP_VISIBLE_DEVICES=$GPUS ... python3 main.py --enable-manager`
     /// preceded by the requirements-drift guard (see [`drift_guard_snippet`]).
     pub fn build_launcher_content(&self, gpu_devices: &str) -> String {
+        let (rocr, hip, cuda) = paired_visibility_masks(gpu_devices);
+        self.build_launcher_content_with_visibility(&rocr, &hip, &cuda)
+    }
+
+    /// Build a launcher with independently verified HIP and CUDA masks.
+    /// Inherited variables (including explicit empty masks) take precedence;
+    /// generated defaults are used only when each variable is unset.
+    pub fn build_launcher_content_with_masks(&self, hip_mask: &str, cuda_mask: &str) -> String {
+        self.build_launcher_content_with_visibility("", hip_mask, cuda_mask)
+    }
+
+    pub fn build_launcher_content_with_visibility(
+        &self,
+        rocr_mask: &str,
+        hip_mask: &str,
+        cuda_mask: &str,
+    ) -> String {
+        let dir = shell_quote(&self.config.install_dir);
+        let python = shell_quote(&self.config.python_bin);
+        let visibility_defaults = if rocr_mask.is_empty()
+            || hip_mask.is_empty()
+            || cuda_mask.is_empty()
+        {
+            String::new()
+        } else {
+            format!("if [ -z \"${{ROCR_VISIBLE_DEVICES+x}}\" ] && [ -z \"${{HIP_VISIBLE_DEVICES+x}}\" ] && [ -z \"${{CUDA_VISIBLE_DEVICES+x}}\" ]; then\n    export ROCR_VISIBLE_DEVICES={} HIP_VISIBLE_DEVICES={} CUDA_VISIBLE_DEVICES={}\nfi\n",
+                shell_quote(rocr_mask), shell_quote(hip_mask), shell_quote(cuda_mask))
+        };
         format!(
-            "#!/bin/bash\n# ComfyUI launcher for Stan's ML Stack\n# Auto-detected GPU devices: {}\n{}\ncd \"{}\" && \\\n    HIP_VISIBLE_DEVICES={} \\\n    CUDA_VISIBLE_DEVICES={} \\\n    {} main.py --enable-manager \"$@\"\n",
-            gpu_devices,
+            "#!/bin/bash\n# ComfyUI launcher for Stan's ML Stack\n# Verified ROCr mask: {}\n# Verified HIP/CUDA masks: {}, {}\n{}\n{}cd {} || exit $?\nexec {} main.py --enable-manager \"$@\"\n",
+            rocr_mask,
+            cuda_mask,
+            hip_mask,
             drift_guard_snippet(&self.config.install_dir),
-            self.config.install_dir,
-            gpu_devices,
-            gpu_devices,
-            self.config.python_bin,
+            visibility_defaults,
+            dir,
+            python,
         )
     }
 
@@ -427,16 +648,54 @@ impl ComfyuiInstaller {
     /// after a successful managed dependency install. Launcher drift-guard
     /// comparisons run against this marker.
     pub fn build_record_requirements_baseline_command(&self) -> ShellCommand {
-        let dir = &self.config.install_dir;
+        let requirements = shell_quote(&format!("{}/requirements.txt", self.config.install_dir));
+        let temp = shell_quote(&format!(
+            "{}/{}.tmp",
+            self.config.install_dir, DEPS_BASELINE_FILE
+        ));
+        let baseline = shell_quote(&format!(
+            "{}/{}",
+            self.config.install_dir, DEPS_BASELINE_FILE
+        ));
         ShellCommand {
             program: "bash".to_string(),
             args: vec![
                 "-c".to_string(),
                 format!(
-                    "cd \"{dir}\" && sha256sum requirements.txt | cut -d' ' -f1 > \"{dir}/{tmp}\" && mv \"{dir}/{tmp}\" \"{dir}/{baseline}\"",
-                    dir = dir,
-                    tmp = format!("{DEPS_BASELINE_FILE}.tmp"),
-                    baseline = DEPS_BASELINE_FILE,
+                    "sha256sum {requirements} | cut -d' ' -f1 > {temp} && mv {temp} {baseline}",
+                    requirements = requirements,
+                    temp = temp,
+                    baseline = baseline,
+                ),
+            ],
+            env: vec![],
+        }
+    }
+
+    /// Record a pre-install snapshot digest, rather than hashing a mutable
+    /// requirements file after pip has run.
+    pub fn build_record_requirements_baseline_command_for_hash(
+        &self,
+        digest: &str,
+    ) -> ShellCommand {
+        let digest = if digest.is_empty() { "" } else { digest };
+        let temp = shell_quote(&format!(
+            "{}/{}.tmp",
+            self.config.install_dir, DEPS_BASELINE_FILE
+        ));
+        let baseline = shell_quote(&format!(
+            "{}/{}",
+            self.config.install_dir, DEPS_BASELINE_FILE
+        ));
+        ShellCommand {
+            program: "bash".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!(
+                    "printf '%s\\n' {digest} > {temp} && mv {temp} {baseline}",
+                    temp = temp,
+                    baseline = baseline,
+                    digest = shell_quote(digest),
                 ),
             ],
             env: vec![],
@@ -448,17 +707,32 @@ impl ComfyuiInstaller {
     /// ExecStart routes through the launcher shim so the drift guard applies
     /// to systemd launches identically to manual ones.
     pub fn build_systemd_service(&self, gpu_devices: &str, home: &str) -> String {
+        self.build_systemd_service_with_masks(gpu_devices, gpu_devices, home)
+    }
+
+    /// Render systemd syntax separately from shell quoting. Mask assignment is
+    /// intentionally in the launcher, which can preserve inherited variables.
+    pub fn build_systemd_service_with_masks(
+        &self,
+        _hip_mask: &str,
+        _cuda_mask: &str,
+        home: &str,
+    ) -> String {
+        fn systemd_quote(value: &str) -> String {
+            value
+                .replace('%', "%%")
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        }
+        let install_dir = systemd_quote(&self.config.install_dir);
+        let home_dir = systemd_quote(home);
         format!(
             "[Unit]\nDescription=ComfyUI - Node-based UI for Stable Diffusion\nAfter=network.target\n\n\
              [Service]\nType=simple\nWorkingDirectory=\"{}\"\n\
-             Environment=\"HIP_VISIBLE_DEVICES={}\"\n\
-             Environment=\"CUDA_VISIBLE_DEVICES={}\"\n\
-             ExecStart={}/.local/bin/comfy\nRestart=on-failure\nRestartPreventExitStatus=78\n\n\
+             ExecStart=\"{}/.local/bin/comfy\"\nRestart=on-failure\nRestartPreventExitStatus=78\n\n\
              [Install]\nWantedBy=default.target\n",
-            self.config.install_dir,
-            gpu_devices,
-            gpu_devices,
-            home,
+            install_dir,
+            home_dir,
         )
     }
 
@@ -641,8 +915,149 @@ mod tests {
         let content = installer.build_launcher_content("0,1");
         assert!(content.starts_with("#!/bin/bash"));
         assert!(content.contains("/home/user/ComfyUI"));
-        assert!(content.contains("HIP_VISIBLE_DEVICES=0,1"));
-        assert!(content.contains("python3 main.py --enable-manager"));
+        assert!(content.contains("0,1"));
+        assert!(content.contains("'python3' main.py --enable-manager"));
+    }
+
+    #[test]
+    fn test_managed_reconciliation_uses_pep508_name_and_marker_semantics() {
+        let py = std::env::var("PYTHON").unwrap_or_else(|_| "python3".into());
+        let exclusion = prepare_requirements(&py, "PyOpenGL!=3.1.10\n")
+            .expect("pip packaging parser is available");
+        assert!(exclusion
+            .to_ascii_lowercase()
+            .contains(&PYOPENGL_PACKAGE.to_ascii_lowercase()));
+        assert!(!exclusion.contains("!=3.1.10"));
+        let marker = prepare_requirements(&py, "PyOpenGL>=3.1.8; python_version == '3.11'\n")
+            .expect("valid PEP508 marker");
+        assert!(marker
+            .to_ascii_lowercase()
+            .contains(&PYOPENGL_PACKAGE.to_ascii_lowercase()));
+        assert!(!marker.contains("python_version"));
+        let normal = prepare_requirements(&py, "other_pkg>=1 # retained\n")
+            .expect("ordinary package requirements remain supported");
+        assert!(normal.contains("other_pkg>=1 # retained"));
+        // Every pip directive is rejected before the caller can write an
+        // effective requirements file or invoke pip. Test both separated and
+        // attached/equal spellings accepted by pip, for requirements and
+        // constraints, plus a non-include directive that could change source.
+        for directive in [
+            "-r nested.txt\n",
+            "-rnested.txt\n",
+            "-r=nested.txt\n",
+            "--requirement nested.txt\n",
+            "--requirement=nested.txt\n",
+            "-c constraints.txt\n",
+            "-cconstraints.txt\n",
+            "-c=constraints.txt\n",
+            "--constraint constraints.txt\n",
+            "--constraint=constraints.txt\n",
+            "--extra-index-url https://example.invalid/simple\n",
+        ] {
+            let err = prepare_requirements(&py, directive)
+                .expect_err("unsupported pip directive must fail closed");
+            assert!(
+                err.to_string().contains("unsupported pip directive"),
+                "unexpected error for {directive:?}: {err}"
+            );
+        }
+        assert!(prepare_requirements(&py, "totally invalid !!!\n").is_err());
+    }
+
+    #[test]
+    fn test_pyopengl_exact_pins_are_coherent_and_markers_use_target_environment() {
+        let py = std::env::var("PYTHON").unwrap_or_else(|_| "python3".into());
+
+        // Inert requirements fixtures: a valid exact pair is normalized to
+        // the canonical unconditional pins, while either mismatched member is
+        // rejected before pip can install a broken OpenGL_accelerate pair.
+        let valid = prepare_requirements(&py, "PyOpenGL==3.1.10\nPyOpenGL-accelerate==3.1.10\n")
+            .expect("matching managed pair is valid");
+        assert!(valid
+            .to_ascii_lowercase()
+            .contains(&PYOPENGL_PACKAGE.to_ascii_lowercase()));
+        assert!(valid
+            .to_ascii_lowercase()
+            .contains(&PYOPENGL_ACCELERATE_PACKAGE.to_ascii_lowercase()));
+        for mismatch in ["PyOpenGL==3.1.8\n", "PyOpenGL-accelerate==3.1.8\n"] {
+            let err = prepare_requirements(&py, mismatch)
+                .expect_err("mismatched exact pair member must fail closed");
+            assert!(err
+                .to_string()
+                .contains("incompatible ComfyUI OpenGL pair pin"));
+            assert!(err.to_string().contains("Remove the override"));
+        }
+
+        // `python_version < '99'` is active in the target interpreter; the
+        // complementary marker is inactive. An active mismatch is rejected,
+        // but the same mismatch under an inactive marker is safely discarded.
+        let active = prepare_requirements(&py, "PyOpenGL==3.1.8; python_version < '99'\n");
+        assert!(active.is_err(), "active marker mismatch must be rejected");
+        let inactive = prepare_requirements(&py, "PyOpenGL==3.1.8; python_version > '99'\n")
+            .expect("inactive marker does not constrain target environment");
+        assert!(inactive
+            .to_ascii_lowercase()
+            .contains(&PYOPENGL_PACKAGE.to_ascii_lowercase()));
+        assert!(inactive
+            .to_ascii_lowercase()
+            .contains(&PYOPENGL_ACCELERATE_PACKAGE.to_ascii_lowercase()));
+        assert!(!inactive.contains("python_version"));
+    }
+
+    #[test]
+    fn test_launcher_quotes_paths_and_preserves_inherited_masks() {
+        let mut inst = make_installer("/home/ML User/O'Brien;$(touch nope)");
+        inst.config.python_bin = "/opt/Python Env/python;$(echo bad)".into();
+        let launcher = inst.build_launcher_content("1,2");
+        assert!(launcher.contains("'/home/ML User/O'\\''Brien;$(touch nope)'"));
+        assert!(launcher.contains("'/opt/Python Env/python;$(echo bad)' main.py"));
+        assert!(launcher.contains("${HIP_VISIBLE_DEVICES+x}"));
+        assert!(launcher.contains("${CUDA_VISIBLE_DEVICES+x}"));
+        assert!(launcher.contains("${ROCR_VISIBLE_DEVICES+x}"));
+        assert!(launcher.contains(
+            "&& [ -z \"${HIP_VISIBLE_DEVICES+x}\" ] && [ -z \"${CUDA_VISIBLE_DEVICES+x}\" ]"
+        ));
+    }
+
+    #[test]
+    fn test_verified_gpu_masks_pair_physical_and_relative_ordinals() {
+        assert_eq!(
+            paired_visibility_masks("1,2"),
+            ("1,2".into(), "0,1".into(), "0,1".into())
+        );
+        assert_eq!(
+            paired_visibility_masks("GPU-abc,GPU-def"),
+            (
+                "GPU-abc,GPU-def".into(),
+                "GPU-abc,GPU-def".into(),
+                "GPU-abc,GPU-def".into()
+            )
+        );
+        assert_eq!(
+            paired_visibility_masks(""),
+            (String::new(), String::new(), String::new())
+        );
+        assert_eq!(
+            paired_visibility_masks("GPU-abc,1"),
+            (String::new(), String::new(), String::new())
+        );
+        let no_selection = make_installer("/tmp/comfy").build_launcher_content("");
+        assert!(!no_selection.contains("export ROCR_VISIBLE_DEVICES"));
+        assert!(!no_selection.contains("export HIP_VISIBLE_DEVICES"));
+        assert!(!no_selection.contains("export CUDA_VISIBLE_DEVICES"));
+    }
+
+    #[test]
+    fn test_requirements_effective_input_is_from_immutable_snapshot() {
+        let py = std::env::var("PYTHON").unwrap_or_else(|_| "python3".into());
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("requirements.txt");
+        std::fs::write(&source, "first-package==1\n").unwrap();
+        let snapshot = std::fs::read_to_string(&source).unwrap();
+        std::fs::write(&source, "later-package==2\n").unwrap();
+        let effective = prepare_requirements(&py, &snapshot).unwrap();
+        assert!(effective.contains("first-package==1"));
+        assert!(!effective.contains("later-package==2"));
     }
 
     #[test]
@@ -745,12 +1160,25 @@ mod tests {
     #[test]
     fn test_baseline_command_writes_atomic_marker() {
         let installer = make_installer("/home/user/ComfyUI");
-        let cmd = installer.build_record_requirements_baseline_command();
+        let cmd = installer.build_record_requirements_baseline_command_for_hash("abc123");
         assert_eq!(cmd.program, "bash");
         let joined = cmd.args.join(" ");
-        assert!(joined.contains("sha256sum requirements.txt"));
+        assert!(joined.contains("abc123"));
         assert!(joined.contains(DEPS_BASELINE_FILE));
         assert!(joined.contains(".tmp")); // atomic tmp+rename
+        assert!(!joined.contains("sha256sum requirements.txt"));
+    }
+
+    #[test]
+    fn test_requirements_baseline_publishes_only_sha_and_rejects_bad_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let digest = "a".repeat(64);
+        write_requirements_baseline(dir.path(), &digest).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(DEPS_BASELINE_FILE)).unwrap(),
+            format!("{digest}\n")
+        );
+        assert!(write_requirements_baseline(dir.path(), "not-a-hash").is_err());
     }
 
     #[test]
@@ -765,10 +1193,20 @@ mod tests {
         let svc = installer.build_systemd_service("0,1", "/home/user");
         assert!(svc.contains("[Unit]"));
         assert!(svc.contains("ComfyUI"));
-        assert!(svc.contains("HIP_VISIBLE_DEVICES=0,1"));
+        assert!(!svc.contains("HIP_VISIBLE_DEVICES"));
         // routes through the shim so the drift guard covers systemd launches
-        assert!(svc.contains("ExecStart=/home/user/.local/bin/comfy"));
+        assert!(svc.contains("ExecStart=\"/home/user/.local/bin/comfy\""));
         // drift-guard exit must NOT trigger restart churn
         assert!(svc.contains("RestartPreventExitStatus=78"));
+        assert!(!svc.contains("Environment=\"HIP_VISIBLE_DEVICES"));
+        assert!(!svc.contains("Environment=\"CUDA_VISIBLE_DEVICES"));
+    }
+
+    #[test]
+    fn test_systemd_execstart_quotes_spaces_and_specifiers() {
+        let installer = make_installer("/home/ML User/ComfyUI%blue");
+        let svc = installer.build_systemd_service("0", "/home/ML User%blue");
+        assert!(svc.contains("WorkingDirectory=\"/home/ML User/ComfyUI%%blue\""));
+        assert!(svc.contains("ExecStart=\"/home/ML User%%blue/.local/bin/comfy\""));
     }
 }

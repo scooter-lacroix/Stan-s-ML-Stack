@@ -51,12 +51,19 @@ const DEFAULT_REPO_URL: &str = "https://github.com/scooter-lacroix/llama.cpp-tur
 
 /// Default branch to clone.
 const DEFAULT_BRANCH: &str = "main";
+/// Reviewed Bonsai fork revision. The current public branch tip is not the
+/// release contract; pin the verified open-PR head until the fork publishes a
+/// release/tag. Explicit caller branch/repository overrides remain untouched.
+const DEFAULT_SOURCE_REVISION: &str = "5705770c3c5e4dd4acdf28ec2ac5efa3cb19dd78";
 
 /// Build directory for CMake source builds.
 const DEFAULT_BUILD_DIR: &str = "/tmp/llama-cpp-rocm-build";
 
 /// Install prefix for llama.cpp binaries.
 const DEFAULT_INSTALL_PREFIX: &str = ".mlstack/components/llama-cpp";
+const ACTIVE_GENERATION: &str = "active";
+#[cfg(unix)]
+const GENERATIONS_DIR: &str = "generations";
 
 /// The primary detection binary.
 pub const DETECTION_BINARY: &str = "llama-cli";
@@ -269,7 +276,7 @@ impl LlamaCppConfig {
         self.build_dir.as_deref().unwrap_or(DEFAULT_BUILD_DIR)
     }
 
-    /// Get the effective install prefix (relative to $HOME).
+    /// Get the effective install prefix (absolute as-is, otherwise relative to $HOME).
     pub fn install_prefix(&self) -> &str {
         self.install_prefix
             .as_deref()
@@ -278,7 +285,16 @@ impl LlamaCppConfig {
 
     /// Get the full install bin directory path.
     pub fn install_bin_dir(&self, home: &str) -> PathBuf {
-        PathBuf::from(home).join(self.install_prefix()).join("bin")
+        self.install_prefix_path(home).join("bin")
+    }
+
+    pub fn install_prefix_path(&self, home: &str) -> PathBuf {
+        let prefix = Path::new(self.install_prefix());
+        if prefix.is_absolute() {
+            prefix.to_path_buf()
+        } else {
+            PathBuf::from(home).join(prefix)
+        }
     }
 
     /// Get the path to the detection binary.
@@ -316,6 +332,47 @@ impl LlamaCppInstaller {
         self.config.build_dir()
     }
 
+    /// Fail closed rather than replacing binaries underneath an already
+    /// published launcher. Until installs use an isolated generation and an
+    /// atomic active-generation switch, an in-place upgrade could leave the
+    /// user's previously working launcher pointing at a partial build.
+    pub fn ensure_install_prefix_is_safe_to_write(&self, home: &str) -> Result<(), String> {
+        self.ensure_bin_dir_is_safe_to_write(&self.config.install_bin_dir(home))
+    }
+
+    fn ensure_bin_dir_is_safe_to_write(&self, bin_dir: &Path) -> Result<(), String> {
+        let active = bin_dir.with_file_name(ACTIVE_GENERATION);
+        match fs::symlink_metadata(&active) {
+            Ok(_) => {
+                return Err(format!(
+                    "refusing a flat llama.cpp install with active marker {}",
+                    active.display()
+                ))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("inspect {}: {err}", active.display())),
+        }
+        for name in PATH_BINARIES {
+            let path = bin_dir.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    return Err(format!(
+                        "refusing in-place llama.cpp upgrade: existing managed binary {} may be used by the current launcher; remove the existing installation before retrying (atomic generation upgrades are not implemented yet)",
+                        path.display()
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "cannot safely inspect managed binary {} before installation: {err}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     // -------------------------------------------------------------------
     // User-facing launcher + PATH exposure
     // -------------------------------------------------------------------
@@ -327,68 +384,335 @@ impl LlamaCppInstaller {
     /// installs whose binaries lack an embedded RPATH (e.g. prebuilt
     /// archives). Extra args pass straight through to llama-server.
     pub fn launcher_script(&self) -> String {
+        // Public tool aliases all resolve to this wrapper, so select the
+        // executable from its invoked basename after resolving the active
+        // generation. `llama-serve` remains the default server entry point.
+        self.tool_launcher_script("", true)
+    }
+
+    fn tool_launcher_script(&self, tool: &str, follow_active: bool) -> String {
         // Resolve the prefix from CONFIG, not a hardcoded default: a launcher
         // pinned to ~/.mlstack/components/llama-cpp exec'd a missing binary for a
         // custom install_prefix — or worse, a STALE older installation still
-        // sitting at the default path. The default prefix renders the exact same
-        // bytes as before.
+        // sitting at the default path. Resolve the generation once so the
+        // executable and its library directory come from the same build.
         let prefix = self.config.install_prefix();
+        let home_expr = if Path::new(&prefix).is_absolute() {
+            shell_single_quote(prefix)
+        } else {
+            format!("\"$HOME/\"{}", shell_single_quote(&prefix))
+        };
+        let resolve_active = if follow_active {
+            format!(
+                "if [ -L \"$LLAMA_HOME/{ACTIVE_GENERATION}\" ] || [ -e \"$LLAMA_HOME/{ACTIVE_GENERATION}\" ]; then\n    LLAMA_HOME=$(CDPATH= cd -P \"$LLAMA_HOME/{ACTIVE_GENERATION}\" && pwd -P) || exit 1\nfi\n"
+            )
+        } else {
+            String::new()
+        };
+        let tool_select = if tool.is_empty() {
+            "case \"${0##*/}\" in\n    llama-cli) LLAMA_TOOL=llama-cli ;;\n    llama-bench) LLAMA_TOOL=llama-bench ;;\n    *) LLAMA_TOOL=llama-server ;;\nesac\n".to_string()
+        } else {
+            format!("LLAMA_TOOL={}\n", shell_single_quote(tool))
+        };
+        let visibility_setup = llama_visibility_mask_shell("\"$HOME/.mlstack_env\"");
         format!(
-            "#!/bin/sh\n# rusty-stack Rusty Llama launcher: run llama-server with the stack env.\n# Sources ~/.mlstack_env (ROCm device mask, iGPUs excluded) and puts the\n# component lib/ on LD_LIBRARY_PATH so it works even when the installed\n# binaries carry no embedded RPATH. Bypass with the raw binary at\n# ~/{prefix}/bin/llama-server.\n[ -f \"$HOME/.mlstack_env\" ] && . \"$HOME/.mlstack_env\"\nLLAMA_HOME=\"$HOME/{prefix}\"\ncase \":${{LD_LIBRARY_PATH:-}}:\" in\n    *:\"$LLAMA_HOME/lib\":*) ;;\n    *) export LD_LIBRARY_PATH=\"$LLAMA_HOME/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\" ;;\nesac\nexec \"$LLAMA_HOME/bin/llama-server\" \"$@\"\n"
+            "#!/bin/sh\n# rusty-stack Rusty Llama launcher: run llama-server with the stack env.\n{visibility_setup}LLAMA_HOME={home_expr}\n{resolve_active}case \":${{LD_LIBRARY_PATH:-}}:\" in\n    *:\"$LLAMA_HOME/lib\":*) ;;\n    *) export LD_LIBRARY_PATH=\"$LLAMA_HOME/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\" ;;\nesac\n{tool_select}exec \"$LLAMA_HOME/bin/$LLAMA_TOOL\" \"$@\"\n"
         )
     }
 
-    /// Expose the freshly installed llama.cpp tools to the user's shell: write
-    /// the `llama-serve` launcher and symlink `PATH_BINARIES` into
-    /// `~/.mlstack/bin` (already on PATH via the stack env — the same
-    /// mechanism `vllm-serve` and `ft` rely on). Idempotent: re-installs
-    /// refresh the launcher and re-point stale symlinks. Returns the paths
-    /// created, for the install log.
-    ///
-    /// Without this, a successful install lands binaries in
-    /// `~/.mlstack/components/llama-cpp/bin/` — a directory no shell has on
-    /// PATH — so `llama-server` is "command not found" despite the app
-    /// reporting installed.
-    pub fn expose_on_path(&self, home: &str) -> Result<Vec<String>, String> {
-        let bin_dir = PathBuf::from(home).join(".mlstack").join("bin");
-        fs::create_dir_all(&bin_dir)
-            .map_err(|e| format!("failed to create {}: {e}", bin_dir.display()))?;
+    /// Build into an isolated generation, verify it, and only then make it
+    /// active. A failed download gets a completely fresh source prefix.
+    #[cfg(unix)]
+    pub fn install_generation(
+        &self,
+        home: &str,
+        mut progress: impl FnMut(String),
+    ) -> Result<(Vec<String>, PostInstallVerification), String> {
+        let root = self.config.install_prefix_path(home);
+        fs::create_dir_all(&root).map_err(|e| format!("create {}: {e}", root.display()))?;
+        let root =
+            fs::canonicalize(&root).map_err(|e| format!("resolve {}: {e}", root.display()))?;
+        let generations = root.join(GENERATIONS_DIR);
+        ensure_real_directory(&generations)?;
+        let bin_dir = PathBuf::from(home).join(".mlstack/bin");
+        fs::create_dir_all(&bin_dir).map_err(|e| format!("create {}: {e}", bin_dir.display()))?;
+        // Serialize installs competing for the same public PATH entries.
+        // The directory descriptor has no stale lock file to recover.
+        let lock = fs::File::open(&bin_dir)
+            .map_err(|e| format!("open {} for installation lock: {e}", bin_dir.display()))?;
+        lock.try_lock().map_err(|e| {
+            format!(
+                "could not lock {} for llama.cpp install: {e}",
+                bin_dir.display()
+            )
+        })?;
 
-        let mut created = Vec::new();
-
-        let launcher_path = bin_dir.join(LAUNCHER_NAME);
-        fs::write(&launcher_path, self.launcher_script())
-            .map_err(|e| format!("failed to write {}: {e}", launcher_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&launcher_path, fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("failed to chmod {}: {e}", launcher_path.display()))?;
+        let manifest = self.check_latest_release();
+        let mut generation = new_generation(&generations)?;
+        let mut candidate = self.generation_config(generation.path())?;
+        let strategy = candidate.resolve_install_strategy(home, manifest.as_ref());
+        let build_source = match strategy {
+            InstallStrategy::Prebuilt(plan) => {
+                progress(format!(
+                    "llama-cpp install strategy selected: prebuilt ({})",
+                    plan.arch
+                ));
+                match candidate
+                    .download_prebuilt_binary(&plan)
+                    .and_then(|_| candidate.verify_generation_startup(home))
+                {
+                    Ok(()) => false,
+                    Err(err) => {
+                        progress(format!(
+                            "llama-cpp prebuilt failed; falling back to source: {err}"
+                        ));
+                        generation = new_generation(&generations)?;
+                        candidate = self.generation_config(generation.path())?;
+                        true
+                    }
+                }
+            }
+            InstallStrategy::Source(plan) => {
+                progress(format!(
+                    "llama-cpp install strategy selected: source ({})",
+                    plan.reason
+                ));
+                true
+            }
+        };
+        if build_source {
+            // Keep independent builds out of the historical shared /tmp path.
+            let build = tempfile::Builder::new()
+                .prefix("llama-build-")
+                .tempdir()
+                .map_err(|e| format!("create llama.cpp build tree: {e}"))?;
+            candidate.config.build_dir = Some(utf8_path(&build.path().join("source"))?.into());
+            candidate.run_source_install_inner(home, false)?;
+            candidate.verify_generation_startup(home)?;
         }
-        created.push(launcher_path.display().to_string());
+        let verification = verify_binary_from_bin(
+            home,
+            candidate.build_dir_path(),
+            &candidate.config.install_bin_dir(home),
+            true, // launcher-context CLI help already passed for this generation
+        );
+        if verification.stronger_check_attempted && !verification.stronger_check_passed {
+            return Err(format!(
+                "llama.cpp candidate was not activated: {}",
+                verification.summary
+            ));
+        }
+        let exposed = self.publish_generation(home, &root, &bin_dir, generation)?;
+        Ok((exposed, verification))
+    }
 
-        // Symlink into the CONFIGURED bin dir — the same one the launcher and
-        // the build install into. resolve_install_bin_dir() is the fixed default
-        // and would leave every custom-prefix install with links to nothing.
+    #[cfg(not(unix))]
+    pub fn install_generation(
+        &self,
+        _home: &str,
+        _progress: impl FnMut(String),
+    ) -> Result<(Vec<String>, PostInstallVerification), String> {
+        Err("llama.cpp generation installs require Unix support".into())
+    }
+
+    #[cfg(unix)]
+    fn generation_config(&self, path: &Path) -> Result<Self, String> {
+        let mut config = self.config.clone();
+        config.install_prefix = Some(utf8_path(path)?.into());
+        Ok(Self::new(config))
+    }
+
+    #[cfg(unix)]
+    fn verify_generation_startup(&self, home: &str) -> Result<(), String> {
+        let prefix = self.config.install_prefix_path(home);
+        for tool in ["llama-server", DETECTION_BINARY] {
+            let path = prefix.join("bin").join(tool);
+            let resolved = fs::canonicalize(&path)
+                .map_err(|e| format!("cannot resolve candidate {}: {e}", path.display()))?;
+            if !resolved.starts_with(&prefix) || !resolved.is_file() {
+                return Err(format!(
+                    "candidate executable is outside its generation or not a file: {}",
+                    path.display()
+                ));
+            }
+            smoke_launcher(home, &self.tool_launcher_script(tool, false), tool)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn publish_generation(
+        &self,
+        home: &str,
+        root: &Path,
+        bin_dir: &Path,
+        generation: tempfile::TempDir,
+    ) -> Result<Vec<String>, String> {
+        let active = root.join(ACTIVE_GENERATION);
+        let staged_pointer = tempfile::tempdir_in(root)
+            .map_err(|e| format!("stage llama.cpp activation in {}: {e}", root.display()))?;
+        let new_pointer = staged_pointer.path().join("new");
+        std::os::unix::fs::symlink(generation.path(), &new_pointer)
+            .map_err(|e| format!("stage llama.cpp active symlink: {e}"))?;
+        let mut changes = PathPublication::new(bin_dir)?;
+        let current = symlink_target(&active)?;
+        if let Some(ref target) = current {
+            if target.parent() != Some(root.join(GENERATIONS_DIR).as_path()) {
+                return Err(format!(
+                    "refusing to replace unrelated active link {}",
+                    active.display()
+                ));
+            }
+        }
+        let public_prefix = self.config.install_prefix_path(home);
+        let active_bin = public_prefix.join(ACTIVE_GENERATION).join("bin");
+        let legacy_bin = public_prefix.join("bin");
+        for name in PATH_BINARIES {
+            let entry = bin_dir.join(name);
+            // Route public tools through the wrapper so the selected
+            // generation's lib/ directory is available to no-RPATH builds.
+            let target = bin_dir.join(LAUNCHER_NAME);
+            let candidate = generation.path().join("bin").join(name);
+            let present = candidate.is_file();
+            let previous = symlink_target(&entry);
+            if !present {
+                // Do not break an already-published tool or leave a working
+                // legacy executable as the misleading public candidate.
+                if matches!(previous, Ok(Some(ref path)) if *path == active_bin.join(name)
+                    || *path == legacy_bin.join(name)
+                    || *path == target)
+                {
+                    return Err(format!("candidate omits previously exposed {name}"));
+                }
+                continue;
+            }
+            let resolved = fs::canonicalize(&candidate)
+                .map_err(|e| format!("resolve candidate {}: {e}", candidate.display()))?;
+            if !resolved.starts_with(generation.path()) {
+                return Err(format!(
+                    "candidate tool points outside its generation: {}",
+                    candidate.display()
+                ));
+            }
+            let previous = previous?;
+            if previous.as_ref() == Some(&target) {
+                continue;
+            }
+            if previous
+                .as_ref()
+                .is_some_and(|old| *old != active_bin.join(name) && *old != legacy_bin.join(name))
+            {
+                return Err(format!(
+                    "refusing to replace unrelated PATH entry {}",
+                    entry.display()
+                ));
+            }
+            changes.stage_symlink(entry, &target, previous.as_deref())?;
+        }
+        changes.stage_launcher(bin_dir.join(LAUNCHER_NAME), &self.launcher_script())?;
+        // All fallible staging and ownership checks precede activation. Retain
+        // the verified directory even on rollback error so a surviving pointer
+        // cannot become dangling. Inactive generations can be removed offline.
+        let _kept_generation = generation.keep();
+        if current.is_none() {
+            // First install / migration: no previous active symlink, so create
+            // it before PATH links start to point at it.
+            std::os::unix::fs::symlink(&_kept_generation, &active)
+                .map_err(|e| format!("activate llama.cpp generation: {e}"))?;
+            if let Err(err) = changes.publish() {
+                let rollback = changes.rollback();
+                // If rollback failed, a surviving new link may still need
+                // the generation. Keep the pointer instead of breaking it.
+                if let Err(restore) = rollback {
+                    return Err(format!("{err}; PATH rollback failed: {restore}"));
+                }
+                fs::remove_file(&active)
+                    .map_err(|e| format!("{err}; failed to roll back active symlink: {e}"))?;
+                return Err(err);
+            }
+        } else {
+            // Existing links keep pointing at the old generation throughout
+            // setup. The atomic rename is the only activation operation.
+            if let Err(err) = changes.publish().and_then(|_| {
+                if symlink_target(&active)? != current {
+                    return Err(format!(
+                        "refusing to replace modified active link {}",
+                        active.display()
+                    ));
+                }
+                fs::rename(&new_pointer, &active)
+                    .map_err(|e| format!("activate llama.cpp generation: {e}"))
+            }) {
+                return Err(with_rollback(err, changes.rollback()));
+            }
+        }
+        Ok(PATH_BINARIES
+            .iter()
+            .filter_map(|name| {
+                let path = bin_dir.join(name);
+                path.is_file().then(|| path.display().to_string())
+            })
+            .chain(std::iter::once(
+                bin_dir.join(LAUNCHER_NAME).display().to_string(),
+            ))
+            .collect())
+    }
+
+    /// Expose a flat install (used by legacy callers and tests).
+    #[cfg(unix)]
+    pub fn expose_on_path(&self, home: &str) -> Result<Vec<String>, String> {
+        let bin_dir = PathBuf::from(home).join(".mlstack/bin");
         let installed_bin = self.config.install_bin_dir(home);
+        let active = self
+            .config
+            .install_prefix_path(home)
+            .join(ACTIVE_GENERATION);
+        if !matches!(fs::symlink_metadata(&active), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(format!(
+                "refusing flat PATH exposure with active marker {}",
+                active.display()
+            ));
+        }
+        let script = self.tool_launcher_script("llama-server", false);
+        smoke_launcher(home, &script, "llama-server")?;
+        fs::create_dir_all(&bin_dir).map_err(|e| format!("create {}: {e}", bin_dir.display()))?;
+        let mut changes = PathPublication::new(&bin_dir)?;
         for name in PATH_BINARIES {
             let target = installed_bin.join(name);
-            if !target.exists() {
-                continue; // tool not part of this install; skip, don't fail
+            if !target.is_file() {
+                continue;
             }
-            let link = bin_dir.join(name);
-            // Remove a stale link from a prior install first; symlink fails
-            // if the path exists.
-            let _ = fs::remove_file(&link);
-            #[cfg(unix)]
+            let entry = bin_dir.join(name);
+            let previous = symlink_target(&entry)?;
+            if previous.as_ref() == Some(&target) {
+                continue;
+            }
+            if previous
+                .as_ref()
+                .is_some_and(|old| old.parent() != Some(installed_bin.as_path()))
             {
-                std::os::unix::fs::symlink(&target, &link)
-                    .map_err(|e| format!("failed to symlink {}: {e}", link.display()))?;
+                return Err(format!(
+                    "refusing to replace unrelated PATH entry {}",
+                    entry.display()
+                ));
             }
-            created.push(link.display().to_string());
+            changes.stage_symlink(entry, &target, previous.as_deref())?;
         }
+        changes.stage_launcher(bin_dir.join(LAUNCHER_NAME), &self.launcher_script())?;
+        match changes.publish() {
+            Ok(()) => Ok(changes
+                .entries
+                .iter()
+                .map(|e| e.dest.display().to_string())
+                .collect()),
+            Err(err) => Err(with_rollback(err, changes.rollback())),
+        }
+    }
 
-        Ok(created)
+    #[cfg(not(unix))]
+    pub fn expose_on_path(&self, _home: &str) -> Result<Vec<String>, String> {
+        Err("llama.cpp PATH launchers require Unix support".into())
     }
 
     // -------------------------------------------------------------------
@@ -643,7 +967,11 @@ impl LlamaCppInstaller {
         home: &str,
         manifest: Option<&ReleaseManifest>,
     ) -> InstallStrategy {
-        let install_prefix = format!("{}/{}", home, self.config.install_prefix());
+        let install_prefix = self
+            .config
+            .install_prefix_path(home)
+            .to_string_lossy()
+            .into_owned();
         let binary_path = self.config.detection_binary_path(home);
         if let Some(manifest) = manifest {
             if let Some(asset) = self.release_asset_for_arch(manifest, &self.config.gpu_arch) {
@@ -694,6 +1022,7 @@ impl LlamaCppInstaller {
     }
 
     pub fn download_prebuilt_binary(&self, plan: &PrebuiltInstallPlan) -> Result<(), String> {
+        self.ensure_bin_dir_is_safe_to_write(&Path::new(&plan.install_prefix).join("bin"))?;
         let mut temp = NamedTempFile::new().map_err(|e| e.to_string())?;
         let response = match ureq::get(&plan.url).call() {
             Ok(response) => response,
@@ -711,11 +1040,10 @@ impl LlamaCppInstaller {
             return Err("download failed".to_string());
         }
 
-        let downloaded = response
-            .into_body()
-            .read_to_vec()
+        // The convenience read_to_vec buffers the entire archive and caps it
+        // at 10 MiB by default; ROCm assets can be much larger.
+        std::io::copy(&mut response.into_body().into_reader(), &mut temp)
             .map_err(|e| e.to_string())?;
-        temp.write_all(&downloaded).map_err(|e| e.to_string())?;
         temp.flush().map_err(|e| e.to_string())?;
 
         if !Self::verify_sha256(temp.path(), &plan.sha256)? {
@@ -865,20 +1193,45 @@ impl LlamaCppInstaller {
         token: Option<SealedToken>,
     ) -> Vec<ShellCommand> {
         let build_dir = self.config.build_dir().to_string();
-        let install_prefix = format!("{}/{}", home, self.config.install_prefix());
+        let install_prefix = self
+            .config
+            .install_prefix_path(home)
+            .to_string_lossy()
+            .into_owned();
 
         // Build the clone command with auth if available
         let mut commands = Vec::new();
         commands.push(self.mkdir_build_dir(&build_dir));
 
+        let uses_default_source_pin =
+            self.config.repo_url() == DEFAULT_REPO_URL && self.config.branch == DEFAULT_BRANCH;
         if let Some(mut token) = token {
-            commands.push(self.git_clone_with_auth(&build_dir, token.as_str()));
+            let secret = token.as_str().to_string();
+            commands.push(self.git_clone_with_auth(&build_dir, &secret));
+            if uses_default_source_pin {
+                commands.push(Self::git_fetch_revision(
+                    &build_dir,
+                    DEFAULT_SOURCE_REVISION,
+                    Some(&secret),
+                ));
+            }
             token.purge();
         } else {
             commands.push(self.git_clone(&build_dir));
+            if uses_default_source_pin {
+                commands.push(Self::git_fetch_revision(
+                    &build_dir,
+                    DEFAULT_SOURCE_REVISION,
+                    None,
+                ));
+            }
         }
 
-        commands.push(self.git_checkout(&build_dir));
+        commands.push(if uses_default_source_pin {
+            Self::git_checkout_revision(&build_dir, DEFAULT_SOURCE_REVISION)
+        } else {
+            self.git_checkout(&build_dir)
+        });
         commands.push(self.cmake_configure(&build_dir, &install_prefix));
         commands.push(self.cmake_build_and_install(&build_dir));
         commands.push(self.purge_source_artifacts_command(home));
@@ -924,6 +1277,11 @@ impl LlamaCppInstaller {
     }
 
     pub fn run_source_install(&self, home: &str) -> Result<(), String> {
+        self.run_source_install_inner(home, true)
+    }
+
+    fn run_source_install_inner(&self, home: &str, legacy_cleanup: bool) -> Result<(), String> {
+        self.ensure_install_prefix_is_safe_to_write(home)?;
         // VAL-GUARD-002: CUDA toolkit presence is warning-only; build stays HIP-only.
         let cuda_artifacts = detect_cuda_toolkit_presence();
         if !cuda_artifacts.is_empty() {
@@ -933,7 +1291,12 @@ impl LlamaCppInstaller {
             ));
         }
 
-        let commands = self.build_source_commands_from_env(home);
+        let mut commands = self.build_source_commands_from_env(home);
+        if !legacy_cleanup {
+            // The last command is legacy global cleanup. A TempDir owns this
+            // source clone; never sweep old generations or saved credentials.
+            commands.pop();
+        }
         if commands.is_empty() {
             return Err("no source install commands available".to_string());
         }
@@ -1004,7 +1367,7 @@ impl LlamaCppInstaller {
             if is_cmake_install {
                 // VAL-GUARD-004: Post-build linkage verification rejects CUDA-linked binaries
                 // VAL-GUARD-005: source builds must prove ROCm linkage before success.
-                let bin_path = resolve_install_bin_dir(home).join(DETECTION_BINARY);
+                let bin_path = self.config.detection_binary_path(home);
                 verify_binary_linkage(&bin_path)?;
             }
         }
@@ -1100,6 +1463,44 @@ impl LlamaCppInstaller {
         ShellCommand {
             program: "git".to_string(),
             args: vec!["checkout".to_string(), self.config.branch.clone()],
+            env: vec![],
+            working_dir: Some(PathBuf::from(build_dir)),
+        }
+    }
+
+    fn git_fetch_revision(build_dir: &str, revision: &str, token: Option<&str>) -> ShellCommand {
+        let mut args = vec!["-C".into(), build_dir.into()];
+        let env = if let Some(token) = token {
+            args.extend([
+                "-c".into(),
+                r#"credential.helper=!sh -c 'echo username=git; echo password=$GITHUB_TOKEN'"#
+                    .into(),
+            ]);
+            vec![
+                ("GITHUB_TOKEN".into(), token.into()),
+                ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+            ]
+        } else {
+            vec![]
+        };
+        args.extend([
+            "fetch".into(),
+            "--depth=1".into(),
+            "origin".into(),
+            revision.into(),
+        ]);
+        ShellCommand {
+            program: "git".into(),
+            args,
+            env,
+            working_dir: None,
+        }
+    }
+
+    fn git_checkout_revision(build_dir: &str, revision: &str) -> ShellCommand {
+        ShellCommand {
+            program: "git".into(),
+            args: vec!["checkout".into(), "--detach".into(), revision.into()],
             env: vec![],
             working_dir: Some(PathBuf::from(build_dir)),
         }
@@ -1207,15 +1608,256 @@ impl LlamaCppInstaller {
     }
 }
 
+#[cfg(unix)]
+fn utf8_path(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .ok_or_else(|| format!("llama.cpp path is not UTF-8: {}", path.display()))
+}
+
+#[cfg(unix)]
+fn ensure_real_directory(path: &Path) -> Result<(), String> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "refusing to use non-directory generation store {}",
+                    path.display()
+                ))
+            }
+        }
+        Err(err) => Err(format!("create {}: {err}", path.display())),
+    }
+}
+
+#[cfg(unix)]
+fn new_generation(parent: &Path) -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix("llama-")
+        .tempdir_in(parent)
+        .map_err(|e| format!("create llama.cpp generation in {}: {e}", parent.display()))
+}
+
+#[cfg(unix)]
+fn smoke_launcher(home: &str, script: &str, tool: &str) -> Result<(), String> {
+    let mut staged = NamedTempFile::new().map_err(|e| format!("stage llama.cpp launcher: {e}"))?;
+    staged
+        .write_all(script.as_bytes())
+        .map_err(|e| format!("write llama.cpp launcher: {e}"))?;
+    let status = std::process::Command::new("timeout")
+        .args(["--kill-after=10", "30", "sh"])
+        .arg(staged.path())
+        .arg("--help")
+        .env("HOME", home)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("run staged {tool} launcher smoke test: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{tool} staged launcher smoke test failed with {status}"
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn symlink_target(path: &Path) -> Result<Option<PathBuf>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::read_link(path)
+            .map(Some)
+            .map_err(|e| format!("read symlink {}: {e}", path.display())),
+        Ok(_) => Err(format!(
+            "refusing to replace unrelated PATH entry {}",
+            path.display()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("inspect {}: {err}", path.display())),
+    }
+}
+
+#[cfg(unix)]
+struct PublicationEntry {
+    dest: PathBuf,
+    staged: PathBuf,
+    backup: Option<PathBuf>,
+    symlink: bool,
+}
+
+#[cfg(unix)]
+struct PathPublication {
+    staging: tempfile::TempDir,
+    entries: Vec<PublicationEntry>,
+    published: usize,
+}
+
+#[cfg(unix)]
+impl PathPublication {
+    fn new(bin: &Path) -> Result<Self, String> {
+        Ok(Self {
+            staging: tempfile::tempdir_in(bin)
+                .map_err(|e| format!("stage llama.cpp PATH entries in {}: {e}", bin.display()))?,
+            entries: vec![],
+            published: 0,
+        })
+    }
+
+    fn stage_symlink(
+        &mut self,
+        dest: PathBuf,
+        target: &Path,
+        previous: Option<&Path>,
+    ) -> Result<(), String> {
+        use std::os::unix::fs::symlink;
+        let staged = self
+            .staging
+            .path()
+            .join(format!("new-{}", self.entries.len()));
+        symlink(target, &staged).map_err(|e| format!("stage {}: {e}", dest.display()))?;
+        let backup = if let Some(previous) = previous {
+            let backup = self
+                .staging
+                .path()
+                .join(format!("old-{}", self.entries.len()));
+            symlink(previous, &backup)
+                .map_err(|e| format!("stage rollback for {}: {e}", dest.display()))?;
+            Some(backup)
+        } else {
+            None
+        };
+        self.entries.push(PublicationEntry {
+            dest,
+            staged,
+            backup,
+            symlink: true,
+        });
+        Ok(())
+    }
+
+    fn stage_launcher(&mut self, dest: PathBuf, script: &str) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        let backup = match fs::symlink_metadata(&dest) {
+            Ok(meta) if meta.is_file() => {
+                let contents = fs::read_to_string(&dest)
+                    .map_err(|e| format!("read existing launcher {}: {e}", dest.display()))?;
+                if !contents.contains("rusty-stack Rusty Llama launcher") {
+                    return Err(format!(
+                        "refusing to replace unrelated existing launcher {}",
+                        dest.display()
+                    ));
+                }
+                if contents == script && meta.permissions().mode() & 0o111 != 0 {
+                    return Ok(());
+                }
+                let rollback = self.staging.path().join("old-launcher");
+                fs::write(&rollback, contents)
+                    .and_then(|_| fs::set_permissions(&rollback, meta.permissions()))
+                    .map_err(|e| format!("stage rollback for {}: {e}", dest.display()))?;
+                Some(rollback)
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "refusing to replace non-file launcher {}",
+                    dest.display()
+                ))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(format!("inspect {}: {err}", dest.display())),
+        };
+        let staged = self.staging.path().join("new-launcher");
+        fs::write(&staged, script)
+            .and_then(|_| fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)))
+            .map_err(|e| format!("stage {}: {e}", dest.display()))?;
+        self.entries.push(PublicationEntry {
+            dest,
+            staged,
+            backup,
+            symlink: false,
+        });
+        Ok(())
+    }
+
+    fn publish(&mut self) -> Result<(), String> {
+        for entry in &self.entries {
+            let result = if let Some(ref backup) = entry.backup {
+                let unchanged = (|| -> std::io::Result<bool> {
+                    if entry.symlink {
+                        Ok(fs::read_link(&entry.dest)? == fs::read_link(backup)?)
+                    } else {
+                        Ok(fs::symlink_metadata(&entry.dest)?.is_file()
+                            && fs::read(&entry.dest)? == fs::read(backup)?)
+                    }
+                })()
+                .map_err(|e| format!("recheck {}: {e}", entry.dest.display()))?;
+                if !unchanged {
+                    return Err(format!(
+                        "refusing to replace modified entry {}",
+                        entry.dest.display()
+                    ));
+                }
+                fs::rename(&entry.staged, &entry.dest)
+            } else if entry.symlink {
+                fs::read_link(&entry.staged)
+                    .and_then(|target| std::os::unix::fs::symlink(target, &entry.dest))
+            } else {
+                fs::hard_link(&entry.staged, &entry.dest)
+            };
+            result.map_err(|e| format!("publish {}: {e}", entry.dest.display()))?;
+            self.published += 1;
+        }
+        Ok(())
+    }
+
+    fn rollback(&self) -> Result<(), String> {
+        let mut errors = vec![];
+        for entry in self.entries[..self.published].iter().rev() {
+            let result = match &entry.backup {
+                Some(backup) => fs::rename(backup, &entry.dest),
+                None => fs::remove_file(&entry.dest),
+            };
+            if let Err(err) = result {
+                errors.push(format!("{}: {err}", entry.dest.display()));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn with_rollback(error: String, rollback: Result<(), String>) -> String {
+    match rollback {
+        Ok(()) => error,
+        Err(err) => format!("{error}; PATH rollback failed: {err}"),
+    }
+}
+
 // ===========================================================================
 // Detection helpers (shared with component_status.rs)
 // ===========================================================================
 
-/// Resolve the install bin directory for llama-cpp.
-///
-/// Returns `~/.mlstack/components/llama-cpp/bin/`.
+/// An existing active marker is authoritative even if broken; falling back
+/// to legacy binaries then would incorrectly certify a different release.
+pub fn has_active_generation(home: &str) -> bool {
+    let active = PathBuf::from(home)
+        .join(DEFAULT_INSTALL_PREFIX)
+        .join(ACTIVE_GENERATION);
+    !matches!(fs::symlink_metadata(&active), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 pub fn resolve_install_bin_dir(home: &str) -> PathBuf {
-    PathBuf::from(home).join(DEFAULT_INSTALL_PREFIX).join("bin")
+    let root = PathBuf::from(home).join(DEFAULT_INSTALL_PREFIX);
+    if has_active_generation(home) {
+        let active = root.join(ACTIVE_GENERATION);
+        fs::canonicalize(&active).unwrap_or(active).join("bin")
+    } else {
+        root.join("bin")
+    }
 }
 
 /// Check if the llama-cli binary is functional at the expected install path.
@@ -1601,18 +2243,50 @@ fn run_rocm_tool_with_env(
     // `'` would otherwise break the `source`/`exec` and produce a spurious
     // verification failure (and a static-analysis command-injection flag).
     let mut script = format!(
-        "source {} 2>/dev/null\n{}exec {}",
-        shell_single_quote(&env_file),
+        "{}\n{}exec {}",
+        llama_visibility_mask_shell(&shell_single_quote(&env_file)),
         lib_export,
         shell_single_quote(program)
     );
     for a in args {
         script.push_str(&format!(" {}", shell_single_quote(a)));
     }
-    std::process::Command::new("bash")
-        .arg("-c")
+    let seconds = if args == [DETECTION_SUBCOMMAND] {
+        "30"
+    } else {
+        "180"
+    };
+    std::process::Command::new("timeout")
+        .args(["--kill-after=10", seconds, "bash", "-c"])
         .arg(script)
         .output()
+}
+
+/// Source the managed visibility defaults while preserving operator intent.
+/// Both the public launcher and the installer verifier use this exact policy.
+fn llama_visibility_mask_shell(quoted_env_file: &str) -> String {
+    format!(
+        "_had_rocr=${{ROCR_VISIBLE_DEVICES+x}}; _saved_rocr=${{ROCR_VISIBLE_DEVICES-}}\n\
+         _had_hip=${{HIP_VISIBLE_DEVICES+x}}; _saved_hip=${{HIP_VISIBLE_DEVICES-}}\n\
+         _had_cuda=${{CUDA_VISIBLE_DEVICES+x}}; _saved_cuda=${{CUDA_VISIBLE_DEVICES-}}\n\
+         _had_any_visibility=\n\
+         [ -n \"$_had_rocr\" ] || [ -n \"$_had_hip\" ] || [ -n \"$_had_cuda\" ] && _had_any_visibility=1\n\
+         if [ -f {quoted_env_file} ]; then . {quoted_env_file}; fi\n\
+         if [ -n \"$_had_any_visibility\" ]; then\n\
+             if [ -n \"$_had_rocr\" ]; then ROCR_VISIBLE_DEVICES=\"$_saved_rocr\"; export ROCR_VISIBLE_DEVICES; else unset ROCR_VISIBLE_DEVICES; fi\n\
+             if [ -n \"$_had_hip\" ]; then HIP_VISIBLE_DEVICES=\"$_saved_hip\"; export HIP_VISIBLE_DEVICES; else unset HIP_VISIBLE_DEVICES; fi\n\
+             if [ -n \"$_had_cuda\" ]; then CUDA_VISIBLE_DEVICES=\"$_saved_cuda\"; export CUDA_VISIBLE_DEVICES; else unset CUDA_VISIBLE_DEVICES; fi\n\
+         fi\n\
+         _mask_present=0; _mask_nonempty=0\n\
+         for _name in ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES; do\n\
+             eval \"_is_set=\\${{$_name+x}}; _value=\\${{$_name-}}\"\n\
+             if [ \"$_is_set\" = x ]; then _mask_present=1; [ -n \"$_value\" ] && _mask_nonempty=1; fi\n\
+         done\n\
+         if [ \"$_mask_present\" = 1 ] && [ \"$_mask_nonempty\" = 0 ]; then\n\
+             echo \"[llama-serve] all explicit GPU visibility masks are empty; refusing unfiltered GPU selection\" >&2\n\
+             exit 125\n\
+         fi\n"
+    )
 }
 
 /// Wrap `s` in POSIX single quotes, escaping any embedded single quote via the
@@ -1624,13 +2298,21 @@ fn shell_single_quote(s: &str) -> String {
 }
 
 pub fn verify_installed_binary(home: &str, fork_dir: &str) -> PostInstallVerification {
-    let bin_dir = resolve_install_bin_dir(home);
+    verify_binary_from_bin(home, fork_dir, &resolve_install_bin_dir(home), false)
+}
+
+fn verify_binary_from_bin(
+    home: &str,
+    fork_dir: &str,
+    bin_dir: &Path,
+    help_already_passed: bool,
+) -> PostInstallVerification {
     let cli_path = bin_dir.join(DETECTION_BINARY);
     let bench_path = bin_dir.join("llama-bench");
     let rdna3_path = bin_dir.join("rdna3_validation");
 
     let mut result = PostInstallVerification {
-        help_check_passed: false,
+        help_check_passed: help_already_passed,
         stronger_check_attempted: false,
         stronger_check_passed: false,
         bench_prefill_tps: None,
@@ -1645,7 +2327,7 @@ pub fn verify_installed_binary(home: &str, fork_dir: &str) -> PostInstallVerific
     };
 
     // ── Step 1: Basic --help check ──────────────────────────────────
-    if cli_path.exists() {
+    if !help_already_passed && cli_path.exists() {
         match run_rocm_tool_with_env(
             home,
             cli_path.to_str().unwrap_or(""),
@@ -1778,6 +2460,38 @@ fn parse_bench_tps(line: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_in_place_upgrade_when_any_managed_binary_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_str().unwrap();
+        let inst = LlamaCppInstaller::with_defaults();
+        let bin = inst.config.install_bin_dir(home);
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("llama-server"), b"old-server").unwrap();
+
+        let error = inst
+            .ensure_install_prefix_is_safe_to_write(home)
+            .unwrap_err();
+        assert!(error.contains("refusing in-place llama.cpp upgrade"));
+        assert_eq!(fs::read(bin.join("llama-server")).unwrap(), b"old-server");
+    }
+
+    #[test]
+    fn permits_initial_install_into_empty_managed_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_str().unwrap();
+        let inst = LlamaCppInstaller::with_defaults();
+        fs::create_dir_all(inst.config.install_bin_dir(home)).unwrap();
+        assert!(inst.ensure_install_prefix_is_safe_to_write(home).is_ok());
+    }
+
+    #[cfg(unix)]
+    fn fake_server(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, "#!/bin/sh\n[ \"$1\" = --help ]\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     #[test]
     fn test_hip_archs_from_gpu_arch() {
@@ -2050,9 +2764,8 @@ mod tests {
         let installer = LlamaCppInstaller::new(config);
         let commands = installer.build_commands("/home/testuser");
 
-        // Should have 6 commands: clear+mkdir, clone, checkout, cmake configure,
-        // build-and-install (single `--target install` step), purge.
-        assert_eq!(commands.len(), 6);
+        // The default fork build pins the source revision after cloning.
+        assert_eq!(commands.len(), 7);
         // commands[0] clears any stale build dir then recreates it (idempotent re-runs).
         assert_eq!(commands[0].program, "sh");
         assert!(commands[0]
@@ -2061,14 +2774,17 @@ mod tests {
             .any(|a| a.contains("rm -rf") && a.contains("mkdir -p")));
         assert_eq!(commands[1].program, "git");
         assert_eq!(commands[2].program, "git");
-        assert_eq!(commands[3].program, "cmake");
-        // commands[4] = the merged build+install (`cmake --build build --target install`).
+        assert_eq!(commands[2].program, "git");
+        assert!(commands[2].args.iter().any(|a| a == "fetch"));
+        assert_eq!(commands[3].program, "git");
+        assert!(commands[3].args.iter().any(|a| a == "--detach"));
         assert_eq!(commands[4].program, "cmake");
+        assert_eq!(commands[5].program, "cmake");
         assert!(
-            commands[4].args.iter().any(|a| a == "--target")
-                && commands[4].args.iter().any(|a| a == "install")
+            commands[5].args.iter().any(|a| a == "--target")
+                && commands[5].args.iter().any(|a| a == "install")
         );
-        assert_eq!(commands[5].program, "sh");
+        assert_eq!(commands[6].program, "sh");
     }
 
     #[test]
@@ -2317,6 +3033,31 @@ mod tests {
             .any(|(k, v)| k == "GIT_TERMINAL_PROMPT" && v == "0"));
     }
 
+    #[test]
+    fn test_default_source_build_is_pinned_to_reviewed_bonsai_revision() {
+        let inst = LlamaCppInstaller::with_defaults();
+        let commands = inst.build_commands_with_auth("/tmp/home", None);
+        assert!(commands.iter().any(|command| command
+            .args
+            .iter()
+            .any(|arg| arg == DEFAULT_SOURCE_REVISION)));
+        assert!(commands
+            .iter()
+            .any(|command| command.args.iter().any(|arg| arg == "--detach")));
+
+        // Explicit branch selection remains an intentional override.
+        let explicit = LlamaCppInstaller::new(LlamaCppConfig {
+            branch: "feature/test".into(),
+            ..Default::default()
+        });
+        let commands = explicit.build_commands_with_auth("/tmp/home", None);
+        assert!(!commands.iter().any(|command| command
+            .args
+            .iter()
+            .any(|arg| arg == DEFAULT_SOURCE_REVISION)));
+        assert!(commands.last().is_some());
+    }
+
     // Note: `validate_repo_access` is not tested here because it requires real git/network access.
     // It is tested indirectly via integration tests or manual validation.
 
@@ -2443,11 +3184,191 @@ mod tests {
         let script = inst.launcher_script();
         assert!(script.starts_with("#!/bin/sh"));
         assert!(script.contains(". \"$HOME/.mlstack_env\""));
-        assert!(script.contains("LLAMA_HOME=\"$HOME/.mlstack/components/llama-cpp\""));
+        assert!(script.contains("LLAMA_HOME=\"$HOME/\"'.mlstack/components/llama-cpp'"));
         assert!(script.contains("$LLAMA_HOME/lib"));
-        assert!(script.contains("exec \"$LLAMA_HOME/bin/llama-server\""));
+        assert!(script.contains("llama-cli) LLAMA_TOOL=llama-cli"));
+        assert!(script.contains("llama-bench) LLAMA_TOOL=llama-bench"));
+        assert!(script.contains("exec \"$LLAMA_HOME/bin/$LLAMA_TOOL\""));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn launcher_preserves_set_empty_and_unset_operator_masks_after_env_source() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let prefix = home.join("llama");
+        let bin = prefix.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(home.join(".mlstack_env"),
+            "export ROCR_VISIBLE_DEVICES=0,1\nexport HIP_VISIBLE_DEVICES=0,1\nexport CUDA_VISIBLE_DEVICES=0,1\n").unwrap();
+        let server = bin.join("llama-server");
+        fs::write(&server, r##"#!/bin/sh
+printf '%s\n' "${ROCR_VISIBLE_DEVICES-UNSET}" "${HIP_VISIBLE_DEVICES-UNSET}" "${CUDA_VISIBLE_DEVICES-UNSET}" > "$MASK_RESULT"
+"##).unwrap();
+        fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+        let launcher = home.join("launcher");
+        let inst = LlamaCppInstaller::new(LlamaCppConfig {
+            install_prefix: Some(prefix.to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        fs::write(&launcher, inst.launcher_script()).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        let result = home.join("masks");
+        let status = std::process::Command::new(&launcher)
+            .env("HOME", home)
+            .env("MASK_RESULT", &result)
+            .env("ROCR_VISIBLE_DEVICES", "")
+            .env("HIP_VISIBLE_DEVICES", "GPU-abc")
+            .env_remove("CUDA_VISIBLE_DEVICES")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(result).unwrap(), "\nGPU-abc\nUNSET\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launcher_refuses_explicitly_empty_visibility_masks() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let prefix = home.join("llama");
+        let bin = prefix.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(home.join(".mlstack_env"), "export HIP_VISIBLE_DEVICES=0\n").unwrap();
+        let marker = home.join("executed");
+        let server = bin.join("llama-server");
+        fs::write(
+            &server,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+        let launcher = home.join("launcher");
+        let inst = LlamaCppInstaller::new(LlamaCppConfig {
+            install_prefix: Some(prefix.to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        fs::write(&launcher, inst.launcher_script()).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        let output = std::process::Command::new(&launcher)
+            .env("HOME", home)
+            .env("HIP_VISIBLE_DEVICES", "")
+            .env("ROCR_VISIBLE_DEVICES", "")
+            .env_remove("CUDA_VISIBLE_DEVICES")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(125));
+        assert!(!marker.exists(), "empty masks must not launch the tool");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("refusing unfiltered GPU selection")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verifier_uses_same_operator_mask_policy_as_launcher() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::write(
+            home.join(".mlstack_env"),
+            "export ROCR_VISIBLE_DEVICES=0,1\nexport HIP_VISIBLE_DEVICES=0,1\n",
+        )
+        .unwrap();
+        let called = home.join("called");
+        let tool = home.join("fake-tool");
+        fs::write(&tool, format!("#!/bin/sh\nprintf '%s|%s|%s' \"${{ROCR_VISIBLE_DEVICES-UNSET}}\" \"${{HIP_VISIBLE_DEVICES-UNSET}}\" \"${{CUDA_VISIBLE_DEVICES-UNSET}}\" > '{}'\n", called.display())).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let verifier_script = |program: &Path| {
+            format!(
+                "{}\nexec {}",
+                llama_visibility_mask_shell(&shell_single_quote(
+                    &home.join(".mlstack_env").display().to_string()
+                )),
+                shell_single_quote(&program.display().to_string())
+            )
+        };
+        let empty = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(verifier_script(&tool))
+            .env_remove("ROCR_VISIBLE_DEVICES")
+            .env("HIP_VISIBLE_DEVICES", "")
+            .env_remove("CUDA_VISIBLE_DEVICES")
+            .output()
+            .unwrap();
+        assert_eq!(empty.status.code(), Some(125));
+        assert!(
+            !called.exists(),
+            "verifier must not run with an empty operator mask"
+        );
+
+        let valid = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(verifier_script(&tool))
+            .env("ROCR_VISIBLE_DEVICES", "GPU-uuid")
+            .env("HIP_VISIBLE_DEVICES", "0")
+            .env_remove("CUDA_VISIBLE_DEVICES")
+            .output()
+            .unwrap();
+        assert!(
+            valid.status.success(),
+            "{}",
+            String::from_utf8_lossy(&valid.stderr)
+        );
+        assert_eq!(fs::read_to_string(called).unwrap(), "GPU-uuid|0|UNSET");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launcher_keeps_managed_visibility_defaults_when_operator_supplied_no_masks() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let prefix = home.join("llama");
+        let bin = prefix.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(home.join(".mlstack_env"),
+            "export ROCR_VISIBLE_DEVICES=0,1\nexport HIP_VISIBLE_DEVICES=0,1\nexport CUDA_VISIBLE_DEVICES=0,1\n").unwrap();
+        let server = bin.join("llama-server");
+        fs::write(&server, r##"#!/bin/sh
+printf '%s\n' "${ROCR_VISIBLE_DEVICES-UNSET}" "${HIP_VISIBLE_DEVICES-UNSET}" "${CUDA_VISIBLE_DEVICES-UNSET}" > "$MASK_RESULT"
+"##).unwrap();
+        fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+        let launcher = home.join("launcher");
+        let inst = LlamaCppInstaller::new(LlamaCppConfig {
+            install_prefix: Some(prefix.to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        fs::write(&launcher, inst.launcher_script()).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        let result = home.join("masks");
+        let status = std::process::Command::new(&launcher)
+            .env("HOME", home)
+            .env("MASK_RESULT", &result)
+            .env_remove("ROCR_VISIBLE_DEVICES")
+            .env_remove("HIP_VISIBLE_DEVICES")
+            .env_remove("CUDA_VISIBLE_DEVICES")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(result).unwrap(), "0,1\n0,1\n0,1\n");
+    }
+
+    #[test]
+    fn launcher_renders_absolute_prefix_without_home_concatenation() {
+        let inst = LlamaCppInstaller::new(LlamaCppConfig {
+            install_prefix: Some("/srv/llama stack".to_string()),
+            ..Default::default()
+        });
+        let script = inst.launcher_script();
+        assert!(script.contains("LLAMA_HOME='/srv/llama stack'"));
+        assert!(!script.contains("$HOME//srv"));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn test_expose_on_path_writes_launcher_and_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2457,7 +3378,7 @@ mod tests {
         let installed_bin = resolve_install_bin_dir(home);
         std::fs::create_dir_all(&installed_bin).unwrap();
         for name in ["llama-server", "llama-cli"] {
-            std::fs::write(installed_bin.join(name), "#!/bin/sh\n").unwrap();
+            fake_server(&installed_bin.join(name));
         }
 
         let inst = LlamaCppInstaller::with_defaults();
@@ -2479,10 +3400,7 @@ mod tests {
             let meta = std::fs::symlink_metadata(&link)
                 .unwrap_or_else(|_| panic!("{name} symlink missing"));
             assert!(meta.file_type().is_symlink(), "{name} must be a symlink");
-            assert_eq!(
-                std::fs::read_link(&link).unwrap(),
-                installed_bin.join(name)
-            );
+            assert_eq!(std::fs::read_link(&link).unwrap(), installed_bin.join(name));
         }
         // Absent tool skipped silently
         assert!(!bin_dir.join("llama-bench").exists());
@@ -2490,61 +3408,336 @@ mod tests {
         assert_eq!(created.len(), 3, "created = {created:?}");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn custom_install_prefix_drives_launcher_and_symlinks() {
-        // R35: the launcher hardcoded the default prefix and expose_on_path
-        // resolved symlink targets from the fixed default bin dir, so a custom
-        // install_prefix exec'd a missing binary — or a STALE older install at
-        // the default path. Launcher and link target must both follow the config.
+    fn expose_on_path_refuses_unrelated_entries_without_clobbering() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().to_str().unwrap();
-        let inst = LlamaCppInstaller::new(LlamaCppConfig {
-            install_prefix: Some(".mlstack/custom-llama".to_string()),
-            ..Default::default()
-        });
+        let installed_bin = resolve_install_bin_dir(home);
+        fs::create_dir_all(&installed_bin).unwrap();
+        fake_server(&installed_bin.join("llama-server"));
+        let bin_dir = PathBuf::from(home).join(".mlstack/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let occupied = bin_dir.join("llama-server");
+        fs::write(&occupied, "user data").unwrap();
+        let inst = LlamaCppInstaller::with_defaults();
+        assert!(inst
+            .expose_on_path(home)
+            .unwrap_err()
+            .contains("unrelated PATH entry"));
+        assert_eq!(fs::read_to_string(&occupied).unwrap(), "user data");
+    }
 
-        let script = inst.launcher_script();
-        assert!(script.contains("LLAMA_HOME=\"$HOME/.mlstack/custom-llama\""));
-        assert!(script.contains("~/.mlstack/custom-llama/bin/llama-server"));
-        assert!(!script.contains("$HOME/.mlstack/components/llama-cpp"));
+    #[cfg(unix)]
+    #[test]
+    fn failed_server_smoke_preserves_previous_launcher_and_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_str().unwrap();
+        let installed_bin = resolve_install_bin_dir(home);
+        fs::create_dir_all(&installed_bin).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let broken = installed_bin.join("llama-server");
+        fs::write(&broken, "#!/bin/sh\nexit 23\n").unwrap();
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+        let bin_dir = PathBuf::from(home).join(".mlstack/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let old_launcher = bin_dir.join(LAUNCHER_NAME);
+        fs::write(
+            &old_launcher,
+            "#!/bin/sh\n# rusty-stack Rusty Llama launcher\nexit 0\n",
+        )
+        .unwrap();
+        let old_link = bin_dir.join("llama-server");
+        std::os::unix::fs::symlink("/old/working/server", &old_link).unwrap();
 
-        let custom_bin = inst.config.install_bin_dir(home);
+        let err = LlamaCppInstaller::with_defaults()
+            .expose_on_path(home)
+            .unwrap_err();
+        assert!(err.contains("smoke test failed"), "{err}");
+        assert!(fs::read_to_string(&old_launcher)
+            .unwrap()
+            .contains("exit 0"));
         assert_eq!(
-            custom_bin,
-            PathBuf::from(home).join(".mlstack/custom-llama/bin")
-        );
-        std::fs::create_dir_all(&custom_bin).unwrap();
-        std::fs::write(custom_bin.join("llama-server"), "#!/bin/sh\n").unwrap();
-
-        inst.expose_on_path(home).expect("expose_on_path failed");
-
-        let bin_dir = PathBuf::from(home).join(".mlstack").join("bin");
-        let link = bin_dir.join("llama-server");
-        let meta = std::fs::symlink_metadata(&link).expect("llama-server symlink missing");
-        assert!(
-            meta.file_type().is_symlink(),
-            "llama-server must be a symlink"
-        );
-        assert_eq!(
-            std::fs::read_link(&link).unwrap(),
-            custom_bin.join("llama-server")
+            fs::read_link(old_link).unwrap(),
+            PathBuf::from("/old/working/server")
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn custom_install_prefix_drives_launcher_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_str().unwrap();
+        for prefix in [
+            ".mlstack/custom 'llama'".to_string(),
+            tmp.path().join("absolute 'llama'").display().to_string(),
+        ] {
+            let inst = LlamaCppInstaller::new(LlamaCppConfig {
+                install_prefix: Some(prefix),
+                ..Default::default()
+            });
+            let custom_bin = inst.config.install_bin_dir(home);
+            fs::create_dir_all(&custom_bin).unwrap();
+            write_test_tool(&custom_bin.join("llama-server"), "printf '%s' custom");
+            let default_bin = resolve_install_bin_dir(home);
+            fs::create_dir_all(&default_bin).unwrap();
+            write_test_tool(
+                &default_bin.join("llama-server"),
+                "printf '%s' legacy-default",
+            );
+
+            inst.expose_on_path(home).expect("expose_on_path failed");
+            let bin = tmp.path().join(".mlstack/bin");
+            assert_eq!(launch_test_tool(home, &bin.join(LAUNCHER_NAME)), b"custom");
+            let link = bin.join("llama-server");
+            assert_eq!(
+                fs::read_link(&link).unwrap(),
+                custom_bin.join("llama-server")
+            );
+            assert_eq!(launch_test_tool(home, &link), b"custom");
+            fs::remove_file(link).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_test_tool(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn launch_test_tool(home: &str, path: &Path) -> Vec<u8> {
+        let output = std::process::Command::new(path)
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    }
+
+    #[cfg(unix)]
+    fn fake_generation(generations: &Path, body: &str) -> tempfile::TempDir {
+        let generation = new_generation(generations).unwrap();
+        let bin = generation.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        write_test_tool(&bin.join("llama-server"), body);
+        write_test_tool(&bin.join(DETECTION_BINARY), body);
+        generation
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_generation_migrates_legacy_then_switches_one_pointer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_str().unwrap();
+        let inst = LlamaCppInstaller::with_defaults();
+        let root = inst.config.install_prefix_path(home);
+        let generations = root.join(GENERATIONS_DIR);
+        fs::create_dir_all(&generations).unwrap();
+        let old_bin = root.join("bin");
+        fs::create_dir_all(&old_bin).unwrap();
+        write_test_tool(&old_bin.join("llama-server"), "printf '%s' legacy");
+        inst.expose_on_path(home).unwrap();
+        let public = tmp.path().join(".mlstack/bin");
+        let launcher = public.join(LAUNCHER_NAME);
+        let link = public.join("llama-server");
+        assert_eq!(launch_test_tool(home, &launcher), b"legacy");
+
+        let bad = fake_generation(&generations, "exit 39");
+        let candidate = inst.generation_config(bad.path()).unwrap();
+        assert!(candidate.verify_generation_startup(home).is_err());
+        assert_eq!(launch_test_tool(home, &launcher), b"legacy");
+        assert_eq!(launch_test_tool(home, &link), b"legacy");
+
+        let one = fake_generation(&generations, "printf '%s' first");
+        let one_path = one.path().to_owned();
+        inst.generation_config(&one_path)
+            .unwrap()
+            .verify_generation_startup(home)
+            .unwrap();
+        inst.publish_generation(home, &root, &public, one).unwrap();
+        let stable_link = fs::read_link(&link).unwrap();
+        let stable_launcher = fs::read(&launcher).unwrap();
+        assert_eq!(
+            fs::read_link(root.join(ACTIVE_GENERATION)).unwrap(),
+            one_path
+        );
+        assert_eq!(launch_test_tool(home, &launcher), b"first");
+
+        let two = fake_generation(&generations, "printf '%s' second");
+        let two_path = two.path().to_owned();
+        inst.generation_config(&two_path)
+            .unwrap()
+            .verify_generation_startup(home)
+            .unwrap();
+        inst.publish_generation(home, &root, &public, two).unwrap();
+        assert_eq!(
+            fs::read_link(root.join(ACTIVE_GENERATION)).unwrap(),
+            two_path
+        );
+        assert_eq!(resolve_install_bin_dir(home), two_path.join("bin"));
+        assert_eq!(fs::read_link(&link).unwrap(), stable_link);
+        assert_eq!(fs::read(&launcher).unwrap(), stable_launcher);
+        assert_eq!(launch_test_tool(home, &launcher), b"second");
+        assert_eq!(launch_test_tool(home, &link), b"second");
+        assert_eq!(
+            launch_test_tool(home, &one_path.join("bin/llama-server")),
+            b"first"
+        );
+        assert_eq!(
+            launch_test_tool(home, &old_bin.join("llama-server")),
+            b"legacy"
+        );
+
+        fs::remove_dir_all(two_path).unwrap();
+        assert!(has_active_generation(home));
+        assert!(!is_llama_cli_functional(home));
+        assert_eq!(resolve_install_bin_dir(home), root.join("active/bin"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_public_aliases_dispatch_with_active_generation_library_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_str().unwrap();
+        let inst = LlamaCppInstaller::with_defaults();
+        let root = inst.config.install_prefix_path(home);
+        let generations = root.join(GENERATIONS_DIR);
+        fs::create_dir_all(&generations).unwrap();
+        let public = tmp.path().join(".mlstack/bin");
+        fs::create_dir_all(&public).unwrap();
+
+        let generation = new_generation(&generations).unwrap();
+        let generation_path = generation.path().to_owned();
+        let tool_bin = generation.path().join("bin");
+        fs::create_dir(&tool_bin).unwrap();
+        fs::create_dir(generation.path().join("lib")).unwrap();
+        for name in ["llama-server", "llama-cli", "llama-bench"] {
+            write_test_tool(
+                &tool_bin.join(name),
+                &format!(
+                    "case \":${{LD_LIBRARY_PATH-}}:\" in *:\"$EXPECTED_LLAMA_LIB\":*) ;; *) echo missing-generation-library-path >&2; exit 75 ;; esac\nprintf '%s' '{name}'"
+                ),
+            );
+        }
+        inst.publish_generation(home, &root, &public, generation)
+            .unwrap();
+
+        let launcher = public.join(LAUNCHER_NAME);
+        let expected_lib = generation_path.join("lib");
+        for (alias, expected_tool) in [
+            ("llama-server", "llama-server"),
+            ("llama-cli", "llama-cli"),
+            ("llama-bench", "llama-bench"),
+        ] {
+            let link = public.join(alias);
+            assert_eq!(fs::read_link(&link).unwrap(), launcher);
+            let output = std::process::Command::new(&link)
+                .env_clear()
+                .env("HOME", home)
+                .env("EXPECTED_LLAMA_LIB", &expected_lib)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{alias} failed from a clean environment: {output:?}"
+            );
+            assert_eq!(output.stdout, expected_tool.as_bytes());
+        }
+
+        // Preserve the stable launcher contract: direct `llama-serve` calls
+        // still select the server even though public aliases dispatch.
+        let output = std::process::Command::new(&launcher)
+            .env_clear()
+            .env("HOME", home)
+            .env("EXPECTED_LLAMA_LIB", &expected_lib)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"llama-server");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unrelated_late_path_collision_does_not_publish_candidate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_str().unwrap();
+        let inst = LlamaCppInstaller::with_defaults();
+        let root = inst.config.install_prefix_path(home);
+        let generations = root.join(GENERATIONS_DIR);
+        fs::create_dir_all(&generations).unwrap();
+        let legacy = root.join("bin");
+        fs::create_dir_all(&legacy).unwrap();
+        write_test_tool(&legacy.join("llama-server"), "printf '%s' legacy");
+        inst.expose_on_path(home).unwrap();
+        let public = tmp.path().join(".mlstack/bin");
+        let unrelated = public.join(DETECTION_BINARY);
+        std::os::unix::fs::symlink("/external/tool", &unrelated).unwrap();
+        let one = fake_generation(&generations, "printf '%s' new");
+        let err = inst
+            .publish_generation(home, &root, &public, one)
+            .unwrap_err();
+        assert!(err.contains("unrelated PATH entry"), "{err}");
+        assert!(!has_active_generation(home));
+        assert_eq!(
+            fs::read_link(unrelated).unwrap(),
+            PathBuf::from("/external/tool")
+        );
+        assert_eq!(
+            launch_test_tool(home, &public.join(LAUNCHER_NAME)),
+            b"legacy"
+        );
+        assert_eq!(
+            launch_test_tool(home, &public.join("llama-server")),
+            b"legacy"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filesystem_publication_failure_restores_all_already_published_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path();
+        let original = bin.join("old");
+        let new = bin.join("candidate");
+        let a = bin.join("a");
+        let b = bin.join("b");
+        let c = bin.join("c");
+        std::os::unix::fs::symlink(&original, &a).unwrap();
+        let mut changes = PathPublication::new(bin).unwrap();
+        changes
+            .stage_symlink(a.clone(), &new, Some(&original))
+            .unwrap();
+        changes.stage_symlink(b.clone(), &new, None).unwrap();
+        changes.stage_symlink(c.clone(), &new, None).unwrap();
+        // Inject an unrelated path appearing after all staging finished.
+        fs::write(&c, "mine").unwrap();
+        assert!(changes.publish().is_err());
+        changes.rollback().unwrap();
+        assert_eq!(fs::read_link(a).unwrap(), original);
+        assert!(fs::symlink_metadata(b).is_err());
+        assert_eq!(fs::read_to_string(c).unwrap(), "mine");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn test_expose_on_path_repoints_stale_symlink() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().to_str().unwrap();
         let installed_bin = resolve_install_bin_dir(home);
         std::fs::create_dir_all(&installed_bin).unwrap();
-        std::fs::write(installed_bin.join("llama-server"), "new").unwrap();
+        fake_server(&installed_bin.join("llama-server"));
 
         // A stale link from a previous install points nowhere.
         let bin_dir = PathBuf::from(home).join(".mlstack").join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink("/gone/old-llama-server", bin_dir.join("llama-server"))
-            .unwrap();
+        std::os::unix::fs::symlink(
+            installed_bin.join("old-llama-server"),
+            bin_dir.join("llama-server"),
+        )
+        .unwrap();
 
         let inst = LlamaCppInstaller::with_defaults();
         inst.expose_on_path(home).expect("expose_on_path failed");

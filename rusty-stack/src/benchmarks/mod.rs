@@ -368,6 +368,7 @@ pub fn run_onnx_benchmark() -> BenchmarkResult {
 const PY_HELPER: &str = r#"
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -450,10 +451,15 @@ def _ensure_cached_hf_model_weights(model_name):
 
 
 def _find_llama_cpp_binary():
-    candidates = [
-        os.path.expanduser("~/.mlstack/components/llama-cpp/bin/llama-bench"),
-        shutil.which("llama-bench"),
-    ]
+    root = os.path.expanduser("~/.mlstack/components/llama-cpp")
+    active = os.path.join(root, "active")
+    if os.path.lexists(active):
+        candidates = [os.path.join(os.path.realpath(active), "bin", "llama-bench")]
+    else:
+        candidates = [
+            os.path.join(root, "bin", "llama-bench"),
+            shutil.which("llama-bench"),
+        ]
     for candidate in candidates:
         if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
@@ -481,11 +487,18 @@ def _gpu_info_from_env():
     one-per-run by the per-device isolation loops below."""
     rocr = os.environ.get("ROCR_VISIBLE_DEVICES", "").strip()
     indices = []
-    for part in rocr.split(","):
+    parts = rocr.split(",")
+    if not rocr or any(not part.strip() for part in parts):
+        return [], [], [], [], ""
+    for part in parts:
         part = part.strip()
-        # Ordinal ("0") or UUID ("GPU-<hex>") tokens both address one device.
-        if part.isdigit() or (part.startswith("GPU-") and len(part) > 4):
+        # Ordinal tokens are physical ROCR identities; UUID tokens are exact
+        # device identities. Reject malformed members rather than silently
+        # dropping them and benchmarking a partial, potentially wrong mask.
+        if part.isdigit() or (part.startswith("GPU-") and len(part) > 4 and all(c in "0123456789abcdefABCDEF" for c in part[4:])):
             indices.append(part)
+        else:
+            return [], [], [], [], ""
     if not indices:
         # Fail closed: do NOT invent device 0. On an APU+dGPU host where the env
         # was not sourced (or lacks a valid ROCR_VISIBLE_DEVICES), guessing 0 can
@@ -494,16 +507,45 @@ def _gpu_info_from_env():
         # results. Return empty so the benchmark's existing error path reports
         # "no GPUs in ROCR_VISIBLE_DEVICES" instead of running on a wrong device.
         return [], [], [], [], ""
+    def apply_relative_mask(tokens, raw):
+        if raw is None:
+            return tokens
+        if raw == "":
+            return []
+        items = [part.strip() for part in raw.split(",")]
+        if any(not item for item in items):
+            return []
+        uuid_mode = all(item.startswith("GPU-") and len(item) > 4 for item in items)
+        position_mode = all(item.isdigit() for item in items)
+        if not (uuid_mode or position_mode):
+            return []
+        selected = []
+        for item in items:
+            if uuid_mode:
+                if item not in tokens:
+                    return []
+                selected.append(item)
+            else:
+                position = int(item)
+                if position >= len(tokens):
+                    return []
+                selected.append(tokens[position])
+        return selected
+
+    indices = apply_relative_mask(indices, os.environ.get("HIP_VISIBLE_DEVICES"))
+    indices = apply_relative_mask(indices, os.environ.get("CUDA_VISIBLE_DEVICES"))
+    if not indices:
+        return [], [], [], [], ""
     names = [s.strip() for s in os.environ.get("MLSTACK_GPU_NAMES", "").split(",") if s.strip()]
     vram = [s.strip() for s in os.environ.get("MLSTACK_GPU_VRAM_GB", "").split(",") if s.strip()]
     cus = [s.strip() for s in os.environ.get("MLSTACK_GPU_CUS", "").split(",") if s.strip()]
     arch = os.environ.get("GPU_ARCH", "").strip()
-    while len(names) < len(indices):
-        names.append("GPU {}".format(indices[len(names)]))
-    while len(vram) < len(indices):
-        vram.append("0")
-    while len(cus) < len(indices):
-        cus.append("0")
+    # The env arrays have no per-device UUID/BDF key. Even equal lengths don't
+    # prove that a narrowed/reordered mask matches the inventory order, so never
+    # join them positionally or fabricate a card label from an ordinal.
+    names = ["" for _ in indices]
+    vram = ["0" for _ in indices]
+    cus = ["0" for _ in indices]
     return indices, names, vram, cus, arch
 
 
@@ -564,7 +606,7 @@ def _llama_cpp():
         # panel + HTML export show real devices, not "No GPU detected".
         "gpus": [
             {
-                "index": indices[i],
+                "identity": indices[i] if indices[i].startswith("GPU-") else "",
                 "gpu_model": gpu_names[i],
                 "vram_gb": float(gpu_vram[i]),
                 "compute_units": int(gpu_cus[i]) if gpu_cus[i].isdigit() else 0,
@@ -602,11 +644,17 @@ def _llama_cpp():
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=900,
             )
+            if proc.returncode != 0:
+                errors.append("llama-bench for selected device {} exited {}: {}".format(
+                    gpu_idx, proc.returncode, (proc.stderr or "").strip()[-1000:]))
+                continue
             raw = (proc.stdout or "").strip()
             parsed = json.loads(raw) if raw else []
             if isinstance(parsed, dict):
                 parsed = [parsed]
+            child_metrics = 0
             for entry in parsed:
                 if not isinstance(entry, dict):
                     continue
@@ -619,10 +667,22 @@ def _llama_cpp():
                 prefix = "prefill" if n_prompt > 0 and n_gen == 0 else "decode" if n_prompt == 0 and n_gen > 0 else "other"
                 if prefix == "other" or avg_ts is None:
                     continue
+                try:
+                    avg_value = float(avg_ts)
+                    stddev_value = float(stddev_ts or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(avg_value) or avg_value <= 0 or not math.isfinite(stddev_value) or stddev_value < 0:
+                    continue
                 context = n_prompt if prefix == "prefill" else n_gen
-                metrics[f"{prefix}_{context}_tps_gpu{gpu_pos}"] = float(avg_ts)
-                metrics[f"{prefix}_{context}_stddev_tps_gpu{gpu_pos}"] = float(stddev_ts or 0.0)
+                metrics[f"{prefix}_{context}_tps_gpu{gpu_pos}"] = avg_value
+                metrics[f"{prefix}_{context}_stddev_tps_gpu{gpu_pos}"] = stddev_value
                 got_throughput = True
+                child_metrics += 1
+            if child_metrics == 0:
+                errors.append("llama-bench for selected device {} emitted no finite positive throughput metrics".format(gpu_idx))
+        except subprocess.TimeoutExpired:
+            errors.append("llama-bench for selected device {} timed out after 900 seconds".format(gpu_idx))
         except Exception as exc:
             errors.append(str(exc))
 
@@ -2766,6 +2826,78 @@ mod tests {
         assert!(PY_HELPER.contains("ONNX Runtime AMD execution provider unavailable"));
         assert!(PY_HELPER.contains("ONNX session did not prioritize AMD provider"));
         assert!(PY_HELPER.contains("success = not errors"));
+    }
+
+    #[test]
+    fn llama_cpp_partial_child_failure_cannot_report_success() {
+        let helper = PY_HELPER;
+        let start = helper.find("def _llama_cpp():").expect("llama helper");
+        let tail = &helper[start..];
+        let end = tail.find("\ndef _resolve_vllm_model_candidates():").expect("next helper");
+        let function = &tail[..end];
+        let dir = env::temp_dir().join(format!("llama-partial-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bench = dir.join("llama-bench");
+        fs::write(&bench, r##"#!/bin/sh
+if [ "$ROCR_VISIBLE_DEVICES" = "GPU-a" ]; then
+  printf '[{"n_prompt":512,"n_gen":0,"avg_ts":1.25,"stddev_ts":0.1}]'
+  exit 0
+fi
+echo 'simulated child failure' >&2
+exit 7
+"##).unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bench, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let script = format!(r#"
+import json, math, os, subprocess, time
+def _find_llama_cpp_binary(): return {bench:?}
+def _find_gguf_model(): return "fixture.gguf"
+def _gpu_info_from_env(): return ["GPU-a", "GPU-b"], ["", ""], ["0", "0"], ["0", "0"], "gfx1100"
+{function}
+ok, result, errors = _llama_cpp()
+print("OUTCOME=" + json.dumps(result))
+"#, bench=bench.to_string_lossy(), function=function);
+        let script_path = dir.join("stub.py");
+        fs::write(&script_path, script).unwrap();
+        let output = std::process::Command::new("python3")
+            .arg(&script_path)
+            .env("ROCR_VISIBLE_DEVICES", "GPU-a,GPU-b")
+            .output().expect("run llama benchmark fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "fixture failed: {} {}", stdout, String::from_utf8_lossy(&output.stderr));
+        let line = stdout.lines().find(|line| line.starts_with("OUTCOME=")).expect("result line");
+        let result: serde_json::Value = serde_json::from_str(line.trim_start_matches("OUTCOME=")).unwrap();
+        assert_eq!(result["success"], false, "partial failure must not pass: {result}");
+        assert!(result["errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("exited 7")));
+        assert_eq!(result["metrics"]["prefill_512_tps_gpu0"], 1.25);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn benchmark_mask_resolution_preserves_relative_narrowing_and_rejects_bad_masks() {
+        let helper = PY_HELPER;
+        let start = helper.find("def _gpu_info_from_env():").expect("GPU info helper");
+        let tail = &helper[start..];
+        let end = tail.find("\ndef _llama_cpp():").expect("next helper");
+        let script = format!("import json, os\n{}\nprint(json.dumps(_gpu_info_from_env()[0]))\n", &tail[..end]);
+        let run = |hip: &str| {
+            std::process::Command::new("python3").arg("-c").arg(&script)
+                .env("ROCR_VISIBLE_DEVICES", "GPU-a,GPU-b")
+                .env("HIP_VISIBLE_DEVICES", hip)
+                .env_remove("CUDA_VISIBLE_DEVICES").output().expect("run mask fixture")
+        };
+        let narrow = run("1");
+        assert!(narrow.status.success());
+        assert!(String::from_utf8_lossy(&narrow.stdout).contains("[\"GPU-b\"]"));
+        let empty = run("");
+        assert!(empty.status.success());
+        assert_eq!(String::from_utf8_lossy(&empty.stdout).trim(), "[]");
+        let invalid = run("1,bad");
+        assert!(invalid.status.success());
+        assert_eq!(String::from_utf8_lossy(&invalid.stdout).trim(), "[]");
     }
 
     #[test]

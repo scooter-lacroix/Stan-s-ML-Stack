@@ -43,7 +43,8 @@ const ONNX_BUILD_DIR_SUFFIX: &str = "onnxruntime_build/onnxruntime/build/Linux/R
 pub struct FreetokenConfig {
     /// Managed base python the venv is created from (`~/.mlstack/global/bin/python`).
     pub python_bin: String,
-    /// venv location; defaults to `~/.mlstack/venvs/freetoken`.
+    /// venv location; defaults to `~/.mlstack/venvs/freetoken`. The environment
+    /// probe override is not used as an install target.
     pub venv_dir: Option<PathBuf>,
     /// Source clone location; defaults to `~/.mlstack/freetoken`.
     pub clone_dir: Option<PathBuf>,
@@ -76,20 +77,12 @@ impl Default for FreetokenConfig {
 }
 
 impl FreetokenConfig {
-    /// venv directory (`~/.mlstack/venvs/freetoken`), or the `FREETOKEN_VENV_PYTHON`
-    /// override when an operator has pinned one.
-    ///
-    /// Precedence — explicit config, then the env pin, then `$HOME`:
-    /// the env pin is a statement about where FreeToken ACTUALLY lives, so an
-    /// override-built venv must be used by the builders here as well as by the
-    /// registry/status probes, which go through `freetoken_resolved_venv_python`
-    /// and land on the same `freetoken_venv_dir_for` rule. Without it this
-    /// module would silently build into `$HOME` while every probe reported the
-    /// pinned path.
+    /// venv directory (`~/.mlstack/venvs/freetoken`). The env variable is a
+    /// probe hint only; callers may explicitly configure a different target.
     pub fn venv_dir(&self) -> PathBuf {
-        self.venv_dir.clone().unwrap_or_else(|| {
-            freetoken_venv_dir_for(freetoken_venv_python_override().as_deref(), &dirs_home())
-        })
+        self.venv_dir
+            .clone()
+            .unwrap_or_else(|| freetoken_default_venv_dir(&dirs_home()))
     }
 
     /// venv python binary.
@@ -161,6 +154,37 @@ pub fn freetoken_default_venv_dir(home: &Path) -> PathBuf {
     home.join(".mlstack").join("venvs").join("freetoken")
 }
 
+/// A uniquely named, absolute generation path. Keep the temporary directory
+/// alive during setup: virtualenv launchers embed their creation path and the
+/// verified venv therefore cannot be moved after creation.
+pub struct FreetokenGenerationCandidate {
+    root: Option<tempfile::TempDir>,
+    pub venv_dir: PathBuf,
+    pub clone_dir: PathBuf,
+}
+
+impl FreetokenGenerationCandidate {
+    pub fn new(home: &Path) -> std::io::Result<Self> {
+        let parent = home.join(".mlstack/venvs");
+        std::fs::create_dir_all(&parent)?;
+        let root = tempfile::Builder::new()
+            .prefix("freetoken-generation-")
+            .tempdir_in(parent)?;
+        Ok(Self {
+            venv_dir: root.path().join("venv"),
+            clone_dir: root.path().join("clone"),
+            root: Some(root),
+        })
+    }
+
+    /// Retain this generation only after its receipt has been published.
+    pub fn retain(mut self) {
+        if let Some(root) = self.root.take() {
+            let _ = root.keep();
+        }
+    }
+}
+
 /// The interpreter inside a FreeToken venv: `<venv>/bin/python`.
 pub fn freetoken_venv_python_in(venv_dir: &Path) -> PathBuf {
     venv_dir.join("bin").join("python")
@@ -169,6 +193,106 @@ pub fn freetoken_venv_python_in(venv_dir: &Path) -> PathBuf {
 /// The `~/.mlstack/bin/ft` launcher shim for `home` (the install RECEIPT).
 pub fn freetoken_launcher_path(home: &Path) -> PathBuf {
     home.join(".mlstack").join("bin").join("ft")
+}
+
+/// Durable pointer to the active FreeToken generation. The first two lines are
+/// the venv and clone paths; the launcher is a stable dispatcher that reads
+/// this file. Replacing this one file is the generation switch.
+pub fn freetoken_generation_receipt_path(home: &Path) -> PathBuf {
+    home.join(".mlstack").join("freetoken-active")
+}
+
+pub fn freetoken_active_generation(home: &Path) -> Option<(PathBuf, PathBuf)> {
+    let contents = std::fs::read_to_string(freetoken_generation_receipt_path(home)).ok()?;
+    // Match the dispatcher's line-oriented receipt exactly. Do not trim paths:
+    // leading/trailing spaces can be valid path characters. CR/LF inside a
+    // path cannot be represented and are rejected by the publisher too.
+    let body = contents.strip_suffix('\n')?;
+    let (venv, clone) = body.split_once('\n')?;
+    if venv.is_empty()
+        || clone.is_empty()
+        || venv.chars().any(|ch| ch == '\r' || ch == '\n')
+        || clone.chars().any(|ch| ch == '\r' || ch == '\n')
+    {
+        return None;
+    }
+    Some((PathBuf::from(venv), PathBuf::from(clone)))
+}
+
+/// Bounded, environment-sanitized check of the exact candidate `ft` entry
+/// point. This runs before the launcher or receipt is changed, so a plain file
+/// or a broken CLI cannot be activated as a generation.
+pub fn freetoken_candidate_help_command(venv_dir: &Path, home: &Path) -> ShellCommand {
+    let entrypoint = venv_dir.join("bin").join("ft");
+    ShellCommand {
+        program: "env".to_string(),
+        args: vec![
+            "-i".to_string(),
+            format!("HOME={}", home.to_string_lossy()),
+            format!(
+                "PATH={}",
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
+            ),
+            "PYTHONPATH=".to_string(),
+            "PIP_CONFIG_FILE=/dev/null".to_string(),
+            "timeout".to_string(),
+            "--kill-after=5".to_string(),
+            "30".to_string(),
+            entrypoint.to_string_lossy().into_owned(),
+            "--help".to_string(),
+        ],
+        env: vec![],
+        working_dir: None,
+    }
+}
+
+/// Atomically activate a fully tested candidate. A failed write/rename leaves
+/// any prior receipt untouched, so the launcher and all consumers retain the
+/// previous successful generation.
+pub fn publish_freetoken_generation(
+    home: &Path,
+    venv: &Path,
+    clone: &Path,
+    nonce: &str,
+) -> std::io::Result<()> {
+    let receipt = freetoken_generation_receipt_path(home);
+    let parent = receipt.parent().expect("receipt path has parent");
+    std::fs::create_dir_all(parent)?;
+    let staging = parent.join(format!(".freetoken-active-{nonce}.tmp"));
+    if venv.to_string_lossy().contains('\n')
+        || venv.to_string_lossy().contains('\r')
+        || clone.to_string_lossy().contains('\n')
+        || clone.to_string_lossy().contains('\r')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "FreeToken generation paths cannot contain newlines",
+        ));
+    }
+    let contents = format!("{}\n{}\n", venv.display(), clone.display());
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)?;
+    use std::io::Write;
+    if let Err(error) = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
+    drop(file);
+    if let Err(error) = std::fs::rename(&staging, &receipt) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
+    // Best-effort directory sync: rename is atomic even where directory fsync
+    // is unsupported, while sync improves crash durability on Unix filesystems.
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 /// The venv root of an override INTERPRETER path.
@@ -203,6 +327,17 @@ pub fn freetoken_venv_from_interpreter(interpreter: &Path) -> PathBuf {
 /// prefix while resolving outside it. Traversal components are therefore
 /// rejected BEFORE the prefix test is allowed to mean anything.
 pub fn freetoken_venv_removal_refusal(home: &Path, target: &Path) -> Option<String> {
+    freetoken_venv_removal_refusal_with_receipt(home, target, None)
+}
+
+/// Removal gate that additionally accepts an exact path recorded by Rusty's
+/// successful-install registry receipt. An environment override alone is never
+/// evidence of ownership.
+pub fn freetoken_venv_removal_refusal_with_receipt(
+    home: &Path,
+    target: &Path,
+    recorded_location: Option<&Path>,
+) -> Option<String> {
     let managed_root = home.join(".mlstack");
     if target
         .components()
@@ -220,6 +355,14 @@ pub fn freetoken_venv_removal_refusal(home: &Path, target: &Path) -> Option<Stri
             managed_root.display()
         ));
     }
+    let dedicated = freetoken_default_venv_dir(home);
+    let recorded = recorded_location.is_some_and(|path| path == target);
+    if target != dedicated && !recorded {
+        return Some(format!(
+            "refusing to remove FreeToken venv {}: no FreeToken ownership receipt (only the dedicated default {} is trusted)",
+            target.display(), dedicated.display()
+        ));
+    }
     // Lexical containment is not PHYSICAL containment: an intermediate
     // directory under `.mlstack` can be a symlink to anywhere, so
     // `<home>/.mlstack/alias/unrelated-venv` passes the prefix test while
@@ -230,9 +373,26 @@ pub fn freetoken_venv_removal_refusal(home: &Path, target: &Path) -> Option<Stri
     // Failure to canonicalize means the path does not exist or is not
     // walkable — the pyvenv.cfg gate below refuses that case anyway, so a
     // resolution error here is not a permit.
-    if let (Ok(real_target), Ok(real_root)) =
-        (std::fs::canonicalize(target), std::fs::canonicalize(&managed_root))
-    {
+    if target.exists() {
+        let real_target = match std::fs::canonicalize(target) {
+            Ok(p) => p,
+            Err(e) => {
+                return Some(format!(
+                    "refusing to remove FreeToken venv {}: cannot resolve path: {e}",
+                    target.display()
+                ))
+            }
+        };
+        let real_root = match std::fs::canonicalize(&managed_root) {
+            Ok(p) => p,
+            Err(e) => {
+                return Some(format!(
+                    "refusing to remove FreeToken venv {}: cannot resolve managed root {}: {e}",
+                    target.display(),
+                    managed_root.display()
+                ))
+            }
+        };
         if !real_target.starts_with(&real_root) {
             return Some(format!(
                 "refusing to remove FreeToken venv {}: resolves to {} outside the managed root {} (symlinked ancestor)",
@@ -242,11 +402,27 @@ pub fn freetoken_venv_removal_refusal(home: &Path, target: &Path) -> Option<Stri
             ));
         }
     }
-    if !target.join("pyvenv.cfg").is_file() {
-        return Some(format!(
-            "refusing to remove FreeToken venv {}: not a virtualenv (no pyvenv.cfg)",
-            target.display()
-        ));
+    let venv_cfg = target.join("pyvenv.cfg");
+    match std::fs::metadata(&venv_cfg) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Some(format!(
+                "refusing to remove FreeToken venv {}: pyvenv.cfg is not a regular file",
+                target.display()
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Some(format!(
+                "refusing to remove FreeToken venv {}: not a virtualenv (no pyvenv.cfg)",
+                target.display()
+            ))
+        }
+        Err(e) => {
+            return Some(format!(
+                "refusing to remove FreeToken venv {}: cannot inspect pyvenv.cfg: {e}",
+                target.display()
+            ))
+        }
     }
     None
 }
@@ -280,10 +456,28 @@ pub fn freetoken_venv_python_override() -> Option<String> {
 /// fallback — the registry is probed with an explicit home, so this must never
 /// reach for `$HOME` on its own.
 pub fn freetoken_resolved_venv_python(home: &Path) -> PathBuf {
-    freetoken_venv_python_in(&freetoken_venv_dir_for(
-        freetoken_venv_python_override().as_deref(),
-        home,
-    ))
+    freetoken_venv_python_in(&freetoken_resolved_venv_dir(home))
+}
+
+/// Resolve the installed venv consistently with the persisted install receipt.
+/// The receipt outranks a newly changed probe override so detection/uninstall
+/// continue to refer to the actual installation, including versioned upgrades.
+pub fn freetoken_resolved_venv_dir(home: &Path) -> PathBuf {
+    if let Some((venv, _)) = freetoken_active_generation(home) {
+        return venv;
+    }
+    let registry_home = crate::core::registry::InstalledComponentRegistry::path()
+        .parent()
+        .map(Path::to_path_buf);
+    if registry_home.as_deref() == Some(home.join(".mlstack").as_path()) {
+        if let Some(location) = crate::core::registry::InstalledComponentRegistry::load()
+            .get("freetoken")
+            .and_then(|entry| entry.location.as_deref())
+        {
+            return PathBuf::from(location);
+        }
+    }
+    freetoken_venv_dir_for(freetoken_venv_python_override().as_deref(), home)
 }
 
 /// Is the `~/.mlstack/bin/ft` shim a real install RECEIPT for this home?
@@ -295,9 +489,32 @@ pub fn freetoken_resolved_venv_python(home: &Path) -> PathBuf {
 /// target. (`registry.rs` ORs the import probe with this, so a launcher without
 /// its venv can never outvote a failed import.)
 pub fn launcher_receipt_present(home: &Path) -> bool {
+    launcher_receipt_present_at(home, &freetoken_resolved_venv_dir(home))
+}
+
+/// Receipt check for the supplied installed venv (used to test non-default
+/// locations without changing process-global environment).
+pub fn launcher_receipt_present_at(home: &Path, venv_dir: &Path) -> bool {
     let launcher = freetoken_launcher_path(home);
-    let venv_python = freetoken_resolved_venv_python(home);
-    launcher.is_file() && venv_python.is_file()
+    if !launcher.is_file()
+        || !freetoken_venv_python_in(venv_dir).is_file()
+        || !venv_dir.join("bin/ft").is_file()
+    {
+        return false;
+    }
+    let Ok(contents) = std::fs::read_to_string(&launcher) else {
+        return false;
+    };
+    match freetoken_active_generation(home) {
+        Some((active, _)) => active == venv_dir && contents.contains("freetoken-active"),
+        // Backwards-compatible read of pre-receipt installs: their launcher
+        // embeds the venv path directly. New launchers require a valid receipt,
+        // so a malformed receipt cannot pass this fallback.
+        None => {
+            !contents.contains("freetoken-active")
+                && contents.contains(&venv_dir.to_string_lossy().to_string())
+        }
+    }
 }
 
 /// The device mask the install smoke test should run under: the operator's
@@ -309,11 +526,8 @@ pub fn launcher_receipt_present(home: &Path) -> bool {
 /// `None` — the smoke test then runs with NO mask override instead of a
 /// fabricated physical 0 that would execute on the iGPU.
 pub fn freetoken_smoke_device_mask() -> Option<String> {
-    if let Ok(operator) = std::env::var("ROCR_VISIBLE_DEVICES") {
-        let operator = operator.trim().to_string();
-        if !operator.is_empty() {
-            return Some(operator);
-        }
+    if has_explicit_device_visibility() {
+        return None;
     }
     let dgpus = crate::gpu::detect_discrete_amd_gpus();
     crate::gpu::runtime_device_mask(&dgpus).ok()
@@ -327,7 +541,11 @@ pub fn freetoken_smoke_device_mask() -> Option<String> {
 /// location that holds no FreeToken at all (and `uninstall`/dep-reuse reasoned
 /// about the wrong place). `home` is the caller's resolved user home.
 pub fn freetoken_install_location(home: &Path) -> String {
-    freetoken_venv_dir_for(freetoken_venv_python_override().as_deref(), home)
+    freetoken_active_generation(home)
+        .map(|(venv, _)| venv)
+        .unwrap_or_else(|| {
+            freetoken_venv_dir_for(freetoken_venv_python_override().as_deref(), home)
+        })
         .to_string_lossy()
         .into_owned()
 }
@@ -355,6 +573,35 @@ pub fn freetoken_install_location(home: &Path) -> String {
 ///
 /// The HIP/CUDA layer is NOT told the same thing as ROCr — see below.
 fn smoke_test_device_env(discrete_mask: Option<&str>) -> Vec<(String, String)> {
+    // An operator-set mask is a contract, including an explicit empty string.
+    // Preserve every set layer exactly and do not synthesize missing layers.
+    let inherited: Vec<_> = [
+        "ROCR_VISIBLE_DEVICES",
+        "HIP_VISIBLE_DEVICES",
+        "CUDA_VISIBLE_DEVICES",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        std::env::var(key)
+            .ok()
+            .map(|value| (key.to_string(), value))
+    })
+    .collect();
+    smoke_test_device_env_with_inherited(
+        discrete_mask,
+        &inherited,
+        has_explicit_device_visibility(),
+    )
+}
+
+fn smoke_test_device_env_with_inherited(
+    discrete_mask: Option<&str>,
+    inherited: &[(String, String)],
+    explicit: bool,
+) -> Vec<(String, String)> {
+    if explicit {
+        return inherited.to_vec();
+    }
     let Some(mask) = discrete_mask.map(str::trim).filter(|m| !m.is_empty()) else {
         return Vec::new();
     };
@@ -379,6 +626,16 @@ fn smoke_test_device_env(discrete_mask: Option<&str>) -> Vec<(String, String)> {
         ("HIP_VISIBLE_DEVICES".to_string(), lower_layer.clone()),
         ("CUDA_VISIBLE_DEVICES".to_string(), lower_layer),
     ]
+}
+
+fn has_explicit_device_visibility() -> bool {
+    [
+        "ROCR_VISIBLE_DEVICES",
+        "HIP_VISIBLE_DEVICES",
+        "CUDA_VISIBLE_DEVICES",
+    ]
+    .into_iter()
+    .any(|key| std::env::var_os(key).is_some())
 }
 
 /// Quote `value` as exactly ONE word for `/bin/sh`, quoting only when needed.
@@ -678,11 +935,22 @@ impl FreetokenInstaller {
     /// canonical discrete mask. `build_smoke_test_command_for` takes an explicit
     /// mask for callers that already hold one (and for tests).
     pub fn build_smoke_test_command(&self) -> ShellCommand {
-        self.build_smoke_test_command_for(freetoken_smoke_device_mask().as_deref())
+        let mask = freetoken_smoke_device_mask();
+        self.build_smoke_test_command_with_env(smoke_test_device_env(mask.as_deref()))
     }
 
-    /// The smoke test under an EXPLICIT device mask.
+    /// The smoke test under an EXPLICIT, self-contained device mask.
+    /// Unlike the production builder, this test-facing builder does not read
+    /// process-global visibility variables.
     pub fn build_smoke_test_command_for(&self, discrete_mask: Option<&str>) -> ShellCommand {
+        self.build_smoke_test_command_with_env(smoke_test_device_env_with_inherited(
+            discrete_mask,
+            &[],
+            false,
+        ))
+    }
+
+    fn build_smoke_test_command_with_env(&self, device_env: Vec<(String, String)>) -> ShellCommand {
         let script = r#"
 import signal, sys
 
@@ -720,6 +988,7 @@ print("FREETOKEN_HIP_SMOKE_OK")
         ShellCommand {
             program: "timeout".to_string(),
             args: vec![
+                "--kill-after=15".to_string(),
                 "480".to_string(),
                 self.config.venv_python().to_string_lossy().to_string(),
                 "-c".to_string(),
@@ -727,7 +996,7 @@ print("FREETOKEN_HIP_SMOKE_OK")
             ],
             env: {
                 let mut env = vec![("PYTHONPATH".to_string(), String::new())];
-                env.extend(smoke_test_device_env(discrete_mask));
+                env.extend(device_env);
                 env
             },
             working_dir: None,
@@ -763,6 +1032,18 @@ print("FREETOKEN_HIP_SMOKE_OK")
 # keep the RCCL overlay shim + vars -- the stock system librccl is broken for
 # multi-GPU collectives, and TP>1 needs the stack's repaired RCCL preloaded.
 MLSTACK_PY="$MLSTACK_PYTHON_BIN"; [ -n "$MLSTACK_PY" ] || MLSTACK_PY="$HOME/.mlstack/global/bin/python"
+FT_RECEIPT="$HOME/.mlstack/freetoken-active"
+{{
+  IFS= read -r FT_VENV || {{ echo 'FreeToken active generation receipt is missing its venv path' >&2; exit 1; }}
+  IFS= read -r FT_CLONE || {{ echo 'FreeToken active generation receipt is missing its clone path' >&2; exit 1; }}
+  # `read` returns failure at EOF even when it assigned a final unterminated
+  # line, so check both its status and the value it read.
+  FT_EXTRA=
+  if IFS= read -r FT_EXTRA || [ -n "$FT_EXTRA" ]; then echo 'FreeToken active generation receipt has extra lines' >&2; exit 1; fi
+}} < "$FT_RECEIPT" || {{ echo 'FreeToken has no valid active generation receipt' >&2; exit 1; }}
+[ -n "$FT_VENV" ] && [ -n "$FT_CLONE" ] || {{ echo 'FreeToken active generation receipt has an empty path' >&2; exit 1; }}
+FT_CR=$(printf '\r')
+case "$FT_VENV$FT_CLONE" in *"$FT_CR"*) echo 'FreeToken active generation receipt contains invalid CR characters' >&2; exit 1 ;; esac
 ORPATH="$HOME/{onnx_build_dir}"
 NEWPP=""
 OLDIFS="$IFS"
@@ -777,10 +1058,9 @@ for d in $PYTHONPATH; do
 done
 IFS="$OLDIFS"
 set +f
-PYTHONPATH="$NEWPP" exec {entry_point} "$@"
+PYTHONPATH="$NEWPP" exec "$FT_VENV/bin/ft" "$@"
 "#,
             onnx_build_dir = ONNX_BUILD_DIR_SUFFIX,
-            entry_point = shell_quote(&self.config.launcher_target().to_string_lossy()),
         )
     }
 
@@ -811,6 +1091,164 @@ PYTHONPATH="$NEWPP" exec {entry_point} "$@"
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn generation_attempts_are_unique_and_failed_attempt_drop_preserves_old_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = freetoken_default_venv_dir(dir.path());
+        std::fs::create_dir_all(old.join("bin")).unwrap();
+        std::fs::write(old.join("bin/python"), "old working interpreter").unwrap();
+        let first = FreetokenGenerationCandidate::new(dir.path()).unwrap();
+        let first_root = first.venv_dir.parent().unwrap().to_path_buf();
+        let second = FreetokenGenerationCandidate::new(dir.path()).unwrap();
+        let second_root = second.venv_dir.parent().unwrap().to_path_buf();
+        assert_ne!(
+            first_root, second_root,
+            "same-process attempts must not collide"
+        );
+        assert!(first.venv_dir.is_absolute());
+        assert!(second.venv_dir.is_absolute());
+        std::fs::create_dir_all(first.venv_dir.join("bin")).unwrap();
+        std::fs::write(first.venv_dir.join("bin/python"), "failed candidate").unwrap();
+        drop(first);
+        assert!(!first_root.exists(), "failed candidate must be cleaned up");
+        drop(second);
+        assert!(!second_root.exists());
+        assert_eq!(
+            std::fs::read_to_string(old.join("bin/python")).unwrap(),
+            "old working interpreter"
+        );
+    }
+
+    #[test]
+    fn retained_candidate_is_stable_and_legacy_generation_is_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_venv = freetoken_default_venv_dir(dir.path());
+        let base_clone = dir.path().join(".mlstack/freetoken");
+        std::fs::create_dir_all(base_venv.join("bin")).unwrap();
+        std::fs::write(base_venv.join("bin/python"), "old python").unwrap();
+        std::fs::create_dir_all(&base_clone).unwrap();
+        std::fs::write(base_clone.join("marker"), "old clone").unwrap();
+        let candidate = FreetokenGenerationCandidate::new(dir.path()).unwrap();
+        let candidate_root = candidate.venv_dir.parent().unwrap().to_path_buf();
+        candidate.retain();
+        assert!(
+            candidate_root.is_dir(),
+            "activated generation must stay in place"
+        );
+        assert_eq!(
+            std::fs::read(base_venv.join("bin/python")).unwrap(),
+            b"old python"
+        );
+        assert_eq!(
+            std::fs::read(base_clone.join("marker")).unwrap(),
+            b"old clone"
+        );
+        std::fs::remove_dir_all(candidate_root).unwrap();
+    }
+
+    #[test]
+    fn active_generation_receipt_preserves_significant_path_spaces_and_rejects_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let spaced_venv = home.join(".mlstack/venvs/Free Token ");
+        let spaced_clone = home.join(".mlstack/source clone ");
+        publish_freetoken_generation(home, &spaced_venv, &spaced_clone, "spaces").unwrap();
+        assert_eq!(
+            freetoken_active_generation(home),
+            Some((spaced_venv, spaced_clone))
+        );
+
+        let receipt = freetoken_generation_receipt_path(home);
+        std::fs::write(&receipt, " /venv\n/clone\nextra\n").unwrap();
+        assert_eq!(freetoken_active_generation(home), None);
+        std::fs::write(&receipt, "/venv\r\n/clone\n").unwrap();
+        assert_eq!(freetoken_active_generation(home), None);
+        std::fs::write(&receipt, " /venv\n/clone\n").unwrap();
+        assert_eq!(
+            freetoken_active_generation(home),
+            Some((PathBuf::from(" /venv"), PathBuf::from("/clone")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_or_non_executable_candidate_help_cannot_replace_active_generation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let old_venv = home.join(".mlstack/venvs/old");
+        let old_clone = home.join(".mlstack/old-source");
+        std::fs::create_dir_all(&old_venv).unwrap();
+        std::fs::create_dir_all(&old_clone).unwrap();
+        let launcher = freetoken_launcher_path(home);
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        let launcher_bytes = b"#!/bin/sh\n# rusty-stack freetoken launcher\nold\n";
+        std::fs::write(&launcher, launcher_bytes).unwrap();
+        publish_freetoken_generation(home, &old_venv, &old_clone, "old").unwrap();
+        let receipt = freetoken_generation_receipt_path(home);
+        let old_receipt = std::fs::read(&receipt).unwrap();
+
+        let candidate = home.join(".mlstack/venvs/candidate");
+        std::fs::create_dir_all(candidate.join("bin")).unwrap();
+        let entrypoint = candidate.join("bin/ft");
+        std::fs::write(&entrypoint, "#!/bin/sh\nexit 19\n").unwrap();
+        std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cmd = freetoken_candidate_help_command(&candidate, home);
+        let output = Command::new(cmd.program).args(cmd.args).output().unwrap();
+        assert!(
+            !output.status.success(),
+            "failing --help unexpectedly passed"
+        );
+        assert_eq!(std::fs::read(&launcher).unwrap(), launcher_bytes);
+        assert_eq!(std::fs::read(&receipt).unwrap(), old_receipt);
+        assert_eq!(std::fs::read(old_venv.join("sentinel")).ok(), None);
+
+        // A regular but non-executable `ft` file must not satisfy candidate
+        // verification merely because Path::is_file() returns true.
+        std::fs::write(&entrypoint, "plain non-executable file").unwrap();
+        let cmd = freetoken_candidate_help_command(&candidate, home);
+        let output = Command::new(cmd.program).args(cmd.args).output().unwrap();
+        assert!(
+            !output.status.success(),
+            "non-executable --help unexpectedly passed"
+        );
+        assert_eq!(std::fs::read(&launcher).unwrap(), launcher_bytes);
+        assert_eq!(std::fs::read(&receipt).unwrap(), old_receipt);
+
+        // Missing target is not conflated with a regular but non-executable
+        // file: the exact-entrypoint invocation must fail in either case.
+        std::fs::remove_file(&entrypoint).unwrap();
+        let cmd = freetoken_candidate_help_command(&candidate, home);
+        let output = Command::new(cmd.program).args(cmd.args).output().unwrap();
+        assert!(
+            !output.status.success(),
+            "missing --help target unexpectedly passed"
+        );
+        assert_eq!(std::fs::read(&launcher).unwrap(), launcher_bytes);
+        assert_eq!(std::fs::read(&receipt).unwrap(), old_receipt);
+    }
+
+    #[test]
+    fn failed_generation_receipt_publish_preserves_previous_active_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let old_venv = home.join(".mlstack/venvs/old");
+        let old_clone = home.join(".mlstack/old-clone");
+        publish_freetoken_generation(home, &old_venv, &old_clone, "old").unwrap();
+        let collision = home.join(".mlstack/.freetoken-active-blocked.tmp");
+        std::fs::write(&collision, "leave me").unwrap();
+        let new_venv = home.join(".mlstack/venvs/candidate");
+        let new_clone = home.join(".mlstack/candidate-clone");
+        assert!(publish_freetoken_generation(home, &new_venv, &new_clone, "blocked").is_err());
+        assert_eq!(
+            freetoken_active_generation(home),
+            Some((old_venv, old_clone))
+        );
+        assert_eq!(std::fs::read_to_string(collision).unwrap(), "leave me");
+    }
 
     fn config() -> FreetokenConfig {
         FreetokenConfig {
@@ -907,7 +1345,8 @@ mod tests {
         let inst = FreetokenInstaller::new(config());
         let cmd = inst.build_smoke_test_command_for(Some("1"));
         assert_eq!(cmd.program, "timeout");
-        assert_eq!(cmd.args[0], "480");
+        assert_eq!(cmd.args[0], "--kill-after=15");
+        assert_eq!(cmd.args[1], "480");
         let script = &cmd.args[cmd.args.len() - 1];
         assert!(script.contains("torch.version.hip"));
         assert!(script.contains("\"triton\""));
@@ -927,7 +1366,8 @@ mod tests {
         let script = inst.launcher_script();
         assert!(script.contains("onnxruntime_build"));
         assert!(!script.contains("unset MLSTACK_RCCL"));
-        assert!(script.contains(".mlstack/venvs/freetoken/bin/ft"));
+        assert!(script.contains("$FT_VENV/bin/ft"));
+        assert!(script.contains("$HOME/.mlstack/freetoken-active"));
     }
 
     /// R16: a venv path containing a space must reach `exec` as ONE word, and
@@ -941,37 +1381,75 @@ mod tests {
         };
         let script = FreetokenInstaller::new(quoted_config).launcher_script();
         // `&&` the argv: the header COMMENT also contains "exec ".
-        let exec_line = script
-            .lines()
-            .find(|l| l.contains("exec ") && l.contains("\"$@\""))
-            .expect("launcher has an exec line");
-        assert!(
-            exec_line.contains("'/home/ML User/.mlstack/venvs/freetoken/bin/ft' \"$@\""),
-            "path must be one quoted word and argv must stay a separate expansion: {exec_line}"
-        );
-        assert!(exec_line.ends_with("\"$@\""), "{exec_line}");
-
-        // An ordinary path stays UNQUOTED: the default rendering is unchanged
-        // (config() leaves venv_dir unset, so this is the resolved-home path).
+        assert!(script.contains("exec \"$FT_VENV/bin/ft\" \"$@\""));
+        // Absolute paths containing spaces live in the receipt and are read as
+        // one line by the dispatcher, never shell-interpolated into code.
         let plain_inst = FreetokenInstaller::new(config());
         let plain = plain_inst.launcher_script();
-        let plain_exec = plain
-            .lines()
-            .find(|l| l.contains("exec ") && l.contains("\"$@\""))
-            .unwrap();
-        assert_eq!(
-            plain_exec,
+        assert!(plain.contains("exec \"$FT_VENV/bin/ft\" \"$@\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launcher_receipt_parser_requires_exactly_two_nonempty_lines() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let mlstack = home.path().join(".mlstack");
+        std::fs::create_dir_all(&mlstack).unwrap();
+        let launcher = mlstack.join("launcher");
+        std::fs::write(
+            &launcher,
+            FreetokenInstaller::new(config()).launcher_script(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let venv = home.path().join("generation with spaces/venv");
+        let entrypoint = venv.join("bin/ft");
+        std::fs::create_dir_all(entrypoint.parent().unwrap()).unwrap();
+        let marker = home.path().join("args");
+        std::fs::write(
+            &entrypoint,
             format!(
-                "PYTHONPATH=\"$NEWPP\" exec {} \"$@\"",
-                plain_inst.config.launcher_target().display()
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                marker.display()
             ),
-            "an all-safe path must not be quoted"
-        );
+        )
+        .unwrap();
+        std::fs::set_permissions(&entrypoint, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let receipt = mlstack.join("freetoken-active");
+
+        for malformed in [
+            format!("{}\n", venv.display()),
+            format!("{}\n\n", venv.display()),
+            format!("{}\n/clone\nextra\n", venv.display()),
+            format!("{}\n/clone\nextra", venv.display()),
+            format!("{}\n/clone\r\n", venv.display()),
+        ] {
+            std::fs::write(&receipt, malformed).unwrap();
+            let output = Command::new(&launcher)
+                .env("HOME", home.path())
+                .arg("--version")
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "malformed receipt dispatched");
+        }
+        assert!(!marker.exists());
+
+        std::fs::write(&receipt, format!("{}\n/clone\n", venv.display())).unwrap();
+        let output = Command::new(&launcher)
+            .env("HOME", home.path())
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "valid receipt should dispatch");
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "--version\n");
     }
 
     /// R16/R17: run the generated launcher for real. `ft` is a stub that
     /// reports its argv and the PYTHONPATH it was handed, which is exactly the
     /// two things the shim exists to get right.
+    #[cfg(unix)]
     #[test]
     fn test_launcher_runs_with_a_space_in_home() {
         use std::os::unix::fs::PermissionsExt;
@@ -983,6 +1461,13 @@ mod tests {
         let ft = venv_bin.join("ft");
         std::fs::write(&ft, "#!/bin/sh\nprintf '%s|' \"$PYTHONPATH\" \"$@\"\n").expect("write ft");
         std::fs::set_permissions(&ft, std::fs::Permissions::from_mode(0o755)).expect("chmod ft");
+        publish_freetoken_generation(
+            &home,
+            &home.join(".mlstack/venvs/freetoken"),
+            &home.join(".mlstack/freetoken"),
+            "test",
+        )
+        .unwrap();
 
         let inst = FreetokenInstaller::new(FreetokenConfig {
             python_bin: "/home/test/.mlstack/global/bin/python".to_string(),
@@ -1007,11 +1492,15 @@ mod tests {
         );
         // argv forwarded as separate words; PYTHONPATH still carries the
         // ':'-split entry (the split/rebuild path must not mangle it).
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "/keep/a|serve|--flag|");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "/keep/a|serve|--flag|"
+        );
     }
 
     /// R17: the multi-entry split, executed for real against the ONNX entry the
     /// script derives from `$HOME` (so the fixture and the script cannot drift).
+    #[cfg(unix)]
     #[test]
     fn test_launcher_pythonpath_split_keeps_order_and_drops_only_onnx() {
         use std::os::unix::fs::PermissionsExt;
@@ -1023,6 +1512,13 @@ mod tests {
         let ft = venv_bin.join("ft");
         std::fs::write(&ft, "#!/bin/sh\nprintf '%s\\n' \"$PYTHONPATH\"\n").expect("write ft");
         std::fs::set_permissions(&ft, std::fs::Permissions::from_mode(0o755)).expect("chmod ft");
+        publish_freetoken_generation(
+            &home,
+            &home.join(".mlstack/venvs/freetoken"),
+            &home.join(".mlstack/freetoken"),
+            "test",
+        )
+        .unwrap();
         let launcher = dir.path().join("ft-launcher");
         std::fs::write(
             &launcher,
@@ -1046,14 +1542,20 @@ mod tests {
         let star_path = format!("{}/../star/globbed*", star_dir.display());
         let cases = [
             (format!("{onnx}:/keep/b"), "/keep/b".to_string()),
-            (format!("/keep/a:{onnx}:/keep/b"), "/keep/a:/keep/b".to_string()),
+            (
+                format!("/keep/a:{onnx}:/keep/b"),
+                "/keep/a:/keep/b".to_string(),
+            ),
             ("/keep/a:/keep/b".to_string(), "/keep/a:/keep/b".to_string()),
             (format!("/keep/a:{onnx}"), "/keep/a".to_string()),
             (format!(":{onnx}::/keep/b:"), "/keep/b".to_string()),
             (onnx.clone(), String::new()),
             // A real '*' next to a matching file: without `set -f` the split
             // would hand the entry point the EXPANDED name.
-            (format!("{star_path}:/keep/b"), format!("{star_path}:/keep/b")),
+            (
+                format!("{star_path}:/keep/b"),
+                format!("{star_path}:/keep/b"),
+            ),
         ];
         for (pythonpath, want) in cases {
             let output = std::process::Command::new("/bin/sh")
@@ -1093,9 +1595,18 @@ mod tests {
         // to every later layer; re-stating `1` asked HIP for a card ROCr had
         // filtered out and hid the device the smoke test just selected.
         let rocr = env_of(Some("1"));
-        assert_eq!(rocr.get("ROCR_VISIBLE_DEVICES").map(String::as_str), Some("1"));
-        assert_eq!(rocr.get("HIP_VISIBLE_DEVICES").map(String::as_str), Some("0"));
-        assert_eq!(rocr.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("0"));
+        assert_eq!(
+            rocr.get("ROCR_VISIBLE_DEVICES").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            rocr.get("HIP_VISIBLE_DEVICES").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            rocr.get("CUDA_VISIBLE_DEVICES").map(String::as_str),
+            Some("0")
+        );
 
         // Multi-device mask narrows to its FIRST ordinal — a device the mask
         // exposes, never a raw physical 0 — and again HIP/CUDA see slot 0.
@@ -1104,7 +1615,10 @@ mod tests {
             multi.get("ROCR_VISIBLE_DEVICES").map(String::as_str),
             Some("1")
         );
-        assert_eq!(multi.get("HIP_VISIBLE_DEVICES").map(String::as_str), Some("0"));
+        assert_eq!(
+            multi.get("HIP_VISIBLE_DEVICES").map(String::as_str),
+            Some("0")
+        );
 
         // A UUID names a card IDENTITY rather than a position, so it is not
         // subject to ROCr renumbering and passes through verbatim at every
@@ -1125,6 +1639,26 @@ mod tests {
         assert!(!none.contains_key("HIP_VISIBLE_DEVICES"), "{none:?}");
         assert!(!env_of(Some("   ")).contains_key("ROCR_VISIBLE_DEVICES"));
 
+        let inherited = vec![
+            ("ROCR_VISIBLE_DEVICES".into(), String::new()),
+            ("HIP_VISIBLE_DEVICES".into(), "1".into()),
+        ];
+        let explicit = smoke_test_device_env_with_inherited(Some("0,1"), &inherited, true)
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(
+            explicit.get("ROCR_VISIBLE_DEVICES").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            explicit.get("HIP_VISIBLE_DEVICES").map(String::as_str),
+            Some("1")
+        );
+        assert!(
+            !explicit.contains_key("CUDA_VISIBLE_DEVICES"),
+            "do not synthesize a missing layer"
+        );
+
         // The no-argument builder — what the installer calls — derives the same
         // thing from the operator env; it never emits a bare physical 0.
         let derived = inst.build_smoke_test_command();
@@ -1141,7 +1675,10 @@ mod tests {
     fn test_torch_install_is_isolated_and_verifies_hip() {
         let inst = FreetokenInstaller::new(config());
         let cmd = inst.build_torch_install_command();
-        assert_eq!(cmd.program, "bash", "verification must be chained, not a 2nd command");
+        assert_eq!(
+            cmd.program, "bash",
+            "verification must be chained, not a 2nd command"
+        );
         let script = &cmd.args[cmd.args.len() - 1];
 
         // Isolation: pip must not read config files or PIP_* index vars, and a
@@ -1151,7 +1688,11 @@ mod tests {
         // Both index flags restated explicitly, pinned at the ROCm index.
         let index = inst.config.torch_index_url();
         assert!(index.contains("download.pytorch.org/whl/rocm"));
-        assert_eq!(script.matches(&index).count(), 2, "primary + extra restated: {script}");
+        assert_eq!(
+            script.matches(&index).count(),
+            2,
+            "primary + extra restated: {script}"
+        );
         assert!(!index.contains("cu1"));
 
         // HIP verification gates the sequence (`&&`), not a subsequent step.
@@ -1181,7 +1722,10 @@ mod tests {
             home.join(".mlstack").join("venvs").join("freetoken")
         );
         // A blank/absent override must not win over the canonical layout.
-        assert_eq!(freetoken_venv_dir_for(Some("   "), &home), freetoken_default_venv_dir(&home));
+        assert_eq!(
+            freetoken_venv_dir_for(Some("   "), &home),
+            freetoken_default_venv_dir(&home)
+        );
         // Override: the interpreter's venv root, so the builders and the
         // registry/status probes agree on where FreeToken actually lives.
         assert_eq!(
@@ -1216,12 +1760,25 @@ mod tests {
         // The launcher alone: exactly the contradictory state the registry used
         // to read as "installed" while component_status said not installed.
         std::fs::create_dir_all(home.join(".mlstack/bin")).expect("bin dir");
-        std::fs::write(freetoken_launcher_path(&home), "#!/bin/sh\n").expect("launcher");
-        assert!(!launcher_receipt_present(&home), "launcher without its venv is not a receipt");
+        let launcher_target = freetoken_default_venv_dir(&home).join("bin/ft");
+        std::fs::write(
+            freetoken_launcher_path(&home),
+            format!(
+                "#!/bin/sh\nexec {} \"$@\"\n",
+                shell_quote(&launcher_target.to_string_lossy())
+            ),
+        )
+        .expect("launcher");
+        assert!(
+            !launcher_receipt_present(&home),
+            "launcher without its venv is not a receipt"
+        );
 
         // The venv alone (broken launch path, but the install is intact).
         std::fs::create_dir_all(venv_python.parent().unwrap()).expect("venv bin");
         std::fs::write(&venv_python, "").expect("venv python");
+        std::fs::write(venv_python.parent().unwrap().join("ft"), "#!/bin/sh\n")
+            .expect("ft entry point");
         assert!(launcher_receipt_present(&home));
 
         // Back to launcher-only.
@@ -1352,13 +1909,30 @@ mod tests {
             let reason = freetoken_venv_removal_refusal(home, &through_alias)
                 .expect("a symlinked ancestor outside the root must be refused");
             assert!(
-                reason.contains("symlinked ancestor"),
-                "the refusal must name the resolved-containment gate: {reason}"
+                reason.contains("ownership receipt") || reason.contains("symlinked ancestor"),
+                "the refusal must name the ownership/containment gate: {reason}"
             );
             assert!(
                 external.exists(),
                 "the external venv must be untouched — this test never deletes"
             );
         }
+    }
+
+    #[test]
+    fn free_token_override_needs_an_exact_install_receipt_for_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let custom = home.join(".mlstack/venvs/custom-ft");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::write(custom.join("pyvenv.cfg"), "home = python\n").unwrap();
+        assert!(freetoken_venv_removal_refusal(home, &custom).is_some());
+        assert!(
+            freetoken_venv_removal_refusal_with_receipt(home, &custom, Some(&custom)).is_none()
+        );
+        let unrelated = home.join(".mlstack/venvs/other");
+        assert!(
+            freetoken_venv_removal_refusal_with_receipt(home, &unrelated, Some(&custom)).is_some()
+        );
     }
 }

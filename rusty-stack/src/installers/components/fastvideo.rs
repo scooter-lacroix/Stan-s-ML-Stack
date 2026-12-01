@@ -282,28 +282,9 @@ pub fn detect_gpu_archs_from_sysfs(drm_root: &Path) -> Vec<(usize, String)> {
 
 /// Resolve the arch list for an INSTALL, refusing an unusable mask.
 ///
-/// `select_visible_gpu_archs` fails CLOSED (empty) on a malformed mask and on
-/// indices past the enumerated list — deliberately, so a lying mask can never
-/// widen the build. But feeding that empty result straight to
-/// [`resolve_gpu_archs`] silently converted "the mask is unusable" into the
-/// hardcoded `gfx1100` default: `ROCR_VISIBLE_DEVICES="0,bad"` built FastVideo
-/// for an architecture nobody selected. Failing closed and then substituting a
-/// guess is not failing closed.
-///
-/// So the two outcomes are kept distinct:
-/// - the mask selected nothing AND GPUs *were* enumerated -> the mask is
-///   unusable, and that is an ERROR the operator must see;
-/// - nothing was enumerated at all -> there is no contradiction to report, and
-///   the env/default chain in [`resolve_gpu_archs`] still applies.
-///
-/// `detected_archs` is the DISCRETE list and is COMPACTED. A visibility mask
-/// carries PHYSICAL ROCr ordinals, which count every DRM node including an APU,
-/// so indexing the compacted list is wrong the moment an APU exists: on an
-/// APU+dGPU host the dGPU is ROCr ordinal 1 but index 0 here, and a legitimate
-/// `ROCR_VISIBLE_DEVICES=1` selected nothing — this function then aborted a
-/// perfectly valid install. [`detect_gpu_archs_from_sysfs`] preserves the
-/// kernel's positions, so masks are resolved against THAT; the discrete list
-/// stays what it always was, the architecture source.
+/// Compatibility entry point for callers that only have DRM inventory. DRM
+/// card numbers are not canonical ROCr ordinals, so explicit ROCR masks fail
+/// closed here. New callers should use `resolve_install_gpu_archs_from_inventory`.
 pub fn resolve_install_gpu_archs(
     detected_archs: &[String],
     enumerated_gpus: &[(usize, String)],
@@ -314,45 +295,161 @@ pub fn resolve_install_gpu_archs(
     gpu_arch_env: Option<&str>,
     detected_primary: Option<&str>,
 ) -> Result<String, String> {
-    // Positional view of the REAL enumeration: ordinal N is the Nth AMD DRM
-    // node, APU included, which is exactly what ROCr numbers.
-    let positional_archs: Vec<String> = enumerated_gpus
+    // DRM card numbers are not ROCr ordinals. The legacy inventory parameter
+    // supplies only cardN and PCI IDs, so it cannot safely resolve a ROCR mask.
+    // Keep unmasked installs working, but require the canonical ROCr identity
+    // inventory for any explicit physical selection.
+    if rocr_visible_devices.is_some_and(|mask| !mask.trim().is_empty()) {
+        return Err("cannot resolve ROCR_VISIBLE_DEVICES against DRM card order; use the canonical ROCr identity inventory".into());
+    }
+    if rocr_visible_devices.is_some_and(|mask| mask.trim().is_empty()) {
+        return Err(
+            "ROCR_VISIBLE_DEVICES is explicitly empty; refusing to guess FastVideo build GPUs"
+                .into(),
+        );
+    }
+    let _ = enumerated_gpus;
+    let _ = (hip_visible_devices, cuda_visible_devices);
+    Ok(resolve_gpu_archs(
+        detected_archs,
+        gpu_archs_env,
+        gpu_arch_env,
+        detected_primary,
+    ))
+}
+
+/// Resolve FastVideo's build architectures using verified ROCr device identities.
+/// Relative HIP/CUDA masks are intentionally not interpreted as physical IDs;
+/// absent a ROCr mask, compile for the detected discrete inventory.
+pub fn resolve_install_gpu_archs_from_inventory(
+    inventory: &[crate::gpu::AmdGpu],
+    rocr_visible_devices: Option<&str>,
+    gpu_archs_env: Option<&str>,
+    gpu_arch_env: Option<&str>,
+    detected_primary: Option<&str>,
+) -> Result<String, String> {
+    resolve_install_gpu_archs_with_visibility(
+        inventory,
+        rocr_visible_devices,
+        None,
+        None,
+        gpu_archs_env,
+        gpu_arch_env,
+        detected_primary,
+    )
+}
+
+pub fn resolve_install_gpu_archs_with_visibility(
+    inventory: &[crate::gpu::AmdGpu],
+    rocr_visible_devices: Option<&str>,
+    hip_visible_devices: Option<&str>,
+    cuda_visible_devices: Option<&str>,
+    gpu_archs_env: Option<&str>,
+    gpu_arch_env: Option<&str>,
+    detected_primary: Option<&str>,
+) -> Result<String, String> {
+    if rocr_visible_devices.is_none()
+        && hip_visible_devices.is_none()
+        && cuda_visible_devices.is_none()
+    {
+        let archs: Vec<String> = inventory
+            .iter()
+            .filter(|gpu| !gpu.is_integrated)
+            .filter_map(|gpu| gpu.gfx_arch.clone())
+            .collect();
+        if archs.is_empty() {
+            return Err(
+                "no verified discrete GPU architectures are available for FastVideo".into(),
+            );
+        }
+        return Ok(resolve_gpu_archs(
+            &archs,
+            gpu_archs_env,
+            gpu_arch_env,
+            detected_primary,
+        ));
+    }
+    let identities: Vec<crate::gpu::GpuIdentity> = inventory
         .iter()
-        .map(|(ordinal, device_id)| {
-            discrete_pci_id_to_gfx(device_id)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("card{ordinal}"))
+        .map(|gpu| crate::gpu::GpuIdentity {
+            rocr_ordinal: gpu.runtime_gpu_ordinal,
+            uuid: gpu.uuid.clone(),
+            // pci_slot is only BB:DD.F in this detector; do not invent a domain.
+            pci_bdf: None,
         })
         .collect();
-    let positional = if positional_archs.is_empty() {
-        detected_archs
+    let mut selected = if let Some(mask) = rocr_visible_devices {
+        match crate::gpu::resolve_rocr_selection(Some(mask), &identities) {
+            crate::gpu::GpuSelection::Selected(selected) => selected,
+            crate::gpu::GpuSelection::ExplicitEmpty => return Err(
+                "ROCR_VISIBLE_DEVICES is explicitly empty; refusing to guess FastVideo build GPUs"
+                    .into(),
+            ),
+            crate::gpu::GpuSelection::Unspecified => unreachable!("mask was Some"),
+            crate::gpu::GpuSelection::Invalid(reason) => {
+                return Err(format!("cannot resolve FastVideo ROCr selection: {reason}"))
+            }
+        }
     } else {
-        &positional_archs
+        let mut ordered: Vec<(u32, crate::gpu::GpuIdentity)> = inventory
+            .iter()
+            .zip(identities.iter())
+            .filter_map(|(gpu, identity)| {
+                gpu.runtime_gpu_ordinal
+                    .map(|ordinal| (ordinal, identity.clone()))
+            })
+            .collect();
+        ordered.sort_by_key(|(ordinal, _)| *ordinal);
+        if (hip_visible_devices.is_some() || cuda_visible_devices.is_some())
+            && ordered.len() != inventory.len()
+        {
+            return Err(
+                "cannot resolve relative HIP/CUDA masks without a ROCr ordinal for every GPU"
+                    .into(),
+            );
+        }
+        ordered.into_iter().map(|(_, identity)| identity).collect()
     };
-
-    let selected = select_visible_gpu_archs(
-        positional,
-        rocr_visible_devices,
-        hip_visible_devices,
-        cuda_visible_devices,
-    );
-    let mask = [rocr_visible_devices, hip_visible_devices, cuda_visible_devices]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .find(|value| !value.is_empty());
-    if let Some(mask) = mask {
-        if selected.is_empty() && !positional.is_empty() {
-            return Err(format!(
-                "GPU visibility mask {mask:?} selects no usable device from the {} enumerated \
-                 GPU(s); refusing to build FastVideo for a guessed architecture. Fix or unset \
-                 ROCR_VISIBLE_DEVICES/HIP_VISIBLE_DEVICES/CUDA_VISIBLE_DEVICES.",
-                positional.len()
-            ));
+    for (layer, mask) in [
+        ("HIP_VISIBLE_DEVICES", hip_visible_devices),
+        ("CUDA_VISIBLE_DEVICES", cuda_visible_devices),
+    ] {
+        match crate::gpu::resolve_relative_selection(mask, &selected) {
+            crate::gpu::GpuSelection::Selected(next) => selected = next,
+            crate::gpu::GpuSelection::ExplicitEmpty => {
+                return Err(format!(
+                    "{layer} is explicitly empty; refusing to guess FastVideo build GPUs"
+                ))
+            }
+            crate::gpu::GpuSelection::Invalid(reason) => {
+                return Err(format!("cannot resolve FastVideo {layer}: {reason}"))
+            }
+            crate::gpu::GpuSelection::Unspecified => {
+                unreachable!("relative selector returns selected set for None")
+            }
         }
     }
+    let archs: Vec<String> = selected
+        .iter()
+        .filter_map(|identity| {
+            inventory
+                .iter()
+                .find(|gpu| {
+                    gpu.runtime_gpu_ordinal == identity.rocr_ordinal
+                        && gpu.uuid == identity.uuid
+                        && !gpu.is_integrated
+                })?
+                .gfx_arch
+                .clone()
+        })
+        .collect();
+    if archs.is_empty() {
+        return Err(
+            "effective GPU visibility masks select no verified discrete GPU architecture".into(),
+        );
+    }
     Ok(resolve_gpu_archs(
-        &selected,
+        &archs,
         gpu_archs_env,
         gpu_arch_env,
         detected_primary,
@@ -453,26 +550,38 @@ print(
 visible = os.environ.get("ROCR_VISIBLE_DEVICES", "")
 devices = [device.strip() for device in visible.split(",") if device.strip()]
 if not devices:
-    env = os.environ.copy()
-    env.pop("HIP_VISIBLE_DEVICES", None)
-    env.pop("CUDA_VISIBLE_DEVICES", None)
-    env.pop("GPU_DEVICE_ORDINAL", None)
-    discovered = subprocess.run(
-        [sys.executable, "-c", "import torch; print(torch.cuda.device_count())"],
-        check=True,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    devices = [str(device) for device in range(int(discovered.stdout.strip()))]
+    raise SystemExit("FastVideo verification requires a verified ROCR_VISIBLE_DEVICES mask; refusing guessed card indices")
+
+def apply_relative_mask(tokens, value, label):
+    if value is None:
+        return tokens
+    if value == "":
+        return []
+    selected = []
+    for item in (part.strip() for part in value.split(",")):
+        if not item:
+            raise SystemExit(f"{label} contains an empty token")
+        if item.isdigit():
+            index = int(item)
+            if index >= len(tokens):
+                raise SystemExit(f"{label} position {index} is outside the ROCr-visible set")
+            selected.append(tokens[index])
+        elif item.startswith("GPU-") and item in tokens:
+            selected.append(item)
+        else:
+            raise SystemExit(f"{label} token {item!r} cannot be resolved against the ROCr-visible set")
+    return selected
+
+devices = apply_relative_mask(devices, os.environ.get("HIP_VISIBLE_DEVICES"), "HIP_VISIBLE_DEVICES")
+devices = apply_relative_mask(devices, os.environ.get("CUDA_VISIBLE_DEVICES"), "CUDA_VISIBLE_DEVICES")
 if not devices:
     raise SystemExit("FastVideo verification requires at least one visible ROCm GPU")
 
 for device in devices:
     env = os.environ.copy()
     env["ROCR_VISIBLE_DEVICES"] = device
-    env.pop("HIP_VISIBLE_DEVICES", None)
-    env.pop("CUDA_VISIBLE_DEVICES", None)
+    env["HIP_VISIBLE_DEVICES"] = "0"
+    env["CUDA_VISIBLE_DEVICES"] = "0"
     env.pop("GPU_DEVICE_ORDINAL", None)
     # torch 2.13.0+rocm7.2 bundles Intel OpenMP while aiter ships its own
     # libgomp; importing fastvideo before CUDA init double-loads a runtime
@@ -480,6 +589,38 @@ for device in devices:
     env.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     subprocess.run([sys.executable, "-c", probe], check=True, env=env)
 "#
+}
+
+/// Canonical fallback for a fresh shell. An explicit ROCR mask (including an
+/// empty one) remains authoritative; otherwise use only verified dGPU UUIDs or
+/// ROCr ordinals, never the compacted DRM enumeration.
+pub fn fastvideo_rocr_fallback() -> Option<String> {
+    if std::env::var_os("ROCR_VISIBLE_DEVICES").is_some() {
+        return None;
+    }
+    let dgpus = crate::gpu::detect_amd_gpus()
+        .into_iter()
+        .filter(|gpu| !gpu.is_integrated)
+        .collect::<Vec<_>>();
+    crate::gpu::runtime_device_mask(&dgpus)
+        .ok()
+        .filter(|mask| !mask.is_empty())
+}
+
+/// Wrap the shared smoke snippet so fresh-shell detection/Verify receive the
+/// same exact dGPU mask. Existing restrictions are deliberately not widened.
+pub fn fastvideo_verification_command() -> String {
+    fastvideo_verification_command_with_fallback(fastvideo_rocr_fallback().as_deref())
+}
+
+pub fn fastvideo_verification_command_with_fallback(fallback: Option<&str>) -> String {
+    let snippet = fastvideo_verification_snippet();
+    match fallback {
+        Some(mask) => format!(
+            "import os\nos.environ.setdefault('ROCR_VISIBLE_DEVICES', {mask:?})\nexec({snippet:?})"
+        ),
+        None => snippet.to_string(),
+    }
 }
 
 /// Read-only preflights and dependency-free install operations after checkout.
@@ -1475,11 +1616,13 @@ mod tests {
             "torch.cuda.device_count()",
             "visible = os.environ.get(\"ROCR_VISIBLE_DEVICES\", \"\")",
             "devices = [device.strip() for device in visible.split(\",\") if device.strip()]",
+            "apply_relative_mask(devices, os.environ.get(\"HIP_VISIBLE_DEVICES\")",
+            "refusing guessed card indices",
             "for device in devices:",
             "env = os.environ.copy()",
             "env[\"ROCR_VISIBLE_DEVICES\"] = device",
-            "env.pop(\"HIP_VISIBLE_DEVICES\", None)",
-            "env.pop(\"CUDA_VISIBLE_DEVICES\", None)",
+            "env[\"HIP_VISIBLE_DEVICES\"] = \"0\"",
+            "env[\"CUDA_VISIBLE_DEVICES\"] = \"0\"",
             "env.pop(\"GPU_DEVICE_ORDINAL\", None)",
             "subprocess.run(",
             "device = \"cuda:0\"",
@@ -1943,36 +2086,23 @@ mod tests {
     fn test_install_archs_refuse_unusable_mask() {
         let gpus = vec!["gfx1101".to_string(), "gfx1102".to_string()];
 
-        // Malformed token: select_visible_gpu_archs fails closed, and the
-        // install path must surface that instead of falling back to gfx1100.
-        let err = resolve_install_gpu_archs(
-            &gpus,
-            &[],
-            Some("0,bad"),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .expect_err("a malformed mask must not resolve to a guessed arch");
-        assert!(err.contains("selects no usable device"), "{err}");
-        assert!(err.contains("0,bad"), "the offending mask is named: {err}");
+        // DRM order cannot prove a physical ROCr token; fail closed.
+        let err =
+            resolve_install_gpu_archs(&gpus, &[], Some("0,bad"), None, None, None, None, None)
+                .expect_err("a malformed mask must not resolve to a guessed arch");
+        assert!(err.contains("canonical ROCr identity inventory"), "{err}");
 
         // Out-of-range ordinal: same story.
-        assert!(resolve_install_gpu_archs(&gpus, &[], Some("9"), None, None, None, None, None).is_err());
-
-        // A usable mask still resolves normally.
-        assert_eq!(
-            resolve_install_gpu_archs(&gpus, &[], Some("1"), None, None, None, None, None),
-            Ok("gfx1102".to_string())
+        assert!(
+            resolve_install_gpu_archs(&gpus, &[], Some("9"), None, None, None, None, None).is_err()
         );
 
-        // Nothing enumerated at all is NOT a contradiction: there is no mask
-        // vs. hardware conflict to report, so the env/default chain applies.
-        assert_eq!(
-            resolve_install_gpu_archs(&[], &[], Some("0,bad"), None, None, None, None, None),
-            Ok("gfx1100".to_string())
+        assert!(
+            resolve_install_gpu_archs(&gpus, &[], Some("1"), None, None, None, None, None).is_err()
+        );
+        assert!(
+            resolve_install_gpu_archs(&[], &[], Some("0,bad"), None, None, None, None, None)
+                .is_err()
         );
         assert_eq!(
             resolve_install_gpu_archs(&[], &[], None, None, None, Some("gfx1201"), None, None),
@@ -1980,68 +2110,71 @@ mod tests {
         );
     }
 
-    /// P2: mask ordinals are PHYSICAL ROCr positions, so they must index the
-    /// full enumeration — APU included — not the compacted discrete-only list.
-    ///
-    /// On an APU+dGPU host (`card0` = APU, `card1` = dGPU) the dGPU is ROCr
-    /// ordinal 1 while sitting at index 0 of the discrete list. Resolving the
-    /// managed env's legitimate `ROCR_VISIBLE_DEVICES=1` against the compacted
-    /// list found nothing, and the T1 refusal then ABORTED a valid install.
-    ///
-    /// Non-vacuity: pass the compacted list as the enumeration and this returns
-    /// the "selects no usable device" error instead of gfx1101.
     #[test]
-    fn apu_plus_dgpu_mask_resolves_against_full_enumeration() {
-        // Discrete list: only the dGPU (APU excluded) -> index 0.
-        let discrete = vec!["gfx1101".to_string()];
-        // Full enumeration, kernel order: card0 is the APU (0x15bf, no discrete
-        // mapping), card1 is the dGPU.
-        let enumerated = vec![
-            (0usize, "0x15bf".to_string()),
-            (1usize, "0x747e".to_string()),
+    fn canonical_inventory_resolves_apu_first_and_reordered_devices() {
+        let gpu = |slot: &str, arch: &str, ordinal: u32, uuid: &str, integrated: bool| {
+            crate::gpu::AmdGpu {
+                pci_slot: slot.into(),
+                pci_device_id: "0x744c".into(),
+                marketing_name: None,
+                gfx_arch: Some(arch.into()),
+                vram_bytes: None,
+                is_integrated: integrated,
+                uuid: Some(uuid.into()),
+                runtime_gpu_ordinal: Some(ordinal),
+            }
+        };
+        let inventory = vec![
+            gpu("03:00.0", "gfx1101", 2, "GPU-b", false),
+            gpu("00:08.1", "gfx1036", 0, "GPU-apu", true),
+            gpu("0b:00.0", "gfx1100", 1, "GPU-a", false),
         ];
-
-        // ROCr ordinal 1 == the dGPU. This is the managed-env pairing the
-        // installer generates (ROCR=1 physical, HIP=0 visible).
         assert_eq!(
-            resolve_install_gpu_archs(
-                &discrete,
-                &enumerated,
+            resolve_install_gpu_archs_from_inventory(&inventory, Some("1,2"), None, None, None),
+            Ok("gfx1100;gfx1101".into())
+        );
+        assert_eq!(
+            resolve_install_gpu_archs_from_inventory(&inventory, Some("GPU-a"), None, None, None),
+            Ok("gfx1100".into())
+        );
+        assert_eq!(
+            resolve_install_gpu_archs_with_visibility(
+                &inventory,
+                Some("1,2"),
                 Some("1"),
-                Some("0"),
                 None,
                 None,
                 None,
                 None
             ),
-            Ok("gfx1101".to_string()),
-            "a legitimate APU+dGPU mask must not be refused"
+            Ok("gfx1101".into())
         );
-
-        // The compacted list alone is what used to break it: ordinal 1 is past
-        // its end, so nothing is selected.
+        assert!(resolve_install_gpu_archs_with_visibility(
+            &inventory,
+            Some("1,2"),
+            Some("0,GPU-b"),
+            None,
+            None,
+            None,
+            None
+        )
+        .is_err());
         assert!(
-            select_visible_gpu_archs(&discrete, Some("1"), Some("0"), None).is_empty(),
-            "precondition: the compacted list cannot resolve ordinal 1 — that \
-             is the mismatch this test guards"
+            resolve_install_gpu_archs_from_inventory(&inventory, Some("9"), None, None, None)
+                .is_err()
         );
-
-        // Ordinal 0 is the APU, which has no discrete arch. Resolving it leaves
-        // no usable arch, and THAT is a real contradiction worth refusing.
         assert!(
-            resolve_install_gpu_archs(
-                &discrete,
-                &enumerated,
-                Some("0"),
-                None,
-                None,
-                None,
-                None,
-                None
-            )
-            .is_err(),
-            "pinning the APU selects no buildable arch and must be reported"
+            resolve_install_gpu_archs_from_inventory(&inventory, Some(""), None, None, None)
+                .is_err()
         );
+        assert!(resolve_install_gpu_archs_from_inventory(
+            &inventory,
+            Some("GPU-unknown"),
+            None,
+            None,
+            None
+        )
+        .is_err());
     }
 
     #[test]

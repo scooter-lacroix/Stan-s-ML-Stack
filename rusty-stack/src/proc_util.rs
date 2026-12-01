@@ -7,8 +7,11 @@
 //! instead: piped stdio, hard cap, killed-and-reaped children, and optional
 //! `[hw-timing]` traces when `MLSTACK_HW_TIMING=1`.
 
+#[cfg(all(unix, feature = "unix-deps"))]
+use std::io::ErrorKind;
 use std::io::Read;
 use std::process::{Command, Output};
+#[cfg(not(all(unix, feature = "unix-deps")))]
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -22,6 +25,17 @@ pub const DETECTION_EXEC_TIMEOUT: Duration = Duration::from_secs(3);
 /// take tens of seconds cold — but must never hang indefinitely behind a busy
 /// `/dev/kfd`.
 pub const HEAVY_PROBE_EXEC_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Maximum captured bytes per stream. Pipes are drained to avoid deadlock, but
+/// exceeding this cap invalidates the result so callers cannot consume a
+/// truncated hardware inventory as if it were complete.
+const CAPTURE_LIMIT: usize = 1024 * 1024;
+
+#[cfg(not(all(unix, feature = "unix-deps")))]
+struct CapturedStream {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
 
 fn hw_timing_enabled() -> bool {
     std::env::var("MLSTACK_HW_TIMING").ok().as_deref() == Some("1")
@@ -39,12 +53,35 @@ pub fn run_with_detection_timeout(cmd: &mut Command, label: &str) -> Option<Outp
 /// kernel's pipe buffer (~64 KiB) blocks in `write(2)` waiting for a reader, so
 /// it never exits and the helper reports a timeout with its output discarded.
 /// `None` means the stream was never piped, which yields an empty reader.
-fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>) -> JoinHandle<std::io::Result<Vec<u8>>> {
+#[cfg(not(all(unix, feature = "unix-deps")))]
+fn spawn_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> JoinHandle<std::io::Result<CapturedStream>> {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
+        let mut truncated = false;
         match pipe {
-            Some(mut pipe) => pipe.read_to_end(&mut buf).map(|_| buf),
-            None => Ok(buf),
+            Some(mut pipe) => {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    let n = pipe.read(&mut chunk)?;
+                    if n == 0 {
+                        break;
+                    }
+                    let take = CAPTURE_LIMIT.saturating_sub(buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                    truncated |= take < n;
+                    // Continue reading after reaching the cap to prevent pipe deadlock.
+                }
+                Ok(CapturedStream {
+                    bytes: buf,
+                    truncated,
+                })
+            }
+            None => Ok(CapturedStream {
+                bytes: buf,
+                truncated,
+            }),
         }
     })
 }
@@ -94,19 +131,19 @@ const GROUP_KILL_SH: &str = "kill -KILL -\"$1\"";
 /// it `sh` makes the same syscall from its own process — still no fork of a
 /// text-mode `kill` client, and a missing `PATH` entry cannot turn the signal
 /// into a silent no-op the way `Command::new("kill")` did.
-fn kill_probe_group(leader_pid: u32) {
+fn kill_probe_group(leader_pid: u32) -> bool {
     #[cfg(all(unix, feature = "unix-deps"))]
     // SIGKILL, not SIGTERM: the probe is already past its budget, and a python
     // descendant that catches or ignores TERM would keep holding /dev/kfd.
     unsafe {
-        libc::kill(-(leader_pid as libc::pid_t), libc::SIGKILL);
+        libc::kill(-(leader_pid as libc::pid_t), libc::SIGKILL) == 0
     }
     #[cfg(all(unix, not(feature = "unix-deps")))]
     {
         // `sh` parses `-"$1"` and calls kill(-pid, SIGKILL) in its own process,
         // so this std-only path reaches the whole group without depending on a
         // specific `kill` binary being on `PATH`.
-        let _ = Command::new("sh")
+        Command::new("sh")
             .arg("-c")
             .arg(GROUP_KILL_SH)
             .arg("sh")
@@ -114,7 +151,9 @@ fn kill_probe_group(leader_pid: u32) {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status();
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
     }
     #[cfg(not(unix))]
     {
@@ -123,6 +162,7 @@ fn kill_probe_group(leader_pid: u32) {
         // reach a descendant. The bound is `join_bounded`, not cleanup, and
         // claiming a kill that never happens would be a lie.
         let _ = leader_pid;
+        false
     }
 }
 
@@ -134,6 +174,7 @@ fn kill_probe_group(leader_pid: u32) {
 /// The thread ends when the last writer closes the pipe; its handle is dropped
 /// here rather than joined, so it is never leaked into an unbounded `join` and
 /// the OS reclaims it at process exit if the writer outlives us.
+#[cfg(not(all(unix, feature = "unix-deps")))]
 fn join_bounded<T>(
     handle: JoinHandle<std::io::Result<T>>,
     deadline: Instant,
@@ -150,11 +191,177 @@ fn join_bounded<T>(
     }
 }
 
-/// Run `cmd`, hard-capped at `limit`; children run in their own process group
-/// so a timeout kills the whole probe tree (e.g. FastVideo's per-GPU children).
-///
-/// Returns `None` on timeout, spawn failure, or wait error — callers treat it
-/// exactly like the previous non-success `.output()` paths (skip enrichment).
+/// Accept probe output only when the leader's status and both pipes' EOFs
+/// were observed within the budget. Failure closes the pipes before bounded,
+/// best-effort process group and leader cleanup.
+#[cfg(all(unix, feature = "unix-deps"))]
+pub fn run_command_timeout(cmd: &mut Command, label: &str, limit: Duration) -> Option<Output> {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::Child;
+
+    enum Failure {
+        Timeout,
+        OutputLimit,
+        Read,
+        Wait,
+    }
+
+    fn set_nonblocking<P: AsRawFd>(pipe: &P) -> std::io::Result<()> {
+        let fd = pipe.as_raw_fd();
+        // SAFETY: fcntl only reads/updates flags for this live child pipe fd.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: setting O_NONBLOCK on our owned pipe fd is safe; the child
+        // owns the opposite end and gets its own open-file description.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    // Return true if we consumed the whole read batch. In that case, check
+    // the other pipe and the deadline before resuming, without an idle sleep.
+    fn drain<P: Read>(pipe: &mut Option<P>, capture: &mut Vec<u8>) -> Result<bool, Failure> {
+        let Some(reader) = pipe.as_mut() else {
+            return Ok(false);
+        };
+        let mut chunk = [0u8; 8192];
+        for _ in 0..16 {
+            match reader.read(&mut chunk) {
+                Ok(0) => {
+                    pipe.take();
+                    return Ok(false);
+                }
+                Ok(n) => {
+                    if n > CAPTURE_LIMIT - capture.len() {
+                        return Err(Failure::OutputLimit);
+                    }
+                    capture.extend_from_slice(&chunk[..n]);
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(false),
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return Err(Failure::Read),
+            }
+        }
+        Ok(true)
+    }
+
+    fn terminate_and_reap(child: &mut Child) {
+        if !kill_probe_group(child.id()) {
+            let _ = child.kill();
+        }
+        let reap_deadline = Instant::now() + READER_EOF_GRACE;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => {}
+            }
+            let now = Instant::now();
+            if now >= reap_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5).min(reap_deadline - now));
+        }
+    }
+
+    let timing = hw_timing_enabled();
+    let start = Instant::now();
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    cmd.process_group(0);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            if timing {
+                eprintln!("[hw-timing] {label} spawn failed");
+            }
+            return None;
+        }
+    };
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    if stdout.as_ref().is_some_and(|p| set_nonblocking(p).is_err())
+        || stderr.as_ref().is_some_and(|p| set_nonblocking(p).is_err())
+    {
+        drop(stdout);
+        drop(stderr);
+        terminate_and_reap(&mut child);
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut status = None;
+    let result = (|| loop {
+        if start.elapsed() >= limit {
+            return Err(Failure::Timeout);
+        }
+        let stdout_busy = drain(&mut stdout, &mut out)?;
+        if start.elapsed() >= limit {
+            return Err(Failure::Timeout);
+        }
+        let stderr_busy = drain(&mut stderr, &mut err)?;
+        if status.is_none() {
+            status = child.try_wait().map_err(|_| Failure::Wait)?;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= limit {
+            return Err(Failure::Timeout);
+        }
+        if let (Some(status), None, None) = (status, &stdout, &stderr) {
+            return Ok(status);
+        }
+        if !stdout_busy && !stderr_busy {
+            std::thread::sleep(Duration::from_millis(5).min(limit - elapsed));
+        }
+    })();
+    let status = match result {
+        Ok(status) => status,
+        Err(failure) => {
+            // Cancel both reads immediately, including when surviving
+            // descendants are still holding the opposite ends open.
+            drop(stdout);
+            drop(stderr);
+            terminate_and_reap(&mut child);
+            if let Failure::OutputLimit = failure {
+                eprintln!(
+                    "[hw-probe] {label} output exceeded {CAPTURE_LIMIT} bytes; rejecting truncated result"
+                );
+            } else if timing {
+                let reason = match failure {
+                    Failure::Timeout => "TIMEOUT",
+                    Failure::Read => "read error",
+                    Failure::Wait => "wait error",
+                    Failure::OutputLimit => unreachable!(),
+                };
+                eprintln!("[hw-timing] {label} {reason} after {:?}", start.elapsed());
+            }
+            return None;
+        }
+    };
+    let output = Output {
+        status,
+        stdout: out,
+        stderr: err,
+    };
+    if timing {
+        eprintln!(
+            "[hw-timing] {label} ok={} {:?}",
+            output.status.success(),
+            start.elapsed()
+        );
+    }
+    Some(output)
+}
+
+/// Targets without the Unix libc feature fallback: readers are polled with a bounded join,
+/// but a blocking OS pipe read cannot be cancelled on these targets. Therefore
+/// this fallback makes no guarantee that descendants holding inherited pipe
+/// descriptors do not leave detached reader threads until those writers exit.
+#[cfg(not(all(unix, feature = "unix-deps")))]
 pub fn run_command_timeout(cmd: &mut Command, label: &str, limit: Duration) -> Option<Output> {
     let timing = hw_timing_enabled();
     let start = Instant::now();
@@ -232,14 +439,24 @@ pub fn run_command_timeout(cmd: &mut Command, label: &str, limit: Duration) -> O
         // Kill the whole group (FastVideo spawns per-GPU children) so every
         // write end we can reach closes, then reap the leader. Never a
         // partially-read success.
-        kill_probe_group(child.id());
-        // Unconditional, and no `child.kill()` first. Reaping always closes our
-        // own copies of the pipe fds — skipping it on the already-exited path is
-        // what left the readers waiting on a writer that would never close.
-        // `kill()` after the group SIGKILL is dead weight: it only reaches the
-        // leader, which the group signal has already hit, so its ignored error
-        // was measuring nothing.
-        let _ = child.wait();
+        let group_killed = kill_probe_group(child.id());
+        if !group_killed {
+            // The group signal can fail (e.g. process already exited or OS
+            // permission error). Still attempt the direct leader kill.
+            let _ = child.kill();
+        }
+        // Never call wait() without a bound. try_wait both reaps an exited
+        // leader and gives the OS a short opportunity to deliver SIGKILL.
+        let reap_deadline = Instant::now() + READER_EOF_GRACE;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if Instant::now() < reap_deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Ok(None) => break,
+            }
+        }
         // Bounded, because the readers can outlive every signal: an unreaped
         // descendant that inherited the pipes, or a target where nothing here
         // can signal a group at all (no `process_group`), keeps a reader in
@@ -260,7 +477,13 @@ pub fn run_command_timeout(cmd: &mut Command, label: &str, limit: Duration) -> O
     }
 
     let (stdout, stderr) = match (stdout_reader.join(), stderr_reader.join()) {
-        (Ok(Ok(stdout)), Ok(Ok(stderr))) => (stdout, stderr),
+        (Ok(Ok(stdout)), Ok(Ok(stderr))) if !stdout.truncated && !stderr.truncated => {
+            (stdout.bytes, stderr.bytes)
+        }
+        (Ok(Ok(_)), Ok(Ok(_))) => {
+            eprintln!("[hw-probe] {label} output exceeded {CAPTURE_LIMIT} bytes; rejecting truncated result");
+            return None;
+        }
         // A reader panicked or the pipe read failed: what we have is not what
         // the probe produced, so this is not a success.
         _ => return None,
@@ -304,18 +527,44 @@ mod tests {
     }
 
     #[test]
+    fn repeated_timeouts_drop_pipe_owners_and_later_capture_still_works() {
+        for index in 0..3 {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30");
+            let started = Instant::now();
+            assert!(run_command_timeout(
+                &mut cmd,
+                "test-repeated-timeout",
+                Duration::from_millis(50)
+            )
+            .is_none());
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "timeout {index} exceeded its bounded cleanup window"
+            );
+        }
+        let mut cmd = Command::new("printf");
+        cmd.arg("capture-after-timeouts");
+        let output = run_command_timeout(
+            &mut cmd,
+            "test-capture-after-timeouts",
+            Duration::from_secs(1),
+        )
+        .expect("later capture should still work after repeated timeouts");
+        assert_eq!(output.stdout, b"capture-after-timeouts");
+    }
+
+    #[test]
     fn missing_binary_is_none_not_panic() {
         let mut cmd = Command::new("definitely-not-a-binary-rusty-stack");
         assert!(run_with_detection_timeout(&mut cmd, "test-missing").is_none());
     }
 
-    /// A probe that writes more than the kernel's ~64 KiB pipe buffer must not
-    /// be mistaken for a hung one. Without a concurrent reader `yes` blocks in
-    /// `write(2)` forever, the deadline fires, and a healthy probe's output is
-    /// thrown away — silently losing GPU metadata and runtime ordinals.
+    /// A probe that writes more than the kernel's ~64 KiB pipe buffer, but
+    /// remains under our capture cap, must still return its complete output.
     #[test]
-    fn drains_stdout_beyond_the_pipe_buffer() {
-        const LINES: usize = 1 << 18; // 262_144 lines x 5 bytes = 1.25 MiB
+    fn drains_complete_stdout_above_pipe_buffer() {
+        const LINES: usize = 1 << 15; // 32_768 lines x 5 bytes = 160 KiB
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(format!("yes abcd | head -n {LINES}"));
         let started = Instant::now();
@@ -325,22 +574,65 @@ mod tests {
         assert_eq!(
             out.stdout.len(),
             LINES * 5,
-            "every byte must be drained, not just a pipe buffer's worth"
+            "entire under-cap output must be captured"
         );
         assert!(started.elapsed() < DETECTION_EXEC_TIMEOUT);
     }
 
-    /// Same deadlock on the other pipe. stderr is drained by a second thread;
-    /// covering it separately is what keeps a stdout-only "fix" from passing.
+    /// Same complete-drain guarantee on stderr; stdout-only fixes must not pass.
     #[test]
-    fn drains_stderr_beyond_the_pipe_buffer() {
-        const LINES: usize = 1 << 18;
+    fn drains_complete_stderr_above_pipe_buffer() {
+        const LINES: usize = 1 << 15;
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(format!("yes abcd | head -n {LINES} >&2"));
         let out = run_with_detection_timeout(&mut cmd, "test-verbose-stderr")
             .expect("a verbose stderr probe that finishes in time must not be dropped");
         assert!(out.status.success());
-        assert_eq!(out.stderr.len(), LINES * 5, "every stderr byte must be drained");
+        assert_eq!(
+            out.stderr.len(),
+            LINES * 5,
+            "entire under-cap output must be captured"
+        );
+    }
+
+    /// A truncated inventory is not an output result, on either stream.
+    #[test]
+    fn rejects_truncated_stdout_and_stderr() {
+        const LINES: usize = 1 << 18; // > 1 MiB on either pipe
+        for (label, redirection) in [
+            ("test-truncated-stdout", ""),
+            ("test-truncated-stderr", " >&2"),
+        ] {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c")
+                .arg(format!("yes abcd | head -n {LINES}{redirection}"));
+            let out = run_with_detection_timeout(&mut cmd, label);
+            assert!(out.is_none(), "over-cap {label} must fail closed");
+        }
+    }
+
+    #[cfg(all(unix, feature = "unix-deps"))]
+    #[test]
+    fn output_cap_rejects_without_waiting_for_the_probe_deadline() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("yes abcd | head -n 262144; sleep 30");
+        let limit = Duration::from_secs(10);
+        let started = Instant::now();
+        assert!(run_command_timeout(&mut cmd, "test-output-cap-immediate", limit).is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "reject at the output cap even when the probe has not exited"
+        );
+    }
+
+    #[cfg(all(unix, feature = "unix-deps"))]
+    #[test]
+    fn fast_probe_cannot_return_output_with_an_expired_budget() {
+        for _ in 0..3 {
+            let mut cmd = Command::new("printf");
+            cmd.arg("too late");
+            assert!(run_command_timeout(&mut cmd, "test-expired-budget", Duration::ZERO).is_none());
+        }
     }
 
     /// The leader is only half the probe: FastVideo spawns per-GPU children that
@@ -358,8 +650,10 @@ mod tests {
         let _ = std::fs::remove_file(&pid_file);
 
         let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(format!("sleep 60 & echo $! > '{}'; wait", pid_file.display()));
+        cmd.arg("-c").arg(format!(
+            "sleep 60 & echo $! > '{}'; wait",
+            pid_file.display()
+        ));
         assert!(
             run_with_detection_timeout(&mut cmd, "test-group-kill").is_none(),
             "a probe past the limit must report failure"
@@ -380,7 +674,9 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        panic!("descendant {descendant} survived the timeout — the process group was never signalled");
+        panic!(
+            "descendant {descendant} survived the timeout — the process group was never signalled"
+        );
     }
 
     /// The std-only group-kill form must actually signal, and must not use the

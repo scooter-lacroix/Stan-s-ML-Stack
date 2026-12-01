@@ -195,6 +195,12 @@ impl InstalledComponentRegistry {
         self.components.clear();
     }
 
+    /// Keep only FreeToken's receipt during a partial uninstall. Its recorded
+    /// location is required to find custom-prefix venvs on a later retry.
+    pub fn retain_only_freetoken(&mut self) {
+        self.components.retain(|component| component.id == "freetoken");
+    }
+
     /// Number of recorded components.
     pub fn len(&self) -> usize {
         self.components.len()

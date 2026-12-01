@@ -42,7 +42,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -89,7 +91,7 @@ from onnx import TensorProto, helper  # noqa: E402
 
 @dataclass
 class RunResult:
-    # PASS | TIMEOUT | CRASH | ERROR | UNSUPPORTED
+    # PASS | TIMEOUT | CRASH | ERROR | UNSUPPORTED | UNVERIFIED
     status: str
     build_s: float
     run_s: float
@@ -97,6 +99,35 @@ class RunResult:
 
 
 RESULT_PREFIX = "PROBE_LEVER_RESULT "
+_SYMBOLIC_DIMS: dict[str, int] = {}
+
+
+def _profile_has_migraphx_graph_partition(profile: object, graph_name: str) -> bool:
+    """Require ORT's profiler to show this graph's fused MIGraphX MetaDef.
+
+    ORT MIGraphX creates a MetaDef named
+    ``MGXKernel_graph_<graph-name>_<model-hash>_<partition-id>``. ORT uses it
+    as the kernel op and adds a provider prefix and index to the fused node
+    name. The profiler emits ``<node-name>_kernel_time`` with the op/provider
+    in ``args``. A short ``MGXKernel`` op label still needs the named event.
+    """
+    if not isinstance(profile, list):
+        return False
+    name_pattern = re.compile(
+        r"(?:MIGraphXExecutionProvider_)?(MGXKernel_graph_" + re.escape(graph_name)
+        + r"_[0-9]+_[0-9]+)(?:_[0-9]+)?_kernel_time"
+    )
+    for event in profile:
+        if not isinstance(event, dict) or event.get("cat") != "Node":
+            continue
+        args, name = event.get("args"), event.get("name")
+        if (not isinstance(args, dict) or args.get("provider") != "MIGraphXExecutionProvider"
+                or not isinstance(name, str)):
+            continue
+        match = name_pattern.fullmatch(name)
+        if match and args.get("op_name") in ("MGXKernel", match[1]):
+            return True
+    return False
 
 
 def _kill_group(proc: subprocess.Popen, sig: int) -> None:
@@ -117,14 +148,20 @@ def _parse_result_line(output: str) -> RunResult | None:
     for line in reversed(output.splitlines()):
         if line.startswith(RESULT_PREFIX):
             payload = json.loads(line[len(RESULT_PREFIX) :])
-            return RunResult(payload["status"], payload["build_s"], payload["run_s"], payload["detail"])
+            result = RunResult(payload["status"], payload["build_s"], payload["run_s"], payload["detail"])
+            if (result.status not in {"PASS", "TIMEOUT", "CRASH", "ERROR", "UNSUPPORTED", "UNVERIFIED"}
+                    or not isinstance(result.detail, str)
+                    or any(not isinstance(t, (int, float)) or not np.isfinite(t) or t < 0
+                           for t in (result.build_s, result.run_s))):
+                raise ValueError("child verdict fields are invalid")
+            return result
     return None
 
 
-def _spawn_lever_child(lever: Lever, model_path: str, work_dir: str, base_dims: tuple) -> subprocess.Popen:
+def _spawn_lever_child(lever: Lever, model_path: str, work_dir: str, base_dims: tuple,
+                       symbolic_dims: dict[str, int] | None = None) -> subprocess.Popen:
     """Start the child that owns one lever. Split out so the selftest can drive it."""
-    return subprocess.Popen(
-        [
+    argv = [
             sys.executable,
             os.path.abspath(__file__),
             "--lever-worker",
@@ -141,7 +178,11 @@ def _spawn_lever_child(lever: Lever, model_path: str, work_dir: str, base_dims: 
             str(base_dims[1]),
             "--hidden",
             str(base_dims[2]),
-        ],
+        ]
+    for name, size in (symbolic_dims or {}).items():
+        argv.extend(["--symbolic-dim", f"{name}={size}"])
+    return subprocess.Popen(
+        argv,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -152,27 +193,56 @@ def _spawn_lever_child(lever: Lever, model_path: str, work_dir: str, base_dims: 
 
 
 def run_lever_isolated(
-    lever: Lever, model_path: str, timeout: float, work_dir: str, base_dims: tuple
+    lever: Lever, model_path: str, timeout: float, work_dir: str, base_dims: tuple,
+    symbolic_dims: dict[str, int] | None = None
 ) -> RunResult:
     """Run ONE lever in a child process; enforce `timeout` here, in the parent."""
-    proc = _spawn_lever_child(lever, model_path, work_dir, base_dims)
+    proc = _spawn_lever_child(lever, model_path, work_dir, base_dims, symbolic_dims)
     try:
         output, _ = proc.communicate(timeout=timeout)
+    except KeyboardInterrupt:
+        _kill_group(proc, signal.SIGTERM)
+        try:
+            proc.communicate(timeout=1)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc, signal.SIGKILL)
+            try:
+                proc.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+        raise
     except subprocess.TimeoutExpired:
         # SIGTERM lets a healthy child clean up; a wedged native compile ignores
         # it, so escalate to SIGKILL rather than leaving a spinning process.
         _kill_group(proc, signal.SIGTERM)
         try:
-            output, _ = proc.communicate(timeout=5)
+            output, _ = proc.communicate(timeout=1)
         except subprocess.TimeoutExpired:
             _kill_group(proc, signal.SIGKILL)
-            output, _ = proc.communicate()
+            try:
+                output, _ = proc.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                # Fall back to direct-child kill if group signaling failed.
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    output, _ = proc.communicate(timeout=1)
+                except subprocess.TimeoutExpired:
+                    output = "<child did not close captured pipes after kill>"
         print(output or "", end="", flush=True)
         return RunResult("TIMEOUT", 0.0, 0.0, f"hung > {timeout:.0f}s; killed, continuing with the next lever")
 
     print(output or "", end="", flush=True)
-    result = _parse_result_line(output or "")
-    if result is not None:
+    try:
+        result = _parse_result_line(output or "")
+    except (ValueError, KeyError, TypeError) as exc:
+        return RunResult("ERROR", 0.0, 0.0, f"invalid child verdict: {exc}")
+    if result is not None and proc.returncode == 0 and result.status in {"PASS", "TIMEOUT", "CRASH", "ERROR", "UNSUPPORTED", "UNVERIFIED"}:
         return result
     if proc.returncode != 0:
         # No verdict line + non-zero exit = the process died mid-lever: native
@@ -392,20 +462,43 @@ NUMPY_DTYPES = {
 
 
 def build_feed_array(onnx_type: str, dims: list):
-    """Random tensor of `dims` matching the declared `onnx_type`."""
+    """Deterministic tensor of `dims` matching the declared `onnx_type`."""
+    if any(not isinstance(d, int) or d < 0 or d > 4096 for d in dims):
+        raise ValueError(f"invalid or excessive feed dimensions {dims!r}")
+    element_count = math.prod(dims) if dims else 1
+    if element_count > 16_000_000:
+        raise ValueError(f"feed has too many elements ({element_count}); cap is 16000000")
     dtype = NUMPY_DTYPES.get(onnx_type)
     if dtype is None:
         # bfloat16/string inputs have no NumPy equivalent ORT accepts verbatim.
         raise ValueError(f"unsupported input type {onnx_type}")
+    # Construct by element count then reshape: NumPy's random.randn(*()) returns
+    # a Python float for a scalar shape, which has no .astype(). This also makes
+    # probe inputs repeatable across levers/runs and preserves rank-0/zero axes.
     if dtype is np.bool_:
-        return np.random.randint(0, 2, size=dims).astype(dtype)
+        values = np.arange(element_count, dtype=np.uint8).reshape(tuple(dims))
+        return values % 2 == 0
     if np.issubdtype(dtype, np.floating):
-        return np.random.randn(*dims).astype(dtype)
+        values = np.arange(element_count, dtype=dtype).reshape(tuple(dims))
+        return values / max(1, element_count)
     if np.issubdtype(dtype, np.integer):
-        # 0..1023 fits every signed width and is a valid index/attention value.
+        # Small deterministic values fit every supported width.
         info = np.iinfo(dtype)
-        return np.random.randint(0, min(1024, int(info.max) + 1), size=dims).astype(dtype)
+        values = np.arange(element_count, dtype=dtype).reshape(tuple(dims))
+        # Use max (not max+1): NumPy 2 rejects a Python scalar outside uint8's
+        # representable range during modulo, even though the result would fit.
+        return values % min(1024, int(info.max))
     raise ValueError(f"unsupported input type {onnx_type}")
+
+
+def resolve_feed_dims(shape: list, batch: int, symbolic_dims: dict[str, int]) -> list[int]:
+    """Preserve static (including zero) axes and honor per-axis symbolic values."""
+    return [
+        d if isinstance(d, int) and d >= 0
+        else symbolic_dims.get(d, batch) if isinstance(d, str)
+        else batch
+        for d in shape
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -439,12 +532,22 @@ def run_lever(model_path: str, lever: Lever, work_dir: str) -> RunResult:
         opts = ort.SessionOptions()
         opts.graph_optimization_level = lever.graph_opt
         opts.log_severity_level = 3
+        if "MIGraphXExecutionProvider" in lever.providers:
+            opts.enable_profiling = True
         providers = [
             (p, lever.provider_opts) if p != "CPUExecutionProvider" else p for p in lever.providers
         ]
         session = ort.InferenceSession(model_to_load, sess_options=opts, providers=providers)
         build_s = time.monotonic() - build_t0
-        print(f"    [{lever.id}] session built in {build_s:.1f}s; providers={session.get_providers()}", flush=True)
+        active_providers = session.get_providers()
+        print(f"    [{lever.id}] session built in {build_s:.1f}s; providers={active_providers}", flush=True)
+        if "MIGraphXExecutionProvider" in lever.providers:
+            if "MIGraphXExecutionProvider" not in active_providers:
+                return RunResult("ERROR", build_s, 0.0,
+                                 f"MIGraphX was requested but not assigned; active providers={active_providers}")
+            # CPU control (L0) is deliberately separate evidence. For a GPU
+            # lever, disable ORT's silent retry before making any pass claim.
+            session.disable_fallback()
 
         # Feed EVERY model input. Multi-input models (e.g. input_ids +
         # attention_mask) fail with "required inputs missing" if only the first
@@ -452,12 +555,32 @@ def run_lever(model_path: str, lever: Lever, work_dir: str) -> RunResult:
         batch = lever.dims[0]
         feed = {}
         for inp in session.get_inputs():
-            dims = [d if isinstance(d, int) and d > 0 else batch for d in inp.shape]
+            dims = resolve_feed_dims(inp.shape, batch, _SYMBOLIC_DIMS)
             feed[inp.name] = build_feed_array(inp.type, dims)
 
         run_t0 = time.monotonic()
         session.run(None, feed)
         run_s = time.monotonic() - run_t0
+        if "MIGraphXExecutionProvider" in lever.providers:
+            profile_path = session.end_profiling()
+            try:
+                with open(profile_path, encoding="utf-8") as profile_file:
+                    profile = json.load(profile_file)
+            except (OSError, ValueError) as exc:
+                return RunResult("UNVERIFIED", build_s, run_s,
+                                 f"inference returned but ORT profile could not be read: {exc}")
+            finally:
+                try:
+                    os.remove(profile_path)
+                except OSError:
+                    pass
+            graph_name = session.get_modelmeta().graph_name
+            if not _profile_has_migraphx_graph_partition(profile, graph_name):
+                return RunResult(
+                    "UNVERIFIED", build_s, run_s,
+                    "inference returned but ORT profiler did not show this graph's "
+                    "MGXKernel partition on MIGraphXExecutionProvider; no GPU pass claimed",
+                )
         return RunResult("PASS", build_s, run_s, f"first run ok ({run_s:.1f}s)")
 
     except ValueError as exc:
@@ -482,7 +605,14 @@ def lever_worker_main(argv: list[str]) -> int:
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--seq", type=int, default=64)
     ap.add_argument("--hidden", type=int, default=64)
+    ap.add_argument("--symbolic-dim", action="append", default=[], metavar="NAME=SIZE")
     args = ap.parse_args(argv)
+
+    for item in args.symbolic_dim:
+        name, sep, raw = item.partition("=")
+        if not sep or not name or not raw or not raw.isdecimal():
+            ap.error(f"invalid --symbolic-dim {item!r}; expected NAME=nonnegative integer")
+        _SYMBOLIC_DIMS[name] = int(raw)
 
     levers = make_levers(args.batch, args.seq, args.hidden)
     lever = next((lv for lv in levers if lv.id == args.lever_worker), None)
@@ -555,6 +685,18 @@ def _selftest_dtype_mapping() -> None:
         pass
     else:
         raise AssertionError("tensor(bfloat16) should raise ValueError")
+    _assert(build_feed_array("tensor(float)", []).shape == (), "rank-zero tensor must remain scalar")
+    scalar = build_feed_array("tensor(float)", [])
+    _assert(scalar.dtype == np.dtype(np.float32), "rank-zero tensor must retain float32 dtype")
+    _assert(scalar.item() == 0.0, "rank-zero feed must have deterministic value")
+    _assert(build_feed_array("tensor(float)", [0, 2]).shape == (0, 2), "static zero axis must be preserved")
+    _assert(build_feed_array("tensor(float)", [0, 2]).dtype == np.dtype(np.float32),
+            "zero-element feed must retain float32 dtype")
+    _assert(np.array_equal(build_feed_array("tensor(int64)", [2, 2]),
+                           np.array([[0, 1], [2, 3]], dtype=np.int64)),
+            "integer feed must be deterministic")
+    _assert(resolve_feed_dims(["batch", 0, 7], 3, {"batch": 5}) == [5, 0, 7],
+            "symbolic and static dimensions must be handled per-axis")
 
 
 def _selftest_shape_lever_gating() -> None:
@@ -574,6 +716,41 @@ def _selftest_shape_lever_gating() -> None:
         "L1 must never be gated off",
     )
     _assert(levers["L7"].dims != levers["L1"].dims, "L7 must not reuse L1's dims")
+
+
+def _selftest_migraphx_profile_attribution() -> None:
+    graph = "selftest_graph"
+    op = "MGXKernel_graph_selftest_graph_12345_0"
+    name = f"MIGraphXExecutionProvider_{op}_1_kernel_time"
+    valid = [{
+        "cat": "Node",
+        "name": name,
+        "args": {"provider": "MIGraphXExecutionProvider", "op_name": op},
+    }]
+    _assert(_profile_has_migraphx_graph_partition(valid, graph), "real-shaped fused MIGraphX node must verify")
+    valid[0]["args"]["op_name"] = "MGXKernel"
+    _assert(_profile_has_migraphx_graph_partition(valid, graph), "short op label with real-shaped node must verify")
+    controls = [
+        [{"cat": "Node", "name": "MatMul_0_kernel_time",
+          "args": {"provider": "CPUExecutionProvider", "op_name": "MatMul"}}],
+        [{"cat": "Node", "name": "MGXKernel_graph_other_12345_0_kernel_time",
+          "args": {"provider": "MIGraphXExecutionProvider", "op_name": "MGXKernel_graph_other_12345_0"}}],
+        [{"cat": "Node", "name": "MemcpyToHost_0_kernel_time",
+          "args": {"provider": "MIGraphXExecutionProvider", "op_name": "MemcpyToHost"}}],
+        [{"cat": "Node", "name": "MGXKernel_graph_selftest_graph_12345_0_kernel_time",
+          "args": {"provider": "MIGraphXExecutionProvider", "op_name": "MatMul"}}],
+        [{"cat": "Node", "name": "MGXKernel_graph_selftest_graph_12345_0_kernel_time",
+          "args": {"provider": "CPUExecutionProvider", "op_name": "MGXKernel"}}],
+        [{"cat": "Node", "name": name,
+          "args": {"provider": "MIGraphXExecutionProvider", "op_name": "MGXKernel_graph_selftest_graph_12345_9"}}],
+        [{"cat": "Node", "name": f"MIGraphXExecutionProvider_{op}_1",
+          "args": {"provider": "MIGraphXExecutionProvider", "op_name": op}}],
+        [{"cat": "Session", "name": name,
+          "args": {"provider": "MIGraphXExecutionProvider", "op_name": op}}],
+    ]
+    for profile in controls:
+        _assert(not _profile_has_migraphx_graph_partition(profile, graph), f"unrelated profile must not verify: {profile}")
+    _assert(not _profile_has_migraphx_graph_partition({}, graph), "malformed profile must not verify")
 
 
 def _selftest_timeout_and_crash() -> None:
@@ -618,6 +795,7 @@ def run_selftest() -> int:
     checks = (
         ("R53 dtype mapping", _selftest_dtype_mapping),
         ("R54 shape-lever gating", _selftest_shape_lever_gating),
+        ("R55 MIGraphX profiler attribution", _selftest_migraphx_profile_attribution),
         ("R52 timeout/crash isolation", _selftest_timeout_and_crash),
     )
     failures = 0
@@ -646,7 +824,31 @@ def main() -> int:
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--seq", type=int, default=64)
     ap.add_argument("--hidden", type=int, default=64)
+    ap.add_argument("--symbolic-dim", action="append", default=[], metavar="NAME=SIZE",
+                    help="feed value for an ONNX symbolic dimension (repeatable)")
     args = ap.parse_args()
+
+    if not (np.isfinite(args.timeout) and args.timeout > 0):
+        ap.error("--timeout must be finite and greater than zero")
+    if any(d <= 0 for d in (args.batch, args.seq, args.hidden)):
+        ap.error("--batch, --seq, and --hidden must be positive integers")
+    symbolic_dims = {}
+    for item in args.symbolic_dim:
+        name, sep, raw = item.partition("=")
+        if not sep or not name or not raw:
+            ap.error(f"invalid --symbolic-dim {item!r}; expected NAME=SIZE")
+        try:
+            size = int(raw)
+        except ValueError:
+            ap.error(f"invalid symbolic dimension size in {item!r}")
+        if size < 0 or size > 4096:
+            ap.error("symbolic dimension sizes must be between 0 and 4096")
+        symbolic_dims[name] = size
+
+    if args.model is not None:
+        args.model = os.path.abspath(os.path.expanduser(args.model))
+        if not os.path.isfile(args.model):
+            ap.error(f"model file does not exist: {args.model}")
 
     print("=" * 72)
     print("Environment")
@@ -711,7 +913,8 @@ def main() -> int:
             # A hang or a native crash stops only the child; the loop continues,
             # which is the whole point of the split — the levers after the
             # documented L1 hang used to be unreachable.
-            result = run_lever_isolated(lever, lever_model, args.timeout, work_dir, dims)
+            # Feed generation uses the supplied per-axis symbolic assignments.
+            result = run_lever_isolated(lever, lever_model, args.timeout, work_dir, dims, symbolic_dims)
             print(f"    -> {result.status}: {result.detail}")
             results.append((lever.id, lever.desc, result.status, result.build_s, result.run_s))
 
@@ -722,17 +925,20 @@ def main() -> int:
     for lid, desc, status, build_s, run_s in results:
         print(f"{lid:<5} {status:<9} {build_s:<9.1f} {run_s:<9.1f} {desc}")
 
-    passes = [r for r in results if r[2] == "PASS"]
-    if passes:
-        print("\nWORKING CONFIGURATIONS: " + ", ".join(r[0] for r in passes))
+    if any(r[0] == "L0" and r[2] == "PASS" for r in results):
+        print("\nCPU CONTROL PASSED (L0); this does not verify MIGraphX.")
+    gpu_passes = [r for r in results if r[0] != "L0" and r[2] == "PASS"]
+    if gpu_passes:
+        print("\nVERIFIED MIGRAPHX CONFIGURATIONS: " + ", ".join(r[0] for r in gpu_passes))
         print("Recommended: pick the fastest PASSING lever that keeps MIGraphX, "
               "then harden it (env var in ~/.mlstack_env, provider options in code).")
     else:
-        print("\nNO LEVER PASSED. Read the per-lever status, they are different failures:")
+        print("\nNO MIGRAPHX LEVER VERIFIED. Read the per-lever status:")
         print("  TIMEOUT/CRASH -> MIGraphX compile path (the defect this probe hunts)")
         print("  ERROR         -> ORT/session/feed failure")
         print("  UNSUPPORTED   -> this probe cannot build the comparison (input type, or a")
         print("                   shape experiment on a fixed-shape --model); NOT a compile failure")
+        print("  UNVERIFIED    -> inference returned, but profiler did not prove this graph ran on MIGraphX")
         print("Next step if the compile path is implicated: MIGraphX library-level fix")
         print("(upgrade/patch MIGraphX 2.15.0, or use CPU-only in the interim).")
     return 0

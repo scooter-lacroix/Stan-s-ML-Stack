@@ -305,6 +305,126 @@ pub fn read_unique_id(pci_slot: &str) -> Option<String> {
 // AMD GPU detection from sysfs — PCI class filter, VRAM, gfx arch resolution
 // ===========================================================================
 
+/// Full PCI domain:bus:device.function identity (for example `0000:0a:00.0`).
+/// Unlike DRM `cardN` indices, this remains meaningful across enumeration order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PciBdf {
+    pub domain: u16,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
+impl PciBdf {
+    pub fn parse(value: &str) -> Option<Self> {
+        let (domain, rest) = value.trim().split_once(':')?;
+        let (bus, rest) = rest.split_once(':')?;
+        let (device, function) = rest.split_once('.')?;
+        if domain.len() != 4 || bus.len() != 2 || device.len() != 2 || function.len() != 1 {
+            return None;
+        }
+        Some(Self {
+            domain: u16::from_str_radix(domain, 16).ok()?,
+            bus: u8::from_str_radix(bus, 16).ok()?,
+            device: u8::from_str_radix(device, 16).ok()?,
+            function: u8::from_str_radix(function, 16).ok()?,
+        })
+    }
+}
+
+/// A device identity as established by the ROCr GPU-agent inventory. The
+/// ordinal is the ROCr GPU-agent ordinal (including APUs), never a DRM index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuIdentity {
+    pub rocr_ordinal: Option<u32>,
+    pub uuid: Option<String>,
+    pub pci_bdf: Option<PciBdf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuSelection {
+    Unspecified,
+    ExplicitEmpty,
+    Selected(Vec<GpuIdentity>),
+    Invalid(String),
+}
+
+/// Resolve a ROCR mask only against verified identity records. In particular,
+/// this never maps an ordinal to an index in a sysfs/DRM-sorted vector.
+pub fn resolve_rocr_selection(mask: Option<&str>, inventory: &[GpuIdentity]) -> GpuSelection {
+    let Some(mask) = mask else { return GpuSelection::Unspecified };
+    if mask.trim().is_empty() {
+        return GpuSelection::ExplicitEmpty;
+    }
+    let mut selected = Vec::new();
+    for raw in mask.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            return GpuSelection::Invalid("empty token in ROCR_VISIBLE_DEVICES".into());
+        }
+        let found = if let Some(uuid) = token.strip_prefix("GPU-") {
+            if uuid.is_empty() {
+                return GpuSelection::Invalid("malformed GPU UUID token".into());
+            }
+            inventory.iter().find(|gpu| gpu.uuid.as_deref() == Some(token))
+        } else if token.bytes().all(|b| b.is_ascii_digit()) {
+            match token.parse::<u32>() {
+                Ok(ordinal) => inventory.iter().find(|gpu| gpu.rocr_ordinal == Some(ordinal)),
+                Err(_) => return GpuSelection::Invalid(format!("invalid ROCr ordinal {token:?}")),
+            }
+        } else {
+            return GpuSelection::Invalid(format!("unsupported ROCR device token {token:?}"));
+        };
+        let Some(identity) = found else {
+            return GpuSelection::Invalid(format!("ROCr device token {token:?} is not in verified inventory"));
+        };
+        if selected.contains(identity) {
+            return GpuSelection::Invalid(format!("duplicate ROCR device token {token:?}"));
+        }
+        selected.push(identity.clone());
+    }
+    GpuSelection::Selected(selected)
+}
+
+/// Apply HIP/CUDA masks to an already filtered, ordered visible-device set.
+/// Numeric tokens are *relative positions* in `visible` (never ROCr ordinals);
+/// UUID masks are exact identities. A mixed namespace is rejected.
+pub fn resolve_relative_selection(
+    mask: Option<&str>,
+    visible: &[GpuIdentity],
+) -> GpuSelection {
+    let Some(mask) = mask else { return GpuSelection::Selected(visible.to_vec()) };
+    if mask.trim().is_empty() { return GpuSelection::ExplicitEmpty; }
+    let tokens: Vec<&str> = mask.split(',').map(str::trim).collect();
+    if tokens.iter().any(|token| token.is_empty()) {
+        return GpuSelection::Invalid("empty token in relative GPU mask".into());
+    }
+    let is_uuid = tokens.iter().all(|token| token.starts_with("GPU-") && token.len() > 4);
+    let is_position = tokens.iter().all(|token| token.bytes().all(|b| b.is_ascii_digit()));
+    if !is_uuid && !is_position {
+        return GpuSelection::Invalid("mixed or unsupported relative-mask token namespace".into());
+    }
+    let mut selected = Vec::new();
+    for token in tokens {
+        let found = if is_uuid {
+            visible.iter().find(|gpu| gpu.uuid.as_deref() == Some(token))
+        } else {
+            match token.parse::<usize>() {
+                Ok(index) => visible.get(index),
+                Err(_) => return GpuSelection::Invalid(format!("invalid relative device position {token:?}")),
+            }
+        };
+        let Some(identity) = found else {
+            return GpuSelection::Invalid(format!("relative device token {token:?} is not in the visible set"));
+        };
+        if selected.contains(identity) {
+            return GpuSelection::Invalid(format!("duplicate relative device token {token:?}"));
+        }
+        selected.push(identity.clone());
+    }
+    GpuSelection::Selected(selected)
+}
+
 /// AMD discrete GPU discovered via sysfs.
 ///
 /// All fields optional except `pci_slot` and `is_integrated`. Detectors
@@ -1190,6 +1310,67 @@ pub fn runtime_device_mask(dgpus: &[AmdGpu]) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rocr_selection_uses_verified_ordinals_not_inventory_position() {
+        let apu = GpuIdentity {
+            rocr_ordinal: Some(0),
+            uuid: Some("GPU-apu".into()),
+            pci_bdf: PciBdf::parse("0000:00:08.1"),
+        };
+        let card_a = GpuIdentity {
+            rocr_ordinal: Some(1),
+            uuid: Some("GPU-a".into()),
+            pci_bdf: PciBdf::parse("0000:0b:00.0"),
+        };
+        let card_b = GpuIdentity {
+            rocr_ordinal: Some(2),
+            uuid: Some("GPU-b".into()),
+            pci_bdf: PciBdf::parse("0000:03:00.0"),
+        };
+        // DRM/sysfs ordering is deliberately different from ROCr, and the APU
+        // is first in the ROCr agent sequence. Mask 1,2 must still select both
+        // discrete cards without ever treating vec index as ordinal.
+        let reordered = vec![card_b.clone(), apu, card_a.clone()];
+        assert_eq!(
+            resolve_rocr_selection(Some("1,2"), &reordered),
+            GpuSelection::Selected(vec![card_a.clone(), card_b.clone()])
+        );
+        assert_eq!(
+            resolve_rocr_selection(Some("GPU-b"), &reordered),
+            GpuSelection::Selected(vec![card_b.clone()])
+        );
+        assert!(matches!(
+            resolve_rocr_selection(Some("9"), &reordered),
+            GpuSelection::Invalid(_)
+        ));
+        assert!(matches!(
+            resolve_rocr_selection(Some("GPU-unknown"), &reordered),
+            GpuSelection::Invalid(_)
+        ));
+        assert!(matches!(
+            resolve_rocr_selection(Some("1,,2"), &reordered),
+            GpuSelection::Invalid(_)
+        ));
+        assert_eq!(resolve_rocr_selection(Some(""), &reordered), GpuSelection::ExplicitEmpty);
+        assert_eq!(resolve_rocr_selection(None, &reordered), GpuSelection::Unspecified);
+        assert_eq!(
+            resolve_relative_selection(Some("1"), &[card_a.clone(), card_b.clone()]),
+            GpuSelection::Selected(vec![card_b.clone()])
+        );
+        assert!(matches!(
+            resolve_relative_selection(Some("1,GPU-b"), &[card_a.clone(), card_b.clone()]),
+            GpuSelection::Invalid(_)
+        ));
+        assert_eq!(resolve_relative_selection(Some(""), &reordered), GpuSelection::ExplicitEmpty);
+    }
+
+    #[test]
+    fn pci_bdf_parser_requires_full_canonical_address() {
+        assert_eq!(PciBdf::parse("0000:0a:00.0"), Some(PciBdf { domain: 0, bus: 10, device: 0, function: 0 }));
+        assert_eq!(PciBdf::parse("0a:00.0"), None);
+        assert_eq!(PciBdf::parse("0000:0a:00.0junk"), None);
+    }
 
     /// Discrete-card fixture: XTX-like, caller controls uuid + runtime ordinal.
     fn dgpu(slot: &str, uuid: Option<&str>, ordinal: Option<u32>, gfx: &str) -> AmdGpu {

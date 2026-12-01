@@ -200,7 +200,12 @@ impl VllmInstaller {
     /// - sets the standing dual-GPU guards (HSA_ENABLE_SDMA=0,
     ///   KMP_DUPLICATE_LIB_OK=TRUE).
     pub fn launcher_script(&self) -> String {
-        self.launcher_script_with_gpus(&crate::installer::detect_gpu_list())
+        let dgpus = crate::gpu::detect_amd_gpus()
+            .into_iter()
+            .filter(|gpu| !gpu.is_integrated)
+            .collect::<Vec<_>>();
+        let mask = crate::gpu::runtime_device_mask(&dgpus).unwrap_or_default();
+        self.launcher_script_with_gpus(&mask)
     }
 
     /// Pure variant taking explicit GPU devices — unit-testable without probing.
@@ -210,8 +215,11 @@ impl VllmInstaller {
             r#"#!/bin/sh
 # rusty-stack vLLM launcher — sanitized environment for mp-spawn safety.
 # See VllmInstaller::launcher_script docs; bypass with raw `vllm` at your own risk.
-KEEP_RCCL="${{MLSTACK_VLLM_KEEP_RCCL:-}}"
+KEEP_RCCL=""
 TP_REQUESTED=""
+TP_SEEN=""
+TP_VALUE=""
+CONFIG_SEEN=""
 # Walk the argument vector directly (NOT `printf '%s\n' "$@"`, which puts an
 # option and its value on SEPARATE lines so `--tensor-parallel-size 2` never
 # matched the old one-line regex). Separate and `=` forms both count, and the
@@ -226,38 +234,73 @@ TP_REQUESTED=""
 tp_from_args() {{
     for arg in "$@"; do
         case "$arg" in
-            --tensor-parallel-size|--tp) _tp_expect=1 ;;
-            --tensor-parallel-size=*|--tp=*) TP_VALUE="${{arg#*=}}" ;;
+            --tensor-parallel-size|--tp|-tp) TP_SEEN=1; _tp_expect=1 ;;
+            --tensor-parallel-size=*|--tp=*|-tp=*) TP_SEEN=1; TP_VALUE="${{arg#*=}}" ;;
+            --config) CONFIG_SEEN=1 ;;
+            --config=*) CONFIG_SEEN=1 ;;
             *) if [ "${{_tp_expect:-}}" = 1 ]; then TP_VALUE="$arg"; _tp_expect=0; fi ;;
         esac
     done
 }}
 tp_from_args "$@"
 case "$TP_VALUE" in
-    ''|*[!0-9]*) ;;
+    ''|*[!0-9]*) [ -z "$TP_SEEN" ] || KEEP_RCCL=1 ;;
     *) if [ "$TP_VALUE" -gt 1 ]; then TP_REQUESTED="$TP_VALUE"; fi ;;
 esac
-if [ -n "$TP_REQUESTED" ] && [ -z "$KEEP_RCCL" ]; then
+if [ -n "$CONFIG_SEEN" ]; then
+    # TP can be specified inside a vLLM config file. Parsing YAML with shell
+    # would be unsound, so retain the RCCL overlay whenever config obscures it.
     KEEP_RCCL=1
-    echo "[vllm-serve] TP>1 requested: keeping stack RCCL overlay (stock librccl broken)"
+    echo "[vllm-serve] config supplied: conservatively keeping stack RCCL overlay"
+fi
+# The only supported RCCL activation source is the managed active overlay,
+# verified against its manifest. Never trust shell-provided overlay paths or
+# stale receipts. An explicit TP=1 always disables the overlay.
+if [ "${{TP_VALUE:-}}" = 1 ]; then KEEP_RCCL=""; fi
+if [ -n "$TP_REQUESTED" ]; then
+    KEEP_RCCL=1
+    echo "[vllm-serve] TP>1 requested: activating verified managed RCCL overlay"
+fi
+if [ -n "$KEEP_RCCL" ]; then
+    RCCL_ROOT="$HOME/.mlstack/components/rccl/active"
+    RCCL_LIB="$RCCL_ROOT/lib/librccl.so.1.0"
+    RCCL_PY="$RCCL_ROOT/python"
+    RCCL_SHA="$(sed -n 's/^sha256=//p' "$RCCL_ROOT/manifest" 2>/dev/null | head -n 1)"
+    RCCL_ACTUAL="$(sha256sum "$RCCL_LIB" 2>/dev/null | awk '{{print $1}}')"
+    if [ -z "$RCCL_SHA" ] || [ "$RCCL_SHA" != "$RCCL_ACTUAL" ] || [ ! -f "$RCCL_PY/sitecustomize.py" ]; then
+        echo "[vllm-serve] managed RCCL overlay is absent or invalid; refusing TP>1 launch" >&2
+        exit 125
+    fi
+else
+    unset MLSTACK_RCCL_OVERLAY_LIB MLSTACK_RCCL_OVERLAY_SHA256 MLSTACK_RCCL_OVERLAY_DIR MLSTACK_RCCL_OVERLAY_PRELOAD MLSTACK_RCCL_OVERLAY_WRAPPER
 fi
 
 NEWPP=""
-OLDIFS="$IFS"; IFS=':'
-for d in $PYTHONPATH; do
-    [ -z "$d" ] && continue
+# Split only on ':'; disable pathname expansion so an operator path such as
+# '/opt/plugins/*' stays a literal PYTHONPATH segment. The explicit loop also
+# preserves empty segments (which mean cwd to Python).
+set -f
+_pp_rest=${{PYTHONPATH-}}
+_pp_more=1
+while [ "$_pp_more" = 1 ]; do
+    case "$_pp_rest" in
+        *:*) d=${{_pp_rest%%:*}}; _pp_rest=${{_pp_rest#*:}} ;;
+        *) d=$_pp_rest; _pp_more=0 ;;
+    esac
     case "$d" in
         "$HOME/onnxruntime_build/onnxruntime/build/Linux/Release") continue ;;
-        "$HOME/.mlstack/components/rccl/active/python")
-            [ -n "$KEEP_RCCL" ] || continue ;;
+        "$HOME/.mlstack/components/rccl/active/python") continue ;;
         *) ;;
     esac
-    if [ -z "$NEWPP" ]; then NEWPP="$d"; else NEWPP="$NEWPP:$d"; fi
+    if [ -z "${{_pp_first+x}}" ]; then NEWPP="$d"; _pp_first=1; else NEWPP="$NEWPP:$d"; fi
 done
-IFS="$OLDIFS"
+set +f
 
-if [ -z "$KEEP_RCCL" ]; then
-    unset MLSTACK_RCCL_OVERLAY_DIR MLSTACK_RCCL_OVERLAY_PRELOAD MLSTACK_RCCL_OVERLAY_WRAPPER
+if [ -n "$KEEP_RCCL" ]; then
+    NEWPP="$RCCL_PY${{NEWPP:+:$NEWPP}}"
+    export MLSTACK_RCCL_OVERLAY_LIB="$RCCL_LIB"
+    export MLSTACK_RCCL_OVERLAY_SHA256="$RCCL_SHA"
+    export RCCL_P2P_DISABLE=1 NCCL_P2P_DISABLE=1
 fi
 
 # GPU visibility: HIP is canonical on ROCm; CUDA_* triggers deprecation and
@@ -271,14 +314,28 @@ fi
 # has filtered and renumbered. Dropping ROCr while keeping an inherited HIP mask
 # re-points HIP slot 0 at the physical iGPU, i.e. the exact device the installer
 # excludes, so a relative HIP position is never left without its ROCr base.
-if [ -n "${{HIP_VISIBLE_DEVICES:-}}" ]; then
-    echo "[vllm-serve] honoring operator mask HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES"
-    # Keep ROCr only if it is actually there; a HIP-only operator pin is an
-    # absolute selection and needs no ROCr base.
-    if [ -z "${{ROCR_VISIBLE_DEVICES:-}}" ]; then
-        unset ROCR_VISIBLE_DEVICES
+_mask_present=0
+_mask_nonempty=0
+for _name in HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES; do
+    eval "_is_set=\${{$_name+x}}; _value=\${{$_name-}}"
+    if [ "$_is_set" = x ]; then
+        _mask_present=1
+        [ -n "$_value" ] && _mask_nonempty=1
     fi
-elif [ -n "${{ROCR_VISIBLE_DEVICES:-}}" ]; then
+done
+if [ "$_mask_present" = 1 ] && [ "$_mask_nonempty" = 0 ]; then
+    echo "[vllm-serve] all explicit GPU visibility masks are empty; refusing unfiltered GPU selection" >&2
+    exit 125
+elif [ "${{HIP_VISIBLE_DEVICES+x}}" = x ] && [ -n "$HIP_VISIBLE_DEVICES" ]; then
+    echo "[vllm-serve] honoring operator mask HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES"
+    # A nonempty HIP mask is the highest-priority ROCm runtime filter.
+elif [ "${{CUDA_VISIBLE_DEVICES+x}}" = x ] && [ -n "$CUDA_VISIBLE_DEVICES" ]; then
+    # CLR gives a nonempty HIP mask precedence over CUDA_VISIBLE_DEVICES. Keep
+    # HIP unset when CUDA is the operator's active mask, including when ROCR is
+    # also set: synthesizing HIP from ROCR would override and widen CUDA.
+    # Preserve ROCR too so its physical-device restriction remains in force.
+    unset HIP_VISIBLE_DEVICES
+elif [ "${{ROCR_VISIBLE_DEVICES+x}}" = x ]; then
     # ROCr-ONLY operator mask. This branch used to be unreachable: with HIP unset
     # the launcher overwrote the export with the install-time list and unset
     # ROCr, so on a shared multi-GPU host a launcher generated with both cards
@@ -289,18 +346,50 @@ elif [ -n "${{ROCR_VISIBLE_DEVICES:-}}" ]; then
     # a single selected ordinal is slot 0 to every later layer (the
     # DeviceMask::hip_value rule). A GPU-<uuid> token is a device identity, not
     # a position, and stays verbatim.
-    _sel="${{ROCR_VISIBLE_DEVICES%%,*}}"
-    _sel=$(printf '%s' "$_sel" | tr -d ' ')
-    case "$_sel" in
-        GPU-*) export HIP_VISIBLE_DEVICES="$_sel" ;;
-        *) export HIP_VISIBLE_DEVICES="0" ;;
-    esac
+    _sel=${{ROCR_VISIBLE_DEVICES}}
+    if [ -z "$_sel" ]; then
+        export HIP_VISIBLE_DEVICES=""
+    else
+        case "$_sel" in
+            GPU-*) export HIP_VISIBLE_DEVICES="$_sel" ;;
+            *GPU-*)
+                # Mixed UUID/ordinal masks are not safely translatable to HIP's
+                # position namespace. Preserve ROCR and don't add a second
+                # filter that could silently drop or redirect a selected card.
+                unset HIP_VISIBLE_DEVICES ;;
+            *)
+                _count=1
+                _tail=$_sel
+                while :; do
+                    case "$_tail" in *,*) _count=$((_count + 1)); _tail=${{_tail#*,}} ;; *) break ;; esac
+                done
+                _positions=""
+                _i=0
+                while [ "$_i" -lt "$_count" ]; do
+                    [ -z "$_positions" ] && _positions=$_i || _positions="$_positions,$_i"
+                    _i=$((_i + 1))
+                done
+                export HIP_VISIBLE_DEVICES="$_positions" ;;
+        esac
+    fi
     echo "[vllm-serve] deriving HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES from ROCR_VISIBLE_DEVICES=$ROCR_VISIBLE_DEVICES"
+elif [ "${{CUDA_VISIBLE_DEVICES+x}}" = x ]; then
+    # Preserve CUDA-only mask state. Do not widen it to the install-time ROCm
+    # defaults and do not invent a physical ROCr mask from CUDA ordinals.
+    unset HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES
 else
-    export HIP_VISIBLE_DEVICES="{gpus}"
-    unset ROCR_VISIBLE_DEVICES
+    if [ -z "{gpus}" ]; then
+        echo "[vllm-serve] no verified discrete GPU mask; refusing guessed GPU ordinal" >&2
+        exit 125
+    fi
+    export ROCR_VISIBLE_DEVICES="{gpus}"
+    _count=1; _tail="{gpus}"
+    while :; do case "$_tail" in *,*) _count=$((_count + 1)); _tail=${{_tail#*,}} ;; *) break ;; esac; done
+    _positions=""; _i=0
+    while [ "$_i" -lt "$_count" ]; do [ -z "$_positions" ] && _positions=$_i || _positions="$_positions,$_i"; _i=$((_i + 1)); done
+    export HIP_VISIBLE_DEVICES="$_positions"
 fi
-unset CUDA_VISIBLE_DEVICES PYTORCH_ROCM_DEVICE
+unset PYTORCH_ROCM_DEVICE
 export HSA_ENABLE_SDMA=0
 export KMP_DUPLICATE_LIB_OK=TRUE
 export PYTHONPATH="$NEWPP"
@@ -585,44 +674,95 @@ exec {python} -m vllm.entrypoints.cli.main serve "$@"
     /// This is intentionally read-only. It catches stale or missing packages
     /// after Rusty's `--no-deps` installs without allowing pip to mutate torch,
     /// ROCm, CUDA/NVIDIA libraries, or any other stack component.
-    /// Closure-scoped dependency integrity gate.
+    /// Active dependency-graph integrity gate.
     ///
     /// The shared managed environment legitimately carries cross-component
     /// conflicts from OTHER stacks (mcp-agent-mail, gradio-custom,
     /// pymupdf...). Raw `pip check` exits 1 on all of them and false-fails
     /// this install. This gate classifies: conflicts touching vLLM's own
-    /// two-level importlib-metadata closure are FATAL; everything else is
+    /// active importlib-metadata dependency graph are FATAL; everything else is
     /// logged as `[integrity][env-noise]` stderr warnings and ignored.
     pub fn build_integrity_check_command(&self) -> ShellCommand {
         let script = r#"import re, subprocess, sys
-from importlib.metadata import distribution
+from importlib.metadata import distribution, PackageNotFoundError
+try:
+    from packaging.requirements import Requirement
+    from packaging.markers import default_environment
+    from packaging.version import Version
+except Exception as exc:
+    print("[integrity] packaging metadata parser unavailable: " + str(exc), file=sys.stderr)
+    sys.exit(1)
 
 def norm(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
-def closure(root, depth=2):
-    seen, frontier = set(), [root]
-    for _ in range(depth):
-        nxt = []
-        for name in frontier:
-            key = norm(name)
-            if key in seen:
-                continue
+def closure(root):
+    # Walk the complete active runtime dependency graph. A depth cap silently
+    # misses deep vLLM transitives, while regex parsing misreads extras and
+    # environment markers. Missing distributions or malformed metadata make
+    # the scope unknowable, so fail closed rather than silently shrinking it.
+    base_env = default_environment()
+    seen, requested, todo = set(), {norm(root): {""}}, [(norm(root), "")]
+    while todo:
+        key, requested_extra = todo.pop()
+        try:
+            dist = distribution(key)
+        except PackageNotFoundError as exc:
+            raise RuntimeError("required distribution metadata missing for " + key) from exc
+        except Exception as exc:
+            raise RuntimeError("could not read distribution metadata for " + key + ": " + str(exc)) from exc
+        seen.add(key)
+        for raw in (dist.requires or []):
             try:
-                dist = distribution(key)
-            except Exception:
-                continue
-            seen.add(key)
-            for req in (dist.requires or []):
-                base = re.split(r"[;\[<>=!~\s]", req)[0].strip()
-                if base:
-                    k = norm(base)
-                    if k not in seen:
-                        nxt.append(k)
-        frontier = nxt
+                req = Requirement(raw)
+                contexts = requested.get(key, {""})
+                active = False
+                for extra in contexts:
+                    env = dict(base_env, extra=extra)
+                    if req.marker is None or req.marker.evaluate(env):
+                        active = True
+                        break
+                if not active:
+                    continue
+                dep = norm(req.name)
+                if req.url is not None:
+                    # PEP 508 direct references identify an artifact, not a
+                    # version range. Do not claim integrity unless provenance
+                    # can be established; this gate deliberately fails closed.
+                    raise RuntimeError("cannot validate active direct-reference requirement " + repr(raw) + " from " + key)
+                try:
+                    dep_dist = distribution(dep)
+                except PackageNotFoundError as exc:
+                    raise RuntimeError("required distribution metadata missing for " + dep + " (required by " + key + ")") from exc
+                except Exception as exc:
+                    raise RuntimeError("could not read distribution metadata for " + dep + " (required by " + key + "): " + str(exc)) from exc
+                try:
+                    installed_version = Version(dep_dist.version)
+                    if req.specifier and not req.specifier.contains(installed_version):
+                        raise RuntimeError(key + " requires " + str(req) + ", but installed " + dep + " is " + str(installed_version))
+                except RuntimeError:
+                    raise
+                except Exception as exc:
+                    raise RuntimeError("invalid version metadata for " + dep + " required by " + key + ": " + repr(dep_dist.version) + ": " + str(exc)) from exc
+            except Exception as exc:
+                if isinstance(exc, RuntimeError):
+                    raise
+                raise RuntimeError("malformed requirement metadata in " + key + ": " + repr(raw) + ": " + str(exc)) from exc
+            seen.add(dep)
+            extras = set(req.extras) or {""}
+            known = requested.setdefault(dep, set())
+            added = extras - known
+            if added:
+                known.update(added)
+                for extra in added:
+                    todo.append((dep, extra))
     return seen
 
-mine = closure("vllm")
+try:
+    mine = closure("vllm")
+except Exception as exc:
+    print("[integrity] could not establish complete vLLM dependency closure: " + str(exc), file=sys.stderr)
+    sys.exit(1)
 proc = subprocess.run([sys.executable, "-m", "pip", "check"],
                       capture_output=True, text=True)
 
@@ -642,6 +782,8 @@ if not (proc.stdout or "").strip():
 relevant, noise = [], []
 for line in (proc.stdout or "").splitlines():
     if not line.strip():
+        continue
+    if line.strip().lower() == "no broken requirements found.":
         continue
     who_m = re.match(r"^([A-Za-z0-9_.\-]+)", line)
     who = norm(who_m.group(1)) if who_m else ""
@@ -1133,7 +1275,7 @@ mod tests {
         /// exercises the shipped text instead of a copy that can drift.
         fn visibility_block(script: &str) -> String {
             let start = script
-                .find("if [ -n \"${HIP_VISIBLE_DEVICES:-}\" ]")
+                .find("if [ \"${HIP_VISIBLE_DEVICES+x}\" = x ]")
                 .expect("the launcher must contain the visibility branch");
             let tail = &script[start..];
             let end = tail
@@ -1151,7 +1293,7 @@ mod tests {
             let body = format!(
                 "HIP_VISIBLE_DEVICES='{hip}'\nexport HIP_VISIBLE_DEVICES\n\
                  ROCR_VISIBLE_DEVICES='{rocr}'\nexport ROCR_VISIBLE_DEVICES\n\
-                 unset HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES\n\
+                 unset HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES\n\
                  {setup}\n{{ {block} }} >/dev/null 2>&1\n\
                  printf '%s/%s' \"${{HIP_VISIBLE_DEVICES-}}\" \"${{ROCR_VISIBLE_DEVICES-}}\"",
                 hip = hip.unwrap_or(""),
@@ -1203,6 +1345,11 @@ mod tests {
                 "a ROCr-only pin must keep ROCr and derive HIP slot 0, not fall \
                  back to the install-time GPU list"
             );
+            assert_eq!(
+                run_visibility_block(&script, None, Some("1,2")),
+                "0,1/1,2",
+                "ROCr multi-device masks must retain every selected device"
+            );
 
             // A GPU uuid is an identity, not a position: it passes verbatim.
             assert_eq!(
@@ -1224,13 +1371,168 @@ mod tests {
                 "a HIP-only pin needs no ROCr base"
             );
 
-            // No operator mask at all: the install-time list is the default.
+            // No operator mask: the verified physical ROCr selection anchors
+            // HIP's derived post-filter positions.
             assert_eq!(
                 run_visibility_block(&script, None, None),
-                "0,1/",
-                "with no operator mask the install-time GPU list applies and \
-                 ROCr must be cleared"
+                "0,1/0,1",
+                "with no operator mask the canonical ROCr mask and derived HIP positions apply"
             );
+            let apu_first =
+                VllmInstaller::new(VllmConfig::default()).launcher_script_with_gpus("1,2");
+            assert_eq!(
+                run_visibility_block(&apu_first, None, None),
+                "0,1/1,2",
+                "noncompacted ROCr ordinals must not be rewritten as compact GPU positions"
+            );
+        }
+
+        #[test]
+        fn generated_launcher_preserves_multi_masks_cuda_empty_argv_and_literal_paths() {
+            let dir =
+                std::env::temp_dir().join(format!("vllm-launcher-e2e-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let fake_python = dir.join("fake-python");
+            std::fs::write(&fake_python, r##"#!/bin/sh
+printf 'HIP=%s|ROCR=%s|CUDA=%s|PYTHONPATH=%s|RCCL_LIB=%s|RCCL_SHA=%s|ARGC=%s\n' "${HIP_VISIBLE_DEVICES-__UNSET__}" "${ROCR_VISIBLE_DEVICES-__UNSET__}" "${CUDA_VISIBLE_DEVICES-__UNSET__}" "${PYTHONPATH-}" "${MLSTACK_RCCL_OVERLAY_LIB-__UNSET__}" "${MLSTACK_RCCL_OVERLAY_SHA256-__UNSET__}" "$#" > "$REC"
+printf '<%s>\n' "$@" >> "$REC"
+"##).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&fake_python, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let script = VllmInstaller::new(VllmConfig {
+                python_bin: fake_python.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .launcher_script_with_gpus("0,1,2");
+            let launcher = dir.join("launch.sh");
+            std::fs::write(&launcher, script).unwrap();
+            let record = dir.join("record");
+            let home = dir.join("home");
+            let active = home.join(".mlstack/components/rccl/active");
+            std::fs::create_dir_all(active.join("lib")).unwrap();
+            std::fs::create_dir_all(active.join("python")).unwrap();
+            std::fs::write(
+                active.join("python/sitecustomize.py"),
+                "# trusted fixture\n",
+            )
+            .unwrap();
+            let library = active.join("lib/librccl.so.1.0");
+            std::fs::write(&library, b"fake rccl overlay").unwrap();
+            let digest = std::process::Command::new("sha256sum")
+                .arg(&library)
+                .output()
+                .unwrap();
+            let sha = String::from_utf8_lossy(&digest.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string();
+            std::fs::write(active.join("manifest"), format!("sha256={sha}\n")).unwrap();
+            let run = |rocr: Option<&str>, hip: Option<&str>, cuda: Option<&str>| {
+                let mut cmd = std::process::Command::new("sh");
+                cmd.arg(&launcher)
+                    .args(["--tensor-parallel-size", "2", "model", "--x", "a b"])
+                    .env_clear()
+                    .env("HOME", &home)
+                    .env("REC", &record)
+                    .env("PYTHONPATH", "/opt/plugins/*::/keep");
+                if let Some(v) = rocr {
+                    cmd.env("ROCR_VISIBLE_DEVICES", v);
+                }
+                if let Some(v) = hip {
+                    cmd.env("HIP_VISIBLE_DEVICES", v);
+                }
+                if let Some(v) = cuda {
+                    cmd.env("CUDA_VISIBLE_DEVICES", v);
+                }
+                let out = cmd.output().expect("run generated wrapper");
+                if out.status.success() {
+                    std::fs::read_to_string(&record).unwrap()
+                } else {
+                    format!(
+                        "__EXIT_{}__:{}",
+                        out.status.code().unwrap_or(-1),
+                        String::from_utf8_lossy(&out.stderr)
+                    )
+                }
+            };
+            let multi = run(Some("1,2"), None, None);
+            assert!(multi.contains("HIP=0,1|ROCR=1,2|CUDA=__UNSET__"), "{multi}");
+            assert!(
+                multi.contains(&format!(
+                    "PYTHONPATH={}:{}",
+                    active.join("python").display(),
+                    "/opt/plugins/*::/keep"
+                )),
+                "trusted overlay plus literal operator PYTHONPATH should be preserved: {multi}"
+            );
+            assert!(
+                multi.contains("<--tensor-parallel-size>\n<2>\n<model>\n<--x>\n<a b>"),
+                "argv was not preserved byte-for-byte: {multi}"
+            );
+            let clean = run(None, None, None);
+            assert!(
+                clean.contains("HIP=0,1,2|ROCR=0,1,2"),
+                "clean shell must receive the verified fallback selection: {clean}"
+            );
+            let uuid = run(Some("GPU-a,GPU-b"), None, None);
+            assert!(uuid.contains("HIP=GPU-a,GPU-b|ROCR=GPU-a,GPU-b"), "{uuid}");
+            let narrow = run(Some("1,2"), Some("1"), None);
+            assert!(narrow.contains("HIP=1|ROCR=1,2"), "{narrow}");
+            let empty = run(None, Some(""), None);
+            assert!(
+                empty.starts_with("__EXIT_125__:")
+                    && empty.contains("all explicit GPU visibility masks are empty"),
+                "an effectively empty explicit HIP selection must refuse: {empty}"
+            );
+            let cuda = run(None, None, Some("2"));
+            assert!(
+                cuda.contains("HIP=__UNSET__|ROCR=__UNSET__|CUDA=2"),
+                "CUDA-only selection must not widen: {cuda}"
+            );
+            let cuda_with_rocr = run(Some("0,1"), None, Some("1"));
+            assert!(
+                cuda_with_rocr.contains("HIP=__UNSET__|ROCR=0,1|CUDA=1"),
+                "do not synthesize HIP over an explicit CUDA mask: {cuda_with_rocr}"
+            );
+            let truly_empty = run(Some(""), None, Some(""));
+            assert!(
+                truly_empty.starts_with("__EXIT_125__:") && truly_empty.contains("all explicit GPU visibility masks are empty"),
+                "an effectively empty explicit selection must refuse before invoking Python: {truly_empty}"
+            );
+
+            let mut tp1 = std::process::Command::new("sh");
+            tp1.arg(&launcher)
+                .args(["--tensor-parallel-size", "1", "model"])
+                .env_clear()
+                .env("HOME", &home)
+                .env("REC", &record)
+                .env(
+                    "PYTHONPATH",
+                    format!("{}:/keep", active.join("python").display()),
+                )
+                .env("MLSTACK_RCCL_OVERLAY_LIB", "/hostile/inherited/librccl.so")
+                .env("MLSTACK_RCCL_OVERLAY_SHA256", "wrong");
+            let out = tp1.output().unwrap();
+            assert!(
+                out.status.success(),
+                "TP=1 must launch without any overlay dependency: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let rec = std::fs::read_to_string(&record).unwrap();
+            assert!(
+                rec.contains("PYTHONPATH=/keep"),
+                "TP=1 must detach the active shim from PYTHONPATH: {rec}"
+            );
+            assert!(
+                rec.contains("RCCL_LIB=__UNSET__|RCCL_SHA=__UNSET__"),
+                "TP=1 must not inherit RCCL activation variables: {rec}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
@@ -1240,13 +1542,14 @@ mod tests {
                 ..Default::default()
             });
             let script = inst.launcher_script_with_gpus("0,1");
-            assert!(script.contains("unset CUDA_VISIBLE_DEVICES PYTORCH_ROCM_DEVICE"));
+            assert!(script.contains("unset PYTORCH_ROCM_DEVICE"));
+            assert!(script.contains("CUDA_VISIBLE_DEVICES+x"));
             assert!(script.contains("HIP_VISIBLE_DEVICES="));
             assert!(script.contains("HSA_ENABLE_SDMA=0"));
             assert!(script.contains("KMP_DUPLICATE_LIB_OK=TRUE"));
             assert!(script.contains("onnxruntime_build"));
             assert!(script.contains("rccl/active/python"));
-            assert!(script.contains("MLSTACK_VLLM_KEEP_RCCL"));
+            assert!(script.contains("MLSTACK_RCCL_OVERLAY_SHA256"));
             assert!(
                 script.contains("exec \"/managed/python\"")
                     || script.contains("exec /managed/python")
@@ -1296,6 +1599,8 @@ mod tests {
                 vec!["model", "--tensor-parallel-size=2"],
                 vec!["model", "--tp", "2"],
                 vec!["model", "--tp=2"],
+                vec!["model", "-tp", "2"],
+                vec!["model", "-tp=2"],
                 vec!["model", "--tensor-parallel-size", "10"],
             ] {
                 assert!(tp_kept(&args), "TP>1 not detected for {args:?}");
@@ -1338,12 +1643,52 @@ mod tests {
 
     /// Run the integrity gate's embedded classifier exactly as the installer
     /// will, against a stub `pip` on PYTHONPATH.
-    fn run_integrity_gate(stub_pip_main: &str) -> std::process::Output {
+    fn run_integrity_gate(
+        stub_pip_main: &str,
+        extra_metadata: &[(&str, &str, &str, &str)],
+    ) -> std::process::Output {
         let installer = VllmInstaller::with_defaults();
         let cmd = installer.build_integrity_check_command();
         let dir = std::env::temp_dir().join(format!("rusty-vllm-integrity-{}", std::process::id()));
         let stub = dir.join("fake-pip");
         std::fs::create_dir_all(stub.join("pip")).expect("stub dir");
+        for (dist, name, version, requirements) in [
+            (
+                "vllm-0.0.dist-info",
+                "vllm",
+                "0.0",
+                "Requires-Dist: layer-one[serve]; python_version >= '3'\nRequires-Dist: windows-leaf; sys_platform == 'win32'\n",
+            ),
+            (
+                "layer_one-1.0.dist-info",
+                "layer-one",
+                "1.0",
+                "Requires-Dist: layer-two; extra == 'serve'\nRequires-Dist: inactive-leaf; extra == 'unused'\n",
+            ),
+            (
+                "layer_two-1.0.dist-info",
+                "layer-two",
+                "1.0",
+                "Requires-Dist: deep-leaf\n",
+            ),
+            ("deep_leaf-1.0.dist-info", "deep-leaf", "1.0", ""),
+            ("windows_leaf-1.0.dist-info", "windows-leaf", "1.0", ""),
+            ("inactive_leaf-1.0.dist-info", "inactive-leaf", "1.0", ""),
+        ]
+        .into_iter()
+        .chain(extra_metadata.iter().copied())
+        {
+            std::fs::create_dir_all(stub.join(dist)).expect("stub distribution metadata");
+            let mut requirements = requirements.to_string();
+            if !extra_metadata.is_empty() && name == "vllm" {
+                requirements.push_str("Requires-Dist: fictional-a[serve]\n");
+            }
+            std::fs::write(
+                stub.join(dist).join("METADATA"),
+                format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n{requirements}\n"),
+            )
+            .expect("write stub metadata");
+        }
         std::fs::write(stub.join("pip/__init__.py"), "").expect("stub init");
         std::fs::write(stub.join("pip/__main__.py"), stub_pip_main).expect("stub main");
         // The gate shells out to `<python> -m pip check`; the stub package on
@@ -1367,6 +1712,7 @@ mod tests {
 print('ModuleNotFoundError: No module named pip', file=sys.stderr)
 sys.exit(2)
 ",
+            &[],
         );
         assert!(
             !output.status.success(),
@@ -1383,5 +1729,80 @@ sys.exit(2)
             !stdout.contains("closure consistent"),
             "a failed checker must never report consistency; stdout was {stdout:?}"
         );
+    }
+
+    #[test]
+    fn integrity_gate_follows_deep_marker_aware_closure_and_ignores_inactive_marker() {
+        let output = run_integrity_gate(
+            "import sys\nprint('deep-leaf 1.0 has requirement missing-pkg<1, but you have missing-pkg 1.0')\nprint('inactive-leaf 1.0 has requirement missing-pkg<1, but you have missing-pkg 1.0')\nprint('windows-leaf 1.0 has requirement missing-pkg<1, but you have missing-pkg 1.0')\nsys.exit(1)\n",
+            &[],
+        );
+        assert!(
+            !output.status.success(),
+            "deep transitive holder must be fatal"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("deep-leaf 1.0"),
+            "deep closure holder should be fatal: {stderr}"
+        );
+        assert!(
+            stderr.contains("[integrity][env-noise] windows-leaf"),
+            "inactive platform marker must stay outside active closure: {stderr}"
+        );
+        assert!(
+            stderr.contains("[integrity][env-noise] inactive-leaf"),
+            "inactive extra marker must stay outside active closure: {stderr}"
+        );
+    }
+
+    #[test]
+    fn integrity_gate_checks_active_extra_requirement_versions() {
+        let no_broken = "print('No broken requirements found.')\n";
+
+        let conflict = run_integrity_gate(
+            no_broken,
+            &[
+                (
+                    "fictional_a-1.0.dist-info",
+                    "fictional-a",
+                    "1.0",
+                    "Requires-Dist: fictional-b>=2; extra == 'serve'\n",
+                ),
+                ("fictional_b-1.0.dist-info", "fictional-b", "1.0", ""),
+            ],
+        );
+        assert!(
+            !conflict.status.success(),
+            "active extra's version conflict must fail integrity check"
+        );
+        let stderr = String::from_utf8_lossy(&conflict.stderr);
+        assert!(
+            stderr.contains("fictional-a requires fictional-b>=2"),
+            "unexpected diagnostic: {stderr}"
+        );
+        assert!(
+            !stderr.contains("No broken requirements found"),
+            "pip success banner is not an environment conflict: {stderr}"
+        );
+
+        let valid = run_integrity_gate(
+            no_broken,
+            &[
+                (
+                    "fictional_a-1.0.dist-info",
+                    "fictional-a",
+                    "1.0",
+                    "Requires-Dist: fictional-b>=1; extra == 'serve'\n",
+                ),
+                ("fictional_b-2.0.dist-info", "fictional-b", "2.0", ""),
+            ],
+        );
+        assert!(
+            valid.status.success(),
+            "valid active extra should pass: {}",
+            String::from_utf8_lossy(&valid.stderr)
+        );
+        assert!(String::from_utf8_lossy(&valid.stdout).contains("closure consistent"));
     }
 }

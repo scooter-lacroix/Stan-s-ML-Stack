@@ -4,7 +4,47 @@ All notable changes to Stan's ML Stack will be documented in this file.
 
 ## [Unreleased]
 
-### 0.4.2 — PR #48 review hardening
+### 0.13.28 candidate
+
+Starting from `v0.4.1`, count 9 distinct feature increments to the minor component and 28 distinct fixes from patch zero. Review retries, tests and refactors are not separate increments. This draft does not attest to hardware or upstream verification.
+
+**Features:** Bonsai 2.5 RDNA3 quantized inference; Split-KV device placement; opt-in LoopCD for supported looped models; managed FreeToken serving; FreeToken SSD expert tier; FreeToken multi-GPU serving; managed ComfyUI/FastVideo integration; managed launchers on PATH; MIGraphX diagnostics and offline ONNX pre-optimization.
+
+<details>
+<summary>Fixes counted for the patch component</summary>
+
+- package the embedded MIGraphX patch.
+- gate Unix launcher permissions.
+- enforce FreeToken venv ownership.
+- preserve FreeToken cleanup receipts.
+- keep the old FreeToken install on failed replacement.
+- align FreeToken install and detection.
+- pin the llama source build.
+- check llama before publishing launchers.
+- honor literal and absolute llama prefixes.
+- preserve vLLM GPU masks.
+- activate and detach the correct RCCL overlay.
+- walk vLLM dependencies and extras.
+- resolve FastVideo architecture against runtime GPU identity.
+- verify FastVideo from a clean shell.
+- reject partial per-device benchmark success.
+- stop guessing benchmark GPU labels.
+- skip legacy ONNX smoke without authoring dependencies.
+- require evidence of MIGraphX execution.
+- bound probe termination.
+- reject truncated probe data.
+- correct model and input handling in the MIGraphX diagnostic.
+- parse ComfyUI requirements and markers.
+- install the requirements snapshot used for drift detection.
+- quote ComfyUI launcher and systemd paths and preserve masks.
+- atomically refresh the FastVideo node link.
+- render and re-source literal Bash/Fish settings.
+- refresh the RCCL receipt on re-source.
+- isolate optional cache-directory failure.
+
+</details>
+
+### PR #48 review hardening
 
 Security and correctness fixes from the PR #48 review rounds, each backed by a
 test proven non-vacuous by reverting the fix and watching that test fail.

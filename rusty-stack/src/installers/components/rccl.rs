@@ -79,47 +79,80 @@ impl RcclInstaller {
         rocm_channel: impl Into<String>,
         rocr_visible_devices: Option<String>,
     ) -> Self {
-        let gpus = crate::gpu::detect_discrete_amd_gpus();
-        let gpu_archs = gpus
+        Self::new_with_visibility(home, python_bin, rocm_path, rocm_version, rocm_channel, rocr_visible_devices, None, None)
+    }
+
+    pub fn new_with_visibility(
+        home: impl Into<PathBuf>,
+        python_bin: impl Into<PathBuf>,
+        rocm_path: impl Into<PathBuf>,
+        rocm_version: impl Into<String>,
+        rocm_channel: impl Into<String>,
+        rocr_visible_devices: Option<String>,
+        hip_visible_devices: Option<String>,
+        cuda_visible_devices: Option<String>,
+    ) -> Self {
+        let inventory = crate::gpu::detect_amd_gpus();
+        let gpus = inventory
             .iter()
-            .filter_map(|gpu| gpu.gfx_arch.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+            .filter(|gpu| !gpu.is_integrated)
+            .cloned()
+            .collect::<Vec<_>>();
         // Captured instead of discarded: a mask that cannot be built is an
         // actionable failure, and an empty token list alone cannot say why.
         let mut mask_error: Option<String> = None;
-        let explicit = rocr_visible_devices.as_deref().map(|value| {
-            // A malformed mask is NOT "no mask": probe tokens are never guessed,
-            // so the rejection travels to the caller rather than degrading into
-            // an empty list and a misleading "need two tokens".
-            parse_visibility_tokens(value).map_err(|reason| {
-                format!("ROCR_VISIBLE_DEVICES is not a valid device mask: {reason}")
-            })
-        });
-        let rocr_tokens = match explicit {
-            Some(Ok(tokens)) if !tokens.is_empty() => tokens,
-            Some(Ok(_)) => Vec::new(),
-            Some(Err(reason)) => {
-                mask_error = Some(reason);
-                Vec::new()
-            }
-            // Canonical mask (GPU-<uuid> tokens when available, runtime ordinals
-            // otherwise) — opaque pass-through strings here, so UUID tokens
-            // survive into the probe env verbatim. An Err (a card with neither
-            // identity) yields NO tokens but IS preserved, so the caller reports
-            // the real cause instead of guessing compacted ordinals.
-            None => match crate::gpu::runtime_device_mask(&gpus) {
-                Ok(mask) => mask
-                    .split(',')
-                    .filter(|t| !t.trim().is_empty())
-                    .map(str::to_string)
-                    .collect(),
-                Err(err) => {
-                    mask_error = Some(err.to_string());
-                    Vec::new()
+        let mut selected_gpus = match rocr_visible_devices.as_deref() {
+            Some(value) => {
+                let identities = inventory.iter().map(|gpu| crate::gpu::GpuIdentity {
+                    rocr_ordinal: gpu.runtime_gpu_ordinal,
+                    uuid: gpu.uuid.clone(),
+                    pci_bdf: None,
+                }).collect::<Vec<_>>();
+                match crate::gpu::resolve_rocr_selection(Some(value), &identities) {
+                    crate::gpu::GpuSelection::Selected(selected) => {
+                        let selected_gpus = selected.iter().filter_map(|identity| inventory.iter().find(|gpu| {
+                            identity.rocr_ordinal == gpu.runtime_gpu_ordinal && identity.uuid == gpu.uuid
+                        })).filter(|gpu| !gpu.is_integrated).cloned().collect::<Vec<_>>();
+                        if selected_gpus.is_empty() {
+                            mask_error = Some("explicit ROCR mask selects no verified discrete GPU".into());
+                            Vec::new()
+                        } else {
+                            selected_gpus
+                        }
+                    }
+                    crate::gpu::GpuSelection::ExplicitEmpty => {
+                        mask_error = Some("ROCR_VISIBLE_DEVICES is explicitly empty".into());
+                        Vec::new()
+                    }
+                    crate::gpu::GpuSelection::Invalid(reason) => {
+                        mask_error = Some(format!("ROCR_VISIBLE_DEVICES is not a verified device mask: {reason}"));
+                        Vec::new()
+                    }
+                    crate::gpu::GpuSelection::Unspecified => unreachable!("mask was Some"),
                 }
-            },
+            }
+            None => gpus,
+        };
+        for (layer, mask) in [("HIP_VISIBLE_DEVICES", hip_visible_devices.as_deref()), ("CUDA_VISIBLE_DEVICES", cuda_visible_devices.as_deref())] {
+            match crate::gpu::resolve_relative_selection(mask, &selected_gpus.iter().map(|gpu| crate::gpu::GpuIdentity {
+                rocr_ordinal: gpu.runtime_gpu_ordinal, uuid: gpu.uuid.clone(), pci_bdf: None,
+            }).collect::<Vec<_>>()) {
+                crate::gpu::GpuSelection::Selected(identities) => {
+                    selected_gpus = identities.iter().filter_map(|identity| selected_gpus.iter().find(|gpu|
+                        gpu.runtime_gpu_ordinal == identity.rocr_ordinal && gpu.uuid == identity.uuid
+                    ).cloned()).collect();
+                }
+                crate::gpu::GpuSelection::ExplicitEmpty => { mask_error = Some(format!("{layer} is explicitly empty")); selected_gpus.clear(); }
+                crate::gpu::GpuSelection::Invalid(reason) => { mask_error = Some(format!("{layer} is not resolvable against the verified visible set: {reason}")); selected_gpus.clear(); }
+                crate::gpu::GpuSelection::Unspecified => unreachable!("relative selection returns selected set for None"),
+            }
+            if selected_gpus.is_empty() { break; }
+        }
+        let gpu_archs = selected_gpus.iter().filter_map(|gpu| gpu.gfx_arch.clone())
+            .collect::<BTreeSet<_>>().into_iter().collect();
+        let rocr_tokens = match crate::gpu::runtime_device_mask(&selected_gpus) {
+            Ok(mask) => mask.split(',').filter(|t| !t.is_empty()).map(str::to_string).collect(),
+            Err(err) => { mask_error.get_or_insert_with(|| err.to_string()); Vec::new() }
         };
         Self {
             home: home.into(),
@@ -127,7 +160,7 @@ impl RcclInstaller {
             rocm_path: rocm_path.into(),
             rocm_version: rocm_version.into(),
             rocm_channel: rocm_channel.into(),
-            gpu_count: gpus.len(),
+            gpu_count: selected_gpus.len(),
             gpu_archs,
             rocr_tokens,
             mask_error,
