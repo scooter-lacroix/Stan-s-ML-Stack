@@ -859,7 +859,7 @@ impl LlamaCppInstaller {
         let base = format!("{PUBLIC_RELEASE_DOWNLOADS}/{tag}");
         const MANIFEST_LIMIT: usize = 16 * 1024;
         let file = NamedTempFile::new().ok()?;
-        let url = format!("{base}/{manifest}");
+        let url = format!("{base}/{manifest}?download=1");
         fetch_public_release_file(&url, file.path(), 15, Some(MANIFEST_LIMIT)).ok()?;
         let mut metadata = Vec::new();
         file.reopen()
