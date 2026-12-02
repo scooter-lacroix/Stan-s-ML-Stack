@@ -4,6 +4,7 @@
 import {esc} from "./text.mjs";
 import {icon} from "./presentation.mjs";
 import {validatedPlan} from "./host-plan.mjs";
+import {manualInstallHelp} from "./advanced-install.mjs";
 const titles={setup:"Set up the CLI in a terminal",install:"Start the stack installer",update:"Review updates in a terminal"};
 const errorText=(err,fallback)=>typeof err==="string" && err.trim()?err:typeof err?.message==="string"&&err.message.trim()?err.message:fallback;
 export function createTerminalReview({state,view,modal,invoke,announce,render,canLaunch,scopeName,scope,focusIdentity,refocus,channel,installTarget}) {
@@ -23,23 +24,32 @@ export function createTerminalReview({state,view,modal,invoke,announce,render,ca
       +'</h2><p id="dialog-body">Review the destination and command before opening your terminal. Opening a window does not confirm that the work finished.</p>'
       +'<div id="terminal-plan" role="status">Checking the selected target…</div><p id="terminal-error" class="quiet" role="alert" hidden></p>'
       +'<div class="actions"><button type="button" class="button ghost" data-dialog="close" autofocus>Cancel</button>'
-      +'<button type="button" class="button primary" data-dialog="launch" disabled>'+icon("terminal")+'Open terminal</button></div></div>';
+      +'<button type="button" class="button primary" data-dialog="launch" hidden disabled>'+icon("terminal")+'Open terminal</button></div></div>';
     modal.showModal();
     modal.querySelector('[data-dialog="close"]').focus({preventScroll:true});
     try {
       const data=validatedPlan(request,await invoke("preview_host_action",{request}),ticket.scope);
       if (!active(ticket)) return;
       ticket.plan=data;
-      const dest=data.target.kind==="wsl2"?"WSL 2 / "+data.target.distribution:scopeName(state);
+      const manual=data.disposition==="manualOnly";
+      const launch=modal.querySelector('[data-dialog="launch"]');
+      const allowTerminal=!manual && canLaunch(state,action,{review:false});
+      const dest=data.target?.kind==="wsl2"?"WSL 2 / "+data.target.distribution:scopeName(state);
+      if (!allowTerminal) {
+        modal.querySelector("#dialog-body").textContent=manual ? "Desktop will not start this installation. Review the manual command and its destination."
+          : "Terminal handoff is unavailable. Review the command and run it yourself in the selected environment.";
+        modal.querySelector('[data-dialog="close"]').textContent="Close";
+      }
       modal.querySelector("#terminal-plan").innerHTML='<p class="review-destination"><strong>Target</strong> '+esc(dest)+'</p>'
         +'<pre class="output" tabindex="0" role="region" aria-label="Command"><code>'+data.commands.map(esc).join("\n")+'</code></pre>'
-        +'<ul class="review-effects">'+[...data.effects,...data.cautions].map(note=>'<li>'+esc(note)+'</li>').join("")+'</ul>';
-      modal.querySelector('[data-dialog="launch"]').disabled=!canLaunch(state,action);
+        +'<ul class="review-effects">'+[...data.effects,...data.cautions].map(note=>'<li>'+esc(note)+'</li>').join("")+'</ul>'
+        +(manual?manualInstallHelp(request):"");
+      launch.hidden=launch.disabled=!allowTerminal;
     } catch (err) { if (active(ticket)) fail(err); }
   }
   async function launch() {
     const ticket=state.handoff;
-    if (!ticket?.plan || !active(ticket) || !canLaunch(state,ticket.action)) return;
+    if (ticket?.plan?.disposition!=="terminal" || !active(ticket) || !canLaunch(state,ticket.action,{review:false})) return;
     const launch=modal.querySelector('[data-dialog="launch"]'),cancel=modal.querySelector('[data-dialog="close"]');
     state.launching=true;launch.disabled=cancel.disabled=true;launch.textContent="Requesting terminal…";
     modal.querySelector("#terminal-error").hidden=true;

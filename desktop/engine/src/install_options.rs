@@ -3,8 +3,35 @@
 
 use serde::Deserialize;
 
-pub(crate) const INSTALL_OPTIONS_SCHEMA: &str = "RUSTY_INSTALL_OPTIONS/1\n";
-pub(crate) const INSTALL_OPTIONS_UNAVAILABLE: &str = "The installed Rusty Stack CLI does not support reviewed advanced choices. No installation was started. Keep installer defaults here, then use Configuration in the terminal, or update the CLI and review again.";
+/// Only fixed, read-only schema verbs may cross the companion boundary.
+#[derive(Clone, Copy)]
+pub(crate) enum InstallSchema {
+    Target,
+    Options,
+}
+
+impl InstallSchema {
+    pub(crate) const fn verb(self) -> &'static str {
+        match self {
+            Self::Target => "install-target-schema",
+            Self::Options => "install-options-schema",
+        }
+    }
+
+    pub(crate) const fn marker(self) -> &'static str {
+        match self {
+            Self::Target => "RUSTY_INSTALL_TARGET/1\n",
+            Self::Options => "RUSTY_INSTALL_OPTIONS/1\n",
+        }
+    }
+
+    pub(crate) const fn explanation(self) -> &'static str {
+        match self {
+            Self::Target => "The installed Rusty Stack CLI could not confirm that it preserves the reviewed install target. No installation was started. Update the CLI for a verified Desktop handoff.",
+            Self::Options => "The installed Rusty Stack CLI could not confirm support for reviewed advanced choices. No installation was started. Update the CLI and review again, or choose settings manually in the terminal.",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]

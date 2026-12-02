@@ -67,6 +67,8 @@ const report=(mode,label)=>({
   output:JSON.stringify({mode,items:[{label,installed:false}],passed:0,failed:1,total:1,all_passed:false})
 });
 const plan=(disposition,target=disposition==="terminal"?{kind:"linux"}:null)=>({disposition,target,commands:["rusty-stack <literal>"],effects:["Effect <b>literal</b>."],cautions:["Review before running."]});
+const installPlan=(disposition,name,target)=>({...plan(disposition,target),
+  commands:["rusty-stack install --env "+name+(disposition==="terminal"?" --reviewed-target":"")]});
 const output=process.env.QA_OUTPUT;
 async function openPage(width,forcedColors="none") {
   const page=await browser.newPage({viewport:{width,height:850},forcedColors,reducedMotion:"reduce"});
@@ -181,12 +183,12 @@ try {
   await dialog.waitFor({state:"hidden"});
   assert.equal(await install.evaluate(node=>document.activeElement===node),true);
   assert.equal(await blocked(page),false);
-  await complete(page,plan("terminal"));
+  await complete(page,installPlan("terminal","vision-lab"));
   assert.equal(await page.evaluate(()=>window.calls.filter(([command])=>command==="open_host_terminal").length),0);
   await install.click();
   await waitCall(page,"preview_host_action",2);
-  await complete(page,plan("terminal"));
-  await text(page,"rusty-stack <literal>").waitFor();
+  await complete(page,installPlan("terminal","vision-lab"));
+  await text(page,"rusty-stack install --env vision-lab --reviewed-target").waitFor();
   assert.equal(await page.locator("b").count(),0);
   if (output) await page.screenshot({path:join(output,"operations-install-dialog.png"),animations:"disabled"});
   await page.evaluate(()=>{ window.fixtureEarlyReceipt="Synthetic launcher failure after start."; });
@@ -206,7 +208,8 @@ try {
   await waitCall(page,"open_host_terminal",2);
   await complete(page,"Host command denied.",true);
   await text(page,"Host command denied.").waitFor();
-  assert.equal(await blocked(page),true,"A failed handoff retains the same review for explicit retry.");
+  assert.equal(await blocked(page),true,"A failed handoff retains the review to show the reason.");
+  assert.equal(await button(page,"Open terminal").count(),0,"Retry requires a fresh review.");
   await button(page,"Cancel").click();
   assert.equal(await blocked(page),false);
   await page.getByText("Removal and reinstall impact").click();
@@ -233,14 +236,16 @@ try {
   assert.equal(await environmentName.inputValue(),"qa-lab");
   await install.click();
   await waitCall(page,"preview_host_action",6);
-  await complete(page,plan("terminal",{kind:"wsl2",distribution:"Ubuntu QA"}));
-  await text(page,"Terminal handoff is unavailable. You can inspect the plan and run the command yourself in WSL 2 distribution Ubuntu QA.").waitFor();
+  await complete(page,installPlan("manualOnly","qa-lab"));
+  await dialog.getByRole("heading",{name:"Manual install with this CLI",exact:true}).waitFor();
+  await dialog.getByText("rusty-stack install --env qa-lab",{exact:true}).waitFor();
+  assert.equal(await dialog.getByRole("alert").count(),0);
   assert.equal(await button(page,"Open terminal").isVisible(),false);
   await button(page,"Close").click();
   await page.evaluate(()=>window.patchContext({ready:true,terminal:true}));
   await install.click();
   await waitCall(page,"preview_host_action",7);
-  await complete(page,plan("terminal",{kind:"wsl2",distribution:"Ubuntu QA"}));
+  await complete(page,installPlan("terminal","qa-lab",{kind:"wsl2",distribution:"Ubuntu QA"}));
   await text(page,"Review this plan for WSL 2 distribution Ubuntu QA. Opening a terminal does not verify the outcome.").waitFor();
   await button(page,"Open terminal").click();
   await waitCall(page,"open_host_terminal",3);
@@ -248,6 +253,16 @@ try {
   await complete(page,"The execution target changed. Close this review and prepare a new plan before opening a terminal.",true);
   await text(page,"The execution target changed. Close this review and prepare a new plan before opening a terminal.").waitFor();
   await button(page,"Cancel").click();
+  const picked=page.getByLabel("rocm",{exact:true});
+  if (!await picked.isVisible()) await page.locator("#host-op-component-picker summary").click();
+  await picked.check();
+  await update.click();
+  await waitCall(page,"preview_host_action",8);
+  await complete(page,plan("manualOnly"));
+  await dialog.getByRole("alert").getByText("The host returned an unexpected plan. Nothing was run.").waitFor();
+  assert.equal(await dialog.getByRole("heading",{name:"Manual install with this CLI"}).count(),0);
+  assert.equal(await dialog.getByRole("button",{name:"Open terminal"}).count(),0);
+  await page.keyboard.press("Escape");
   await page.evaluate(()=>window.patchContext({scope:"windows-native",targetLabel:"this Windows PC"}));
   assert.equal(await verification.isDisabled(),true);
   assert.deepEqual(browserErrors,[]);

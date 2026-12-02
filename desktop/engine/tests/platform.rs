@@ -77,9 +77,15 @@ fn console_uses_literal_argv_and_ptyxis_preserves_apostrophes_in_home_paths() {
                 &["update", "llama-cpp"][..],
             ),
             (
-                &["launch", "linux", "install-env", "Lab_1-test"][..],
+                &[
+                    "launch",
+                    "linux",
+                    "install-env",
+                    "Lab_1-test",
+                    "--reviewed-target",
+                ][..],
                 "yes",
-                &["install", "--env", "Lab_1-test"][..],
+                &["install", "--env", "Lab_1-test", "--reviewed-target"][..],
             ),
         ] {
             let result = shell(&home, &script, args);
@@ -119,7 +125,7 @@ fn all_jobs_see_the_host_home_not_the_gui_working_directory() {
     // Read the working directory received by the real dispatcher, not the
     // wrapper shell's PWD from Command::current_dir or a simulated API reply.
     executable(&home.path().join("kgx"), "printf '%s\\n' \"$PWD\"");
-    let args = &["launch", "linux", "install"];
+    let args = &["launch", "linux", "install", "--reviewed-target"];
     let result = shell(home.path(), &script, args);
     assert!(result.status.success());
     let output = String::from_utf8(result.stdout).unwrap();

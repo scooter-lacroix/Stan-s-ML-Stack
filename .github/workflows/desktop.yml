@@ -450,6 +450,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -466,7 +467,7 @@ jobs:
             libgl1-mesa-dri libgl1 libegl1 libgbm1 fonts-dejavu-core gsettings-desktop-schemas flatpak libflatpak0
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           env -u GITHUB_INSTALLER_TOKEN cargo build --locked --manifest-path rusty-stack/Cargo.toml --bin rusty-stack
-      - name: Exercise the actual package and genuine companion through a fresh native display
+      - name: Exercise the actual package and same-SHA companion through a fresh native display
         id: host-operations
         env:
           QA_PACKAGE: ${{ matrix.package }}
@@ -486,10 +487,13 @@ jobs:
               ;;
             *) exit 64 ;;
           esac
+          source="$(git rev-parse HEAD)"
+          test "$source" = "$GITHUB_SHA"
           cli=rusty-stack/target/debug/rusty-stack
           digest="$(sha256sum "$cli" | cut -d ' ' -f 1)"
           /usr/bin/python3 -B desktop/packaging/qa/host-installed-operations.py "$QA_PACKAGE" \
-            "dist/$name" "$cli" "$digest" "$RUNNER_TEMP/installed-host-workbench.json"
+            "dist/$name" "$cli" "$digest" "$RUNNER_TEMP/installed-host-workbench.json" \
+            --package-source "$source"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.host-operations.conclusion != 'skipped'
         with:

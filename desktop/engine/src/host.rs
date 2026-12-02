@@ -1,5 +1,5 @@
 use super::{
-    install_options::{INSTALL_OPTIONS_SCHEMA, INSTALL_OPTIONS_UNAVAILABLE},
+    install_options::InstallSchema,
     process::{self, Report},
     workstation_plan::{
         describe_host_action, Disposition, HostActionPlan, HostActionRequest, HostActionTarget,
@@ -56,15 +56,7 @@ impl Host {
         }
     }
     async fn command(self, visible: bool) -> Result<Command, String> {
-        self.command_for(visible, None).await
-    }
-    async fn command_for(
-        self,
-        visible: bool,
-        reviewed: Option<&HostActionTarget>,
-    ) -> Result<Command, String> {
         let current = self.action_target().await?;
-        current.confirm(reviewed)?;
         Self::bound_command(&current, visible)
     }
 
@@ -272,6 +264,26 @@ async fn run_host_check(
     process::run(c, Duration::from_secs(180), cancel).await
 }
 
+async fn verify_install_contracts(
+    target: &HostActionTarget,
+    request: &HostActionRequest,
+) -> Result<(), InstallSchema> {
+    for schema in request.install_contracts() {
+        let mut command = Host::bound_command(target, false).map_err(|_| schema)?;
+        command.arg(schema.verb());
+        let (_lease, cancel) = watch::channel(false);
+        let supported = process::run(command, Duration::from_secs(8), cancel)
+            .await
+            .is_ok_and(|report| {
+                report.ok && !report.output_truncated && report.output == schema.marker()
+            });
+        if !supported {
+            return Err(schema);
+        }
+    }
+    Ok(())
+}
+
 pub async fn preview_host_action(
     host: Host,
     request: &HostActionRequest,
@@ -279,20 +291,10 @@ pub async fn preview_host_action(
     let mut plan = describe_host_action(request)?;
     if matches!(plan.disposition, Disposition::Terminal) {
         let target = host.action_target().await?;
-        if request.has_install_options() {
-            let mut cmd = Host::bound_command(&target, false)?;
-            cmd.arg("install-options-schema");
-            let (_hold, cancel) = watch::channel(false);
-            let supported = process::run(cmd, Duration::from_secs(8), cancel)
-                .await
-                .is_ok_and(|receipt| {
-                    receipt.ok
-                        && !receipt.output_truncated
-                        && receipt.output == INSTALL_OPTIONS_SCHEMA
-                });
-            if !supported {
-                return Err(INSTALL_OPTIONS_UNAVAILABLE.into());
-            }
+        if let Err(missing) = verify_install_contracts(&target, request).await {
+            return request
+                .manual_install(missing, &target)
+                .ok_or_else(|| missing.explanation().into());
         }
         plan.target = Some(target);
     }
@@ -303,17 +305,17 @@ pub async fn open_host_terminal(
     host: Host,
     request: HostActionRequest,
     confirmed: bool,
-    target: HostActionTarget,
+    reviewed: HostActionTarget,
 ) -> Result<crate::terminal::Terminal, String> {
-    launch_terminal(host, &request.terminal_arguments(confirmed)?, &target).await
-}
-
-async fn launch_terminal(
-    host: Host,
-    arguments: &[&str],
-    reviewed: &HostActionTarget,
-) -> Result<crate::terminal::Terminal, String> {
-    let mut command = host.command_for(true, Some(reviewed)).await?;
+    let arguments = request.terminal_arguments(confirmed)?;
+    let current = host.action_target().await?;
+    current.confirm(Some(&reviewed))?;
+    // The original preview is not authority after a CLI upgrade or target
+    // change. Check the same concrete host without opening a terminal.
+    verify_install_contracts(&current, &request)
+        .await
+        .map_err(|schema| schema.explanation())?;
+    let mut command = Host::bound_command(&current, true)?;
     command.args(["launch", host.platform()]).args(arguments);
     // Leave the new Windows console and all of its interactive streams intact.
     let capture_diagnostics = host != Host::Windows;

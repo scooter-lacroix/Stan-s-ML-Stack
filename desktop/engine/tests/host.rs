@@ -76,6 +76,11 @@ fn read_only_verbs_use_real_argv_no_shell_and_preserve_exit_stderr() {
         ),
         (&["run-benchmark", "gemm"], "<bench>\n<gemm>\n<--json>\n"),
         (&["upgrade-check"], "<upgrade>\n<--dry-run>\n"),
+        (&["install-target-schema"], "<install>\n<--target-schema>\n"),
+        (
+            &["install-options-schema"],
+            "<install>\n<--options-schema>\n",
+        ),
     ] {
         let mut c = host(root.path(), args)
             .stdin(Stdio::piped())
@@ -100,12 +105,23 @@ fn host_terminal_confirmation_does_not_silently_approve_the_cli() {
     // A CLI failure is reported inside the terminal, independently of the
     // desktop launcher receipt. A pipe without a TTY launches no CLI at all.
     for name in ["cargo", "rusty-stack"] {
-        tool(root.path(), name, "printf '<%s>\\n' \"$@\"; exit 28");
+        tool(
+            root.path(),
+            name,
+            r#"case "$1 $2" in
+  "install --target-schema") printf 'RUSTY_INSTALL_TARGET/1\n'; exit 0;;
+  "install --options-schema") printf 'RUSTY_INSTALL_OPTIONS/1\n'; exit 0;;
+esac
+printf '<%s>\n' "$@"; exit 28"#,
+        );
     }
-    let missing_tty = host(root.path(), &["launch", "windows", "install"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let missing_tty = host(
+        root.path(),
+        &["launch", "windows", "install", "--reviewed-target"],
+    )
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
     assert_eq!(missing_tty.status.code(), Some(126));
     assert!(missing_tty.stdout.is_empty());
     assert!(String::from_utf8(missing_tty.stderr)
@@ -114,8 +130,18 @@ fn host_terminal_confirmation_does_not_silently_approve_the_cli() {
 
     for (action, expected) in [
         ("setup", "<install>\n<rusty-stack>\n<--locked>"),
-        ("install", "<install>\n<--global>"),
-        ("install-env Lab_1-test", "<install>\n<--env>\n<Lab_1-test>"),
+        (
+            "install --reviewed-target",
+            "<install>\n<--global>\n<--reviewed-target>",
+        ),
+        (
+            "install-env Lab_1-test --reviewed-target",
+            "<install>\n<--env>\n<Lab_1-test>\n<--reviewed-target>",
+        ),
+        (
+            "install --reviewed-target --vllm-version-lag 0",
+            "<install>\n<--global>\n<--reviewed-target>\n<--vllm-version-lag>\n<0>",
+        ),
         (
             "update pytorch llama-cpp",
             "<update>\n<pytorch>\n<llama-cpp>",
@@ -161,9 +187,38 @@ fn hostile_shell_selectors_and_redirected_install_roots_never_launch() {
         &["run-benchmark", "llama-cpp"],
         &["run-benchmark", "gpu-capability", "--all"],
         &["upgrade-check", "--binary-path", "/tmp/elsewhere"],
-        &["launch", "windows", "install-env", "../other"],
-        &["launch", "windows", "install-env", "--global"],
-        &["launch", "windows", "install-env", "GLOBAL"],
+        &["launch", "windows", "install"],
+        &["launch", "windows", "install-env", "ordinary"],
+        &[
+            "launch",
+            "windows",
+            "install-env",
+            "../other",
+            "--reviewed-target",
+        ],
+        &[
+            "launch",
+            "windows",
+            "install-env",
+            "--global",
+            "--reviewed-target",
+        ],
+        &[
+            "launch",
+            "windows",
+            "install-env",
+            "GLOBAL",
+            "--reviewed-target",
+        ],
+        &["launch", "windows", "install", "--reviewed-target", "--yes"],
+        &[
+            "launch",
+            "windows",
+            "install",
+            "--reviewed-target",
+            "--reviewed-target",
+        ],
+        &["install-target-schema", "--global"],
         &["launch", "windows", "update", "--yes"],
         &["launch", "windows", "uninstall"],
         &["launch", "windows", "reinstall"],
@@ -181,7 +236,13 @@ fn hostile_shell_selectors_and_redirected_install_roots_never_launch() {
     symlink(unrelated.path(), managed.join("outside")).unwrap();
     let out = host(
         root.path(),
-        &["launch", "windows", "install-env", "outside"],
+        &[
+            "launch",
+            "windows",
+            "install-env",
+            "outside",
+            "--reviewed-target",
+        ],
     )
     .output()
     .unwrap();
@@ -194,7 +255,13 @@ fn hostile_shell_selectors_and_redirected_install_roots_never_launch() {
     symlink("/usr/bin/python3", incomplete.join("python")).unwrap();
     let out = host(
         root.path(),
-        &["launch", "windows", "install-env", "incomplete"],
+        &[
+            "launch",
+            "windows",
+            "install-env",
+            "incomplete",
+            "--reviewed-target",
+        ],
     )
     .output()
     .unwrap();
@@ -211,10 +278,11 @@ fn selected_install_clears_stale_target_and_pins_the_checked_host_home() {
     tool(
         root.path(),
         "rusty-stack",
-        r#"test -z "${MLSTACK_ENV_NAME+x}" && test -z "${MLSTACK_SUDO_PASSWORD+x}" && test -z "${SUDO_ASKPASS+x}" || exit 4
+        r#"if [ "$1 $2" = "install --target-schema" ]; then printf 'RUSTY_INSTALL_TARGET/1\n'; exit 0; fi
+test -z "${MLSTACK_ENV_NAME+x}" && test -z "${MLSTACK_SUDO_PASSWORD+x}" && test -z "${SUDO_ASKPASS+x}" || exit 4
 test "$MLSTACK_USER_HOME" = "$HOME" && test "$PWD" = "$HOME" || exit 3
-printf 'exact <%s> <%s> <%s>
-' "$1" "$2" "$3"
+printf 'exact <%s> <%s> <%s> <%s>
+' "$1" "$2" "$3" "$4"
 exit 29"#,
     );
     let mut child = Command::new("/usr/bin/script")
@@ -222,7 +290,7 @@ exit 29"#,
             "-q",
             "-e",
             "-c",
-            "/bin/sh \"$RUSTY_TEST_SCRIPT\" launch windows install-env isolated",
+            "/bin/sh \"$RUSTY_TEST_SCRIPT\" launch windows install-env isolated --reviewed-target",
             "/dev/null",
         ])
         .env("RUSTY_TEST_SCRIPT", &script)
@@ -242,7 +310,7 @@ exit 29"#,
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("exact <install> <--env> <isolated>"));
+    assert!(text.contains("exact <install> <--env> <isolated> <--reviewed-target>"));
     assert!(text.contains("Rusty Stack command exited with status 29."));
     assert!(!text.contains("discard-this"));
 }
@@ -372,13 +440,10 @@ async fn typed_action_previews_attest_the_host_and_launch_rejects_a_stale_target
         (Host::Linux, HostActionTarget::Linux {}),
         (Host::Flatpak, HostActionTarget::FlatpakHost {}),
     ] {
-        let plan = preview_host_action(host, &action()).await.unwrap();
-        assert_eq!(plan.target, Some(target));
-        assert_eq!(plan.commands, ["rusty-stack install --global"]);
         let setup = preview_host_action(host, &HostActionRequest::Setup {})
             .await
             .unwrap();
-        assert_eq!(setup.target, plan.target);
+        assert_eq!(setup.target, Some(target));
         assert_eq!(setup.commands, ["cargo install rusty-stack --locked"]);
     }
     let seen = HostActionTarget::FlatpakHost {};
@@ -402,4 +467,180 @@ async fn typed_action_previews_attest_the_host_and_launch_rejects_a_stale_target
     )
     .await
     .is_err());
+}
+
+const CONTRACT_ONLY_FIXTURE: &str = r#"
+case "$1 $2" in
+  "install --target-schema")
+    printf 'target\n' >> "$HOME/schema-calls"
+    case $RUSTY_TEST_CONTRACT in
+      missing) exit 2;;
+      malformed) printf 'RUSTY_INSTALL_TARGET/1\000\n'; exit 0;;
+      extra) printf 'RUSTY_INSTALL_TARGET/1\n\n'; exit 0;;
+      failed) printf 'RUSTY_INSTALL_TARGET/1\n'; exit 2;;
+      target-only|both) printf 'RUSTY_INSTALL_TARGET/1\n'; exit 0;;
+    esac ;;
+  "install --options-schema")
+    printf 'options\n' >> "$HOME/schema-calls"
+    [ "$RUSTY_TEST_CONTRACT" = both ] || exit 2
+    printf 'RUSTY_INSTALL_OPTIONS/1\n'; exit 0 ;;
+esac
+printf '%s\n' "$@" > "$HOME/install-payload"
+exit 28
+"#;
+
+#[tokio::test]
+async fn install_authority_requires_the_target_before_options_in_preview_and_confirmation() {
+    use rusty_stack_desktop_engine::{
+        open_host_terminal, preview_host_action, Disposition, Host, HostActionRequest,
+        HostActionTarget,
+    };
+    const CASE: &str = "RUSTY_TEST_CONTRACT";
+    let Ok(mode) = std::env::var(CASE) else {
+        for mode in [
+            "missing",
+            "malformed",
+            "extra",
+            "failed",
+            "target-only",
+            "both",
+        ] {
+            let root = TempDir::new().unwrap();
+            tool(root.path(), "rusty-stack", CONTRACT_ONLY_FIXTURE);
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "install_authority_requires_the_target_before_options_in_preview_and_confirmation",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", root.path())
+                .env("CARGO_HOME", root.path())
+                .env("PATH", "/usr/bin:/bin")
+                .env(CASE, mode)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{mode}: {result:?}");
+            assert!(String::from_utf8_lossy(&result.stdout).contains("contract child finished"));
+            assert!(!root.path().join("install-payload").exists());
+        }
+        return;
+    };
+
+    let plain = || {
+        serde_json::from_str::<HostActionRequest>(
+            r#"{"kind":"install","target":{"kind":"managedGlobal"}}"#,
+        )
+        .unwrap()
+    };
+    let advanced = || {
+        serde_json::from_str::<HostActionRequest>(
+        r#"{"kind":"install","target":{"kind":"named","name":"Lab_1"},"options":{"vllmVersionLag":0}}"#,
+    ).unwrap()
+    };
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let trace = home.join("schema-calls");
+    let check_trace = |expected: &str| {
+        assert_eq!(fs::read_to_string(&trace).unwrap(), expected);
+        fs::remove_file(&trace).unwrap();
+    };
+    let has_target = mode == "target-only" || mode == "both";
+    let initial = preview_host_action(Host::Linux, &plain()).await.unwrap();
+    check_trace("target\n");
+    if has_target {
+        assert!(matches!(initial.disposition, Disposition::Terminal));
+        assert_eq!(initial.target, Some(HostActionTarget::Linux {}));
+        assert_eq!(
+            initial.commands,
+            ["rusty-stack install --global --reviewed-target"]
+        );
+    } else {
+        assert!(matches!(initial.disposition, Disposition::ManualOnly));
+        assert_eq!(initial.target, None);
+        assert_eq!(initial.commands, ["rusty-stack install --global"]);
+    }
+
+    let custom = preview_host_action(Host::Linux, &advanced()).await.unwrap();
+    check_trace(if has_target {
+        "target\noptions\n"
+    } else {
+        "target\n"
+    });
+    if mode == "both" {
+        assert!(matches!(custom.disposition, Disposition::Terminal));
+        assert_eq!(custom.target, Some(HostActionTarget::Linux {}));
+        assert_eq!(
+            custom.commands,
+            ["rusty-stack install --env Lab_1 --reviewed-target --vllm-version-lag 0"]
+        );
+        // Replace only our disposable CLI after preview; confirmation now sees
+        // a legacy companion and must not launch even a terminal wrapper.
+        tool(
+            &home,
+            "rusty-stack",
+            r#"printf 'target\n' >> "$HOME/schema-calls"; exit 2"#,
+        );
+    } else {
+        assert!(matches!(custom.disposition, Disposition::ManualOnly));
+        assert_eq!(custom.target, None);
+        assert_eq!(custom.commands, ["rusty-stack install --env Lab_1"]);
+        assert!(custom
+            .cautions
+            .iter()
+            .any(|line| line.contains("does not apply the advanced choices")));
+    }
+    let error = open_host_terminal(Host::Linux, advanced(), true, HostActionTarget::Linux {})
+        .await
+        .err()
+        .expect("an unsupported companion cannot reach a terminal launcher");
+    check_trace(if mode == "target-only" {
+        "target\noptions\n"
+    } else {
+        "target\n"
+    });
+    assert!(error.contains("No installation was started"), "{error}");
+    println!("contract child finished");
+}
+
+#[test]
+fn interactive_boundary_rejects_legacy_or_invalid_target_before_advanced_options() {
+    let root = TempDir::new().unwrap();
+    let script = root.path().join("host.sh");
+    fs::write(&script, HOST).unwrap();
+    tool(root.path(), "rusty-stack", CONTRACT_ONLY_FIXTURE);
+    for (mode, expected) in [
+        ("missing", "target\n"),
+        ("malformed", "target\n"),
+        ("extra", "target\n"),
+        ("failed", "target\n"),
+        ("target-only", "target\noptions\n"),
+    ] {
+        let mut child = Command::new("/usr/bin/script")
+            .args([
+                "-q", "-e", "-c",
+                "/bin/sh \"$RUSTY_TEST_SCRIPT\" launch windows install --reviewed-target --vllm-version-lag 0",
+                "/dev/null",
+            ])
+            .env_clear()
+            .env("RUSTY_TEST_SCRIPT", &script)
+            .env("RUSTY_TEST_CONTRACT", mode)
+            .env("SHELL", "/bin/sh")
+            .env("HOME", root.path())
+            .env("CARGO_HOME", root.path())
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(126), "{mode}: {output:?}");
+        assert_eq!(
+            fs::read_to_string(root.path().join("schema-calls")).unwrap(),
+            expected,
+            "{mode}"
+        );
+        assert!(!root.path().join("install-payload").exists(), "{mode}");
+        fs::remove_file(root.path().join("schema-calls")).unwrap();
+    }
 }

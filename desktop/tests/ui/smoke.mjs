@@ -198,14 +198,18 @@ const runAll = async () => {
             }
             case "preview_host_action": {
               const request=args.request;
+              const manual=(request.kind==="install" && (config.missing||config.legacyInstall))
+                || (request.kind==="setup" && config.manualSetupReply);
               const command=request.kind==="setup"?"cargo install rusty-stack --locked":request.kind==="install"?
                 "rusty-stack install "+(request.target?.kind==="named"?"--env "+request.target.name:"--global"):
                 request.kind==="update"?"rusty-stack update "+request.components.join(" "):null;
               if (!command) throw Error("Unexpected preview request");
               const target=config.platform==="windows"?{kind:"wsl2",distribution:"Fixture WSL distro"}:
                 config.sandbox==="flatpak"?{kind:"flatpakHost"}:{kind:"linux"};
-              return {disposition:"terminal",commands:[command],effects:["Fixture represents an interactive host action."],
-                cautions:["Review the operation in the terminal."],target};
+              return {disposition:manual?"manualOnly":"terminal",
+                commands:[command+(request.kind==="install"&&!manual?" --reviewed-target":"")],
+                effects:["Fixture represents an interactive host action."],
+                cautions:["Review the operation in the terminal."],target:manual?null:target};
             }
             case "open_host_terminal": {
               if (launchFails-- > 0) throw "Fixture terminal is unavailable.";
@@ -220,6 +224,24 @@ const runAll = async () => {
       },{catalog,config:bridge});
       return page;
     };
+
+    async function inspectManualGuide(page,command,label) {
+      const guideInstall=page.getByRole("button",{name:"Open stack installer",exact:true});
+      await guideInstall.focus();
+      await page.keyboard.press("Enter");
+      const manual=page.getByRole("dialog",{name:"Start the stack installer",exact:true});
+      await manual.getByRole("heading",{name:"Manual install with this CLI",exact:true}).waitFor();
+      await manual.getByText(command,{exact:true}).waitFor();
+      assert.equal(await manual.getByRole("alert").count(),0);
+      assert.equal(await manual.getByRole("button",{name:"Open terminal"}).count(),0);
+      assert.equal(await manual.getByRole("button",{name:"Close",exact:true}).evaluate(node=>node===document.activeElement),true);
+      await audit(page,"Guided setup manual installer: "+label);
+      await screenshot(page,"guide-manual-install-"+label);
+      await page.keyboard.press("Escape");
+      await manual.waitFor({state:"hidden"});
+      assert.equal(await guideInstall.evaluate(node=>node===document.activeElement),true);
+      assert.equal(await page.evaluate(()=>window.fixtureCalls.some(([name])=>name==="open_host_terminal")),false);
+    }
 
     async function noOverflow(page,route) {
       await page.locator("#page-title").waitFor();
@@ -698,7 +720,7 @@ const runAll = async () => {
     await windows.getByRole("link",{name:"Resume guided setup"}).click();
     await windows.getByRole("heading",{name:"Connect the Rusty Stack CLI"}).waitFor();
     await windows.getByRole("button",{name:"Install the stack",exact:false}).click();
-    assert.equal(await windows.getByRole("button",{name:"Open stack installer"}).isDisabled(),true);
+    await inspectManualGuide(windows,"rusty-stack install --global","default");
     await windows.getByRole("button",{name:"Finish guide"}).click();
     await windows.getByRole("link",{name:"Reopen the guide"}).waitFor();
     await windows.getByRole("heading",{name:"Verify what’s installed"}).waitFor();
@@ -759,6 +781,27 @@ const runAll = async () => {
       assert.equal(colors.placeholder,colors.canvasText,"Search hint must use the system text color");
     }
 
+    const manualNamed=await newPage({viewport:{width:600,height:650},reducedMotion:"reduce",forcedColors:"active"},
+      {legacyInstall:true,manualSetupReply:true});
+    await manualNamed.goto(origin+"/#preferences");
+    const defaultEnvironment=manualNamed.getByLabel("Install environment",{exact:true});
+    await defaultEnvironment.focus();
+    await manualNamed.keyboard.press("End");
+    await manualNamed.getByLabel("Default environment name",{exact:true}).pressSequentially("guide-qa");
+    await manualNamed.getByRole("button",{name:"Apply environment",exact:true}).click();
+    await manualNamed.getByRole("navigation").getByRole("link",{name:"Guided setup",exact:true}).click();
+    await manualNamed.getByRole("button",{name:"Install the stack",exact:false}).click();
+    await inspectManualGuide(manualNamed,"rusty-stack install --env guide-qa","named");
+    assert.deepEqual(await manualNamed.evaluate(()=>window.fixtureCalls.at(-1)),["preview_host_action",{request:{kind:"install",target:{kind:"named",name:"guide-qa"}}}]);
+    await manualNamed.getByRole("button",{name:"Connect the Rusty Stack CLI",exact:false}).click();
+    await manualNamed.getByRole("button",{name:"Set up the CLI",exact:true}).click();
+    const rejectedSetup=manualNamed.getByRole("dialog",{name:"Set up the CLI in a terminal",exact:true});
+    await rejectedSetup.getByRole("alert").getByText("The host returned an unexpected plan. Nothing was run.").waitFor();
+    assert.equal(await rejectedSetup.getByRole("heading",{name:"Manual install with this CLI"}).count(),0);
+    assert.equal(await rejectedSetup.getByRole("button",{name:"Open terminal"}).count(),0);
+    await manualNamed.keyboard.press("Escape");
+    await manualNamed.close();
+
     const retried = await newPage({}, {startFails:1});
     await retried.goto(origin + "/#checks");
     await retried.getByRole("alert").getByText("Desktop connection unavailable",{exact:true}).waitFor();
@@ -768,6 +811,7 @@ const runAll = async () => {
     await retried.getByRole("navigation").getByRole("link",{name:"Guided setup"}).click();
     await retried.getByRole("button",{name:"Install the stack",exact:false}).click();
     await retried.getByRole("button",{name:"Open stack installer"}).click();
+    await retried.getByRole("dialog",{name:"Start the stack installer"}).getByText("rusty-stack install --global --reviewed-target",{exact:true}).waitFor();
     await retried.getByRole("button",{name:"Open terminal"}).click();
     await retried.getByText("Terminal launch requested",{exact:true}).first().waitFor();
     assert.equal(await retried.getByRole("button",{name:"Open stack installer"}).isDisabled(),false);

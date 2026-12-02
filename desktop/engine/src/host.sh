@@ -80,22 +80,28 @@ install_guard='
         fi
         [ "$#" -eq 0 ]
     }
-    install_options_supported() {
-        # A companion may have changed since review. Bound both the check
-        # and its capture; the sentinel preserves trailing newline count.
+    install_schema_supported() {
+        # The CLI may change after preview. Compare exact bytes without shell
+        # string conversion. Carry both statuses on a separate descriptor the
+        # CLI cannot write to. Bound the complete producer/comparator pipeline.
         for safe_bin in /usr/bin /bin; do
-            if [ -x "$safe_bin/timeout" ] && [ -x "$safe_bin/head" ]; then
+            if [ -x "$safe_bin/timeout" ] && [ -x "$safe_bin/cmp" ]; then
                 break
             fi
         done
-        [ -x "$safe_bin/timeout" ] && [ -x "$safe_bin/head" ] || return 1
-        reply=$(
+        [ -x "$safe_bin/timeout" ] && [ -x "$safe_bin/cmp" ] || return 1
+        statuses=$(
             "$safe_bin/timeout" -k 1s 4s /bin/sh -c "
-                { \"\$1\" install --options-schema 2>/dev/null && printf .; } | \"\$2/head\" -c 32
-            " rusty-stack-schema "$1" "$safe_bin"
+                exec 3>&1
+                ( \"\$1\" install \"\$3\" </dev/null 2>/dev/null 3>&-; printf \"cli:%s\\n\" \"\$?\" >&3 ) | (
+                    exec 4<&0
+                    printf \"%s\\n\" \"\$4\" | \"\$2/cmp\" -s - /dev/fd/4
+                )
+                printf \"cmp:%s\\n\" \"\$?\"
+            " rusty-stack-schema "$1" "$safe_bin" "$2" "$3"
         ) || return 1
-        [ "$reply" = "RUSTY_INSTALL_OPTIONS/1
-." ]
+        [ "$statuses" = "cli:0
+cmp:0" ]
     }
     guard_install() {
         [ "$#" -ge 2 ] && [ "$1" = install ] || return 1
@@ -118,6 +124,8 @@ install_guard='
                 ;;
             *) return 1 ;;
         esac
+        [ "${1-}" = --reviewed-target ] || return 1
+        shift
         advanced=no
         if [ "$#" -gt 0 ]; then
             guard_options "$@" || return 1
@@ -156,7 +164,7 @@ case $verb in
         if [ "$1" = windows ] || terminal >/dev/null; then terminal_ready=yes; fi
         printf 'RUSTY_DESKTOP/1 %s %s %s\n' "$cli_ready" "$cargo_ready" "$terminal_ready"
         ;;
-    scan|scan-experimental|verify|verify-enhanced|verify-build|benchmarks|run-benchmark|upgrade-check|install-options-schema)
+    scan|scan-experimental|verify|verify-enhanced|verify-build|benchmarks|run-benchmark|upgrade-check|install-options-schema|install-target-schema)
         cli=$(find_tool rusty-stack) || { echo "The Rusty Stack CLI was not found. Open Guided setup, then retry." >&2; exit 127; }
         case $verb in
             scan|scan-experimental)
@@ -175,6 +183,7 @@ case $verb in
                 esac ;;
             upgrade-check) [ "$#" -eq 0 ] || exit 64; set -- upgrade --dry-run ;;
             install-options-schema) [ "$#" -eq 0 ] || exit 64; set -- install --options-schema ;;
+            install-target-schema) [ "$#" -eq 0 ] || exit 64; set -- install --target-schema ;;
         esac
         # A private process group makes cancellation cover the CLI and helpers.
         # The persistent stdin pipe is a lease: EOF means the desktop left the
@@ -238,7 +247,12 @@ case $verb in
                     IFS= read -r unused || :
                     exit 126
                 fi
-                if [ "$advanced" = yes ] && ! install_options_supported "$cmd"; then
+                if ! install_schema_supported "$cmd" --target-schema RUSTY_INSTALL_TARGET/1; then
+                    printf "\nRusty Stack did not start: the CLI could not confirm the reviewed target. Close this terminal and review again. Press Enter to close.\n"
+                    IFS= read -r unused || :
+                    exit 126
+                fi
+                if [ "$advanced" = yes ] && ! install_schema_supported "$cmd" --options-schema RUSTY_INSTALL_OPTIONS/1; then
                     printf "\nRusty Stack did not start: the CLI no longer supports the reviewed options. Close this terminal and review again. Press Enter to close.\n"
                     IFS= read -r unused || :
                     exit 126

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Run the shipped Linux/WSL dispatch against an exact genuine Linux CLI.
 
-No network or install is needed. The named install reaches the real CLI
-parser and venv selection, then a deterministic, non-installing bootstrap
-program stops it before any Python environment or component is created.
+No network or install is needed. A same-source desktop companion is
+probed and refused before bootstrapping when it lacks target v1. The
+separate owner-approved combined mode reaches the exact named venv
+bootstrap, then deliberately stops without creating the environment.
 """
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -82,69 +84,90 @@ def verify_check_modes(cli, root):
     return reports, {"name": report["name"], "exitCode": status, "success": report["success"]}
 
 
-def named_bootstrap_boundary(cli, root, unrelated):
-    env = command(root, cli, allow_host_path=False)
+TARGET_MARKER = "RUSTY_INSTALL_TARGET/1\n"
+OPTIONS_MARKER = "RUSTY_INSTALL_OPTIONS/1\n"
+
+
+def prepare_bootstrap(root, env):
     bootstrap = root / "bin/fail-python"
     bootstrap.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/bootstrap-argv"\nexit 77\n',
                          encoding="ascii")
     bootstrap.chmod(0o700)
-    env.update({
-        "MLSTACK_PYTHON_BIN": str(bootstrap),
-        "MLSTACK_USER_HOME": str(unrelated),
-        "MLSTACK_ENV_NAME": "stale",
-        "QA_HOST_SCRIPT": str(HOST),
-    })
-    # The same hold command the WSL branch uses, with a genuine local
-    # pseudo-terminal. Does not claim Windows/WSL package execution.
-    result = subprocess.run(
-        ("/usr/bin/script", "-q", "-e", "-c",
-         '/bin/sh "$QA_HOST_SCRIPT" launch windows install-env Lab_QA-1', "/dev/null"),
-        env=env, input="\n", text=True, capture_output=True, timeout=30, check=False)
-    assert result.returncode == 0, (result.stdout, result.stderr)
-    assert "failed to create named env 'Lab_QA-1'" in result.stdout, result.stdout
-    assert "Rusty Stack command exited with status 1." in result.stdout, result.stdout
-    selected = root / ".mlstack/envs/Lab_QA-1"
-    assert (root / "bootstrap-argv").read_text().splitlines() == ["-m", "venv", str(selected)]
-    assert not selected.exists(), "deterministic bootstrap must not create an environment"
-    assert not list(unrelated.iterdir()), "the inherited unrelated HOME must stay untouched"
-    return {"cliExitCode": 1, "requestedNamedTarget": True, "createdEnvironment": False}
-
-
-def advanced_bootstrap_boundary(cli, root, mode):
-    env = command(root, cli, allow_host_path=True)
-    initial = list(root.iterdir())
-    status, stdout, _ = run_checked_host(["install-options-schema"], env)
-    assert list(root.iterdir()) == initial, "capability probe changed the private home"
-    if mode == "new":
-        assert status == 0 and stdout == "RUSTY_INSTALL_OPTIONS/1\n", (status, stdout)
-    else:
-        assert status != 0 or stdout != "RUSTY_INSTALL_OPTIONS/1\n"
-    bootstrap = root / "bin/fail-python"
-    bootstrap.write_text('#!/bin/sh\nprintf "%s\n" "$@" > "$HOME/bootstrap-argv"\nexit 77\n',
-                         encoding="ascii")
-    bootstrap.chmod(0o700)
-    env.update({"MLSTACK_PYTHON_BIN": str(bootstrap), "QA_HOST_SCRIPT": str(HOST)})
+    env["MLSTACK_PYTHON_BIN"] = str(bootstrap)
     # No uv fallback or unknown external commands in this launch sandbox.
     env["PATH"] = str(root / "bin")
-    result = subprocess.run(
-        ("/usr/bin/script", "-q", "-e", "-c",
-         '/bin/sh "$QA_HOST_SCRIPT" launch windows install-env Advanced-QA '
-         '--onnx-method migraphx --onnx-version 1.27.1 --vllm-version-lag 0 --vllm-min-age-days 90',
-         "/dev/null"), env=env, input="\n", text=True, capture_output=True, timeout=30, check=False)
-    bootstrap_argv = root / "bootstrap-argv"
-    if mode == "new":
-        assert result.returncode == 0, (result.stdout, result.stderr)
-        assert "failed to create named env 'Advanced-QA'" in result.stdout, result.stdout
-        selected = root / ".mlstack/envs/Advanced-QA"
-        assert bootstrap_argv.read_text().splitlines() == ["-m", "venv", str(selected)]
-        assert not selected.exists()
-    else:
+
+
+def run_pty_install(name, env, *options):
+    # Same guard as the WSL bridge, against a genuine local private PTY.
+    # This alone does not qualify Windows/WSL or either Linux package.
+    shell = shlex.join(["/bin/sh", str(HOST), "launch", "windows", "install-env", name,
+                        "--reviewed-target", *options])
+    return subprocess.run(("/usr/bin/script", "-q", "-e", "-c", shell, "/dev/null"),
+                          env=env, input="\n", text=True, capture_output=True, timeout=30, check=False)
+
+
+def assert_bootstrap(root, name, result, blocked):
+    target = root / ".mlstack/envs" / name
+    bootstrap = root / "bootstrap-argv"
+    assert not target.exists(), "the deterministic bootstrap must not create an environment"
+    assert not (root / ".mlstack/config/config.json").exists(), "schema or stopped bootstrap wrote settings"
+    if blocked:
         assert result.returncode == 126, (result.stdout, result.stderr)
-        assert "the CLI no longer supports the reviewed options" in result.stdout
-        assert not bootstrap_argv.exists(), "legacy companion must stop before bootstrap"
-    assert not (root / ".mlstack/config/config.json").exists(), "capability or stopped bootstrap wrote settings"
-    return {"mode": mode, "capabilityResolved": True, "venvCreated": False,
-            "bootstrapReached": bootstrap_argv.exists()}
+        assert blocked in result.stdout, result.stdout
+        assert not bootstrap.exists(), "unsupported reviewed installation reached bootstrap"
+    else:
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert f"failed to create named env '{name}'" in result.stdout, result.stdout
+        assert "Rusty Stack command exited with status 1." in result.stdout, result.stdout
+        assert bootstrap.read_text().splitlines() == ["-m", "venv", str(target)]
+    return {"bootstrapReached": bootstrap.exists(), "venvCreated": False}
+
+
+def check_target_schema(env, root, supported):
+    initial = set(root.iterdir())
+    status, stdout, stderr = run_checked_host(["install-target-schema"], env)
+    assert set(root.iterdir()) == initial, "target capability probe changed the private home"
+    if supported:
+        assert (status, stdout, stderr) == (0, TARGET_MARKER, ""), (status, stdout, stderr)
+    else:
+        assert status == 2 and not stdout and "unexpected argument '--target-schema' found" in stderr
+    return status
+
+
+def named_bootstrap_boundary(cli, root, unrelated, supported):
+    env = command(root, cli, allow_host_path=True)
+    status = check_target_schema(env, root, supported)
+    prepare_bootstrap(root, env)
+    env.update({"MLSTACK_USER_HOME": str(unrelated), "MLSTACK_ENV_NAME": "stale"})
+    name = "Lab_QA-1"
+    result = run_pty_install(name, env)
+    boundary = assert_bootstrap(root, name, result,
+                               None if supported else "the CLI could not confirm the reviewed target")
+    assert not list(unrelated.iterdir()), "the inherited unrelated HOME must stay untouched"
+    return {"targetSchemaExitCode": status, "targetSchemaSupported": supported, **boundary}
+
+
+def advanced_bootstrap_boundary(cli, root, mode, target_supported):
+    env = command(root, cli, allow_host_path=True)
+    initial = set(root.iterdir())
+    status, stdout, _ = run_checked_host(["install-options-schema"], env)
+    assert set(root.iterdir()) == initial, "options capability probe changed the private home"
+    options_supported = mode == "new"
+    if options_supported:
+        assert status == 0 and stdout == OPTIONS_MARKER, (status, stdout)
+    else:
+        assert status != 0 or stdout != OPTIONS_MARKER
+    prepare_bootstrap(root, env)
+    name = "Advanced-QA"
+    result = run_pty_install(name, env, "--onnx-method", "migraphx", "--onnx-version", "1.27.1",
+                             "--vllm-version-lag", "0", "--vllm-min-age-days", "90")
+    # Test the actual short circuit: options support alone cannot authorize
+    # an unattested target, regardless of how recent the companion is.
+    blocked = ("the CLI could not confirm the reviewed target" if not target_supported else
+               None if options_supported else "the CLI no longer supports the reviewed options")
+    return {"mode": mode, "optionsSchemaSupported": options_supported, "optionsSchemaExitCode": status,
+            "targetSchemaSupported": target_supported, **assert_bootstrap(root, name, result, blocked)}
 
 
 def main():
@@ -152,6 +175,8 @@ def main():
     parser.add_argument("cli", type=Path, help="native Linux Rusty Stack CLI built from the reviewed checkout")
     parser.add_argument("--install-options-mode", choices=["new", "legacy"],
                         help="also prove advanced installer capability from this exact binary")
+    parser.add_argument("--target-mode", choices=["same-sha", "combined"], default="same-sha",
+                        help="combined requires a locally approved, prebuilt target-v1 companion")
     option = parser.parse_args()
     cli = option.cli.resolve(strict=True)
     if not sys.platform.startswith("linux") or os.geteuid() == 0 or not os.access(cli, os.X_OK):
@@ -167,11 +192,12 @@ def main():
             folder.mkdir()
         version = subprocess.run([cli, "--version"], env={"HOME": str(root), "PATH": "/usr/bin:/bin"},
                                  capture_output=True, text=True, check=True, timeout=10).stdout.strip()
-        named_receipt = named_bootstrap_boundary(cli, named, unrelated)
+        target_supported = option.target_mode == "combined"
+        named_receipt = named_bootstrap_boundary(cli, named, unrelated, target_supported)
         verify_receipts, benchmark = verify_check_modes(cli, checks)
-        advanced_receipt = advanced_bootstrap_boundary(cli, advanced, option.install_options_mode) \
+        advanced_receipt = advanced_bootstrap_boundary(cli, advanced, option.install_options_mode, target_supported) \
             if option.install_options_mode else None
-    print(json.dumps({"schemaVersion": 1, "cli": version, "sha256": digest,
+    print(json.dumps({"schemaVersion": 2, "cli": version, "sha256": digest, "targetMode": option.target_mode,
                       "named": named_receipt, "verify": verify_receipts, "benchmark": benchmark, "advanced": advanced_receipt,
                       "nativeWslOrFlatpakValidated": False, "systemMutation": False}))
 

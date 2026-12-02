@@ -1,5 +1,5 @@
 import {esc} from "./text.mjs";
-import {advancedInstallMarkup,mountAdvancedInstall,verifyAdvancedInstallCommand} from "./advanced-install.mjs";
+import {advancedInstallMarkup,mountAdvancedInstall,manualInstallHelp} from "./advanced-install.mjs";
 import {targetsByScope,validatedPlan} from "./host-plan.mjs";
 import {parseCheckReport} from "./reports.mjs";
 
@@ -462,7 +462,8 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
     nodes.planBody.innerHTML=plan ? `<div class="host-op-plan-commands"><h3>Exact command${plan.commands.length===1 ? "" : "s"}</h3>
       <ol>${plan.commands.map(line=>"<li><code>"+esc(line)+"</code></li>").join("")}</ol></div>
       <h3>What it does</h3><ul>${plan.effects.map(effect=>"<li>"+esc(effect)+"</li>").join("")}</ul>
-      <h3>Before proceeding</h3><ul>${plan.cautions.map(caution=>"<li>"+esc(caution)+"</li>").join("")}</ul>` : "";
+      <h3>Before proceeding</h3><ul>${plan.cautions.map(caution=>"<li>"+esc(caution)+"</li>").join("")}</ul>
+      ${plan.disposition==="manualOnly" && review?.request.kind==="install" ? manualInstallHelp(review.request) : ""}` : "";
     const handoff=plan?.disposition==="terminal";
     const reviewedTarget=plan?.target?.kind==="wsl2" ? "WSL 2 distribution "+plan.target.distribution : context.targetLabel;
     nodes.launchButton.hidden=!handoff||!terminalAllowed();
@@ -488,7 +489,6 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
     try {
       const plan=validatedPlan(request,await invoke("preview_host_action",{request}),context.scope);
       if (review!==active||!mount) return;
-      if (request.kind==="install") verifyAdvancedInstallCommand(request,plan.commands);
       active.plan=plan;
       showPlan(plan);
     } catch (error) {
@@ -549,14 +549,16 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       if (active.early) settleLaunch(active,active.early.outcome);
     } catch (error) {
       launch=null;
-      dialogError(errorText(error,"The terminal could not be opened. Review the command or try again."));
+      if (review) review.plan=null;
+      nodes.launchButton.hidden=true;
+      dialogError(errorText(error,"The terminal could not be opened. Close this review and prepare a new plan."));
       activityChanged();
-      if (mount && review) mount.nodes.launchButton.focus();
+      if (mount && review) { disabled(nodes.closePlan,false); nodes.closePlan.focus(); }
     } finally {
       disabled(nodes.launchButton,false);
       disabled(nodes.closePlan,false);
       nodeText(nodes.launchButton,"Open terminal");
-      if (mount?.nodes===nodes&&review && nodes.dialog.contains(document.activeElement)
+      if (mount?.nodes===nodes&&review?.plan?.disposition==="terminal" && nodes.dialog.contains(document.activeElement)
           && document.activeElement===nodes.dialog) nodes.launchButton.focus();
     }
   }

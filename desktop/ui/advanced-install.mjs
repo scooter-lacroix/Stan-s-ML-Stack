@@ -127,15 +127,30 @@ export function mountAdvancedInstall(disclosure,status,signal) {
   return {options,reset,sync};
 }
 
-/** A legacy or mismatched desktop bridge must never drop a reviewed override. */
-export function verifyAdvancedInstallCommand(request,commands) {
-  if (!request.options) return;
-  const base=request.target.kind==="named" ? ["--env",request.target.name] : ["--global"];
-  const argv=["rusty-stack","install",...base];
-  for (const field of fields) {
-    if (Object.hasOwn(request.options,field.key)) argv.push(field.flag,String(request.options[field.key]));
+/** Both reviewed and manual commands must name the exact selected destination. */
+export function verifyInstallCommand(request,{disposition,commands}) {
+  const target=request.target;
+  const named=target?.kind==="named" && typeof target.name==="string" && /^[A-Za-z0-9]/.test(target.name)
+    && !/[^A-Za-z0-9_-]/.test(target.name) && target.name.length<=64 && target.name.toLowerCase()!=="global";
+  if (!named && target?.kind!=="managedGlobal") throw new Error("The installer destination is invalid. Nothing was run.");
+  const argv=["rusty-stack","install",...(named?["--env",target.name]:["--global"])];
+  if (disposition==="terminal") {
+    argv.push("--reviewed-target");
+    for (const field of fields) {
+      if (Object.hasOwn(request.options??{},field.key)) argv.push(field.flag,String(request.options[field.key]));
+    }
   }
   if (commands.length!==1 || commands[0]!==argv.join(" ")) {
-    throw new Error("The installed CLI did not return the exact advanced plan. Clear the advanced choices or use Configuration in the terminal.");
+    const description=request.options&&disposition==="terminal" ? "advanced plan" : "install plan";
+    throw new Error("The host did not return the exact "+description+". Nothing was run.");
   }
+}
+
+export function manualInstallHelp(request) {
+  return '<h3>Manual install with this CLI</h3>'
+    +'<p>Desktop could not verify that the installed CLI supports this reviewed install plan. It will not open a terminal for this plan.</p>'
+    +(request.options?'<p>Your advanced choices remain in Desktop. The manual command does not pass them.</p>':'')
+    +'<ol class="review-effects"><li>To enable handoff, install or update the Rusty Stack CLI in the selected environment. See Guided setup for <code>cargo install rusty-stack --locked</code>, then review this installation again.</li>'
+    +'<li>To continue manually, open the terminal for the selected environment and run the command shown above. Check the destination in the installer before proceeding. If you cannot confirm it, cancel and update the CLI first.</li>'
+    +'<li>Use <kbd>Space</kbd> to choose components and <kbd>Enter</kbd> to open <strong>Configuration</strong>. Set ONNX or vLLM options there. Press <kbd>n</kbd> to review and continue, or <kbd>s</kbd> only if you want to save the settings.</li></ol>';
 }

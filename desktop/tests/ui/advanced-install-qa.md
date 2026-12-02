@@ -4,9 +4,9 @@ The workbench builds an optional, one-run override draft next to its real named 
 
 | Action | Advanced draft | Companion action |
 | --- | --- | --- |
-| Never open / keep every setting | No `options` field | Ordinary preview and approved terminal path |
+| Never open / keep every setting | No `options` field | Require target attestation; an older companion yields the manual path |
 | Edit or clear | Change only the current draft | None |
-| Review explicit choices | Preserve values, including explicit zero | Native capability check, then the exact command or a visible non-runnable error |
+| Review explicit choices | Preserve values, including explicit zero | Target capability first, then (if attested) the options capability. Otherwise show the manual command or a visible non-runnable error |
 | Cancel or incompatible/old companion | Preserve draft so it can be corrected or cleared | No terminal request |
 | Accept compatible terminal handoff | Clear draft | Send precisely the reviewed options and attested target |
 | Switch scope or leave Checks | Discard draft | No installation as a result of the navigation |

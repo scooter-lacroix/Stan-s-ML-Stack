@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -58,7 +59,7 @@ class ReceiptTests(unittest.TestCase):
             for args in [
                 ["install", "--global"], ["install", "--env", "../bad"], ["uninstall", "--keep-rocm"],
                 list(cli.NAMED[:3]), list(cli.NAMED[:-1]), [*cli.NAMED, "--yes"],
-                [*cli.SCHEMA_ARGS, "--global"],
+                [*cli.SCHEMAS["target"][0], "--global"],
                 ["bench", "llama-cpp", "--json"], ["verify", "--enhanced", "--yes"], ["update", "--all-safe"],
             ]:
                 result = subprocess.run([wrapper, *args], cwd=home, env=env, check=False)
@@ -73,50 +74,87 @@ class ReceiptTests(unittest.TestCase):
             self.assertTrue((root / "named-before-test-confirm.json").is_file())
             self.assertFalse((home / "should-not-exist").exists())
 
-    def test_read_only_schema_checks_are_distinct_from_install(self):
+    def test_combined_schema_order_and_pty_stage_are_distinct_from_install(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            binary = root / "companion"
+            binary = root / "constrained-companion"
             binary.write_text(
                 '#!/bin/sh\n'
-                'if [ "$#" = 2 ] && [ "$1" = install ] && [ "$2" = --options-schema ]; then\n'
-                '  printf "RUSTY_INSTALL_OPTIONS/1\\n"; exit 0\n'
+                'case "$*" in\n'
+                '  "install --target-schema") printf "RUSTY_INSTALL_TARGET/1\\n"; exit 0;;\n'
+                '  "install --options-schema") printf "RUSTY_INSTALL_OPTIONS/1\\n"; exit 0;;\n'
+                'esac\ntouch "$HOME/should-not-exist"\nexit 9\n')
+            binary.chmod(0o700)
+            env = host.set_up_fixture(root, binary, "combined")
+            wrapper, home = root / "cargo/bin/rusty-stack", root / "home"
+            self.assertEqual(tuple(host.ADVANCED_COMMAND.split()[1:]), cli.NAMED)
+            for phase in cli.SCHEMA_PHASES:
+                if phase.startswith("preview"):
+                    (root / f"{phase}-expected").touch()
+                elif phase == "launch-gate":
+                    (root / "confirm-input-expected").touch()
+                for schema, (args, marker) in cli.SCHEMAS.items():
+                    argv = [wrapper, *args]
+                    if phase == "terminal":
+                        argv = ["/usr/bin/script", "-q", "-e", "-c", shlex.join(map(str, argv)) + " </dev/null", "/dev/null"]
+                    completed = subprocess.run(argv, cwd=home, env=env, input=b"", capture_output=True, check=False)
+                    self.assertEqual(completed.returncode, 0, completed.stderr)
+                    self.assertEqual(completed.stdout.replace(b"\r\n", b"\n"), marker)
+                    host.require_schema(root, schema, phase, True)
+                host.no_install(root)
+                self.assertFalse((home / "should-not-exist").exists())
+            duplicate = subprocess.run([wrapper, *cli.SCHEMAS["target"][0]], cwd=home, env=env,
+                                       input=b"", capture_output=True, check=False)
+            self.assertEqual(duplicate.returncode, 64)
+            self.assertTrue((root / "unexpected-invocation.json").is_file())
+
+    def test_standalone_records_real_rejection_without_options_or_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "constrained-companion"
+            binary.write_text(
+                '#!/bin/sh\n'
+                'if [ "$*" = "install --target-schema" ]; then\n'
+                "  printf \"error: unexpected argument '--target-schema' found\\\\n\" >&2; exit 2\n"
                 'fi\ntouch "$HOME/should-not-exist"\nexit 9\n')
             binary.chmod(0o700)
             env = host.set_up_fixture(root, binary)
             wrapper, home = root / "cargo/bin/rusty-stack", root / "home"
-            self.assertEqual(tuple(host.ADVANCED_COMMAND.split()[1:]), cli.NAMED)
-            def probe():
-                return subprocess.run([wrapper, *cli.SCHEMA_ARGS], cwd=home, env=env,
-                                      capture_output=True, check=False)
-            for phase in cli.SCHEMA_PHASES:
-                if phase=="schema-terminal":
-                    (root / "confirm-input-expected").touch()
-                completed = probe()
-                self.assertEqual((completed.returncode, completed.stdout), (0, cli.SCHEMA_MARKER))
-                self.assertEqual(host.read_receipt(root, phase), {"kind": phase, "optionsSchema": 1, "readOnly": True})
-                self.assertFalse((root / "named.started").exists())
-                self.assertFalse((home / "should-not-exist").exists())
-            self.assertNotEqual(probe().returncode, 0, "duplicate recheck cannot create another receipt")
+            for phase in cli.SCHEMA_PHASES[:2]:
+                (root / f"{phase}-expected").touch()
+                completed = subprocess.run([wrapper, *cli.SCHEMAS["target"][0]], cwd=home, env=env,
+                                           capture_output=True, check=False)
+                self.assertEqual((completed.returncode, completed.stdout), (2, b""))
+                host.require_schema(root, "target", phase, False)
+                host.no_install(root)
+            unallowed = subprocess.run([wrapper, *cli.SCHEMAS["options"][0]],
+                                       cwd=home, env=env, capture_output=True, check=False)
+            self.assertEqual(unallowed.returncode, 64)
+            self.assertFalse((home / "should-not-exist").exists())
+            self.assertTrue((root / "unexpected-invocation.json").is_file())
+            with self.assertRaises(host.Unverified):
+                host.no_install(root)
 
-    def test_old_or_mutating_companion_never_yields_schema_receipt(self):
+    def test_malformed_or_mutating_companion_never_yields_marker_receipt(self):
         for command in [
             "echo legacy; exit 2",
-            'touch "$HOME/unwanted"; printf "RUSTY_INSTALL_OPTIONS/1\\n"',
-            'printf "RUSTY_INSTALL_OPTIONS/1\\n\\n"',
+            'touch "$HOME/unwanted"; printf "RUSTY_INSTALL_TARGET/1\\n"',
+            'printf "RUSTY_INSTALL_TARGET/1\\n\\n"',
         ]:
-            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                binary = root / "companion"
-                binary.write_text(f"#!/bin/sh\n{command}\n")
-                binary.chmod(0o700)
-                env = host.set_up_fixture(root, binary)
-                result = subprocess.run([root / "cargo/bin/rusty-stack", *cli.SCHEMA_ARGS],
-                                        cwd=root / "home", env=env, capture_output=True, check=False)
-                self.assertEqual(result.returncode, 65)
-                self.assertFalse((root / "named.started").exists())
-                for phase in cli.SCHEMA_PHASES:
-                    self.assertIsNone(host.read_receipt(root, phase))
+            for mode in ("same-sha", "combined"):
+                with self.subTest(command=command, mode=mode), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    binary = root / "constrained-companion"
+                    binary.write_text(f"#!/bin/sh\n{command}\n")
+                    binary.chmod(0o700)
+                    env = host.set_up_fixture(root, binary, mode)
+                    (root / "preview-1-expected").touch()
+                    result = subprocess.run([root / "cargo/bin/rusty-stack", *cli.SCHEMAS["target"][0]],
+                                            cwd=root / "home", env=env, capture_output=True, check=False)
+                    self.assertEqual(result.returncode, 65)
+                    for phase in cli.SCHEMA_PHASES:
+                        self.assertIsNone(host.read_receipt(root, "schema-target-" + phase))
+                    host.no_install(root)
 
     def test_partial_wrong_or_stale_receipts_never_count(self):
         with tempfile.TemporaryDirectory() as tmp:

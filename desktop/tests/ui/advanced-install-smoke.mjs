@@ -20,7 +20,7 @@ import {createOperations} from "/operations-view.mjs";
 const host=document.querySelector("#ops");
 const context={scope:"linux",targetLabel:"this Linux machine",ready:true,terminal:true,blocked:false,catalog:[]};
 const target=()=>context.scope==="wsl2"?{kind:"wsl2",distribution:"Ubuntu"}:{kind:"linux"};
-const command="rusty-stack install --env vision-lab --onnx-method migraphx --onnx-version 1.27.1 --vllm-version-lag 0 --vllm-min-age-days 30";
+const command="rusty-stack install --env vision-lab --reviewed-target --onnx-method migraphx --onnx-version 1.27.1 --vllm-version-lag 0 --vllm-min-age-days 30";
 const plain=(target)=>"rusty-stack install "+(target.kind==="named"?"--env "+target.name:"--global");
 window.calls=[];
 window.outcome="ready";
@@ -28,9 +28,12 @@ const operations=createOperations({
   async invoke(name,{request,receipt:channel,...args}) {
     window.calls.push({name,request,...args});
     if (name==="preview_host_action") {
-      if (window.outcome==="legacy"&&request.options) throw new Error("The installed Rusty Stack CLI does not support reviewed advanced choices. No installation was started. Keep installer defaults here, then use Configuration in the terminal, or update the CLI and review again.");
-      const actual=request.options&&window.outcome!=="mismatch"?command:plain(request.target);
-      return {disposition:"terminal",target:target(),commands:[actual],effects:["Open the real interactive installer."],cautions:["Review dependencies in the terminal."]};
+      const manual=window.outcome==="legacy"||window.outcome==="unsafeLegacy";
+      const actual=manual ? plain(request.target)+(window.outcome==="unsafeLegacy"?" --reviewed-target":"")
+        : window.outcome==="mismatch" ? plain(request.target)+" --reviewed-target"
+        : request.options ? command : plain(request.target)+" --reviewed-target";
+      return {disposition:manual?"manualOnly":"terminal",target:manual?null:target(),commands:[actual],
+        effects:[manual?"Continue in your own terminal.":"Open the interactive installer."],cautions:["Review dependencies in the terminal."]};
     }
     if (name==="open_host_terminal") { channel.onmessage({detail:null}); return; }
     throw new Error("Unexpected bridge operation");
@@ -124,7 +127,7 @@ try {
   assert.deepEqual(await readCalls(page),[]);
 
   await review(page);
-  await plan(page).getByText("rusty-stack install --global",{exact:true}).waitFor();
+  await plan(page).getByText("rusty-stack install --global --reviewed-target",{exact:true}).waitFor();
   assert.deepEqual((await readCalls(page)).at(-1),{name:"preview_host_action",request:{kind:"install",target:{kind:"managedGlobal"}}});
   await page.keyboard.press("Escape");
   assert.equal(await button(page,"Review install plan").evaluate(node=>node===document.activeElement),true);
@@ -153,12 +156,27 @@ try {
   assert.equal((await readCalls(page)).length,1,"UI choices do not query or execute anything");
   await page.evaluate(()=>window.outcome="legacy");
   await review(page);
-  await plan(page).getByRole("alert").getByText(/does not support reviewed advanced choices/).waitFor();
-  await plan(page).getByText("Advanced choices could not be verified. No installation was started.",{exact:true}).waitFor();
+  await plan(page).getByRole("heading",{name:"Manual install with this CLI",exact:true}).waitFor();
+  await plan(page).getByText("rusty-stack install --env vision-lab",{exact:true}).waitFor();
+  await plan(page).getByText("Your advanced choices remain in Desktop. The manual command does not pass them.",{exact:true}).waitFor();
+  assert.equal(await plan(page).getByRole("alert").count(),0);
   assert.equal(await plan(page).getByRole("button",{name:"Open terminal"}).count(),0);
+  assert.equal(await plan(page).getByRole("button",{name:"Close",exact:true}).evaluate(node=>node===document.activeElement),true);
+  if (process.env.AXE_CORE) {
+    const violations=await page.evaluate(async()=>(await axe.run(document.querySelector("dialog[open]"))).violations.map(item=>item.id));
+    assert.deepEqual(violations,[]);
+  }
   assert.deepEqual((await readCalls(page)).at(-1),{name:"preview_host_action",request});
   await page.keyboard.press("Escape");
   await exact(page,"4 advanced choices to check in this review.").waitFor();
+  assert.equal(await button(page,"Review install plan").evaluate(node=>node===document.activeElement),true);
+
+  await page.evaluate(()=>window.outcome="unsafeLegacy");
+  await review(page);
+  await plan(page).getByRole("alert").getByText(/did not return the exact install plan/).waitFor();
+  assert.equal(await plan(page).getByRole("heading",{name:"Manual install with this CLI"}).count(),0);
+  assert.equal(await plan(page).getByRole("button",{name:"Open terminal"}).count(),0);
+  await page.keyboard.press("Escape");
 
   await page.evaluate(()=>window.outcome="mismatch");
   await review(page);
@@ -168,7 +186,7 @@ try {
 
   await page.evaluate(()=>window.outcome="ready");
   await review(page);
-  await plan(page).getByText("rusty-stack install --env vision-lab --onnx-method migraphx --onnx-version 1.27.1 --vllm-version-lag 0 --vllm-min-age-days 30",{exact:true}).waitFor();
+  await plan(page).getByText("rusty-stack install --env vision-lab --reviewed-target --onnx-method migraphx --onnx-version 1.27.1 --vllm-version-lag 0 --vllm-min-age-days 30",{exact:true}).waitFor();
   await plan(page).getByRole("button",{name:"Cancel"}).click();
   assert.equal((await readCalls(page)).some(call=>call.name==="open_host_terminal"),false);
   await review(page);
@@ -178,7 +196,7 @@ try {
   assert.equal(await exact(page,"4 advanced choices to check in this review.").count(),0);
   assert.equal(await button(page,"Review install plan").evaluate(node=>node===document.activeElement),true);
   await review(page);
-  await plan(page).getByText("rusty-stack install --env vision-lab",{exact:true}).waitFor();
+  await plan(page).getByText("rusty-stack install --env vision-lab --reviewed-target",{exact:true}).waitFor();
   assert.deepEqual((await readCalls(page)).at(-1),{name:"preview_host_action",request:{kind:"install",target:{kind:"named",name:"vision-lab"}}});
   await page.keyboard.press("Escape");
 

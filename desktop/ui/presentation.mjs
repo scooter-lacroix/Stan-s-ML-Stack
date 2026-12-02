@@ -67,8 +67,12 @@ function terminalAvailable(state, action) {
     && (action === "setup" ? state.capabilities.cargo === true : state.runtime.available === true);
 }
 
-export function canLaunch(state, action) {
-  return terminalAvailable(state,action) && !state.hostBusy && !state.job && !state.launching && !state.terminalReceipt;
+export function canLaunch(state, action, {review=action==="install"}={}) {
+  // Install review may return manual instructions even when the CLI or a
+  // terminal is unavailable. Actual launch still requires both.
+  const available=action==="install" && review
+    ? state.startup==="ready" && !state.probing : terminalAvailable(state,action);
+  return available && !state.hostBusy && !state.job && !state.launching && !state.terminalReceipt;
 }
 
 function terminalWait(state) {
@@ -235,7 +239,7 @@ export function guideTerminalNote(state,action) {
     return "Automatic handoff needs both Cargo and a supported terminal. You can still run the command in your target terminal.";
   }
   if (action === "install" && !terminalAvailable(state,action)) {
-    return "The app needs a detected CLI and terminal for handoff. You can run the shown command in the target terminal yourself.";
+    return "Review the selected destination for manual instructions. Opening a terminal from Desktop requires a detected CLI and terminal.";
   }
   return terminalWait(state);
 }
@@ -260,7 +264,7 @@ function guideBody(state, step) {
       + '<li>Use <strong>Verify installed tools</strong> to check what is already present. Missing components can be normal on a fresh machine. Read the actual result before you install.</li>'
       + '<li>If detection fails, confirm the CLI works in the target terminal, then refresh the result. On Windows, check the default WSL distribution; on Flatpak, use the Linux host.</li></ul>'
       + '<div class="actions">' + go("Go to checks","checks","ghost","pulse") + '</div>';
-    default: return '<p class="quiet">When you are ready, open Rusty Stack’s interactive installer. Its prompts explain what will be installed and can request administrator approval for host tools.</p>'
+    default: return '<p class="quiet">When you are ready, review how to start Rusty Stack’s interactive installer. Its prompts explain what will be installed and can request administrator approval for host tools.</p>'
       + '<ul><li>Choose a per-user environment. “Managed default” is a Python environment under your account, not a system-wide Python installation. Use <strong>Choose install environment</strong> to name a separate one. The command review shows which destination will be used.</li>'
       + '<li>Use the terminal to review choices before proceeding. If it fails or you close it, reopen it to see whether setup still needs to run. Run verification afterward to check the result.</li>'
       + '<li>To update later, browse components, select what you want to review, and confirm the final choices in the terminal.</li></ul>'

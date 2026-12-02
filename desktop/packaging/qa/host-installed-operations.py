@@ -19,7 +19,8 @@ HERE = Path(__file__).resolve().parent
 APP_ID = "io.github.scooterlacroix.RustyStack"
 ENV_NAME = "Lab_QA-1"
 # Independent assertions for both the visible string and genuine CLI receipt.
-ADVANCED_COMMAND = (f"rusty-stack install --env {ENV_NAME} --onnx-method migraphx --onnx-version 1.27.1 "
+MANUAL_COMMAND = f"rusty-stack install --env {ENV_NAME}"
+ADVANCED_COMMAND = (f"{MANUAL_COMMAND} --reviewed-target --onnx-method migraphx --onnx-version 1.27.1 "
                     "--vllm-version-lag 0 --vllm-min-age-days 30")
 DISPLAY_SIZE = (1600, 1000)
 OPERATIONS = (
@@ -69,7 +70,7 @@ def exact_package_support():
     return module
 
 
-def set_up_fixture(root, cli):
+def set_up_fixture(root, cli, mode="same-sha"):
     home = root / "home"
     home.mkdir(exist_ok=True, mode=0o700)
     cargo_bin = root / "cargo/bin"
@@ -80,7 +81,7 @@ def set_up_fixture(root, cli):
     bootstrap.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$QA_VENV_RECEIPT"\nexit 77\n', encoding="ascii")
     bootstrap.chmod(0o700)
     wrapper = cargo_bin / "rusty-stack"
-    arguments = ("/usr/bin/python3", "-I", "-B", HERE / "host-installed-operations-cli.py", root, cli)
+    arguments = ("/usr/bin/python3", "-I", "-B", HERE / "host-installed-operations-cli.py", root, cli, mode)
     wrapper.write_text("#!/bin/sh\nexec " + shlex.join(map(str, arguments)) + ' "$@"\n', encoding="utf-8")
     wrapper.chmod(0o700)
     return {"HOME": str(home), "CARGO_HOME": str(cargo_bin.parent)}
@@ -92,12 +93,12 @@ def safe_permissions(flatpak):
             and "org.freedesktop.Flatpak=talk" in permissions)
 
 
-def launch_package(confinement, mode, bundle, stage, cli):
+def launch_package(confinement, mode, bundle, stage, cli, companion_mode):
     try:
         command, env, app_inode, _, commits = confinement.host_launch(mode, bundle, stage)
     except (confinement.Unverified, OSError, subprocess.SubprocessError):
         raise Unverified("exact-package-or-deployment") from None
-    requested = set_up_fixture(stage, cli)
+    requested = set_up_fixture(stage, cli, companion_mode)
     if mode == "appimage":
         env.update(requested)
         return command, env, app_inode, None
@@ -261,12 +262,20 @@ def read_receipt(stage, operation):
     return value
 
 
-def require_schema(stage, phase):
-    witness = wait_for(lambda: read_receipt(stage, phase), "genuine-cli-options-schema-unverified", 12)
-    require(witness == {"kind": phase, "optionsSchema": 1, "readOnly": True}, "wrong-genuine-options-schema-receipt")
+def require_schema(stage, schema, phase, supported):
+    kind = f"schema-{schema}-{phase}"
+    witness = wait_for(lambda: read_receipt(stage, kind), "genuine-cli-options-schema-unverified", 12)
+    expected = {"kind": kind, "supported": supported, "exitCode": 0 if supported else 2, "readOnly": True}
+    require(witness == expected, "wrong-genuine-options-schema-receipt")
 
 
-def operate(win, stage):
+def no_install(stage):
+    require(not (stage / "named.started").exists() and not (stage / "bootstrap").exists(),
+            "installer-started-before-confirmation")
+    require(not (stage / "unexpected-invocation.json").exists(), "unexpected-companion-invocation")
+
+
+def operate(win, stage, companion_mode):
     roles = win.atspi.Role
     text_roles = (roles.TEXT, roles.STATIC, roles.LABEL, roles.PARAGRAPH, roles.STATUS_BAR)
     win.click("Checks", roles.LINK)
@@ -291,39 +300,78 @@ def operate(win, stage):
     win.assert_target()
     win.x("type", "--clearmodifiers", ENV_NAME)
 
-    win.click("Advanced installer settings", roles.TOGGLE_BUTTON, roles.PUSH_BUTTON)
-    win.select("ONNX installation method", 1)  # explicit MIGraphX
-    win.select("MIGraphX wheel version", 2)     # 1.27.1, not the default marker
-    win.select("vLLM version lag", 1)          # explicit 0, not inherit
-    win.select("vLLM minimum release age", 4)  # 30 days
-    win.control("4 advanced choices to check in this review.", *text_roles)
+    def select_advanced():
+        win.click("Advanced installer settings", roles.TOGGLE_BUTTON, roles.PUSH_BUTTON)
+        win.select("ONNX installation method", 1)  # explicit MIGraphX
+        win.select("MIGraphX wheel version", 2)     # 1.27.1, not the default marker
+        win.select("vLLM version lag", 1)          # explicit 0, not inherit
+        win.select("vLLM minimum release age", 4)  # 30 days
+        win.control("4 advanced choices to check in this review.", *text_roles)
 
-    def preview(phase):
+    supported = companion_mode == "combined"
+
+    def preview(index):
+        win.control("Review install plan", roles.PUSH_BUTTON)
+        (stage / f"preview-{index}-expected").touch(exist_ok=False)
         win.click("Review install plan", roles.PUSH_BUTTON)
         win.control("Review installation", roles.HEADING)
-        require_schema(stage, phase)
-        win.control(ADVANCED_COMMAND, *text_roles)
-        require(not (stage / "named.started").exists(), "installer-started-before-confirmation")
+        require_schema(stage, "target", f"preview-{index}", supported)
+        if supported:
+            require_schema(stage, "options", f"preview-{index}", True)
+            win.control(ADVANCED_COMMAND, *text_roles)
+        else:
+            win.control("Manual install with this CLI", roles.HEADING)
+            win.control(MANUAL_COMMAND, *text_roles)
+            win.control("Close", roles.PUSH_BUTTON)
+            require(not win.find_control("Open terminal", (roles.PUSH_BUTTON,)),
+                    "unattested-plan-exposed-terminal")
+            require(not win.find_control(ADVANCED_COMMAND, text_roles), "unattested-plan-exposed-advanced-command")
+        no_install(stage)
 
-    preview("schema-preview-1")
-    win.click("Cancel", roles.PUSH_BUTTON)
-    wait_for(lambda: not win.find_control("Review installation", (roles.HEADING,)), "cancelled-plan-did-not-close")
-    require(not (stage / "named.started").exists() and not (stage / "bootstrap").exists(),
-            "cancelled-plan-started-an-installer")
-    preview("schema-preview-2")
+    def close(button):
+        win.click(button, roles.PUSH_BUTTON)
+        wait_for(lambda: not win.find_control("Review installation", (roles.HEADING,)), "review-did-not-close")
+        no_install(stage)
+
+    if not supported:
+        # Check both ordinary omission and real advanced choices against the
+        # same locked CLI. Manual plans are useful but never terminal authority.
+        preview(1)
+        close("Close")
+        select_advanced()
+        preview(2)
+        close("Close")
+        require(not list(stage.glob("schema-options-*.json"))
+                and not list(stage.glob("schema-*-terminal.json")), "unexpected-unattested-install-probe")
+        return {"checks": results, "named": {"kind": "named", "mode": "manualOnly",
+                "ordinaryManualPlanObserved": True, "advancedManualPlanObserved": True,
+                "targetSchemaSupported": False, "targetProbes": 2, "optionsProbes": 0,
+                "terminalHandoff": False, "createdEnvironment": False, "settingsWritten": False}}
+
+    select_advanced()
+    preview(1)
+    close("Cancel")
+    preview(2)
+    win.control("Open terminal", roles.PUSH_BUTTON)
     (stage / "confirm-input-expected").touch(exist_ok=False)
     win.click("Open terminal", roles.PUSH_BUTTON)
-    require_schema(stage, "schema-terminal")
+    require_schema(stage, "target", "launch-gate", True)
+    require_schema(stage, "options", "launch-gate", True)
+    require_schema(stage, "target", "terminal", True)
+    require_schema(stage, "options", "terminal", True)
     named = wait_for(lambda: read_receipt(stage, "named"), "real-terminal-bootstrap-unverified", 30)
     require(named == {"kind": "named", "exitCode": 1, "interactive": True, "exactNamedTarget": True,
                       "advancedArgvMatched": True, "createdEnvironment": False, "settingsWritten": False}
-            and not (stage / "named-before-test-confirm.json").exists(), "wrong-genuine-install-receipt")
-    return {"checks": results, "named": {**named, "cancelledPlanWasInert": True, "observedExactCommand": True,
-             "optionsSchema": 1, "previewQueries": 2, "terminalRecheckedSchema": True}}
+            and not (stage / "named-before-test-confirm.json").exists()
+            and not (stage / "unexpected-invocation.json").exists(), "wrong-genuine-install-receipt")
+    return {"checks": results, "named": {**named, "mode": "combined", "cancelledPlanWasInert": True,
+             "observedExactCommand": True, "targetSchemaSupported": True, "targetProbes": 4,
+             "optionsProbes": 4, "terminalRecheckedSchemas": True}}
 
 
 def probe(options, workspace):
-    report = {"schemaVersion": 2, "package": options.package, "status": "unverified"}
+    report = {"schemaVersion": 3, "package": options.package, "status": "unverified",
+              "mode": options.mode, "packageSource": options.package_source, "companionSource": options.companion_source}
     try:
         stage = workspace / "package"
         stage.mkdir(mode=0o700)
@@ -341,7 +389,7 @@ def probe(options, workspace):
             raise Unverified("artifact-checksum") from None
         report["cliSha256"] = sha256(options.cli)
         require(report["cliSha256"] == options.cli_sha256, "wrong-source-built-companion")
-        command, env, owned_app, commits = launch_package(confinement, options.package, options.bundle, stage, options.cli)
+        command, env, owned_app, commits = launch_package(confinement, options.package, options.bundle, stage, options.cli, options.mode)
         if commits:
             report["flatpakCommit"], report["runtimeCommit"] = commits
         try:
@@ -354,7 +402,7 @@ def probe(options, workspace):
             raise Unverified("private-atspi-unavailable") from None
         with confinement.ordinary_process(command, env) as process:
             window = NativeWindow(Atspi, confinement, process, owned_app)
-            report.update(operate(window, stage))
+            report.update(operate(window, stage, options.mode))
         report.update(status="verified", inputMethod="private-native-x11-xtest",
                       displayProof="owned window and accessible visible result",
                       installedComponents=False, privilegeChanges=False)
@@ -377,11 +425,24 @@ def main():
     parser.add_argument("cli", type=Path)
     parser.add_argument("cli_sha256")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--package-source", required=True, help="exact package source commit")
+    parser.add_argument("--mode", choices=("same-sha", "combined"), default="same-sha")
+    parser.add_argument("--companion-source", help="required only for locally owner-approved combined qualification")
     parser.add_argument("--private-workspace", type=Path, help=argparse.SUPPRESS)
     options = parser.parse_args()
     if (not sys.platform.startswith("linux") or os.geteuid() == 0
             or not re.fullmatch(r"[0-9a-f]{64}", options.cli_sha256)):
         parser.error("requires an ordinary Linux user and the source build receipt SHA-256")
+    same = options.mode == "same-sha"
+    if not re.fullmatch(r"[0-9a-f]{40}", options.package_source):
+        parser.error("provide the exact package source commit")
+    if same and options.companion_source is not None:
+        parser.error("same-sha mode builds its companion from the package source")
+    if not same and (not re.fullmatch(r"[0-9a-f]{40}", options.companion_source or "")
+                     or options.companion_source == options.package_source):
+        parser.error("combined mode requires a distinct approved companion source commit")
+    if same:
+        options.companion_source = options.package_source
     options.bundle = options.bundle.resolve(strict=True)
     options.cli = options.cli.resolve(strict=True)
     options.output = Path(os.path.abspath(options.output))
@@ -415,7 +476,10 @@ def main():
         args = ["/usr/bin/dbus-run-session", "--", "/usr/bin/xvfb-run", "-a", "-s",
                 "-screen 0 1920x1080x24 -nolisten tcp", sys.executable, "-B", __file__,
                 options.package, str(options.bundle), str(options.cli), options.cli_sha256,
-                str(options.output), "--private-workspace", str(workspace)]
+                str(options.output), "--package-source", options.package_source, "--mode", options.mode]
+        if not same:
+            args.extend(("--companion-source", options.companion_source))
+        args.extend(("--private-workspace", str(workspace)))
         try:
             with subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL, start_new_session=True) as process:
@@ -429,7 +493,7 @@ def main():
             exit_code = 1
         if not options.output.is_file():
             with options.output.open("x", encoding="ascii") as output:
-                json.dump({"schemaVersion": 2, "package": options.package, "status": "unverified",
+                json.dump({"schemaVersion": 3, "package": options.package, "status": "unverified",
                            "reason": "private-native-display-did-not-produce-receipt"}, output)
         return exit_code
 

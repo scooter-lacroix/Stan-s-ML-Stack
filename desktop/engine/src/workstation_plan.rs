@@ -1,6 +1,6 @@
 //! Typed host workbench requests. Never marshal a renderer-defined executable,
 //! arbitrary path, flags, shell text, package manager, or sudo credentials.
-use crate::{checked_selection, InstallOptions};
+use crate::{checked_selection, install_options::InstallSchema, InstallOptions};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -107,7 +107,7 @@ impl InstallTarget {
     }
     fn description(&self) -> String {
         match self {
-            Self::ManagedGlobal {} => "Requests the per-user managed environment at ~/.mlstack/global/. Some existing component installers may instead use a Python path already saved in ~/.mlstack_env. Check the interpreter printed in the terminal before applying.".into(),
+            Self::ManagedGlobal {} => "Requests Rusty Stack’s per-user managed environment at ~/.mlstack/global/, not the system Python installation.".into(),
             Self::Named { name } => format!("Selects the named Python environment ~/.mlstack/envs/{name}/ instead of the managed default."),
         }
     }
@@ -171,6 +171,8 @@ pub struct HostActionPlan {
 const UNINSTALL_COMMAND: &str = "rusty-stack uninstall --keep-rocm";
 const MANUAL_UNINSTALL_EFFECT: &str = "Keeps ROCm/amdgpu system packages and /opt/rocm; does not request purging ~/.mlstack/. Targets detected Python ML packages in the CLI’s canonical interpreter, Rusty environment/shell sourcing files, and the installed-component registry.";
 const MANUAL_UNINSTALL_CAUTION: &str = "Manual only: this installed CLI may request sudo for cleanup even with --keep-rocm, and its normal uninstall notice does not stop for confirmation. Verify the Python target and back up the relevant files before running anything yourself.";
+const REVIEWED_TARGET: &str = "--reviewed-target";
+const CONFIGURATION_GUIDANCE: &str = "In the terminal, choose components and use Configuration before Confirm. Use n to continue without saving changes; s saves configuration.";
 const INSTALL_CAUTION: &str = "The installer may create the environment and fetch packages. Review its component and dependency choices in the terminal; some selected components can affect the host as well as the Python environment. A terminal receipt is not an installation result.";
 
 pub(crate) fn describe_host_action(request: &HostActionRequest) -> Result<HostActionPlan, String> {
@@ -185,8 +187,8 @@ pub(crate) fn describe_host_action(request: &HostActionRequest) -> Result<HostAc
         HostActionRequest::Install { target, options } => {
             target.validate()?;
             let argv = options.arguments()?;
-            let mut command = target.command();
-            let mut cautions = vec![INSTALL_CAUTION.into(), "In the terminal, choose your components and use Configuration before Confirm. Use n to continue without saving changes; s saves configuration.".into()];
+            let mut command = format!("{} {REVIEWED_TARGET}", target.command());
+            let mut cautions = vec![INSTALL_CAUTION.into(), CONFIGURATION_GUIDANCE.into()];
             if !argv.is_empty() {
                 command.push(' ');
                 command.push_str(&argv.join(" "));
@@ -236,6 +238,50 @@ pub(crate) fn describe_host_action(request: &HostActionRequest) -> Result<HostAc
 }
 
 impl HostActionRequest {
+    pub(crate) fn install_contracts(&self) -> impl Iterator<Item = InstallSchema> {
+        [
+            matches!(self, Self::Install { .. }).then_some(InstallSchema::Target),
+            self.has_install_options().then_some(InstallSchema::Options),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    pub(crate) fn manual_install(
+        &self,
+        missing: InstallSchema,
+        host: &HostActionTarget,
+    ) -> Option<HostActionPlan> {
+        let Self::Install { target, .. } = self else {
+            return None;
+        };
+        let where_to_run = match host {
+            HostActionTarget::Linux {} => "this Linux machine".into(),
+            HostActionTarget::FlatpakHost {} => "the Linux host, outside the Flatpak".into(),
+            HostActionTarget::Wsl2 { distribution } => {
+                format!("the WSL 2 distribution {distribution}")
+            }
+        };
+        let mut cautions = vec![
+            missing.explanation().into(),
+            "The shown command is manual guidance only. Check the environment in your terminal before continuing. If the CLI is missing, use Guided setup first.".into(),
+            CONFIGURATION_GUIDANCE.into(),
+        ];
+        if matches!(target, InstallTarget::ManagedGlobal {}) {
+            cautions.push("An older companion can use a Python path already saved in ~/.mlstack_env. Confirm the interpreter in the terminal before applying; cancel if it is not the intended one.".into());
+        }
+        if self.has_install_options() {
+            cautions.push("The shown manual command does not apply the advanced choices you selected here. Choose them in Configuration if your terminal installer offers those settings.".into());
+        }
+        Some(HostActionPlan {
+            disposition: Disposition::ManualOnly,
+            target: None,
+            commands: vec![target.command()],
+            effects: vec![format!("Manual steps are for {where_to_run}. Desktop will not open a terminal for this plan.")],
+            cautions,
+        })
+    }
+
     pub(crate) fn has_install_options(&self) -> bool {
         matches!(self, Self::Install { options, .. } if options.is_active())
     }
@@ -252,6 +298,7 @@ impl HostActionRequest {
                     InstallTarget::ManagedGlobal {} => vec!["install"],
                     InstallTarget::Named { name } => vec!["install-env", name],
                 };
+                args.push(REVIEWED_TARGET);
                 args.extend(options.arguments()?);
                 Ok(args)
             }
@@ -401,20 +448,23 @@ mod tests {
         assert_eq!(view["disposition"], "terminal");
         assert_eq!(
             view["commands"],
-            json!(["rusty-stack install --env Lab_1-test"])
+            json!(["rusty-stack install --env Lab_1-test --reviewed-target"])
         );
         assert_eq!(
             request.terminal_arguments(true).unwrap(),
-            ["install-env", "Lab_1-test"]
+            ["install-env", "Lab_1-test", "--reviewed-target"]
         );
         assert!(request.terminal_arguments(false).is_err());
 
         let default = action(json!({"kind":"install","target":{"kind":"managedGlobal"}}));
         assert_eq!(
             describe_host_action(&default).unwrap().commands,
-            ["rusty-stack install --global"]
+            ["rusty-stack install --global --reviewed-target"]
         );
-        assert_eq!(default.terminal_arguments(true).unwrap(), ["install"]);
+        assert_eq!(
+            default.terminal_arguments(true).unwrap(),
+            ["install", "--reviewed-target"]
+        );
         assert!(serde_json::from_value::<HostActionRequest>(json!({
             "kind":"install","target":{"kind":"managedGlobal","name":"other"}
         }))
@@ -443,12 +493,13 @@ mod tests {
         }));
         assert!(request.has_install_options());
         assert_eq!(describe_host_action(&request).unwrap().commands,
-            ["rusty-stack install --env lab --onnx-method migraphx --onnx-version default --vllm-version-lag 0 --vllm-min-age-days 90"]);
+            ["rusty-stack install --env lab --reviewed-target --onnx-method migraphx --onnx-version default --vllm-version-lag 0 --vllm-min-age-days 90"]);
         assert_eq!(
             request.terminal_arguments(true).unwrap(),
             [
                 "install-env",
                 "lab",
+                "--reviewed-target",
                 "--onnx-method",
                 "migraphx",
                 "--onnx-version",
@@ -463,7 +514,10 @@ mod tests {
         let inherited =
             action(json!({"kind":"install","target":{"kind":"managedGlobal"},"options":{}}));
         assert!(!inherited.has_install_options());
-        assert_eq!(inherited.terminal_arguments(true).unwrap(), ["install"]);
+        assert_eq!(
+            inherited.terminal_arguments(true).unwrap(),
+            ["install", "--reviewed-target"]
+        );
         for invalid in [
             json!({"onnxVersion":"1.25.0"}),
             json!({"onnxMethod":"source","onnxVersion":"1.27.1"}),

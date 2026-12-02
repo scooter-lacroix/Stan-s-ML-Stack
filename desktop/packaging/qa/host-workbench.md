@@ -34,8 +34,15 @@ transaction across Windows distribution registration changes. The shared
 operation lease lasts until the terminal **launcher** receipt, not the end
 of an independently detached installer.
 
-For installing, the confirmed terminal receives either `install --global`
-(the unchanged managed per-user default) or `install --env NAME`.
+For installing, a supported companion receives either `install --global
+--reviewed-target` (the managed per-user default) or `install --env NAME
+--reviewed-target`. The native preview and launch gate require the genuine
+companion's read-only `install --target-schema` response
+`RUSTY_INSTALL_TARGET/1`, and the actual terminal rechecks it. A
+companion without target v1, including the current standalone desktop
+source build, receives only that schema probe: the workbench shows the
+after-review manual command without `--reviewed-target` or advanced
+flags and does not open a terminal.
 Names are 1–64 ASCII characters, start with a letter/digit, then use
 letters, digits, underscore, or hyphen. `global` is reserved. The shell
 rechecks the fixed managed directories before dispatch and again inside
@@ -68,13 +75,14 @@ normally. A normal first launch can still create the CLI's default config.
 
 These choices do not modify package/Python backend policy, force-reinstall,
 batch, permissions, sudo, or component selection. The desktop checks the
-actual installed companion's exact read-only capability string only when
-explicit choices are reviewed, then checks again in the actual terminal
-before invoking install. If the companion cannot prove support, no
-advanced installation runs. For a legacy companion, keep installer
-defaults in Desktop; select components, enter **Configuration** in the
-terminal, use the ONNX/vLLM rows, and press **n** to continue without
-saving. **s** explicitly persists editable settings in the CLI.
+actual installed companion's options-v1 marker only after target v1
+passes and only when explicit choices are reviewed. It checks both again
+before handoff and inside the terminal. A missing target marker prevents
+both the options probe and any installer launch. A missing options
+marker prevents the advanced launch. If following the manual
+instructions in your own terminal, select components and use
+**Configuration** for the ONNX/vLLM rows; **n** continues without
+saving and **s** explicitly saves editable CLI settings.
 
 A selected update opens the real interactive `update ID [ID ...]`.
 The desktop confirmation never replaces the CLI update choice; there is
@@ -100,7 +108,9 @@ From the exact reviewed checkout:
 ```sh
 cargo build --locked --manifest-path rusty-stack/Cargo.toml --bin rusty-stack
 python3 -I -B desktop/packaging/qa/host-workbench-cli.py rusty-stack/target/debug/rusty-stack --install-options-mode new
-# Use --install-options-mode legacy with an older build to prove it refuses advanced execution.
+# With an older genuine companion, use --install-options-mode legacy.
+# Only with a locally prebuilt, owner-approved target-v1 companion:
+# python3 -I -B desktop/packaging/qa/host-workbench-cli.py /path/to/combined/rusty-stack --target-mode combined --install-options-mode new
 ```
 
 The fixture uses fresh private HOME directories and the actual immutable
@@ -108,11 +118,12 @@ dispatcher. It records the genuine companion version and SHA-256, invokes
 the real selected GPU capability benchmark (no GPU is a valid honest
 result), and compares real core, enhanced and build JSON item inventories
 and computed exit codes. A benign fixture marker proves enhanced reads
-the chosen HOME. In a local pseudo-terminal, the genuine CLI must reach
-the requested named target, but an intentionally failing isolated Python
-bootstrap records the exact requested venv destination and prevents
-creation. No component, named venv, service, or system installation is
-performed. This is not proof WSL or Flatpak ran, nor authorization to run
+the chosen HOME. The same-source companion must stop before bootstrap
+in the local pseudo-terminal: options capability alone is not target
+attestation. The explicitly approved combined companion must reach
+the requested named target. An intentionally failing isolated Python
+bootstrap captures the exact destination and stops before creation.
+No component, named venv, service, or system installation is performed. This is not proof WSL or Flatpak ran, nor authorization to run
 a real network/bootstrap install.
 
 ## Packaged acceptance (separate receipts)
@@ -122,13 +133,14 @@ a real network/bootstrap install.
    genuine benchmark and enhanced check, with raw JSON and exit statuses
    matching the local fixture. Verify Cancel/progress and that a terminal
    request cannot start before confirmation.
-2. Confirm a fresh named plan and the managed-global plan show distinct
-   exact commands. In a private pseudo-terminal against the same genuine
-   companion, use the deterministic failing bootstrap above, assert the
-   requested managed path and that no venv was created. Invalid names,
-   altered roots and alternate CLI flags must not start it. Uninstall and
-   reinstall must remain manual-only, with no launch button or privilege
-   prompt spawned by the desktop.
+2. Verify distinct manual-only named and managed-global commands when
+   the companion lacks target v1, and prove no terminal handoff. Only a
+   separately approved combined binary can qualify the confirmed
+   named target and controlled bootstrap. Invalid names, altered roots
+   and alternate flags must not start it. Uninstall and reinstall
+   remain manual-only, with no desktop-launched privilege prompts.
+   See [installed Linux qualification](host-installed-operations.md)
+   for separate exact AppImage and Flatpak receipts.
 3. Repeat the benign checks through the actual installed Flatpak host
    bridge and, separately, from the Windows EXE's explicitly selected
    existing test WSL 2 distribution. The user must provision the
