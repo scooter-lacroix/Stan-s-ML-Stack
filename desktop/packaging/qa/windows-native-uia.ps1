@@ -244,26 +244,36 @@ if ($Route -eq 'Frames') {
         if ($linkMatches.Count -eq 1) { return $linkMatches[0] }
     }
 
-    function Find-VerifiedRailPoint {
-        param ([System.Windows.Automation.AutomationElement] $Link)
+    function Reveal-OwnedNamedControl {
+        param ([System.Windows.Automation.AutomationElement] $VisibilityControl, [string] $ExactVisibleName)
         [RustyQaKeys]::AssertForeground($window)
-        if ($Link.Current.IsOffscreen) {
-            $pattern = $null
-            if (-not $Link.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern,[ref] $pattern)) {
-                throw 'The real rail link is offscreen and exposes no standard UIA ScrollItemPattern.'
-            }
-            $pattern.ScrollIntoView() # No synthetic focus or invocation.
-            $null = Wait-WhileForeground {
-                param($expectedRailLink)
-                -not $expectedRailLink.Current.IsOffscreen
-            } 'the active rail link in view' -ForegroundArguments @($Link)
+        if ($VisibilityControl.Current.Name -cne $ExactVisibleName) { throw 'The owned control did not retain its exact expected name.' }
+        if (-not $VisibilityControl.Current.IsOffscreen) { return $false }
+        $pattern = $null
+        if (-not $VisibilityControl.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern,[ref] $pattern)) {
+            throw 'The real named control is offscreen and exposes no standard UIA ScrollItemPattern.'
         }
-        $bounds = $Link.Current.BoundingRectangle
+        $pattern.ScrollIntoView() # No synthetic focus or invocation.
+        $null = Wait-WhileForeground {
+            param($expectedVisibleControl)
+            -not $expectedVisibleControl.Current.IsOffscreen
+        } 'the named control in view' -ForegroundArguments @($VisibilityControl)
+        return $true
+    }
+
+    function Find-VerifiedControlPoint {
+        param ([System.Windows.Automation.AutomationElement] $TargetControl, [string] $ExactControlName)
+        [RustyQaKeys]::AssertForeground($window)
+        if ($TargetControl.Current.Name -cne $ExactControlName -or -not $TargetControl.Current.IsEnabled) {
+            throw 'The exact named owned control was missing or disabled before the physical click.'
+        }
+        $repositioned = Reveal-OwnedNamedControl $TargetControl $ExactControlName
+        $bounds = $TargetControl.Current.BoundingRectangle
         if ($bounds.IsEmpty -or $bounds.Width -le 1 -or $bounds.Height -le 1) {
-            throw 'The exact named rail link had no usable accessible screen bounds.'
+            throw 'The exact named control had no usable accessible screen bounds.'
         }
         $point = [System.Windows.Point]::new(0,0)
-        if (-not $Link.TryGetClickablePoint([ref]$point)) {
+        if (-not $TargetControl.TryGetClickablePoint([ref]$point)) {
             # Some providers omit the preferred clickable point. The
             # rectangle midpoint is only a candidate and must still pass
             # both native and exact UI Automation hit-testing.
@@ -273,17 +283,17 @@ if ($Route -eq 'Frames') {
         $y = [int][Math]::Round($point.Y)
         $screen = [System.Windows.Point]::new($x,$y)
         if (-not $bounds.Contains($screen)) {
-            throw 'The reported clickable point was not inside the exact named rail link.'
+            throw 'The reported clickable point was not inside the exact named control.'
         }
         [RustyQaKeys]::CheckOwnedPoint($window,$x,$y)
         $node = [System.Windows.Automation.AutomationElement]::FromPoint($screen)
         $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
         for ($depth = 0; $depth -lt 8 -and $null -ne $node; $depth++) {
-            if ($node.Equals($Link)) { return @{x=$x;y=$y} }
+            if ($node.Equals($TargetControl)) { return @{x=$x;y=$y;revealedByScrollItem=$repositioned} }
             if ($node.Equals($automation)) { break }
             $node = $walker.GetParent($node)
         }
-        throw 'The owned native hit did not identify the exact named accessible rail link.'
+        throw 'The owned native hit did not identify the exact named accessible control.'
     }
 
     function Read-ScopedNamedFocus {
@@ -301,14 +311,62 @@ if ($Route -eq 'Frames') {
         return @{name=$safeName; controlType=$focused.Current.ControlType.ProgrammaticName}
     }
 
+    function Find-FrameButton {
+        param ([string] $ExactButtonName)
+        $buttonName = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::NameProperty,$ExactButtonName)
+        $buttonType = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button)
+        $condition = [System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@($buttonName,$buttonType))
+        $buttonMatches = $automation.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+        if ($buttonMatches.Count -gt 1) { throw "Accessible diagnostics button '$ExactButtonName' was not unique." }
+        if ($buttonMatches.Count -eq 1) { return $buttonMatches[0] }
+    }
+
+    function Read-FrameButtonFacts {
+        param ([string] $ExactButtonName)
+        $button = Find-FrameButton $ExactButtonName
+        if ($null -eq $button) { return @{present=$false} }
+        $current = $button.Current
+        return @{present=$true; name=$ExactButtonName; controlType=$current.ControlType.ProgrammaticName
+            enabled=$current.IsEnabled; focusable=$current.IsKeyboardFocusable; focused=$current.HasKeyboardFocus
+            offscreen=$current.IsOffscreen}
+    }
+
+    function Read-FramePreparationState {
+        # Never enumerate text fields or broad accessibility trees. Queries
+        # name only the product's known route headings and frame diagnostics.
+        $activeRoutes = [Collections.Generic.List[string]]::new()
+        foreach ($routeKey in @('checks','overview','components')) {
+            if ($null -ne (Find-AppControl $titles[$routeKey])) { $activeRoutes.Add($routeKey) }
+        }
+        $statuses = @{}
+        foreach ($statusKey in @('loading','loadFailed','prepared')) {
+            $statusLabel = $frameStatusLabels[$statusKey]
+            if ($null -ne (Find-AppControl $statusLabel)) { $statuses[$statusKey] = $statusLabel }
+        }
+        $buttons = @{}
+        foreach ($buttonName in @('Measure frame timing','Start 8-second capture','Cancel frame capture')) {
+            $buttons[$buttonName] = Read-FrameButtonFacts $buttonName
+        }
+        return @{activeRoutes=$activeRoutes.ToArray(); statusLabels=$statuses; controls=$buttons
+            diagnosticsHeadingPresent=($null -ne (Find-AppControl 'Frame diagnostics'))}
+    }
+
     $railLinks = @{}
     $railLabels = @{checks='Checks';overview='Overview';components='Components'}
     $titles = @{checks='Check your workstation.';overview='Your ML workstation.';components='Explore components.'}
+    # Windows PowerShell 5.1 can read BOM-less files as legacy ANSI.
+    $frameStatusLabels = @{
+        loading=('Loading local frame diagnostics' + [string][char]0x2026)
+        loadFailed='Frame diagnostics could not load. Close and reopen Rusty Stack Desktop to try again. Other checks still work.'
+        prepared='Wait briefly after starting, then switch between Overview and Components or try a component filter. Finish before the 8 seconds end and return to Checks for results or to cancel. Keep this window visible and active.'
+    }
     $captureDurationMs = 8000
     $edgeGraceMs = 250
     $observations = [Collections.Generic.List[object]]::new()
     $receipt = @{route=$Route;windowPid=$AppPid;inputMode='owned-pointer-focus-and-keyboard';foregroundVerified=$false
-        reportReadMethod='readonly-ui-automation';arm=$null;reopen=$null;readAtMs=$null;captureJson=$null;failure=$null}
+        reportReadMethod='readonly-ui-automation';preArm=@{};arm=$null;reopen=$null;readAtMs=$null;captureJson=$null;failure=$null}
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $stage = 'locate-owned-rail'
     $from = 'checks'
@@ -355,16 +413,47 @@ if ($Route -eq 'Frames') {
                 Find-RailLink $requestedRailName
             } "navigation link '$railName'" -AppStateArguments @($railName)
         }
-        $stage = 'prepare-opt-in-diagnostics'
+        $stage = 'open-checks-with-keyboard'
         Focus-AndPressEnter $railLinks.checks 'Checks'
-        $begin = Wait-AppState { Find-AppControl 'Measure frame timing' } 'optional frame timing control'
-        Focus-AndPressEnter $begin 'Measure frame timing'
-        $confirm = Wait-AppState { Find-AppControl 'Start 8-second capture' } 'explicit frame timing confirmation'
-        $confirm.SetFocus()
+        $null = Wait-AppState { Find-AppControl 'Check your workstation.' } 'Checks route before diagnostics'
+        $receipt.preArm.before = Read-FramePreparationState
+
+        $stage = 'find-owned-measure-button'
+        $measure = Wait-AppState { Find-FrameButton 'Measure frame timing' } 'optional frame timing button'
+        $stage = 'verify-owned-measure-hit'
+        $measurePoint = Find-VerifiedControlPoint $measure 'Measure frame timing'
+        $receipt.preArm.measureClick = @{x=$measurePoint.x;y=$measurePoint.y;hitVerified=$true;sent=$false
+            control='Measure frame timing';input='owned-native-pointer';revealedByScrollItem=$measurePoint.revealedByScrollItem}
+        $stage = 'activate-measure-with-pointer'
+        [RustyQaKeys]::ClickOwnedPoint($window,$measurePoint.x,$measurePoint.y)
+        $receipt.preArm.measureClick.sent = $true
+
+        $stage = 'wait-loaded-frame-confirmation'
+        # The loaded module replaces Measure. Reacquire Start and the
+        # allowlisted status from the live tree; never reuse the old button.
+        $confirm = Wait-AppState {
+            param($moduleFailureLabel)
+            [RustyQaKeys]::AssertForeground($window)
+            if ($null -ne (Find-AppControl $moduleFailureLabel)) {
+                throw 'The installed app reported that local frame diagnostics could not load.'
+            }
+            Find-FrameButton 'Start 8-second capture'
+        } 'explicit frame timing confirmation' -AppStateArguments @($frameStatusLabels.loadFailed)
+        $receipt.preArm.prepared = Read-FramePreparationState
+
+        $stage = 'reveal-start-without-changing-focus'
+        $receipt.preArm.startRevealedByScrollItem = Reveal-OwnedNamedControl $confirm 'Start 8-second capture'
+
+        $stage = 'verify-natural-start-focus'
+        # The product deliberately hands focus from the real pointer action to
+        # Start. Require the native user-facing focus transfer before Enter;
+        # do not repair it or start with a second pointer action.
         $null = Wait-WhileForeground {
             param($confirmationControl)
-            $confirmationControl.Current.HasKeyboardFocus
-        } 'capture confirmation focus' -ForegroundArguments @($confirm)
+            $confirmationControl.Current.IsEnabled -and $confirmationControl.Current.IsKeyboardFocusable -and
+                $confirmationControl.Current.HasKeyboardFocus -and -not $confirmationControl.Current.IsOffscreen
+        } 'focus transferred to the visible Start button' -ForegroundArguments @($confirm)
+        $receipt.preArm.armInput = 'Enter from the focused Start button'
         $watch.Restart()
         $stage = 'arm-capture'
         $armPressed = $watch.Elapsed.TotalMilliseconds
@@ -387,7 +476,7 @@ if ($Route -eq 'Frames') {
             $title = $titles[$to]
 
             $stage = 'verify-owned-rail-hit'
-            $point = Find-VerifiedRailPoint $activeLink
+            $point = Find-VerifiedControlPoint $activeLink $railLabels[$from]
             $pointer = @{x=$point.x;y=$point.y;atMs=$watch.Elapsed.TotalMilliseconds;hitVerified=$true}
             $inProgress.pointer = $pointer
             $stage = 'focus-current-rail-with-pointer'
@@ -456,6 +545,10 @@ if ($Route -eq 'Frames') {
         if ($foreground) { try { $focus = Read-ScopedNamedFocus } catch { } }
         $receipt.failure = @{stage=$stage;turn=$turn;fromRoute=$from;foreground=$foreground;lastOwnedFocus=$focus
             atMs=$watch.Elapsed.TotalMilliseconds;reason=$message;currentTurn=$inProgress}
+        if ($null -eq $armPressed -and $foreground) {
+            try { $receipt.failure.preArmState = Read-FramePreparationState }
+            catch { $receipt.failure.preArmStateError = [string]$_.Exception.Message }
+        }
         # One ordinary report read after natural expiry, never a new capture,
         # focus recovery or cross-window input. Keep the failing disposition.
         if ($null -ne $armPressed -and $foreground -and $null -eq $receipt.captureJson -and $stage -cne 'read-readonly-receipt') {

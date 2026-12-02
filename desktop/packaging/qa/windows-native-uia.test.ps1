@@ -16,6 +16,8 @@ namespace System.Windows.Automation {
     public sealed class ControlType {
         public static readonly ControlType Hyperlink = new ControlType("ControlType.Hyperlink");
         public static readonly ControlType Edit = new ControlType("ControlType.Edit");
+        public static readonly ControlType Button = new ControlType("ControlType.Button");
+        public static readonly ControlType Text = new ControlType("ControlType.Text");
         public string ProgrammaticName { get; private set; }
         private ControlType(string name) { ProgrammaticName = name; }
     }
@@ -35,6 +37,10 @@ namespace System.Windows.Automation {
         public AutomationElement Current { get { return this; } }
         public ControlType ControlType { get; private set; }
         public string Name { get; private set; }
+        public bool IsEnabled { get; set; } = true;
+        public bool IsKeyboardFocusable { get; set; } = true;
+        public bool HasKeyboardFocus { get; set; }
+        public bool IsOffscreen { get; set; }
         public AutomationElement(string name, ControlType controlType) { Name = name; ControlType = controlType; }
     }
     public sealed class ElementNotAvailableException : Exception {}
@@ -45,6 +51,8 @@ namespace System.Windows.Automation {
 # dynamic-scope regression cannot hide behind the retry timer.
 $automation = [pscustomobject] @{
     Requested = [Collections.Generic.List[string]]::new()
+    Named = @{}
+    Buttons = @{}
     Focus = [System.Windows.Automation.AutomationElement]::new('Overview',[System.Windows.Automation.ControlType]::Hyperlink)
 }
 $automation | Add-Member -MemberType ScriptMethod -Name FindAll -Value {
@@ -53,6 +61,16 @@ $automation | Add-Member -MemberType ScriptMethod -Name FindAll -Value {
         throw 'The rail query must stay inside the descendant subtree.'
     }
     $byName,$byType = $Condition.Conditions
+    if ([object]::ReferenceEquals($byType.Value,[System.Windows.Automation.ControlType]::Button)) {
+        if ($byName.Property -cne 'Name' -or $byType.Property -cne 'ControlType' -or
+            $byName.Value -cnotin @('Measure frame timing','Start 8-second capture','Cancel frame capture')) {
+            throw 'Unexpected or too-broad diagnostic control query.'
+        }
+        if ($this.Buttons.ContainsKey($byName.Value)) {
+            return ,([System.Windows.Automation.AutomationElement[]]@($this.Buttons[$byName.Value]))
+        }
+        return ,([System.Windows.Automation.AutomationElement[]]@())
+    }
     if ($byName.Property -cne 'Name' -or $byType.Property -cne 'ControlType' -or
         -not [object]::ReferenceEquals($byType.Value,[System.Windows.Automation.ControlType]::Hyperlink)) {
         throw 'The production rail query did not require an exact named hyperlink.'
@@ -67,13 +85,19 @@ $automation | Add-Member -MemberType ScriptMethod -Name FindAll -Value {
 }
 $automation | Add-Member -MemberType ScriptMethod -Name FindFirst -Value {
     param($Scope,$Condition)
-    if ($Scope.ToString() -cne 'Descendants' -or $Condition.Property -cne 'HasKeyboardFocus' -or $Condition.Value -ne $true) {
+    if ($Scope.ToString() -cne 'Descendants') { throw 'An observation left the owned subtree.' }
+    if ($Condition.Property -ceq 'Name') {
+        if ($this.Named.ContainsKey($Condition.Value)) { return $this.Named[$Condition.Value] }
+        return $null
+    }
+    if ($Condition.Property -cne 'HasKeyboardFocus' -or $Condition.Value -ne $true) {
         throw 'Scoped failure diagnostics must stay inside the owned descendant focus subtree.'
     }
     return $this.Focus
 }
 
-foreach ($helperName in @('Wait-AppState','Find-RailLink','Read-ScopedNamedFocus')) {
+foreach ($helperName in @('Wait-AppState','Find-RailLink','Read-ScopedNamedFocus','Find-AppControl',
+    'Find-FrameButton','Read-FrameButtonFacts','Read-FramePreparationState')) {
     $helper = @($ast.FindAll({
         param($item)
         $item -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -ceq $helperName
@@ -108,3 +132,49 @@ if ($null -ne $focus.name -or $payload -notmatch '"name":null' -or $payload -mat
     throw 'Unknown focused control names must serialize as null and never expose the text.'
 }
 'Production Windows UIA cache queried Checks, Overview, Components and preserved scoped null focus metadata.'
+
+foreach ($assignmentName in @('titles','frameStatusLabels')) {
+    $assignment = @($ast.FindAll({
+        param($item)
+        $item -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+            $item.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+            $item.Left.VariablePath.UserPath -ceq $assignmentName
+    },$true))
+    if ($assignment.Count -ne 1) { throw "Expected one production $$assignmentName assignment." }
+    . ([scriptblock]::Create($assignment[0].Extent.Text))
+}
+$automation.Named[$titles.checks] = [System.Windows.Automation.AutomationElement]::new($titles.checks,[System.Windows.Automation.ControlType]::Text)
+$automation.Named['Frame diagnostics'] = [System.Windows.Automation.AutomationElement]::new('Frame diagnostics',[System.Windows.Automation.ControlType]::Text)
+$automation.Named['Private sample field'] = [System.Windows.Automation.AutomationElement]::new('Private sample field',[System.Windows.Automation.ControlType]::Edit)
+$measure = [System.Windows.Automation.AutomationElement]::new('Measure frame timing',[System.Windows.Automation.ControlType]::Button)
+$automation.Buttons[$measure.Name] = $measure
+$initialState = Read-FramePreparationState
+if (($initialState.activeRoutes -join ',') -cne 'checks' -or -not $initialState.diagnosticsHeadingPresent -or
+    $initialState.statusLabels.Count -ne 0 -or -not $initialState.controls['Measure frame timing'].enabled -or
+    $initialState.controls['Start 8-second capture'].present) { throw 'Initial preparation state was not independently scoped.' }
+
+$measure.IsEnabled = $false
+$automation.Named[$frameStatusLabels.loading] = [System.Windows.Automation.AutomationElement]::new($frameStatusLabels.loading,[System.Windows.Automation.ControlType]::Text)
+$loadingState = Read-FramePreparationState
+if ($loadingState.statusLabels.loading -cne $frameStatusLabels.loading -or $loadingState.controls[$measure.Name].enabled) {
+    throw 'The existing disabled button must remain distinguishable while importing.'
+}
+$automation.Named.Remove($frameStatusLabels.loading)
+$automation.Named[$frameStatusLabels.loadFailed] = [System.Windows.Automation.AutomationElement]::new($frameStatusLabels.loadFailed,[System.Windows.Automation.ControlType]::Text)
+$failureState = Read-FramePreparationState
+if ($failureState.statusLabels.loadFailed -cne $frameStatusLabels.loadFailed -or
+    ($failureState | ConvertTo-Json -Compress -Depth 8) -match 'Private sample field') {
+    throw 'Import failure classification leaked or failed to preserve the exact known status.'
+}
+$automation.Named.Remove($frameStatusLabels.loadFailed)
+$automation.Buttons.Remove($measure.Name)
+$confirm = [System.Windows.Automation.AutomationElement]::new('Start 8-second capture',[System.Windows.Automation.ControlType]::Button)
+$confirm.HasKeyboardFocus = $true
+$automation.Buttons[$confirm.Name] = $confirm
+$automation.Named[$frameStatusLabels.prepared] = [System.Windows.Automation.AutomationElement]::new($frameStatusLabels.prepared,[System.Windows.Automation.ControlType]::Text)
+$preparedState = Read-FramePreparationState
+if ($preparedState.controls[$measure.Name].present -or -not $preparedState.controls[$confirm.Name].focused -or
+    $preparedState.statusLabels.prepared -cne $frameStatusLabels.prepared) {
+    throw 'Prepared result did not expose the distinct Start control and its real focus.'
+}
+'Production preparation diagnostics distinguish owned initial, loading, explicit load failure, and focused Start states.'

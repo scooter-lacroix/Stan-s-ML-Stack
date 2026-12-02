@@ -146,6 +146,9 @@ public static class RustyQaWin32 {
     static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll", SetLastError=true)]
     static extern bool ClientToScreen(IntPtr hwnd, ref Point coordinates);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool PrintWindow(IntPtr hwnd, IntPtr targetDc, uint flags);
 
     static List<(IntPtr handle, WindowTag tag)> VisibleOwnedWindows(int pid) {
         var windows = new List<(IntPtr, WindowTag)>();
@@ -174,6 +177,30 @@ public static class RustyQaWin32 {
             throw new InvalidOperationException("The installed app must have exactly one visible owned Rusty Stack HWND.");
         var candidate = candidates[0];
         return ReadWindow(candidate.handle, candidate.tag, cssWidth, cssHeight, forScreenshot);
+    }
+
+    public static void PrintOwnedClient(int pid, WindowSample expected, IntPtr targetDc) {
+        if (targetDc == IntPtr.Zero || expected == null || expected.clientWidth <= 0 || expected.clientHeight <= 0)
+            throw new ArgumentException("A usable owned client and bitmap device context are required.");
+        var candidates = VisibleOwnedWindows(pid).FindAll(window => IsProduct(window.tag));
+        if (candidates.Count != 1 || candidates[0].tag.hwnd != expected.identity.hwnd ||
+            candidates[0].tag.pid != expected.identity.pid)
+            throw new InvalidOperationException("The exact owned print HWND changed.");
+        var owned = candidates[0];
+        IntPtr restore = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        if (restore == IntPtr.Zero)
+            throw new InvalidOperationException("Could not print the DPI-aware owned client.");
+        try {
+            if (GetForegroundWindow() != owned.handle ||
+                !expected.SameGeometry(ReadWindow(owned.handle,owned.tag,0,0,false)))
+                throw new InvalidOperationException("The owned print viewport is no longer the verified foreground client.");
+            const uint PW_CLIENTONLY = 1;
+            if (!PrintWindow(owned.handle,targetDc,PW_CLIENTONLY))
+                throw new InvalidOperationException("The installed window could not print its composited client.");
+            if (GetForegroundWindow() != owned.handle ||
+                !expected.SameGeometry(ReadWindow(owned.handle,owned.tag,0,0,false)))
+                throw new InvalidOperationException("The owned print viewport changed during diagnostic capture.");
+        } finally { SetThreadDpiAwarenessContext(restore); }
     }
 
     public static WindowSample FrameWindow(int pid, int minWidth, int minHeight) {
@@ -442,16 +469,39 @@ while ($null -ne ($line = [Console]::ReadLine())) {
                 )
             }
             'screen' {
-                # Do not read the rest of the desktop or an obscured window.
                 Add-Type -AssemblyName System.Drawing.Common
-                $sample = [RustyQaWin32]::Window([int]$request.pid, 0, 0, $true)
-                $bitmap = [Drawing.Bitmap]::new($sample.clientWidth, $sample.clientHeight)
+                $ownedPrint = $request.strictForeground -eq $true
+                $sample = [RustyQaWin32]::Window([int]$request.pid, 0, 0, (-not $ownedPrint))
+                $bitmap = if ($ownedPrint) {
+                    [Drawing.Bitmap]::new($sample.clientWidth, $sample.clientHeight, [Drawing.Imaging.PixelFormat]::Format24bppRgb)
+                } else { [Drawing.Bitmap]::new($sample.clientWidth, $sample.clientHeight) }
                 try {
                     $graphics = [Drawing.Graphics]::FromImage($bitmap)
                     try {
-                        $size = [Drawing.Size]::new($sample.clientWidth, $sample.clientHeight)
-                        $graphics.CopyFromScreen($sample.clientX, $sample.clientY, 0, 0, $size)
+                        if ($ownedPrint) {
+                            # Print the HWND itself, never screen pixels from
+                            # nearby or transiently overlapping windows.
+                            $targetDc = $graphics.GetHdc()
+                            try { [RustyQaWin32]::PrintOwnedClient([int]$request.pid, $sample, $targetDc) }
+                            finally { $graphics.ReleaseHdc($targetDc) }
+                        } else {
+                            $size = [Drawing.Size]::new($sample.clientWidth, $sample.clientHeight)
+                            $graphics.CopyFromScreen($sample.clientX, $sample.clientY, 0, 0, $size)
+                        }
                     } finally { $graphics.Dispose() }
+                    if ($ownedPrint) {
+                        # Some composited HWNDs return success with a blank
+                        # client. That is not useful native visual evidence.
+                        $colors = [Collections.Generic.HashSet[int]]::new()
+                        foreach ($xFraction in @(0.1,0.3,0.5,0.7,0.9)) {
+                            foreach ($yFraction in @(0.1,0.3,0.5,0.7,0.9)) {
+                                $x = [int][Math]::Floor($xFraction * $sample.clientWidth)
+                                $y = [int][Math]::Floor($yFraction * $sample.clientHeight)
+                                $null = $colors.Add($bitmap.GetPixel($x,$y).ToArgb())
+                            }
+                        }
+                        if ($colors.Count -lt 2) { throw 'The owned HWND returned a blank printed client; no diagnostic screenshot was saved.' }
+                    }
                     $bitmap.Save([string]$request.path, [Drawing.Imaging.ImageFormat]::Png)
                 } finally { $bitmap.Dispose() }
             }

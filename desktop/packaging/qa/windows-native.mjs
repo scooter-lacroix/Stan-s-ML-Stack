@@ -321,9 +321,15 @@ async function optionalUiaFrames() {
       }
     }
     if (observation.failure) {
+      const failure=observation.failure;
+      if (failure.foreground === true && failure.turn === -1 && !observation.arm && failure.stage !== "arm-capture") {
+        // No clicks or focus recovery. Preserve what the owned app actually
+        // showed on the failed pre-arm attempt, not an earlier route image.
+        try { evidence.preArmFailureScreenshot = await captureOwnedClient("native-os-frame-prearm-failure.png",true); }
+        catch (error) { evidence.preArmScreenshotError = error.message; }
+      }
       try { evidence.profileProof.after = await attestOwnedProfile(); }
       catch (error) { evidence.profileEndError = error.message; }
-      const failure=observation.failure;
       throw Error("Native UIA " + failure.stage + " (turn " + failure.turn + "): " + failure.reason);
     }
     evidence.profileProof.after = await attestOwnedProfile();
@@ -340,9 +346,9 @@ async function optionalUiaFrames() {
   return evidence;
 }
 
-async function captureOwnedClient(filename) {
+async function captureOwnedClient(filename,strictForeground=false) {
   const file = path.join(out,filename);
-  await native.request({op:"screen",pid:app.pid,path:file});
+  await native.request({op:"screen",pid:app.pid,path:file,strictForeground});
   const image = await readFile(file);
   assert.equal(image.subarray(0,8).toString("hex"),"89504e470d0a1a0a");
   return filename;

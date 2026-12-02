@@ -67,8 +67,13 @@ changes app source, runtime sandbox or other applications.
   as unavailable debugging.
 - **Local timing when CDP and ETW are unavailable:** use the same installed
   app’s normal **Checks → Measure frame timing → Start 8-second capture**
-  controls. The stock UI Automation helper verifies the owned foreground
-  HWND and uses a hybrid pointer/keyboard workload for eight alternating
+  controls. It independently verifies and sends one physical-equivalent
+  click to the actual Measure button. It then checks for the app’s exact
+  module-load failure message or a fresh Start button. A real keyboard
+  Enter arms only from the visible, enabled Start button after the app
+  itself transfers focus. No synthetic invocation, focus repair or second
+  activation substitutes for this check. The stock UI Automation helper
+  verifies the owned foreground HWND and uses a hybrid pointer/keyboard workload for eight alternating
   Components/Overview pairs. In each turn a physical-equivalent click gives
   focus to the current route’s rail link without navigating. Win32 and UI
   Automation both verify the click hits that exact unobscured owned link;
@@ -98,8 +103,16 @@ changes app source, runtime sandbox or other applications.
   raw timestamps before the first real key through the first frame after
   the final route arrival. It never uses the app's displayed percentiles
   as an authority. The downloadable report contains both independent
-  timelines for audit. On failure it preserves the scoped stage, turn,
-  foreground and last known QA control plus completed turns, and may read
+  timelines for audit. Before arm, failures include only known Checks/
+  Overview/Components heading matches, known diagnostic status labels and
+  named diagnostic control type/enabled/focus/visibility facts. If the real
+  app remains foreground, try [PrintWindow with PW_CLIENTONLY](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-printwindow)
+  on that exact HWND without restoring focus or capturing desktop pixels.
+  If the composited client cannot be printed, retain the scoped UIA facts
+  and report that the optional image is unavailable. A reported import
+  failure remains a failure; it is not retried. After arm, failures
+  preserve the scoped stage, turn, foreground and last known QA control
+  plus completed turns, and may read
   the current readonly report after natural expiry if still foreground.
   It never re-arms or certifies a partial attempt. UIA observation and rAF timings do not prove
   physical presentation even on a physical host.
@@ -122,3 +135,5 @@ The readonly API is documented in Microsoft's [UI Automation ValuePattern](https
 See Microsoft's [WebView2 browser and user-data-folder process model](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) for the ownership relationship checked by the Windows harness.
 
 See Microsoft's [physical UI Automation click coordinates](https://learn.microsoft.com/en-us/dotnet/api/system.windows.automation.automationelement.getclickablepoint?view=netframework-4.8.1).
+
+The installed build uses [Wry's matching WebView2 resource interception](https://docs.rs/crate/wry/0.58.2/source/src/webview2/mod.rs), and [Tauri's MIME mapping](https://docs.rs/crate/tauri-utils/2.11.0/source/src/mime_type.rs) includes `.mjs`. Source support does not prove an installed runtime loaded the requested diagnostic module. The native preparation witness distinguishes an untriggered control, ongoing loading, app-reported failure, and an exposed Start control.
