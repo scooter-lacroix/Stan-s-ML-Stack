@@ -26,5 +26,5 @@ export ROCM_PATH="$RUSTY_QA_HOST_ROCM"
 mkdir -m700 "$XDG_RUNTIME_DIR" "$HOME" "$RUSTY_QA_HOST_ROCM"
 install -Dm755 "$script_dir/qa/assert-host-cli.sh" "$CARGO_HOME/bin/rusty-stack"
 dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24' \
-    node "$script_dir/qa/native-ui.mjs" "$stage/squashfs-root/AppRun" "$output" \
+    bash "$script_dir/qa/x11-verification.sh" "$stage/squashfs-root/AppRun" "$output" \
     2>&1 | tee "$output/native-ui.log"

@@ -167,7 +167,10 @@ and after the screenshot workload, a separate fresh AppRun session driven to
 actual `about:blank` and then a minimal dark document, and a live-backdrop A/B
 control that restores the old 7 px blur only inside the disposable WebDriver
 session. The old-blur variant repeats the same interactive frame workload.
-A separate non-sticky diagnostic is observational only. No hardware or WebKit
+Both styles run that workload once with frame timing alone and once with the
+legacy peak-PSS sampling. The frame-only trace has no process-memory reads;
+the paired legacy trace is retained because PSS reads can contend with the
+renderer and because the peak is only sampled. A separate non-sticky diagnostic is observational only. No hardware or WebKit
 acceleration switches are used.'
 
 This uses a software virtual display. Native WebKit frame intervals are

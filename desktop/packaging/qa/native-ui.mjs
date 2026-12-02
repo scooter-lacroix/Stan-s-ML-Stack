@@ -67,6 +67,7 @@ async function screenshot(name) {
 }
 
 const xdo = (...args) => execFileSync("xdotool",args,{timeout:5000,encoding:"utf8"}).trim();
+const parkPointer = () => xdo("mousemove","1900","1060");
 async function openPackagedSession() {
   const connected = await api("POST","/session",{
     capabilities:{alwaysMatch:{"tauri:options":{application:appRun}},firstMatch:[{}]}
@@ -112,6 +113,7 @@ async function blankAndSimpleControl() {
   await resize(session.win,1600,960);
   await api("POST","/session/" + id + "/url",{url:"about:blank"});
   assert.equal(await execution("return location.href;"),"about:blank","Blank comparison must really navigate out of the app DOM");
+  parkPointer();
   const blank = await measureIdle(session.pid,execution);
   await execution("document.body.style.background='#0e0d10'; document.body.style.color='#f7f0f2'; const h=document.createElement('h1'); h.textContent='Simple WebKit baseline'; document.body.append(h);");
   const simple = await measureIdle(session.pid,execution);
@@ -119,14 +121,14 @@ async function blankAndSimpleControl() {
   return {blank,simple};
 }
 
-async function nativeFrameSample(pid) {
+async function nativeFrameSample(pid,{observeMemory=true} = {}) {
   await execution("const f=window.__rustyQaFrames={intervals:[],previous:null}; function next(now){if(f.previous!==null)f.intervals.push(now-f.previous);f.previous=now;if(f.intervals.length<180)requestAnimationFrame(next);} requestAnimationFrame(next);");
-  const samples = [sampleProcessTree(pid)];
+  const samples = observeMemory ? [sampleProcessTree(pid)] : [];
   let sampleError;
-  const peak = setInterval(() => {
+  const peak = observeMemory ? setInterval(() => {
     try { samples.push(sampleProcessTree(pid)); }
     catch (err) { sampleError ??= err; clearInterval(peak); }
-  },250);
+  },250) : null;
   try {
     for (let i=0;i<4;i++) {
       await navigate("components","Explore components.");
@@ -159,6 +161,7 @@ try {
   },"the loopback WebDriver");
   const {pid,win} = await openPackagedSession();
   await resize(win,1600,960);
+  parkPointer();
   const beforeSnapshots = await measureIdle(pid,execution);
   // Invoke a benign real CLI operation through the packaged UI. The external
   // launcher audit runs before the CLI and never changes its stdout.
@@ -204,7 +207,13 @@ try {
     await navigate("overview","Your ML workstation.");
   }
 
+  parkPointer();
   const idle = await measureIdle(pid,execution);
+  const pureFrameInteraction = await nativeFrameSample(pid,{observeMemory:false});
+  parkPointer();
+  const afterPrimaryInteraction = await measureIdle(pid,execution);
+  // Retain an identical legacy run with peak-sampled PSS for comparison with
+  // earlier receipts; the pure frame trace above never reads smaps_rollup.
   const interaction = await nativeFrameSample(pid);
   const visualComparisons = {};
   // A/B control: restore the old always-on live blur in this disposable test
@@ -213,9 +222,12 @@ try {
   const liveBackdrop = await measureIdle(pid,execution);
   assert.match(liveBackdrop.contentsAfter.topbar.filter,/blur\(7px\)/,
     "The old-blur comparison must actually activate WebKit's live effect");
+  const pureLiveBackdropInteraction = await nativeFrameSample(pid,{observeMemory:false});
   const liveBackdropInteraction = await nativeFrameSample(pid);
   await execution("const style=document.querySelector('.topbar').style; style.removeProperty('background'); style.removeProperty('backdrop-filter'); style.removeProperty('-webkit-backdrop-filter');");
   visualComparisons.liveBackdrop = liveBackdrop;
+  parkPointer();
+  visualComparisons.defaultRestored = await measureIdle(pid,execution);
   await execution("for(const el of document.querySelectorAll('.topbar,.rail'))el.style.setProperty('position','static','important');");
   visualComparisons.withoutSticky = await measureIdle(pid,execution);
   const webkitUserAgent = await execution("return navigator.userAgent;");
@@ -226,13 +238,20 @@ try {
     limitations:"WebKit rAF timestamps measure browser scheduling, not physical compositor presentation. RSS includes shared mappings; PSS can be unavailable. No hardware GPU, display refresh, or low-end host claim.",
     host:{os:os.release(),arch:os.arch(),cpu:os.cpus()[0]?.model,logicalCpus:os.availableParallelism(),
       webkitUserAgent, display:process.env.DISPLAY},
-    viewports,idle,interaction,beforeSnapshots,visualComparisons,liveBackdropInteraction,controls,hostOperation:{arguments:["bench","--list"],audit:hostAudit.trim()}
+    viewports,idle,interaction,pureFrameInteraction,beforeSnapshots,afterPrimaryInteraction,visualComparisons,
+    liveBackdropInteraction,pureLiveBackdropInteraction,controls,hostOperation:{arguments:["bench","--list"],audit:hostAudit.trim()}
   };
   await writeFile(path.join(out,"native-linux-ui.json"),JSON.stringify(evidence,null,2) + "\n");
   console.log("Native UI metrics (software virtual display): " + JSON.stringify({
     viewports, idleComparisons:{beforeSnapshots:summarizeIdle(beforeSnapshots),afterSnapshots:summarizeIdle(idle),
+      afterPrimaryInteraction:summarizeIdle(afterPrimaryInteraction),
       blank:summarizeIdle(controls.blank),simple:summarizeIdle(controls.simple),
       ...Object.fromEntries(Object.entries(visualComparisons).map(([name,m]) => [name,summarizeIdle(m)]))},
+    frameOnlyMs:pureFrameInteraction.percentilesMs,frameOnlyAbove20Ms:pureFrameInteraction.countAbove20ms,
+    frameOnlyAbove34Ms:pureFrameInteraction.countAbove34ms,
+    liveBackdropFrameOnlyMs:pureLiveBackdropInteraction.percentilesMs,
+    liveBackdropFrameOnlyAbove20Ms:pureLiveBackdropInteraction.countAbove20ms,
+    liveBackdropFrameOnlyAbove34Ms:pureLiveBackdropInteraction.countAbove34ms,
     frameMs:interaction.percentilesMs, above20Ms:interaction.countAbove20ms, above34Ms:interaction.countAbove34ms,
     liveBackdropFrameMs:liveBackdropInteraction.percentilesMs,
     liveBackdropAbove20Ms:liveBackdropInteraction.countAbove20ms,liveBackdropAbove34Ms:liveBackdropInteraction.countAbove34ms,

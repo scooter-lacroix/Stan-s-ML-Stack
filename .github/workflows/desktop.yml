@@ -114,7 +114,7 @@ jobs:
       - name: Install the native WebKit driver and virtual display
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends webkit2gtk-driver xvfb xauth dbus-daemon xdotool
+          sudo apt-get install --yes --no-install-recommends webkit2gtk-driver xvfb xauth dbus-daemon xdotool mesa-utils
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           cargo install tauri-driver --locked --version 2.2.0
           dpkg-query -W webkit2gtk-driver
