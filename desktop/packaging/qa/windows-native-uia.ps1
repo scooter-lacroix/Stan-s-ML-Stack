@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory=$true)][int] $AppPid,
-    [Parameter(Mandatory=$true)][ValidateSet('Overview', 'Catalog', 'Guide', 'Scroll', 'Frames')][string] $Route
+    [Parameter(Mandatory=$true)][ValidateSet('Overview', 'Catalog', 'Guide', 'Scroll', 'Frames', 'NativeDefault', 'NativeReadOnly')][string] $Route
 )
 # Windows PowerShell 5.1 ships the native .NET Framework UI Automation client.
 # Every accessibility query starts at the owned installed app's HWND.
@@ -182,34 +182,86 @@ function Assert-Focus {
     } "keyboard focus on '$Name'" -AppStateArguments @($Name)
 }
 
+function Wait-WhileForeground {
+    param ([scriptblock] $ForegroundProbe, [string] $ForegroundDescription, [object[]] $ForegroundArguments = @())
+    $foregroundTimer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        [RustyQaKeys]::AssertForeground($window)
+        try { $foregroundMatch = & $ForegroundProbe @ForegroundArguments }
+        catch [System.Windows.Automation.ElementNotAvailableException] { $foregroundMatch = $null }
+        [RustyQaKeys]::AssertForeground($window)
+        if ($foregroundMatch) { return $foregroundMatch }
+        Start-Sleep -Milliseconds 32
+    } while ($foregroundTimer.ElapsedMilliseconds -lt 1400)
+    throw "Timed out observing the installed app's $ForegroundDescription without leaving the owned HWND."
+}
+
+function Focus-AndPressEnter {
+    param ([System.Windows.Automation.AutomationElement] $Control, [string] $Label)
+    [RustyQaKeys]::AssertForeground($window)
+    $Control.SetFocus()
+    $null = Wait-WhileForeground {
+        param($expectedFocusControl)
+        $expectedFocusControl.Current.HasKeyboardFocus
+    } "keyboard focus on '$Label'" -ForegroundArguments @($Control)
+    [RustyQaKeys]::Press($window, 13)
+}
+
+function Reveal-OwnedNamedControl {
+    param ([System.Windows.Automation.AutomationElement] $VisibilityControl, [string] $ExactVisibleName)
+    [RustyQaKeys]::AssertForeground($window)
+    if ($VisibilityControl.Current.Name -cne $ExactVisibleName) { throw 'The owned control did not retain its exact expected name.' }
+    if (-not $VisibilityControl.Current.IsOffscreen) { return $false }
+    $pattern = $null
+    if (-not $VisibilityControl.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern,[ref] $pattern)) {
+        throw 'The real named control is offscreen and exposes no standard UIA ScrollItemPattern.'
+    }
+    $pattern.ScrollIntoView() # No synthetic focus or invocation.
+    $null = Wait-WhileForeground {
+        param($expectedVisibleControl)
+        -not $expectedVisibleControl.Current.IsOffscreen
+    } 'the named control in view' -ForegroundArguments @($VisibilityControl)
+    return $true
+}
+
+function Find-VerifiedControlPoint {
+    param ([System.Windows.Automation.AutomationElement] $TargetControl, [string] $ExactControlName)
+    [RustyQaKeys]::AssertForeground($window)
+    if ($TargetControl.Current.Name -cne $ExactControlName -or -not $TargetControl.Current.IsEnabled) {
+        throw 'The exact named owned control was missing or disabled before the physical click.'
+    }
+    $repositioned = Reveal-OwnedNamedControl $TargetControl $ExactControlName
+    $bounds = $TargetControl.Current.BoundingRectangle
+    if ($bounds.IsEmpty -or $bounds.Width -le 1 -or $bounds.Height -le 1) {
+        throw 'The exact named control had no usable accessible screen bounds.'
+    }
+    $point = [System.Windows.Point]::new(0,0)
+    if (-not $TargetControl.TryGetClickablePoint([ref]$point)) {
+        # Some providers omit the preferred clickable point. The
+        # rectangle midpoint is only a candidate and must still pass
+        # both native and exact UI Automation hit-testing.
+        $point = [System.Windows.Point]::new(($bounds.Left + $bounds.Width / 2),($bounds.Top + $bounds.Height / 2))
+    }
+    $x = [int][Math]::Round($point.X)
+    $y = [int][Math]::Round($point.Y)
+    $screen = [System.Windows.Point]::new($x,$y)
+    if (-not $bounds.Contains($screen)) {
+        throw 'The reported clickable point was not inside the exact named control.'
+    }
+    [RustyQaKeys]::CheckOwnedPoint($window,$x,$y)
+    $node = [System.Windows.Automation.AutomationElement]::FromPoint($screen)
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    for ($depth = 0; $depth -lt 8 -and $null -ne $node; $depth++) {
+        if ($node.Equals($TargetControl)) { return @{x=$x;y=$y;revealedByScrollItem=$repositioned} }
+        if ($node.Equals($automation)) { break }
+        $node = $walker.GetParent($node)
+    }
+    throw 'The owned native hit did not identify the exact named accessible control.'
+}
+
 if ($Route -eq 'Frames') {
     # Prove the input independently from the app recorder. No browser
     # debugging, clipboard interception, privilege/OS changes or JS injection.
-    function Wait-WhileForeground {
-        param ([scriptblock] $ForegroundProbe, [string] $ForegroundDescription, [object[]] $ForegroundArguments = @())
-        $foregroundTimer = [Diagnostics.Stopwatch]::StartNew()
-        do {
-            [RustyQaKeys]::AssertForeground($window)
-            try { $foregroundMatch = & $ForegroundProbe @ForegroundArguments }
-            catch [System.Windows.Automation.ElementNotAvailableException] { $foregroundMatch = $null }
-            [RustyQaKeys]::AssertForeground($window)
-            if ($foregroundMatch) { return $foregroundMatch }
-            Start-Sleep -Milliseconds 32
-        } while ($foregroundTimer.ElapsedMilliseconds -lt 1400)
-        throw "Timed out observing the installed app's $ForegroundDescription without leaving the owned HWND."
-    }
-
-    function Focus-AndPressEnter {
-        param ([System.Windows.Automation.AutomationElement] $Control, [string] $Label)
-        [RustyQaKeys]::AssertForeground($window)
-        $Control.SetFocus()
-        $null = Wait-WhileForeground {
-            param($expectedFocusControl)
-            $expectedFocusControl.Current.HasKeyboardFocus
-        } "keyboard focus on '$Label'" -ForegroundArguments @($Control)
-        [RustyQaKeys]::Press($window, 13)
-    }
-
     function Throw-ReadonlyTransportFailure {
         param ([string] $TransportMessage)
         $transportError = [InvalidOperationException]::new($TransportMessage)
@@ -340,58 +392,6 @@ if ($Route -eq 'Frames') {
         $linkMatches = $automation.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
         if ($linkMatches.Count -gt 1) { throw "Accessible rail link '$ExactLinkName' was not unique in the installed app." }
         if ($linkMatches.Count -eq 1) { return $linkMatches[0] }
-    }
-
-    function Reveal-OwnedNamedControl {
-        param ([System.Windows.Automation.AutomationElement] $VisibilityControl, [string] $ExactVisibleName)
-        [RustyQaKeys]::AssertForeground($window)
-        if ($VisibilityControl.Current.Name -cne $ExactVisibleName) { throw 'The owned control did not retain its exact expected name.' }
-        if (-not $VisibilityControl.Current.IsOffscreen) { return $false }
-        $pattern = $null
-        if (-not $VisibilityControl.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern,[ref] $pattern)) {
-            throw 'The real named control is offscreen and exposes no standard UIA ScrollItemPattern.'
-        }
-        $pattern.ScrollIntoView() # No synthetic focus or invocation.
-        $null = Wait-WhileForeground {
-            param($expectedVisibleControl)
-            -not $expectedVisibleControl.Current.IsOffscreen
-        } 'the named control in view' -ForegroundArguments @($VisibilityControl)
-        return $true
-    }
-
-    function Find-VerifiedControlPoint {
-        param ([System.Windows.Automation.AutomationElement] $TargetControl, [string] $ExactControlName)
-        [RustyQaKeys]::AssertForeground($window)
-        if ($TargetControl.Current.Name -cne $ExactControlName -or -not $TargetControl.Current.IsEnabled) {
-            throw 'The exact named owned control was missing or disabled before the physical click.'
-        }
-        $repositioned = Reveal-OwnedNamedControl $TargetControl $ExactControlName
-        $bounds = $TargetControl.Current.BoundingRectangle
-        if ($bounds.IsEmpty -or $bounds.Width -le 1 -or $bounds.Height -le 1) {
-            throw 'The exact named control had no usable accessible screen bounds.'
-        }
-        $point = [System.Windows.Point]::new(0,0)
-        if (-not $TargetControl.TryGetClickablePoint([ref]$point)) {
-            # Some providers omit the preferred clickable point. The
-            # rectangle midpoint is only a candidate and must still pass
-            # both native and exact UI Automation hit-testing.
-            $point = [System.Windows.Point]::new(($bounds.Left + $bounds.Width / 2),($bounds.Top + $bounds.Height / 2))
-        }
-        $x = [int][Math]::Round($point.X)
-        $y = [int][Math]::Round($point.Y)
-        $screen = [System.Windows.Point]::new($x,$y)
-        if (-not $bounds.Contains($screen)) {
-            throw 'The reported clickable point was not inside the exact named control.'
-        }
-        [RustyQaKeys]::CheckOwnedPoint($window,$x,$y)
-        $node = [System.Windows.Automation.AutomationElement]::FromPoint($screen)
-        $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
-        for ($depth = 0; $depth -lt 8 -and $null -ne $node; $depth++) {
-            if ($node.Equals($TargetControl)) { return @{x=$x;y=$y;revealedByScrollItem=$repositioned} }
-            if ($node.Equals($automation)) { break }
-            $node = $walker.GetParent($node)
-        }
-        throw 'The owned native hit did not identify the exact named accessible control.'
     }
 
     function Read-ScopedNamedFocus {
@@ -647,6 +647,36 @@ if ($Route -eq 'Frames') {
         $receipt.captureJson = $value
     }
 
+    function Confirm-FramePartsAccessibility {
+        param ([hashtable] $CompletedReceipt)
+        $measuredTransport = $CompletedReceipt.readMechanism
+        if ($measuredTransport -ceq 'visible-readonly-parts-sha256') {
+            return @{status='verified';measuredTransport=$measuredTransport;exercisedSeparately=$false
+                attestation=$CompletedReceipt.partReceipt}
+        }
+        try {
+            $fullValue = $CompletedReceipt.captureJson
+            $utf8 = [Text.UTF8Encoding]::new($false,$true)
+            if ($utf8.GetByteCount($fullValue) -le 4096) {
+                return @{status='not-required';measuredTransport=$measuredTransport;exercisedSeparately=$false
+                    reason='The full readonly report fits one visible part.'}
+            }
+            # This is a separate UX receipt after the main readAtMs. It
+            # neither changes the captured text nor moves a timing boundary.
+            $fullWitness = @{}
+            Update-FrameReadWitness $fullWitness $fullValue
+            $parts = Read-VerifiedFrameReportParts $fullWitness
+            if (-not [string]::Equals($parts.value,$fullValue,[StringComparison]::Ordinal)) {
+                throw 'The visible report parts differed from the already accepted complete raw capture.'
+            }
+            return @{status='verified';measuredTransport=$measuredTransport;exercisedSeparately=$true
+                attestation=$parts.attestation}
+        } catch {
+            return @{status='failed';measuredTransport=$measuredTransport;exercisedSeparately=$true
+                reason=[string]$_.Exception.Message}
+        }
+    }
+
     try {
         foreach ($key in @('checks','overview','components')) {
             $railName = $railLabels[$key]
@@ -782,6 +812,7 @@ if ($Route -eq 'Frames') {
         $stage = 'read-readonly-receipt'
         Read-FrameReceipt
         $receipt.foregroundVerified = $true
+        $receipt.partsAccessibility = Confirm-FramePartsAccessibility $receipt
     } catch {
         $message = [string]$_.Exception.Message
         $foreground = [RustyQaKeys]::IsForeground($window)
@@ -805,11 +836,161 @@ if ($Route -eq 'Frames') {
     exit 0
 }
 
+function Find-ExactDescendant {
+    param ([System.Windows.Automation.AutomationElement] $ScopedParent,[string] $ExactDescendantName)
+    $condition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty,$ExactDescendantName)
+    $ScopedParent.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition)
+}
+
+function Find-ExactNamedScope {
+    param ([string] $ScopeLabel,[string] $RequiredOwnedChild)
+    $candidate = Find-AppControl $ScopeLabel
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    for ($depth=0;$depth -lt 8 -and $null -ne $candidate -and -not $candidate.Equals($automation);$depth++) {
+        if ($candidate.Current.Name -ceq $ScopeLabel -and $null -ne (Find-ExactDescendant $candidate $RequiredOwnedChild)) {
+            return $candidate
+        }
+        $candidate=$walker.GetParent($candidate)
+    }
+    return $null
+}
+
+function Read-NativeTargetChoice {
+    $name = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty,'Execution target')
+    $type = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::ComboBox)
+    $condition = [System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@($name,$type))
+    $chooser = Wait-AppState {
+        param($choiceCondition)
+        $automation.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$choiceCondition)
+    } 'the exact Windows execution target chooser' -AppStateArguments @($condition)
+    $selection = $null
+    if ($chooser.TryGetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern,[ref]$selection)) {
+        $selected = $selection.Current.GetSelection()
+        if ($selected.Length -eq 1 -and $selected[0].Current.Name -ceq 'Windows (this PC)') {
+            return 'SelectionPattern'
+        }
+        if ($selected.Length -gt 0) { throw 'The owned Windows native chooser did not have Windows (this PC) selected.' }
+    }
+    $value = $null
+    if ($chooser.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$value) -and
+        $value.Current.Value -cin @('Windows (this PC)','native')) { return 'ValuePattern' }
+    throw 'The exact owned execution target control did not expose a native Windows selection witness.'
+}
+
+if ($Route -eq 'NativeDefault') {
+    $null = Wait-AppState { Find-AppControl 'Your ML workstation.' } 'the installed fresh Overview route'
+    $null = Wait-AppState { Find-AppControl 'Windows (this PC)' } 'the native Windows target label'
+    $null = Wait-AppState { Find-AppControl 'Ready to check this PC' } 'the fresh unprobed native status'
+    $choiceMethod = Read-NativeTargetChoice
+    if ($null -ne (Find-AppControl 'Default WSL distribution')) { throw 'The fresh installed default showed legacy WSL status.' }
+    Write-Output (@{route=$Route;target='Windows (this PC)';selectionMethod=$choiceMethod;status='Ready to check this PC'
+        readOnly=$true;nativeKeys=@()} | ConvertTo-Json -Compress)
+    exit 0
+}
+
+if ($Route -eq 'NativeReadOnly') {
+    $expected = @(Get-Content -LiteralPath (Join-Path $PSScriptRoot 'windows-native-expected.json') -Raw | ConvertFrom-Json)
+    if ($expected.Count -ne 3) { throw 'Expected the three source-backed native Windows representative recipes.' }
+    $overview = Wait-AppState { Find-AppControl 'Overview' } 'Overview rail link'
+    Focus-AndPressEnter $overview 'Overview'
+    $null = Wait-AppState { Find-AppControl 'Your ML workstation.' } 'native Overview'
+    $choiceMethod = Read-NativeTargetChoice
+    $discover = Wait-AppState { Find-AppControl 'Check this PC' } 'the real native discovery action'
+    $point = Find-VerifiedControlPoint $discover 'Check this PC'
+    [RustyQaKeys]::ClickOwnedPoint($window,$point.x,$point.y)
+    $null = Wait-AppState { Find-AppControl 'Native discovery complete' } 'the completed native read-only discovery'
+    $catalog = Wait-AppState { Find-AppControl 'Components' } 'Components rail link'
+    Focus-AndPressEnter $catalog 'Components'
+    $null = Wait-AppState { Find-AppControl 'Explore components.' } 'native component library'
+    if ($null -ne (Find-AppControl 'Select ROCm for review')) { throw 'A native Windows catalog exposed the legacy WSL manifest selection.' }
+    foreach ($initialRecipe in $expected) {
+        $null = Wait-AppState {
+            param($nativeInitialRecipe)
+            Find-ExactNamedScope $nativeInitialRecipe.name $nativeInitialRecipe.installLabel
+        } "unfiltered native $($initialRecipe.category) catalog card" -AppStateArguments @($initialRecipe)
+    }
+
+    $search = Wait-AppState { Find-AppControl 'Search native components' } 'native catalog search'
+    if ($search.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit) { throw 'The native search is not an owned editable control.' }
+    $null = Reveal-OwnedNamedControl $search 'Search native components'
+    $search.SetFocus()
+    Assert-Focus 'Search native components'
+    $inputPattern = $null
+    if (-not $search.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$inputPattern) -or
+        $inputPattern.Current.IsReadOnly -or $inputPattern.Current.Value -cne '') {
+        throw 'Native search did not expose a fresh editable field.'
+    }
+    foreach ($vk in @(82,79,67,77)) { # r, o, c, m. No clipboard, scripts, or arbitrary keys.
+        if (-not $search.Current.HasKeyboardFocus) { throw 'The owned native search lost keyboard focus.' }
+        [RustyQaKeys]::Press($window,$vk)
+    }
+    $null = Wait-WhileForeground {
+        param($nativeInputPattern)
+        $nativeInputPattern.Current.Value -ceq 'rocm'
+    } 'actual typed native ROCm search' -ForegroundArguments @($inputPattern)
+    $rocmRecipe = $expected | Where-Object { $_.id -ceq 'rocm' }
+    $rocmCard = Wait-WhileForeground {
+        param($nativeRecipe)
+        Find-ExactNamedScope $nativeRecipe.name $nativeRecipe.installLabel
+    } 'matching approved ROCm card' -ForegroundArguments @($rocmRecipe)
+    foreach ($unmatched in ($expected | Where-Object { $_.id -cne 'rocm' })) {
+        $hiddenCard = Find-ExactNamedScope $unmatched.name $unmatched.installLabel
+        if ($null -ne $hiddenCard) {
+            throw 'Native ROCm search did not filter an unrelated recipe.'
+        }
+    }
+    foreach ($vk in @(8,8,8,8)) {
+        if (-not $search.Current.HasKeyboardFocus) { throw 'The owned native search lost keyboard focus before clearing.' }
+        [RustyQaKeys]::Press($window,$vk)
+    }
+    $null = Wait-WhileForeground {
+        param($nativeInputPattern)
+        $nativeInputPattern.Current.Value -ceq ''
+    } 'native search cleared by keyboard' -ForegroundArguments @($inputPattern)
+
+    $reviews = [Collections.Generic.List[object]]::new()
+    foreach ($recipe in $expected) {
+        $card = Wait-AppState {
+            param($nativeRecipe)
+            Find-ExactNamedScope $nativeRecipe.name $nativeRecipe.installLabel
+        } "native $($recipe.category) recipe" -AppStateArguments @($recipe)
+        $status='Not installed'
+        if ($null -eq (Find-ExactDescendant $card $recipe.category) -or $null -eq (Find-ExactDescendant $card $status)) {
+            throw 'The known native recipe did not expose its source category and fresh native observation.'
+        }
+        $install = Find-ExactDescendant $card $recipe.installLabel
+        if ($install.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button) { throw 'The exact native review control was not a button.' }
+        $null = Reveal-OwnedNamedControl $install $recipe.installLabel
+        Focus-AndPressEnter $install $recipe.installLabel
+        $dialog = Wait-WhileForeground { Find-ExactNamedScope 'Review native install' 'Confirm install' } 'the real install consent dialog'
+        foreach ($label in @('Publisher source','Download size','Per-user install scope',$recipe.source)) {
+            if ($null -eq (Find-ExactDescendant $dialog $label)) { throw 'Native consent did not show the exact required publisher evidence and scope.' }
+        }
+        $cancel = Find-ExactDescendant $dialog 'Cancel'
+        if ($null -eq $cancel -or -not $cancel.Current.HasKeyboardFocus) { throw 'Native consent did not focus the conservative Cancel action.' }
+        # Intentionally never send a key or click to Confirm install.
+        [RustyQaKeys]::Press($window,27)
+        $null = Wait-WhileForeground {
+            $confirm = Find-AppControl 'Confirm install'
+            $null -eq $confirm -or $confirm.Current.IsOffscreen
+        } 'native consent canceled by Escape'
+        $reviews.Add(@{id=$recipe.id;name=$recipe.name;category=$recipe.category;source=$recipe.source
+            status=$status;review='opened';cancel='Escape';confirmed=$false})
+    }
+    Write-Output (@{route=$Route;target='Windows (this PC)';selectionMethod=$choiceMethod
+        discovery='Native discovery complete';typedFilter='rocm';clearedFilter=$true;reviews=$reviews.ToArray()
+        legacyManifestPresent=$false;installExecuted=$false;optionalWslExercised=$false} | ConvertTo-Json -Compress -Depth 7)
+    exit 0
+}
+
 if ($Route -eq 'Scroll') {
     # Exercise real scrolling at approximately held-key autorepeat cadence.
     # UIA coordinates prove movement, while QPC limits PresentMon analysis to
     # the active input interval. No idle gap is treated as a dropped frame.
-    $search = Wait-AppState { Find-AppControl 'Search components' } 'catalog search'
+    $search = Wait-AppState { Find-AppControl 'Search native components' } 'catalog search'
     $initial = $search.Current.BoundingRectangle.Top
     $moved = $false
     $presses = 0
@@ -821,7 +1002,7 @@ if ($Route -eq 'Scroll') {
         $presses++
         Start-Sleep -Milliseconds 70
         if (-not $moved -and ($presses % 8) -eq 0) {
-            $current = Find-AppControl 'Search components'
+            $current = Find-AppControl 'Search native components'
             if ($null -ne $current) {
                 $moved = $current.Current.IsOffscreen -or [Math]::Abs($current.Current.BoundingRectangle.Top - $initial) -gt 20
             }
@@ -852,7 +1033,7 @@ if ($origin -ne $destination) {
 $keys += 'Enter'
 $heading = Wait-AppState { param($expectedHeading) Find-AppControl $expectedHeading } "route heading '$title'" -AppStateArguments @($title)
 if ($Route -eq 'Catalog') {
-    $null = Wait-AppState { Find-AppControl 'Select ROCm for review' } 'live catalog component checkbox'
+    $null = Wait-AppState { Find-AppControl 'Search native components' } 'installed-native catalog search'
 }
 Write-Output (@{
     route=$Route; origin=$origin; destination=$destination; heading=$heading.Current.Name; nativeKeys=$keys

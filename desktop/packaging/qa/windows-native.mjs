@@ -12,6 +12,7 @@ import {setTimeout as sleep} from "node:timers/promises";
 import {measurePresentMon} from "./windows-native-presentmon.mjs";
 import {validateUiaFrameReceipt,validateUiaFrameViewport} from "./windows-native-uia-frames.mjs";
 import {classifyOwnedProfile} from "./windows-native-profile.mjs";
+import {requiredNativeRecipes,validateNativeDefault,validateNativeReadOnly,validateNativeStoreSnapshots} from "./windows-native-installed-evidence.mjs";
 
 const [appPath,out,profile] = process.argv.slice(2);
 assert.equal(process.platform,"win32","Run Windows native QA on a real Windows runner.");
@@ -23,7 +24,6 @@ const profileAllocatedAtMs = Date.now();
 await mkdir(profile,{recursive:false});
 const canonicalProfile = await realpath(profile);
 
-const manifest = JSON.parse(await readFile(new URL("../../../rusty-stack/src/core/fixtures/baseline_manifest.json",import.meta.url),"utf8"));
 const config = JSON.parse(await readFile(new URL("../../src-tauri/tauri.conf.json",import.meta.url),"utf8"));
 const minimum = config.app.windows.find(window => window.label === "main");
 assert.ok(minimum?.minWidth > 0 && minimum?.minHeight > 0,"Expected safe minimum dimensions for the product main window.");
@@ -248,7 +248,7 @@ async function uiAutomation(route) {
   const file = fileURLToPath(new URL("./windows-native-uia.ps1",import.meta.url));
   const {stdout,stderr} = await runChild("powershell.exe",[
     "-NoLogo","-NoProfile","-NonInteractive","-File",file,"-AppPid",String(app.pid),"-Route",route
-  ],{windowsHide:true,timeout:route === "Frames" ? 38000 : 25000,maxBuffer:route === "Frames" ? 2_000_000 : 32768});
+  ],{windowsHide:true,timeout:route === "Frames" ? 38000 : route==="NativeReadOnly" ? 42000 : 25000,maxBuffer:route === "Frames" ? 2_000_000 : 32768});
   assert.equal(stderr.trim(),"","Unexpected native keyboard helper diagnostics.");
   const description = JSON.parse(stdout.replace(/^\uFEFF/,"").trim());
   assert.equal(description.route,route);
@@ -260,6 +260,10 @@ async function uiAutomation(route) {
       (description.captureJson===null || (typeof description.captureJson==="string" && description.captureJson.length<=300000)) &&
       (description.failure || typeof description.captureJson==="string"),
     "The local frame timing report must come from the bounded accessible readonly control.");
+  } else if (route === "NativeDefault") {
+    validateNativeDefault(description);
+  } else if (route === "NativeReadOnly") {
+    validateNativeReadOnly(description);
   } else {
     assert.deepEqual(description.nativeKeys,route === "Overview" ? ["Enter"] : ["Tab","Enter"]);
   }
@@ -301,6 +305,34 @@ async function attestOwnedProfile() {
   return {...identity,location,localStateBytes:localState.size,localStateBirthMs:localState.birthtimeMs,checkedAtMs:Date.now()};
 }
 
+function validatePartsAttestation(parts,raw) {
+  assert.ok(Number.isInteger(parts?.partCount) && parts.partCount >= 2 && parts.partCount <= 256 &&
+    parts.bytes === Buffer.byteLength(raw,"utf8") &&
+    /^[0-9a-f]{64}$/.test(parts.sha256) &&
+    parts.sha256 === createHash("sha256").update(raw,"utf8").digest("hex"),
+  "Readonly multipart UTF-8 receipt did not retain its exact verified digest and length.");
+}
+
+function assessPartsAccessibility(observation,raw,captureId) {
+  const witness = observation.partsAccessibility;
+  try {
+    assert.ok(witness && typeof witness === "object","Missing readonly report parts accessibility evidence.");
+    assert.equal(witness.measuredTransport,observation.readMechanism,"Parts check did not identify the actual measured transport.");
+    if (Buffer.byteLength(raw,"utf8") <= 4096) {
+      assert.equal(witness.status,"not-required","A single-part report must not claim a multipart proof.");
+    } else {
+      assert.equal(witness.status,"verified",witness.reason || "Missing verified readonly report parts.");
+      assert.equal(witness.exercisedSeparately,observation.readMechanism !== "visible-readonly-parts-sha256",
+        "The parts report incorrectly characterized whether the frame receipt depended on that transport.");
+      validatePartsAttestation(witness.attestation,raw);
+      assert.equal(witness.attestation.captureId,captureId,"The visible report parts belonged to a different capture.");
+    }
+    return witness;
+  } catch (err) {
+    return {...witness,status:"failed",measuredTransport:observation.readMechanism,reason:err.message};
+  }
+}
+
 async function optionalUiaFrames() {
   const evidence = {verified:false,source:"read-only in-app frame timing with owned native pointer focus and keyboard navigation"};
   try {
@@ -324,12 +356,7 @@ async function optionalUiaFrames() {
     catch (error) { evidence.profileEndError = error.message; }
     if (captureJson !== null) {
       if (observation.readMechanism === "visible-readonly-parts-sha256") {
-        const parts = observation.partReceipt;
-        assert.ok(Number.isInteger(parts?.partCount) && parts.partCount >= 2 && parts.partCount <= 256 &&
-          parts.bytes === Buffer.byteLength(captureJson,"utf8") &&
-          /^[0-9a-f]{64}$/.test(parts.sha256) &&
-          parts.sha256 === createHash("sha256").update(captureJson,"utf8").digest("hex"),
-        "Readonly multipart UTF-8 receipt did not retain its exact verified digest and length.");
+        validatePartsAttestation(observation.partReceipt,captureJson);
       }
       try { evidence.capture = JSON.parse(captureJson); }
       catch (error) {
@@ -343,10 +370,12 @@ async function optionalUiaFrames() {
         "The native multipart capture ID did not match the verified receipt.");
     }
     if (failure) throw Error("Native UIA " + failure.stage + " (turn " + failure.turn + "): " + failure.reason);
+    evidence.partsAccessibility = assessPartsAccessibility(observation,captureJson,evidence.capture.captureId);
     if (evidence.profileEndError) throw Error(evidence.profileEndError);
     const verified = validateUiaFrameReceipt(evidence,app.pid);
     evidence.active = {captureId:verified.captureId,elapsedMs:verified.elapsedMs,
-      completedNavigationPairs:verified.completedNavigationPairs,intervalCount:verified.framesMs.length};
+      completedNavigationPairs:verified.completedNavigationPairs,intervalCount:verified.framesMs.length,
+      measuredTransport:observation.readMechanism};
     evidence.verified = true;
     console.log("Validated the local eight-second frame timing report via readonly UIA, with " +
       verified.completedNavigationPairs + " hybrid pointer/keyboard navigation pairs and " + verified.framesMs.length + " active rAF intervals.");
@@ -415,8 +444,39 @@ async function recordUnavailableDebugger() {
   }
 }
 
+async function verifyNativeProductAfterTiming() {
+  const receipt = evidence.nativeProduct;
+  try {
+    const viewport = await native.request({op:"frame-window",pid:app.pid,minWidth:minimum.minWidth,minHeight:minimum.minHeight});
+    validateUiaFrameViewport(viewport,app.pid);
+    receipt.viewport = viewport;
+    receipt.store.beforeActions = await native.request({op:"native-store-snapshot"});
+    assert.equal(receipt.store.beforeActions.componentsPresent,false,"Native QA cannot use or modify a pre-existing managed component store.");
+    try { receipt.readOnly = await uiAutomation("NativeReadOnly"); }
+    finally { receipt.store.afterActions = await native.request({op:"native-store-snapshot"}); }
+    validateNativeStoreSnapshots(receipt.store);
+    const samples=[...evidence.cold.samples,evidence.idle?.before,evidence.idle?.after,
+      evidence.osFallback?.idle?.before,evidence.osFallback?.idle?.after].filter(Boolean);
+    const wslNames = new Set(["wsl","wslhost","wslservice","wslrelay"]);
+    receipt.ownedProcessObservation = {snapshots:samples.length,
+      wslProcessesObserved:samples.flatMap(sample=>sample.rows.map(row=>row.name)).filter(name=>wslNames.has(name.toLowerCase())),
+      scope:"Owned process snapshots only; these cannot rule out a transient process or establish WSL guest support."};
+    assert.deepEqual(receipt.ownedProcessObservation.wslProcessesObserved,[]);
+    receipt.verified = true;
+    receipt.scope = "Native default and discovery, real native keyboard search, and the three source reviews canceled. " +
+      "No consent was granted; vendor payload download, native setup/verification, GPU and the optional WSL guest were not exercised.";
+    console.log("Installed native Windows UI proved default selection, discovery, search and source consent canceled; managed component store and exact PATH witnesses were unchanged.");
+  } catch (err) {
+    receipt.reason = String(err.stderr || err.message).trim().slice(0,2000);
+    console.error("Installed native Windows product QA failed independently: " + receipt.reason);
+    process.exitCode = 1;
+  }
+}
+
 async function runNativeQa() {
   await until(() => helperReady,"the Windows-only QA helper",30_000);
+  evidence.nativeProduct = {verified:false,store:{beforeLaunch:await native.request({op:"native-store-snapshot"})}};
+  assert.equal(evidence.nativeProduct.store.beforeLaunch.componentsPresent,false,"The hosted native QA account must have no prior managed Windows component store.");
   startupMs = performance.now();
   app = spawn(appPath,[],{cwd:path.dirname(appPath),stdio:"ignore",env:{...process.env,
     WEBVIEW2_USER_DATA_FOLDER:profile,
@@ -448,6 +508,8 @@ async function runNativeQa() {
   await save();
   assert.ok(startup.verified && initialWindow?.withinWorkArea && initialWindow.identity.pid === app.pid,
     startup.failure || "The first usable owned Rusty Stack frame must fit stably before any resize.");
+  evidence.nativeProduct.freshDefault = await uiAutomation("NativeDefault");
+  await save();
   evidence.debugger = {portFilePresent:false,portFileObserved:false,privateBrowserResponded:false,matchedTarget:false};
   const target = await until(async () => {
     const entry = await activePortFile(profile);
@@ -469,9 +531,18 @@ async function runNativeQa() {
       "Stock Windows UIA did not prove all six owned-window screenshots, keyboard routes at both sizes, and settled idle.");
     evidence.functional = {verified:true,source:"stock Win32 + Windows UI Automation",
       limits:"Private WebView2 debugging was unavailable; stock UIA does not certify DOM overflow or physical presentation."};
+    await verifyNativeProductAfterTiming();
     evidence.completed = true;
     await save();
     console.log("Installed Windows functional QA passed using stock UIA; Windows 60-Hz evidence is assessed separately.");
+    const parts = evidence.uiaFrame?.partsAccessibility;
+    if (parts?.status === "failed") {
+      console.error("Windows readonly report parts accessibility failed independently: " + parts.reason);
+      process.exitCode = 1;
+    } else if (parts?.status === "verified") {
+      console.log("Windows readonly report parts verified: " + parts.attestation.partCount + " parts; measured frame transport: " +
+        parts.measuredTransport + "; parts verified separately: " + parts.exercisedSeparately + ".");
+    }
     return;
   }
   evidence.debugger.matchedTarget = true;
@@ -501,7 +572,8 @@ async function runNativeQa() {
 
   // Settled idle has only process-counter reads outside the interval. It does
   // not inject timers, sample frames, resize or send a diagnostic poll.
-  await until(async () => !(await evaluate("document.querySelector('#connection')?.dataset.state === 'loading'")),"native runtime probe to settle",20_000);
+  await until(async () => (await evaluate("document.getElementById('connection-label')?.textContent")) === "Ready to check this PC",
+    "idle fresh Windows native workspace without starting discovery",20_000);
   evidence.runtimeLabel = await evaluate("document.getElementById('connection-label')?.textContent ?? ''");
   await sleep(1500);
   evidence.idle = await settledIdle();
@@ -511,7 +583,9 @@ async function runNativeQa() {
     await geometry(name,width,height);
     await screenshot(name + "-overview");
     await route("components","Explore components.");
-    assert.equal(await evaluate("document.querySelectorAll('.component').length"),manifest.components.length);
+    const ids = await evaluate("[...document.querySelectorAll('[data-native-card]')].map(card=>card.dataset.nativeCard)");
+    for (const expected of requiredNativeRecipes) assert.ok(ids.includes(expected.id),"Missing actual native recipe: " + expected.id);
+    assert.equal(await evaluate("Boolean(document.querySelector('[data-component]'))"),false,"Native catalog must not render the canonical WSL selectors.");
     assert.ok((await view()).layout <= width + 5,"Catalog content overflows " + name);
     await screenshot(name + "-catalog");
     await route("overview","Your ML workstation.");
@@ -552,6 +626,7 @@ async function runNativeQa() {
   evidence.interaction = {verified:frames.length >= 40 && elapsedMs >= 2000 && completedNavigationPairs >= 8,
     source:"owned WebView2 active navigation rAF",elapsedMs,completedNavigationPairs,framesMs:frames};
   evidence.presentMon = await optionalPresentMon();
+  await verifyNativeProductAfterTiming();
   evidence.completed = true;
   await save();
   console.log("Installed Windows functional QA passed with native WebView2. The active Windows frame evidence is assessed separately.");

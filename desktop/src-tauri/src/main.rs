@@ -14,6 +14,7 @@ struct Workbench {
     // The app stays in the same host/Flatpak context for this process lifetime.
     host: engine::Host,
     check: Mutex<Option<watch::Sender<bool>>>,
+    native: Mutex<Option<watch::Sender<bool>>>,
     probe: Semaphore,
     operation: Semaphore,
     terminal: std::sync::Arc<Semaphore>,
@@ -37,6 +38,8 @@ impl Drop for Running<'_> {
 #[derive(Serialize)]
 struct Startup {
     platform: &'static str,
+    #[serde(rename = "windowsNative", skip_serializing_if = "Option::is_none")]
+    windows_native: Option<engine::windows_native::Descriptor>,
     sandbox: &'static str,
     version: &'static str,
     catalog: &'static [engine::Component],
@@ -55,6 +58,7 @@ fn startup(state: State<'_, Workbench>) -> Result<Startup, String> {
     }
     Ok(Startup {
         platform: host.platform(),
+        windows_native: engine::windows_native::descriptor(),
         sandbox: host.sandbox(),
         version: env!("CARGO_PKG_VERSION"),
         catalog,
@@ -150,13 +154,128 @@ fn ui_ready(
     Ok(())
 }
 
+#[tauri::command]
+async fn windows_native_discover() -> Result<engine::windows_native::Discovery, String> {
+    engine::windows_native::discover().await
+}
+struct PendingNative<'a>(&'a Workbench);
+impl Drop for PendingNative<'_> {
+    fn drop(&mut self) {
+        self.0
+            .native
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+}
+#[tauri::command]
+async fn windows_native_apply(
+    id: String,
+    operation: engine::windows_native::Operation,
+    generation: Option<String>,
+    backend: Option<String>,
+    progress: tauri::ipc::Channel<engine::windows_native::InstallProgress>,
+    state: State<'_, Workbench>,
+) -> Result<engine::windows_native::Outcome, String> {
+    let _permit = state
+        .operation
+        .try_acquire()
+        .map_err(|_| "Wait for the current workstation operation to finish.")?;
+    let (tx, rx) = watch::channel(false);
+    *state
+        .native
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+    let _pending = PendingNative(&state);
+    engine::windows_native::apply(
+        id,
+        operation,
+        generation,
+        backend,
+        rx,
+        std::sync::Arc::new(move |p| {
+            let _ = progress.send(p);
+        }),
+    )
+    .await
+}
+#[tauri::command]
+fn windows_native_cancel(state: State<'_, Workbench>) -> bool {
+    state
+        .native
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|tx| tx.send(true).is_ok())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn windows_native_image(
+    window: tauri::WebviewWindow,
+    generation: String,
+    kind: engine::windows_native::graphics::ImageKind,
+    settings: engine::windows_native::graphics::ImageSettings,
+    backend: engine::windows_native::graphics::ImageBackend,
+    progress: tauri::ipc::Channel<engine::windows_native::InstallProgress>,
+    state: State<'_, Workbench>,
+) -> Result<engine::windows_native::Outcome, String> {
+    let _permit = state
+        .operation
+        .try_acquire()
+        .map_err(|_| "Wait for the current workstation operation to finish.")?;
+    let hwnd = window
+        .hwnd()
+        .map_err(|_| "Could not identify the owned native window.")?
+        .0 as isize;
+    let (tx, rx) = watch::channel(false);
+    *state
+        .native
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+    let _pending = PendingNative(&state);
+    engine::windows_native::graphics::image(
+        hwnd,
+        &generation,
+        kind,
+        settings,
+        backend,
+        rx,
+        std::sync::Arc::new(move |p| {
+            let _ = progress.send(p);
+        }),
+    )
+    .await
+}
+#[cfg(not(windows))]
+#[tauri::command]
+fn windows_native_image() -> Result<(), String> {
+    Err("The native graphics module is available only on Windows.".into())
+}
+
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--windows-native-hip-check")
+    {
+        match engine::windows_native::run_probe_mode() {
+            Ok(report) => println!("RUSTY-HIP/1 {report}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(4);
+            }
+        }
+        return;
+    }
     let smoke = std::env::args_os().skip(1).any(|arg| arg == "--smoke-test");
     tauri::Builder::default()
         .setup(|app| {
             let window = app.get_webview_window("main").ok_or_else(|| {
                 std::io::Error::other("configured main workbench window was not created")
             })?;
+            #[cfg(windows)]
+            engine::windows_native::graphics::register_resource_dir(&app.path().resource_dir()?)?;
             // On GTK the pre-map cached outer size is not a frame extent.
             // Linux uses the native builder’s work-area hint and compositor placement.
             #[cfg(windows)]
@@ -172,6 +291,7 @@ fn main() {
             host: engine::Host::current(),
             check: Mutex::new(None),
             probe: Semaphore::new(1),
+            native: Mutex::new(None),
             operation: Semaphore::new(1),
             terminal: std::sync::Arc::new(Semaphore::new(1)),
             smoke,
@@ -183,6 +303,10 @@ fn main() {
             run_check,
             cancel_check,
             open_terminal,
+            windows_native_discover,
+            windows_native_apply,
+            windows_native_cancel,
+            windows_native_image,
             ui_ready
         ])
         .run(tauri::generate_context!())

@@ -38,6 +38,25 @@ changes app source, runtime sandbox or other applications.
   children are reported and excluded from the estimate. Cold startup starts
   at process spawn and ends at the WebView title observation; its snapshots
   and idle include the disposable debugging configuration.
+- **Installed native product:** first observe **Windows (this PC)** in the
+  owned target selector and the fresh **Ready to check this PC** status
+  without sending input. The native catalog must not expose the canonical
+  WSL checkboxes. After the independent frame workload, physically invoke
+  **Check this PC**, require completion, type and clear **rocm** using the
+  owned search field, and verify it actually filters the unrelated cards.
+  Open the exact Foundation (**AMD ROCm SDK**), Core (**mpi4py (Microsoft
+  MPI)**) and Gaming (**AMD NR Launcher**) install reviews, check each
+  pinned publisher source and displayed scope, and send Escape without
+  approving an install. A fresh account's exact managed component store
+  must remain absent; read-only pre/post fingerprints of the user and
+  machine PATH must agree. Only those known directory presence bits and
+  registry fingerprints are collected, not directory contents, actual
+  PATH strings or broad system state. Owned process snapshots, if used,
+  catch observed WSL children but do not exclude an unsampled transient
+  process. The feature check does not run optional WSL, launch a nearby
+  game, install or download a vendor payload, or verify AMD compute.
+  The frame metrics remain a separate result: native search/consent steps
+  are not added to or scored as part of the original frame workload.
 - **Frame observation:** measure real native WebView
   `requestAnimationFrame` intervals during repeated navigation on a native
   window fully within the monitor work area. Retain raw samples, p50/p95/p99
@@ -94,7 +113,13 @@ changes app source, runtime sandbox or other applications.
   editor, and verify ordered parts, exact UTF-8 byte length and SHA-256. The
   driver recomputes that digest before scoring the unchanged raw report. It
   never paginates around contradictory, writable, or corrupt data, and never
-  arms another capture. No clipboard or other field is used. The test never
+  arms another capture. If an ordinary read already completed and has more
+  than one part, the helper records that read's end time first. It then opens
+  the same capture in the visible parts view and independently verifies its
+  exact bytes and digest for accessibility QA. The artifact records the
+  timing transport, multipart result and verified part count separately; a
+  parts UX failure does not retroactively change the timing sample. No
+  clipboard or other field is used. The test never
   changes debugger, OS, user privileges, registry or sandbox
   settings. The product records only on explicit request, keeps the receipt
   local to the current window, and never captures typed text. The driver

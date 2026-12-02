@@ -48,8 +48,14 @@ export function banner(title, details, extras = "", error = false) {
   return '<div class="banner' + (error ? ' error' : '') + '"' + (error ? ' role="alert"' : '') + '>' + icon("info") + '<div><strong>' + esc(title) + '</strong><p>' + esc(details) + '</p>' + (extras ? '<div class="actions">' + extras + '</div>' : '') + '</div></div>';
 }
 
+export function windowsTargetPicker(selected,disabled=false) {
+  return '<label class="native-target-picker">Execution target <select id="windows-execution-target"'
+    +(disabled?' disabled':'')+'><option value="native"'+(selected==="native"?' selected':'')+'>Windows (this PC)</option>'
+    +'<option value="wsl2"'+(selected==="wsl2"?' selected':'')+'>Existing WSL 2</option></select></label>';
+}
+
 export function scopeName(state) {
-  if (state.platform === "windows") return "Default WSL distribution";
+  if (state.platform === "windows") return state.windowsTarget==="wsl2" ? "Default WSL distribution" : "This Windows PC";
   if (state.sandbox === "flatpak") return "Linux host";
   return state.platform === "linux" ? "This Linux machine" : "Workstation";
 }
@@ -241,26 +247,30 @@ export function checkStatus(state) {
 
 export const frameDiagnosticIntro = '<p class="quiet">Measure this window’s frame scheduling while you navigate or filter. A short capture stays local and does not record typed text.</p>';
 
-export function checks(state) {
-  return heading("RUNTIME & ACTIVITY","Check your workstation.","These checks inspect the CLI’s target environment without installing or updating components.")
-    + '<div id="check-runtime"></div><div class="check-grid">' + Object.entries(checkList).map(([key,item]) => '<section class="surface check">' + box(item.icon,item.tone)
-      + '<h2>' + item.title + '</h2><p class="quiet">' + item.description + '</p>' + button("Run " + item.short.toLowerCase(),"check",key,"secondary","arrow",!canRunChecks(state)) + '</section>').join("") + '</div>'
-    + '<div id="operation"></div><section id="frame-diagnostics" class="surface operation" aria-labelledby="frame-diagnostics-title">'
+export function frameDiagnosticsPanel() {
+  return '<section id="frame-diagnostics" class="surface operation" aria-labelledby="frame-diagnostics-title">'
     + '<h2 id="frame-diagnostics-title" tabindex="-1">Frame diagnostics</h2>'
     + frameDiagnosticIntro
     + '<div class="actions"><button class="button ghost" type="button" data-frame-action="load">Measure frame timing</button></div>'
     + '<p class="quiet" role="status" id="frame-load-status"></p></section>';
 }
 
+export function checks(state) {
+  return heading("RUNTIME & ACTIVITY","Check your workstation.","These checks inspect the CLI’s target environment without installing or updating components.")
+    + '<div id="check-runtime"></div><div class="check-grid">' + Object.entries(checkList).map(([key,item]) => '<section class="surface check">' + box(item.icon,item.tone)
+      + '<h2>' + item.title + '</h2><p class="quiet">' + item.description + '</p>' + button("Run " + item.short.toLowerCase(),"check",key,"secondary","arrow",!canRunChecks(state)) + '</section>').join("") + '</div>'
+    + '<div id="operation"></div>'+frameDiagnosticsPanel();
+}
+
 const guideSteps = ["Choose where your tools run","Connect the Rusty Stack CLI","Check before you change","Install the stack"];
 export const finalStep = guideSteps.length - 1;
 
 function platformInstructions(state) {
-  if (!state.platform) return '<li>Rusty Stack could not detect the platform. On Windows, use the default WSL 2 distribution. On Linux, use the regular terminal outside any Flatpak sandbox.</li><li>Refresh the connection from Overview, or follow the CLI setup commands in your target terminal.</li>';
-  if (state.platform === "windows") return '<li>Rusty Stack runs its ML tools in Linux. On Windows that means the default distribution in <strong>Windows Subsystem for Linux (WSL 2)</strong>. The Windows app itself does not install a Linux distribution.</li>'
+  if (!state.platform) return '<li>Rusty Stack could not detect the platform. Refresh the connection from Overview before choosing a target.</li>';
+  if (state.platform === "windows") return '<li>Existing WSL 2 uses the default Linux distribution in <strong>Windows Subsystem for Linux</strong>. It does not see native Windows installs, and the app does not enable WSL or install a distribution.</li>'
     + '<li>Open <strong>Start</strong>, search for <strong>PowerShell</strong>, and open it normally. Type <code>wsl --list --verbose</code> and press Enter. Confirm the default distribution is marked with <code>*</code> and its version is <code>2</code>.</li>'
-    + '<li>If none is installed, enter <code>learn.microsoft.com/windows/wsl/install</code> in your browser. On supported Windows versions, setup uses <code>wsl --install</code> in an administrator PowerShell. It installs Linux; get permission first on a managed PC. Restart if prompted, then open the Linux distribution from Start and create its Linux user.</li>'
-    + '<li>For the rest of the steps use that distribution’s terminal, not PowerShell. Retest here after installing or changing distributions.</li>';
+    + '<li>If no WSL 2 distribution is ready, switch the execution target to Windows (this PC) instead.</li>'
+    + '<li>For the rest of the WSL steps use the existing Linux distribution’s terminal, not PowerShell. Retest here after changing distributions.</li>';
   if (state.sandbox === "flatpak") return '<li>The Flatpak is the desktop interface. Cargo, the Rusty Stack CLI and your ML tools belong on the <strong>Linux host</strong>, outside the app sandbox.</li>'
     + '<li>From your desktop’s applications menu, search for <strong>Terminal</strong> and open it normally. If Flatpak policy blocks handoff, you can still type the commands shown here into that terminal. Do not loosen the sandbox just to make the app connect.</li>';
   return '<li>Open your desktop’s applications menu, search for <strong>Terminal</strong>, and open it in the same user account as Rusty Stack.</li><li>Checking or installing software in a different account or environment can return a different result. Use your normal account, not a root shell.</li>';
@@ -286,7 +296,7 @@ function guideNote(state,action) {
 
 function guideBody(state, step) {
   switch (step) {
-    case 0: return '<p class="quiet">A terminal is a window where you type a command and press Enter to run it. First, open the one that will run your ML tools. The app does not install drivers, Rust, or WSL on launch.</p><ul id="guide-platform-list">'
+    case 0: return (state.platform==="windows"?windowsTargetPicker(state.windowsTarget):'')+'<p class="quiet">A terminal is a window where you type a command and press Enter to run it. First, open the one that will run your ML tools. The app does not install drivers, Rust, or WSL on launch.</p><ul id="guide-platform-list">'
       + guidePlatformList(state) + '</ul>';
     case 1: return '<p class="quiet">CLI means command-line interface: the Rusty Stack tool you can run by name in the terminal. It inspects and installs your ML tools. Cargo, Rust’s package manager, installs the CLI when it is missing.</p>'
       + '<ul><li>In the target terminal, run <code>cargo --version</code>. If Cargo is missing, enter <code>rust-lang.org/tools/install/</code> in your browser and follow the Linux or WSL instructions inside that same environment. Reopen its terminal and try the version check again.</li>'

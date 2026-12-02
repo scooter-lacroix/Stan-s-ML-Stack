@@ -51,9 +51,7 @@ $installer = Get-ChildItem desktop/target/release/bundle/nsis -Filter '*-setup.e
 ```
 
 Run the verification script on a disposable profile or VM: the genuine
-per-user installer registers shortcuts and uninstall information. WSL is not
-required to open the app; its CLI/ML operations use the default Linux WSL
-distribution after user setup.
+per-user installer registers shortcuts and uninstall information. Native Windows is the default. The component manager performs real per-user installs without WSL; the existing Linux CLI runs only after choosing the separate WSL target. See [Windows setup](../WINDOWS.md) and [qualification and trust sources](windows-native-sources.md).
 
 ### Linux: AppImage
 
@@ -142,11 +140,23 @@ bash desktop/packaging/verify-appimage-host.sh rusty-stack-desktop-linux-x86_64.
 ```
 
 Compatibility is reported from actual runner results, not inferred from the
-distribution's release date. Native WebKit interaction/host CLI QA runs on a
-full Ubuntu 26.04 VM with the sandbox policy unchanged. The standalone Ubuntu
-24.04 job is an independent ABI/launch check of the exact Debian-built bytes.
-It must not be described as passing until that job passes. A host WebDriver
-version is logged separately from the proven mapped AppImage engine version.
+distribution's release date or its ELF requirements. On Ubuntu 26.04, the
+exact Debian-built AppImage passed standalone launch and [ordinary renderer
+confinement](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/46897687997/job/143521146355)
+with the host security policy unchanged. The native interaction/performance
+gate is separate; the host WebDriver version is logged separately from the
+mapped AppImage engine version.
+
+On Ubuntu 24.04, the [standalone check](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/46897687997/job/143521146440)
+resolved the audited loader graph, but the host bubblewrap failed to set up
+its UID map and WebKit could not start the sandboxed D-Bus proxy. The
+[ordinary renderer check](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/46897687997/job/143521146208)
+also did not obtain a confinement receipt. This is consistent with Ubuntu's
+[AppArmor user namespace restrictions](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/#apparmor-unprivileged-user-namespace-restrictions).
+Do not change those settings or disable WebKit's sandbox to make the
+AppImage launch. Use the installed Flatpak tested on Ubuntu 24.04 instead.
+Keep the Ubuntu 24.04 AppImage checks independent and report their real
+outcome; a working Flatpak is not a passing AppImage result.
 
 The Ubuntu 22.04 AppImage at commit
 [`472a728`](https://github.com/scooter-lacroix/Stan-s-ML-Stack/commit/472a728a569be35f4c104ecf87f2a64b2666d66b)
@@ -167,9 +177,14 @@ The package deliberately does not include or run an
 AppImage inside a Flatpak. A separate Ubuntu 22.04 job downloads
 the exact audited build artifact by ID, installs the current GNOME 51 runtime
 from Flathub, installs the bundle as a user, and tests the live renderer and
-host bridge with the older Flatpak client. The older runner does not rebuild
-the package or turn off its sandbox. Compile under the GNOME SDK against WebKitGTK 4.1
-and GTK 3, then export the native compiled executable from `/app/bin`.
+host bridge with the older Flatpak client. Independent ordinary launch checks
+verified kernel renderer confinement on both [Ubuntu 22.04](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/46897687997/job/143521234323)
+and [Ubuntu 24.04](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/46897687997/job/143521234101).
+Neither runner rebuilds the package or turns off its sandbox. Keep the host's
+Flatpak up to date as well as the GNOME runtime; the runtime does not update
+the system client ([Canonical Flatpak security notice](https://ubuntu.com/security/notices/USN-8741-1)).
+Compile under the GNOME SDK against WebKitGTK 4.1 and GTK 3, then export the
+native compiled executable from `/app/bin`.
 
 ```bash
 flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo

@@ -57,8 +57,11 @@ jobs:
         run: |
           node --test desktop/packaging/qa/*.test.mjs desktop/tests/ui/*.test.mjs
           pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-native-uia.test.ps1
+          pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-amdnr-qualification-fixture.test.ps1
+          pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-rocm-hosted-once.test.ps1
           python3 -B -m unittest discover -s desktop/packaging -p 'test_*.py'
           python3 -B desktop/packaging/qa/confinement-linux.test.py
+          python3 -B desktop/packaging/qa/windows-python.test.py
           pwsh -NoLogo -NoProfile -File desktop/packaging/qa/confinement-windows.test.ps1
       - name: Exercise Chromium UI interactions and axe accessibility
         run: |
@@ -243,7 +246,7 @@ jobs:
           summary="$RUNNER_TEMP/rusty-sysprof-summary.json"
           printf '%s\n' '{"schemaVersion":1,"status":"unavailable","reason":"The diagnostic did not finish. See the isolated-probe job step."}' > "$summary"
           # Apt only provisions signed tooling. Never run the collector as root.
-          sudo apt-get install --yes --no-install-recommends sysprof libsysprof-capture-4-dev build-essential pkg-config
+          sudo apt-get install --yes --no-install-recommends sysprof libsysprof-capture-4-dev build-essential pkg-config imagemagick tesseract-ocr tesseract-ocr-eng
           bash desktop/packaging/qa/sysprof-owned.sh \
             "$(realpath dist/rusty-stack-desktop-linux-x86_64.AppImage)" \
             "$(realpath dist/appimage-abi.json)" "$summary" \
@@ -472,16 +475,27 @@ jobs:
       - name: Install native Windows Rust toolchain
         shell: pwsh
         run: |
-          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
           rustc --version --verbose
+      - name: Qualify the native Windows engine and its Win32 process boundaries
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          if (Test-Path Env:RUSTY_AMD_NR_INTERNAL_DIR) { throw 'Ordinary QA must not contain a private component opt-in.' }
+          cargo test --locked -p rusty-stack-desktop-engine
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows engine tests failed.' }
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Native desktop and engine Clippy failed.' }
       - name: Build unsigned, per-user NSIS installer
         working-directory: desktop
         shell: pwsh
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           if ($LASTEXITCODE -ne 0) { throw 'Locked npm dependency installation failed.' }
+          if (Test-Path Env:RUSTY_AMD_NR_INTERNAL_DIR) { throw 'Refusing ordinary NSIS build with private resource opt-in.' }
           npm run bundle:nsis
+          if ($LASTEXITCODE -ne 0) { throw 'Normal native installer build failed.' }
       - name: Run installer then launch the installed app
         shell: pwsh
         run: |
@@ -591,3 +605,136 @@ jobs:
       - name: Release gate | measured Windows frames during active interaction
         if: always() && steps.native-windows-ui.conclusion != 'skipped'
         run: node desktop/packaging/qa/windows-native-frame-gate.mjs windows-native-evidence/native-windows-report.json
+
+  amd-nr-internal-qualification:
+    name: Ephemeral AMDNR spatial stage and installed Windows WARP qualification
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-2025
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build and test the source with native MSVC, CPU, WARP and real PFM files
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          if (Test-Path Env:RUSTY_AMD_NR_INTERNAL_DIR) { throw 'The internal stage must originate in this fresh runner.' }
+          $result = & ./packaging/amd-nr-windows.ps1 -OwnerHeldInternal | ConvertFrom-Json
+          if ($result.releasePublication -ne $false) { throw 'An internal build cannot publish a release.' }
+          $verified = Get-Content -LiteralPath $result.verification -Raw | ConvertFrom-Json
+          $cpu = @($verified.tests | Where-Object { $_.backend -ceq 'cpu' })
+          $warp = @($verified.tests | Where-Object { $_.backend -ceq 'warp' })
+          if ($verified.tests.Count -ne 2 -or $cpu.Count -ne 1 -or $warp.Count -ne 1 -or
+              $cpu[0].verifiedSamples -ne 282 -or $warp[0].verifiedSamples -ne 282 -or $warp[0].vendorId -ne 5140 -or
+              $cpu[0].fileFixture -cne 'verified' -or $warp[0].fileFixture -cne 'verified' -or
+              $verified.sha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Native CPU/WARP and PFM evidence is incomplete.' }
+          [ordered]@{ schema = 1; stageSha256 = $verified.sha256; cpuSamples = 282; warpSamples = 282;
+              warpVendor = 5140; cpuFileFixture = $true; warpFileFixture = $true; hardwareTested = $false } |
+              ConvertTo-Json | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'windows-amdnr-stage-evidence.json') -Encoding utf8
+      - name: Retain only the stage hash and numerical CPU and WARP qualification
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusty-stack-amdnr-spatial-reference-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-amdnr-stage-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Create a separate owner-qualified NSIS without sharing the payload
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'Locked dependency install failed.' }
+          $env:RUSTY_AMD_NR_INTERNAL_DIR = (Resolve-Path -LiteralPath target/amd-nr-internal/payload).Path
+          try {
+            npm exec --offline -- tauri build --ci --bundles nsis --config packaging/amd-nr-internal.conf.json -- --locked
+            if ($LASTEXITCODE -ne 0) { throw 'Private-only native installer build failed.' }
+          } finally {
+            Remove-Item Env:RUSTY_AMD_NR_INTERNAL_DIR -ErrorAction SilentlyContinue
+          }
+      - name: Install, exercise WARP and native image dialogs, then uninstall the internal NSIS
+        id: installed-warp
+        shell: pwsh
+        run: |
+          $packages = @(Get-ChildItem -LiteralPath desktop/target/release/bundle/nsis -Filter '*-setup.exe' -File)
+          if ($packages.Count -ne 1) { throw 'Expected one private augmented installer.' }
+          $receipt = Join-Path $env:RUNNER_TEMP 'windows-amdnr-evidence.json'
+          if (Test-Path -LiteralPath $receipt) { throw 'Refusing an existing evidence path.' }
+          & ./desktop/packaging/verify-nsis.ps1 -Installer $packages[0].FullName -AmdNrQualificationOutput $receipt
+      # Only this individual scalar-only JSON selected by the qualification
+      # verifier can leave the runner. Never upload the installer, stage,
+      # corresponding resources, PFM payloads or any build directory here.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.installed-warp.outcome != 'skipped'
+        with:
+          name: rusty-stack-amdnr-windows-warp-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-amdnr-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+
+  native-rocm-stock-once:
+    name: Single head-bound stock Windows ROCm install qualification
+    # Deliberate PR-specific approval must name the exact commit. Re-running a
+    # workflow, pushing later changes or leaving an old approval in the body
+    # must not consume another 5.62 GB download. Never use a paid runner.
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' && github.run_attempt == '1' &&
+      github.event.repository.private == false && github.event.pull_request.number == 50 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.body,
+        format('Qualify one stock Windows ROCm install at {0}.', github.event.pull_request.head.sha))
+    needs: nsis
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      ROCM_CASE_APPROVAL: '008486fa6bb739214408372f5646e48ddafa9724504546a3f642ca416e837463'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify stock non-elevated token and actual Local AppData free space before any download
+        id: sdk-preflight
+        shell: pwsh
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP 'rocm-stock-preflight.json'
+          & ./desktop/packaging/qa/windows-rocm-hosted-once.ps1 -PreflightOnly -Evidence $report
+          if ($LASTEXITCODE -ne 0) { throw 'Stock ordinary-user or disk prerequisites were not met; no full SDK was downloaded.' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: success() && needs.nsis.result == 'success'
+        with:
+          artifact-ids: ${{ needs.nsis.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - name: Exercise exactly one approved SDK install and scoped removal under existing Windows policy
+        if: success() && needs.nsis.result == 'success'
+        shell: pwsh
+        run: |
+          $package = 'rusty-stack-desktop-windows-x64-setup.exe'
+          $artifact = (Resolve-Path -LiteralPath (Join-Path dist $package)).Path
+          $digest = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+          $saved = (Get-Content -LiteralPath "$artifact.sha256" -Raw).Trim()
+          if ($saved -cne "$digest  $package") { throw 'Normal NSIS package digest does not match.' }
+          $report = Join-Path $env:RUNNER_TEMP 'rocm-stock-result.json'
+          & ./desktop/packaging/qa/windows-rocm-hosted-once.ps1 -Installer $artifact -InstallerSha256 $digest -Approval $env:ROCM_CASE_APPROVAL -Evidence $report
+          if ($LASTEXITCODE -ne 0) { throw 'The one-time hosted SDK case did not qualify; do not retry the download.' }
+      - name: Retain only the bounded preflight and qualification outcome, never AMD or private payloads
+        if: always() && steps.sdk-preflight.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusty-stack-native-rocm-stock-receipt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/rocm-stock-preflight.json
+            ${{ runner.temp }}/rocm-stock-result.json
+          if-no-files-found: error
+          retention-days: 14

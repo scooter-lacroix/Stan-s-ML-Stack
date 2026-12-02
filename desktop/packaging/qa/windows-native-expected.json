@@ -1,0 +1,23 @@
+[
+  {
+    "id": "rocm",
+    "name": "AMD ROCm SDK",
+    "category": "Foundation",
+    "installLabel": "Install ROCm SDK",
+    "source": "https://rocm.docs.amd.com/en/docs-10.2.0/install/rocm.html"
+  },
+  {
+    "id": "mpi4py",
+    "name": "mpi4py (Microsoft MPI)",
+    "category": "Core",
+    "installLabel": "Install Windows mpi4py",
+    "source": "https://pypi.org/project/mpi4py/4.1.2/"
+  },
+  {
+    "id": "amd-nr-launcher",
+    "name": "AMD NR Launcher",
+    "category": "Gaming",
+    "installLabel": "Install original launcher",
+    "source": "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/tag/Alpha0.3.5.8.30"
+  }
+]

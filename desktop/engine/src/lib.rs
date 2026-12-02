@@ -15,3 +15,7 @@ pub use terminal::{Terminal, TerminalReceipt};
 
 #[cfg(any(windows, test))]
 pub mod window_bounds;
+
+pub mod windows_native;
+#[cfg(windows)]
+mod windows_python;

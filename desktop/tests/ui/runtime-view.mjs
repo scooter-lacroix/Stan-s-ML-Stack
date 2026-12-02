@@ -94,6 +94,9 @@ export async function verifyStableRuntimeViews(newPage,origin,catalog) {
 
   const windows=await runtimePage(newPage,catalog,"windows");
   try {
+    // This stable-view regression exercises a previously explicit WSL choice,
+    // not the separate native-first target on a fresh install.
+    await windows.addInitScript(() => { localStorage.setItem("rusty-stack.windows-target.v1","wsl2"); });
     await windows.goto(origin+"/#guide");
     const next=await button(windows,"Continue").elementHandle();
     const guideRoots=await captureRoots(windows);

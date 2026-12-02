@@ -245,3 +245,34 @@ dialog .actions{justify-content:flex-end; margin-top:1rem}
 .report-raw summary{cursor:pointer; width:fit-content}
 
 details[data-report-stream="diagnostics"] summary{color:var(--gold)}
+
+/* Native setup uses the same restrained surfaces as the existing workbench. */
+.native-target-picker{display:grid; gap:.28rem; color:var(--muted); font-size:.79rem; max-inline-size:28rem; min-inline-size:0}
+.native-target-picker select{max-inline-size:100%; min-block-size:2.5rem; border:1px solid #453a49; border-radius:9px; padding:.4rem .55rem; color:var(--ink); background:#1f1a23}
+.native-plan{display:grid; grid-template-columns:minmax(7em,1fr) minmax(0,2fr); margin:.7rem 0; gap:.35rem .65rem; overflow-wrap:anywhere}
+.native-plan dt{color:var(--muted); font-size:.78rem}
+.native-plan dd{margin:0; min-inline-size:0; font-size:.85rem}
+.native-result{margin:.8rem 0; overflow-wrap:anywhere}
+.native-catalog-context{margin:.45rem 0 .8rem}
+.native-setup-items{margin:.7rem 0; padding-inline-start:1.2rem}
+.native-setup-items li .actions{margin-top:.3rem}
+.native-setup-items li .badge{margin-inline-start:.2rem}
+
+.native-confirmation-layout{display:grid; grid-template-rows:minmax(0,1fr) auto; max-block-size:calc(100vh - 4.1rem); max-block-size:calc(100dvh - 4.1rem)}
+.native-confirmation-review{min-block-size:0; overflow:auto; padding-inline-end:.16rem; scrollbar-gutter:stable}
+.native-confirmation-layout>.actions{margin-top:.75rem}
+.native-image-options{display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,11rem),1fr)); gap:.45rem .7rem; margin:.7rem 0; min-inline-size:0}
+.native-image-field{display:grid; align-content:start; gap:.25rem; min-inline-size:0}
+.native-image-field label{color:var(--muted); font-size:.79rem}
+.native-image-options :is(input,select){inline-size:100%; min-inline-size:0; min-block-size:2.35rem; border:1px solid #89728c; border-radius:8px; padding:.38rem .52rem; color:var(--ink); background:#1f1a23}
+fieldset.native-image-options{padding:.55rem .65rem; border:1px solid #89728c; border-radius:9px}
+.native-image-options legend{padding:0 .25rem; color:var(--muted); font-size:.79rem}
+@media(forced-colors:active){.native-image-options :is(input,select){color:FieldText; background:Field; border-color:FieldText}}
+
+.native-stage-credits{margin-top:.8rem; border-top:1px solid #584858}
+.native-stage-credits summary{padding:.53rem .1rem; color:var(--gold); cursor:pointer; font-size:.83rem}
+.native-stage-credits summary:focus-visible{outline:2px solid var(--focus); outline-offset:2px}
+.native-stage-credits pre{white-space:pre-wrap; overflow-wrap:anywhere; margin:.6rem 0 0; font-size:.79rem}
+@media(forced-colors:active){.native-stage-credits summary:focus-visible{outline-color:Highlight}}
+
+@media(max-width:450px){.native-plan{grid-template-columns:minmax(0,1fr)}.native-plan dd+dt{margin-top:.3rem}}

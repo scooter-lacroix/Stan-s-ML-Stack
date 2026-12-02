@@ -1,0 +1,575 @@
+use super::{
+    archive, os, paths, store, ComponentRecipe, Context, Discovery, InstallProgress, Observer,
+    Operation, Outcome, Status,
+};
+use crate::windows_python;
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsString,
+    fs,
+    io::{Read, Seek, Write},
+    os::windows::{ffi::OsStrExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{io::AsyncReadExt, process::Command, sync::watch};
+
+pub(super) const ROCM_URL: &str =
+    "https://stable.repo.amd.com/rocm/core/tarball/therock-dist-windows-multiarch-10.2.0.tar.gz";
+const ROCM_SHA: &str = "cac6dc4b98cd22308b3a98fb2a19015e895693b90f7a7c51cf943a228130518a";
+pub(super) const HIP_RUNTIME_SHA: &str =
+    "5d88a505027b6a5b1c1ea4d4a76b7a9fa4c866a238679d20bee923f78ed38232";
+pub(super) const HIP_KPACK_SHA: &str =
+    "453b5d4344996b3629eb431d7f89276344dd34a5b94224de61be60d256227e9a";
+const ROCM_EXPANDED: u64 = 16_333_916_110;
+const ROCM_COUNT: usize = 17_177;
+const LAUNCHER_URL: &str = "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.8.30/AMDNR-Launcher-0.3.5.129.exe";
+const LAUNCHER_SHA: &str = "0819e172e0de0b7f6e90a19f00388cb7cb7efc16c57db4c6b6b62e2494710ccd";
+const LAUNCHER_NAME: &str = "AMDNR-Launcher-0.3.5.129.exe";
+const CRITICAL: &[(&str, &str)] = &[
+    (
+        ".info/version",
+        "8b5969cf20acfa2ba9f3ebf72ec0f6bc2478cd3b08d7bee4ee37259c83479107",
+    ),
+    (
+        "bin/hipInfo.exe",
+        "3e65d379e0a4f8e61feb4bf33a06c42be5f679640c962315cfda819a94503ccd",
+    ),
+    ("bin/amdhip64_7.dll", HIP_RUNTIME_SHA),
+    ("bin/rocm_kpack.dll", HIP_KPACK_SHA),
+];
+const BASE: &[ComponentRecipe] = &[
+    ComponentRecipe {
+        image_kinds: None,
+        credits: None,
+        id: "rocm",
+        name: "AMD ROCm SDK",
+        version: "10.2.0",
+        category: "Foundation",
+        summary: "AMD’s native Windows x64 multi-architecture SDK for HIP development and inference. Does not install drivers.",
+        source: "https://rocm.docs.amd.com/en/docs-10.2.0/install/rocm.html",
+        download_bytes: 5_617_984_006,
+        install_label: "Install ROCm SDK",
+        verification: "Checks the pinned Windows runtime, release file and HIP diagnostic. Device verification is separate and requires an AMD driver and GPU.",
+        scope: "Downloads approximately 5.62 GB; unpacked SDK 16.33 GB. Installs under your user’s Local AppData. Shell activation is optional and temporary. No machine PATH, security settings, existing SDK or driver is changed.",
+    },
+    ComponentRecipe {
+        image_kinds: None,
+        credits: None,
+        id: "amd-nr-launcher",
+        name: "AMD NR Launcher",
+        version: "0.3.5.129",
+        category: "Gaming",
+        summary: "Install the original 3zwr1 Windows launcher directly from its publisher. Not the neural runtime or the Rusty Stack graphics port.",
+        source: "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/tag/Alpha0.3.5.8.30",
+        download_bytes: 78_790_064,
+        install_label: "Install original launcher",
+        verification: "Checks the installed executable against its published release SHA-256 without launching it or connecting to a game.",
+        scope: "Per-user standalone launcher only. No game scan, changes to a game, model download, automatic launch or security-policy change.",
+    },
+];
+pub(super) fn recipes() -> impl Iterator<Item = &'static ComponentRecipe> {
+    BASE.iter()
+        .chain(windows_python::recipes())
+        .chain(super::graphics::recipe())
+}
+
+pub(super) fn discover() -> Result<Discovery, String> {
+    let local = os::local_app_data()?;
+    Ok(Discovery {
+        components: recipes()
+            .map(|r| {
+                let result =
+                    store::directory(&local, r.id, r.version, false).and_then(|d| match d {
+                        Some(d) => store::selected(&d, r.id, r.version),
+                        None => Ok(None),
+                    });
+                match result {
+                    Ok(Some((gen, path))) => Status {
+                        id: r.id,
+                        status: "present",
+                        detail:
+                            "Managed files are registered. Use Verify to check their current state."
+                                .into(),
+                        location: Some(display(&path)),
+                        managed_generation: Some(gen),
+                    },
+                    Ok(None) => Status {
+                        id: r.id,
+                        status: "notInstalled",
+                        detail: "Not installed by Rusty Stack in this Windows profile.".into(),
+                        location: None,
+                        managed_generation: None,
+                    },
+                    Err(e) => Status {
+                        id: r.id,
+                        status: "incomplete",
+                        detail: e,
+                        location: None,
+                        managed_generation: None,
+                    },
+                }
+            })
+            .collect(),
+    })
+}
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        write!(&mut out, "{b:02x}").expect("writing String");
+    }
+    out
+}
+fn display(path: &Path) -> String {
+    path.display().to_string()
+}
+pub(super) fn canceled(rx: &watch::Receiver<bool>) -> Result<(), String> {
+    if *rx.borrow() {
+        Err("Canceled. The previously selected component was not changed.".into())
+    } else {
+        Ok(())
+    }
+}
+fn pulse(
+    stage: &'static str,
+    done: u64,
+    total: Option<u64>,
+    observer: &(dyn Fn(InstallProgress) + Send + Sync),
+) {
+    observer(InstallProgress { stage, done, total })
+}
+
+pub(crate) fn hash_file(
+    path: &Path,
+    expected: &str,
+    cancel: &watch::Receiver<bool>,
+) -> Result<(), String> {
+    paths::regular(path, false)?;
+    let mut input = fs::File::open(path).map_err(|e| e.to_string())?;
+    hash_stream(&mut input, expected, cancel)
+}
+
+fn hash_stream(
+    input: &mut fs::File,
+    expected: &str,
+    cancel: &watch::Receiver<bool>,
+) -> Result<(), String> {
+    let mut b = vec![0; 256 * 1024];
+    let mut sha = Sha256::new();
+    loop {
+        canceled(cancel)?;
+        let n = input.read(&mut b).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&b[..n])
+    }
+    if hex(&sha.finalize()) != expected {
+        return Err(
+            "The selected file does not match the pinned SHA-256. Nothing will execute.".into(),
+        );
+    }
+    Ok(())
+}
+
+// Use Microsoft's shipped Schannel-enabled curl, never PATH or an executable
+// selected by JavaScript. No .curlrc, credentials, arbitrary headers, insecure
+// protocols, shell, auto-execution, or global environment changes.
+pub(crate) async fn download(
+    url: &str,
+    bytes: u64,
+    sha256: &str,
+    dest: &Path,
+    cancel: &watch::Receiver<bool>,
+    observer: &(dyn Fn(InstallProgress) + Send + Sync),
+) -> Result<(), String> {
+    use tokio::io::{AsyncWriteExt, BufWriter};
+    let allowed = [
+        "https://stable.repo.amd.com/rocm/",
+        "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/",
+        "https://files.pythonhosted.org/packages/",
+    ];
+    if bytes == 0
+        || sha256.len() != 64
+        || !sha256.bytes().all(|c| c.is_ascii_hexdigit())
+        || !allowed.iter().any(|prefix| url.starts_with(prefix))
+        || url
+            .bytes()
+            .any(|c| !(0x21..0x7f).contains(&c) || matches!(c, b'\\' | b'#'))
+    {
+        return Err("This component does not have a valid reviewed download.".into());
+    }
+    canceled(cancel)?;
+    let system = os::system_directory()?;
+    let mut cmd = std::process::Command::new(system.join("curl.exe"));
+    cmd.creation_flags(0x08000000).current_dir(&system).args([
+        "--disable",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--location",
+        "--max-redirs",
+        "5",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--connect-timeout",
+        "20",
+        "--speed-time",
+        "60",
+        "--speed-limit",
+        "1",
+        "--url",
+        url,
+    ]);
+    let mut child = Command::from(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("The native Windows HTTPS downloader could not start: {e}"))?;
+    let mut stream = child
+        .stdout
+        .take()
+        .ok_or("Could not read the component download.")?;
+    let mut dest = BufWriter::with_capacity(
+        128 * 1024,
+        tokio::fs::File::create_new(dest)
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    let mut data = vec![0; 128 * 1024];
+    let mut done = 0;
+    let mut sha = Sha256::new();
+    let mut last = Instant::now();
+    pulse("Downloading verified release", 0, Some(bytes), observer);
+    let mut rx = cancel.clone();
+    let result = async {
+        loop {
+            let n = stream.read(&mut data).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            if n as u64 > bytes - done {
+                return Err("The download exceeds the pinned release size.".into());
+            }
+            sha.update(&data[..n]);
+            dest.write_all(&data[..n])
+                .await
+                .map_err(|e| e.to_string())?;
+            done += n as u64;
+            if last.elapsed() >= Duration::from_millis(250) {
+                pulse("Downloading verified release", done, Some(bytes), observer);
+                last = Instant::now()
+            }
+        }
+        dest.flush().await.map_err(|e| e.to_string())?;
+        let status = child.wait().await.map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("The publisher download failed (Windows curl exit {}). Check the connection and organization policy, then retry.",status.code().map_or("unknown".into(),|n|n.to_string())));
+        }
+        if done != bytes || hex(&sha.finalize()) != sha256 {
+            return Err(
+                "The download does not match the pinned size and SHA-256. Nothing was installed."
+                    .into(),
+            );
+        }
+        pulse("Download integrity verified", done, Some(bytes), observer);
+        Ok(())
+    };
+    let result = tokio::select! {biased; _=rx.wait_for(|v|*v)=>Err("Download canceled. The previous installation was not changed.".into()), r=result=>r};
+    if result.is_err() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+    result
+}
+fn free_space(path: &Path, minimum: u64) -> Result<(), String> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let raw: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // SAFETY: a terminated directory string and valid output address remain live.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            raw.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(format!(
+            "Could not determine free space in Local AppData: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if available < minimum {
+        return Err(format!("This install needs at least {minimum} free bytes while staging. {available} are available. No existing component was modified."));
+    }
+    Ok(())
+}
+fn mark_code(path: &Path) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "exe"
+            | "dll"
+            | "com"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "psm1"
+            | "pyd"
+            | "msi"
+            | "sys"
+            | "vbs"
+            | "js"
+    ) {
+        return Ok(());
+    }
+    // Preserve Internet origin even when the native tar API does not propagate
+    // NTFS attachment streams to decompressed executable content.
+    let mut name = OsString::from(path);
+    name.push(":Zone.Identifier");
+    let mut stream = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(PathBuf::from(name))
+        .map_err(|e| {
+            format!("Could not retain Windows internet-origin marking on an extracted file: {e}")
+        })?;
+    write!(
+        stream,
+        "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl={ROCM_URL}\r\n"
+    )
+    .map_err(|e| e.to_string())
+}
+fn activation(payload: &Path) -> Result<(), String> {
+    let ps = r#"# Dot-source this in your chosen PowerShell window. Closing it restores the previous environment.
+$env:HIP_PATH = $PSScriptRoot
+$env:ROCM_PATH = $PSScriptRoot
+$env:Path = (Join-Path $PSScriptRoot 'bin') + ';' + (Join-Path $PSScriptRoot 'lib\llvm\bin') + ';' + $env:Path
+"#;
+    let cmd="@rem Run with CALL in your chosen Command Prompt; only this terminal session changes.\r\n@set \"HIP_PATH=%~dp0.\"\r\n@set \"ROCM_PATH=%~dp0.\"\r\n@set \"PATH=%~dp0bin;%~dp0lib\\llvm\\bin;%PATH%\"\r\n";
+    for (name, data) in [("Activate-RustyRocm.ps1", ps), ("activate.cmd", cmd)] {
+        fs::File::create_new(payload.join(name))
+            .and_then(|mut f| f.write_all(data.as_bytes()))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+async fn blocking<T: Send + 'static>(
+    op: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(op)
+        .await
+        .map_err(|_| "The component worker stopped unexpectedly.")?
+}
+fn validate_key_files(
+    r: &ComponentRecipe,
+    p: &Path,
+    cancel: &watch::Receiver<bool>,
+) -> Result<(), String> {
+    match r.id {
+        "amd-nr-launcher" => hash_file(&p.join(LAUNCHER_NAME), LAUNCHER_SHA, cancel),
+        "rocm" => {
+            for (path, sha) in CRITICAL {
+                hash_file(&p.join(path), sha, cancel)?;
+            }
+            Ok(())
+        }
+        _ => Err("Unknown native package verification.".into()),
+    }
+}
+pub(super) async fn apply(
+    id: &str,
+    op: Operation,
+    generation: Option<&str>,
+    backend: Option<&str>,
+    cancel: watch::Receiver<bool>,
+    observer: Arc<Observer>,
+) -> Result<Outcome, String> {
+    let r = recipes()
+        .find(|c| c.id == id)
+        .ok_or("This is not a supported native Windows component.")?;
+    if backend.is_some() && (id != "amd-nr-stage" || !matches!(op, Operation::Verify)) {
+        return Err("A graphics backend is not part of this operation.".into());
+    }
+    if matches!(op, Operation::Install) && generation.is_some() {
+        return Err("A new installation cannot target an arbitrary generation.".into());
+    }
+    if !matches!(op, Operation::Remove) {
+        os::require_native_x64()?;
+    }
+    let base = os::local_app_data()?;
+    let root = store::directory(&base, r.id, r.version, matches!(op, Operation::Install))?
+        .ok_or("No registered installation exists for this native component.")?;
+    let _lock = store::lease(&root, matches!(op, Operation::Install))?;
+    canceled(&cancel)?;
+    if matches!(op, Operation::Remove) {
+        let expected = generation.ok_or("Review the exact managed generation before removal.")?;
+        let kept = store::remove(&root, r.id, r.version, expected)?;
+        return Ok(Outcome {
+            ok: true,
+            summary: format!("{} removed from Rusty Stack.", r.name),
+            detail: concat!("Only the reviewed generation was deactivated and moved. ",
+                "Its files, including personal additions, remain at the displayed recovery location; ",
+                "this has not freed disk space. Other installations, games, system settings and PATH were not changed."
+            ).into(),
+            location: Some(display(&kept)),
+            cancelled: None,
+            managed_generation: None,
+        });
+    }
+    if matches!(op, Operation::Verify) {
+        let (found, payload) = store::selected(&root, r.id, r.version)?
+            .ok_or("No selected component installation exists.")?;
+        if generation.is_some_and(|g| g != found) {
+            return Err("The reviewed component generation has changed. Refresh and retry.".into());
+        }
+        pulse("Verifying installed files", 0, None, &*observer);
+        let detail = if id == "amd-nr-stage" {
+            match backend {
+                None | Some("warp") => super::graphics::verify(&payload, cancel.clone()).await?,
+                Some("hardware") => {
+                    super::graphics::verify_backend(
+                        &payload,
+                        super::graphics::ImageBackend::Hardware,
+                        cancel.clone(),
+                    )
+                    .await?
+                }
+                _ => return Err("Unknown graphics verification target.".into()),
+            }
+        } else if windows_python::handles(id) {
+            windows_python::verify(id, &payload, cancel.clone()).await?
+        } else {
+            let p = payload.clone();
+            let c = cancel.clone();
+            blocking(move || validate_key_files(r, &p, &c)).await?;
+            match id{
+                "rocm"=>super::hip::verify_device(&payload,cancel).await?,
+                _=>"Exact publisher launcher SHA-256 verified. No launcher or game was started and no neural runtime was tested.".into()
+            }
+        };
+        return Ok(Outcome {
+            ok: true,
+            summary: "Native verification complete.".into(),
+            detail,
+            location: Some(display(&payload)),
+            cancelled: None,
+            managed_generation: Some(found),
+        });
+    }
+    if let Some((existing, payload)) = store::selected(&root, r.id, r.version)? {
+        return Ok(Outcome {
+            ok: true,
+            summary: format!("{} is already registered.", r.name),
+            detail: concat!("No download or duplicate installation was started. Use Verify to inspect this generation; ",
+                "to replace it, review its removal first. Its files remain recoverable.").into(),
+            location: Some(display(&payload)),
+            cancelled: None,
+            managed_generation: Some(existing),
+        });
+    }
+    let stage = store::Stage::new(&root)?;
+    let required = if r.id == "rocm" {
+        r.download_bytes + ROCM_EXPANDED
+    } else {
+        r.download_bytes
+    };
+    free_space(&stage.work, required)?;
+    if id == "amd-nr-stage" || windows_python::handles(id) {
+        let ctx = Context {
+            work: &stage.work,
+            payload: &stage.payload,
+            cancel: cancel.clone(),
+            progress: &*observer,
+        };
+        if id == "amd-nr-stage" {
+            super::graphics::install(&ctx).await?
+        } else {
+            windows_python::install(id, &ctx).await?
+        }
+    } else {
+        let rocm = id == "rocm";
+        let url = if rocm { ROCM_URL } else { LAUNCHER_URL };
+        let sha = if rocm { ROCM_SHA } else { LAUNCHER_SHA };
+        let temp = if rocm {
+            stage.work.join("sdk.tar.gz")
+        } else {
+            stage.payload.join(LAUNCHER_NAME)
+        };
+        download(url, r.download_bytes, sha, &temp, &cancel, &*observer).await?;
+        let payload = stage.payload.clone();
+        let c = cancel.clone();
+        let prog = observer.clone();
+        pulse("Checking Windows attachment policy", 0, None, &*observer);
+        blocking(move || {
+            if !rocm {
+                os::save_attachment_for_shell(&temp, url)?;
+                pulse("Rechecking the approved bytes", 0, None, &*prog);
+                return hash_file(&temp, sha, &c);
+            }
+            os::check_attachment(&temp, url)?;
+            let mut source = archive::lease_tar(&temp, r.download_bytes)?;
+            pulse("Rechecking the approved bytes", 0, None, &*prog);
+            hash_stream(&mut source, sha, &c)?;
+            source
+                .rewind()
+                .map_err(|e| format!("Could not rewind the verified SDK archive: {e}"))?;
+
+            let mut last = Instant::now();
+            pulse("Unpacking AMD SDK", 0, Some(ROCM_EXPANDED), &*prog);
+            archive::extract_tar(
+                source,
+                &payload,
+                ROCM_EXPANDED,
+                ROCM_COUNT,
+                |n| {
+                    canceled(&c)?;
+                    if last.elapsed() >= Duration::from_millis(250) {
+                        pulse("Unpacking AMD SDK", n, Some(ROCM_EXPANDED), &*prog);
+                        last = Instant::now()
+                    }
+                    Ok(())
+                },
+                mark_code,
+            )?;
+            validate_key_files(r, &payload, &c)?;
+            activation(&payload)
+        })
+        .await?;
+    }
+    canceled(&cancel)?;
+    pulse("Finishing the per-user installation", 0, None, &*observer);
+    let payload = blocking(move || stage.publish(&root, r.id, r.version)).await?;
+    let detail=match id{
+        "amd-nr-stage"=>"The independent local AMD NR graphics-stage port is installed with source and license notices. Verify it before processing your own images. It includes no neural model or game runtime.",
+        "rocm"=>"The native AMD 10.2.0 SDK is installed. To configure an existing Command Prompt, CALL activate.cmd in the displayed folder; in PowerShell, dot-source Activate-RustyRocm.ps1 when your existing policy permits it. Only that shell changes. Use Verify to check your device; no driver, machine PATH or security settings were changed.",
+        "amd-nr-launcher"=>"The original 3zwr1 launcher is installed in the displayed folder, not running. This does not install a game runtime or models. Windows keeps its normal protections when you choose to open the launcher yourself.",
+        _=>"Installed into a private component environment in the displayed folder. Existing Python environments and system settings were not changed.",
+    };
+    Ok(Outcome {
+        ok: true,
+        summary: format!("{} installed for this Windows user.", r.name),
+        detail: detail.into(),
+        location: Some(display(&payload)),
+        cancelled: None,
+        managed_generation: payload
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .map(str::to_owned),
+    })
+}

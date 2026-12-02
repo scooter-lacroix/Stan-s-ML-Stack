@@ -46,7 +46,7 @@
     "homepage": "https://github.com/scooter-lacroix/Stan-s-ML-Stack",
     "license": "MIT",
     "shortDescription": "Workstation studio for the Rusty Stack toolchain",
-    "longDescription": "Explore Rusty Stack components, check your workstation, and guide your ML stack setup on Linux or Windows with WSL.",
+    "longDescription": "Explore Rusty Stack components, check your workstation, and guide your ML stack setup on native Windows or Linux, with a separate optional WSL target.",
     "linux": {
       "appimage": {
         "bundleMediaFramework": false

@@ -5,6 +5,10 @@ const COMMANDS: &[&str] = &[
     "cancel_check",
     "open_terminal",
     "ui_ready",
+    "windows_native_discover",
+    "windows_native_apply",
+    "windows_native_cancel",
+    "windows_native_image",
 ];
 fn main() {
     tauri_build::try_build(

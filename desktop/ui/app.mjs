@@ -1,6 +1,6 @@
 import {createChecksView} from "./checks-view.mjs";
 import {parseCheckReport} from "./reports.mjs";
-import {banner, canLaunch, canRunChecks, catalogCards, catalogNotice, checkList, components, esc, finalStep, guide, guidePlatformList, guideTerminalNote, icon, indexCatalog, overview, overviewCatalogLabel, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, terminalActions} from "./presentation.mjs";
+import {banner, canLaunch, canRunChecks, catalogCards, catalogNotice, checkList, components, esc, finalStep, guide, guidePlatformList, guideTerminalNote, icon, indexCatalog, overview, overviewCatalogLabel, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, terminalActions, windowsTargetPicker} from "./presentation.mjs";
 
 const view = document.getElementById("view");
 const workbenchScroll = document.querySelector(".workbench-scroll");
@@ -8,6 +8,17 @@ const fixedChrome = window.matchMedia("(min-width: 791px)");
 const modal = document.getElementById("confirmation");
 const announcement = document.getElementById("announcement");
 const storeKey = "rusty-stack.guide.v1";
+const windowsTargetKey = "rusty-stack.windows-target.v1";
+let windowsView=null, legacyProbeRevision=0;
+function readWindowsTarget() {
+  try { return localStorage.getItem(windowsTargetKey)==="wsl2" ? "wsl2" : "native"; }
+  catch { return "native"; }
+}
+function nativeSelected() { return state.platform==="windows" && state.windowsTarget==="native"; }
+function targetPicker() {
+  return windowsTargetPicker(state.windowsTarget,Boolean(state.job||state.launching||state.terminalReceipt||windowsView?.blocksSwitch()));
+}
+
 const invoke = (command, args) => {
   const core = window.__TAURI__?.core;
   if (typeof core?.invoke !== "function") return Promise.reject("This page is not connected to the Rusty Stack Desktop runtime.");
@@ -33,6 +44,7 @@ const state = {
   view: routeFromLocation(),
   startup: "loading",
   platform: null,
+  windowsTarget:"native",
   sandbox: null,
   version: "",
   runtime: {available:null, detail:"Waiting for the desktop runtime."},
@@ -58,6 +70,11 @@ function routeFromLocation() {
 
 function focusIdentity(node = document.activeElement) {
   if (!view.contains(node) || node === view) return null;
+  if (node.dataset.nativeAction && (node.dataset.nativeAction!=="step" || !node.dataset.nativeId)) {
+    const id=node.dataset.nativeId;
+    return {selector:'[data-native-action="'+CSS.escape(node.dataset.nativeAction)+'"]'
+      +(id?'[data-native-id="'+CSS.escape(id)+'"]':'')};
+  }
   const key = Object.keys(node.dataset).find(k => ["action","check","step","terminal","component"].includes(k));
   if (key) return {selector:"[data-" + key + '="' + CSS.escape(node.dataset[key]) + '"]'};
   if (!node.id) return null;
@@ -96,12 +113,14 @@ function syncRail() {
     rail.links.get(state.view)?.setAttribute("aria-current","page");
     rail.active = state.view;
   }
-  writeText(rail.platform,state.platform === "windows" ? "Windows / WSL"
+  writeText(rail.platform,state.platform === "windows" ? (nativeSelected()?"Windows (this PC)":"Windows / WSL")
     : state.platform === "linux" ? (state.sandbox === "flatpak" ? "Linux / Flatpak" : "Linux workstation") : "Workstation");
   writeText(rail.version,state.version ? "Desktop " + state.version : "Rusty Stack");
-  const connection = state.probing ? "loading" : state.runtime.available === true ? "available" : state.runtime.available === false ? "unavailable" : "loading";
+  const native=nativeSelected()?windowsView?.info():null;
+  const connection = native ? (native.tone==="ok"?"available":native.tone==="gold"?"unavailable":"loading")
+    : state.probing ? "loading" : state.runtime.available === true ? "available" : state.runtime.available === false ? "unavailable" : "loading";
   if (rail.connection.dataset.state !== connection) rail.connection.dataset.state = connection;
-  writeText(rail.label,runtimeTitle(state));
+  writeText(rail.label,native?.title ?? runtimeTitle(state));
 }
 
 function syncNotice() {
@@ -132,7 +151,8 @@ function syncRefresh(button) {
 function syncOverview() {
   if (renderedRoute !== "overview") {
     // Guide progress changes only while that route is open.
-    view.innerHTML = overview(state);
+    view.innerHTML = overview(state) + (state.platform==="windows"
+      ? '<section class="surface summary"><h2>Execution target</h2>'+targetPicker()+'</section>' : '');
     return;
   }
   const badge = document.getElementById("overview-runtime-state");
@@ -141,6 +161,9 @@ function syncOverview() {
   writeText(badge,runtimeTitle(state));
   writeText(document.getElementById("overview-runtime-description"),state.runtime.detail);
   writeText(document.getElementById("overview-catalog-count"),overviewCatalogLabel(state));
+  if (state.platform==="windows" && !view.querySelector("#windows-execution-target")) {
+    view.insertAdjacentHTML("beforeend",'<section class="surface summary"><h2>Execution target</h2>'+targetPicker()+'</section>');
+  }
   syncRefresh(view.querySelector('[data-action="refresh"]'));
 }
 
@@ -155,6 +178,9 @@ function syncGuide() {
   }
   if (step === 0 && guideScope !== scope) {
     document.getElementById("guide-platform-list").innerHTML = guidePlatformList(state);
+    if (state.platform==="windows" && !view.querySelector("#windows-execution-target")) {
+      document.getElementById("guide-platform-list").insertAdjacentHTML("beforebegin",targetPicker());
+    }
     guideScope = scope;
   }
   if (step !== 1 && step !== finalStep) return;
@@ -180,7 +206,18 @@ function render() {
   const saved = focusIdentity(active);
   syncRail();
   if (state.view !== "checks") checksView.reset();
-  if (state.view === "components") syncCatalog();
+  if (nativeSelected()) {
+    catalogMount=null;
+    if (windowsView) {
+      if (state.view==="checks") checksView.update(state,windowsView);
+      else windowsView.mount(state.view);
+    } else {
+      const titles={overview:"Your ML workstation.",components:"Explore components.",checks:"Check your workstation.",guide:"Set up your stack."};
+      view.innerHTML='<header class="page-head"><h1 id="page-title">'+titles[state.view]+'</h1></header>'
+        +'<section class="surface summary"><h2>Native setup unavailable</h2><p class="quiet">'
+        +'The native Windows workspace could not load. Existing WSL 2 remains a separate target.</p>'+targetPicker()+'</section>';
+    }
+  } else if (state.view === "components") syncCatalog();
   else {
     catalogMount = null;
     if (state.view === "checks") checksView.update(state);
@@ -242,7 +279,20 @@ async function connect() {
     state.catalog = context.catalog;
     state.runtime = context.runtime;
     state.capabilities = {...state.capabilities, ...context.capabilities};
-    const probing = refresh(); // Commits the first catalog-backed view before starting host detection.
+    if (state.platform==="windows") {
+      state.windowsTarget=readWindowsTarget();
+      try {
+        const {createWindowsNativeView}=await import("./windows-native.mjs");
+        windowsView=createWindowsNativeView({startup:context.windowsNative,invoke,
+          channel:()=>new window.__TAURI__.core.Channel(),view,modal,active:nativeSelected,
+          render,announce,navigate,targetPicker});
+      } catch (error) {
+        windowsView=null;
+        console.error(displayError(error,"The native Windows workspace could not load."));
+      }
+    }
+    const probing = nativeSelected() ? undefined : refresh(); // Linux and explicit WSL keep their original detection.
+    if (nativeSelected()) render();
     if (context.smokeRequired === true) {
       await new Promise(resolve => requestAnimationFrame(resolve));
       const componentCount = new Set(state.catalog.map(item => item.id)).size;
@@ -259,21 +309,27 @@ async function connect() {
 }
 
 async function refresh() {
+  if (nativeSelected()) { windowsView?.handle("discover"); return; }
   if (state.probing) return;
   if (state.startup !== "ready") {
     if (state.startup === "error") await connect();
     return;
   }
   const origin = {route:state.view, focus:focusIdentity()};
+  const request=++legacyProbeRevision;
   state.probing = true;
   state.runtime = {available:null,detail:"Looking for Cargo, a supported terminal and Rusty Stack in the target environment."};
   render();
   try {
-    useProbe(await invoke("probe_runtime"));
+    const found=await invoke("probe_runtime");
+    if (request!==legacyProbeRevision) return;
+    useProbe(found);
   } catch (err) {
+    if (request!==legacyProbeRevision) return;
     state.runtime = {available:false,detail:displayError(err,"Runtime detection failed. Try refreshing.")};
     state.capabilities = {terminal:false,cargo:false};
   } finally {
+    if (request!==legacyProbeRevision) return;
     state.probing = false;
     render();
     if (state.view === origin.route && document.activeElement === view) refocus(origin.focus);
@@ -499,6 +555,29 @@ modal.addEventListener("close", () => {
   else view.focus({preventScroll:true});
 });
 
+function selectWindowsTarget(next,control) {
+  if (state.platform!=="windows" || (next!=="native" && next!=="wsl2") || next===state.windowsTarget) return;
+  if (state.job || state.launching || state.terminalReceipt || modal.open || windowsView?.blocksSwitch()) {
+    control.value=state.windowsTarget;
+    announce("Finish or cancel the active operation before changing the target.");
+    return;
+  }
+  if (nativeSelected()) windowsView?.deactivate();
+  state.windowsTarget=next;
+  try { localStorage.setItem(windowsTargetKey,next); } catch { /* This session still has a valid target. */ }
+  legacyProbeRevision++;
+  state.probing=false;
+  state.result=null;
+  state.runtime={available:null,detail:"The selected runtime has not been checked."};
+  state.capabilities={terminal:false,cargo:false};
+  renderedRoute=null;
+  catalogMount=null;
+  checksView.reset();
+  render();
+  if (next==="wsl2" && state.startup==="ready") void refresh();
+  announce(next==="native" ? "Windows (this PC) selected." : "Existing WSL 2 selected.");
+}
+
 function handleAction(action) {
   if (action === "refresh") void refresh();
   if (action === "cancel") cancelCheck();
@@ -536,11 +615,12 @@ document.addEventListener("click", event => {
     } else view.focus();
     return;
   }
-  const {go, action, check, terminal, step, dialog} = control.dataset;
+  const {go, action, check, terminal, step, dialog, nativeAction, nativeId} = control.dataset;
+  if (nativeAction) { if (event.isTrusted && nativeSelected()) windowsView?.handle(nativeAction,nativeId,control,state.view); return; }
   if (go && routes.includes(go)) navigate(go);
   if (action) handleAction(action);
-  if (check) void runCheck(check);
-  if (terminal) confirmTerminal(terminal,control);
+  if (check && !nativeSelected()) void runCheck(check);
+  if (terminal && !nativeSelected()) confirmTerminal(terminal,control);
   if (state.view === "guide" && step !== undefined && Number(step) >= 0 && Number(step) <= finalStep) {
     state.guide.step = Number(step);
     state.guide.skipped = false;
@@ -554,6 +634,7 @@ document.addEventListener("click", event => {
 
 view.addEventListener("input", event => {
   const target = event.target;
+  if (target.id === "catalog-search" && nativeSelected()) { windowsView?.input(target.value); return; }
   if (target.id === "catalog-search") {
     state.query = target.value.slice(0,100);
     filterCatalog(true);
@@ -561,6 +642,7 @@ view.addEventListener("input", event => {
 });
 view.addEventListener("change", event => {
   const target = event.target;
+  if (target.id === "windows-execution-target") { selectWindowsTarget(target.value,target); return; }
   if (target.id === "catalog-category") {
     state.category = target.value;
     filterCatalog(true);

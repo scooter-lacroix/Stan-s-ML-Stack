@@ -8,6 +8,7 @@ import {desktopSampleHost, frameSample, sampleIdle} from "./perf.mjs";
 import {verifyFirstFrameActivation,verifyFrameLoader} from "./frame-loader.mjs";
 import {monitorReportDigest,verifyReportParts} from "./report-parts.mjs";
 import {verifyStableRuntimeViews} from "./runtime-view.mjs";
+import {verifyNativeManagement,verifyNativeStageCredits,verifyNativeWindows,verifyResidualStage} from "./windows-native-smoke.mjs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -24,7 +25,7 @@ const allowed = new Map([
   ["/","index.html"], ["/app.css","app.css"], ["/app.mjs","app.mjs"], ["/presentation.mjs","presentation.mjs"],
   ["/reports.mjs","reports.mjs"], ["/checks-view.mjs","checks-view.mjs"], ["/atelier.svg","atelier.svg"], ["/mark.svg","mark.svg"]
 ]);
-for (const name of ["frame-diagnostics.mjs","frame-timing.mjs"]) allowed.set("/"+name,name);
+for (const name of ["frame-diagnostics.mjs","frame-timing.mjs","windows-native.mjs"]) allowed.set("/"+name,name);
 const mime = new Map([[".html","text/html"], [".css","text/css"], [".mjs","text/javascript"], [".svg","image/svg+xml"]]);
 const server = createServer(async (req,res) => {
   const file = allowed.get(new URL(req.url,"http://127.0.0.1").pathname);
@@ -74,6 +75,8 @@ const runAll = async () => {
         let verifyRuns = 0;
         let largeRuns = 0;
         let probeRuns = 0;
+        let nativeScans=0, nativeOperation=null, nativeImageRuns=0;
+        const nativeFindings=new Map((config.nativeFindings ?? []).map(item=>[item.id,item]));
         let startFails = config.startFails ?? 0;
         let launchFails = config.launchFails ?? 0;
         window.fixtureCalls = calls;
@@ -85,13 +88,58 @@ const runAll = async () => {
           receipt.onmessage({detail});
         };
         window.__TAURI__ = {core:{Channel:class {}, invoke: async (command,args) => {
-          calls.push([command, command === "open_terminal" ? {action:args.action,components:args.components} : args]);
+          calls.push([command, command === "open_terminal" ? {action:args.action,components:args.components}
+            : command === "windows_native_apply" || command === "windows_native_image"
+              ? Object.fromEntries(Object.entries(args).filter(([key])=>key!=="progress")) : args]);
           switch (command) {
             case "startup": {
               if (startFails-- > 0) throw "Fixture startup was unavailable.";
-              return {platform:config.platform ?? "linux",sandbox:config.sandbox ?? "native",version:"0.1.0",smokeRequired:config.smoke !== false,catalog,runtime:{available:null,detail:"Not checked yet"},capabilities:{terminal:false,cargo:false}};
+              return {platform:config.platform ?? "linux",sandbox:config.sandbox ?? "native",version:"0.1.0",smokeRequired:config.smoke !== false,
+                catalog,windowsNative:config.native, runtime:{available:null,detail:"Not checked yet"},capabilities:{terminal:false,cargo:false}};
             }
             case "ui_ready": return null;
+            case "windows_native_discover": {
+              if (++nativeScans===1 && config.nativeDiscoverError) throw "Cold fixture discovery failed.";
+              const result={components:[...nativeFindings.values()]};
+              if (config.deferNativeDiscovery) {
+                return new Promise(resolve => {window.finishNativeDiscovery=()=>resolve(result);});
+              }
+              return result;
+            }
+            case "windows_native_apply": {
+              if (typeof args.progress?.onmessage!=="function" ||
+                !config.native?.components.some(item=>item.id===args.id) ||
+                !["install","verify","remove"].includes(args.operation)) throw "Invalid native request.";
+              if (config.deferNativeApply) return new Promise(resolve => {
+                nativeOperation=resolve;
+                window.emitNativeProgress=stage=>args.progress.onmessage(stage);
+              });
+              const selected=nativeFindings.get(args.id);
+              if (args.operation==="remove") {
+                if (selected?.status!=="present" || !selected.managedGeneration || selected.managedGeneration!==args.generation)
+                  throw "Fixture generation changed since review.";
+                nativeFindings.set(args.id,{id:args.id,status:"notInstalled",detail:"No selected managed generation."});
+                return {ok:true,summary:"Fixture deactivated just the selected installation.",
+                  location:"C:/Users/Fixture/AppData/Local/Rusty Stack/components/"+args.id+"/removed-J9z0V1q2KsA6xp7L"};
+              }
+              return {ok:true,summary:args.operation==="install"?"Fixture wrote approved per-user files.":"Fixture loaded the native runtime.",
+                detail:"Fixture only; no real installer or GPU was used.",location:selected?.location ?? "C:/Users/Fixture/AppData/Local/Rusty Stack",
+                managedGeneration:config.nativeVerifyGeneration ?? selected?.managedGeneration};
+            }
+            case "windows_native_image": {
+              if (typeof args.progress?.onmessage!=="function" ||
+                nativeFindings.get("amd-nr-stage")?.managedGeneration!==args.generation) throw "Invalid image request.";
+              const result=config.nativeImageResults?.[nativeImageRuns++];
+              if (result?.error) throw result.error;
+              if (!result) throw "Unexpected fixture image request.";
+              return {...result,managedGeneration:result.managedGeneration ?? args.generation};
+            }
+            case "windows_native_cancel": {
+              if (!nativeOperation) return false;
+              nativeOperation({ok:false,summary:"Native fixture canceled."});
+              nativeOperation=null;
+              return true;
+            }
             case "probe_runtime": {
               if (config.missing) return {runtime:{available:false,detail:"CLI was not found in the target environment."},capabilities:{terminal:true,cargo:config.cargo ?? true}};
               const detected = {runtime:{available:true,detail:"Rusty Stack is available in the target environment."},capabilities:{terminal:!config.terminalMissing,cargo:true}};
@@ -539,8 +587,20 @@ const runAll = async () => {
     if (process.env.FRAME_SAMPLE) console.log(JSON.stringify({host:desktopSampleHost(browser),
       idle:{blank:baselineIdle,workspace:appIdle}, frameTimesMs:await frameSample(wide)},null,2));
 
+    await verifyNativeWindows({newPage,origin,audit,screenshot,noOverflow});
+    await verifyNativeManagement({newPage,origin,audit,screenshot,noOverflow});
+    await verifyResidualStage({newPage,origin,audit,screenshot,noOverflow});
+    await verifyNativeStageCredits({newPage,origin,audit,noOverflow});
+
     const windows = await newPage({viewport:{width:900,height:650}},{platform:"windows",missing:true});
     await windows.goto(origin + "/#guide");
+    const windowsTarget=windows.getByLabel("Execution target");
+    await windowsTarget.waitFor();
+    assert.equal(await windowsTarget.inputValue(),"native");
+    await windows.getByRole("button",{name:"Native setup unavailable",exact:true}).waitFor();
+    assert.equal(await windows.evaluate(()=>window.fixtureCalls.some(([name])=>name==="probe_runtime")),false,
+      "Opening the app must not probe WSL");
+    await windowsTarget.selectOption("wsl2");
     await windows.getByText("Windows / WSL").waitFor();
     await windows.getByText("wsl --list --verbose",{exact:true}).waitFor();
     await windows.getByText("pwd",{exact:true}).waitFor();

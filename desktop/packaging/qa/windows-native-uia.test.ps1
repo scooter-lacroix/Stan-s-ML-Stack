@@ -429,3 +429,99 @@ Assert-PagedReceiptRejected { $partUi.inconsistentMetadata=$true } 'changed iden
 Assert-PagedReceiptRejected { $partUi.digest='0' * 64 } 'did not match the visible SHA-256'
 Assert-PagedReceiptRejected { $partUi.tamperedPart=$testParts.Count } 'SHA-256'
 'Production verifies same-identity ordered readonly visible parts with strict UTF-8 bytes, raw JSON and SHA-256; corrupt parts stay rejected.'
+
+# Execute the production success tail after a stubbed ordinary acquisition.
+# This specifically tests the call-site ordering, not just the parts helper.
+$confirmHelper = @($ast.FindAll({
+    param($item)
+    $item -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -ceq 'Confirm-FramePartsAccessibility'
+},$true))
+if ($confirmHelper.Count -eq 1) { . ([scriptblock]::Create($confirmHelper[0].Extent.Text)) }
+$successBlock = @($ast.FindAll({
+    param($item)
+    $item -is [System.Management.Automation.Language.StatementBlockAst] -and
+        @($item.Statements | Where-Object { $_.Extent.Text.Trim() -ceq '$receipt.foregroundVerified = $true' }).Count -eq 1
+},$true))
+if ($successBlock.Count -ne 1) { throw 'Expected one production successful acquisition block.' }
+$tailLines = [Collections.Generic.List[string]]::new()
+foreach ($statement in $successBlock[0].Statements) {
+    $nativeText = $statement.Extent.Text.Trim()
+    if ($nativeText -ceq 'Read-FrameReceipt' -or $tailLines.Count -gt 0) { $tailLines.Add($nativeText) }
+}
+if ($tailLines.Count -lt 2) { throw 'Expected the ordinary receipt read and its recorded foreground outcome.' }
+$successTail = [scriptblock]::Create(($tailLines -join [Environment]::NewLine))
+
+$fixtureRead = @{calls=0;value=$expected;transport='textpattern-whole-document';mainReadAt=8420.5}
+function Read-FrameReceipt {
+    $fixtureRead.calls++
+    $receipt.captureJson = $fixtureRead.value
+    $receipt.readMechanism = $fixtureRead.transport
+    $receipt.readAtMs = $fixtureRead.mainReadAt
+}
+
+$partUi.captureId=$captureId; $partUi.bytes=$bytes.Length; $partUi.digest=$digest; $partUi.tamperedPart=$null
+$partUi.inconsistentMetadata=$false; $partUi.index=0
+$receipt = @{failure=$null;arm=@{pressedMs=2}}
+. $successTail
+if ($null -eq $receipt.partsAccessibility) { throw 'No separate report-parts accessibility receipt followed the original read.' }
+if ($receipt.partsAccessibility.status -cne 'verified' -or -not $receipt.partsAccessibility.exercisedSeparately -or
+    $receipt.partsAccessibility.measuredTransport -cne 'textpattern-whole-document' -or
+    $receipt.partsAccessibility.attestation.partCount -ne $testParts.Count -or $partUi.index -ne $testParts.Count -or
+    $receipt.readAtMs -ne $fixtureRead.mainReadAt -or $receipt.captureJson -cne $expected -or
+    $receipt.arm.pressedMs -ne 2 -or -not $receipt.foregroundVerified -or $fixtureRead.calls -ne 1) {
+    throw 'The visible UX was not verified after one immutable ordinary timing acquisition.'
+}
+
+$automation.Buttons.Remove($startParts.Name)
+$receipt = @{failure=$null;arm=@{pressedMs=2}}
+. $successTail
+if ($receipt.partsAccessibility.status -cne 'failed' -or $receipt.partsAccessibility.reason -notmatch 'visible report parts control' -or
+    $receipt.readAtMs -ne $fixtureRead.mainReadAt -or $receipt.captureJson -cne $expected -or
+    -not $receipt.foregroundVerified -or $null -ne $receipt.failure -or $fixtureRead.calls -ne 2) {
+    throw 'Missing visible parts must fail the UX check without discarding or extending timing evidence.'
+}
+
+$fixtureRead.value=$openJson+$closeJson
+$partUi.index=0
+$receipt=@{failure=$null}
+. $successTail
+if ($receipt.partsAccessibility.status -cne 'not-required' -or $partUi.index -ne 0) {
+    throw 'A truly single-part raw report did not correctly skip the alternate UX.'
+}
+
+$fixtureRead.value=$expected
+$fixtureRead.transport='visible-readonly-parts-sha256'
+$receipt=@{failure=$null;partReceipt=$assembled.attestation}
+. $successTail
+if ($receipt.partsAccessibility.status -cne 'verified' -or $receipt.partsAccessibility.exercisedSeparately -or
+    $receipt.partsAccessibility.measuredTransport -cne $fixtureRead.transport -or $partUi.index -ne 0) {
+    throw 'An actual multipart timing transport was misreported or read a second time.'
+}
+'Production native orchestration verifies visible parts after the original timestamp, preserves independent timing on UX failure, and never records twice.'
+
+# Exercise the production native-store absence primitive without opening any
+# Windows registry or user folders. Fixtures never reuse the managed path.
+$win32Source = Join-Path $PSScriptRoot 'windows-native-win32.ps1'
+$win32Errors = $null
+$win32Tokens = $null
+$win32Ast = [System.Management.Automation.Language.Parser]::ParseFile($win32Source,[ref]$win32Tokens,[ref]$win32Errors)
+if ($win32Errors.Count) { throw 'Production Win32 script did not parse.' }
+$presenceHelper = @($win32Ast.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-ExactDirectoryPresence'
+},$true))
+if ($presenceHelper.Count -ne 1) { throw 'Missing the production managed-directory presence helper.' }
+. ([scriptblock]::Create($presenceHelper[0].Extent.Text))
+$exactRoot = Join-Path ([IO.Path]::GetTempPath()) ('rusty-store-test-' + [Guid]::NewGuid().ToString('N'))
+$null = [IO.Directory]::CreateDirectory($exactRoot)
+try {
+    $missing = Join-Path $exactRoot 'missing'
+    if (-not (Get-ExactDirectoryPresence $exactRoot) -or (Get-ExactDirectoryPresence $missing) -or
+        [IO.Directory]::Exists($missing)) { throw 'The installed evidence helper did not remain read-only.' }
+    $notDirectory = Join-Path $exactRoot 'file'
+    [IO.File]::WriteAllText($notDirectory,'Fixture only')
+    $failure = $null
+    try { $null = Get-ExactDirectoryPresence $notDirectory } catch { $failure = $_.Exception.Message }
+    if ($failure -notmatch 'not a directory') { throw 'A file must not be mistaken for an absent or valid managed store.' }
+} finally { [IO.Directory]::Delete($exactRoot,$true) }
+'Production native managed-store presence probe is read-only and refuses invalid path types.'

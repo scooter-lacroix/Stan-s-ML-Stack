@@ -413,6 +413,48 @@ public static class RustyQaWin32 {
 }
 '@
 
+function Get-ExactDirectoryPresence {
+    param ([string] $ExpectedPath)
+    try { $attributes = [IO.File]::GetAttributes($ExpectedPath) }
+    catch [IO.FileNotFoundException] { return $false }
+    catch [IO.DirectoryNotFoundException] { return $false }
+    if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+        ($attributes -band [IO.FileAttributes]::Directory) -eq 0) {
+        throw 'The exact native managed directory is redirected or not a directory.'
+    }
+    return $true
+}
+
+function Read-PathFingerprint {
+    param ([Microsoft.Win32.RegistryKey] $RootKey,[string] $SubKey)
+    $key = $RootKey.OpenSubKey($SubKey,$false)
+    if ($null -eq $key) { return @{present=$false} }
+    try {
+        $value = $key.GetValue('Path',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $value) { return @{present=$false} }
+        if ($value -isnot [string]) { throw 'Expected the exact registry PATH value to be a string.' }
+        $kind = $key.GetValueKind('Path').ToString()
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $digest = [Convert]::ToHexString($sha.ComputeHash([Text.Encoding]::Unicode.GetBytes($value))).ToLowerInvariant() }
+        finally { $sha.Dispose() }
+        return @{present=$true;kind=$kind;sha256=$digest}
+    } finally { $key.Dispose() }
+}
+
+function Native-ReadOnlySnapshot {
+    $local = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+    if (-not $local -or -not (Get-ExactDirectoryPresence $local)) { throw 'Cannot attest the current user LocalAppData known folder.' }
+    $nativeRoot=Join-Path $local 'Rusty Stack'
+    $rootPresent=Get-ExactDirectoryPresence $nativeRoot
+    $componentsPresent = $false
+    if ($rootPresent) { $componentsPresent=Get-ExactDirectoryPresence (Join-Path $nativeRoot 'components') }
+    # No enumeration or contents of user directories. Return only two
+    # known-folder presence bits and non-reversible PATH fingerprints.
+    return @{rootPresent=$rootPresent;componentsPresent=$componentsPresent
+        userPath=(Read-PathFingerprint ([Microsoft.Win32.Registry]::CurrentUser) 'Environment')
+        machinePath=(Read-PathFingerprint ([Microsoft.Win32.Registry]::LocalMachine) 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment')}
+}
+
 [Console]::WriteLine('{"ready":true}')
 while ($null -ne ($line = [Console]::ReadLine())) {
     try {
@@ -426,6 +468,9 @@ while ($null -ne ($line = [Console]::ReadLine())) {
             }
             'frame-window' {
                 $sample = [RustyQaWin32]::FrameWindow([int]$request.pid, [int]$request.minWidth, [int]$request.minHeight)
+            }
+            'native-store-snapshot' {
+                $sample = Native-ReadOnlySnapshot
             }
             'processes' {
                 $sample = @([RustyQaWin32]::ProcessTree([uint32]$request.pid))

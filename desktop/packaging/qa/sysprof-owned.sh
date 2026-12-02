@@ -13,9 +13,19 @@ cli=$(realpath -e -- "$4")
 qa=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 [[ -f "$app" && -x "$app" && -f "$abi" && -f "$cli" && -x "$cli" ]]
 node=$(realpath -e -- "$(command -v node)")
-for name in bwrap cc pkg-config timeout dbus-uuidgen dbus-run-session xvfb-run xdotool xauth sysprof-cli WebKitWebDriver; do
-    command -v "$name" > /dev/null
+for name in bwrap cc pkg-config timeout dbus-uuidgen dbus-run-session xvfb-run xdotool xauth sysprof-cli import tesseract; do
+    if ! command -v "$name" > /dev/null; then
+        printf '{"schema":1,"status":"probe-blocked","stage":"private-native-tool-unavailable"}\n' > "$out"
+        exit 0
+    fi
 done
+# ImageMagick's /usr/bin/import may traverse /etc/alternatives, which is
+# intentionally absent inside the probe. Bind only its installed target.
+crop=$(realpath -e -- "$(command -v import)")
+if [[ "$crop" != /usr/bin/* || ! -f "$crop" || ! -x "$crop" ]]; then
+    printf '{"schema":1,"status":"probe-blocked","stage":"private-window-crop-unavailable"}\n' > "$out"
+    exit 0
+fi
 read -r expectedSha expectedEngineSha expectedWebProcessSha expectedVersion < <(python3 -B - "$abi" "$app" <<'PY'
 import hashlib, json, pathlib, re, sys
 receipt, app = (pathlib.Path(value) for value in sys.argv[1:])
@@ -47,8 +57,8 @@ printf '%s\n' '127.0.0.1 localhost' '::1 localhost' > "$stage/hosts"
 read -r -a cflags <<< "$(pkg-config --cflags sysprof-capture-4)"
 read -r -a libs <<< "$(pkg-config --static --libs sysprof-capture-4)"
 cc -std=c11 -O2 -Wall -Wextra -Werror "${cflags[@]}" "$qa/sysprof-mark-reader.c" "${libs[@]}" -o "$stage/read-marks"
-# Host WebDrivers attach to the already-running package. Mask optional host
-# renderer directories, never the authenticated AppDir or the GLVND libraries.
+# Mask optional host renderer directories, never the authenticated AppDir
+# or the GLVND libraries. This probe does not use WebDriver or an inspector.
 mkdir -- "$stage/empty-helpers"
 masks=()
 for parent in /usr/lib /usr/lib64 /usr/libexec /usr/lib/x86_64-linux-gnu; do
@@ -81,11 +91,11 @@ if timeout --signal=TERM --kill-after=4s 95s bwrap \
     --ro-bind "$stage/machine-id" /etc/machine-id --ro-bind "$stage/hosts" /etc/hosts \
     --ro-bind-try /etc/fonts /etc/fonts \
     --dir /qa --dir /qa/bin --ro-bind "$node" /qa/node --ro-bind "$cli" /qa/bin/rusty-stack \
+    --ro-bind "$crop" /qa/bin/import \
     --ro-bind "$app" /qa/bundle.AppImage --ro-bind "$stage/read-marks" /qa/read-marks \
     --ro-bind "$qa/sysprof-owned.mjs" /qa/probe.mjs \
-    --ro-bind "$qa/native-workload.mjs" /qa/native-workload.mjs \
+    --ro-bind "$qa/sysprof-owned-visual.mjs" /qa/sysprof-owned-visual.mjs \
     --ro-bind "$qa/sysprof-webprocess.mjs" /qa/sysprof-webprocess.mjs \
-    --ro-bind "$qa/phase-trace.mjs" /qa/phase-trace.mjs \
     --chdir /work /bin/sh -ec '
         printf "%s\n" namespace-entered
         umask 077

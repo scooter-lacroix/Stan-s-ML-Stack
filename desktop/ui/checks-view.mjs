@@ -57,13 +57,18 @@ export function createChecksView(view,route) {
   },true);
 
   return {
-    update(state) {
+    update(state,nativeView=null) {
+      if (mount && mount.nativeView!==nativeView) {
+        if (frameDiagnostics) frameDiagnostics.unmount();
+        else mount.frameSection.removeEventListener("click",activateFrameDiagnostics);
+        mount=null;
+      }
       if (!mount) {
-        view.innerHTML = checks(state);
+        view.innerHTML = nativeView ? nativeView.checksShell() : checks(state);
         const frameSection = view.querySelector("#frame-diagnostics");
         mount = {
           id:++generation,
-          frameSection,
+          frameSection,nativeView,
           status:view.querySelector("#check-runtime"),
           buttons:view.querySelectorAll("[data-check]"),
           operation:view.querySelector("#operation"),
@@ -79,6 +84,7 @@ export function createChecksView(view,route) {
           frameSection.addEventListener("click",activateFrameDiagnostics);
         }
       }
+      if (nativeView) { nativeView.mount("checks"); return; }
       const status = checkStatus(state);
       if (mount.statusMarkup !== status) {
         mount.status.innerHTML = status;
