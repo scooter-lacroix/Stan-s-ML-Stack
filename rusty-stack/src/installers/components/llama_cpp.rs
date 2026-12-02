@@ -1434,6 +1434,24 @@ impl LlamaCppInstaller {
         if let Some(error) = source_build_target_error(&self.config.gpu_arch, &self.config.channel) {
             return Err(error);
         }
+        let shared = crate::installer::load_mlstack_env_exports(home);
+        let [(_, rocr), (_, hip), (_, cuda)] = crate::installer::selected_gpu_visibility(&shared);
+        // Match the launcher: an inherited relative alias does not discard a
+        // configured managed physical base. An explicit ROCr value still wins.
+        let rocr = rocr.as_deref().or_else(|| {
+            (hip.as_deref().is_some_and(|mask| !mask.is_empty())
+                || cuda.as_deref().is_some_and(|mask| !mask.is_empty()))
+                .then(|| shared.get("ROCR_VISIBLE_DEVICES").map(String::as_str))
+                .flatten()
+        });
+        validate_source_device_coverage(
+            &self.config.gpu_arch,
+            &self.config.channel,
+            &crate::gpu::detect_amd_gpus(),
+            rocr,
+            hip.as_deref(),
+            cuda.as_deref(),
+        )?;
         self.ensure_install_prefix_is_safe_to_write(home)?;
         // VAL-GUARD-002: CUDA toolkit presence is warning-only; build stays HIP-only.
         let cuda_artifacts = detect_cuda_toolkit_presence();
@@ -2498,31 +2516,8 @@ fn run_rocm_tool_with_env(
         .output()
 }
 
-/// Source the managed visibility defaults while preserving operator intent.
-/// Both the public launcher and the installer verifier use this exact policy.
 fn llama_visibility_mask_shell(quoted_env_file: &str) -> String {
-    format!(
-        "_had_rocr=${{ROCR_VISIBLE_DEVICES+x}}; _saved_rocr=${{ROCR_VISIBLE_DEVICES-}}\n\
-         _had_hip=${{HIP_VISIBLE_DEVICES+x}}; _saved_hip=${{HIP_VISIBLE_DEVICES-}}\n\
-         _had_cuda=${{CUDA_VISIBLE_DEVICES+x}}; _saved_cuda=${{CUDA_VISIBLE_DEVICES-}}\n\
-         _had_any_visibility=\n\
-         [ -n \"$_had_rocr\" ] || [ -n \"$_had_hip\" ] || [ -n \"$_had_cuda\" ] && _had_any_visibility=1\n\
-         if [ -f {quoted_env_file} ]; then . {quoted_env_file}; fi\n\
-         if [ -n \"$_had_any_visibility\" ]; then\n\
-             if [ -n \"$_had_rocr\" ]; then ROCR_VISIBLE_DEVICES=\"$_saved_rocr\"; export ROCR_VISIBLE_DEVICES; else unset ROCR_VISIBLE_DEVICES; fi\n\
-             if [ -n \"$_had_hip\" ]; then HIP_VISIBLE_DEVICES=\"$_saved_hip\"; export HIP_VISIBLE_DEVICES; else unset HIP_VISIBLE_DEVICES; fi\n\
-             if [ -n \"$_had_cuda\" ]; then CUDA_VISIBLE_DEVICES=\"$_saved_cuda\"; export CUDA_VISIBLE_DEVICES; else unset CUDA_VISIBLE_DEVICES; fi\n\
-         fi\n\
-         _mask_present=0; _mask_nonempty=0\n\
-         for _name in ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES; do\n\
-             eval \"_is_set=\\${{$_name+x}}; _value=\\${{$_name-}}\"\n\
-             if [ \"$_is_set\" = x ]; then _mask_present=1; [ -n \"$_value\" ] && _mask_nonempty=1; fi\n\
-         done\n\
-         if [ \"$_mask_present\" = 1 ] && [ \"$_mask_nonempty\" = 0 ]; then\n\
-             echo \"[llama-serve] all explicit GPU visibility masks are empty; refusing unfiltered GPU selection\" >&2\n\
-             exit 125\n\
-         fi\n"
-    )
+    crate::gpu::source_gpu_environment_shell(quoted_env_file)
 }
 
 /// Add the active install's library directory exactly as the public launcher
@@ -2717,6 +2712,31 @@ fn source_build_target_error(gpu_arch: &str, channel: &str) -> Option<String> {
             parsed_channel.label()
         ))
     }
+}
+
+fn validate_source_device_coverage(
+    gpu_arch: &str,
+    channel: &str,
+    inventory: &[crate::gpu::AmdGpu],
+    rocr: Option<&str>,
+    hip: Option<&str>,
+    cuda: Option<&str>,
+) -> Result<(), String> {
+    let (devices, error) = crate::gpu::select_discrete_gpus_for_visibility(inventory, rocr, hip, cuda);
+    if let Some(error) = error {
+        return Err(format!("Cannot resolve source-build device selection: {error}"));
+    }
+    let channel = RocmChannel::parse_channel(channel);
+    let targets = HipArchs::from_gpu_arch(gpu_arch).gpu_targets_for_channel(channel.label());
+    for device in devices {
+        if !device.gfx_arch.as_deref().is_some_and(|arch| targets.split(';').any(|target| target == arch)) {
+            return Err(format!(
+                "Source-build targets {targets} do not cover the selected device at {}; adjust the source target or device selection before compiling.",
+                device.pci_slot,
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ===========================================================================
@@ -3026,6 +3046,34 @@ mod tests {
         // Unknown hardware must not compile for a different GPU target.
         assert!(flags.contains(&"-DGPU_TARGETS=".to_string()));
         assert_eq!(installer.expected_gpu_targets(), "");
+    }
+
+    #[test]
+    fn source_validation_checks_exposed_devices_not_hidden_or_integrated_devices() {
+        let gpu = |pci_slot: &str, ordinal, arch: &str, is_integrated| crate::gpu::AmdGpu {
+            pci_slot: pci_slot.into(),
+            pci_device_id: String::new(),
+            marketing_name: None,
+            gfx_arch: Some(arch.into()),
+            is_integrated,
+            uuid: None,
+            runtime_gpu_ordinal: Some(ordinal),
+            vram_bytes: None,
+        };
+        let gpus = [
+            gpu("01:00.0", 0, "gfx1103", true),
+            gpu("02:00.0", 1, "gfx1100", false),
+            gpu("03:00.0", 2, "gfx1200", false),
+        ];
+        assert!(validate_source_device_coverage(
+            "gfx1100", "latest", &gpus, Some("1,2"), None, None,
+        ).unwrap_err().contains("03:00.0"));
+        assert!(validate_source_device_coverage(
+            "gfx1100", "latest", &gpus, Some("1,2"), Some("0"), Some("1"),
+        ).is_ok());
+        assert!(validate_source_device_coverage(
+            "gfx1100", "latest", &gpus, None, None, Some("1"),
+        ).is_ok());
     }
 
     #[test]
@@ -3717,6 +3765,16 @@ printf '%s\n' "${ROCR_VISIBLE_DEVICES-UNSET}" "${HIP_VISIBLE_DEVICES-UNSET}" "${
         fs::write(&launcher, inst.launcher_script()).unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
         let result = home.join("masks");
+        let relative_only = std::process::Command::new(&launcher)
+            .env_clear()
+            .env("HOME", home)
+            .env("MASK_RESULT", &result)
+            .env("HIP_VISIBLE_DEVICES", "1")
+            .output()
+            .unwrap();
+        assert!(relative_only.status.success());
+        assert_eq!(fs::read_to_string(&result).unwrap(), "0,1\n1\nUNSET\n");
+
         let status = std::process::Command::new(&launcher)
             .env("HOME", home)
             .env("MASK_RESULT", &result)

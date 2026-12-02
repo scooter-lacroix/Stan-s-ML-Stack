@@ -474,6 +474,101 @@ pub fn resolve_relative_selection(
     GpuSelection::Selected(selected)
 }
 
+/// Source the managed visibility defaults while preserving operator intent.
+/// A nonempty relative override retains the managed physical layer.
+pub(crate) fn source_gpu_environment_shell(quoted_env_file: &str) -> String {
+    format!(
+        "_had_rocr=${{ROCR_VISIBLE_DEVICES+x}}; _saved_rocr=${{ROCR_VISIBLE_DEVICES-}}\n\
+         _had_hip=${{HIP_VISIBLE_DEVICES+x}}; _saved_hip=${{HIP_VISIBLE_DEVICES-}}\n\
+         _had_cuda=${{CUDA_VISIBLE_DEVICES+x}}; _saved_cuda=${{CUDA_VISIBLE_DEVICES-}}\n\
+         _had_any_visibility=\n\
+         [ -n \"$_had_rocr\" ] || [ -n \"$_had_hip\" ] || [ -n \"$_had_cuda\" ] && _had_any_visibility=1\n\
+         if [ -f {quoted_env_file} ]; then . {quoted_env_file}; fi\n\
+         if [ -n \"$_had_any_visibility\" ]; then\n\
+             if [ -n \"$_had_rocr\" ]; then ROCR_VISIBLE_DEVICES=\"$_saved_rocr\"; export ROCR_VISIBLE_DEVICES; elif [ -z \"$_saved_hip$_saved_cuda\" ]; then unset ROCR_VISIBLE_DEVICES; fi\n\
+             if [ -n \"$_had_hip\" ]; then HIP_VISIBLE_DEVICES=\"$_saved_hip\"; export HIP_VISIBLE_DEVICES; else unset HIP_VISIBLE_DEVICES; fi\n\
+             if [ -n \"$_had_cuda\" ]; then CUDA_VISIBLE_DEVICES=\"$_saved_cuda\"; export CUDA_VISIBLE_DEVICES; else unset CUDA_VISIBLE_DEVICES; fi\n\
+         fi\n\
+         _mask_present=0; _mask_nonempty=0\n\
+         for _name in ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES; do\n\
+             eval \"_is_set=\\${{$_name+x}}; _value=\\${{$_name-}}\"\n\
+             if [ \"$_is_set\" = x ]; then _mask_present=1; [ -n \"$_value\" ] && _mask_nonempty=1; fi\n\
+         done\n\
+         if [ \"$_mask_present\" = 1 ] && [ \"$_mask_nonempty\" = 0 ]; then\n\
+             echo \"[gpu-visibility] all explicit GPU visibility masks are empty; refusing unfiltered GPU selection\" >&2\n\
+             exit 125\n\
+         fi\n"
+    )
+}
+
+/// Resolve the ROCr physical layer first, then apply the one effective
+/// HIP/CUDA alias. Integrated adapters count toward relative positions but
+/// are not part of the discrete-device result.
+pub(crate) fn select_discrete_gpus_for_visibility(
+    inventory: &[AmdGpu],
+    rocr_mask: Option<&str>,
+    hip_mask: Option<&str>,
+    cuda_mask: Option<&str>,
+) -> (Vec<AmdGpu>, Option<String>) {
+    let discrete = inventory.iter().filter(|gpu| !gpu.is_integrated).cloned().collect::<Vec<_>>();
+    let effective_mask = effective_hip_mask(hip_mask, cuda_mask);
+    let mut error = None;
+    let mut visible = match rocr_mask {
+        Some(mask) => {
+            let identities = inventory.iter().map(|gpu| GpuIdentity {
+                rocr_ordinal: gpu.runtime_gpu_ordinal, uuid: gpu.uuid.clone(), pci_bdf: None,
+            }).collect::<Vec<_>>();
+            match resolve_rocr_selection(Some(mask), &identities) {
+                GpuSelection::Selected(selected) => {
+                    let selected = selected.iter().filter_map(|identity| inventory.iter().find(|gpu|
+                        identity.rocr_ordinal == gpu.runtime_gpu_ordinal && identity.uuid == gpu.uuid
+                    )).cloned().collect::<Vec<_>>();
+                    if selected.is_empty() { error = Some("explicit ROCR mask selects no verified GPU".into()); }
+                    selected
+                }
+                GpuSelection::ExplicitEmpty => { error = Some("ROCR_VISIBLE_DEVICES is explicitly empty".into()); Vec::new() }
+                GpuSelection::Invalid(reason) => { error = Some(format!("ROCR_VISIBLE_DEVICES is not a verified device mask: {reason}")); Vec::new() }
+                GpuSelection::Unspecified => unreachable!("mask was Some"),
+            }
+        }
+        None if hip_mask.is_some() || cuda_mask.is_some() => {
+            let mut ordered = inventory.to_vec();
+            let effective = effective_mask.map_or("", |(_, mask)| mask);
+            let has_positions = effective.split(',').map(str::trim)
+                .any(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()));
+            if has_positions && ordered.iter().any(|gpu| gpu.runtime_gpu_ordinal.is_none()) {
+                error = Some("cannot resolve relative HIP/CUDA positions without a ROCr ordinal for every GPU".into());
+                Vec::new()
+            } else {
+                ordered.sort_by_key(|gpu| gpu.runtime_gpu_ordinal.unwrap_or(u32::MAX));
+                ordered
+            }
+        }
+        None => discrete,
+    };
+    // HIP is ROCm's primary alias; CUDA is fallback, not a second filter.
+    if let Some((layer, mask)) = effective_mask {
+        let identities = visible.iter().map(|gpu| GpuIdentity {
+            rocr_ordinal: gpu.runtime_gpu_ordinal, uuid: gpu.uuid.clone(), pci_bdf: None,
+        }).collect::<Vec<_>>();
+        match resolve_relative_selection(Some(mask), &identities) {
+            GpuSelection::Selected(selected) => {
+                visible = selected.iter().filter_map(|identity| visible.iter().find(|gpu|
+                    identity.rocr_ordinal == gpu.runtime_gpu_ordinal && identity.uuid == gpu.uuid
+                )).cloned().collect();
+            }
+            GpuSelection::ExplicitEmpty => { error = Some(format!("{layer} is explicitly empty")); visible.clear(); }
+            GpuSelection::Invalid(reason) => { error = Some(format!("{layer} is not resolvable against the verified ROCr-visible set: {reason}")); visible.clear(); }
+            GpuSelection::Unspecified => unreachable!("relative selection receives Some"),
+        }
+    }
+    visible.retain(|gpu| !gpu.is_integrated);
+    if visible.is_empty() && (rocr_mask.is_some() || effective_mask.is_some()) {
+        error.get_or_insert_with(|| "effective visibility masks select no verified discrete GPU".into());
+    }
+    (visible, error)
+}
+
 /// AMD discrete GPU discovered via sysfs.
 ///
 /// All fields optional except `pci_slot` and `is_integrated`. Detectors

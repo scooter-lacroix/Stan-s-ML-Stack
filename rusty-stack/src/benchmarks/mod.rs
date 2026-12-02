@@ -204,7 +204,10 @@ fn run_python_benchmark(name: &str) -> BenchmarkResult {
     let mut command = Command::new("bash");
     command
         .arg("-c")
-        .arg("source \"$HOME/.mlstack_env\" 2>/dev/null; exec \"$@\"")
+        .arg(format!(
+            "{}\nexec \"$@\"",
+            crate::gpu::source_gpu_environment_shell("\"$HOME/.mlstack_env\""),
+        ))
         .arg("_")
         .arg(&python_bin)
         .arg(&helper)

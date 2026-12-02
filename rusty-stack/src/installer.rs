@@ -2055,7 +2055,7 @@ fn collect_env_info(user_home: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn load_mlstack_env_exports(user_home: &str) -> HashMap<String, String> {
+pub(crate) fn load_mlstack_env_exports(user_home: &str) -> HashMap<String, String> {
     let path = Path::new(user_home).join(".mlstack_env");
     let Ok(contents) = fs::read_to_string(path) else { return HashMap::new() };
     let mut values = HashMap::new();
@@ -2357,7 +2357,7 @@ fn gpu_visibility_with(
     masks
 }
 
-fn selected_gpu_visibility(shared: &HashMap<String, String>) -> [(&'static str, Option<String>); 3] {
+pub(crate) fn selected_gpu_visibility(shared: &HashMap<String, String>) -> [(&'static str, Option<String>); 3] {
     gpu_visibility_with(shared, |name| std::env::var(name).ok())
 }
 
