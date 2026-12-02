@@ -318,25 +318,15 @@ impl LlamaCppInstaller {
         &["rocm"]
     }
 
-    /// Resolve the auth token for cloning the private fork.
+    /// Resolve the runtime auth token for cloning the private fork.
     ///
-    /// Order: runtime `GITHUB_INSTALLER_TOKEN` (per-run override) → build-time
-    /// embedded `LLAMA_CPP_DEPLOY_TOKEN` (shipped in the binary so end-users
-    /// can clone the private fork without their own credentials) → none
-    /// (public repo / dev machine with stored git creds).
-    ///
-    /// The deploy token is injected at build time
-    /// (`LLAMA_CPP_DEPLOY_TOKEN=<readonly-pat> cargo build --release`) and is
-    /// never committed to source. It should be scoped read-only to this single
-    /// repo: any client-side secret is recoverable via `strings`, so scope
-    /// limits the blast radius if extracted.
+    /// Credentials are read only from `GITHUB_INSTALLER_TOKEN` in the current
+    /// process environment. If it is unset, callers use unauthenticated access
+    /// so public repositories and developer-managed git credentials still work.
+    /// Tokens are deliberately never accepted from the build environment because
+    /// compile-time values are recoverable from distributed binaries.
     fn resolve_auth_token(&self) -> SealedToken {
-        let mut runtime = SealedToken::from_env();
-        if !runtime.as_str().is_empty() {
-            return runtime;
-        }
-        runtime.purge();
-        SealedToken::new(option_env!("LLAMA_CPP_DEPLOY_TOKEN").unwrap_or(""))
+        SealedToken::from_env()
     }
 
     /// Fetch the latest release manifest from GitHub.
@@ -431,7 +421,7 @@ impl LlamaCppInstaller {
             if stderr.contains("authentication") || stderr.contains("403") || stderr.contains("401")
             {
                 return Err(
-                    "authentication failed for private repo. If you have access, set the build-time GitHub token.".to_string(),
+                    "authentication failed for private repo. If you have access, set GITHUB_INSTALLER_TOKEN in the runtime environment.".to_string(),
                 );
             } else {
                 return Err("Failed to clone repository".to_string());
