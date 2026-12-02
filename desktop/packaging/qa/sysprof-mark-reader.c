@@ -41,10 +41,10 @@ int main(int argc, char **argv)
 
     /* Constant phase labels from the vendor engine, never the mark message. */
     static const char *const phases[] = {
-        "PerformLayout", "RenderTreeLayout", "StyleRecalc", "PaintLayer", "PaintTile",
-        "PaintTextureMapperLayerTree", "PaintToGLContext", "Composite",
-        "LayerTreeHostRenderingUpdate", "NonCompositedRenderingUpdate",
-        "RenderingUpdateRunLoopObserverFired", "RequestCompositionForRenderingUpdate",
+        "ParseHTML", "StyleRecalc", "RenderTreeBuild", "PerformLayout", "RenderTreeLayout",
+        "PaintLayer", "DisplayListRecord", "DisplayListReplay", "RenderingUpdate",
+        "CompositingUpdate", "RenderingUpdateRunLoopObserver", "LayerTreeHostRenderingUpdate",
+        "WaitForCompositionCompletion", "RenderLayerTree", "UpdateLayerContentBuffers",
         NULL
     };
     SysprofCaptureReader *reader = sysprof_capture_reader_new(argv[1]);

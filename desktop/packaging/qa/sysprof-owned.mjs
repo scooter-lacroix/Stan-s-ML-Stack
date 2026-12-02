@@ -197,7 +197,7 @@ function summarizeMarks(tsv) {
   return Object.fromEntries(Array.from(groups,([key,values])=>{
     values.sort((a,b)=>a-b);
     const q=p=>+values[Math.ceil(values.length*p)-1].toFixed(3);
-    return [key,{count:values.length,p50Ms:q(.5),p95Ms:q(.95),maxMs:q(1)}];
+    return [key,{count:values.length,p50Ms:q(.5),p95Ms:q(.95),p99Ms:q(.99),maxMs:q(1)}];
   }));
 }
 
