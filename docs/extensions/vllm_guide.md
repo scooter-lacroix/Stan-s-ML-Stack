@@ -224,7 +224,16 @@ for output in outputs:
 
 ### Tensor Parallelism
 
-vLLM supports tensor parallelism to distribute model weights across multiple GPUs:
+vLLM supports tensor parallelism to distribute model weights across multiple GPUs.
+For managed serving on two AMD GPUs, use `vllm-serve` with
+`--tensor-parallel-size 2`. The launcher uses the active managed RCCL overlay
+when it is valid. If no overlay is installed, native TP=2 requires a managed
+Python 3.11+ environment and a successful RCCL check on the selected devices.
+Python 3.11 enables safe imports for vLLM's Python workers. This requirement
+does not change TP=1 or the verified-overlay path. A broken or unverified
+backend is not a reason to bypass the check.
+
+The Python example below uses the vLLM API directly, not the managed launcher:
 
 ```python
 from vllm import LLM, SamplingParams
@@ -927,18 +936,23 @@ Commonly remediated packages include:
 ### Verification Path
 
 ```bash
-./scripts/run_vllm_benchmarks.sh
+rusty bench --json vllm
 ```
 
-Expected successful output characteristics:
-
-- JSON payload in logs with `"success": true`
-- non-empty `throughput_tokens_per_sec`
-- visible devices containing discrete GPUs only (for mixed iGPU+dGPU systems)
+Look for `"success": true` and a positive `throughput_tokens_per_sec`.
+The built-in vLLM benchmark uses `tensor_parallel_size=1`. A device list
+with two GPUs means both are visible, not that the benchmark used both or
+verified RCCL.
 
 ### Notes on Multi-GPU
 
-The runtime is designed for multi-GPU use. Do not force single-GPU mode unless debugging a specific hardware fault. Device visibility is derived from filtered discrete GPU detection and propagated through HIP/CUDA compatibility variables.
+Validate each target machine separately before relying on two-GPU serving.
+With the intended ROCm runtime, interpreter, and device selection, confirm a
+two-rank RCCL all-reduce returns the expected result on both ranks. Then run
+a small compatible model through the managed launcher at TP=2 and send a
+short generation request. Confirm both intended GPUs participated and the
+request completed. Neither a passing TP=1 benchmark nor an overlay file on
+disk substitutes for this check.
 
 ## References
 

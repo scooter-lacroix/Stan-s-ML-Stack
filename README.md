@@ -642,17 +642,17 @@ The vLLM installer:
 
 ### ONNX Runtime ROCm Support
 
-ONNX Runtime needs to be built from source to support ROCm. The rusty CLI handles this automatically:
+The native Rusty installer defaults to the pinned `onnxruntime-migraphx` wheel.
+Set `MLSTACK_ONNX_INSTALL_METHOD=source` to build ONNX Runtime against the
+selected ROCm SDK with the MIGraphX provider. Installation is only accepted
+after a real MIGraphX inference succeeds.
 
-```bash
-./target/release/rusty
-```
-
-The installer:
-1. Clones the ONNX Runtime repository
-2. Configures the build with ROCm support
-3. Builds and installs ONNX Runtime
-4. Sets up the Python module
+The old `prebuilt`/`rocm` selector for `onnxruntime-rocm` is no longer accepted:
+the legacy ROCm provider alone cannot satisfy that inference check. Select
+`migraphx` or `source` instead. Rusty will not replace another ONNX Runtime
+variant already present in the environment; select a fresh managed environment
+or resolve the conflict explicitly. Uninstall preserves ONNX Runtime packages
+whose current wheel provenance does not match a Rusty install receipt.
 
 ### BITSANDBYTES ROCm Compatibility
 

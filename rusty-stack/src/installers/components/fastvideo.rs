@@ -15,8 +15,86 @@
 use std::path::{Path, PathBuf};
 
 const FASTVIDEO_REPO: &str = "https://github.com/scooter-lacroix/FastVideo.git";
-pub const FASTVIDEO_COMMIT: &str = "22e448771ebf5c81108f1c57b9c7ef4d5c26d182";
+pub const FASTVIDEO_COMMIT: &str = "1d277a9b03a86abba53d08e0969117e1b7466f61";
 const FASTVIDEO_BUILD_DIR: &str = "/tmp/FastVideo_ROCm_build";
+
+/// Vendored, shipped copy of the audited fork inside the Stan's ML Stack
+/// package (`Fork/FastVideo` submodule). Installs prefer it over the network:
+/// the package ships its own kernel sources exactly as it does for FreeToken
+/// and llama.cpp-turboquant-hip.
+pub const FASTVIDEO_VENDORED_RELATIVE: &str = "Fork/FastVideo";
+
+/// `MLSTACK_FASTVIDEO_SOURCE` overrides every default source resolution so an
+/// operator can point one install at a specific audited checkout.
+const FASTVIDEO_SOURCE_ENV: &str = "MLSTACK_FASTVIDEO_SOURCE";
+
+fn git_head_at(path: &Path) -> Option<String> {
+    if !path.join(".git").exists() {
+        return None;
+    }
+    let output = std::process::Command::new("git")
+        .arg("rev-parse")
+        .arg("HEAD")
+        .current_dir(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let head = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (!head.is_empty()).then_some(head)
+}
+
+fn is_network_url(source: &str) -> bool {
+    source.starts_with("http://") || source.starts_with("https://")
+}
+
+/// Resolve where to clone FastVideo from, preferring shipped/vendored state.
+///
+/// Order: explicit env override (`MLSTACK_FASTVIDEO_SOURCE`, only when it is a
+/// repo pinned at the audited commit) → nearest ancestor holding
+/// `Fork/FastVideo` at that commit → upstream GitHub fork URL. The returned
+/// value must be byte-identical in meaning for later audits: whatever wins,
+/// the immutable-source policy still verifies the checked-out tree against
+/// [`FASTVIDEO_COMMIT`] before a single byte compiles.
+///
+/// A local override is validated relative to the PROCESS cwd (`git_head_at`
+/// runs with `current_dir(path)`, which is what makes `.`/`../x` work), but
+/// `git_clone` resolves the returned string from
+/// [`FASTVIDEO_BUILD_DIR`], not the cwd. Returning it as-given therefore
+/// validated one repository and cloned from a different, nonexistent one.
+/// Accepted overrides are absolutized against the cwd before being returned.
+fn resolve_repo_source(
+    search_roots: &[PathBuf],
+    env_override: Option<&str>,
+    commit: &str,
+) -> String {
+    if let Some(dir) = env_override.map(str::trim).filter(|dir| !dir.is_empty()) {
+        let path = Path::new(dir);
+        if git_head_at(path).as_deref() == Some(commit) {
+            // Already absolute → unchanged. Relative → anchored to the cwd
+            // that just validated it. No canonicalize(): the accepted string
+            // must stay recognisable in install logs.
+            return std::env::current_dir()
+                .map(|cwd| cwd.join(path).to_string_lossy().into_owned())
+                .unwrap_or_else(|_| dir.to_string());
+        }
+    }
+    for start in search_roots {
+        let mut cursor = start.clone();
+        for _ in 0..8 {
+            let candidate = cursor.join(FASTVIDEO_VENDORED_RELATIVE);
+            if git_head_at(&candidate).as_deref() == Some(commit) {
+                return candidate.to_string_lossy().into_owned();
+            }
+            match cursor.parent() {
+                Some(parent) => cursor = parent.to_path_buf(),
+                None => break,
+            }
+        }
+    }
+    FASTVIDEO_REPO.to_string()
+}
 
 /// Leave one CPU free and never run more than four compile jobs.
 pub fn max_jobs_for_parallelism(nproc: usize) -> usize {
@@ -26,6 +104,23 @@ pub fn max_jobs_for_parallelism(nproc: usize) -> usize {
 fn is_valid_gpu_arch(arch: &str) -> bool {
     arch.strip_prefix("gfx")
         .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_hexdigit()))
+}
+
+/// Is this mask token a DEVICE identity rather than a position?
+///
+/// Only the `GPU-<uuid>` form qualifies: that is what `gpu.rs` writes into
+/// `ROCR_VISIBLE_DEVICES`/`HIP_VISIBLE_DEVICES` (sysfs `unique_id` prefixed
+/// with `GPU-`, matching rocminfo's `Uuid`). Everything else that is not a
+/// positional index is malformed, and `select_visible_gpu_archs` fails closed
+/// on it — this predicate must NOT be loosened into a "looks hexish" guess, or
+/// a typo like `bad` starts passing itself off as a device mask again.
+fn is_device_token(token: &str) -> bool {
+    token.strip_prefix("GPU-").is_some_and(|uuid| {
+        !uuid.is_empty()
+            && uuid
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+    })
 }
 
 fn push_normalized_archs(archs: &mut Vec<String>, value: &str) {
@@ -57,13 +152,50 @@ pub fn select_visible_gpu_archs(
     .map(str::trim)
     .find(|value| !value.is_empty());
 
+    // Three token kinds, three DIFFERENT outcomes. Conflating the last two is
+    // exactly what made a malformed mask (`"bad,9"`) return every enumerated
+    // arch instead of failing closed:
+    //
+    //   1. Device tokens (`GPU-<uuid>`) select DEVICES, not positions, so the
+    //      positional mapping is meaningless. Superset fallback to every
+    //      enumerated arch is correct: the per-device probe then covers
+    //      exactly the visible cards.
+    //   2. A malformed token (neither a `GPU-` UUID nor a number) is operator
+    //      error. FAIL CLOSED — empty result — matching the stale-UUID policy
+    //      in gpu.rs: an unresolvable mask must never widen the build to cards
+    //      nobody asked for.
+    //   3. Numeric indices that are ALL out of range resolve to nothing, and
+    //      that is kept deliberately: an index past the enumerated list is a
+    //      lying mask, and widening it would compile an arch the mask excluded.
+    //
+    // A UUID does NOT bless its numeric neighbours (`"GPU-abc,9"` is still case
+    // 2): one bad token rejects the whole mask.
     let mut selected = Vec::new();
     if let Some(mask) = mask {
-        for index in mask
+        let mut saw_token = false;
+        let mut unusable = false;
+        let mut selects_devices = false;
+        for value in mask
             .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
-            .filter_map(|value| value.trim().parse::<usize>().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
         {
-            if let Some(arch) = enumerated_archs.get(index) {
+            saw_token = true;
+            match value.parse::<usize>() {
+                Ok(index) => {
+                    if let Some(arch) = enumerated_archs.get(index) {
+                        push_normalized_archs(&mut selected, arch);
+                    }
+                }
+                Err(_) if is_device_token(value) => selects_devices = true,
+                Err(_) => unusable = true,
+            }
+        }
+        if unusable {
+            return Vec::new();
+        }
+        if !saw_token || selects_devices {
+            for arch in enumerated_archs {
                 push_normalized_archs(&mut selected, arch);
             }
         }
@@ -100,6 +232,27 @@ fn discrete_pci_id_to_gfx(device_id: &str) -> Option<&'static str> {
 /// Matching known discrete PCI IDs excludes APUs without relying on the global
 /// HSA override, which can otherwise collapse heterogeneous GPUs to one arch.
 pub fn detect_discrete_gpu_archs_from_sysfs(drm_root: &Path) -> Vec<String> {
+    detect_gpu_archs_from_sysfs(drm_root)
+        .into_iter()
+        .filter_map(|(_ordinal, device_id)| discrete_pci_id_to_gfx(&device_id).map(str::to_string))
+        .collect()
+}
+
+/// Every AMD GPU in stable `cardN` order as `(ordinal, PCI device id)`,
+/// APUs included.
+///
+/// This is the list a GPU visibility mask indexes. The mask carries PHYSICAL
+/// ROCr ordinals, which count every DRM node starting at 0 — APU included —
+/// while [`detect_discrete_gpu_archs_from_sysfs`] returns only the cards it
+/// recognizes as discrete, COMPACTED. The two disagree as soon as an APU is
+/// present: on an APU+dGPU host the dGPU is ROCr ordinal 1 but index 0 of the
+/// compacted list, so resolving a legitimate `ROCR_VISIBLE_DEVICES=1` against
+/// the compacted list finds nothing.
+///
+/// Unknown discrete device ids are kept rather than dropped, because the ordinal
+/// has to stay in step with the kernel's enumeration even when this build has no
+/// arch mapping for that card.
+pub fn detect_gpu_archs_from_sysfs(drm_root: &Path) -> Vec<(usize, String)> {
     let mut cards = match std::fs::read_dir(drm_root) {
         Ok(entries) => entries
             .filter_map(Result::ok)
@@ -115,16 +268,194 @@ pub fn detect_discrete_gpu_archs_from_sysfs(drm_root: &Path) -> Vec<String> {
 
     cards
         .into_iter()
-        .filter_map(|(_, card)| {
+        .filter_map(|(index, card)| {
             let device = card.join("device");
             let vendor = std::fs::read_to_string(device.join("vendor")).ok()?;
             if vendor.trim() != "0x1002" {
                 return None;
             }
             let device_id = std::fs::read_to_string(device.join("device")).ok()?;
-            discrete_pci_id_to_gfx(&device_id).map(str::to_string)
+            Some((index, device_id))
         })
         .collect()
+}
+
+/// Resolve the arch list for an INSTALL, refusing an unusable mask.
+///
+/// Compatibility entry point for callers that only have DRM inventory. DRM
+/// card numbers are not canonical ROCr ordinals, so explicit ROCR masks fail
+/// closed here. New callers should use `resolve_install_gpu_archs_from_inventory`.
+pub fn resolve_install_gpu_archs(
+    detected_archs: &[String],
+    enumerated_gpus: &[(usize, String)],
+    rocr_visible_devices: Option<&str>,
+    hip_visible_devices: Option<&str>,
+    cuda_visible_devices: Option<&str>,
+    gpu_archs_env: Option<&str>,
+    gpu_arch_env: Option<&str>,
+    detected_primary: Option<&str>,
+) -> Result<String, String> {
+    // DRM card numbers are not ROCr ordinals. The legacy inventory parameter
+    // supplies only cardN and PCI IDs, so it cannot safely resolve a ROCR mask.
+    // Keep unmasked installs working, but require the canonical ROCr identity
+    // inventory for any explicit physical selection.
+    if rocr_visible_devices.is_some_and(|mask| !mask.trim().is_empty()) {
+        return Err("cannot resolve ROCR_VISIBLE_DEVICES against DRM card order; use the canonical ROCr identity inventory".into());
+    }
+    if rocr_visible_devices.is_some_and(|mask| mask.trim().is_empty()) {
+        return Err(
+            "ROCR_VISIBLE_DEVICES is explicitly empty; refusing to guess FastVideo build GPUs"
+                .into(),
+        );
+    }
+    let _ = enumerated_gpus;
+    let _ = (hip_visible_devices, cuda_visible_devices);
+    Ok(resolve_gpu_archs(
+        detected_archs,
+        gpu_archs_env,
+        gpu_arch_env,
+        detected_primary,
+    ))
+}
+
+/// Resolve FastVideo's build architectures using verified ROCr device identities.
+/// Relative HIP/CUDA masks are intentionally not interpreted as physical IDs;
+/// absent a ROCr mask, compile for the detected discrete inventory.
+pub fn resolve_install_gpu_archs_from_inventory(
+    inventory: &[crate::gpu::AmdGpu],
+    rocr_visible_devices: Option<&str>,
+    gpu_archs_env: Option<&str>,
+    gpu_arch_env: Option<&str>,
+    detected_primary: Option<&str>,
+) -> Result<String, String> {
+    resolve_install_gpu_archs_with_visibility(
+        inventory,
+        rocr_visible_devices,
+        None,
+        None,
+        gpu_archs_env,
+        gpu_arch_env,
+        detected_primary,
+    )
+}
+
+pub fn resolve_install_gpu_archs_with_visibility(
+    inventory: &[crate::gpu::AmdGpu],
+    rocr_visible_devices: Option<&str>,
+    hip_visible_devices: Option<&str>,
+    cuda_visible_devices: Option<&str>,
+    gpu_archs_env: Option<&str>,
+    gpu_arch_env: Option<&str>,
+    detected_primary: Option<&str>,
+) -> Result<String, String> {
+    if rocr_visible_devices.is_none()
+        && hip_visible_devices.is_none()
+        && cuda_visible_devices.is_none()
+    {
+        let archs: Vec<String> = inventory
+            .iter()
+            .filter(|gpu| !gpu.is_integrated)
+            .filter_map(|gpu| gpu.gfx_arch.clone())
+            .collect();
+        if archs.is_empty() {
+            return Err(
+                "no verified discrete GPU architectures are available for FastVideo".into(),
+            );
+        }
+        return Ok(resolve_gpu_archs(
+            &archs,
+            gpu_archs_env,
+            gpu_arch_env,
+            detected_primary,
+        ));
+    }
+    let identities: Vec<crate::gpu::GpuIdentity> = inventory
+        .iter()
+        .map(|gpu| crate::gpu::GpuIdentity {
+            rocr_ordinal: gpu.runtime_gpu_ordinal,
+            uuid: gpu.uuid.clone(),
+            // pci_slot is only BB:DD.F in this detector; do not invent a domain.
+            pci_bdf: None,
+        })
+        .collect();
+    let mut selected = if let Some(mask) = rocr_visible_devices {
+        match crate::gpu::resolve_rocr_selection(Some(mask), &identities) {
+            crate::gpu::GpuSelection::Selected(selected) => selected,
+            crate::gpu::GpuSelection::ExplicitEmpty => return Err(
+                "ROCR_VISIBLE_DEVICES is explicitly empty; refusing to guess FastVideo build GPUs"
+                    .into(),
+            ),
+            crate::gpu::GpuSelection::Unspecified => unreachable!("mask was Some"),
+            crate::gpu::GpuSelection::Invalid(reason) => {
+                return Err(format!("cannot resolve FastVideo ROCr selection: {reason}"))
+            }
+        }
+    } else {
+        let mut ordered: Vec<(u32, crate::gpu::GpuIdentity)> = inventory
+            .iter()
+            .zip(identities.iter())
+            .filter_map(|(gpu, identity)| {
+                gpu.runtime_gpu_ordinal
+                    .map(|ordinal| (ordinal, identity.clone()))
+            })
+            .collect();
+        ordered.sort_by_key(|(ordinal, _)| *ordinal);
+        if (hip_visible_devices.is_some() || cuda_visible_devices.is_some())
+            && ordered.len() != inventory.len()
+        {
+            return Err(
+                "cannot resolve relative HIP/CUDA masks without a ROCr ordinal for every GPU"
+                    .into(),
+            );
+        }
+        ordered.into_iter().map(|(_, identity)| identity).collect()
+    };
+    // ROCm treats HIP_VISIBLE_DEVICES as the primary spelling and CUDA as
+    // its compatibility alias, not as a second relative filter. Applying
+    // both masks in sequence can turn a valid HIP selection into an invalid
+    // ordinal (or silently narrow the selected hardware).
+    let effective_mask = crate::gpu::effective_hip_mask(hip_visible_devices, cuda_visible_devices);
+    if let Some((layer, mask)) = effective_mask {
+        match crate::gpu::resolve_relative_selection(Some(mask), &selected) {
+            crate::gpu::GpuSelection::Selected(next) => selected = next,
+            crate::gpu::GpuSelection::ExplicitEmpty => {
+                return Err(format!(
+                    "{layer} is explicitly empty; refusing to guess FastVideo build GPUs"
+                ))
+            }
+            crate::gpu::GpuSelection::Invalid(reason) => {
+                return Err(format!("cannot resolve FastVideo {layer}: {reason}"))
+            }
+            crate::gpu::GpuSelection::Unspecified => {
+                unreachable!("relative selector returns selected set for None")
+            }
+        }
+    }
+    let archs: Vec<String> = selected
+        .iter()
+        .filter_map(|identity| {
+            inventory
+                .iter()
+                .find(|gpu| {
+                    gpu.runtime_gpu_ordinal == identity.rocr_ordinal
+                        && gpu.uuid == identity.uuid
+                        && !gpu.is_integrated
+                })?
+                .gfx_arch
+                .clone()
+        })
+        .collect();
+    if archs.is_empty() {
+        return Err(
+            "effective GPU visibility masks select no verified discrete GPU architecture".into(),
+        );
+    }
+    Ok(resolve_gpu_archs(
+        &archs,
+        gpu_archs_env,
+        gpu_arch_env,
+        detected_primary,
+    ))
 }
 
 /// Resolve a canonical, ordered, semicolon-delimited architecture list.
@@ -221,29 +552,143 @@ print(
 visible = os.environ.get("ROCR_VISIBLE_DEVICES", "")
 devices = [device.strip() for device in visible.split(",") if device.strip()]
 if not devices:
-    env = os.environ.copy()
-    env.pop("HIP_VISIBLE_DEVICES", None)
-    env.pop("CUDA_VISIBLE_DEVICES", None)
-    env.pop("GPU_DEVICE_ORDINAL", None)
-    discovered = subprocess.run(
-        [sys.executable, "-c", "import torch; print(torch.cuda.device_count())"],
-        check=True,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    devices = [str(device) for device in range(int(discovered.stdout.strip()))]
+    raise SystemExit("FastVideo verification requires a verified ROCR_VISIBLE_DEVICES mask; refusing guessed card indices")
+
+def apply_relative_mask(tokens, value, label):
+    if value is None:
+        return tokens
+    if value == "":
+        return []
+    selected = []
+    for item in (part.strip() for part in value.split(",")):
+        if not item:
+            raise SystemExit(f"{label} contains an empty token")
+        if item.isdigit():
+            index = int(item)
+            if index >= len(tokens):
+                raise SystemExit(f"{label} position {index} is outside the ROCr-visible set")
+            selected.append(tokens[index])
+        elif item.startswith("GPU-") and item in tokens:
+            selected.append(item)
+        else:
+            raise SystemExit(f"{label} token {item!r} cannot be resolved against the ROCr-visible set")
+    return selected
+
+hip_mask = os.environ.get("HIP_VISIBLE_DEVICES")
+cuda_mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+# ROCm uses HIP_VISIBLE_DEVICES as the primary spelling; CUDA is an alias,
+# not an additional filter. Preserve that precedence in this independent probe.
+use_hip = bool(hip_mask and hip_mask.strip()) or cuda_mask is None
+effective_mask = hip_mask if use_hip else cuda_mask
+effective_label = "HIP_VISIBLE_DEVICES" if use_hip else "CUDA_VISIBLE_DEVICES"
+devices = apply_relative_mask(devices, effective_mask, effective_label)
+# When the command supplied a detected fallback, ROCR_VISIBLE_DEVICES is the
+# complete verified physical inventory so relative HIP/CUDA indices retain
+# their physical meaning (including an APU at ordinal 0). Only after alias
+# resolution do we retain the verified discrete-device subset.
+fallback_dgpu = os.environ.get("FASTVIDEO_VERIFIED_DGPU_ROCR_DEVICES")
+if fallback_dgpu is not None:
+    allowed = {device.strip() for device in fallback_dgpu.split(",") if device.strip()}
+    devices = [device for device in devices if device in allowed]
 if not devices:
     raise SystemExit("FastVideo verification requires at least one visible ROCm GPU")
 
 for device in devices:
     env = os.environ.copy()
     env["ROCR_VISIBLE_DEVICES"] = device
-    env.pop("HIP_VISIBLE_DEVICES", None)
-    env.pop("CUDA_VISIBLE_DEVICES", None)
+    env["HIP_VISIBLE_DEVICES"] = "0"
+    env["CUDA_VISIBLE_DEVICES"] = "0"
     env.pop("GPU_DEVICE_ORDINAL", None)
-    subprocess.run([sys.executable, "-c", probe], check=True, env=env)
+    # torch 2.13.0+rocm7.2 bundles Intel OpenMP while aiter ships its own
+    # libgomp; importing fastvideo before CUDA init double-loads a runtime
+    # and SIGABRTs with recursive_init_error. Scoped to this probe only.
+    env.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    subprocess.run([sys.executable, "-I", "-c", probe], check=True, env=env, timeout=30)
 "#
+}
+
+/// Canonical fallback for a fresh shell. The first mask is the complete
+/// verified ROCr inventory, needed to preserve HIP/CUDA positional semantics;
+/// the second is the verified discrete subset applied only after those aliases
+/// are resolved. An explicit ROCR mask (including an empty one) stays intact.
+fn fastvideo_rocr_fallback_masks() -> Option<(String, String)> {
+    if std::env::var_os("ROCR_VISIBLE_DEVICES").is_some() {
+        return None;
+    }
+    fastvideo_rocr_fallback_masks_from_inventory(&crate::gpu::detect_amd_gpus())
+}
+
+fn fastvideo_rocr_fallback_masks_from_inventory(
+    devices: &[crate::gpu::AmdGpu],
+) -> Option<(String, String)> {
+    let mut inventory = devices.to_vec();
+    // HIP numeric indices address ROCr's physical order, not the compacted
+    // dGPU list. Require a proven ordinal for every device before emitting a
+    // positional fallback; otherwise fail closed instead of guessing.
+    inventory.sort_by_key(|gpu| gpu.runtime_gpu_ordinal);
+    if inventory.is_empty() || inventory.iter().enumerate().any(|(index, gpu)| {
+        gpu.runtime_gpu_ordinal.map(|ordinal| ordinal as usize) != Some(index)
+    }) {
+        // A gap can mean a physical GPU was not represented in the discovery
+        // inventory. Compressing it would shift an operator's relative mask.
+        return None;
+    }
+    let all_mask = crate::gpu::runtime_device_mask(&inventory).ok()?;
+    // Derive the subset from the same tokens after normalization. If one
+    // device lacks a UUID, the full mask uses ordinals even when every dGPU
+    // has a UUID; building a second mask independently would mix namespaces.
+    let discrete_mask = all_mask.split(',')
+        .zip(inventory.iter())
+        .filter_map(|(token, gpu)| (!gpu.is_integrated).then_some(token))
+        .collect::<Vec<_>>()
+        .join(",");
+    (!all_mask.is_empty() && !discrete_mask.is_empty()).then_some((all_mask, discrete_mask))
+}
+
+/// Compatibility accessor for callers that need the fallback ROCr inventory.
+pub fn fastvideo_rocr_fallback() -> Option<String> {
+    fastvideo_rocr_fallback_masks().map(|(all, _)| all)
+}
+
+/// Render the same physical/discrete validation for status and explicit Verify.
+pub fn fastvideo_verification_command() -> String {
+    fastvideo_verification_probe().0
+}
+
+/// Return the smoke command and the maximum number of GPUs it can exercise.
+pub(crate) fn fastvideo_verification_probe() -> (String, usize) {
+    let fallback = fastvideo_rocr_fallback_masks();
+    let explicit = std::env::var("ROCR_VISIBLE_DEVICES").ok();
+    let mask = explicit.as_deref().or_else(|| fallback.as_ref().map(|(all, _)| all.as_str()));
+    let count = mask.map_or(1, |mask| mask.split(',')
+        .filter(|token| !token.trim().is_empty()).count().max(1));
+    let command = match fallback {
+        Some((all, discrete)) => fastvideo_verification_command_with_fallback_masks(
+            Some(&all), Some(&discrete),
+        ),
+        None => fastvideo_verification_command_with_fallback_masks(None, None),
+    };
+    (command, count)
+}
+
+pub fn fastvideo_verification_command_with_fallback(fallback: Option<&str>) -> String {
+    fastvideo_verification_command_with_fallback_masks(fallback, fallback)
+}
+
+fn fastvideo_verification_command_with_fallback_masks(
+    fallback: Option<&str>,
+    verified_discrete: Option<&str>,
+) -> String {
+    let snippet = fastvideo_verification_snippet();
+    match fallback {
+        Some(mask) => {
+            let discrete = verified_discrete.unwrap_or(mask);
+            format!(
+                "import os\nos.environ.setdefault('ROCR_VISIBLE_DEVICES', {mask:?})\nos.environ['FASTVIDEO_VERIFIED_DGPU_ROCR_DEVICES'] = {discrete:?}\nexec({snippet:?})"
+            )
+        }
+        None => snippet.to_string(),
+    }
 }
 
 /// Read-only preflights and dependency-free install operations after checkout.
@@ -322,8 +767,28 @@ impl Default for FastVideoInstaller {
 
 impl FastVideoInstaller {
     pub fn new(config: FastVideoConfig) -> Self {
+        let env_override = std::env::var(FASTVIDEO_SOURCE_ENV).ok();
+        // Search from BOTH the executable location and the process cwd: the
+        // deployed binary lives under ~/.cargo/bin (no repo ancestor), but
+        // operators typically launch it from inside a Stan's ML Stack
+        // checkout whose Fork/FastVideo is pinned at FASTVIDEO_COMMIT.
+        let mut search_roots = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .into_iter()
+            .collect::<Vec<_>>();
+        if let Ok(cwd) = std::env::current_dir() {
+            search_roots.push(cwd);
+        }
+        let repo_source =
+            resolve_repo_source(&search_roots, env_override.as_deref(), FASTVIDEO_COMMIT);
+        Self::new_with_repo_source(config, repo_source)
+    }
+
+    /// Construct with an explicit source (URL or local audited checkout).
+    pub fn new_with_repo_source(config: FastVideoConfig, repo_source: impl Into<String>) -> Self {
         Self {
-            repo_url: FASTVIDEO_REPO.to_string(),
+            repo_url: repo_source.into(),
             commit: FASTVIDEO_COMMIT.to_string(),
             build_dir: FASTVIDEO_BUILD_DIR.to_string(),
             config,
@@ -340,9 +805,23 @@ impl FastVideoInstaller {
     }
 
     pub fn git_clone(&self) -> ShellCommand {
+        // Local checkouts (vendored Fork/FastVideo or MLSTACK_FASTVIDEO_SOURCE)
+        // need the explicit file-protocol allowance git ≥2.38.1 requires;
+        // network clones are untouched.
+        let args = if is_network_url(&self.repo_url) {
+            vec!["clone".to_string(), self.repo_url.clone(), ".".to_string()]
+        } else {
+            vec![
+                "-c".to_string(),
+                "protocol.file.allow=always".to_string(),
+                "clone".to_string(),
+                self.repo_url.clone(),
+                ".".to_string(),
+            ]
+        };
         ShellCommand {
             program: "git".to_string(),
-            args: vec!["clone".to_string(), self.repo_url.clone(), ".".to_string()],
+            args,
             env: vec![],
             working_dir: Some(PathBuf::from(&self.build_dir)),
         }
@@ -380,24 +859,17 @@ impl FastVideoInstaller {
     ///
     /// This preflight is deliberately read-only: FastVideo may consume the managed
     /// environment, but it must never install, upgrade, or resolve dependencies.
+    /// The pins are rendered from the single ownership registry
+    /// (`managed_python_build_tools::MANAGED_PYTHON_PACKAGES`) — never duplicated
+    /// here — so consumer and owner cannot drift apart again.
     pub fn managed_dependencies_preflight(&self) -> ShellCommand {
-        let script = r#"import importlib.metadata
+        const PREFLIGHT_TEMPLATE: &str = r#"import importlib.metadata
 import os
 from pathlib import Path
 import sys
 
 required = (
-    "setuptools==81.0.0",
-    "cmake==4.4.4",
-    "scikit-build-core==1.1.1",
-    "pathspec==1.1.1",
-    "wheel==0.48.0",
-    "ninja==1.13.2",
-    "imageio==2.38.1",
-    "diffusers==0.41.0",
-    "remote-pdb==2.1.0",
-    "ftfy==6.3.1",
-    "wcwidth==0.2.13",
+__MANAGED_PINS__
 )
 problems = []
 for pin in required:
@@ -432,7 +904,7 @@ for relative in ("include/hip/hip_runtime.h", "include/hip/hip_fp16.h"):
     if not header.is_file():
         problems.append(f"ROCm header missing: {header}")
 
-scripts_dir = Path(sys.executable).resolve().parent
+scripts_dir = Path(sys.executable).parent
 for executable_name in ("cmake", "ninja"):
     executable = scripts_dir / executable_name
     if not executable.is_file() or not os.access(executable, os.X_OK):
@@ -447,6 +919,12 @@ if problems:
     )
 print("[FastVideo] Rusty-managed dependency pins verified")
 "#;
+        let pins = crate::installers::common::managed_python_build_tools::MANAGED_PYTHON_PACKAGES
+            .iter()
+            .map(|(name, version)| format!("    \"{name}=={version}\","))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let script = PREFLIGHT_TEMPLATE.replace("__MANAGED_PINS__", &pins);
         ShellCommand {
             program: self.config.python_bin.clone(),
             args: vec!["-c".to_string(), script.to_string()],
@@ -677,6 +1155,11 @@ print(f"[FastVideo] selected flash_attn backend: {selected}")
             "--no-build-isolation".to_string(),
             "--no-deps".to_string(),
             "--no-index".to_string(),
+            // Same-version installs are pip no-ops, which would silently keep a
+            // kernel compiled against an older managed torch ABI (quant_cuda
+            // binding then dies as None). Every install attempt must genuinely
+            // recompile against the live environment.
+            "--force-reinstall".to_string(),
             ".".to_string(),
         ]);
 
@@ -692,6 +1175,14 @@ print(f"[FastVideo] selected flash_attn backend: {selected}")
         let env = vec![
             ("CMAKE_ARGS".to_string(), cmake_args),
             ("GPU_ARCHS".to_string(), self.config.gpu_archs.clone()),
+            // torch's LoadHIP.cmake overrides CMAKE_HIP_ARCHITECTURES from
+            // rocm_agent_enumerator unless this env var is set — without it,
+            // an explicit arch request silently degrades to whatever agents
+            // the enumerator happens to find.
+            (
+                "PYTORCH_ROCM_ARCH".to_string(),
+                self.config.gpu_archs.clone(),
+            ),
             ("MAX_JOBS".to_string(), max_jobs.to_string()),
             (
                 "PYTHON_EXECUTABLE".to_string(),
@@ -722,6 +1213,9 @@ print(f"[FastVideo] selected flash_attn backend: {selected}")
                 "--no-build-isolation",
                 "--no-deps",
                 "--no-index",
+                // Same reasoning as pip_install_kernel: never trust a
+                // same-version no-op to carry a fresh build.
+                "--force-reinstall",
                 ".",
             ]
             .map(String::from)
@@ -813,6 +1307,73 @@ else:
 mod tests {
     use super::*;
 
+    /// Ops escape hatch: `RUSTY_DUMP_FASTVIDEO_DIR=<dir> cargo test dump_pipeline` writes
+    /// the EXACT Python byte-strings production executes (preflight, flash backend,
+    /// source policy, distribution snapshots) so external runners can replay the
+    /// pipeline without re-parsing Rust raw-string sources. No-op when unset.
+    #[test]
+    fn dumps_pipeline_scripts_when_ops_env_requests_it() {
+        let Ok(dir) = std::env::var("RUSTY_DUMP_FASTVIDEO_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("dump dir creatable");
+        let inst = FastVideoInstaller::new_with_repo_source(
+            FastVideoConfig {
+                gpu_archs: "gfx1100;gfx1101".to_string(),
+                python_bin: "python3".to_string(),
+            },
+            FASTVIDEO_REPO,
+        );
+        let write = |name: &str, body: &str| {
+            std::fs::write(dir.join(name), body).expect("dump writable");
+        };
+        write(
+            "preflight.py",
+            &inst.managed_dependencies_preflight().args[1],
+        );
+        write(
+            "flash_backend.py",
+            &inst.flash_attention_preflight().args[1],
+        );
+        write(
+            "source_policy.py",
+            &inst.source_policy_preflight().args[3], // [-I, -S, -c, script]
+        );
+        // The String return trips both needless_borrow (on `&value`) and
+        // unstable str_as_str (on `.as_str()`) depending on spelling; scope
+        // the allow instead of contorting the shape.
+        #[allow(clippy::needless_borrow)]
+        write("verification_snippet.py", &fastvideo_verification_snippet());
+        write(
+            "snapshot_before.py",
+            &inst
+                .distribution_snapshot(
+                    "before",
+                    crate::installers::common::nvidia_blocklist::NVIDIA_RUNTIME_PREFIXES,
+                )
+                .args[1],
+        );
+        write(
+            "snapshot_after.py",
+            &inst
+                .distribution_snapshot(
+                    "after",
+                    crate::installers::common::nvidia_blocklist::NVIDIA_RUNTIME_PREFIXES,
+                )
+                .args[1],
+        );
+        let pins = crate::installers::common::managed_python_build_tools::MANAGED_PYTHON_PACKAGES
+            .iter()
+            .map(|(n, v)| format!("{n}=={v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        write("managed_pins.txt", &pins);
+        let prefixes =
+            crate::installers::common::nvidia_blocklist::NVIDIA_RUNTIME_PREFIXES.join(",");
+        write("nvidia_runtime_prefixes.txt", &prefixes);
+    }
+
     #[test]
     fn remediation_contract_is_immutable_read_only_and_offline() {
         let inst = FastVideoInstaller::new(FastVideoConfig {
@@ -820,7 +1381,7 @@ mod tests {
             python_bin: "/managed/bin/python".to_string(),
         });
 
-        assert_eq!(FASTVIDEO_COMMIT, "22e448771ebf5c81108f1c57b9c7ef4d5c26d182");
+        assert_eq!(FASTVIDEO_COMMIT, "1d277a9b03a86abba53d08e0969117e1b7466f61");
         assert_eq!(
             inst.git_checkout().args,
             ["checkout", "--detach", FASTVIDEO_COMMIT].map(String::from)
@@ -833,21 +1394,31 @@ mod tests {
 
         let managed = inst.managed_dependencies_preflight();
         let managed_script = &managed.args[1];
-        for pin in [
-            "setuptools==81.0.0",
-            "cmake==4.4.4",
-            "scikit-build-core==1.1.1",
-            "pathspec==1.1.1",
-            "wheel==0.48.0",
-            "ninja==1.13.2",
-            "imageio==2.38.1",
-            "diffusers==0.41.0",
-            "remote-pdb==2.1.0",
-            "ftfy==6.3.1",
-            "wcwidth==0.2.13",
-        ] {
-            assert!(managed_script.contains(pin), "missing managed pin {pin}");
+        // The preflight must render EXACTLY the centrally owned pins from the
+        // ownership registry — a hand-copied duplicate here drifted stale once
+        // already (2026-08-26 setuptools/diffusers/wcwidth rejection).
+        for (name, version) in
+            crate::installers::common::managed_python_build_tools::MANAGED_PYTHON_PACKAGES
+        {
+            let pin = format!("    \"{name}=={version}\",");
+            assert!(managed_script.contains(&pin), "missing managed pin {pin}");
+            assert_eq!(
+                managed_script
+                    .matches(&format!("{name}=={version}"))
+                    .count(),
+                1,
+                "pin {name} must be rendered exactly once"
+            );
         }
+        let rendered_pins = managed_script
+            .lines()
+            .filter(|line| line.trim().starts_with('"') && line.contains("=="))
+            .count();
+        assert_eq!(
+            rendered_pins,
+            crate::installers::common::managed_python_build_tools::MANAGED_PYTHON_PACKAGES.len(),
+            "preflight renders pins beyond the owned registry"
+        );
         assert!(managed_script.contains("importlib.metadata"));
         for anchor in [
             "torch.version.hip",
@@ -1098,6 +1669,11 @@ mod tests {
         use std::process::Command;
 
         let snippet = fastvideo_verification_snippet();
+        assert!(
+            snippet.contains("KMP_DUPLICATE_LIB_OK"),
+            "verification children must carry the OpenMP double-load guard \
+             (torch 2.13+rocm + aiter libgomp collision)"
+        );
         for anchor in [
             "import os",
             "import subprocess",
@@ -1108,11 +1684,14 @@ mod tests {
             "torch.cuda.device_count()",
             "visible = os.environ.get(\"ROCR_VISIBLE_DEVICES\", \"\")",
             "devices = [device.strip() for device in visible.split(\",\") if device.strip()]",
+            "effective_mask = hip_mask if use_hip else cuda_mask",
+            "devices = apply_relative_mask(devices, effective_mask, effective_label)",
+            "refusing guessed card indices",
             "for device in devices:",
             "env = os.environ.copy()",
             "env[\"ROCR_VISIBLE_DEVICES\"] = device",
-            "env.pop(\"HIP_VISIBLE_DEVICES\", None)",
-            "env.pop(\"CUDA_VISIBLE_DEVICES\", None)",
+            "env[\"HIP_VISIBLE_DEVICES\"] = \"0\"",
+            "env[\"CUDA_VISIBLE_DEVICES\"] = \"0\"",
             "env.pop(\"GPU_DEVICE_ORDINAL\", None)",
             "subprocess.run(",
             "device = \"cuda:0\"",
@@ -1132,6 +1711,8 @@ mod tests {
                 "missing verification anchor: {anchor}"
             );
         }
+        assert!(!snippet.contains("devices = apply_relative_mask(devices, os.environ.get(\"CUDA_VISIBLE_DEVICES\")"),
+            "CUDA is an alias fallback, not a second relative filter");
 
         for forbidden in ["rocminfo", "/sys/class/drm"] {
             assert!(
@@ -1154,13 +1735,126 @@ mod tests {
 
     #[test]
     fn test_git_clone_uses_fork() {
-        let inst = FastVideoInstaller::new(FastVideoConfig::default());
+        // Explicit network source: pinned GitHub fork URL, no protocol override.
+        let inst =
+            FastVideoInstaller::new_with_repo_source(FastVideoConfig::default(), FASTVIDEO_REPO);
         let clone_cmd = inst.git_clone();
         assert!(clone_cmd.args.contains(&"clone".into()));
         assert!(
             clone_cmd.args.contains(&FASTVIDEO_REPO.into()),
             "Should clone from scooter-lacroix fork"
         );
+        assert!(!clone_cmd
+            .args
+            .contains(&"protocol.file.allow=always".into()));
+    }
+
+    #[test]
+    fn test_git_clone_local_source_allows_file_protocol() {
+        // Vendored/shipped source: local path clones with the explicit
+        // file-protocol allowance git >=2.38.1 requires.
+        let inst = FastVideoInstaller::new_with_repo_source(
+            FastVideoConfig::default(),
+            "/opt/stan-ml-stack/Fork/FastVideo",
+        );
+        let clone_cmd = inst.git_clone();
+        let joined = clone_cmd.args.join(" ");
+        assert!(joined.contains("protocol.file.allow=always"));
+        assert!(joined.contains("/opt/stan-ml-stack/Fork/FastVideo"));
+    }
+
+    #[test]
+    fn test_resolve_repo_source_prefers_pinned_env_then_vendored_tree() {
+        // Nothing matching anywhere: the audited upstream fork URL is the
+        // fallback. (The happy paths need a real checkout at FASTVIDEO_COMMIT;
+        // they are exercised end-to-end by the shipped Fork/FastVideo install.)
+        let nowhere =
+            std::env::temp_dir().join(format!("no-fastvideo-here-{}", std::process::id()));
+        assert_eq!(
+            resolve_repo_source(
+                std::slice::from_ref(&nowhere),
+                nowhere.to_str(),
+                FASTVIDEO_COMMIT
+            ),
+            FASTVIDEO_REPO
+        );
+        assert_eq!(
+            resolve_repo_source(&[], None, FASTVIDEO_COMMIT),
+            FASTVIDEO_REPO
+        );
+    }
+
+    #[test]
+    fn test_resolve_repo_source_absolutizes_accepted_relative_override() {
+        // The override is validated from the PROCESS cwd but cloned from
+        // FASTVIDEO_BUILD_DIR, so an accepted relative override must come back
+        // absolute or the clone silently misses. Proving that needs a relative
+        // override that really resolves: the cwd has to be the parent of the
+        // fake checkout, so the hop is serialized by lock_env (process-global
+        // state) and restored before any assertion can panic.
+        let cwd = std::env::current_dir().expect("test cwd");
+        let root = std::env::temp_dir().join(format!(
+            "rusty-fastvideo-source-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        let checkout = root.join("vendored-fastvideo");
+        std::fs::create_dir_all(checkout.join(".git")).expect("create fake .git");
+
+        // Off-path layout first (no stub on PATH): .git exists but rev-parse
+        // fails, so resolution falls through to the audited network URL — the
+        // fallback must stay untouched by the absolutizing.
+        let fallback = resolve_repo_source(
+            std::slice::from_ref(&root),
+            Some(checkout.to_str().expect("utf8 path")),
+            FASTVIDEO_COMMIT,
+        );
+
+        let _env = crate::test_support::lock_env();
+        // A stub git answering with the audited commit keeps the accept-path
+        // hermetic: no real repository, no network.
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).expect("create stub bin dir");
+        let git_stub = bin.join("git");
+        std::fs::write(&git_stub, format!("#!/bin/sh\necho {FASTVIDEO_COMMIT}\n"))
+            .expect("write stub git");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&git_stub, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub git");
+        }
+        let original_path = std::env::var_os("PATH");
+        let mut stub_path = bin.into_os_string();
+        if let Some(existing) = &original_path {
+            stub_path.push(":");
+            stub_path.push(existing);
+        }
+        std::env::set_var("PATH", &stub_path);
+        std::env::set_current_dir(&root).expect("enter fake parent dir");
+
+        let resolved = resolve_repo_source(
+            std::slice::from_ref(&root),
+            Some("vendored-fastvideo"),
+            FASTVIDEO_COMMIT,
+        );
+
+        let cwd_restore = std::env::set_current_dir(&cwd);
+        match original_path {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+
+        cwd_restore.expect("restore test cwd");
+        assert_eq!(fallback, FASTVIDEO_REPO);
+        assert!(
+            std::path::Path::new(&resolved).is_absolute(),
+            "accepted relative override must resolve absolute, got {resolved:?}"
+        );
+        assert_eq!(resolved, checkout.to_string_lossy());
+        std::fs::remove_dir_all(&root).expect("remove fake tree");
     }
 
     #[test]
@@ -1183,6 +1877,14 @@ mod tests {
         let cmd = inst.pip_install_kernel();
         assert!(cmd.args.contains(&"--no-build-isolation".into()));
         assert!(cmd.args.contains(&"--no-deps".into()));
+        // Same-version installs must never silently skip a recompile (the
+        // 2026-08-26 stale-ABI incident where quant_cuda bound as None).
+        assert!(
+            cmd.args.contains(&"--force-reinstall".into()),
+            "kernel install must force-reinstall to rebuild against live torch ABI"
+        );
+        let pkg = inst.pip_install_package();
+        assert!(pkg.args.contains(&"--force-reinstall".into()));
         let cmake_env = cmd.env.iter().find(|(k, _)| k == "CMAKE_ARGS").unwrap();
         assert!(cmake_env
             .1
@@ -1201,6 +1903,14 @@ mod tests {
         let cmd = inst.pip_install_kernel();
         let gpu_env = cmd.env.iter().find(|(k, _)| k == "GPU_ARCHS").unwrap();
         assert_eq!(gpu_env.1, "gfx1100;gfx1101");
+        // LoadHIP.cmake ignores CMAKE_HIP_ARCHITECTURES without this env pin;
+        // without it the enumerator silently rewrites the arch list.
+        let rocm_arch_env = cmd
+            .env
+            .iter()
+            .find(|(k, _)| k == "PYTORCH_ROCM_ARCH")
+            .expect("PYTORCH_ROCM_ARCH must be pinned for LoadHIP.cmake");
+        assert_eq!(rocm_arch_env.1, "gfx1100;gfx1101");
     }
 
     #[test]
@@ -1357,6 +2067,7 @@ mod tests {
                 "--no-build-isolation",
                 "--no-deps",
                 "--no-index",
+                "--force-reinstall",
                 ".",
             ]
             .map(String::from)
@@ -1386,6 +2097,286 @@ mod tests {
             vec!["gfx1101".to_string()]
         );
         assert!(select_visible_gpu_archs(&archs, Some("bad,9"), None, None).is_empty());
+    }
+
+    #[test]
+    fn test_visibility_uuid_mask_selects_every_enumerated_arch() {
+        // A GPU-<uuid> mask names DEVICES, so the positional mapping is
+        // meaningless: the superset (every enumerated arch) is the intended
+        // answer, and it must stay that way while malformed tokens fail closed.
+        let archs = vec!["gfx1100".to_string(), "gfx1101".to_string()];
+        let uuid = "GPU-a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+        assert_eq!(
+            select_visible_gpu_archs(&archs, Some(uuid), None, None),
+            archs
+        );
+        // Mixed UUID + in-range ordinal: still a device mask, still a superset.
+        assert_eq!(
+            select_visible_gpu_archs(&archs, Some(&format!("{uuid},0")), Some("1"), Some("1")),
+            archs
+        );
+    }
+
+    #[test]
+    fn test_visibility_malformed_mask_fails_closed() {
+        // Not a UUID, not an index → operator error → empty. Widening to every
+        // arch here is what shipped a wrongly-arch'd build before.
+        let archs = vec!["gfx1100".to_string(), "gfx1101".to_string()];
+        for mask in ["bad", "bad,9", "0,bad", "GPU-", "gpu-a1b2c3", "gfx1100"] {
+            assert!(
+                select_visible_gpu_archs(&archs, Some(mask), None, None).is_empty(),
+                "mask {mask:?} must fail closed"
+            );
+        }
+        // A valid UUID does not bless a malformed neighbour.
+        assert!(select_visible_gpu_archs(
+            &archs,
+            Some("GPU-a1b2c3d4-e5f6-7890-abcd-ef1234567890,bad"),
+            None,
+            None
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn test_visibility_out_of_range_numeric_mask_selects_nothing() {
+        // Documented decision (see select_visible_gpu_archs): indices past the
+        // enumerated list are a lying mask, not an empty one — no widening.
+        let archs = vec!["gfx1100".to_string(), "gfx1101".to_string()];
+        assert!(select_visible_gpu_archs(&archs, Some("9"), None, None).is_empty());
+        assert!(select_visible_gpu_archs(&archs, Some("7,9"), None, None).is_empty());
+        // Partial in-range still narrows to what the mask actually named.
+        assert_eq!(
+            select_visible_gpu_archs(&archs, Some("1,9"), None, None),
+            vec!["gfx1101".to_string()]
+        );
+    }
+
+    /// T1: an unusable visibility mask must FAIL, not silently become gfx1100.
+    #[test]
+    fn test_install_archs_refuse_unusable_mask() {
+        let gpus = vec!["gfx1101".to_string(), "gfx1102".to_string()];
+
+        // DRM order cannot prove a physical ROCr token; fail closed.
+        let err =
+            resolve_install_gpu_archs(&gpus, &[], Some("0,bad"), None, None, None, None, None)
+                .expect_err("a malformed mask must not resolve to a guessed arch");
+        assert!(err.contains("canonical ROCr identity inventory"), "{err}");
+
+        // Out-of-range ordinal: same story.
+        assert!(
+            resolve_install_gpu_archs(&gpus, &[], Some("9"), None, None, None, None, None).is_err()
+        );
+
+        assert!(
+            resolve_install_gpu_archs(&gpus, &[], Some("1"), None, None, None, None, None).is_err()
+        );
+        assert!(
+            resolve_install_gpu_archs(&[], &[], Some("0,bad"), None, None, None, None, None)
+                .is_err()
+        );
+        assert_eq!(
+            resolve_install_gpu_archs(&[], &[], None, None, None, Some("gfx1201"), None, None),
+            Ok("gfx1201".to_string())
+        );
+    }
+
+    #[test]
+    fn canonical_inventory_resolves_apu_first_and_reordered_devices() {
+        let gpu = |slot: &str, arch: &str, ordinal: u32, uuid: &str, integrated: bool| {
+            crate::gpu::AmdGpu {
+                pci_slot: slot.into(),
+                pci_device_id: "0x744c".into(),
+                marketing_name: None,
+                gfx_arch: Some(arch.into()),
+                vram_bytes: None,
+                is_integrated: integrated,
+                uuid: Some(uuid.into()),
+                runtime_gpu_ordinal: Some(ordinal),
+            }
+        };
+        let inventory = vec![
+            gpu("03:00.0", "gfx1101", 2, "GPU-b", false),
+            gpu("00:08.1", "gfx1036", 0, "GPU-apu", true),
+            gpu("0b:00.0", "gfx1100", 1, "GPU-a", false),
+        ];
+        assert_eq!(
+            resolve_install_gpu_archs_from_inventory(&inventory, Some("1,2"), None, None, None),
+            Ok("gfx1100;gfx1101".into())
+        );
+        assert_eq!(
+            resolve_install_gpu_archs_from_inventory(&inventory, Some("GPU-a"), None, None, None),
+            Ok("gfx1100".into())
+        );
+        assert_eq!(
+            resolve_install_gpu_archs_with_visibility(
+                &inventory,
+                Some("1,2"),
+                Some("1"),
+                None,
+                None,
+                None,
+                None
+            ),
+            Ok("gfx1101".into())
+        );
+        assert!(resolve_install_gpu_archs_with_visibility(
+            &inventory,
+            Some("1,2"),
+            Some("0,GPU-b"),
+            None,
+            None,
+            None,
+            None
+        )
+        .is_err());
+        // HIP is ROCr's primary alias; CUDA is not a second relative filter.
+        assert_eq!(
+            resolve_install_gpu_archs_with_visibility(
+                &inventory, Some("1,2"), Some("1"), Some("1"), None, None, None
+            ),
+            Ok("gfx1101".into())
+        );
+        // CLR falls back to a selected CUDA mask when HIP is empty.
+        // An empty alias without a nonempty alternative never widens to all GPUs.
+        assert_eq!(resolve_install_gpu_archs_with_visibility(
+            &inventory, Some("1,2"), Some(""), Some("0"), None, None, None
+        ), Ok("gfx1100".into()));
+        assert!(resolve_install_gpu_archs_with_visibility(
+            &inventory, Some("1,2"), Some(""), None, None, None, None
+        ).is_err());
+        // CUDA also works when HIP is truly unset.
+        assert_eq!(
+            resolve_install_gpu_archs_with_visibility(
+                &inventory, Some("1,2"), None, Some("0"), None, None, None
+            ),
+            Ok("gfx1100".into())
+        );
+        assert!(
+            resolve_install_gpu_archs_from_inventory(&inventory, Some("9"), None, None, None)
+                .is_err()
+        );
+        assert!(
+            resolve_install_gpu_archs_from_inventory(&inventory, Some(""), None, None, None)
+                .is_err()
+        );
+        assert!(resolve_install_gpu_archs_from_inventory(
+            &inventory,
+            Some("GPU-unknown"),
+            None,
+            None,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn fallback_keeps_full_rocr_order_before_filtering_discrete_devices() {
+        let gpu = |slot: &str, arch: &str, ordinal: u32, uuid: &str, integrated: bool| {
+            crate::gpu::AmdGpu {
+                pci_slot: slot.into(),
+                pci_device_id: "0x744c".into(),
+                marketing_name: None,
+                gfx_arch: Some(arch.into()),
+                vram_bytes: None,
+                is_integrated: integrated,
+                uuid: Some(uuid.into()),
+                runtime_gpu_ordinal: Some(ordinal),
+            }
+        };
+        // Deliberately provide dGPU first: fallback must sort by physical ROCr
+        // ordinal and include the APU while interpreting relative aliases.
+        let inventory = vec![
+            gpu("03:00.0", "gfx1100", 1, "GPU-dgpu", false),
+            gpu("00:08.1", "gfx1036", 0, "GPU-apu", true),
+        ];
+        let (full, discrete) = fastvideo_rocr_fallback_masks_from_inventory(&inventory)
+            .expect("identities cover all physical devices");
+        assert_eq!(full, "GPU-apu,GPU-dgpu");
+        assert_eq!(discrete, "GPU-dgpu");
+        let mut no_apu_uuid = inventory.clone();
+        no_apu_uuid[1].uuid = None;
+        let (ordinal_full, subset) = fastvideo_rocr_fallback_masks_from_inventory(&no_apu_uuid).unwrap();
+        assert_eq!((ordinal_full.as_str(), subset.as_str()), ("0,1", "1"));
+        let mut missing_physical = inventory.clone();
+        missing_physical[0].runtime_gpu_ordinal = Some(2);
+        assert!(fastvideo_rocr_fallback_masks_from_inventory(&missing_physical).is_none());
+
+
+        let resolve = |hip: Option<&str>, cuda: Option<&str>| {
+            resolve_install_gpu_archs_with_visibility(
+                &inventory,
+                Some(&full),
+                hip,
+                cuda,
+                None,
+                None,
+                None,
+            )
+        };
+        // HIP-only and CUDA-only position 1 identify the dGPU, not compacted
+        // fallback position 1 (which would be out of range).
+        assert_eq!(resolve(Some("1"), None), Ok("gfx1100".into()));
+        assert_eq!(resolve(None, Some("1")), Ok("gfx1100".into()));
+        // HIP is primary when both aliases exist; CUDA must not narrow/widen it.
+        assert_eq!(resolve(Some("1"), Some("0")), Ok("gfx1100".into()));
+        // UUID selectors are device identities, not positional indices.
+        assert_eq!(resolve(Some("GPU-dgpu"), None), Ok("gfx1100".into()));
+        assert_eq!(resolve(None, Some("GPU-dgpu")), Ok("gfx1100".into()));
+        assert_eq!(
+            resolve(Some("GPU-dgpu"), Some("GPU-apu")),
+            Ok("gfx1100".into())
+        );
+        // Selecting only the APU is not widened back to all discrete devices.
+        assert!(resolve(Some("0"), Some("1")).is_err());
+        assert_eq!(resolve(Some(""), Some("1")), Ok("gfx1100".into()));
+        assert!(resolve(Some(""), None).is_err());
+
+        let command = fastvideo_verification_command_with_fallback_masks(
+            Some(&full), Some(&discrete),
+        );
+        assert!(command.contains("ROCR_VISIBLE_DEVICES', \"GPU-apu,GPU-dgpu\""));
+        assert!(command.contains("FASTVIDEO_VERIFIED_DGPU_ROCR_DEVICES'] = \"GPU-dgpu\""));
+
+        // Ordinal-only systems use the same full physical ordering, rather
+        // than accidentally compacting the dGPU to relative slot zero.
+        let ordinal_inventory = inventory
+            .iter()
+            .cloned()
+            .map(|mut gpu| {
+                gpu.uuid = None;
+                gpu
+            })
+            .collect::<Vec<_>>();
+        let (full_ordinals, discrete_ordinal) =
+            fastvideo_rocr_fallback_masks_from_inventory(&ordinal_inventory)
+                .expect("physical ordinals cover every device");
+        assert_eq!(full_ordinals, "0,1");
+        assert_eq!(discrete_ordinal, "1");
+        assert_eq!(
+            resolve_install_gpu_archs_with_visibility(
+                &ordinal_inventory,
+                Some(&full_ordinals),
+                None,
+                Some("1"),
+                None,
+                None,
+                None,
+            ),
+            Ok("gfx1100".into())
+        );
+        assert_eq!(
+            resolve_install_gpu_archs_with_visibility(
+                &ordinal_inventory,
+                Some(&full_ordinals),
+                Some("1"),
+                None,
+                None,
+                None,
+                None,
+            ),
+            Ok("gfx1100".into())
+        );
     }
 
     #[test]

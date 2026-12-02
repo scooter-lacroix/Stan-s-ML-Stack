@@ -181,6 +181,25 @@ fn extract_helper_payload(stdout: &str) -> Option<serde_json::Value> {
     None
 }
 
+fn benchmark_command(name: &str, python_bin: &str, helper: &Path) -> Command {
+    let managed_env = crate::gpu::source_gpu_environment_shell("\"$HOME/.mlstack_env\"");
+    let generation_scope = if name == "llama-cpp" {
+        crate::installers::components::llama_cpp::benchmark_device_scope_shell()
+    } else {
+        String::new()
+    };
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(format!("{managed_env}\n{generation_scope}\nexec \"$@\""))
+        .arg("_")
+        .arg(python_bin)
+        .arg(helper)
+        .arg(name)
+        .arg("--json");
+    command
+}
+
 fn run_python_benchmark(name: &str) -> BenchmarkResult {
     let start = Instant::now();
     let python_bin = resolve_benchmark_python();
@@ -197,20 +216,7 @@ fn run_python_benchmark(name: &str) -> BenchmarkResult {
         }
     };
 
-    // Source the canonical env so the benchmark inherits ROCR_VISIBLE_DEVICES
-    // (discrete GPUs only — the env is the single GPU source), GPU_ARCH, and
-    // MLSTACK_GPU_NAMES/VRAM. `bash -c '... exec "$@"'` runs python with the
-    // env active; "_" is $0, python_bin + args follow as "$@" ($1..).
-    let mut command = Command::new("bash");
-    command
-        .arg("-c")
-        .arg("source \"$HOME/.mlstack_env\" 2>/dev/null; exec \"$@\"")
-        .arg("_")
-        .arg(&python_bin)
-        .arg(&helper)
-        .arg(name)
-        .arg("--json");
-    let output = command.output();
+    let output = benchmark_command(name, &python_bin, &helper).output();
 
     let parse_payload_result = |parsed: serde_json::Value| BenchmarkResult {
         name: parsed
@@ -368,6 +374,7 @@ pub fn run_onnx_benchmark() -> BenchmarkResult {
 const PY_HELPER: &str = r#"
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -450,14 +457,8 @@ def _ensure_cached_hf_model_weights(model_name):
 
 
 def _find_llama_cpp_binary():
-    candidates = [
-        os.path.expanduser("~/.mlstack/components/llama-cpp/bin/llama-bench"),
-        shutil.which("llama-bench"),
-    ]
-    for candidate in candidates:
-        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    return ""
+    # The Rust wrapper resolves the generation and applies its scope together.
+    return os.environ.get("RUSTY_STACK_LLAMA_BENCH", "")
 
 
 def _find_gguf_model():
@@ -473,15 +474,26 @@ def _find_gguf_model():
 
 def _gpu_info_from_env():
     """GPU info from the canonical env (~/.mlstack_env) — the SINGLE source.
-    Carries ROCR_VISIBLE_DEVICES (discrete indices, iGPU filtered), GPU_ARCH,
-    MLSTACK_GPU_NAMES, MLSTACK_GPU_VRAM_GB, MLSTACK_GPU_CUS. No rocm-smi/rocminfo
-    here. Returns (indices, names, vram_gb_strings, cus_strings, arch)."""
+    Carries ROCR_VISIBLE_DEVICES (device tokens: ordinals or GPU-<uuid>, iGPU
+    filtered), GPU_ARCH, MLSTACK_GPU_NAMES, MLSTACK_GPU_VRAM_GB,
+    MLSTACK_GPU_CUS. No rocm-smi/rocminfo here. Returns (indices, names,
+    vram_gb_strings, cus_strings, arch) — `indices` are the mask tokens
+    VERBATIM (strings): UUID tokens are enumeration-immune and are re-exported
+    one-per-run by the per-device isolation loops below."""
     rocr = os.environ.get("ROCR_VISIBLE_DEVICES", "").strip()
     indices = []
-    for part in rocr.split(","):
+    parts = rocr.split(",")
+    if not rocr or any(not part.strip() for part in parts):
+        return [], [], [], [], ""
+    for part in parts:
         part = part.strip()
-        if part.isdigit():
-            indices.append(int(part))
+        # Ordinal tokens are physical ROCR identities; UUID tokens are exact
+        # device identities. Reject malformed members rather than silently
+        # dropping them and benchmarking a partial, potentially wrong mask.
+        if part.isdigit() or (part.startswith("GPU-") and len(part) > 4 and all(c in "0123456789abcdefABCDEF" for c in part[4:])):
+            indices.append(part)
+        else:
+            return [], [], [], [], ""
     if not indices:
         # Fail closed: do NOT invent device 0. On an APU+dGPU host where the env
         # was not sourced (or lacks a valid ROCR_VISIBLE_DEVICES), guessing 0 can
@@ -490,16 +502,49 @@ def _gpu_info_from_env():
         # results. Return empty so the benchmark's existing error path reports
         # "no GPUs in ROCR_VISIBLE_DEVICES" instead of running on a wrong device.
         return [], [], [], [], ""
+    def apply_relative_mask(tokens, raw):
+        if raw is None:
+            return tokens
+        if raw == "":
+            return []
+        items = [part.strip() for part in raw.split(",")]
+        if any(not item for item in items):
+            return []
+        uuid_mode = all(item.startswith("GPU-") and len(item) > 4 for item in items)
+        position_mode = all(item.isdigit() for item in items)
+        if not (uuid_mode or position_mode):
+            return []
+        selected = []
+        for item in items:
+            if uuid_mode:
+                if item not in tokens:
+                    return []
+                selected.append(item)
+            else:
+                position = int(item)
+                if position >= len(tokens):
+                    return []
+                selected.append(tokens[position])
+        return selected
+
+    # ROCm uses HIP_VISIBLE_DEVICES as its primary CUDA alias; do not apply
+    # the two spellings as sequential filters.
+    hip_mask = os.environ.get("HIP_VISIBLE_DEVICES")
+    cuda_mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    effective_mask = hip_mask if (hip_mask and hip_mask.strip()) or cuda_mask is None else cuda_mask
+    indices = apply_relative_mask(indices, effective_mask)
+    if not indices:
+        return [], [], [], [], ""
     names = [s.strip() for s in os.environ.get("MLSTACK_GPU_NAMES", "").split(",") if s.strip()]
     vram = [s.strip() for s in os.environ.get("MLSTACK_GPU_VRAM_GB", "").split(",") if s.strip()]
     cus = [s.strip() for s in os.environ.get("MLSTACK_GPU_CUS", "").split(",") if s.strip()]
     arch = os.environ.get("GPU_ARCH", "").strip()
-    while len(names) < len(indices):
-        names.append("GPU {}".format(indices[len(names)]))
-    while len(vram) < len(indices):
-        vram.append("0")
-    while len(cus) < len(indices):
-        cus.append("0")
+    # The env arrays have no per-device UUID/BDF key. Even equal lengths don't
+    # prove that a narrowed/reordered mask matches the inventory order, so never
+    # join them positionally or fabricate a card label from an ordinal.
+    names = ["" for _ in indices]
+    vram = ["0" for _ in indices]
+    cus = ["0" for _ in indices]
     return indices, names, vram, cus, arch
 
 
@@ -560,7 +605,7 @@ def _llama_cpp():
         # panel + HTML export show real devices, not "No GPU detected".
         "gpus": [
             {
-                "index": indices[i],
+                "identity": indices[i] if indices[i].startswith("GPU-") else "",
                 "gpu_model": gpu_names[i],
                 "vram_gb": float(gpu_vram[i]),
                 "compute_units": int(gpu_cus[i]) if gpu_cus[i].isdigit() else 0,
@@ -571,8 +616,14 @@ def _llama_cpp():
     }
     errors = []
     got_throughput = False
-    for gpu_idx in indices:
+    for gpu_pos, gpu_idx in enumerate(indices):
         env = os.environ.copy()
+        # Metric keys use the enumerate POSITION (0,1,…), NOT the token: the
+        # TUI/HTML metrics parser (widgets/benchmarks_page.rs) extracts the GPU
+        # number from the f"_gpu{N}" key suffix with parse::<usize>() — a
+        # GPU-<uuid> suffix would fail to parse and blank the whole panel.
+        # gpu_idx (the verbatim token) stays the DEVICE address: it is what
+        # ROCR_VISIBLE_DEVICES is re-exported to below.
         # ROCR_VISIBLE_DEVICES (the ROCr runtime filter) — NOT the nonexistent
         # ROCM_VISIBLE_DEVICES — isolates one discrete GPU per llama-bench run.
         env["ROCR_VISIBLE_DEVICES"] = str(gpu_idx)
@@ -592,11 +643,17 @@ def _llama_cpp():
                 capture_output=True,
                 text=True,
                 env=env,
+                timeout=900,
             )
+            if proc.returncode != 0:
+                errors.append("llama-bench for selected device {} exited {}: {}".format(
+                    gpu_idx, proc.returncode, (proc.stderr or "").strip()[-1000:]))
+                continue
             raw = (proc.stdout or "").strip()
             parsed = json.loads(raw) if raw else []
             if isinstance(parsed, dict):
                 parsed = [parsed]
+            child_metrics = 0
             for entry in parsed:
                 if not isinstance(entry, dict):
                     continue
@@ -609,10 +666,22 @@ def _llama_cpp():
                 prefix = "prefill" if n_prompt > 0 and n_gen == 0 else "decode" if n_prompt == 0 and n_gen > 0 else "other"
                 if prefix == "other" or avg_ts is None:
                     continue
+                try:
+                    avg_value = float(avg_ts)
+                    stddev_value = float(stddev_ts or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(avg_value) or avg_value <= 0 or not math.isfinite(stddev_value) or stddev_value < 0:
+                    continue
                 context = n_prompt if prefix == "prefill" else n_gen
-                metrics[f"{prefix}_{context}_tps_gpu{gpu_idx}"] = float(avg_ts)
-                metrics[f"{prefix}_{context}_stddev_tps_gpu{gpu_idx}"] = float(stddev_ts or 0.0)
+                metrics[f"{prefix}_{context}_tps_gpu{gpu_pos}"] = avg_value
+                metrics[f"{prefix}_{context}_stddev_tps_gpu{gpu_pos}"] = stddev_value
                 got_throughput = True
+                child_metrics += 1
+            if child_metrics == 0:
+                errors.append("llama-bench for selected device {} emitted no finite positive throughput metrics".format(gpu_idx))
+        except subprocess.TimeoutExpired:
+            errors.append("llama-bench for selected device {} timed out after 900 seconds".format(gpu_idx))
         except Exception as exc:
             errors.append(str(exc))
 
@@ -735,25 +804,51 @@ def _load_torch():
 
 
 def _parse_visible_gpu_indices():
-    for key in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
-        raw = os.environ.get(key, "").strip()
-        if not raw:
-            continue
+    """Physical ROCr identities after applying the effective visibility mask.
 
-        values = []
-        valid = True
-        for token in raw.split(","):
-            token = token.strip()
-            if not token:
-                continue
-            if not token.isdigit():
-                valid = False
-                break
-            values.append(int(token))
+    Without a physical ROCr base, HIP/CUDA positions are runtime slots, not
+    DRM card indices; keep them only as labels, never as host PCI identities.
+    """
+    def parse(raw):
+        if raw is None:
+            return None
+        if raw == "":
+            return []
+        values = [part.strip() for part in raw.split(",")]
+        if any(not value or not (value.isdigit() or (value.startswith("GPU-") and len(value) > 4)) for value in values):
+            return []
+        return values
 
-        if valid and values:
-            return values
-    return []
+    rocr = parse(os.environ.get("ROCR_VISIBLE_DEVICES"))
+    if rocr is None:
+        # A HIP/CUDA position alone cannot establish a DRM card identity.
+        hip = parse(os.environ.get("HIP_VISIBLE_DEVICES"))
+        if hip is not None:
+            return hip
+        return parse(os.environ.get("CUDA_VISIBLE_DEVICES")) or []
+    if not rocr:
+        return []
+    hip = os.environ.get("HIP_VISIBLE_DEVICES")
+    mask = hip if hip is not None else os.environ.get("CUDA_VISIBLE_DEVICES")
+    if mask is None:
+        return rocr
+    if mask == "":
+        return []
+    selected = []
+    for item in mask.split(","):
+        item = item.strip()
+        if not item:
+            return []
+        if item.isdigit():
+            index = int(item)
+            if index >= len(rocr):
+                return []
+            selected.append(rocr[index])
+        elif item.startswith("GPU-") and item in rocr:
+            selected.append(item)
+        else:
+            return []
+    return selected
 
 
 def _coerce_smi_value(entry, key):
@@ -764,6 +859,158 @@ def _coerce_smi_value(entry, key):
             return None
         return value
     return raw
+
+
+def _normalize_pci_address(value):
+    """Canonical BBBB:DD.F for a PCI slot, or "" when it is not one.
+
+    Accepts rocm-smi's "0000:0C:00.0" / card-order "0C:00.0" and torch's
+    "0000:0c:00.0" alike, so a host can be matched regardless of which side
+    supplies the domain prefix or the hex case.
+    """
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    if text.startswith("pci bus "):
+        text = text[len("pci bus "):].strip()
+    parts = text.split(":")
+    if len(parts) == 3:
+        domain, bus, rest = parts
+    elif len(parts) == 2:
+        domain, bus, rest = "0000", parts[0], parts[1]
+    else:
+        return ""
+    if not rest or "." not in rest:
+        return ""
+    if not (all(c in "0123456789abcdef" for c in domain) and all(c in "0123456789abcdef" for c in bus)):
+        return ""
+    device, function = rest.split(".", 1)
+    if (not device or not all(c in "0123456789abcdef" for c in device)
+            or not function or not all(c in "0123456789abcdef" for c in function)):
+        return ""
+    return f"{int(domain, 16):04x}:{bus}:{device}.{function}"
+
+
+def _normalize_uuid(value):
+    """Bare lowercase hex UUID body (GPU- prefix stripped), or ""."""
+    text = str(value or "").strip().lower()
+    if text.startswith("gpu-"):
+        text = text[4:]
+    if text.startswith("0x"):
+        text = text[2:]
+    if not (1 <= len(text) <= 16 and all(c in "0123456789abcdef" for c in text)):
+        return ""
+    return text.zfill(16)
+
+
+def _smi_device_identities(entry):
+    """(pci, uuid) identities a rocm-smi device entry claims, either may be ""."""
+    pci = ""
+    for key in ("PCI Bus", "Device ID (to PCIe slot)", "Device ID"):
+        if entry.get(key) is not None:
+            pci = _normalize_pci_address(_coerce_smi_value(entry, key))
+            if pci:
+                break
+    uuid = ""
+    explicit = _coerce_smi_value(entry, "Unique ID")
+    if explicit is None:
+        explicit = _coerce_smi_value(entry, "UUID")
+    if explicit is not None:
+        uuid = _normalize_uuid(explicit)
+    if not uuid:
+        # Older rocm-smi emits the UUID as the entry's only key.
+        for key in entry.keys():
+            if _normalize_uuid(key):
+                uuid = _normalize_uuid(key)
+                break
+    return pci, uuid
+
+
+def _enumerate_smi_devices(reading=None):
+    """Host-side rocm-smi map: {"<device key>": (identities, entry)}.
+
+    `reading=None` asks for EVERY device (the enumeration probe used for
+    identity matching); an integer asks for one device's metrics, which is what
+    the production path samples once per torch row.
+    """
+    if reading is None:
+        args = ["rocm-smi", "--showproductname", "--showuniqueid", "--showbus", "--json"]
+    else:
+        args = [
+            "rocm-smi",
+            "--showproductname",
+            "--showtemp",
+            "--showpower",
+            "--showuse",
+            "--showclocks",
+            "--json",
+            "-d",
+            str(reading),
+        ]
+    try:
+        smi = subprocess.run(args, check=False, capture_output=True, text=True)
+    except Exception:
+        return {}
+    if smi.returncode != 0 or not (smi.stdout or "").strip().startswith("{"):
+        return {}
+    try:
+        data = json.loads(smi.stdout)
+    except Exception:
+        return {}
+    return {key: (_smi_device_identities(entry), entry) for key, entry in data.items() if isinstance(entry, dict)}
+
+
+def _torch_device_identities(torch, props, visible_token):
+    """(pci, uuid) from the torch device's own properties or physical UUID.
+
+    A HIP/ROCr ordinal is not a DRM card index. Never use it to construct a
+    /sys/class/drm/cardN path; absent a verified PCI/UUID identity, leave SMI
+    telemetry unmatched instead of borrowing another card's values.
+    """
+    pci = ""
+    uuid = ""
+    logical = getattr(props, "pci_bus_id", None)
+    if isinstance(logical, str):
+        pci = _normalize_pci_address(logical)
+        if pci:
+            try:
+                with open(f"/sys/bus/pci/devices/{pci}/unique_id", "r", encoding="utf-8") as handle:
+                    uuid = _normalize_uuid(handle.read())
+            except Exception:
+                uuid = ""
+    if not uuid:
+        uuid = _normalize_uuid(getattr(props, "uuid", ""))
+    if not uuid and str(visible_token).startswith("GPU-"):
+        uuid = _normalize_uuid(visible_token)
+    return pci, uuid
+
+
+def _smi_device_index(entry_key, fallback):
+    """rocm-smi's numeric device index for a JSON entry key ("card1" -> 1)."""
+    digits = "".join(c for c in str(entry_key) if c.isdigit())
+    if not digits:
+        return fallback
+    return int(digits)
+
+
+def _match_smi_device(smi_devices, torch_pci, torch_uuid):
+    """rocm-smi entry for this torch device, matched by identity ONLY.
+
+    Index pairing is unsafe: rocm-smi enumerates host devices independently of
+    ROCR_VISIBLE_DEVICES, so on an iGPU-at-SMI-0 host `cuda:0` (the dGPU) was
+    handed the iGPU's name/thermals (overwriting the row) — or the iGPU's
+    "integrated" hint DROPPED the row entirely. A device with no verified match
+    gets no SMI reading at all rather than another card's data.
+    """
+    if not smi_devices or not (torch_pci or torch_uuid):
+        return None
+    for identities, entry in smi_devices.values():
+        smi_pci, smi_uuid = identities
+        if torch_uuid and smi_uuid and torch_uuid == smi_uuid:
+            return entry
+        if torch_pci and smi_pci and torch_pci == smi_pci:
+            return entry
+    return None
 
 
 def _discrete_hint_from_name(name):
@@ -810,6 +1057,9 @@ def _gpu_info():
 
     visible_indices = _parse_visible_gpu_indices()
     smi_available = shutil.which("rocm-smi") is not None
+    # Enumerate the HOST devices once, with identities. rocm-smi numbers cards
+    # independently of ROCR_VISIBLE_DEVICES, so its "-d N" is NOT torch's cuda:N.
+    smi_devices = _enumerate_smi_devices() if smi_available else {}
     devices = []
     for idx in range(torch.cuda.device_count()):
         global_idx = visible_indices[idx] if idx < len(visible_indices) else idx
@@ -829,26 +1079,20 @@ def _gpu_info():
         smi_discrete_hint = None
         if smi_available:
             try:
-                smi = subprocess.run(
-                    [
-                        "rocm-smi",
-                        "--showproductname",
-                        "--showtemp",
-                        "--showpower",
-                        "--showuse",
-                        "--showclocks",
-                        "--json",
-                        "-d",
-                        str(global_idx),
-                    ],
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                )
-                if smi.returncode == 0 and smi.stdout.strip().startswith("{"):
-                    data = json.loads(smi.stdout)
-                    first_key = next(iter(data.keys()))
-                    entry = data.get(first_key, {})
+                # Match the torch device to its rocm-smi entry by PCI address or
+                # UUID — never by index. With no verified match the row keeps the
+                # torch readings and gets NO SMI data (no foreign name/thermals).
+                torch_pci, torch_uuid = _torch_device_identities(torch, props, global_idx)
+                entry = _match_smi_device(smi_devices, torch_pci, torch_uuid)
+                if entry is not None:
+                    # The MATCHED device's index, never the torch row index: one
+                    # more call fetches its live thermals/clocks.
+                    entry_key = next(
+                        (k for k, (_, e) in smi_devices.items() if e is entry), None
+                    )
+                    reading = _enumerate_smi_devices(_smi_device_index(entry_key, idx)).get(entry_key)
+                    if reading is not None:
+                        entry = reading[1]
 
                     smi_name = (
                         _coerce_smi_value(entry, "Card Series")
@@ -1392,7 +1636,12 @@ def _vllm():
         seen = set()
         for token in visible.split(","):
             item = token.strip()
-            if not item.isdigit() or item in seen:
+            # Ordinal or GPU-<uuid> tokens both address one device. With both
+            # accepted, any real mask (ordinal or UUID) yields candidates; the
+            # ["0"] default below now only fires when NO visibility var is set
+            # at all (historical behavior for mask-less hosts).
+            is_token = item.isdigit() or (item.startswith("GPU-") and len(item) > 4)
+            if not is_token or item in seen:
                 continue
             seen.add(item)
             candidates.append(item)
@@ -2243,6 +2492,12 @@ def _onnx():
         return model.SerializeToString()
 
     import tempfile
+    import os
+    # MIGraphX compile-hang levers (repeat_while_changes non-convergence,
+    # MIGraphX 2.15.0 / ROCm 7.2.4): exhaustive tune off reduces compiler work;
+    # fp16 off keeps FP32 numerics. See docs/superpowers/plans/2026-08-09-*
+    os.environ.setdefault("ORT_MIGRAPHX_EXHAUSTIVE_TUNE", "0")
+    os.environ.setdefault("ORT_MIGRAPHX_FP16_ENABLE", "0")
     sess_opts = ort.SessionOptions()
     sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     sess_opts.log_severity_level = 3
@@ -2589,6 +2844,140 @@ mod tests {
     }
 
     #[test]
+    fn llama_cpp_partial_child_failure_cannot_report_success() {
+        let helper = PY_HELPER;
+        let start = helper.find("def _llama_cpp():").expect("llama helper");
+        let tail = &helper[start..];
+        let end = tail.find("\ndef _resolve_vllm_model_candidates():").expect("next helper");
+        let function = &tail[..end];
+        let dir = env::temp_dir().join(format!("llama-partial-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let bench = dir.join("bin/llama-bench");
+        fs::write(&bench, r##"#!/bin/sh
+if [ "$ROCR_VISIBLE_DEVICES" = "GPU-a" ]; then
+  printf '[{"n_prompt":512,"n_gen":0,"avg_ts":1.25,"stddev_ts":0.1}]'
+  exit 0
+fi
+echo 'simulated child failure' >&2
+exit 7
+"##).unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bench, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let script = format!(r#"
+import json, math, os, subprocess, time
+def _find_llama_cpp_binary(): return {bench:?}
+def _find_gguf_model(): return "fixture.gguf"
+def _gpu_info_from_env(): return ["GPU-a", "GPU-b"], ["", ""], ["0", "0"], ["0", "0"], "gfx1100"
+{function}
+ok, result, errors = _llama_cpp()
+print("OUTCOME=" + json.dumps(result))
+"#, bench=bench.to_string_lossy(), function=function);
+        let script_path = dir.join("stub.py");
+        fs::write(&script_path, script).unwrap();
+        let output = std::process::Command::new("python3")
+            .arg(&script_path)
+            .env("ROCR_VISIBLE_DEVICES", "GPU-a,GPU-b")
+            .output().expect("run llama benchmark fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "fixture failed: {} {}", stdout, String::from_utf8_lossy(&output.stderr));
+        let line = stdout.lines().find(|line| line.starts_with("OUTCOME=")).expect("result line");
+        let result: serde_json::Value = serde_json::from_str(line.trim_start_matches("OUTCOME=")).unwrap();
+        assert_eq!(result["success"], false, "partial failure must not pass: {result}");
+        assert!(result["errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("exited 7")));
+        assert_eq!(result["metrics"]["prefill_512_tps_gpu0"], 1.25);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_llama_benchmark_uses_generation_scope_and_caller_mask_precedence() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let root = home.join(".mlstack/components/llama-cpp");
+        let generation = root.join("generations/fixture");
+        fs::create_dir_all(generation.join("bin")).unwrap();
+        symlink(&generation, root.join("active")).unwrap();
+        fs::write(root.join(".mlstack-require-verified-gpu-scope"), "").unwrap();
+        let scope = generation.join(".mlstack-verified-rocr-visible-devices");
+        fs::write(&scope, "GPU-abc,GPU-def\n").unwrap();
+        fs::write(home.join(".mlstack_env"),
+            "export ROCR_VISIBLE_DEVICES=GPU-aaa\nexport HIP_VISIBLE_DEVICES=9\n").unwrap();
+        fs::create_dir_all(home.join(".mlstack/models")).unwrap();
+        fs::write(home.join(".mlstack/models/test.gguf"), "").unwrap();
+        let bench = generation.join("bin/llama-bench");
+        fs::write(&bench, r#"#!/bin/sh
+echo "$ROCR_VISIBLE_DEVICES" >> "$CAPTURE"
+printf '[{"n_prompt":512,"n_gen":0,"avg_ts":1.25,"stddev_ts":0.1}]'
+"#).unwrap();
+        fs::set_permissions(&bench, fs::Permissions::from_mode(0o755)).unwrap();
+        let helper = home.join("helper.py");
+        fs::write(&helper, PY_HELPER.trim_start().replace("__INTEGRATED_TOKENS__", &integrated_tokens_py())).unwrap();
+        let capture = home.join("capture");
+        let run = |rocr, hip| {
+            fs::write(&capture, "").unwrap();
+            let mut command = benchmark_command("llama-cpp", "python3", &helper);
+            command.env_clear().env("HOME", home).env("PATH", "/usr/bin:/bin").env("CAPTURE", &capture);
+            if let Some(rocr) = rocr { command.env("ROCR_VISIBLE_DEVICES", rocr); }
+            if let Some(hip) = hip { command.env("HIP_VISIBLE_DEVICES", hip); }
+            command.output().unwrap()
+        };
+        let defaults = run(None, None);
+        assert!(defaults.status.success(), "{defaults:?}");
+        let executed = fs::read_to_string(&capture).unwrap();
+        assert!(executed.lines().any(|line| line == "GPU-abc"), "{executed}");
+        assert!(executed.lines().any(|line| line == "GPU-def"), "{executed}");
+        let conflict = run(Some("GPU-aaa"), None);
+        assert_eq!(conflict.status.code(), Some(125), "{conflict:?}");
+        assert!(fs::read_to_string(&capture).unwrap().is_empty());
+        let relative = run(None, Some("1"));
+        assert!(relative.status.success(), "{relative:?}");
+        let executed = fs::read_to_string(&capture).unwrap();
+        assert!(!executed.is_empty() && executed.lines().all(|line| line == "GPU-def"), "{executed}");
+        let case_only = run(Some("GPU-ABC,GPU-DEF"), Some("1"));
+        assert!(case_only.status.success(), "{case_only:?}");
+        let executed = fs::read_to_string(&capture).unwrap();
+        assert!(!executed.is_empty() && executed.lines().all(|line| line == "GPU-def"), "{executed}");
+        fs::write(home.join(".mlstack_env"),
+            "export ROCR_VISIBLE_DEVICES=GPU-ABC,GPU-DEF\nexport HIP_VISIBLE_DEVICES=1\n").unwrap();
+        let case_only_managed = run(None, None);
+        assert!(case_only_managed.status.success(), "{case_only_managed:?}");
+        let executed = fs::read_to_string(&capture).unwrap();
+        assert!(!executed.is_empty() && executed.lines().all(|line| line == "GPU-def"), "{executed}");
+        fs::remove_file(&scope).unwrap();
+        let without_scope = run(None, None);
+        assert_eq!(without_scope.status.code(), Some(125), "{without_scope:?}");
+        assert!(fs::read_to_string(&capture).unwrap().is_empty());
+    }
+
+    #[test]
+    fn benchmark_mask_resolution_preserves_relative_narrowing_and_rejects_bad_masks() {
+        let helper = PY_HELPER;
+        let start = helper.find("def _gpu_info_from_env():").expect("GPU info helper");
+        let tail = &helper[start..];
+        let end = tail.find("\ndef _llama_cpp():").expect("next helper");
+        let script = format!("import json, os\n{}\nprint(json.dumps(_gpu_info_from_env()[0]))\n", &tail[..end]);
+        let run = |hip: &str| {
+            std::process::Command::new("python3").arg("-c").arg(&script)
+                .env("ROCR_VISIBLE_DEVICES", "GPU-a,GPU-b")
+                .env("HIP_VISIBLE_DEVICES", hip)
+                .env_remove("CUDA_VISIBLE_DEVICES").output().expect("run mask fixture")
+        };
+        let narrow = run("1");
+        assert!(narrow.status.success());
+        assert!(String::from_utf8_lossy(&narrow.stdout).contains("[\"GPU-b\"]"));
+        let empty = run("");
+        assert!(empty.status.success());
+        assert_eq!(String::from_utf8_lossy(&empty.stdout).trim(), "[]");
+        let invalid = run("1,bad");
+        assert!(invalid.status.success());
+        assert_eq!(String::from_utf8_lossy(&invalid.stdout).trim(), "[]");
+    }
+
+    #[test]
     fn vllm_helper_uses_file_payload_without_env_overrides() {
         assert!(PY_HELPER.contains(r#"if __name__ == "__main__":"#));
         assert!(PY_HELPER.contains("NamedTemporaryFile"));
@@ -2620,6 +3009,205 @@ mod tests {
         assert!(PY_HELPER.contains("def _ensure_cached_hf_model_weights"));
         assert!(PY_HELPER.contains("hf_hub_download"));
         assert!(PY_HELPER.contains(r#"filename="model.safetensors""#));
+    }
+
+    /// Execute the SHIPPED helper module against a fake torch and a fake
+    /// rocm-smi that enumerate devices in DIFFERENT orders — the R39 host shape
+    /// (iGPU at rocm-smi 0, only the dGPU visible to torch as cuda:0).
+    /// `realpath_card` is where the torch device's sysfs node resolves to; pass
+    /// an address no rocm-smi entry claims to exercise "no verified match".
+    ///
+    /// The helper is written out and IMPORTED (not exec'd as a snippet) so its
+    /// module globals are patched in place — patching a copied scope still left
+    /// its own helpers talking to the real host.
+    fn gpu_info_rows_with_stubs(realpath_card: &str) -> serde_json::Value {
+        let helper = PY_HELPER
+            .trim_start()
+            .replace("__INTEGRATED_TOKENS__", &integrated_tokens_py());
+        let script = format!(
+            r#"
+import json
+import sys
+
+import rusty_bench
+
+class _FakeProps:
+    def __init__(self, name, arch):
+        self.name = name
+        self.gcnArchName = arch
+        self.total_memory = 16 * 10 ** 9
+        self.multi_processor_count = 96
+        self.max_frequency = 2 * 10 ** 9
+        self.pci_bus_id = {torch_pci:?}
+
+class _FakeDevice:
+    def __init__(self, index):
+        self.index = index
+
+class _FakeCuda:
+    @staticmethod
+    def is_available():
+        return True
+
+    @staticmethod
+    def device_count():
+        return 1
+
+    @staticmethod
+    def get_device_properties(device):
+        return _FakeProps("AMD Radeon RX 7900 XTX", "gfx1100")
+
+class _FakeTorch:
+    cuda = _FakeCuda()
+
+    @staticmethod
+    def device(spec):
+        return _FakeDevice(int(str(spec).split(":")[-1]))
+
+# rocm-smi numbers HOST devices: -d 0 is the iGPU that ROCR filters out,
+# -d 1 is the dGPU torch sees as cuda:0.
+SMI_BY_INDEX = {{
+    "0": {{"card0": {{"Card series": "Radeon 780M Graphics",
+                     "PCI Bus": "0000:0B:00.0",
+                     "Temperature (Sensor die)": {{"value": "99.0"}}}}}},
+    "1": {{"card1": {{"Card series": "AMD Radeon RX 7900 XTX",
+                     "PCI Bus": "0000:0C:00.0",
+                     "Temperature (Sensor die)": {{"value": "45.0"}}}}}},
+}}
+ALL_SMI = {{"card0": SMI_BY_INDEX["0"]["card0"], "card1": SMI_BY_INDEX["1"]["card1"]}}
+
+class _FakeResult:
+    returncode = 0
+    stderr = ""
+
+    def __init__(self, payload):
+        self.stdout = json.dumps(payload)
+
+class _FakeSubprocess:
+    last_args = []
+    saw_showbus = False
+    @staticmethod
+    def run(args, **kwargs):
+        _FakeSubprocess.last_args = list(args)
+        _FakeSubprocess.saw_showbus = _FakeSubprocess.saw_showbus or "--showbus" in args
+        if "-d" in args:
+            return _FakeResult(SMI_BY_INDEX[args[args.index("-d") + 1]])
+        return _FakeResult(ALL_SMI)
+
+class _FakeShutil:
+    @staticmethod
+    def which(name):
+        return "/usr/bin/" + name
+
+def _fake_realpath(path):
+    return {realpath_card} if "card0" in path else path
+
+def _fake_getenv(name, default=None):
+    return "0" if name == "ROCR_VISIBLE_DEVICES" else default
+
+# No sysfs on the test host: identity comes from torch's PCI properties, not
+# interpreting a runtime ordinal as a DRM card index.
+rusty_bench.subprocess = _FakeSubprocess
+rusty_bench.shutil = _FakeShutil
+rusty_bench._load_torch = lambda: _FakeTorch()
+rusty_bench._probe_gpu_runtime = lambda: (True, "", {{}})
+rusty_bench.os = type("_O", (), {{
+    "environ": {{"ROCR_VISIBLE_DEVICES": "1", "HIP_VISIBLE_DEVICES": "0", "CUDA_VISIBLE_DEVICES": "1"}},
+    "getenv": staticmethod(_fake_getenv),
+    "path": type("_P", (), {{
+        "realpath": staticmethod(_fake_realpath),
+        "isfile": staticmethod(lambda p: False),
+        "isdir": staticmethod(lambda p: False),
+        "join": staticmethod(__import__("os").path.join),
+        "dirname": staticmethod(__import__("os").path.dirname),
+        "exists": staticmethod(lambda p: False),
+        "expanduser": staticmethod(__import__("os").path.expanduser),
+    }}),
+}})
+
+visible = rusty_bench._parse_visible_gpu_indices()
+ok, metrics, errors = rusty_bench._gpu_info()
+print(json.dumps([visible, metrics.get("gpus", []),
+                  rusty_bench._normalize_uuid("0x1234abcd"),
+                  rusty_bench._normalize_pci_address("0001:0C:00.0"),
+                  _FakeSubprocess.saw_showbus]))
+"#,
+            realpath_card = format!("{:?}", realpath_card),
+            torch_pci = if realpath_card.contains("0e:00.0") { "0000:0e:00.0" } else { "0000:0C:00.0" },
+        );
+        // The helper only needs SOME working interpreter: prefer the resolved
+        // managed python, but fall back to PATH when that path does not exist
+        // (an unconfigured env must not fail a pure stub test).
+        let resolved = resolve_benchmark_python();
+        let python = if Path::new(&resolved).is_file() {
+            resolved
+        } else {
+            "python3".to_string()
+        };
+        // Unique per call: the tests run in parallel, and a shared dir meant one
+        // test deleted the other's cwd out from under its interpreter.
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("rusty-bench-gpu-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("helper dir");
+        fs::write(dir.join("rusty_bench.py"), helper.trim()).expect("write helper module");
+        let output = Command::new(&python)
+            .args(["-c", &script])
+            .current_dir(&dir)
+            .output()
+            .expect("run stubbed helper");
+        let _ = fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let line = stdout
+            .lines()
+            .rev()
+            .find(|l| l.trim_start().starts_with('['))
+            .unwrap_or_else(|| panic!("no rows; stderr={stderr}"));
+        serde_json::from_str(line).expect("rows json")
+    }
+
+    #[test]
+    fn gpu_info_matches_smi_by_identity_not_by_index() {
+        // R39: index pairing handed cuda:0 (the dGPU at PCI 0000:0c:00.0) the
+        // iGPU's rocm-smi entry at -d 0 — replacing the name with "Radeon 780M
+        // Graphics" and DROPPING the row as integrated. Identity matching must
+        // attach the dGPU's OWN entry (rocm-smi's second device) and keep the row.
+        let result = gpu_info_rows_with_stubs("/sys/devices/pci0000:00/0000:0c:00.0/drm/card0");
+        assert_eq!(result[0], serde_json::json!(["1"]), "HIP position must resolve against ROCr base; CUDA is only an alias");
+        assert_eq!(result[2], "000000001234abcd");
+        assert_eq!(result[3], "0001:0c:00.0");
+        assert_eq!(result[4], true, "host inventory must request `rocm-smi --showbus`");
+        let rows = result[1].as_array().expect("rows array");
+        assert_eq!(rows.len(), 1, "the dGPU row must survive: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(
+            row["gpu_model"], "AMD Radeon RX 7900 XTX",
+            "must not inherit the iGPU's rocm-smi name"
+        );
+        assert_eq!(
+            row["temperature_c"], 45.0,
+            "thermals must come from the matched device, not from -d <torch idx>"
+        );
+    }
+
+    #[test]
+    fn gpu_info_keeps_torch_row_when_no_smi_device_matches() {
+        // No verified match => NO SMI data at all. The row must survive on its
+        // torch readings rather than be dropped (the iGPU hint used to delete it)
+        // or borrow another card's readings.
+        let result = gpu_info_rows_with_stubs("/sys/devices/pci0000:00/0000:0e:00.0/drm/card0");
+        let rows = result[1].as_array().expect("rows array");
+        assert_eq!(rows.len(), 1, "row must survive without SMI data: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(row["gpu_model"], "AMD Radeon RX 7900 XTX");
+        assert!(
+            row.get("temperature_c").is_none(),
+            "no foreign thermals: {row:?}"
+        );
+        assert!(row.get("power_watts").is_none());
+        assert!(row.get("sclk_mhz").is_none());
     }
 
     #[test]

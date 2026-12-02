@@ -1,0 +1,20 @@
+# Serialize the lib test runner.
+#
+# ~36 tests exercise process-global state (HOME / PATH / MLSTACK_* env vars,
+# the process cwd, /tmp fixture dirs) and only some of them take the shared
+# `test_support::lock_env()` guard, so the default multi-threaded runner races:
+# two env-mutating tests interleave and one sees the other's HOME/PATH. The
+# symptom is a suite that fails ~50% of the time on a *different* test each run
+# (measured: 3 of 6 consecutive runs failed on `a6d79aa`, with
+# `benchmarks::resolve_benchmark_python`, `freetoken::test_launcher_quotes_*`,
+# `env_setup::test_create_env_file_*` and `benchmark_common::*` rotating
+# through the failure slot). A green run therefore proved nothing.
+#
+# Serial execution makes the result deterministic. RUST_TEST_THREADS=1 only
+# affects the test binary; `cargo build`/`cargo run` are untouched.
+#
+# Proper fix is to give every env-mutating test its own lock (or remove the
+# process-global mutation entirely) and then delete this file — tracked
+# separately, since that is ~90 call sites rather than one line.
+[env]
+RUST_TEST_THREADS = "1"

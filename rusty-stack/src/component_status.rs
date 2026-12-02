@@ -17,6 +17,18 @@ pub struct VerificationCommand {
 
 pub fn python_interpreters() -> Vec<String> {
     let mut candidates = Vec::new();
+    // A named environment is an explicit scope, not merely a preferred
+    // interpreter. Falling back to system/other-user interpreters made status
+    // checks claim that packages were installed in an empty selected env.
+    // FreeToken owns a separate runtime and is probed by its receipt-aware
+    // component check below; ROCm is host-scoped and does not use this list.
+    if let Ok(name) = env::var("MLSTACK_ENV_NAME") {
+        if !name.trim().is_empty() {
+            return crate::platform::environment::validated_named_env_name(&name)
+                .map(selected_env_python_candidates)
+                .unwrap_or_default();
+        }
+    }
     if let Ok(value) = env::var("MLSTACK_PYTHON_BIN") {
         push_python_candidate(&mut candidates, value);
     }
@@ -34,6 +46,7 @@ pub fn python_interpreters() -> Vec<String> {
         "PYTORCH_VENV_PYTHON",
         "DEEPSPEED_VENV_PYTHON",
         "VLLM_VENV_PYTHON",
+        "FREETOKEN_VENV_PYTHON",
     ] {
         if let Ok(value) = env::var(key) {
             push_python_candidate(&mut candidates, value);
@@ -92,6 +105,20 @@ pub fn python_interpreters() -> Vec<String> {
     dedupe_python_candidates_in_order(candidates)
 }
 
+fn selected_env_python_candidates(name: &str) -> Vec<String> {
+    let Some((_, python)) = crate::platform::environment::managed_named_env_python(name) else {
+        return Vec::new();
+    };
+    python_candidate_if_file(&python)
+}
+
+fn python_candidate_if_file(selected: &Path) -> Vec<String> {
+    selected
+        .is_file()
+        .then(|| vec![selected.to_string_lossy().into_owned()])
+        .unwrap_or_default()
+}
+
 fn dedupe_python_candidates_in_order(candidates: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut ordered = Vec::new();
@@ -113,6 +140,7 @@ fn push_component_venv_candidates(candidates: &mut Vec<String>, root: &Path) {
         "vllm_venv/bin/python",
         ".mlstack/venvs/aiter/bin/python",
         ".mlstack/venvs/vllm/bin/python",
+        ".mlstack/venvs/freetoken/bin/python",
         "pytorch_rocm_venv/bin/python",
     ] {
         let candidate = root.join(rel);
@@ -141,32 +169,19 @@ pub fn is_component_installed(component: &Component, python_candidates: &[String
 }
 
 pub fn is_component_installed_by_id(component_id: &str, python_candidates: &[String]) -> bool {
+    // Do not trust a broad discovery list in selected-environment mode. Honor
+    // only that component's explicit dedicated runtime override (when one is
+    // defined), otherwise probe the selected environment's Python alone.
+    let scoped_candidates = selected_candidates_for_current_env(component_id);
+    let python_candidates = scoped_candidates.as_deref().unwrap_or(python_candidates);
     let home = resolve_component_user_home();
     let has_benchmark_logs = has_benchmark_log_dirs();
     match component_id {
         // ROCm requires BOTH version file AND functional rocminfo (not just binary existence)
-        // This prevents false positives from partial downloads
-        "rocm" => {
-            // Check for version file in multiple locations
-            let version_exists = path_exists("/opt/rocm/.info/version")
-                || path_exists("/opt/rocm/version")
-                || path_exists("/usr/lib/rocm/.info/version");
-
-            // Check if rocminfo actually works (not just exists)
-            let rocminfo_path = crate::installers::common::utils::resolve_rocminfo_path();
-            let rocminfo_functional = if let Ok(output) = std::process::Command::new(&rocminfo_path)
-                .arg("--version")
-                .output()
-            {
-                output.status.success()
-            } else {
-                false
-            };
-
-            // Require both: version file AND functional rocminfo
-            // This ensures we don't report partial installs as complete
-            version_exists && rocminfo_functional
-        }
+        // for native installs. Prefer the selected, channel-matched TheRock
+        // wheel SDK when present; it is a user-space SDK and has no /opt
+        // snapshot or system rocminfo requirement.
+        "rocm" => crate::installer::active_rocm_installed_for(&home),
         "pytorch" => python_any(python_candidates, &["torch"]),
         "triton" => python_any(python_candidates, &["triton"]),
         "mpi4py" => python_any(python_candidates, &["mpi4py"]),
@@ -198,13 +213,13 @@ pub fn is_component_installed_by_id(component_id: &str, python_candidates: &[Str
             path_exists(home_path(&home, &["megatron", "Megatron-LM"]))
                 || python_any(python_candidates, &["megatron"])
         }
-        "vllm" => {
-            python_candidates
-                .iter()
-                .any(|python| python_exec(python, vllm_runtime_check_snippet()))
-                || path_exists(home_path(&home, &["vllm_build"]))
-                || path_exists(home_path(&home, &["vllm_py313"]))
-        }
+        // Dedicated venv with a sanitized-env import probe (see
+        // freetoken_installed): the RCCL sitecustomize re-exec breaks venv
+        // resolution under the shared stack env.
+        "freetoken" => freetoken_installed(),
+        // Inventory remains a cheap package-origin check. The explicit Verify
+        // action separately imports the native extensions with a timeout.
+        "vllm" => python_any(python_candidates, &["vllm"]),
         "aiter" => python_any(python_candidates, &["aiter"]),
         "vllm-studio" => {
             command_exists("vllm-studio") || path_exists(home_path(&home, &["vllm-studio"]))
@@ -212,8 +227,15 @@ pub fn is_component_installed_by_id(component_id: &str, python_candidates: &[Str
         "onnx" => {
             python_candidates
                 .iter()
-                .any(|python| python_exec(python, onnxruntime_present_snippet()))
-                || path_exists(home_path(&home, &["onnxruntime_build"]))
+                .any(|python| {
+                    python_exec_component_bounded(
+                        python,
+                        onnxruntime_present_snippet(),
+                        std::time::Duration::from_secs(15),
+                        "detect onnxruntime package origin",
+                        "onnx",
+                    )
+                })
         }
         "bitsandbytes" => {
             python_any(python_candidates, &["bitsandbytes"])
@@ -258,12 +280,30 @@ pub fn is_component_installed_by_id(component_id: &str, python_candidates: &[Str
         }
         "pytorch-profiler" => python_any(python_candidates, &["torch"]),
         "wandb" => python_any(python_candidates, &["wandb"]),
-        "fastvideo" => python_candidates.iter().any(|python| {
-            python_exec(
-                python,
-                crate::installers::components::fastvideo::fastvideo_verification_snippet(),
-            )
-        }),
+        // [DETECTION] Unchanged rigorous kernel-smoke contract (per-GPU torch
+        // HIP init + int8_quant execution; enforced by its unit test), now
+        // BOUNDED so GPU contention cannot hang startup. Identical bytes run
+        // as the Verify action at component_verification_commands()/fastvideo.
+        // Unchanged rigorous kernel-smoke gate; the snippet itself now
+        // short-circuits (exit 1, zero subprocesses) when either distribution
+        // is absent, so uninstalled machines cost milliseconds while installed
+        // verdicts still demand the full smoke, with a budget per GPU.
+        "fastvideo" => {
+            let (command, count) =
+                crate::installers::components::fastvideo::fastvideo_verification_probe();
+            // Each Python kernel probe has a 30-second cap. Reserve that
+            // budget for each device plus startup, not for the whole loop.
+            let timeout = std::time::Duration::from_secs(15 + 30 * count.min(32) as u64);
+            python_candidates.iter().any(|python| {
+                python_exec_component_bounded(
+                    python,
+                    &command,
+                    timeout,
+                    "detect fastvideo kernel smoke",
+                    "fastvideo",
+                )
+            })
+        },
         "llama-cpp" => {
             // Use the detection contract from llama_cpp.rs: llama-cli --help must succeed
             crate::installers::components::llama_cpp::is_llama_cli_functional(&home)
@@ -293,6 +333,127 @@ pub fn is_component_installed_by_id(component_id: &str, python_candidates: &[Str
     }
 }
 
+/// A wheel-only SDK is installed only when its version-matched package payload
+/// is present and its bundled compiler returns a typed HIP version response.
+/// ROCm's package version and HIP compiler's internal version are separate
+/// axes, so the compiler banner must not be compared to the wheel version.
+/// Metadata or a stub executable that merely exits successfully must not make
+/// component status green.
+pub(crate) fn therock_sdk_functional(home: &Path, version: &str) -> Option<crate::installers::components::rocm::TheRockSdk> {
+    let sdk = crate::installers::components::rocm::active_therock_sdk(home, version)?;
+    therock_sdk_probe(&sdk).then_some(sdk)
+}
+
+pub(crate) fn therock_sdk_probe(sdk: &crate::installers::components::rocm::TheRockSdk) -> bool {
+    let mut command = Command::new(sdk.prefix.join("bin/hipcc"));
+    command
+        .arg("--version")
+        .env("ROCM_PATH", &sdk.prefix)
+        .env("HIP_PATH", &sdk.prefix)
+        .env_remove("HIP_CLANG_PATH")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let Some(output) = crate::proc_util::run_command_timeout(
+        &mut command,
+        "probe TheRock HIP compiler",
+        std::time::Duration::from_secs(15),
+    ) else { return false };
+    if !output.status.success() {
+        return false;
+    }
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    text.lines().any(|line| {
+        line.trim().to_ascii_lowercase().strip_prefix("hip version:")
+            .map(str::trim)
+            .is_some_and(|value| {
+                let (core, revision) = value.split_once('-')
+                    .map_or((value, None), |(core, revision)| (core, Some(revision)));
+                let mut parts = core.split('.');
+                (0..3).all(|_| parts.next().is_some_and(|part| {
+                    !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                })) && parts.next().is_none()
+                    && revision.is_none_or(|rev| !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+    })
+}
+
+pub(crate) fn therock_sdk_functional_at(home: &Path, version: &str) -> bool {
+    therock_sdk_functional(home, version).is_some()
+}
+
+fn selected_component_candidates(component_id: &str, name: &str) -> Vec<String> {
+    let Some(name) = crate::platform::environment::validated_named_env_name(name) else {
+        return Vec::new();
+    };
+    let Some((env_dir, _)) = crate::platform::environment::managed_named_env_python(name) else {
+        return Vec::new();
+    };
+    let override_key = component_venv_override_key(component_id);
+    let override_path = override_key
+        .and_then(|key| env::var(key).ok())
+        .map(|value| PathBuf::from(value.trim()));
+    selected_component_candidates_from(component_id, &env_dir, override_path.as_deref())
+}
+
+fn selected_candidates_for_current_env(component_id: &str) -> Option<Vec<String>> {
+    let name = env::var("MLSTACK_ENV_NAME").ok()?;
+    if name.trim().is_empty() {
+        return None;
+    }
+    Some(
+        crate::platform::environment::validated_named_env_name(&name)
+            .map(|name| selected_component_candidates(component_id, name))
+            .unwrap_or_default(),
+    )
+}
+
+fn selected_component_candidates_in(component_id: &str, env_dir: &Path) -> Vec<String> {
+    selected_component_candidates_from(component_id, env_dir, None)
+}
+
+fn selected_component_candidates_from(
+    component_id: &str,
+    env_dir: &Path,
+    component_override: Option<&Path>,
+) -> Vec<String> {
+    if let Some(path) = component_override {
+        // In a named-environment check, a per-component override must still
+        // resolve from that selected env. An arbitrary existing override can
+        // otherwise make a package in another interpreter appear installed.
+        let Some(selected_root) = fs::canonicalize(env_dir).ok() else {
+            return Vec::new();
+        };
+        let Some(candidate_parent) = path.parent().and_then(|parent| fs::canonicalize(parent).ok()) else {
+            return Vec::new();
+        };
+        if !path.is_file() || !candidate_parent.starts_with(selected_root) {
+            return Vec::new();
+        }
+        return vec![path.to_string_lossy().into_owned()];
+    }
+    let selected = env_dir.join("bin/python");
+    python_candidate_if_file(&selected)
+}
+
+fn component_venv_override_key(component_id: &str) -> Option<&'static str> {
+    match component_id {
+        "aiter" => Some("AITER_VENV_PYTHON"),
+        "mpi4py" => Some("MPI4PY_VENV_PYTHON"),
+        "flash-attn" | "flash-attn-triton" | "flash-attn-ck" => {
+            Some("FLASH_ATTENTION_VENV_PYTHON")
+        }
+        "pytorch" | "triton" => Some("PYTORCH_VENV_PYTHON"),
+        "deepspeed" => Some("DEEPSPEED_VENV_PYTHON"),
+        "vllm" => Some("VLLM_VENV_PYTHON"),
+        "wandb" => Some("WANDB_VENV_PYTHON"),
+        _ => None,
+    }
+}
+
 pub fn verification_commands(
     component_id: &str,
     python_candidates: &[String],
@@ -309,6 +470,8 @@ pub fn component_verification_commands(
     component_id: &str,
     python_candidates: &[String],
 ) -> Vec<VerificationCommand> {
+    let scoped_candidates = selected_candidates_for_current_env(component_id);
+    let python_candidates = scoped_candidates.as_deref().unwrap_or(python_candidates);
     match component_id {
         "rocm" => vec![shell_command("ROCm info", "rocm", "rocminfo", &[])],
         "pytorch" => vec![python_command(
@@ -374,6 +537,28 @@ pub fn component_verification_commands(
             python_candidates,
             "import megatron,sys; ok=False\ntry:\n    from megatron.core import tensor_parallel; ok=True\nexcept Exception:\n    pass\nprint(f'Megatron-LM functional={ok}'); sys.exit(0 if ok else 1)",
         )],
+        // Sanitized-env functional check (the RCCL sitecustomize re-exec breaks
+        // venv imports under the shared stack env; freetoken never uses RCCL).
+        // No generic modules gate: this command IS the import proof.
+        "freetoken" => freetoken_venv_python().map_or_else(Vec::new, |python| {
+            vec![VerificationCommand {
+                label: "FreeToken".to_string(),
+                target_id: "freetoken".to_string(),
+                program: "env".to_string(),
+                args: vec![
+                    "-u".to_string(),
+                    "PYTHONPATH".to_string(),
+                    "-u".to_string(),
+                    "MLSTACK_RCCL_OVERLAY_LIB".to_string(),
+                    "-u".to_string(),
+                    "MLSTACK_RCCL_OVERLAY_SHA256".to_string(),
+                    python,
+                    "-c".to_string(),
+                    "import sys\nimport freetoken\nfrom freetoken.attention.base import AttnType\nimport freetoken.engine.engine as ee\nbackend = ee._resolve_auto_attention_backend(frozenset([AttnType.FULL]), False)\nok = backend == 'triton'\nprint(f'FreeToken functional={ok} (attention backend: {backend})')\nsys.exit(0 if ok else 1)".to_string(),
+                ],
+                modules: Vec::new(),
+            }]
+        }),
         "vllm" => vec![python_command(
             "vLLM",
             "vllm",
@@ -386,7 +571,22 @@ pub fn component_verification_commands(
             "aiter",
             &["aiter"],
             python_candidates,
-            "import aiter,sys; ok=False\ntry:\n    from aiter import op as _op; ok=True\nexcept Exception:\n    pass\nmods=[x for x in dir(aiter) if not x.startswith('_')]\nver=getattr(aiter,'__version__','?')\nprint(f'AITER {ver} op_loaded={ok} exports={len(mods)}'); sys.exit(0 if ok else 1)",
+            r#"import aiter
+import torch
+from triton.runtime import driver
+if not torch.version.hip or torch.version.cuda or not torch.cuda.is_available():
+    raise SystemExit("AITER requires working AMD ROCm PyTorch on a visible GPU")
+target = driver.active.get_current_target()
+if target.backend != "hip" or not str(target.arch).startswith("gfx"):
+    raise SystemExit(f"AITER requires Triton's AMD HIP backend; got {target}")
+x = torch.arange(256, device="cuda", dtype=torch.float32).remainder(9).add(1).reshape(2, 128).half()
+w = torch.linspace(0.5, 1.5, 128, device="cuda", dtype=torch.float16)
+got = aiter.rms_norm(x, w, 1e-5)
+want = torch.nn.functional.rms_norm(x, (128,), w, 1e-5)
+torch.cuda.synchronize()
+torch.testing.assert_close(got, want, rtol=2e-3, atol=2e-3)
+print(f"AMD AITER RMSNorm matched Torch with Triton HIP target {target.arch}")
+"#,
         )],
         "vllm-studio" => vec![shell_command(
             "vLLM Studio",
@@ -394,13 +594,7 @@ pub fn component_verification_commands(
             "bun",
             &["--version"],
         )],
-        "onnx" => vec![python_command(
-            "ONNX Runtime",
-            "onnx",
-            &["onnxruntime"],
-            python_candidates,
-            "import onnxruntime as ort; import sys; print('Version:', ort.__version__); providers=ort.get_available_providers(); print('Providers:', providers); gpu=[p for p in providers if p in ('ROCMExecutionProvider','MIGraphXExecutionProvider','CUDAExecutionProvider')]; sys.exit(0 if gpu else 1)",
-        )],
+        "onnx" => vec![onnxruntime_verification_command(python_candidates)],
         "bitsandbytes" => vec![python_command(
             "BITSANDBYTES",
             "bitsandbytes",
@@ -440,7 +634,7 @@ pub fn component_verification_commands(
             "fastvideo",
             &["fastvideo"],
             python_candidates,
-            crate::installers::components::fastvideo::fastvideo_verification_snippet(),
+            &crate::installers::components::fastvideo::fastvideo_verification_command(),
         )],
         "llama-cpp" => vec![shell_command(
             "llama.cpp",
@@ -585,6 +779,74 @@ pub fn component_verification_commands(
     }
 }
 
+/// The dedicated freetoken venv python (env override or canonical layout).
+fn freetoken_venv_python() -> Option<String> {
+    let home = resolve_component_user_home();
+    let recorded = crate::installers::components::freetoken::freetoken_resolved_venv_dir(Path::new(&home));
+    let recorded_python = crate::installers::components::freetoken::freetoken_venv_python_in(&recorded);
+    if recorded_python.exists() {
+        return Some(recorded_python.to_string_lossy().to_string());
+    }
+    if let Ok(value) = env::var("FREETOKEN_VENV_PYTHON") {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    let candidate = Path::new(&home)
+        .join(".mlstack")
+        .join("venvs")
+        .join("freetoken")
+        .join("bin")
+        .join("python");
+    candidate
+        .exists()
+        .then(|| candidate.to_string_lossy().to_string())
+}
+
+/// FreeToken detection: a REAL import under the venv python with a sanitized
+/// environment. The stack env prepends the RCCL overlay shim to PYTHONPATH,
+/// whose sitecustomize re-execs any torch-bearing interpreter through ld.so —
+/// breaking the venv's site-packages resolution. FreeToken never touches
+/// NCCL/RCCL, so the overlay is shielded rather than honored. find_spec alone
+/// is not enough here: the re-exec makes spec resolution flaky while the
+/// actual import is the honest signal.
+fn freetoken_installed() -> bool {
+    let home = resolve_component_user_home();
+    let home_path = Path::new(&home);
+    let active = crate::installers::components::freetoken::freetoken_active_generation(home_path);
+    let venv = crate::installers::components::freetoken::freetoken_resolved_venv_dir_from_snapshot(
+        home_path,
+        active.as_ref(),
+    );
+    let python = crate::installers::components::freetoken::freetoken_venv_python_in(&venv);
+    crate::installers::components::freetoken::launcher_receipt_present_at_snapshot(
+        Path::new(&home),
+        &venv,
+        active.as_ref(),
+    )
+        && freetoken_import_bounded(&python)
+}
+
+/// The import is both the readiness signal and bounded, so a stale/broken venv
+/// cannot make component status hang indefinitely.
+pub(crate) fn freetoken_import_bounded(python: &Path) -> bool {
+    let home = resolve_component_user_home();
+    let mut cmd = crate::installers::components::freetoken::freetoken_probe_command(
+        python,
+        Path::new(&home),
+        "import freetoken",
+    );
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    crate::proc_util::run_command_timeout(
+        &mut cmd,
+        "detect FreeToken import",
+        std::time::Duration::from_secs(45),
+    )
+    .map(|output| output.status.success())
+    .unwrap_or(false)
+}
+
 pub fn modules_available(modules: &[String], python_candidates: &[String]) -> bool {
     if modules.is_empty() {
         return true;
@@ -650,13 +912,7 @@ fn enhanced_verification_commands(python_candidates: &[String]) -> Vec<Verificat
             python_candidates,
             "import aiter; print(getattr(aiter, '__version__', 'ok'))",
         ),
-        python_command(
-            "ONNX Runtime",
-            "onnx",
-            &["onnxruntime"],
-            python_candidates,
-            "import onnxruntime as ort; import pathlib; import os; import sys; print('Version:', ort.__version__); base=pathlib.Path(ort.__file__).parent; libs=list(base.rglob('libonnxruntime_providers_rocm.so')); [os.environ.update({'ORT_ROCM_EP_PROVIDER_PATH': str(l)}) for l in libs[:1]]; providers=ort.get_available_providers(); print('Providers:', providers); sys.exit(0 if 'ROCMExecutionProvider' in providers else 1)",
-        ),
+        onnxruntime_verification_command(python_candidates),
         python_command(
             "BITSANDBYTES",
             "bitsandbytes",
@@ -701,13 +957,7 @@ fn enhanced_verification_commands(python_candidates: &[String]) -> Vec<Verificat
 fn build_verification_commands(python_candidates: &[String]) -> Vec<VerificationCommand> {
     let mut steps = basic_verification_commands(python_candidates);
     steps.extend(vec![
-        python_command(
-            "ONNX Runtime",
-            "onnx",
-            &["onnxruntime"],
-            python_candidates,
-            "import onnxruntime as ort; import pathlib; import os; import sys; print('Version:', ort.__version__); base=pathlib.Path(ort.__file__).parent; libs=list(base.rglob('libonnxruntime_providers_rocm.so')); [os.environ.update({'ORT_ROCM_EP_PROVIDER_PATH': str(l)}) for l in libs[:1]]; providers=ort.get_available_providers(); print('Providers:', providers); sys.exit(0 if 'ROCMExecutionProvider' in providers else 1)",
-        ),
+        onnxruntime_verification_command(python_candidates),
         flash_attention_verification_command(
             "Flash Attention (build)",
             "flash-attn",
@@ -736,13 +986,90 @@ fn python_command(
         .or_else(|| python_candidates.first().cloned())
         .unwrap_or_else(|| "python3".to_string());
 
+    let code = scoped_python_probe(target_id, code);
     VerificationCommand {
         label: label.to_string(),
         target_id: target_id.to_string(),
         program,
-        args: vec!["-c".to_string(), code.to_string()],
+        args: vec!["-c".to_string(), code],
         modules: modules.iter().map(|m| m.to_string()).collect(),
     }
+}
+
+/// In selected named environments, a venv can still import ambient modules
+/// when `include-system-site-packages = true`, even under `python -I`. The
+/// validator rejects that venv; this additional per-component proof ensures
+/// critical native component packages actually resolve under sys.prefix.
+fn scoped_python_probe(target_id: &str, code: &str) -> String {
+    if !env::var("MLSTACK_ENV_NAME")
+        .ok()
+        .is_some_and(|name| !name.trim().is_empty())
+    {
+        return code.to_string();
+    }
+    let modules: &[&str] = match target_id {
+        "fastvideo" => &["torch", "fastvideo", "fastvideo_kernel"],
+        "vllm" => &["vllm"],
+        "onnx" => &["onnxruntime"],
+        _ => return code.to_string(),
+    };
+    format!(
+        r#"import importlib.util, os, sys
+_prefix = os.path.realpath(sys.prefix)
+for _name in {modules:?}:
+    _spec = importlib.util.find_spec(_name)
+    _paths = list(_spec.submodule_search_locations or []) if _spec else []
+    if _spec and _spec.origin and _spec.origin not in ("built-in", "frozen"):
+        _paths.append(_spec.origin)
+    _owned = False
+    for _path in _paths:
+        _real = os.path.realpath(_path)
+        try:
+            if os.path.commonpath((_prefix, _real)) == _prefix:
+                _owned = True
+                break
+        except ValueError:
+            pass
+    if not _owned:
+        raise SystemExit(f"{{_name}} is not provided by selected environment {{_prefix}}")
+exec({code:?})"#
+    )
+}
+
+/// Build the same finite graph-compile and inference smoke used by ONNX's
+/// installer, but make the supported path explicit: a provider listing alone
+/// (especially CUDA on a mixed-host machine) is not proof of AMD execution.
+/// The installed runtime must expose MIGraphX and the packaged graph must
+/// complete with MIGraphX actually assigned to the graph.
+fn onnxruntime_verification_command(python_candidates: &[String]) -> VerificationCommand {
+    use crate::installers::components::onnxruntime::{OnnxRuntimeConfig, OnnxRuntimeInstaller};
+    let python_bin = select_python_for_modules(&["onnxruntime"], python_candidates)
+        .or_else(|| python_candidates.first().cloned())
+        .unwrap_or_else(|| "python3".to_string());
+    let smoke = OnnxRuntimeInstaller::new(OnnxRuntimeConfig {
+        python_bin, ..Default::default()
+    }).build_migraphx_verification_command(|script| scoped_python_probe("onnx", script));
+    VerificationCommand {
+        label: "ONNX Runtime (MIGraphX inference)".to_string(),
+        target_id: "onnx".to_string(),
+        program: smoke.program,
+        args: smoke.args,
+        modules: vec!["onnxruntime".to_string()],
+    }
+}
+
+fn python_exec_component_bounded(
+    python: &str,
+    code: &str,
+    limit: std::time::Duration,
+    label: &str,
+    component_id: &str,
+) -> bool {
+    let mut cmd = std::process::Command::new(python);
+    cmd.args(["-I", "-c"])
+        .arg(scoped_python_probe(component_id, code));
+    crate::proc_util::run_command_timeout(&mut cmd, label, limit)
+        .is_some_and(|output| output.status.success())
 }
 
 /// PyTorch diagnostic verification snippet.
@@ -935,12 +1262,48 @@ fn python_any(python_candidates: &[String], modules: &[&str]) -> bool {
 }
 
 fn python_has_module(python: &str, module: &str) -> bool {
+    if env::var("MLSTACK_ENV_NAME")
+        .ok()
+        .is_some_and(|name| !name.trim().is_empty())
+    {
+        return python_has_module_in_selected_prefix(python, module);
+    }
     python_exec(
         python,
         &format!(
             "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('{module}') else 1)"
         ),
     )
+}
+
+/// In a selected managed environment, an import is present only if it resolves
+/// from that interpreter's own prefix. A venv configured with system-site-
+/// packages must not claim an ambient system MPI4Py (or another package) as
+/// installed in the selected target.
+pub(crate) fn python_has_module_in_selected_prefix(python: &str, module: &str) -> bool {
+    let expected_prefix = Path::new(python)
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new(""));
+    let Ok(expected_prefix) = std::fs::canonicalize(expected_prefix) else {
+        return false;
+    };
+    let script = format!(
+        "import importlib.util, os, sys\nexpected=os.path.realpath(sys.argv[1])\nprefix=os.path.realpath(sys.prefix)\nif prefix != expected: raise SystemExit(1)\nspec=importlib.util.find_spec({module:?})\nif spec is None: raise SystemExit(1)\npaths=list(spec.submodule_search_locations or [])\nif spec.origin and spec.origin not in ('built-in','frozen'): paths.append(spec.origin)\nfor path in paths:\n  real=os.path.realpath(path)\n  try:\n    if os.path.commonpath((prefix, real)) == prefix: raise SystemExit(0)\n  except ValueError: pass\nraise SystemExit(1)",
+        module = module,
+    );
+    let mut command = Command::new(python);
+    command
+        .args(["-I", "-c", &script])
+        .arg(expected_prefix.to_string_lossy().as_ref())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::proc_util::run_command_timeout(
+        &mut command,
+        "check selected-environment package origin",
+        std::time::Duration::from_secs(10),
+    )
+    .is_some_and(|output| output.status.success())
 }
 
 /// Detection snippet for `onnxruntime`: requires a REAL installed package, not
@@ -963,11 +1326,18 @@ fn onnxruntime_present_snippet() -> &'static str {
 
 fn python_exec(python: &str, code: &str) -> bool {
     let mut cmd = Command::new(python);
+    let selected_scope = env::var("MLSTACK_ENV_NAME")
+        .ok()
+        .is_some_and(|name| !name.trim().is_empty());
+    if selected_scope {
+        cmd.arg("-I");
+    }
     cmd.arg("-c")
         .arg(code)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
+    if !selected_scope {
     if let Ok(existing) = env::var("PYTHONPATH") {
         let mut path = existing;
         let extra_paths = python_search_paths();
@@ -983,6 +1353,8 @@ fn python_exec(python: &str, code: &str) -> bool {
         if !extra_paths.is_empty() {
             cmd.env("PYTHONPATH", extra_paths.join(":"));
         }
+    }
+
     }
 
     let home = resolve_component_user_home();
@@ -1398,7 +1770,140 @@ mod tests {
     use super::*;
 
     #[test]
+    fn named_environment_native_probes_require_selected_package_origins() {
+        let _env = crate::test_support::lock_env();
+        struct RestoreEnv(Option<String>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => env::set_var("MLSTACK_ENV_NAME", value),
+                    None => env::remove_var("MLSTACK_ENV_NAME"),
+                }
+            }
+        }
+        let _restore = RestoreEnv(env::var("MLSTACK_ENV_NAME").ok());
+        env::set_var("MLSTACK_ENV_NAME", "qa");
+        let fastvideo = scoped_python_probe("fastvideo", "print('smoke')");
+        for module in ["torch", "fastvideo", "fastvideo_kernel"] {
+            assert!(fastvideo.contains(&format!("{module:?}")));
+        }
+        assert!(fastvideo.contains("os.path.commonpath"));
+        assert!(scoped_python_probe("vllm", "print('smoke')").contains("\"vllm\""));
+        assert!(scoped_python_probe("onnx", "print('smoke')").contains("\"onnxruntime\""));
+    }
+
+    #[test]
+    fn onnx_verification_requires_migraphx_inference_smoke() {
+        let command = onnxruntime_verification_command(&["/tmp/python".to_string()]);
+        assert_eq!(command.target_id, "onnx");
+        assert_eq!(command.program, "/tmp/python");
+        assert_eq!(command.modules, vec!["onnxruntime"]);
+        assert_eq!(command.args[0], "-I");
+        assert_eq!(command.args[1], "-c");
+        let script = &command.args[2];
+        assert!(command.args[3].len() > 4000);
+        assert_eq!(command.args[4], "strict");
+        assert!(script.contains("MIGraphXExecutionProvider"));
+        assert!(script.contains("InferenceSession"));
+        assert!(script.contains("get_providers"));
+        assert!(!script.contains("CUDAExecutionProvider"));
+        assert!(!script.contains("ROCMExecutionProvider path") || script.contains("unsupported"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wheel_only_therock_status_uses_sdk_root_and_rejects_successful_spoof() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let venv = home.join(".mlstack/rocm/7.14.1");
+        let site = venv.join("lib/python3.12/site-packages");
+        let sdk = site.join("_rocm_sdk_core");
+        fs::create_dir_all(venv.join("bin")).unwrap();
+        fs::write(venv.join("bin/python"), "fake python; SDK layout validation only").unwrap();
+        fs::create_dir_all(site.join("rocm_sdk_core-7.14.1.dist-info")).unwrap();
+        fs::create_dir_all(sdk.join(".info")).unwrap();
+        fs::write(sdk.join(".info/version"), "7.14.1\n").unwrap();
+        fs::create_dir_all(sdk.join("bin")).unwrap();
+        fs::create_dir_all(sdk.join("lib")).unwrap();
+        fs::write(sdk.join("lib/libamdhip64.so.1"), "test runtime library").unwrap();
+
+        let hipcc = sdk.join("bin/hipcc");
+        // The internal HIP version is not the package version. The exact
+        // selected ROCm package version is verified from `_rocm_sdk_core`'s
+        // `.info/version` marker above.
+        fs::write(&hipcc, "#!/bin/sh\necho 'HIP version: 6.2.41133'\n").unwrap();
+        fs::set_permissions(&hipcc, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            therock_sdk_functional_at(home, "7.14.1"),
+            "status must recognize a functional wheel-only SDK at the nested SDK prefix"
+        );
+
+        // A stub that exits successfully is not evidence that the SDK tools
+        // work; the functional probe also validates the HIP/version response.
+        fs::write(&hipcc, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&hipcc, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !therock_sdk_functional_at(home, "7.14.1"),
+            "a successful but non-functional hipcc spoof must not report installed"
+        );
+        fs::write(&hipcc, "#!/bin/sh\necho 'HIP compiler unavailable'\n").unwrap();
+        fs::set_permissions(&hipcc, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !therock_sdk_functional_at(home, "7.14.1"),
+            "an untyped HIP mention must not qualify as a functional compiler response"
+        );
+    }
+
+    #[test]
+    fn named_environment_candidate_is_only_its_own_python() {
+        let dir = tempfile::tempdir().unwrap();
+        let python = dir.path().join("selected-env/bin/python");
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(&python, "#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(
+            python_candidate_if_file(&python),
+            [python.to_string_lossy().into_owned()]
+        );
+        let missing = dir.path().join("missing-env/bin/python");
+        assert!(python_candidate_if_file(&missing).is_empty());
+    }
+
+    #[test]
+    fn ambient_candidates_are_not_considered_for_selected_env_mpi() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_dir = dir.path().join("selected");
+        let selected_python = env_dir.join("bin/python");
+        std::fs::create_dir_all(selected_python.parent().unwrap()).unwrap();
+        std::fs::write(&selected_python, "#!/bin/sh\nexit 0\n").unwrap();
+
+        // Even if a caller hands us an ambient system interpreter, scoped
+        // resolution includes only the selected env unless a declared
+        // MPI4Py-specific runtime override was set.
+        let scoped = selected_component_candidates_in("mpi4py", &env_dir);
+        assert_eq!(scoped, [selected_python.to_string_lossy().into_owned()]);
+
+        let declared = dir.path().join("mpi-runtime/bin/python");
+        std::fs::create_dir_all(declared.parent().unwrap()).unwrap();
+        std::fs::write(&declared, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(
+            selected_component_candidates_from("mpi4py", &env_dir, Some(&declared)).is_empty(),
+            "a foreign component override must not satisfy a selected-environment check"
+        );
+        let scoped_override = env_dir.join("bin/mpi-python");
+        std::fs::write(&scoped_override, "#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(
+            selected_component_candidates_from("mpi4py", &env_dir, Some(&scoped_override)),
+            [scoped_override.to_string_lossy().into_owned()]
+        );
+
+        let missing = dir.path().join("empty");
+        assert!(selected_component_candidates_in("mpi4py", &missing).is_empty());
+    }
+
+    #[test]
     fn test_fastvideo_verification_uses_shared_compiled_kernel_smoke_test() {
+        let _env = crate::test_support::lock_env();
         let candidates = vec!["python3".to_string()];
         let commands = component_verification_commands("fastvideo", &candidates);
         assert_eq!(commands.len(), 1);
@@ -1411,7 +1916,7 @@ mod tests {
             command.args,
             vec![
                 "-c".to_string(),
-                crate::installers::components::fastvideo::fastvideo_verification_snippet()
+                crate::installers::components::fastvideo::fastvideo_verification_command()
                     .to_string(),
             ]
         );
@@ -1419,7 +1924,6 @@ mod tests {
         let snippet = &command.args[1];
         for anchor in [
             "from fastvideo_kernel import int8_quant",
-            "range(int(discovered.stdout.strip()))",
             "int8_quant(source)",
             "torch.cuda.synchronize()",
             "raise SystemExit",
@@ -1438,13 +1942,33 @@ mod tests {
         assert_eq!(enhanced_fastvideo.len(), 1);
         assert_eq!(
             enhanced_fastvideo[0].args[1],
-            crate::installers::components::fastvideo::fastvideo_verification_snippet()
+            crate::installers::components::fastvideo::fastvideo_verification_command()
         );
         assert_eq!(enhanced_fastvideo[0].modules, vec!["fastvideo".to_string()]);
+
+        let generated =
+            crate::installers::components::fastvideo::fastvideo_verification_command_with_fallback(
+                Some("1,2"),
+            );
+        assert!(
+            generated.contains("setdefault('ROCR_VISIBLE_DEVICES', \"1,2\")"),
+            "fresh-shell Verify must pass canonical physical selection: {generated}"
+        );
+        let explicit =
+            crate::installers::components::fastvideo::fastvideo_verification_command_with_fallback(
+                None,
+            );
+        assert_eq!(
+            explicit,
+            crate::installers::components::fastvideo::fastvideo_verification_snippet(),
+            "explicit masks, including empty, must not be overwritten"
+        );
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_fastvideo_installation_status_requires_compiled_kernel_smoke_test() {
+        let _env = crate::test_support::lock_env();
         use std::os::unix::fs::PermissionsExt;
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1461,7 +1985,7 @@ mod tests {
         let import_only = temp_dir.join("import-only-python");
         fs::write(
             &import_only,
-            "#!/bin/sh\ncase \"$2\" in\n  *\"find_spec\"*\"fastvideo\"*) exit 0 ;;\n  *) exit 1 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$*\" in\n  *\"find_spec\"*\"fastvideo\"*) exit 0 ;;\n  *) exit 1 ;;\nesac\n",
         )
         .expect("write import-only fake Python");
         let mut permissions = fs::metadata(&import_only)
@@ -1482,7 +2006,7 @@ mod tests {
         let functional = temp_dir.join("functional-python");
         fs::write(
             &functional,
-            "#!/bin/sh\ncase \"$2\" in\n  *\"import fastvideo\"*\"from fastvideo_kernel import int8_quant\"*\"int8_quant(source)\"*) exit 0 ;;\n  *) exit 1 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$*\" in\n  *\"import fastvideo\"*\"from fastvideo_kernel import int8_quant\"*\"int8_quant(source)\"*) exit 0 ;;\n  *) exit 1 ;;\nesac\n",
         )
         .expect("write functional fake Python");
         let mut permissions = fs::metadata(&functional)

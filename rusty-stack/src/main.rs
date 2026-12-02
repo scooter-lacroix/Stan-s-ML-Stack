@@ -3365,15 +3365,35 @@ mod install_impl {
     /// launches the installer. `--env <name>` isolates all components into
     /// `~/.mlstack/envs/<name>/`; `--global` (default) uses `~/.mlstack/global/`.
     pub fn run(env: Option<String>, global: bool) {
+        if let Err(error) = rusty_stack::platform::environment::ensure_current_user_managed_install() {
+            eprintln!("{error}");
+            process::exit(1);
+        }
         let _log_guard = rusty_stack::logging::init_logging("install");
         use rusty_stack::platform::environment::{
             ensure_global_venv, ensure_named_venv, resolve_canonical_python_bin,
         };
         let bootstrap = resolve_canonical_python_bin();
 
-        match env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // The inherited selector is an explicit request too. Do not silently
+        // fall back to global when it is malformed or points at an invalid
+        // named venv.
+        // --global is an explicit target choice, so do not let an inherited
+        // MLSTACK_ENV_NAME leak into the TUI/native installer after this setup.
+        if global && env.is_none() {
+            std::env::remove_var("MLSTACK_ENV_NAME");
+        }
+        let selected_env = env.or_else(|| {
+            if global {
+                None
+            } else {
+                std::env::var("MLSTACK_ENV_NAME").ok()
+            }
+        });
+        match selected_env.as_deref() {
             Some(name) => match ensure_named_venv(name, &bootstrap) {
                 Ok(py) => {
+                    let name = name.trim();
                     std::env::set_var("MLSTACK_ENV_NAME", name);
                     println!("[install] Named env '{name}' ready: {}", py.display());
                     println!("[install] ALL components will install into ~/.mlstack/envs/{name}/");
@@ -3388,7 +3408,6 @@ mod install_impl {
                 }
             },
             None => {
-                let _ = global;
                 match ensure_global_venv(&bootstrap) {
                     Ok(py) => {
                         std::env::set_var("MLSTACK_PYTHON_BIN", py.to_string_lossy().to_string());

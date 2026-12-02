@@ -187,7 +187,7 @@ pub struct App {
 impl App {
     pub fn new(scripts_dir: String) -> Self {
         #[cfg(unix)]
-        let entering_password = unsafe { libc::geteuid() != 0 };
+        let entering_password = !crate::installers::common::utils::is_effective_root();
         #[cfg(not(unix))]
         let entering_password = false;
         let mut config = InstallerConfig::load_or_default(&scripts_dir).unwrap_or_else(|_| {
@@ -1247,26 +1247,32 @@ impl App {
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
                 )));
-                if let Some(note) = &comp.note {
-                    let mut wrap = String::new();
-                    for word in note.split_whitespace() {
-                        if !wrap.is_empty() && wrap.len() + word.len() + 1 > 42 {
-                            detail_lines.push(Line::from(Span::styled(
-                                std::mem::take(&mut wrap),
-                                Style::default().fg(Color::Yellow),
-                            )));
-                        }
-                        if !wrap.is_empty() {
-                            wrap.push(' ');
-                        }
-                        wrap.push_str(word);
-                    }
-                    if !wrap.is_empty() {
+            }
+            // R25: compatibility notes render for EVERY component, not just
+            // experimental ones. FreeToken is not experimental, and its
+            // "fp8/MXFP4/NVFP4 checkpoints are unsupported on RDNA — use bf16
+            // or Q4_K/Q6_K GGUF" warning never reached a user while this render
+            // was nested in the badge branch above. `experimental` now decides
+            // the badge alone; `panel_note()` decides the note.
+            if let Some(note) = comp.panel_note() {
+                let mut wrap = String::new();
+                for word in note.split_whitespace() {
+                    if !wrap.is_empty() && wrap.len() + word.len() + 1 > 42 {
                         detail_lines.push(Line::from(Span::styled(
-                            wrap,
+                            std::mem::take(&mut wrap),
                             Style::default().fg(Color::Yellow),
                         )));
                     }
+                    if !wrap.is_empty() {
+                        wrap.push(' ');
+                    }
+                    wrap.push_str(word);
+                }
+                if !wrap.is_empty() {
+                    detail_lines.push(Line::from(Span::styled(
+                        wrap,
+                        Style::default().fg(Color::Yellow),
+                    )));
                 }
             }
             detail_lines.push(Line::from(vec![
@@ -2775,7 +2781,7 @@ impl App {
         // Only require sudo password if at least one selected component needs it
         let any_needs_sudo = selected.iter().any(|c| c.needs_sudo);
         #[cfg(unix)]
-        let is_non_root = unsafe { libc::geteuid() != 0 };
+        let is_non_root = !crate::installers::common::utils::is_effective_root();
         #[cfg(not(unix))]
         let is_non_root = false;
         if is_non_root && any_needs_sudo && self.sudo_password.is_none() {
