@@ -282,3 +282,10 @@ clipping/overlay, card contours and badge/icon contours in forward and
 reverse order, bracketing the experiment with unmodified references. Each is
 a temporary change in a disposable native test session, not an end-user
 preference or an input to the acceptance gate.
+
+
+### Optional isolated native WebKit marks
+
+The standard layout, keyboard, scroll and frame-budget jobs remain authoritative. For a separate rendering diagnostic, a maintainer can select the **profile_webkit** dispatch input; for a same-repository draft PR, a checked line reading `- [x] Run isolated WebKit marks on the next revision (diagnostic only).` opts in on its next commit. Uncheck it after obtaining a trace. The probe runs only after normal native work. It launches the exact checksum-verified AppImage in a private PID/mount/network namespace with its own display and session bus and no host journal, system bus, workspace, home, credentials or GPU devices. It refuses to run Sysprof outside the verified namespace or with kernel sampling enabled. It does not disable the WebKit sandbox.
+
+Only a small JSON summary with evidence status, trusted workload observations, and allowlisted native phase timings may be uploaded. Raw capture files remain private to the disposable namespace. A missing facility, absent attributable marks or failed isolation is a diagnostic limitation, not proof of a bottleneck or a passing release gate. This is still a virtual software-rendered host, not physical display certification.

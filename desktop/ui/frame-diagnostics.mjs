@@ -25,6 +25,49 @@ const RANGE_REASON = {
   "invalid-clock":"The WebView reported a non-monotonic frame clock."
 };
 
+// Some platform accessibility providers truncate a whole editor value.
+const PART_BYTES = 4096;
+const utf8Width = scalar => scalar < 0x80 ? 1 : scalar < 0x800 ? 2 : scalar < 0x10000 ? 3 : 4;
+
+function exceedsPartSize(raw) {
+  if (raw.length > PART_BYTES) return true;
+  if (raw.length * 3 <= PART_BYTES) return false;
+  let size=0;
+  for (const scalar of raw) {
+    size+=utf8Width(scalar.codePointAt(0));
+    if (size > PART_BYTES) return true;
+  }
+  return false;
+}
+
+export function indexReportParts(raw) {
+  const offsets=[0];
+  let position=0,bytes=0,partBytes=0;
+  for (const scalar of raw) {
+    const width=utf8Width(scalar.codePointAt(0));
+    if (partBytes + width > PART_BYTES) {
+      offsets.push(position);
+      partBytes=0;
+    }
+    position+=scalar.length;
+    bytes+=width;
+    partBytes+=width;
+  }
+  offsets.push(position);
+  return {offsets,bytes};
+}
+
+function jsonEditor(label,raw) {
+  const editor=document.createElement("textarea");
+  editor.className="output frame-json";
+  editor.rows=6;
+  editor.readOnly=true;
+  editor.spellcheck=false;
+  editor.setAttribute("aria-label",label);
+  editor.value=raw;
+  return editor;
+}
+
 function rangeCopy(label, range) {
   if (range.status!=="ok") return '<p class="quiet"><strong>'+label+':</strong> '+RANGE_REASON[range.status]+'</p>';
   const ms=value=>value.toFixed(1)+" ms";
@@ -45,6 +88,7 @@ function coverageCopy(coverage) {
 
 export function createFrameDiagnostics(route) {
   let section=null,prepared=false,result=null,listeners=null;
+  let disclosure=null,disclosureId=0;
   const recorder=createFrameRecorder({
     now:()=>performance.now(),
     id:()=>Array.from(crypto.getRandomValues(new Uint8Array(12)),n=>n.toString(16).padStart(2,"0")).join(""),
@@ -66,6 +110,7 @@ export function createFrameDiagnostics(route) {
   }
   function render() {
     if (!section) return;
+    disclosure=null;
     const heading=result && !prepared && !recorder.isRecording() ? "Frame timing results" : "Frame diagnostics";
     let body;
     if (recorder.isRecording()) {
@@ -140,25 +185,80 @@ export function createFrameDiagnostics(route) {
       button.textContent="Cancel frame capture";
     }
   }
+  function showFullJson(focusEditor) {
+    const {panel,raw}=disclosure;
+    const editor=jsonEditor("Frame timing JSON",raw);
+    if (disclosure.split) {
+      panel.innerHTML='<div class="actions">'+actionButton("Read report in parts","parts")+'</div>';
+      panel.append(editor);
+    } else panel.replaceChildren(editor);
+    if (focusEditor) editor.focus();
+  }
   function showJson(button) {
     const panel=section.querySelector("#frame-timing-json-panel");
     const opening=panel.hidden;
-    const existing=panel.querySelector("textarea");
-    if (opening) {
-      const text=document.createElement("textarea");
-      text.className="output frame-json";
-      text.rows=6;
-      text.readOnly=true;
-      text.spellcheck=false;
-      text.setAttribute("aria-label","Frame timing JSON");
-      text.value=JSON.stringify(result);
-      panel.append(text);
-    } else {
-      existing?.remove();
-    }
     panel.hidden=!opening;
     button.setAttribute("aria-expanded",String(opening));
     button.textContent=opening?"Hide frame timing JSON":"Show frame timing JSON";
+    if (opening) {
+      const raw=JSON.stringify(result);
+      disclosure={panel,raw,id:++disclosureId,split:exceedsPartSize(raw),parts:null};
+      showFullJson(false);
+    } else {
+      disclosure=null;
+      panel.replaceChildren();
+    }
+  }
+  async function reportDigest(raw,id) {
+    let message="SHA-256 unavailable";
+    try {
+      const hash=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(raw));
+      message="SHA-256: "+Array.from(new Uint8Array(hash),byte=>byte.toString(16).padStart(2,"0")).join("");
+    } catch { /* The exact report remains available without a checksum. */ }
+    if (disclosure?.id!==id) return;
+    disclosure.parts.digest=message;
+    const status=disclosure.panel.querySelector("#frame-timing-part-digest");
+    if (status) status.textContent=message;
+  }
+  function selectPart(index,button) {
+    const {panel,raw,parts}=disclosure;
+    const count=parts.offsets.length-1;
+    if (index < 0 || index >= count) return;
+    parts.index=index;
+    const editor=panel.querySelector("textarea");
+    editor.value=raw.slice(parts.offsets[index],parts.offsets[index+1]);
+    editor.setSelectionRange(0,0);
+    editor.scrollTop=0;
+    panel.querySelector("#frame-timing-part-position").textContent="Part "+(index+1)+" of "+count;
+    panel.querySelector('[data-frame-action="part-prev"]').disabled=index===0;
+    panel.querySelector('[data-frame-action="part-next"]').disabled=index===count-1;
+    if (button?.disabled) editor.focus();
+  }
+  function showReportParts() {
+    if (!disclosure?.split) return;
+    const {panel,raw,id}=disclosure;
+    if (!disclosure.parts) {
+      disclosure.parts={...indexReportParts(raw),index:0,digest:"Computing SHA-256…"};
+      void reportDigest(raw,id);
+    }
+    panel.innerHTML='<section aria-labelledby="frame-timing-parts-title">'
+      +'<div class="actions"><h3 id="frame-timing-parts-title" tabindex="-1">Frame timing JSON parts</h3></div>'
+      +'<p class="quiet">Join the parts in order without adding spaces or line breaks to recover the original JSON.</p>'
+      +'<div role="group" aria-label="Frame timing JSON part metadata">'
+      +'<p class="quiet" id="frame-timing-part-capture"></p><p class="quiet" id="frame-timing-part-bytes"></p>'
+      +'<p class="quiet" id="frame-timing-part-position" role="status"></p>'
+      +'<p class="quiet" role="status"><code id="frame-timing-part-digest"></code></p></div>'
+      +'<div id="frame-timing-part-editor"></div><div class="actions">'
+      +actionButton("Previous report part","part-prev")+actionButton("Next report part","part-next")
+      +actionButton("Read full JSON","whole")+'</div></section>';
+    panel.querySelector("#frame-timing-part-capture").textContent="Capture ID: "+result.captureId;
+    panel.querySelector("#frame-timing-part-bytes").textContent="UTF-8 bytes: "+disclosure.parts.bytes;
+    panel.querySelector("#frame-timing-part-digest").textContent=disclosure.parts.digest;
+    const editor=jsonEditor("Frame timing JSON part","");
+    editor.setAttribute("aria-describedby","frame-timing-part-position");
+    panel.querySelector("#frame-timing-part-editor").append(editor);
+    selectPart(disclosure.parts.index);
+    panel.querySelector("#frame-timing-parts-title").focus();
   }
   function onClick(event) {
     if (!event.isTrusted || !(event.target instanceof Element)) return;
@@ -180,6 +280,18 @@ export function createFrameDiagnostics(route) {
       case "json":
         if (result) showJson(button);
         break;
+      case "parts":
+        showReportParts();
+        break;
+      case "whole":
+        if (disclosure) showFullJson(true);
+        break;
+      case "part-prev":
+      case "part-next":
+        if (disclosure?.parts && !button.disabled) {
+          selectPart(disclosure.parts.index+(button.dataset.frameAction==="part-next"?1:-1),button);
+        }
+        break;
     }
   }
   return {
@@ -193,6 +305,7 @@ export function createFrameDiagnostics(route) {
     unmount() {
       section?.removeEventListener("click",onClick);
       section=null;
+      disclosure=null;
       prepared=false;
     },
     routeArrived(from,to,mainFocused) {

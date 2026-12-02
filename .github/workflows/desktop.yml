@@ -13,6 +13,11 @@ on:
         required: false
         type: boolean
         default: false
+      profile_webkit:
+        description: Investigate rendering with allowlisted WebKit marks in a private disposable namespace
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -217,6 +222,36 @@ jobs:
           retention-days: 14
       - name: Release gate | sustained 60 Hz in the hosted WebKit interaction
         run: node desktop/packaging/qa/frame-budget.mjs native-ui-evidence/native-linux-ui.json
+      - name: Optional diagnostic | acquire isolated WebKit marks after acceptance
+        id: webkit-marks
+        # This is a profiler, not an alternate way to pass the preceding gate.
+        # A maintainer can opt in on a same-repository PR before the workflow
+        # is available for manual dispatch on the default branch.
+        if: >-
+          !cancelled() && steps.native-ui.outcome == 'success' &&
+          (inputs.profile_webkit ||
+          (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(github.event.pull_request.body, '- [x] Run isolated WebKit marks on the next revision (diagnostic only).')))
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          summary="$RUNNER_TEMP/rusty-sysprof-summary.json"
+          printf '%s\n' '{"schemaVersion":1,"status":"unavailable","reason":"The diagnostic did not finish. See the isolated-probe job step."}' > "$summary"
+          # Apt only provisions signed tooling. Never run the collector as root.
+          sudo apt-get install --yes --no-install-recommends sysprof libsysprof-capture-4-dev build-essential pkg-config
+          bash desktop/packaging/qa/sysprof-owned.sh \
+            "$(realpath dist/rusty-stack-desktop-linux-x86_64.AppImage)" \
+            "$(realpath dist/appimage-abi.json)" "$summary" \
+            "$(realpath rusty-stack/target/debug/rusty-stack)"
+      - name: Upload only isolated mark counts and timing summaries
+        if: always() && steps.webkit-marks.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusty-stack-desktop-isolated-webkit-marks-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rusty-sysprof-summary.json
+          if-no-files-found: warn
+          retention-days: 14
 
   appimage-noble-compat:
     name: Standalone Debian security AppImage on Ubuntu 24.04

@@ -33,6 +33,8 @@ export async function verifyFrameLoader(newPage,origin) {
     await checkLinks.getByRole("link",{name:"Overview",exact:true}).click();
     await departed.getByRole("heading",{name:"Your ML workstation."}).waitFor();
     await checkLinks.getByRole("link",{name:"Checks",exact:true}).click();
+    // The main landmark persists across routes; wait for Checks to commit.
+    await departed.getByRole("heading",{name:"Check your workstation.",exact:true}).waitFor();
     const main=departed.getByRole("main");
     assert.equal(await main.evaluate(node=>node===document.activeElement),true);
     releaseDeparted();

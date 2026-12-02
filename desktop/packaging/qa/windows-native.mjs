@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {execFile,spawn,spawnSync} from "node:child_process";
+import {createHash} from "node:crypto";
 import {existsSync} from "node:fs";
 import {lstat,mkdir,readFile,realpath,writeFile} from "node:fs/promises";
 import os from "node:os";
@@ -322,12 +323,24 @@ async function optionalUiaFrames() {
     try { evidence.profileProof.after = await attestOwnedProfile(); }
     catch (error) { evidence.profileEndError = error.message; }
     if (captureJson !== null) {
+      if (observation.readMechanism === "visible-readonly-parts-sha256") {
+        const parts = observation.partReceipt;
+        assert.ok(Number.isInteger(parts?.partCount) && parts.partCount >= 2 && parts.partCount <= 256 &&
+          parts.bytes === Buffer.byteLength(captureJson,"utf8") &&
+          /^[0-9a-f]{64}$/.test(parts.sha256) &&
+          parts.sha256 === createHash("sha256").update(captureJson,"utf8").digest("hex"),
+        "Readonly multipart UTF-8 receipt did not retain its exact verified digest and length.");
+      }
       try { evidence.capture = JSON.parse(captureJson); }
       catch (error) {
         evidence.receiptParseError = error.message;
         evidence.partialCaptureJson = captureJson; // already bounded and from the exact readonly app control
         if (!failure) throw error;
       }
+    }
+    if (observation.readMechanism === "visible-readonly-parts-sha256") {
+      assert.equal(evidence.capture?.captureId,observation.partReceipt.captureId,
+        "The native multipart capture ID did not match the verified receipt.");
     }
     if (failure) throw Error("Native UIA " + failure.stage + " (turn " + failure.turn + "): " + failure.reason);
     if (evidence.profileEndError) throw Error(evidence.profileEndError);

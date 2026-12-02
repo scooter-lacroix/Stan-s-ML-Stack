@@ -210,96 +210,123 @@ if ($Route -eq 'Frames') {
         [RustyQaKeys]::Press($window, 13)
     }
 
-    function Read-ReadonlyTextChunks {
-        param ($TextProvider, [int] $ChunkUnits, [bool] $ValueReadOnly)
+    function Throw-ReadonlyTransportFailure {
+        param ([string] $TransportMessage)
+        $transportError = [InvalidOperationException]::new($TransportMessage)
+        $transportError.Data['rusty.qa.readonly.transport'] = $true
+        throw $transportError
+    }
+
+    function Update-FrameReadWitness {
+        param ([hashtable] $ReadWitness, [string] $PrefixCandidate)
+        if ([string]::IsNullOrEmpty($PrefixCandidate)) { return }
+        $prior = $ReadWitness.prefix
+        if ($prior) {
+            if (-not $prior.StartsWith($PrefixCandidate,[StringComparison]::Ordinal) -and
+                -not $PrefixCandidate.StartsWith($prior,[StringComparison]::Ordinal)) {
+                throw 'Readonly frame timing surfaces exposed conflicting text; no fallback is allowed.'
+            }
+        }
+        if ($PrefixCandidate.Length -gt $prior.Length) { $ReadWitness.prefix = $PrefixCandidate }
+        # Match only the schema and capture ID at the start of this same
+        # editor, never a string with a similar field elsewhere in the JSON.
+        if ($ReadWitness.prefix -cmatch '^\{"schemaVersion":1,"captureId":"([0-9a-f]{24})"[,}]') {
+            $ReadWitness.captureId = $Matches[1]
+        }
+    }
+
+    function Get-ReadonlyDocumentRange {
+        param ($TextProvider, [bool] $ValueReadOnly)
         $document = $TextProvider.DocumentRange
-        if ($null -eq $document) { throw 'The readonly frame timing control exposed no document range.' }
+        if ($null -eq $document) { Throw-ReadonlyTransportFailure 'The readonly frame timing control exposed no document range.' }
         $readOnly = $document.GetAttributeValue([System.Windows.Automation.TextPattern]::IsReadOnlyAttribute)
         # Some providers expose the readonly state on the value pattern only.
         # Never accept a conflicting writable result from either pattern.
         if (($readOnly -is [bool] -and -not $readOnly) -or ($readOnly -isnot [bool] -and -not $ValueReadOnly)) {
             throw 'Frame timing text lacked a readonly UI Automation attribute.'
         }
-        $start = [System.Windows.Automation.Text.TextPatternRangeEndpoint]::Start
-        $end = [System.Windows.Automation.Text.TextPatternRangeEndpoint]::End
-        $character = [System.Windows.Automation.Text.TextUnit]::Character
-        $cursor = $document.Clone()
-        $cursor.MoveEndpointByRange($end,$document,$start)
-        if ($cursor.CompareEndpoints($start,$document,$start) -ne 0 -or
-            $cursor.CompareEndpoints($end,$document,$start) -ne 0) {
-            throw 'Frame timing text did not start at the actual document range start.'
-        }
+        return $document
+    }
 
-        $whole = [Text.StringBuilder]::new()
-        $maxUnits = 300000
-        $responseUnits = 4096
-        while ($cursor.CompareEndpoints($start,$document,$end) -lt 0) {
-            $chunk = $cursor.Clone()
-            $moved = $chunk.MoveEndpointByUnit($end,$character,$ChunkUnits)
-            $remainingOrder = $chunk.CompareEndpoints($end,$document,$end)
-            if ($moved -le 0 -or $moved -gt $ChunkUnits -or $remainingOrder -gt 0 -or
-                ($moved -lt $ChunkUnits -and $remainingOrder -lt 0) -or
-                $chunk.CompareEndpoints($start,$cursor,$start) -ne 0 -or
-                $chunk.CompareEndpoints($end,$cursor,$start) -le 0) {
-                throw 'Frame timing text range did not make exact monotonic endpoint progress.'
-            }
-
-            # The UIA Character unit may span several UTF-16 code units.
-            # Bound each response separately, and never accept a clipped
-            # response or one shorter than the provider's moved units.
-            $text = $chunk.GetText($responseUnits + 1)
-            if ($null -eq $text -or $text.Length -lt $moved -or $text.Length -gt $responseUnits) {
-                throw 'The provider truncated a frame timing text range or exceeded its per-response bound.'
-            }
-            if ($whole.Length + $text.Length -gt $maxUnits) {
-                throw 'The accessible frame timing receipt exceeded its size bound.'
-            }
-            $null = $whole.Append($text)
-
-            $cursor.MoveEndpointByRange($end,$chunk,$end)
-            $cursor.MoveEndpointByRange($start,$chunk,$end)
-            if ($cursor.CompareEndpoints($start,$chunk,$end) -ne 0 -or
-                $cursor.CompareEndpoints($end,$chunk,$end) -ne 0) {
-                throw 'Frame timing text ranges were not exactly adjacent.'
-            }
-        }
-        if ($cursor.CompareEndpoints($start,$document,$end) -ne 0 -or $whole.Length -eq 0) {
-            throw 'The accessible frame timing receipt was empty or did not reach the document end.'
-        }
-        return $whole.ToString()
+    function Get-FrameJsonStatus {
+        param ([string] $Candidate)
+        if ([string]::IsNullOrWhiteSpace($Candidate) -or $Candidate.Length -gt 300000) { return 'incomplete' }
+        try { $document = ConvertFrom-Json -InputObject $Candidate -ErrorAction Stop }
+        catch { return 'incomplete' }
+        # This is a completeness check, not the independent release gate.
+        if (-not $Candidate.StartsWith('{',[StringComparison]::Ordinal) -or
+            -not $Candidate.EndsWith('}',[StringComparison]::Ordinal) -or
+            $document -isnot [pscustomobject] -or $document.schemaVersion -ne 1 -or
+            $document.captureId -cnotmatch '^[0-9a-f]{24}$' -or
+            $document.frameTimestampsMs -isnot [array] -or $document.events -isnot [array]) { return 'corrupt' }
+        return 'complete'
     }
 
     function Read-ReadonlyAutomationText {
-        param ([System.Windows.Automation.AutomationElement] $Control)
+        param ([System.Windows.Automation.AutomationElement] $Control, [ref] $ReadMechanism, [hashtable] $ReadWitness = @{})
         if ($Control.Current.Name -cne 'Frame timing JSON' -or
             $Control.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit) {
             throw 'The requested receipt is not the exact readonly diagnostic editor.'
         }
+
         $valuePattern = $null
         $valueReadOnly = $Control.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref] $valuePattern)
-        $valuePrefix = $null
+        $value = $null
+        $repeated = $null
+        $method = $null
         if ($valueReadOnly) {
             if (-not $valuePattern.Current.IsReadOnly) { throw 'Frame timing receipt was not exposed as readonly.' }
-            # Hosted WebView2 truncated this pattern to exactly 10,000
-            # characters. It is only corroboration; never the receipt.
-            $valuePrefix = [string]$valuePattern.Current.Value
-        }
-        $textPattern = $null
-        if (-not $Control.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern,[ref] $textPattern)) {
-            throw 'The installed WebView does not expose a complete readonly frame timing text range.'
+            $value = [string]$valuePattern.Current.Value
+            if ($value.Length -gt 300000) { throw 'The accessible frame timing receipt exceeded its size bound.' }
+            Update-FrameReadWitness $ReadWitness $value
+            $valueStatus = Get-FrameJsonStatus $value
+            if ($valueStatus -eq 'corrupt') { throw 'The readonly ValuePattern text was a corrupt or unrelated JSON object.' }
+            if ($valueStatus -eq 'complete') {
+                $repeated = [string]$valuePattern.Current.Value
+                $method = 'valuepattern-whole-document'
+            }
         }
 
-        $value = Read-ReadonlyTextChunks $textPattern 1021 $valueReadOnly
-        $repeated = Read-ReadonlyTextChunks $textPattern 769 $valueReadOnly
-        if (-not [string]::Equals($value,$repeated,[StringComparison]::Ordinal) -or
-            ($null -ne $valuePrefix -and ([string]::IsNullOrEmpty($valuePrefix) -or
-                -not $value.StartsWith($valuePrefix,[StringComparison]::Ordinal)))) {
-            throw 'The readonly UI Automation frame timing text changed or was inconsistent across bounded reads.'
+        if (-not $method) {
+            # Hosted ValuePattern returned exactly 10,000 units; keep its
+            # observed prefix for identity, never accept an incomplete object.
+            $textPattern = $null
+            if (-not $Control.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern,[ref] $textPattern)) {
+                Throw-ReadonlyTransportFailure 'The installed WebView does not expose a complete readonly frame timing text range.'
+            }
+            $firstDocument = Get-ReadonlyDocumentRange $textPattern $valueReadOnly
+            $secondDocument = Get-ReadonlyDocumentRange $textPattern $valueReadOnly
+            try {
+                $value = $firstDocument.GetText(300001)
+                $repeated = $secondDocument.GetText(300001)
+            } catch {
+                Throw-ReadonlyTransportFailure "Ordinary readonly document could not be read (providerErrorType=$($_.Exception.GetType().Name))."
+            }
+            $method = 'textpattern-whole-document'
         }
-        # Preserve Unicode exactly, including astral characters spanning
-        # multiple code units, and fail closed on malformed surrogate data.
+        if ($valueReadOnly -and -not $valuePattern.Current.IsReadOnly) {
+            throw 'Frame timing receipt was no longer readonly during verification.'
+        }
+        if ($value.Length -gt 300000 -or $repeated.Length -gt 300000) {
+            throw 'The accessible frame timing receipt exceeded its size bound.'
+        }
+        if (-not [string]::Equals($value,$repeated,[StringComparison]::Ordinal)) {
+            throw 'The readonly UI Automation frame timing text changed or was inconsistent across whole-document reads.'
+        }
+        Update-FrameReadWitness $ReadWitness $value
+        $status = Get-FrameJsonStatus $value
+        if ($status -eq 'corrupt') { throw 'The readonly whole-document text was a corrupt or unrelated JSON object.' }
+        if ($status -ne 'complete') {
+            Throw-ReadonlyTransportFailure "Ordinary readonly whole-document reads did not contain a complete frame JSON object (firstUnits=$($value.Length); repeatUnits=$($repeated.Length))."
+        }
+        if ($ReadWitness.prefix -and -not $value.StartsWith($ReadWitness.prefix,[StringComparison]::Ordinal)) {
+            throw 'The complete frame result did not cover the readonly provider prefix.'
+        }
+        # Preserve valid Unicode exactly before the native producer/transport
+        # bytes are parsed and independently checked by the frame gate.
         $utf16 = [Text.UnicodeEncoding]::new($false,$false,$true)
         $null = $utf16.GetByteCount($value)
+        if ($null -ne $ReadMechanism) { $ReadMechanism.Value = $method }
         return $value
     }
 
@@ -454,6 +481,141 @@ if ($Route -eq 'Frames') {
             Start-Sleep -Milliseconds 32
         }
     }
+    function Read-OwnedFramePartMetadata {
+        [RustyQaKeys]::AssertForeground($window)
+        $group = Find-AppControl 'Frame timing JSON part metadata'
+        if ($null -eq $group) { return $null }
+        if ($group.Current.ControlType -ne [System.Windows.Automation.ControlType]::Group) {
+            throw 'Frame part metadata did not expose its exact owned accessible group.'
+        }
+        $condition = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Text)
+        $metadataText = $group.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+        if ($metadataText.Count -gt 16) { throw 'The exact owned frame part metadata group exceeded its expected control bound.' }
+        $metadata = @{}
+        foreach ($item in $metadataText) {
+            $line = $item.Current.Name
+            $field = $null
+            $parsedValue = $null
+            if ($line -cmatch '^Capture ID: ([0-9a-f]{24})$') {
+                $field='captureId'; $parsedValue=$Matches[1]
+            } elseif ($line -cmatch '^UTF-8 bytes: ([1-9][0-9]{0,6})$') {
+                $field='bytes'; $parsedValue=[int]$Matches[1]
+            } elseif ($line -cmatch '^Part ([1-9][0-9]{0,2}) of ([1-9][0-9]{0,2})$') {
+                if ($metadata.ContainsKey('index') -or $metadata.ContainsKey('count')) { throw 'Frame part index metadata was not unique.' }
+                $metadata.index=[int]$Matches[1]; $metadata.count=[int]$Matches[2]
+            } elseif ($line -cmatch '^SHA-256: ([0-9a-f]{64})$') {
+                $field='sha256'; $parsedValue=$Matches[1]
+            } elseif ($line -ceq 'SHA-256 unavailable') {
+                throw 'The owned frame report could not calculate its visible SHA-256.'
+            }
+            if ($field) {
+                if ($metadata.ContainsKey($field)) { throw 'Frame part metadata contained duplicate known fields.' }
+                $metadata[$field]=$parsedValue
+            }
+        }
+        [RustyQaKeys]::AssertForeground($window)
+        if ($metadata.Count -eq 5) { return $metadata }
+        return $null
+    }
+
+    function Read-OwnedFramePartText {
+        param ([System.Windows.Automation.AutomationElement] $PartEditor)
+        [RustyQaKeys]::AssertForeground($window)
+        if ($PartEditor.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit -or
+            $PartEditor.Current.Name -cne 'Frame timing JSON part') {
+            throw 'The requested report part is not the exact owned readonly editor.'
+        }
+        $null = Reveal-OwnedNamedControl $PartEditor 'Frame timing JSON part'
+        $partValue = $null
+        if ($PartEditor.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref] $partValue)) {
+            if (-not $partValue.Current.IsReadOnly) { throw 'The frame report part was not readonly.' }
+            $value = $partValue.Current.Value
+            $repeated = $partValue.Current.Value
+            if (-not $partValue.Current.IsReadOnly) { throw 'The frame report part was no longer readonly.' }
+        } else {
+            $partText = $null
+            if (-not $PartEditor.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern,[ref] $partText)) {
+                throw 'The owned readonly frame report part was inaccessible.'
+            }
+            $firstPartRange = Get-ReadonlyDocumentRange $partText $false
+            $secondPartRange = Get-ReadonlyDocumentRange $partText $false
+            $value = $firstPartRange.GetText(4097)
+            $repeated = $secondPartRange.GetText(4097)
+        }
+        [RustyQaKeys]::AssertForeground($window)
+        if ([string]::IsNullOrEmpty($value) -or $value.Length -gt 4096 -or
+            -not [string]::Equals($value,$repeated,[StringComparison]::Ordinal)) {
+            throw 'The exact readonly frame report part changed or exceeded its visible size bound.'
+        }
+        return $value
+    }
+
+    function Assert-SameFramePartMetadata {
+        param ([hashtable] $ActualPart,[hashtable] $OriginalPart,[int] $ExpectedIndex)
+        if ($null -eq $ActualPart -or $ActualPart.index -ne $ExpectedIndex -or $ActualPart.captureId -cne $OriginalPart.captureId -or
+            $ActualPart.count -ne $OriginalPart.count -or $ActualPart.bytes -ne $OriginalPart.bytes -or
+            $ActualPart.sha256 -cne $OriginalPart.sha256) {
+            throw "Readonly frame part $ExpectedIndex changed identity, count, bytes, digest or index."
+        }
+    }
+
+    function Read-VerifiedFrameReportParts {
+        param ([hashtable] $SameCaptureWitness)
+        if ($SameCaptureWitness.captureId -cnotmatch '^[0-9a-f]{24}$' -or [string]::IsNullOrEmpty($SameCaptureWitness.prefix)) {
+            throw 'A scoped readonly capture ID could not be established; visible parts will not be opened.'
+        }
+        $showParts = Wait-WhileForeground { Find-FrameButton 'Read report in parts' } 'visible report parts control'
+        $null = Reveal-OwnedNamedControl $showParts 'Read report in parts'
+        Focus-AndPressEnter $showParts 'Read report in parts'
+        $null = Wait-WhileForeground { Find-AppControl 'Frame timing JSON parts' } 'report parts view'
+        $first = Wait-WhileForeground { Read-OwnedFramePartMetadata } 'complete report part metadata and SHA-256'
+        if ($first.captureId -cne $SameCaptureWitness.captureId -or $first.index -ne 1 -or
+            $first.count -lt 2 -or $first.count -gt 256 -or $first.bytes -gt 900000) {
+            throw 'The visible multipart report was not the same bounded readonly capture.'
+        }
+
+        $utf8 = [Text.UTF8Encoding]::new($false,$true)
+        $builder = [Text.StringBuilder]::new()
+        $actualBytes = 0
+        for ($partIndex = 1; $partIndex -le $first.count; $partIndex++) {
+            if ($partIndex -gt 1) {
+                $next = Wait-WhileForeground { Find-FrameButton 'Next report part' } 'next report part button'
+                $null = Reveal-OwnedNamedControl $next 'Next report part'
+                if (-not $next.Current.IsEnabled) { throw 'The current readonly report ended before its stated part count.' }
+                Focus-AndPressEnter $next 'Next report part'
+            }
+            $visiblePart = Wait-WhileForeground {
+                param($wantedIndex)
+                $candidatePart = Read-OwnedFramePartMetadata
+                if ($candidatePart -and $candidatePart.index -eq $wantedIndex) { $candidatePart }
+            } "visible report part $partIndex" -ForegroundArguments @($partIndex)
+            Assert-SameFramePartMetadata $visiblePart $first $partIndex
+            $editor = Wait-WhileForeground { Find-AppControl 'Frame timing JSON part' } 'exact readonly report part editor'
+            $partText = Read-OwnedFramePartText $editor
+            Assert-SameFramePartMetadata (Read-OwnedFramePartMetadata) $first $partIndex
+            $partBytes = $utf8.GetByteCount($partText)
+            if ($partBytes -le 0 -or $partBytes -gt 4096 -or
+                $actualBytes+$partBytes -gt $first.bytes -or $builder.Length+$partText.Length -gt 300000) {
+                throw 'A visible readonly frame report part exceeded its byte or text bound.'
+            }
+            $actualBytes += $partBytes
+            $null = $builder.Append($partText)
+        }
+        $finalNext = Find-FrameButton 'Next report part'
+        if ($null -eq $finalNext -or $finalNext.Current.IsEnabled) { throw 'The last owned report part did not close the expected navigation range.' }
+        $value = $builder.ToString()
+        if ($actualBytes -ne $first.bytes -or -not $value.StartsWith($SameCaptureWitness.prefix,[StringComparison]::Ordinal) -or
+            (Get-FrameJsonStatus $value) -ne 'complete') {
+            throw 'The assembled readonly frame parts did not match the original capture prefix, byte length, or raw JSON shape.'
+        }
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $actualDigest = [BitConverter]::ToString($sha.ComputeHash($utf8.GetBytes($value))).Replace('-','').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+        if ($actualDigest -cne $first.sha256) { throw 'The assembled readonly frame parts did not match the visible SHA-256.' }
+        return @{value=$value;attestation=@{captureId=$first.captureId;bytes=$actualBytes;partCount=$first.count;sha256=$actualDigest}}
+    }
+
     function Read-FrameReceipt {
         [RustyQaKeys]::AssertForeground($window)
         $reopenPressed = $watch.Elapsed.TotalMilliseconds
@@ -467,8 +629,19 @@ if ($Route -eq 'Frames') {
             $field = Wait-WhileForeground { Find-AppControl 'Frame timing JSON' } 'readonly frame timing JSON'
         }
         [RustyQaKeys]::AssertForeground($window)
-        $value = Read-ReadonlyAutomationText $field
+        $readMechanism = $null
+        $sameCaptureWitness = @{}
+        try { $value = Read-ReadonlyAutomationText $field ([ref]$readMechanism) $sameCaptureWitness }
+        catch {
+            if ($_.Exception.Data['rusty.qa.readonly.transport'] -ne $true) { throw }
+            $receipt.primaryReadTransportReason = $_.Exception.Message
+            $assembled = Read-VerifiedFrameReportParts $sameCaptureWitness
+            $readMechanism = 'visible-readonly-parts-sha256'
+            $value = $assembled.value
+            $receipt.partReceipt = $assembled.attestation
+        }
         [RustyQaKeys]::AssertForeground($window)
+        $receipt.readMechanism = $readMechanism
         $receipt.reopen = @{pressedMs=$reopenPressed;observedMs=$reopenObserved}
         $receipt.readAtMs = $watch.Elapsed.TotalMilliseconds
         $receipt.captureJson = $value

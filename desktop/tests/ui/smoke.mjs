@@ -6,6 +6,7 @@ import {mkdir, readFile} from "node:fs/promises";
 import {createRequire} from "node:module";
 import {desktopSampleHost, frameSample, sampleIdle} from "./perf.mjs";
 import {verifyFirstFrameActivation,verifyFrameLoader} from "./frame-loader.mjs";
+import {monitorReportDigest,verifyReportParts} from "./report-parts.mjs";
 import {verifyStableRuntimeViews} from "./runtime-view.mjs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
@@ -647,6 +648,7 @@ const runAll = async () => {
     await verifyFrameLoader(newPage,origin);
     const diagnostics = await newPage({viewport:{width:1180,height:790},reducedMotion:"reduce"});
     try {
+      await monitorReportDigest(diagnostics);
       const control = name=>diagnostics.getByRole("button",{name,exact:true});
       const latest = () => diagnostics.getByRole("textbox",{name:"Frame timing JSON",exact:true});
       const links = diagnostics.getByRole("navigation");
@@ -721,6 +723,10 @@ const runAll = async () => {
       assert.ok(capture.frameTimestampsMs[capture.active.firstFrameIndex]<=capture.active.fromMs);
       assert.ok(capture.frameTimestampsMs[capture.active.lastFrameIndex]>capture.active.toMs);
       assert.equal(await diagnostics.evaluate(() => window.fixtureCalls.some(([name]) => /frame|diagnostic/.test(name))),false);
+      await verifyReportParts(diagnostics,raw,async page=>{
+        await audit(page,"frame timing report parts at 300 CSS px");
+        if(outputPath) await page.locator("#frame-timing-json-panel").screenshot({path:path.join(outputPath,"frame-report-parts-300.png")});
+      });
       if(outputPath) await diagnostics.locator("#frame-diagnostics").screenshot({path:path.join(outputPath,"frame-diagnostics-1180.png")});
       await diagnostics.setViewportSize({width:600,height:480});
       await noOverflow(diagnostics,"frame diagnostics at 600");
@@ -736,6 +742,7 @@ const runAll = async () => {
       const canceled=JSON.parse(await latest().inputValue());
       assert.equal(canceled.status,"cancelled");
       assert.notEqual(canceled.captureId,capture.captureId);
+      assert.equal(await control("Read report in parts").count(),0,"A short report needs only the full editor.");
 
       await control("Measure frame timing").click();
       await control("Start 8-second capture").click();

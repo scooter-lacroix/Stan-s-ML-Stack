@@ -9,7 +9,11 @@ if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
 
 Add-Type -TypeDefinition @'
 using System;
-using System.Globalization;
+public static class RustyQaKeys {
+    public static void AssertForeground(IntPtr checkedWindow) {
+        if (checkedWindow == IntPtr.Zero) throw new InvalidOperationException("Missing exact owned test window");
+    }
+}
 
 namespace System.Windows.Automation {
     public class Condition {}
@@ -19,6 +23,7 @@ namespace System.Windows.Automation {
         public static readonly ControlType Edit = new ControlType("ControlType.Edit");
         public static readonly ControlType Button = new ControlType("ControlType.Button");
         public static readonly ControlType Text = new ControlType("ControlType.Text");
+        public static readonly ControlType Group = new ControlType("ControlType.Group");
         public string ProgrammaticName { get; private set; }
         private ControlType(string name) { ProgrammaticName = name; }
     }
@@ -34,15 +39,15 @@ namespace System.Windows.Automation {
     public sealed class TestDocument {
         public string Text;
         public string ChangedText;
+        public string OverrideValueText;
         public int RangeReads;
+        public int ValueReads;
         public int ValueCap = 10000;
-        public int TextCap = 10000;
+        public int WholeCap = 10000;
         public bool SupportsText = true;
         public bool SupportsValue = true;
         public bool ValueReadOnly = true;
         public object RangeReadOnly = true;
-        public bool NoProgress;
-        public bool BrokenAdjacency;
     }
     public sealed class ValuePattern {
         public static readonly object Pattern = new object();
@@ -50,17 +55,23 @@ namespace System.Windows.Automation {
         public ValuePattern(TestDocument source) { document = source; }
         public ValuePattern Current { get { return this; } }
         public bool IsReadOnly { get { return document.ValueReadOnly; } }
-        public string Value { get { return document.Text.Substring(0, Math.Min(document.ValueCap,document.Text.Length)); } }
+        public string Value {
+            get {
+                document.ValueReads++;
+                var observed = document.OverrideValueText ?? document.Text;
+                return observed.Substring(0, Math.Min(document.ValueCap,observed.Length));
+            }
+        }
     }
     public sealed class TextPattern {
         public static readonly object Pattern = new object();
         public static readonly object IsReadOnlyAttribute = new object();
         private readonly TestDocument document;
         public TextPattern(TestDocument source) { document = source; }
-        public Text.TestRange DocumentRange {
+        public TestRange DocumentRange {
             get {
                 document.RangeReads++;
-                return new Text.TestRange(document, document.RangeReads > 1 && document.ChangedText != null
+                return new TestRange(document, document.RangeReads > 1 && document.ChangedText != null
                     ? document.ChangedText : document.Text);
             }
         }
@@ -77,6 +88,15 @@ namespace System.Windows.Automation {
         public bool HasKeyboardFocus { get; set; }
         public bool IsOffscreen { get; set; }
         public TestDocument Document { get; set; }
+        public AutomationElement[] MetadataChildren { get; set; }
+        public AutomationElement[] FindAll(TreeScope scope, Condition requested) {
+            var property = requested as PropertyCondition;
+            if (ControlType != ControlType.Group || MetadataChildren == null || scope != TreeScope.Descendants ||
+                property == null || property.Property != ControlTypeProperty ||
+                !Object.ReferenceEquals(property.Value, ControlType.Text))
+                throw new InvalidOperationException("Unscoped part metadata lookup");
+            return MetadataChildren;
+        }
         public bool TryGetCurrentPattern(object pattern, out object value) {
             value = null;
             if (Document == null) return false;
@@ -87,52 +107,12 @@ namespace System.Windows.Automation {
         public AutomationElement(string name, ControlType controlType) { Name = name; ControlType = controlType; }
     }
     public sealed class ElementNotAvailableException : Exception {}
-}
-namespace System.Windows.Automation.Text {
-    public enum TextPatternRangeEndpoint { Start, End }
-    public enum TextUnit { Character }
     public sealed class TestRange {
         private readonly TestDocument document;
         private readonly string payload;
-        private readonly int[] boundaries;
-        private int start, end;
-        public TestRange(TestDocument source, string text) {
-            document=source; payload=text;
-            var offsets=StringInfo.ParseCombiningCharacters(text);
-            boundaries=new int[offsets.Length+1];
-            offsets.CopyTo(boundaries,0);
-            boundaries[offsets.Length]=text.Length;
-            end=offsets.Length;
-        }
-        public TestRange Clone() { return (TestRange)MemberwiseClone(); }
+        public TestRange(TestDocument source, string text) { document=source; payload=text; }
         public object GetAttributeValue(object attribute) { return document.RangeReadOnly; }
-        private int At(TextPatternRangeEndpoint endpoint) {
-            return endpoint == TextPatternRangeEndpoint.Start ? start : end;
-        }
-        public int CompareEndpoints(TextPatternRangeEndpoint endpoint, TestRange target, TextPatternRangeEndpoint targetEndpoint) {
-            return At(endpoint).CompareTo(target.At(targetEndpoint));
-        }
-        private void Put(TextPatternRangeEndpoint endpoint, int position) {
-            if (endpoint == TextPatternRangeEndpoint.Start) { start=position; end=Math.Max(start,end); }
-            else { end=position; start=Math.Min(start,end); }
-        }
-        public void MoveEndpointByRange(TextPatternRangeEndpoint endpoint, TestRange target, TextPatternRangeEndpoint targetEndpoint) {
-            var position=target.At(targetEndpoint);
-            if (document.BrokenAdjacency && position>0 && endpoint==TextPatternRangeEndpoint.Start) position--;
-            Put(endpoint,position);
-        }
-        public int MoveEndpointByUnit(TextPatternRangeEndpoint endpoint, TextUnit ignored, int count) {
-            if (document.NoProgress) return 0;
-            var old=At(endpoint);
-            Put(endpoint, Math.Min(boundaries.Length-1, old+count));
-            return At(endpoint)-old;
-        }
-        public string GetText(int requested) {
-            var length=boundaries[end]-boundaries[start];
-            if (requested >= 0) length=Math.Min(length,requested);
-            length=Math.Min(length,document.TextCap);
-            return payload.Substring(boundaries[start],length);
-        }
+        public string GetText(int requested) { return payload.Substring(0,Math.Min(Math.Min(requested,document.WholeCap),payload.Length)); }
     }
 }
 '@
@@ -153,7 +133,7 @@ $automation | Add-Member -MemberType ScriptMethod -Name FindAll -Value {
     $byName,$byType = $Condition.Conditions
     if ([object]::ReferenceEquals($byType.Value,[System.Windows.Automation.ControlType]::Button)) {
         if ($byName.Property -cne 'Name' -or $byType.Property -cne 'ControlType' -or
-            $byName.Value -cnotin @('Measure frame timing','Start 8-second capture','Cancel frame capture')) {
+            $byName.Value -cnotin @('Measure frame timing','Start 8-second capture','Cancel frame capture','Read report in parts','Next report part')) {
             throw 'Unexpected or too-broad diagnostic control query.'
         }
         if ($this.Buttons.ContainsKey($byName.Value)) {
@@ -272,7 +252,8 @@ if ($preparedState.controls[$measure.Name].present -or -not $preparedState.contr
 
 # Execute the same production reader against a provider with Windows' observed
 # 10,000-character ValuePattern cap, not a rewritten approximation.
-foreach ($receiptHelperName in @('Read-ReadonlyTextChunks','Read-ReadonlyAutomationText')) {
+foreach ($receiptHelperName in @('Throw-ReadonlyTransportFailure','Update-FrameReadWitness','Get-ReadonlyDocumentRange',
+    'Get-FrameJsonStatus','Read-ReadonlyAutomationText')) {
     $receiptHelper = @($ast.FindAll({
         param($item)
         $item -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -ceq $receiptHelperName
@@ -284,46 +265,167 @@ foreach ($receiptHelperName in @('Read-ReadonlyTextChunks','Read-ReadonlyAutomat
 $rocket = [char]::ConvertFromUtf32(0x1F680)
 $combining = [string][char]0x0301
 $unicode = "$rocket" + 'e' + $combining + [string][char]0x6771
-$expected = '{"schemaVersion":1,"note":"' + (('node-' + $unicode) * 1300) + '","complete":true}'
+$captureId = '0123456789abcdef01234567'
+$openJson = '{"schemaVersion":1,"captureId":"' + $captureId + '","frameTimestampsMs":[17],"events":[],"note":"'
+$closeJson = '","complete":true}'
+$expected = $openJson + (('node-' + $unicode) * 1300) + $closeJson
 $editor = [System.Windows.Automation.AutomationElement]::new('Frame timing JSON',[System.Windows.Automation.ControlType]::Edit)
 $document = [System.Windows.Automation.TestDocument]::new()
 $document.Text = $expected
+$document.WholeCap = 300001
 $editor.Document = $document
-$value = Read-ReadonlyAutomationText $editor
+$mechanism = $null
+$proof = @{}
+$value = Read-ReadonlyAutomationText $editor ([ref]$mechanism) $proof
 if ($value -cne $expected) {
     throw "Expected exact complete readonly JSON ($($expected.Length) UTF-16 units); got $($value.Length)."
 }
-if ($document.RangeReads -ne 2 -or -not (($value | ConvertFrom-Json).complete)) {
-    throw 'Expected two independent document ranges and a complete JSON document.'
+if ($document.RangeReads -ne 2 -or $mechanism -cne 'textpattern-whole-document' -or $proof.captureId -cne $captureId -or
+    -not (($value | ConvertFrom-Json).complete)) { throw 'Expected two whole document reads of a genuine complete readonly JSON object.' }
+
+$wholeValue = [System.Windows.Automation.TestDocument]::new()
+$wholeValue.Text = $expected
+$wholeValue.ValueCap = 300001
+$wholeValue.SupportsText = $false
+$editor.Document = $wholeValue
+$value = Read-ReadonlyAutomationText $editor ([ref]$mechanism)
+if ($value -cne $expected -or $wholeValue.ValueReads -ne 2 -or $wholeValue.RangeReads -ne 0 -or
+    $mechanism -cne 'valuepattern-whole-document') { throw 'An independently repeated complete readonly ValuePattern needs no alternate transport.' }
+
+$clipped = [System.Windows.Automation.TestDocument]::new()
+$clipped.Text = $expected
+$editor.Document = $clipped
+$clippedProof = @{}
+$clippedFailure = $null
+try { $null = Read-ReadonlyAutomationText $editor ([ref]$mechanism) $clippedProof } catch { $clippedFailure = $_.Exception }
+if ($clippedFailure.Data['rusty.qa.readonly.transport'] -ne $true -or $clipped.RangeReads -ne 2 -or
+    $clippedProof.captureId -cne $captureId -or $clippedProof.prefix -cne $expected.Substring(0,10000)) {
+    throw 'Clipped whole reads are not a complete receipt, but must retain a scoped same-editor prefix for the visible fallback.'
 }
-$value = Read-ReadonlyAutomationText $editor
-if ($value -cne $expected -or $document.RangeReads -ne 4) { throw 'A repeat read did not return immutable exact Unicode.' }
 
 function Assert-ReceiptRejected {
-    param ([scriptblock] $ArrangeFault,[string] $ExpectedMessage)
+    param ([scriptblock] $ArrangeFault,[string] $ExpectedMessage,[bool] $ExpectedTransport = $false)
     $badDocument = [System.Windows.Automation.TestDocument]::new()
     $badDocument.Text = $expected
     & $ArrangeFault $badDocument
     $editor.Document = $badDocument
     $failureMessage = $null
-    try { $null = Read-ReadonlyAutomationText $editor } catch { $failureMessage = $_.Exception.Message }
-    if ($failureMessage -notmatch $ExpectedMessage) {
-        throw "Expected readonly receipt rejection '$ExpectedMessage'; got '$failureMessage'."
+    $transport = $false
+    try { $null = Read-ReadonlyAutomationText $editor }
+    catch {
+        $failureMessage = $_.Exception.Message
+        $transport = $_.Exception.Data['rusty.qa.readonly.transport'] -eq $true
+    }
+    if ($failureMessage -notmatch $ExpectedMessage -or $transport -ne $ExpectedTransport) {
+        throw "Expected readonly rejection '$ExpectedMessage' (transport=$ExpectedTransport); got '$failureMessage' (transport=$transport)."
     }
 }
-Assert-ReceiptRejected { param($fault) $fault.SupportsText = $false } 'complete readonly frame timing text range'
+Assert-ReceiptRejected { param($fault) $fault.SupportsText = $false } 'complete readonly frame timing text range' $true
 Assert-ReceiptRejected { param($fault) $fault.ValueReadOnly = $false } 'not exposed as readonly'
 Assert-ReceiptRejected { param($fault) $fault.RangeReadOnly = $false } 'lacked a readonly'
-Assert-ReceiptRejected { param($fault) $fault.NoProgress = $true } 'monotonic endpoint progress'
-Assert-ReceiptRejected { param($fault) $fault.BrokenAdjacency = $true } 'not exactly adjacent'
-Assert-ReceiptRejected { param($fault) $fault.TextCap = 100 } '(truncated|response)'
-Assert-ReceiptRejected { param($fault) $fault.Text = 'z' * 300001 } 'size bound'
-Assert-ReceiptRejected { param($fault) $fault.Text = 'e' + ($combining * 8200) } '(truncated|response)'
-Assert-ReceiptRejected { param($fault) $fault.ChangedText = $expected.Replace('true}','false}') } 'changed or was inconsistent'
-Assert-ReceiptRejected { param($fault) $fault.Text = ('z' * 12000) + [string][char]0xD800 } '(Unable to translate|fallback|surrogate)'
+Assert-ReceiptRejected { param($fault) $fault.Text = 'z' * 300001; $fault.WholeCap = 300001 } 'size bound'
+Assert-ReceiptRejected {
+    param($fault)
+    $fault.ChangedText = $expected.Replace('true}','false}')
+    $fault.WholeCap = 300001
+} 'changed or was inconsistent'
+Assert-ReceiptRejected {
+    param($fault)
+    $fault.OverrideValueText = $expected.Replace('node-','code-')
+    $fault.WholeCap = 300001
+} 'conflicting text'
+Assert-ReceiptRejected { param($fault) $fault.Text = '{"schemaVersion":1,"captureId":"0123456789abcdef01234567"}' } 'corrupt or unrelated'
+Assert-ReceiptRejected {
+    param($fault)
+    $fault.Text = $openJson + ('z' * 12000) + [string][char]0xD800 + $closeJson
+    $fault.WholeCap = 300001
+} '(Unable to translate|fallback|surrogate)'
 $bounded = [System.Windows.Automation.TestDocument]::new()
-$bounded.Text = 'z' * 300000
+$bounded.Text = $openJson + ('z' * (300000-$openJson.Length-$closeJson.Length)) + $closeJson
+$bounded.WholeCap = 300001
 $bounded.SupportsValue = $false
 $editor.Document = $bounded
 if ((Read-ReadonlyAutomationText $editor).Length -ne 300000) { throw 'The exact total bound should be accepted without ValuePattern.' }
-'Production readonly reader reconstructed over 10,000 UTF-16 units exactly, checked Unicode and rejected truncation, staleness and invalid bounds.'
+'Production repeated whole Value/Text reads require exact complete readonly JSON and mark genuine clipping without accepting a partial report.'
+
+
+foreach ($pagedHelperName in @('Wait-WhileForeground','Reveal-OwnedNamedControl','Read-OwnedFramePartMetadata',
+    'Read-OwnedFramePartText','Assert-SameFramePartMetadata','Read-VerifiedFrameReportParts')) {
+    $pagedHelper = @($ast.FindAll({
+        param($item)
+        $item -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -ceq $pagedHelperName
+    },$true))
+    if ($pagedHelper.Count -ne 1) { throw "Missing production paged helper $pagedHelperName." }
+    . ([scriptblock]::Create($pagedHelper[0].Extent.Text))
+}
+
+$window = [IntPtr]123
+$encoding = [Text.UTF8Encoding]::new($false,$true)
+$testParts = [Collections.Generic.List[string]]::new()
+$partBuilder = [Text.StringBuilder]::new()
+$partBytes = 0
+$characters = [Globalization.StringInfo]::GetTextElementEnumerator($expected)
+while ($characters.MoveNext()) {
+    $glyph = $characters.GetTextElement()
+    $glyphSize = $encoding.GetByteCount($glyph)
+    if ($partBytes+$glyphSize -gt 4096) {
+        $testParts.Add($partBuilder.ToString())
+        $null = $partBuilder.Clear()
+        $partBytes = 0
+    }
+    $null = $partBuilder.Append($glyph)
+    $partBytes += $glyphSize
+}
+$testParts.Add($partBuilder.ToString())
+$bytes = $encoding.GetBytes($expected)
+$digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+$partUi = @{index=0; captureId=$captureId; bytes=$bytes.Length; digest=$digest; tamperedPart=$null; inconsistentMetadata=$false}
+$startParts = [System.Windows.Automation.AutomationElement]::new('Read report in parts',[System.Windows.Automation.ControlType]::Button)
+$nextPart = [System.Windows.Automation.AutomationElement]::new('Next report part',[System.Windows.Automation.ControlType]::Button)
+$metadataGroup = [System.Windows.Automation.AutomationElement]::new('Frame timing JSON part metadata',[System.Windows.Automation.ControlType]::Group)
+$pageEditor = [System.Windows.Automation.AutomationElement]::new('Frame timing JSON part',[System.Windows.Automation.ControlType]::Edit)
+$pageEditor.Document = [System.Windows.Automation.TestDocument]::new()
+$automation.Buttons[$startParts.Name] = $startParts
+$automation.Buttons[$nextPart.Name] = $nextPart
+$automation.Named[$metadataGroup.Name] = $metadataGroup
+$automation.Named[$pageEditor.Name] = $pageEditor
+$automation.Named['Frame timing JSON parts'] = [System.Windows.Automation.AutomationElement]::new('Frame timing JSON parts',[System.Windows.Automation.ControlType]::Text)
+
+# Mock only the OS input action. The production reader still uses its real
+# names, scope, index/navigation, byte budget, prefix, and SHA checks.
+function Focus-AndPressEnter {
+    param($Control,[string]$Label)
+    if ($Control.Name -cne $Label -or -not $Control.IsEnabled) { throw 'Fixture received an unrelated or disabled action.' }
+    if ($Label -ceq 'Read report in parts') { $partUi.index = 1 }
+    elseif ($Label -ceq 'Next report part') { $partUi.index++ }
+    else { throw 'Fixture received an unrelated action.' }
+    $shownDigest = if ($partUi.inconsistentMetadata -and $partUi.index -gt 1) { '0' * 64 } else { $partUi.digest }
+    $metadataGroup.MetadataChildren = @(
+        "Capture ID: $($partUi.captureId)", "UTF-8 bytes: $($partUi.bytes)",
+        "Part $($partUi.index) of $($testParts.Count)", "SHA-256: $shownDigest"
+    ) | ForEach-Object { [System.Windows.Automation.AutomationElement]::new($_,[System.Windows.Automation.ControlType]::Text) }
+    $pageEditor.Document.Text = $testParts[$partUi.index-1]
+    if ($partUi.index -eq $partUi.tamperedPart) { $pageEditor.Document.Text = $pageEditor.Document.Text.Replace('node-','code-') }
+    $nextPart.IsEnabled = $partUi.index -lt $testParts.Count
+}
+
+$assembled = Read-VerifiedFrameReportParts @{captureId=$captureId;prefix=$expected.Substring(0,10000)}
+if ($assembled.value -cne $expected -or $assembled.attestation.sha256 -cne $digest -or
+    $assembled.attestation.bytes -ne $bytes.Length -or $assembled.attestation.partCount -ne $testParts.Count -or
+    $partUi.index -ne $testParts.Count) { throw 'Production multipart receipt did not reconstruct exact UTF-8 or certify its true visible parts.' }
+
+function Assert-PagedReceiptRejected {
+    param([scriptblock]$Fault,[string]$ExpectedFailure)
+    $partUi.captureId=$captureId; $partUi.bytes=$bytes.Length; $partUi.digest=$digest; $partUi.tamperedPart=$null; $partUi.inconsistentMetadata=$false
+    & $Fault
+    $failureMessage=$null
+    try { $null = Read-VerifiedFrameReportParts @{captureId=$captureId;prefix=$expected.Substring(0,10000)} }
+    catch { $failureMessage=$_.Exception.Message }
+    if ($failureMessage -notmatch $ExpectedFailure) { throw "Expected paged receipt rejection '$ExpectedFailure', got '$failureMessage'." }
+}
+Assert-PagedReceiptRejected { $partUi.captureId='ffffffffffffffffffffffff' } 'not the same bounded'
+Assert-PagedReceiptRejected { $partUi.bytes++ } 'byte length'
+Assert-PagedReceiptRejected { $partUi.inconsistentMetadata=$true } 'changed identity'
+Assert-PagedReceiptRejected { $partUi.digest='0' * 64 } 'did not match the visible SHA-256'
+Assert-PagedReceiptRejected { $partUi.tamperedPart=$testParts.Count } 'SHA-256'
+'Production verifies same-identity ordered readonly visible parts with strict UTF-8 bytes, raw JSON and SHA-256; corrupt parts stay rejected.'

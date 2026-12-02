@@ -8,6 +8,7 @@ import {performance} from "node:perf_hooks";
 import {promisify} from "node:util";
 import {setTimeout as sleep} from "node:timers/promises";
 import {findAppPid,sampleProcessTree} from "./process-tree.mjs";
+import {runNavigationTyping} from "./native-workload.mjs";
 import {measureIdle,summarizeIdle} from "./render-idle.mjs";
 import {associateTrace,cleanupRecorder,finishWorkload,installSimpleInteractivePage,startRecorder,takeRecorder} from "./phase-trace.mjs";
 import {analyzeScrollTrace,cleanupScrollRecorder,endScrollWork,inspectScrollViewport,makeSimpleScrollDocument,
@@ -291,13 +292,7 @@ async function nativeFrameSample(pid,{observeMemory=true} = {}) {
     catch (err) { sampleError ??= err; clearInterval(peak); }
   },250) : null;
   try {
-    for (let i=0;i<4;i++) {
-      await navigate("components","Explore components.");
-      const field = await element("#catalog-search");
-      await api("POST",field + "/value",{text:"rocm"});
-      xdo("key","ctrl+a","BackSpace");
-      await navigate("overview","Your ML workstation.");
-    }
+    await runNavigationTyping({navigate,element,api,xdo});
     await execution(finishWorkload);
     const trace = await api("POST","/session/" + id + "/execute/async",{script:takeRecorder,args:[]});
     const raw = trace.frames.slice(0,180).map(frame => frame.delta);

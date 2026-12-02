@@ -85,12 +85,17 @@ changes app source, runtime sandbox or other applications.
   dimensions and DPI. Separate functional QA still tests keyboard-only
   navigation and layouts at minimum and large sizes. After natural completion, it opens
   **Show frame timing JSON** and reads the readonly field through UI
-  Automation's readonly TextPattern in bounded character ranges. The
-  exact checked ranges must make progress to the document end and agree
-  across two independent chunk partitions. A ValuePattern, when exposed,
-  corroborates only the prefix: hosted Windows returned exactly 10,000
-  characters before truncating that property. No clipboard or other field
-  is used. The test never changes debugger, OS, user privileges, registry or sandbox
+  Automation's readonly ValuePattern or TextPattern whole document, requiring
+  two identical bounded reads of complete JSON with a capture ID and raw
+  arrays. Hosted Windows truncated ValuePattern at 10,000 characters; a
+  clipped response only corroborates the original prefix. If the full
+  readonly transport still fails and the same capture ID and prefix are known, the helper can open **Read report in
+  parts**, read only the named accessible metadata group and readonly
+  editor, and verify ordered parts, exact UTF-8 byte length and SHA-256. The
+  driver recomputes that digest before scoring the unchanged raw report. It
+  never paginates around contradictory, writable, or corrupt data, and never
+  arms another capture. No clipboard or other field is used. The test never
+  changes debugger, OS, user privileges, registry or sandbox
   settings. The product records only on explicit request, keeps the receipt
   local to the current window, and never captures typed text. The driver
   uses one capture from its freshly created private profile, not an idle
