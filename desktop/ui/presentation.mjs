@@ -118,21 +118,32 @@ function titleFor(component) {
   return Object.hasOwn(componentNames,component.id) ? componentNames[component.id] : component.id;
 }
 
-export function catalogCards(state) {
-  const query = state.query.trim().toLowerCase();
-  const filtered = state.catalog.filter(item => (!state.category || item.category === state.category)
-    && (!query || (item.id + " " + titleFor(item) + " " + categoryInfo(item.category)[1]).toLowerCase().includes(query)));
-  if (!filtered.length) return '<p class="surface empty">' + (state.catalog.length ? 'No components match this search or category.' : state.startup === "loading" ? 'Loading the local component catalog…' : 'No catalog received from the desktop runtime.') + '</p>';
-  return filtered.map(item => {
-    const [,label,symbol,style] = categoryInfo(item.category);
+const catalogIndexes = new WeakMap();
+
+export function indexCatalog(catalog) {
+  let entries = catalogIndexes.get(catalog);
+  if (!entries) {
+    entries = catalog.map(item => {
+      const [,label,symbol,style] = categoryInfo(item.category);
+      const title = titleFor(item);
+      const search = (item.id + " " + title + " " + label).toLowerCase();
+      return {item,title,label,symbol,style,search};
+    });
+    catalogIndexes.set(catalog,entries);
+  }
+  return entries;
+}
+
+export function catalogCards(entries, selected) {
+  return entries.map(({item,title,label,symbol,style}) => {
     const facts = [
       item.dependencies.length ? "Requires " + item.dependencies.join(", ") : "",
       item.exclusiveGroup ? "Alternative in " + item.exclusiveGroup : "",
       item.minRocmVersion ? "Catalog requires ROCm " + item.minRocmVersion + " or later" : ""
     ].filter(Boolean);
     return '<article class="surface component"><div class="component-head">' + box(symbol,style)
-      + '<div class="component-name"><h2>' + esc(titleFor(item)) + '</h2><span class="small-copy mono">' + esc(item.id) + '</span></div>'
-      + '<label class="checkbox-hit"><input type="checkbox" aria-label="Select ' + esc(titleFor(item)) + ' for review" data-component="' + esc(item.id) + '"' + (state.selected.has(item.id) ? ' checked' : '') + '></label></div>'
+      + '<div class="component-name"><h2>' + esc(title) + '</h2><span class="small-copy mono">' + esc(item.id) + '</span></div>'
+      + '<label class="checkbox-hit"><input type="checkbox" aria-label="Select ' + esc(title) + ' for review" data-component="' + esc(item.id) + '"' + (selected.has(item.id) ? ' checked' : '') + '></label></div>'
       + (facts.length ? '<p class="facts">' + esc(facts.join(" · ")) + '</p>' : '')
       + '<div class="tags">' + badge(label,"neutral") + badge(item.version || "Unspecified","neutral") + badge(item.validationTier || "Unspecified",item.validationTier === "Validated" ? "ok" : "gold")
       + '</div></article>';
@@ -143,17 +154,20 @@ function catalogBar(state) {
   return '<span class="quiet" aria-live="polite" id="selection-count">' + count + ' selected' + (count ? ' across all filters' : '') + '</span>'
     + '<div class="actions">' + button("Clear selection","action","clear","ghost","",!count) + launch(state,"update","Review updates","primary",!count) + '</div>';
 }
-export function components(state) {
-  const notice = state.startup !== "ready" ? banner("Waiting for the desktop catalog", state.runtime.detail, refresh(state))
+export function catalogNotice(state) {
+  return state.startup !== "ready" ? banner("Waiting for the desktop catalog", state.runtime.detail, refresh(state))
     : !terminalAvailable(state,"update") ? banner("You can browse without the CLI", "Connect a Rusty Stack CLI and a terminal to review selected updates.", go("Open guided setup","guide","ghost"))
     : terminalWait(state) ? banner("Terminal action paused",terminalWait(state)) : "";
+}
+
+export function components(state) {
   return heading("COMPONENT LIBRARY", "Explore components.", "Browse the bundled manifest. Catalog versions and validation tiers are not claims about what is installed on this machine.")
-    + '<div class="tool-strip"><div class="search"><label for="catalog-search">Search components</label><div class="searchbox">' + icon("search") + '<input id="catalog-search" type="search" maxlength="100" placeholder="For example, PyTorch" value="' + esc(state.query) + '"></div></div>'
-    + '<div class="filter"><label for="catalog-category">Category</label><select id="catalog-category"><option value="">All categories</option>'
+    + '<div class="tool-strip"><div class="search"><label for="catalog-search">Search components</label><div class="searchbox">' + icon("search") + '<input id="catalog-search" aria-controls="catalog-list" type="search" maxlength="100" placeholder="For example, PyTorch" value="' + esc(state.query) + '"></div></div>'
+    + '<div class="filter"><label for="catalog-category">Category</label><select id="catalog-category" aria-controls="catalog-list"><option value="">All categories</option>'
     + categories.map(([key,label]) => '<option value="' + key + '"' + (state.category === key ? ' selected' : '') + '>' + label + '</option>').join("")
     + '</select></div></div><div class="catalog-bar" id="catalog-bar">' + catalogBar(state)
-    + '</div><div class="catalog-grid" id="catalog-list">' + catalogCards(state) + '</div>'
-    + (notice ? '<div class="spaced-banner">' + notice + '</div>' : '');
+    + '</div><div class="catalog-grid" id="catalog-list"><p class="surface empty" id="catalog-empty" hidden></p></div>'
+    + '<div class="spaced-banner" id="catalog-status" hidden></div>';
 }
 
 

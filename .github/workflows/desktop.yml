@@ -190,6 +190,8 @@ jobs:
     name: Windows x64 NSIS build, install and launch
     runs-on: windows-2025
     timeout-minutes: 50
+    outputs:
+      artifact-id: ${{ steps.nsis-package.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -223,9 +225,47 @@ jobs:
           $sha = (Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
           "$sha  $artifact" | Set-Content -LiteralPath "$bundle.sha256" -Encoding ascii
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: nsis-package
         with:
           name: rusty-stack-desktop-nsis-${{ github.run_attempt }}
           path: dist/rusty-stack-desktop-windows-x64-setup.exe*
           if-no-files-found: error
           compression-level: 0
+          retention-days: 14
+
+  windows-native-ui:
+    name: Installed NSIS native Windows UI QA
+    needs: nsis
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.nsis.outputs.artifact-id }}
+          merge-multiple: true
+          path: dist
+      - name: Verify package SHA and inspect the real installed WebView2 UI
+        id: native-windows-ui
+        shell: pwsh
+        run: |
+          $artifact = 'rusty-stack-desktop-windows-x64-setup.exe'
+          $bundle = Join-Path dist $artifact
+          $saved = (Get-Content -LiteralPath "$bundle.sha256" -Raw).Trim()
+          $actual = (Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($saved -cne "$actual  $artifact") { throw 'Installed-Windows test bundle did not match its SHA-256 sidecar.' }
+          New-Item -ItemType Directory -Path windows-native-evidence | Out-Null
+          $saved | Set-Content -LiteralPath windows-native-evidence/package.sha256 -Encoding ascii
+          & ./desktop/packaging/verify-nsis.ps1 -Installer $bundle -NativeQaOutput windows-native-evidence
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && steps.native-windows-ui.conclusion != 'skipped'
+        with:
+          name: rusty-stack-desktop-native-windows-qa-${{ github.run_attempt }}
+          path: windows-native-evidence/
+          if-no-files-found: warn
           retention-days: 14

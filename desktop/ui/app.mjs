@@ -1,5 +1,5 @@
 import {parseCheckReport} from "./reports.mjs";
-import {banner, canLaunch, catalogCards, checkList, checks, components, esc, finalStep, guide, icon, overview, routes, runtimeTitle, scopeName, terminalActions} from "./presentation.mjs";
+import {banner, canLaunch, catalogCards, catalogNotice, checkList, checks, components, esc, finalStep, guide, icon, indexCatalog, overview, routes, runtimeTitle, scopeName, terminalActions} from "./presentation.mjs";
 
 const view = document.getElementById("view");
 const modal = document.getElementById("confirmation");
@@ -68,7 +68,8 @@ function refocus(saved) {
   else view.focus({preventScroll:true});
 }
 
-const views = {overview,components,checks,guide};
+const views = {overview,checks,guide};
+let catalogMount = null;
 function render() {
   const saved = focusIdentity();
   document.querySelectorAll("[data-route]").forEach(link => {
@@ -80,7 +81,13 @@ function render() {
   document.getElementById("desktop-version").textContent = state.version ? "Desktop " + state.version : "Rusty Stack";
   document.getElementById("connection").dataset.state = state.probing ? "loading" : state.runtime.available === true ? "available" : state.runtime.available === false ? "unavailable" : "loading";
   document.getElementById("connection-label").textContent = runtimeTitle(state);
-  view.innerHTML = views[state.view](state);
+  if (state.view === "components") {
+    syncCatalog();
+    view.querySelector(":scope > .spaced-notice")?.remove();
+  } else {
+    catalogMount = null;
+    view.innerHTML = views[state.view](state);
+  }
   if (state.notice) view.insertAdjacentHTML("afterbegin", '<div class="spaced-notice">' + banner(state.notice.title,state.notice.detail,
     '<button type="button" class="button ghost" data-action="dismiss">Dismiss notice</button>', state.notice.error) + '</div>');
   refocus(saved);
@@ -169,18 +176,74 @@ async function refresh() {
 }
 
 function renderSelection() {
-  const bar = document.getElementById("catalog-bar");
-  if (!bar) return;
-  const count = document.getElementById("selection-count");
-  count.textContent = state.selected.size + " selected" + (state.selected.size ? " across all filters" : "");
-  const clear = bar.querySelector('[data-action="clear"]');
-  const review = bar.querySelector('[data-terminal="update"]');
-  clear.disabled = !state.selected.size;
-  review.disabled = !state.selected.size || !canLaunch(state,"update");
+  if (!catalogMount) return;
+  const {count,clear,review} = catalogMount;
+  const selected = state.selected.size;
+  const label = selected + " selected" + (selected ? " across all filters" : "");
+  if (count.textContent !== label) count.textContent = label;
+  clear.disabled = !selected;
+  review.disabled = !selected || !canLaunch(state,"update");
 }
-function renderCatalog() {
-  const list = document.getElementById("catalog-list");
-  if (list) list.innerHTML = catalogCards(state);
+
+function syncCatalog() {
+  if (!catalogMount) {
+    view.innerHTML = components(state);
+    catalogMount = {
+      list:document.getElementById("catalog-list"),
+      empty:document.getElementById("catalog-empty"),
+      status:document.getElementById("catalog-status"),
+      count:document.getElementById("selection-count"),
+      clear:view.querySelector('[data-action="clear"]'),
+      review:view.querySelector('[data-terminal="update"]'),
+      source:null,
+      notice:"",
+      rows:new Map()
+    };
+  }
+  const mount = catalogMount;
+  if (mount.source !== state.catalog) {
+    const entries = indexCatalog(state.catalog);
+    mount.list.replaceChildren(mount.empty);
+    mount.empty.insertAdjacentHTML("beforebegin",catalogCards(entries,state.selected));
+    mount.rows.clear();
+    // The template emits one card per index entry in the same manifest order.
+    for (const [position,{item,search}] of entries.entries()) {
+      const card = mount.list.children[position];
+      mount.rows.set(item.id,{category:item.category,search,card,checkbox:card.querySelector("[data-component]")});
+    }
+    mount.source = state.catalog;
+  }
+  filterCatalog();
+  renderSelection();
+  const notice = catalogNotice(state);
+  if (notice !== mount.notice) {
+    mount.status.innerHTML = notice;
+    mount.status.hidden = !notice;
+    mount.notice = notice;
+  }
+}
+
+function filterCatalog(feedback = false) {
+  const {rows,empty} = catalogMount;
+  const query = state.query.trim().toLowerCase();
+  const category = state.category;
+  let hasMatch = false;
+  for (const row of rows.values()) {
+    const hidden = !((!category || row.category === category) && (!query || row.search.includes(query)));
+    if (row.card.hidden !== hidden) row.card.hidden = hidden;
+    hasMatch ||= !hidden;
+  }
+  if (empty.hidden !== hasMatch) {
+    empty.hidden = hasMatch;
+    // Announce transitions across zero results, not every keypress.
+    if (feedback && rows.size) announce(hasMatch ? "Matching components are available." : "No components match this search or category.");
+  }
+  if (!hasMatch) {
+    const message = rows.size ? "No components match this search or category."
+      : state.startup === "loading" ? "Loading the local component catalog…"
+      : "No catalog received from the desktop runtime.";
+    if (empty.textContent !== message) empty.textContent = message;
+  }
 }
 
 async function runCheck(kind) {
@@ -312,9 +375,12 @@ function handleAction(action) {
     render();
   }
   if (action === "clear") {
+    for (const id of state.selected) {
+      const row = catalogMount?.rows.get(id);
+      if (row) row.checkbox.checked = false;
+    }
     state.selected.clear();
     renderSelection();
-    renderCatalog();
     document.getElementById("catalog-search")?.focus();
   }
   if (action === "finish" || action === "skip") {
@@ -354,17 +420,17 @@ view.addEventListener("input", event => {
   const target = event.target;
   if (target.id === "catalog-search") {
     state.query = target.value.slice(0,100);
-    renderCatalog();
+    filterCatalog(true);
   }
 });
 view.addEventListener("change", event => {
   const target = event.target;
   if (target.id === "catalog-category") {
     state.category = target.value;
-    renderCatalog();
+    filterCatalog(true);
   }
   const id = target.dataset.component;
-  if (id && state.catalog.some(item => item.id === id)) {
+  if (catalogMount?.rows.get(id)?.checkbox === target) {
     if (target.checked) state.selected.add(id);
     else state.selected.delete(id);
     renderSelection();

@@ -191,9 +191,9 @@ try {
     await click("#catalog-search");
     const field = await element("#catalog-search");
     await api("POST",field + "/value",{text:"pytorch"});
-    await until(async () => await execution("return document.querySelectorAll('.component').length;") === 1,"catalog filter");
+    await until(async () => await execution("return document.querySelectorAll('#catalog-list .component:not([hidden])').length;") === 1,"catalog filter");
     xdo("key","ctrl+a","BackSpace");
-    await until(async () => await execution("return document.querySelectorAll('.component').length;") === manifest.components.length,"native keyboard clearing of the catalog filter");
+    await until(async () => await execution("return document.querySelectorAll('#catalog-list .component:not([hidden])').length;") === manifest.components.length,"native keyboard clearing of the catalog filter");
 
     await navigate("overview","Your ML workstation.");
     xdo("key","Tab");

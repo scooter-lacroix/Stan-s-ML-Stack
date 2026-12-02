@@ -153,13 +153,33 @@ const runAll = async () => {
     await wide.getByRole("heading",{name:"Explore components."}).waitFor();
     assert.equal(await wide.locator(".component").count(),catalog.length);
     await audit(wide,"full catalog at 1440");
+    await wide.evaluate(() => {
+      window.mountedCards = [...document.querySelectorAll("#catalog-list .component")];
+    });
+    const catalogIdentity = async () => wide.evaluate(() => {
+      const cards = [...document.querySelectorAll("#catalog-list .component")];
+      return cards.length === window.mountedCards.length
+        && cards.every((card,index) => card === window.mountedCards[index]);
+    });
     await wide.getByRole("searchbox",{name:"Search components"}).fill("migraphx");
-    assert.equal(await wide.locator(".component").count(),2);
+    assert.equal(await wide.locator(".component:not([hidden])").count(),2);
+    assert.equal(await catalogIdentity(),true);
+    assert.equal(await wide.getByRole("checkbox",{name:"Select ROCm for review",exact:true}).count(),0);
+    await wide.getByRole("combobox",{name:"Category"}).focus();
+    await wide.keyboard.press("Tab");
+    assert.equal(await wide.evaluate(() => document.activeElement.dataset.component),"migraphx");
     await wide.getByRole("checkbox",{name:"Select MIGraphX Python for review"}).check();
     await wide.getByRole("combobox",{name:"Category"}).selectOption("Foundation");
-    await wide.getByText("No components match this search or category.").waitFor();
+    await wide.locator("#catalog-empty").getByText("No components match this search or category.",{exact:true}).waitFor();
+    assert.equal(await wide.locator("#announcement").textContent(),"No components match this search or category.");
+    assert.equal(await wide.getByRole("checkbox",{name:"Select MIGraphX Python for review"}).count(),0);
+    await wide.getByText("1 selected across all filters").waitFor();
+    await wide.getByRole("combobox",{name:"Category"}).selectOption("");
+    assert.equal(await wide.getByRole("checkbox",{name:"Select MIGraphX Python for review"}).isChecked(),true);
+    await wide.getByRole("combobox",{name:"Category"}).selectOption("Foundation");
     await wide.getByRole("searchbox").fill("");
     await wide.getByText("1 selected across all filters").waitFor();
+    assert.equal(await catalogIdentity(),true);
     await wide.getByRole("checkbox",{name:"Select ROCm for review",exact:true}).check();
     await screenshot(wide,"components-selected-1440");
     await wide.getByRole("button",{name:"Review updates"}).click();
@@ -183,6 +203,7 @@ const runAll = async () => {
     await wide.getByRole("alert").getByText("Terminal fixture could not open the display.",{exact:true}).waitFor();
     assert.equal(await reviewUpdates.isDisabled(),false);
     assert.equal(await reviewUpdates.evaluate(control => document.activeElement === control),true);
+    assert.equal(await catalogIdentity(),true);
     assert.deepEqual(await wide.evaluate(() => window.fixtureCalls.filter(([name]) => name === "open_terminal").at(-1)),["open_terminal",{action:"update",components:["rocm","migraphx-python"]}]);
 
     await reviewUpdates.click();
@@ -301,6 +322,14 @@ const runAll = async () => {
     await narrow.getByRole("navigation").getByRole("link",{name:"Components"}).click();
     await narrow.getByRole("heading",{name:"Explore components."}).waitFor();
     await noOverflow(narrow,"catalog 600");
+    await narrow.getByRole("searchbox",{name:"Search components"}).fill("core");
+    const offscreenMatch = narrow.getByRole("checkbox",{name:"Select llama.cpp for review"});
+    assert.equal(await offscreenMatch.count(),1);
+    assert.equal(await offscreenMatch.evaluate(control => control.getBoundingClientRect().top > innerHeight),true);
+    await offscreenMatch.focus();
+    assert.equal(await offscreenMatch.evaluate(control => document.activeElement === control),true);
+    assert.equal(await offscreenMatch.evaluate(control => control.getBoundingClientRect().top < innerHeight),true);
+    await narrow.getByRole("searchbox",{name:"Search components"}).fill("");
     await narrow.setViewportSize({width:300,height:440});
     await noOverflow(narrow,"catalog 300 CSS px (600 at 200% equivalent)");
     await narrow.getByRole("navigation").getByRole("link",{name:"Overview"}).click();
