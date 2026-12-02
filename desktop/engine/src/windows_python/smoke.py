@@ -71,10 +71,11 @@ def exercise_directml(adapter, np, ort):
     options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     options.enable_profiling = True
     options.profile_file_prefix = "directml-local"
+    # The pinned ORT Python wheel accepts enable_fallback in the constructor.
+    # Disable both session-creation and run-time retries before either can run.
     session = ort.InferenceSession(model, options, providers=[
         ("DmlExecutionProvider", {"device_id": str(adapter)}),
-    ])
-    session.disable_fallback()
+    ], enable_fallback=False)
     if session.get_providers()[:1] != ["DmlExecutionProvider"]:
         raise RuntimeError("ONNX Runtime did not select DirectML")
     reported = session.get_provider_options().get("DmlExecutionProvider", {}).get("device_id")

@@ -130,11 +130,17 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     assert.equal(await countCalls(cancel,"probe_runtime"),0);
   } finally { await cancel.close(); }
 
+  const directmlVerification="Runs a small ONNX test on the first AMD hardware adapter Windows lists, without CPU fallback.";
+  const reviewedRecipes=[...requiredNativeRecipes,{
+    id:"onnxruntime-directml",name:"ONNX Runtime (DirectML)",category:"Core",installLabel:"Install Windows DirectML",
+    source:"https://pypi.org/project/onnxruntime-directml/1.24.4/"
+  }];
   const installedShape=await newPage({viewport:{width:980,height:650}},{
     platform:"windows",
-    native:{schema:1,components:requiredNativeRecipes.map(item=>({...item,version:"1",summary:"Catalog shape fixture.",
-      downloadBytes:131_072,verification:"Fixture only.",scope:"Current user's managed directory"}))},
-    nativeFindings:requiredNativeRecipes.map(item=>({id:item.id,status:"notInstalled",detail:"Fresh fixture; no installation."}))
+    native:{schema:1,components:reviewedRecipes.map(item=>({...item,version:"1",summary:"Catalog shape fixture.",
+      downloadBytes:131_072,verification:item.id==="onnxruntime-directml"?directmlVerification:"Fixture only.",
+      scope:"Current user's managed directory"}))},
+    nativeFindings:reviewedRecipes.map(item=>({id:item.id,status:"notInstalled",detail:"Fresh fixture; no installation."}))
   });
   try {
     await installedShape.goto(origin+"/");
@@ -149,7 +155,7 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     assert.equal(await search.inputValue(),"rocm");
     assert.deepEqual(await installedShape.locator("[data-native-card]:not([hidden])").evaluateAll(nodes=>nodes.map(node=>node.dataset.nativeCard)),["rocm"]);
     for (let i=0;i<4;i++) await installedShape.keyboard.press("Backspace");
-    for (const recipe of requiredNativeRecipes) {
+    for (const recipe of reviewedRecipes) {
       const card=installedShape.getByRole("article",{name:recipe.name,exact:true});
       await card.getByText(recipe.category,{exact:true}).waitFor();
       await card.getByText("Not installed",{exact:true}).waitFor();
@@ -159,7 +165,8 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
       const consent=installedShape.getByRole("dialog",{name:"Review native install"});
       await consent.getByText(recipe.source,{exact:true}).waitFor();
       if (["onnxruntime-directml","mpi4py","wandb"].includes(recipe.id)) {
-        await consent.getByText("Before registering a new installation, Rusty Stack runs this local check: Fixture only.",{exact:true}).waitFor();
+        const check=recipe.id==="onnxruntime-directml"?directmlVerification:"Fixture only.";
+        await consent.getByText("Before registering a new installation, Rusty Stack runs this local check: "+check,{exact:true}).waitFor();
         assert.equal(await consent.getByText(/does not launch the installed component/).count(),0);
       } else {
         await consent.getByText("This request does not launch the installed component.",{exact:true}).waitFor();
@@ -170,6 +177,26 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     }
     assert.equal(await countCalls(installedShape,"probe_runtime"),0);
     assert.equal(await countCalls(installedShape,"windows_native_apply"),0);
+    const directml=installedShape.getByRole("article",{name:"ONNX Runtime (DirectML)",exact:true});
+    const verify=directml.getByRole("button",{name:"Verify ONNX Runtime (DirectML)",exact:true});
+    const consent=installedShape.getByRole("dialog",{name:"Review DirectML verification"});
+    await verify.click();
+    await consent.getByText(directmlVerification,{exact:true}).waitFor();
+    await consent.getByText(/GPU settings and environment stay unchanged/).waitFor();
+    await audit(installedShape,"Windows DirectML verification consent");
+    await noOverflow(installedShape,"Windows DirectML verification consent");
+    assert.equal(await consent.getByRole("button",{name:"Cancel",exact:true}).evaluate(node=>node===document.activeElement),true);
+    await installedShape.evaluate(()=>document.querySelector("dialog [data-native-action=apply]").click());
+    assert.equal(await countCalls(installedShape,"windows_native_apply"),0,"Synthetic clicks must not approve DirectML verification");
+    await installedShape.keyboard.press("Escape");
+    await consent.waitFor({state:"hidden"});
+    assert.equal(await countCalls(installedShape,"windows_native_apply"),0,"Cancel must not start a DirectML workload");
+    await verify.click();
+    await consent.getByRole("button",{name:"Run DirectML check",exact:true}).click();
+    await directml.getByText("Verification passed",{exact:true}).waitFor();
+    assert.deepEqual(await installedShape.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="windows_native_apply")),[
+      ["windows_native_apply",{id:"onnxruntime-directml",operation:"verify"}]
+    ]);
   } finally { await installedShape.close(); }
 
   const small=await newPage({viewport:{width:300,height:660},forcedColors:"active",reducedMotion:"reduce"},

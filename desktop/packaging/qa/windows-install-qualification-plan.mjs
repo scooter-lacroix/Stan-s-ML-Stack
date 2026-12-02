@@ -24,6 +24,7 @@ const directml=Object.freeze({
   source:"https://pypi.org/project/onnxruntime-directml/1.24.4/",
   wheelLock:"desktop/engine/src/windows_python/onnxruntime-directml.lock",
   metadata:"onnxruntime_directml-1.24.4.dist-info",
+  verification:"first-AMD-hardware-in-DXGI-order-without-fallback",
 });
 const plans = Object.freeze({
   "rocm-legacy-first":Object.freeze({recipe:rocm,order:"legacy-first",device:"observe"}),
@@ -71,8 +72,23 @@ export function validateInstallDialog(dialog, recipe) {
     && /Local AppData/.test(scope) && /No machine PATH, security settings, existing SDK or driver/.test(scope)
     : /official x64 CPython 3\.13/.test(scope) && (recipe.id==="wandb"
       ? /no GPU, administrator rights or account required/.test(scope)
-      : /one identifiable AMD hardware adapter/.test(scope)));
+      : /at least one AMD hardware adapter/.test(scope)));
   assert.match(dialog.statement,/does not amend the system PATH or security policy/);
+  if (recipe.id==="onnxruntime-directml") {
+    assert.match(dialog.statement,/Before registering a new installation/);
+    assertDirectmlPolicy(dialog.statement);
+  }
+}
+
+function assertDirectmlPolicy(statement) {
+  assert.match(statement,/small ONNX test on the first AMD hardware adapter Windows lists, without CPU fallback/);
+}
+
+export function validateDirectmlVerifyDialog(dialog) {
+  assert.equal(dialog.title,"Review DirectML verification");
+  assert.equal(dialog.focus,"Cancel","DirectML verification must default to Cancel.");
+  assertDirectmlPolicy(dialog.statement);
+  assert.match(dialog.statement,/GPU settings and environment stay unchanged/);
 }
 
 export function verifiedReceipt(data, recipe) {

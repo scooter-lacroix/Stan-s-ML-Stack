@@ -4,7 +4,8 @@ import {banner,esc,frameDiagnosticsPanel} from "./presentation.mjs";
 
 const guideKey = "rusty-stack.windows-guide.v1";
 const graphicsId = "amd-nr-stage";
-const installSelfChecks = new Set(["onnxruntime-directml","mpi4py","wandb"]);
+const directmlId = "onnxruntime-directml";
+const installSelfChecks = new Set([directmlId,"mpi4py","wandb"]);
 const graphicsBackends = Object.freeze({warp:"WARP (software)",hardware:"Direct3D GPU"});
 const imageModes = Object.freeze({
   mix:{label:"Mix detail and colour",instructions:"Windows will ask for the reference image before denoising, the matching already denoised image, and a new output file. The inputs must have identical dimensions, alignment, and colour primaries. A strength of 1 keeps the denoised value; setting both to 1 just copies the denoised image without using a graphics device."},
@@ -408,6 +409,13 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     modal.showModal();
     modal.querySelector('[data-native-action="close"]').focus({preventScroll:true});
   }
+  function confirmDirectmlVerification(recipe,origin) {
+    if (!active() || !recipe.verification || checking() || modal.open) return;
+    confirmation={recipe,origin,operation:"verify"};
+    framedReview('<h2 id="dialog-title">Review DirectML verification</h2><p id="dialog-body">'
+      +esc(recipe.verification)+'</p><p class="quiet">This only selects an adapter for the test. Your GPU settings and environment stay unchanged.</p>',
+      "Run DirectML check");
+  }
   function confirmRemove(recipe,origin) {
     const selected=managed(recipe);
     if (!active() || !selected || checking() || modal.open) return;
@@ -567,7 +575,9 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (verb==="discover") void discover();
     if (verb==="verify" || verb==="verify-hardware") {
       const recipe=recipes.get(id);
-      if (verb!=="verify-hardware" || recipe?.id===graphicsId) {
+      if (verb==="verify" && recipe?.id===directmlId) {
+        confirmDirectmlVerification(recipe,control);
+      } else if (verb!=="verify-hardware" || recipe?.id===graphicsId) {
         apply(recipe,"verify",undefined,recipe?.id===graphicsId ? (verb==="verify-hardware"?"hardware":"warp") : undefined);
       }
     }

@@ -38,8 +38,8 @@ const RECIPES: &[ComponentRecipe] = &[
         source: "https://pypi.org/project/onnxruntime-directml/1.24.4/",
         download_bytes: 45_144_382,
         install_label: "Install Windows DirectML",
-        verification: "Executes an ONNX operation on an AMD DirectML adapter without CPU fallback.",
-        scope: "Requires official x64 CPython 3.13, a working AMD display driver and one identifiable AMD hardware adapter.",
+        verification: "Runs a small ONNX test on the first AMD hardware adapter Windows lists, without CPU fallback.",
+        scope: "Requires official x64 CPython 3.13, a working AMD display driver and at least one AMD hardware adapter.",
     },
     ComponentRecipe {
         image_kinds: None,

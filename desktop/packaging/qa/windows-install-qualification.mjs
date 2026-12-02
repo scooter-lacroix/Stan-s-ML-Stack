@@ -10,7 +10,7 @@ import path from "node:path";
 import {once} from "node:events";
 import {fileURLToPath} from "node:url";
 import {promisify} from "node:util";
-import {reviewedCase,validateInstallDialog,verifiedReceipt,validateRemovalDialog,classifyVerification,loadedHipEvidence} from "./windows-install-qualification-plan.mjs";
+import {reviewedCase,validateInstallDialog,verifiedReceipt,validateRemovalDialog,validateDirectmlVerifyDialog,classifyVerification,loadedHipEvidence} from "./windows-install-qualification-plan.mjs";
 import {until,webviewUi} from "./windows-install-qualification-ui.mjs";
 
 const [mode,name,...args] = process.argv.slice(2);
@@ -309,6 +309,11 @@ async function run(appInput,expectedAppHash,outInput,pwshInput) {
     assert.ok(same(found.location,selected.payload));
     actionPending=true;
     await ui.click(control("verify",review.recipe.id));
+    if (review.recipe.id==="onnxruntime-directml") {
+      const consent=await until(()=>dialogView(ui),"first-AMD DirectML verification consent");
+      validateDirectmlVerifyDialog(consent);
+      await ui.click("dialog[open] "+control("apply"));
+    }
     const verification=await requireResult(ui,["Verification passed","Verification did not pass"],"the real native verification result",120_000,350);
     actionPending=false;
     report.verification={title:verification.title,text:redact(verification.text),

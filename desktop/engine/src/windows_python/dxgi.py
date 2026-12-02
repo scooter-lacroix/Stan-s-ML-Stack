@@ -1,12 +1,15 @@
 """Select the DXGI ordinal used by the Microsoft DirectML provider.
 
-No driver tuning, adapters flags overrides, or CPU fallback. Fail explicitly
-when a native hardware AMD adapter cannot be determined unambiguously.
+Select the first hardware adapter Windows identifies as AMD, for this
+verification process only. Do not change GPU settings or fall back.
 """
 from contextlib import contextmanager
 import ctypes as win
 from ctypes import wintypes
 import uuid
+
+AMD_PCI_VENDOR_ID = 0x1002
+DXGI_ADAPTER_FLAG_SOFTWARE = 2
 
 
 class LUID(win.Structure):
@@ -52,30 +55,32 @@ def ordinal_with_unchanged_topology(find, is_current):
         raise RuntimeError(error)
 
 
-def find_amd_ordinal(factory):
-    amd = []
-    # IDXGIFactory1::EnumAdapters1, the enumeration used by DirectML.
+def first_amd_ordinal(adapters):
+    for ordinal, (vendor, flags) in enumerate(adapters):
+        if vendor == AMD_PCI_VENDOR_ID and not flags & DXGI_ADAPTER_FLAG_SOFTWARE:
+            return ordinal
+    raise RuntimeError("Windows did not list an AMD hardware adapter for DirectML verification")
+
+
+def adapter_identities(factory):
+    # Do not reindex after filtering. ORT device_id uses DXGI's complete
+    # EnumAdapters1 order (including non-AMD and software adapters).
     adapters = method(factory, 12, wintypes.LONG, wintypes.UINT, win.POINTER(win.c_void_p))
     for ordinal in range(64):
         adapter = win.c_void_p()
         result = adapters(factory, ordinal, win.byref(adapter))
         if result & 0xffffffff == 0x887A0002:  # DXGI_ERROR_NOT_FOUND
-            break
+            return
         check(result, "DXGI adapter enumeration")
         try:
             desc = AdapterDesc()
             # IDXGIAdapter1::GetDesc1
             get_desc = method(adapter, 10, wintypes.LONG, win.POINTER(AdapterDesc))
             check(get_desc(adapter, win.byref(desc)), "DXGI adapter identification")
-            if desc.vendor == 0x1002 and not desc.flags & 2:  # AMD; no software adapter
-                amd.append(ordinal)
         finally:
             release(adapter)
-    else:
-        raise RuntimeError("DXGI adapter inventory exceeded the supported probe size")
-    if len(amd) != 1:
-        raise RuntimeError("DirectML verification needs exactly one identifiable AMD hardware adapter")
-    return amd[0]
+        yield desc.vendor, desc.flags
+    raise RuntimeError("DXGI adapter inventory exceeded the supported probe size")
 
 
 @contextmanager
@@ -93,8 +98,9 @@ def stable_amd_adapter():
         # Hold this factory across session construction and the actual run:
         # IDXGIFactory1::IsCurrent becomes false when adapters change.
         current = method(factory, 13, wintypes.BOOL)
-        with ordinal_with_unchanged_topology(lambda: find_amd_ordinal(factory),
-                                            lambda: current(factory)) as ordinal:
+        with ordinal_with_unchanged_topology(
+            lambda: first_amd_ordinal(adapter_identities(factory)), lambda: current(factory)
+        ) as ordinal:
             yield ordinal
     finally:
         release(factory)

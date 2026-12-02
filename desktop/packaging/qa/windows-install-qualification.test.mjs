@@ -5,7 +5,7 @@ import {test} from "node:test";
 import {fileURLToPath} from "node:url";
 import {
   reviewedCase,consentQuantity,validateInstallDialog,verifiedReceipt,
-  validateRemovalDialog,classifyVerification,loadedHipEvidence,
+  validateRemovalDialog,validateDirectmlVerifyDialog,classifyVerification,loadedHipEvidence,
 } from "./windows-install-qualification-plan.mjs";
 
 const legacy = reviewedCase("rocm-legacy-first");
@@ -96,6 +96,20 @@ test("hardware receipts require compatible visible results, positive version and
 test("a separate AMD DirectML fixture cannot stand in for ROCm or CPU inference",async()=>{
   const lock=await readFile(new URL("../../engine/src/windows_python/onnxruntime-directml.lock",import.meta.url),"utf8");
   const direct=reviewedCase("directml-hardware",lock).review.recipe;
+  assert.equal(direct.verification,"first-AMD-hardware-in-DXGI-order-without-fallback");
+  const promised="Runs a small ONNX test on the first AMD hardware adapter Windows lists, without CPU fallback.";
+  const dialog={title:"Review DirectML verification",focus:"Cancel",statement:promised+" Your GPU settings and environment stay unchanged."};
+  validateDirectmlVerifyDialog(dialog);
+  assert.throws(()=>validateDirectmlVerifyDialog({...dialog,focus:"Run DirectML check"}));
+  assert.throws(()=>validateDirectmlVerifyDialog({...dialog,statement:dialog.statement.replace("first","fastest")}));
+  assert.throws(()=>validateDirectmlVerifyDialog({...dialog,statement:promised}));
+  const install={title:"Review native install",focus:"Cancel",
+    fields:{Component:direct.name+" "+direct.version,"Publisher source":direct.source,
+      "Download size":consentQuantity(direct.bytes),"Per-user install scope":
+      "Requires official x64 CPython 3.13, a working AMD display driver and at least one AMD hardware adapter."},
+    statement:"This request does not amend the system PATH or security policy. Before registering a new installation, Rusty Stack runs this local check: "+promised};
+  validateInstallDialog(install,direct);
+  assert.throws(()=>validateInstallDialog({...install,statement:install.statement.replace(promised,"A GPU is checked.")},direct));
   const exact="ONNX Runtime executed and profiled the expected DirectML kernel on an AMD hardware adapter without CPU fallback.";
   assert.equal(classifyVerification({title:"Verification passed",text:exact},direct,{}),"directml-fixture-inference-verified");
   assert.equal(classifyVerification({title:"Verification passed",text:exact.replace("without","with")},direct,{}),"verification-blocked");

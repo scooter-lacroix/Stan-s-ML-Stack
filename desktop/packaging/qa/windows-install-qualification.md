@@ -35,7 +35,7 @@ qualify.
 | `rocm-managed-first` | Actual install before creating the inert legacy fixture, then verification and removal in a new owned app session with the process-local PATH collision. |
 | `rocm-hardware` | Separate AMD machine with an independently observed AMD display device, actual HIP memory allocation/fill/readback, exact kernel-reported loaded module from the selected SDK, pinned SHA and HIP runtime version code. This is not inference. |
 | `wandb-offline` | Real smaller source-backed lane (29.41 MB of pinned PyPI wheels). Requires existing official x64 CPython 3.13; proves the private venv and offline W&B run without signing in. |
-| `directml-hardware` | Separate opt-in small inference fixture (45.14 MB, official x64 CPython 3.13 and an AMD hardware adapter). Requires actual ONNX DirectML kernel execution and no CPU fallback. It is not ROCm inference, performance or full-model certification. |
+| `directml-hardware` | Separate opt-in small inference fixture (45.14 MB, official x64 CPython 3.13 and an AMD hardware adapter). Requires consent to test the first AMD hardware adapter in Windows DXGI order, actual ONNX DirectML kernel execution and no CPU fallback. It is not ROCm inference, performance or full-model certification. |
 
 Each full SDK lane downloads 5,617,984,006 bytes and stages 16,333,916,110
 expanded bytes. Budget 22 GB **plus headroom** on the actual Local AppData
