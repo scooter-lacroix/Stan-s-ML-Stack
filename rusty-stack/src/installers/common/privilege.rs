@@ -155,7 +155,16 @@ mod tests {
 
     #[test]
     fn trusted_path_excludes_inherited_entries() {
-        let path = trusted_system_path().unwrap();
+        let path = match trusted_system_path() {
+            Ok(path) => path,
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::NotFound);
+                assert!(SYSTEM_PATH_CANDIDATES.iter().all(|candidate| {
+                    !matches!(is_trusted_directory(Path::new(candidate)), Ok(true))
+                }));
+                return;
+            }
+        };
         let entries: Vec<_> = std::env::split_paths(&path).collect();
         assert!(!entries.is_empty());
         assert!(entries.iter().all(|entry| entry.is_absolute()));

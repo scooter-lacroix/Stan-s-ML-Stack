@@ -8344,7 +8344,13 @@ mod tests {
             working_dir: None,
         };
         // Pass a dummy password — echo doesn't need sudo but we test the wrapping
-        let _result = execute_native_command(&cmd, Some("dummy_pw"), &tx, "test-component");
+        let result = execute_native_command(&cmd, Some("dummy_pw"), &tx, "test-component");
+        if trusted_sudo().is_err() {
+            let error = result.expect_err("Missing trusted sudo must fail closed");
+            assert!(error.to_string().contains("No trusted sudo executable available"));
+            assert!(rx.try_recv().is_err(), "No command should run without trusted sudo");
+            return;
+        }
         // This may fail since sudo -S with a dummy password won't work, but we
         // just want to verify the command was constructed with sudo
         drop(tx);

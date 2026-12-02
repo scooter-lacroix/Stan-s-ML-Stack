@@ -52,6 +52,9 @@ impl Askpass {
     /// `SUDO_ASKPASS`. Both the password file and the script are removed when
     /// the guard is dropped.
     pub fn new(password: &str) -> std::io::Result<Self> {
+        let shell = trusted_executable(SHELL_CANDIDATES, "POSIX shell")?;
+        let cat = trusted_executable(CAT_CANDIDATES, "cat")?;
+
         // Private dir (0700); tempfile's Builder already uses restrictive perms,
         // set explicitly for clarity.
         let mut builder = tempfile::Builder::new();
@@ -76,8 +79,6 @@ impl Askpass {
         // Askpass script — reads the sibling password file with fixed,
         // root-controlled shell and cat paths. `${0%/*}` is shell parameter
         // expansion, so no PATH-resolved `dirname` helper is involved.
-        let shell = trusted_executable(SHELL_CANDIDATES, "POSIX shell")?;
-        let cat = trusted_executable(CAT_CANDIDATES, "cat")?;
         let script_path = dir.path().join("askpass.sh");
         {
             let mut f = OpenOptions::new()
@@ -108,10 +109,26 @@ impl Askpass {
 mod tests {
     use super::*;
 
+    fn helper_for_test(password: &str) -> Option<Askpass> {
+        let result = Askpass::new(password);
+        if trusted_executable(SHELL_CANDIDATES, "POSIX shell").is_err()
+            || trusted_executable(CAT_CANDIDATES, "cat").is_err()
+        {
+            assert!(
+                result.is_err(),
+                "Askpass must fail closed without trusted helpers"
+            );
+            return None;
+        }
+        Some(result.expect("Askpass should start with trusted system helpers"))
+    }
+
     #[test]
     fn script_uses_absolute_helpers_and_is_secure() {
         let _env = crate::test_support::lock_env();
-        let helper = Askpass::new("s3cr!t'pass").unwrap();
+        let Some(helper) = helper_for_test("s3cr!t'pass") else {
+            return;
+        };
         let script = std::fs::read_to_string(helper.path()).unwrap();
         assert!(script.starts_with("#!/"));
         assert!(script.contains("\nexec /"));
@@ -139,7 +156,9 @@ mod tests {
     fn askpass_executes_and_returns_password() {
         let _env = crate::test_support::lock_env();
         // End-to-end: the script actually prints the password to stdout.
-        let helper = Askpass::new("hunter2").unwrap();
+        let Some(helper) = helper_for_test("hunter2") else {
+            return;
+        };
         let out = std::process::Command::new(helper.path())
             .output()
             .expect("askpass script runs");
