@@ -72,13 +72,20 @@ pub fn run_installation_with_version(
     input_rx: Receiver<String>,
     target_version: Option<String>,
 ) {
+    let user_home = match installation_home() {
+        Ok(home) => home,
+        Err(error) => {
+            let _ = sender.send(InstallerEvent::Log(error.to_string(), true));
+            let _ = sender.send(InstallerEvent::Finished { success: false });
+            return;
+        }
+    };
     let scripts_dir = &config.scripts_dir;
     let batch_mode = config.batch_mode;
     let install_method = config.install_method.clone();
     let total = components.len() as f32;
     let mut index = 0usize;
     let mut python_candidates = python_interpreters();
-    let user_home = resolve_mlstack_user_home();
     let input_rx = Arc::new(Mutex::new(input_rx));
 
     // An explicit, concrete update target (from a confirmed update apply) is
@@ -722,8 +729,57 @@ fn compute_relative_symlink(link: &Path, target: &Path) -> PathBuf {
     result
 }
 
+/// Installation changes user-owned files and requires a regular user session.
+fn installation_home() -> Result<String> {
+    #[cfg(all(unix, feature = "unix-deps"))]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(all(unix, feature = "unix-deps"))]
+    if uid == 0 {
+        bail!("Run rusty-stack as a regular user. It will request sudo for system operations.");
+    }
+
+    let home = dirs::home_dir().context("Could not determine the installer user's home")?;
+    if !home.is_absolute() {
+        bail!("The installer user's home must be an absolute path");
+    }
+    let metadata = fs::metadata(&home).context("Could not inspect the installer user's home")?;
+    if !metadata.is_dir() {
+        bail!("The installer user's home must be a directory");
+    }
+    #[cfg(all(unix, feature = "unix-deps"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
+            bail!("The installer user's home must be owned by that user and protected from other writers");
+        }
+    }
+    home.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("The installer user's home must be valid UTF-8"))
+}
+
+fn write_mlstack_env(path: &Path, contents: &str) -> Result<()> {
+    let parent = path.parent().context("Expected a parent for .mlstack_env")?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(contents.as_bytes())?;
+    staged.persist(path)?;
+    Ok(())
+}
+
 fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Result<EnvUpdate> {
     let env_path = PathBuf::from(user_home).join(".mlstack_env");
+    if let Ok(metadata) = fs::symlink_metadata(&env_path) {
+        if !metadata.is_file() {
+            bail!("Expected a regular .mlstack_env file at {}", env_path.display());
+        }
+        #[cfg(all(unix, feature = "unix-deps"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+                bail!(".mlstack_env must be owned by the installer user and protected from other writers");
+            }
+        }
+    }
     let normalized_install_method = match install_method.trim().to_ascii_lowercase().as_str() {
         "global" => "global",
         "venv" => "venv",
@@ -896,7 +952,7 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
         // path truncates at the first space). Canonical GPU info source.
         let updated = ensure_gpu_metadata_exports(&sanitized, &gpu_pairs);
         if updated != contents {
-            fs::write(&env_path, &updated).context("Failed to update .mlstack_env")?;
+            write_mlstack_env(&env_path, &updated).context("Failed to update .mlstack_env")?;
             return Ok(EnvUpdate::Updated);
         }
         return Ok(EnvUpdate::Unchanged);
@@ -928,7 +984,7 @@ fn ensure_mlstack_env(user_home: &str, install_method: &str, force: bool) -> Res
     // Per-GPU metadata (quoted — names contain spaces). Canonical GPU info source.
     content = ensure_gpu_metadata_exports(&content, &gpu_pairs);
 
-    fs::write(&env_path, &content).context("Failed to create .mlstack_env")?;
+    write_mlstack_env(&env_path, &content).context("Failed to create .mlstack_env")?;
 
     // Fish mirror — auto-loaded from ~/.config/fish/conf.d/mlstack_env.fish so
     // fish shells get the identical device-filtered ROCm env without sourcing.
