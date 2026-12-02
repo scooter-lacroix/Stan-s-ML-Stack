@@ -2583,7 +2583,7 @@ fn verified_generation_scope<'a>(
         let mut matches = inventory.iter().filter(|gpu| {
             gpu.uuid.as_deref().is_some_and(|uuid| uuid.eq_ignore_ascii_case(token))
         });
-        matches.next().is_some_and(|gpu| !gpu.is_integrated && gpu.uuid.as_deref() == Some(token))
+        matches.next().is_some_and(|gpu| !gpu.is_integrated)
             && matches.next().is_none()
     }));
     if required && scope.is_none() {
@@ -2652,7 +2652,8 @@ if [ -e "$_scope_file" ] || [ -L "$_scope_file" ]; then
             echo "[gpu-visibility] invalid installed GPU scope record" >&2; exit 125
         fi
     } < "$_scope_file" || exit 125
-    _scope_tail=$(printf '%s' "$_scope" | LC_ALL=C tr A-F a-f) || exit 125
+    _scope_key=$(printf '%s' "$_scope" | LC_ALL=C tr A-F a-f) || exit 125
+    _scope_tail=$_scope_key
     _scope_seen=,
     while :; do
         _scope_token=${_scope_tail%%,*}
@@ -2664,10 +2665,16 @@ if [ -e "$_scope_file" ] || [ -L "$_scope_file" ]; then
         case "$_scope_tail" in *,*) _scope_tail=${_scope_tail#*,} ;; *) break ;; esac
     done
     if [ -n "$_had_rocr" ] && [ "$_saved_rocr" != "$_scope" ]; then
-        echo "[gpu-visibility] the requested ROCr mask differs from this generation's GPU scope" >&2; exit 125
+        _caller_key=$(printf '%s' "$_saved_rocr" | LC_ALL=C tr A-F a-f) || exit 125
+        if [ "$_caller_key" != "$_scope_key" ]; then
+            echo "[gpu-visibility] the requested ROCr mask differs from this generation's GPU scope" >&2; exit 125
+        fi
     fi
-    if [ -z "$_had_hip$_had_cuda" ] && [ "${ROCR_VISIBLE_DEVICES-}" != "$_scope" ]; then
-        unset HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES
+    if [ -z "$_had_rocr$_had_hip$_had_cuda" ] && [ "${ROCR_VISIBLE_DEVICES-}" != "$_scope" ]; then
+        _effective_key=$(printf '%s' "${ROCR_VISIBLE_DEVICES-}" | LC_ALL=C tr A-F a-f) || exit 125
+        if [ "$_effective_key" != "$_scope_key" ]; then
+            unset HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES
+        fi
     fi
     ROCR_VISIBLE_DEVICES=$_scope; export ROCR_VISIBLE_DEVICES
 elif [ -n "${LLAMA_ROOT-}" ] &&
@@ -4015,6 +4022,7 @@ printf '%s\n' "${ROCR_VISIBLE_DEVICES-UNSET}" "${HIP_VISIBLE_DEVICES-UNSET}" "${
             assert!(verified_generation_scope(&inventory, unverified, true).is_err(), "{unverified:?}");
         }
         assert_eq!(verified_generation_scope(&inventory, Some("GPU-def"), true).unwrap(), Some("GPU-def"));
+        assert_eq!(verified_generation_scope(&inventory, Some("GPU-DEF"), true).unwrap(), Some("GPU-DEF"));
         assert_eq!(verified_generation_scope(&[discrete], None, false).unwrap(), None);
         let ambiguous = [inventory[1].clone(), gpu("GPU-DEF", 2, false)];
         assert!(verified_generation_scope(&ambiguous, Some("GPU-def"), true).is_err());
@@ -4043,7 +4051,9 @@ printf '%s\n' "${ROCR_VISIBLE_DEVICES-UNSET}" "${HIP_VISIBLE_DEVICES-UNSET}" "${
         assert_eq!(fs::read_link(&active).unwrap(), old.path());
 
         let verified = fake_generation(&generations, "printf '%s' \"$ROCR_VISIBLE_DEVICES\"");
-        fs::write(verified.path().join(VERIFIED_VISIBILITY_FILENAME), "GPU-def\n").unwrap();
+        inst.generation_config(verified.path()).unwrap()
+            .record_verified_rocr_scope(home, Some("GPU-def")).unwrap();
+        assert!(!root.join(VERIFIED_VISIBILITY_FILENAME).exists());
         inst.publish_generation(home, &root, &public, verified).unwrap();
         let run = || std::process::Command::new(public.join(LAUNCHER_NAME))
             .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", home).output().unwrap();

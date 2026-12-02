@@ -403,7 +403,14 @@ pub fn resolve_rocr_selection(mask: Option<&str>, inventory: &[GpuIdentity]) -> 
             if uuid.is_empty() {
                 return GpuSelection::Invalid("malformed GPU UUID token".into());
             }
-            inventory.iter().find(|gpu| gpu.uuid.as_deref() == Some(token))
+            let mut matches = inventory.iter().filter(|gpu| {
+                gpu.uuid.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(token))
+            });
+            let found = matches.next();
+            if matches.next().is_some() {
+                return GpuSelection::Invalid(format!("ROCr device UUID {token:?} is ambiguous"));
+            }
+            found
         } else if token.bytes().all(|b| b.is_ascii_digit()) {
             match token.parse::<u32>() {
                 Ok(ordinal) => inventory.iter().find(|gpu| gpu.rocr_ordinal == Some(ordinal)),
@@ -1495,9 +1502,19 @@ mod tests {
             GpuSelection::Selected(vec![card_a.clone(), card_b.clone()])
         );
         assert_eq!(
-            resolve_rocr_selection(Some("GPU-b"), &reordered),
+            resolve_rocr_selection(Some("GPU-B"), &reordered),
             GpuSelection::Selected(vec![card_b.clone()])
         );
+        assert!(matches!(
+            resolve_rocr_selection(Some("GPU-b,GPU-B"), &reordered),
+            GpuSelection::Invalid(_)
+        ));
+        let mut ambiguous = reordered.clone();
+        ambiguous.push(GpuIdentity { uuid: Some("GPU-B".into()), ..card_a.clone() });
+        assert!(matches!(
+            resolve_rocr_selection(Some("GPU-B"), &ambiguous),
+            GpuSelection::Invalid(_)
+        ));
         assert!(matches!(
             resolve_rocr_selection(Some("9"), &reordered),
             GpuSelection::Invalid(_)

@@ -2937,6 +2937,16 @@ printf '[{"n_prompt":512,"n_gen":0,"avg_ts":1.25,"stddev_ts":0.1}]'
         assert!(relative.status.success(), "{relative:?}");
         let executed = fs::read_to_string(&capture).unwrap();
         assert!(!executed.is_empty() && executed.lines().all(|line| line == "GPU-def"), "{executed}");
+        let case_only = run(Some("GPU-ABC,GPU-DEF"), Some("1"));
+        assert!(case_only.status.success(), "{case_only:?}");
+        let executed = fs::read_to_string(&capture).unwrap();
+        assert!(!executed.is_empty() && executed.lines().all(|line| line == "GPU-def"), "{executed}");
+        fs::write(home.join(".mlstack_env"),
+            "export ROCR_VISIBLE_DEVICES=GPU-ABC,GPU-DEF\nexport HIP_VISIBLE_DEVICES=1\n").unwrap();
+        let case_only_managed = run(None, None);
+        assert!(case_only_managed.status.success(), "{case_only_managed:?}");
+        let executed = fs::read_to_string(&capture).unwrap();
+        assert!(!executed.is_empty() && executed.lines().all(|line| line == "GPU-def"), "{executed}");
         fs::remove_file(&scope).unwrap();
         let without_scope = run(None, None);
         assert_eq!(without_scope.status.code(), Some(125), "{without_scope:?}");
