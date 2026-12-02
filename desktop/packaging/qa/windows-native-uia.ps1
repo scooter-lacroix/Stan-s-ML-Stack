@@ -210,25 +210,96 @@ if ($Route -eq 'Frames') {
         [RustyQaKeys]::Press($window, 13)
     }
 
+    function Read-ReadonlyTextChunks {
+        param ($TextProvider, [int] $ChunkUnits, [bool] $ValueReadOnly)
+        $document = $TextProvider.DocumentRange
+        if ($null -eq $document) { throw 'The readonly frame timing control exposed no document range.' }
+        $readOnly = $document.GetAttributeValue([System.Windows.Automation.TextPattern]::IsReadOnlyAttribute)
+        # Some providers expose the readonly state on the value pattern only.
+        # Never accept a conflicting writable result from either pattern.
+        if (($readOnly -is [bool] -and -not $readOnly) -or ($readOnly -isnot [bool] -and -not $ValueReadOnly)) {
+            throw 'Frame timing text lacked a readonly UI Automation attribute.'
+        }
+        $start = [System.Windows.Automation.Text.TextPatternRangeEndpoint]::Start
+        $end = [System.Windows.Automation.Text.TextPatternRangeEndpoint]::End
+        $character = [System.Windows.Automation.Text.TextUnit]::Character
+        $cursor = $document.Clone()
+        $cursor.MoveEndpointByRange($end,$document,$start)
+        if ($cursor.CompareEndpoints($start,$document,$start) -ne 0 -or
+            $cursor.CompareEndpoints($end,$document,$start) -ne 0) {
+            throw 'Frame timing text did not start at the actual document range start.'
+        }
+
+        $whole = [Text.StringBuilder]::new()
+        $maxUnits = 300000
+        $responseUnits = 4096
+        while ($cursor.CompareEndpoints($start,$document,$end) -lt 0) {
+            $chunk = $cursor.Clone()
+            $moved = $chunk.MoveEndpointByUnit($end,$character,$ChunkUnits)
+            $remainingOrder = $chunk.CompareEndpoints($end,$document,$end)
+            if ($moved -le 0 -or $moved -gt $ChunkUnits -or $remainingOrder -gt 0 -or
+                ($moved -lt $ChunkUnits -and $remainingOrder -lt 0) -or
+                $chunk.CompareEndpoints($start,$cursor,$start) -ne 0 -or
+                $chunk.CompareEndpoints($end,$cursor,$start) -le 0) {
+                throw 'Frame timing text range did not make exact monotonic endpoint progress.'
+            }
+
+            # The UIA Character unit may span several UTF-16 code units.
+            # Bound each response separately, and never accept a clipped
+            # response or one shorter than the provider's moved units.
+            $text = $chunk.GetText($responseUnits + 1)
+            if ($null -eq $text -or $text.Length -lt $moved -or $text.Length -gt $responseUnits) {
+                throw 'The provider truncated a frame timing text range or exceeded its per-response bound.'
+            }
+            if ($whole.Length + $text.Length -gt $maxUnits) {
+                throw 'The accessible frame timing receipt exceeded its size bound.'
+            }
+            $null = $whole.Append($text)
+
+            $cursor.MoveEndpointByRange($end,$chunk,$end)
+            $cursor.MoveEndpointByRange($start,$chunk,$end)
+            if ($cursor.CompareEndpoints($start,$chunk,$end) -ne 0 -or
+                $cursor.CompareEndpoints($end,$chunk,$end) -ne 0) {
+                throw 'Frame timing text ranges were not exactly adjacent.'
+            }
+        }
+        if ($cursor.CompareEndpoints($start,$document,$end) -ne 0 -or $whole.Length -eq 0) {
+            throw 'The accessible frame timing receipt was empty or did not reach the document end.'
+        }
+        return $whole.ToString()
+    }
+
     function Read-ReadonlyAutomationText {
         param ([System.Windows.Automation.AutomationElement] $Control)
-        # A modern readonly textarea exposes ValuePattern. Some WebView2
-        # versions expose TextPattern instead; require its readonly attribute.
-        $pattern = $null
-        if ($Control.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref] $pattern)) {
-            if (-not $pattern.Current.IsReadOnly) { throw 'Frame timing receipt was not exposed as readonly.' }
-            $value = [string] $pattern.Current.Value
-        } elseif ($Control.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref] $pattern)) {
-            $range = $pattern.DocumentRange
-            $readOnly = $range.GetAttributeValue([System.Windows.Automation.TextPattern]::IsReadOnlyAttribute)
-            if ($readOnly -isnot [bool] -or -not $readOnly) { throw 'Frame timing text lacked a readonly UI Automation attribute.' }
-            $value = $range.GetText(300001)
-        } else {
-            throw 'The installed WebView does not expose accessible frame timing JSON.'
+        if ($Control.Current.Name -cne 'Frame timing JSON' -or
+            $Control.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit) {
+            throw 'The requested receipt is not the exact readonly diagnostic editor.'
         }
-        if ([string]::IsNullOrWhiteSpace($value) -or $value.Length -gt 300000) {
-            throw 'The accessible frame timing receipt was empty or exceeded its size bound.'
+        $valuePattern = $null
+        $valueReadOnly = $Control.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref] $valuePattern)
+        $valuePrefix = $null
+        if ($valueReadOnly) {
+            if (-not $valuePattern.Current.IsReadOnly) { throw 'Frame timing receipt was not exposed as readonly.' }
+            # Hosted WebView2 truncated this pattern to exactly 10,000
+            # characters. It is only corroboration; never the receipt.
+            $valuePrefix = [string]$valuePattern.Current.Value
         }
+        $textPattern = $null
+        if (-not $Control.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern,[ref] $textPattern)) {
+            throw 'The installed WebView does not expose a complete readonly frame timing text range.'
+        }
+
+        $value = Read-ReadonlyTextChunks $textPattern 1021 $valueReadOnly
+        $repeated = Read-ReadonlyTextChunks $textPattern 769 $valueReadOnly
+        if (-not [string]::Equals($value,$repeated,[StringComparison]::Ordinal) -or
+            ($null -ne $valuePrefix -and ([string]::IsNullOrEmpty($valuePrefix) -or
+                -not $value.StartsWith($valuePrefix,[StringComparison]::Ordinal)))) {
+            throw 'The readonly UI Automation frame timing text changed or was inconsistent across bounded reads.'
+        }
+        # Preserve Unicode exactly, including astral characters spanning
+        # multiple code units, and fail closed on malformed surrogate data.
+        $utf16 = [Text.UnicodeEncoding]::new($false,$false,$true)
+        $null = $utf16.GetByteCount($value)
         return $value
     }
 

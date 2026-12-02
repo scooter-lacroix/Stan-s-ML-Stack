@@ -247,7 +247,7 @@ async function uiAutomation(route) {
   const file = fileURLToPath(new URL("./windows-native-uia.ps1",import.meta.url));
   const {stdout,stderr} = await runChild("powershell.exe",[
     "-NoLogo","-NoProfile","-NonInteractive","-File",file,"-AppPid",String(app.pid),"-Route",route
-  ],{windowsHide:true,timeout:route === "Frames" ? 38000 : 25000,maxBuffer:route === "Frames" ? 512000 : 32768});
+  ],{windowsHide:true,timeout:route === "Frames" ? 38000 : 25000,maxBuffer:route === "Frames" ? 2_000_000 : 32768});
   assert.equal(stderr.trim(),"","Unexpected native keyboard helper diagnostics.");
   const description = JSON.parse(stdout.replace(/^\uFEFF/,"").trim());
   assert.equal(description.route,route);
@@ -312,27 +312,25 @@ async function optionalUiaFrames() {
     evidence.profileProof = {allocatedAtMs:profileAllocatedAtMs,before:await attestOwnedProfile()};
     const {captureJson,...observation} = await uiAutomation("Frames");
     evidence.observation = observation;
+    const failure=observation.failure;
+    if (failure?.foreground === true && failure.turn === -1 && !observation.arm && failure.stage !== "arm-capture") {
+      // No clicks or focus recovery. Preserve what the owned app actually
+      // showed on the failed pre-arm attempt, not an earlier route image.
+      try { evidence.preArmFailureScreenshot = await captureOwnedClient("native-os-frame-prearm-failure.png",true); }
+      catch (error) { evidence.preArmScreenshotError = error.message; }
+    }
+    try { evidence.profileProof.after = await attestOwnedProfile(); }
+    catch (error) { evidence.profileEndError = error.message; }
     if (captureJson !== null) {
       try { evidence.capture = JSON.parse(captureJson); }
       catch (error) {
         evidence.receiptParseError = error.message;
         evidence.partialCaptureJson = captureJson; // already bounded and from the exact readonly app control
-        if (!observation.failure) throw error;
+        if (!failure) throw error;
       }
     }
-    if (observation.failure) {
-      const failure=observation.failure;
-      if (failure.foreground === true && failure.turn === -1 && !observation.arm && failure.stage !== "arm-capture") {
-        // No clicks or focus recovery. Preserve what the owned app actually
-        // showed on the failed pre-arm attempt, not an earlier route image.
-        try { evidence.preArmFailureScreenshot = await captureOwnedClient("native-os-frame-prearm-failure.png",true); }
-        catch (error) { evidence.preArmScreenshotError = error.message; }
-      }
-      try { evidence.profileProof.after = await attestOwnedProfile(); }
-      catch (error) { evidence.profileEndError = error.message; }
-      throw Error("Native UIA " + failure.stage + " (turn " + failure.turn + "): " + failure.reason);
-    }
-    evidence.profileProof.after = await attestOwnedProfile();
+    if (failure) throw Error("Native UIA " + failure.stage + " (turn " + failure.turn + "): " + failure.reason);
+    if (evidence.profileEndError) throw Error(evidence.profileEndError);
     const verified = validateUiaFrameReceipt(evidence,app.pid);
     evidence.active = {captureId:verified.captureId,elapsedMs:verified.elapsedMs,
       completedNavigationPairs:verified.completedNavigationPairs,intervalCount:verified.framesMs.length};

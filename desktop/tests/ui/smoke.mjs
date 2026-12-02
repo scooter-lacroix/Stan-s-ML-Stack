@@ -6,6 +6,7 @@ import {mkdir, readFile} from "node:fs/promises";
 import {createRequire} from "node:module";
 import {desktopSampleHost, frameSample, sampleIdle} from "./perf.mjs";
 import {verifyFirstFrameActivation,verifyFrameLoader} from "./frame-loader.mjs";
+import {verifyStableRuntimeViews} from "./runtime-view.mjs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -642,6 +643,7 @@ const runAll = async () => {
     assert.equal(await early.getByRole("button",{name:"Open stack installer"}).isDisabled(),false);
     assert.equal(await early.getByText("Terminal launch requested",{exact:true}).count(),0);
 
+    await verifyStableRuntimeViews(newPage,origin,catalog);
     await verifyFrameLoader(newPage,origin);
     const diagnostics = await newPage({viewport:{width:1180,height:790},reducedMotion:"reduce"});
     try {

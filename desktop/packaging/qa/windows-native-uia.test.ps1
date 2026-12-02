@@ -9,6 +9,7 @@ if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
 
 Add-Type -TypeDefinition @'
 using System;
+using System.Globalization;
 
 namespace System.Windows.Automation {
     public class Condition {}
@@ -30,6 +31,40 @@ namespace System.Windows.Automation {
         public readonly Condition[] Conditions;
         public AndCondition(Condition[] conditions) { Conditions = conditions; }
     }
+    public sealed class TestDocument {
+        public string Text;
+        public string ChangedText;
+        public int RangeReads;
+        public int ValueCap = 10000;
+        public int TextCap = 10000;
+        public bool SupportsText = true;
+        public bool SupportsValue = true;
+        public bool ValueReadOnly = true;
+        public object RangeReadOnly = true;
+        public bool NoProgress;
+        public bool BrokenAdjacency;
+    }
+    public sealed class ValuePattern {
+        public static readonly object Pattern = new object();
+        private readonly TestDocument document;
+        public ValuePattern(TestDocument source) { document = source; }
+        public ValuePattern Current { get { return this; } }
+        public bool IsReadOnly { get { return document.ValueReadOnly; } }
+        public string Value { get { return document.Text.Substring(0, Math.Min(document.ValueCap,document.Text.Length)); } }
+    }
+    public sealed class TextPattern {
+        public static readonly object Pattern = new object();
+        public static readonly object IsReadOnlyAttribute = new object();
+        private readonly TestDocument document;
+        public TextPattern(TestDocument source) { document = source; }
+        public Text.TestRange DocumentRange {
+            get {
+                document.RangeReads++;
+                return new Text.TestRange(document, document.RangeReads > 1 && document.ChangedText != null
+                    ? document.ChangedText : document.Text);
+            }
+        }
+    }
     public sealed class AutomationElement {
         public const string NameProperty = "Name";
         public const string ControlTypeProperty = "ControlType";
@@ -41,9 +76,64 @@ namespace System.Windows.Automation {
         public bool IsKeyboardFocusable { get; set; } = true;
         public bool HasKeyboardFocus { get; set; }
         public bool IsOffscreen { get; set; }
+        public TestDocument Document { get; set; }
+        public bool TryGetCurrentPattern(object pattern, out object value) {
+            value = null;
+            if (Document == null) return false;
+            if (pattern == ValuePattern.Pattern && Document.SupportsValue) value = new ValuePattern(Document);
+            if (pattern == TextPattern.Pattern && Document.SupportsText) value = new TextPattern(Document);
+            return value != null;
+        }
         public AutomationElement(string name, ControlType controlType) { Name = name; ControlType = controlType; }
     }
     public sealed class ElementNotAvailableException : Exception {}
+}
+namespace System.Windows.Automation.Text {
+    public enum TextPatternRangeEndpoint { Start, End }
+    public enum TextUnit { Character }
+    public sealed class TestRange {
+        private readonly TestDocument document;
+        private readonly string payload;
+        private readonly int[] boundaries;
+        private int start, end;
+        public TestRange(TestDocument source, string text) {
+            document=source; payload=text;
+            var offsets=StringInfo.ParseCombiningCharacters(text);
+            boundaries=new int[offsets.Length+1];
+            offsets.CopyTo(boundaries,0);
+            boundaries[offsets.Length]=text.Length;
+            end=offsets.Length;
+        }
+        public TestRange Clone() { return (TestRange)MemberwiseClone(); }
+        public object GetAttributeValue(object attribute) { return document.RangeReadOnly; }
+        private int At(TextPatternRangeEndpoint endpoint) {
+            return endpoint == TextPatternRangeEndpoint.Start ? start : end;
+        }
+        public int CompareEndpoints(TextPatternRangeEndpoint endpoint, TestRange target, TextPatternRangeEndpoint targetEndpoint) {
+            return At(endpoint).CompareTo(target.At(targetEndpoint));
+        }
+        private void Put(TextPatternRangeEndpoint endpoint, int position) {
+            if (endpoint == TextPatternRangeEndpoint.Start) { start=position; end=Math.Max(start,end); }
+            else { end=position; start=Math.Min(start,end); }
+        }
+        public void MoveEndpointByRange(TextPatternRangeEndpoint endpoint, TestRange target, TextPatternRangeEndpoint targetEndpoint) {
+            var position=target.At(targetEndpoint);
+            if (document.BrokenAdjacency && position>0 && endpoint==TextPatternRangeEndpoint.Start) position--;
+            Put(endpoint,position);
+        }
+        public int MoveEndpointByUnit(TextPatternRangeEndpoint endpoint, TextUnit ignored, int count) {
+            if (document.NoProgress) return 0;
+            var old=At(endpoint);
+            Put(endpoint, Math.Min(boundaries.Length-1, old+count));
+            return At(endpoint)-old;
+        }
+        public string GetText(int requested) {
+            var length=boundaries[end]-boundaries[start];
+            if (requested >= 0) length=Math.Min(length,requested);
+            length=Math.Min(length,document.TextCap);
+            return payload.Substring(boundaries[start],length);
+        }
+    }
 }
 '@
 
@@ -178,3 +268,62 @@ if ($preparedState.controls[$measure.Name].present -or -not $preparedState.contr
     throw 'Prepared result did not expose the distinct Start control and its real focus.'
 }
 'Production preparation diagnostics distinguish owned initial, loading, explicit load failure, and focused Start states.'
+
+
+# Execute the same production reader against a provider with Windows' observed
+# 10,000-character ValuePattern cap, not a rewritten approximation.
+foreach ($receiptHelperName in @('Read-ReadonlyTextChunks','Read-ReadonlyAutomationText')) {
+    $receiptHelper = @($ast.FindAll({
+        param($item)
+        $item -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -ceq $receiptHelperName
+    },$true))
+    if ($receiptHelper.Count -eq 1) { . ([scriptblock]::Create($receiptHelper[0].Extent.Text)) }
+    elseif ($receiptHelperName -ceq 'Read-ReadonlyAutomationText') { throw 'Missing the production readonly receipt reader.' }
+}
+
+$rocket = [char]::ConvertFromUtf32(0x1F680)
+$combining = [string][char]0x0301
+$unicode = "$rocket" + 'e' + $combining + [string][char]0x6771
+$expected = '{"schemaVersion":1,"note":"' + (('node-' + $unicode) * 1300) + '","complete":true}'
+$editor = [System.Windows.Automation.AutomationElement]::new('Frame timing JSON',[System.Windows.Automation.ControlType]::Edit)
+$document = [System.Windows.Automation.TestDocument]::new()
+$document.Text = $expected
+$editor.Document = $document
+$value = Read-ReadonlyAutomationText $editor
+if ($value -cne $expected) {
+    throw "Expected exact complete readonly JSON ($($expected.Length) UTF-16 units); got $($value.Length)."
+}
+if ($document.RangeReads -ne 2 -or -not (($value | ConvertFrom-Json).complete)) {
+    throw 'Expected two independent document ranges and a complete JSON document.'
+}
+$value = Read-ReadonlyAutomationText $editor
+if ($value -cne $expected -or $document.RangeReads -ne 4) { throw 'A repeat read did not return immutable exact Unicode.' }
+
+function Assert-ReceiptRejected {
+    param ([scriptblock] $ArrangeFault,[string] $ExpectedMessage)
+    $badDocument = [System.Windows.Automation.TestDocument]::new()
+    $badDocument.Text = $expected
+    & $ArrangeFault $badDocument
+    $editor.Document = $badDocument
+    $failureMessage = $null
+    try { $null = Read-ReadonlyAutomationText $editor } catch { $failureMessage = $_.Exception.Message }
+    if ($failureMessage -notmatch $ExpectedMessage) {
+        throw "Expected readonly receipt rejection '$ExpectedMessage'; got '$failureMessage'."
+    }
+}
+Assert-ReceiptRejected { param($fault) $fault.SupportsText = $false } 'complete readonly frame timing text range'
+Assert-ReceiptRejected { param($fault) $fault.ValueReadOnly = $false } 'not exposed as readonly'
+Assert-ReceiptRejected { param($fault) $fault.RangeReadOnly = $false } 'lacked a readonly'
+Assert-ReceiptRejected { param($fault) $fault.NoProgress = $true } 'monotonic endpoint progress'
+Assert-ReceiptRejected { param($fault) $fault.BrokenAdjacency = $true } 'not exactly adjacent'
+Assert-ReceiptRejected { param($fault) $fault.TextCap = 100 } '(truncated|response)'
+Assert-ReceiptRejected { param($fault) $fault.Text = 'z' * 300001 } 'size bound'
+Assert-ReceiptRejected { param($fault) $fault.Text = 'e' + ($combining * 8200) } '(truncated|response)'
+Assert-ReceiptRejected { param($fault) $fault.ChangedText = $expected.Replace('true}','false}') } 'changed or was inconsistent'
+Assert-ReceiptRejected { param($fault) $fault.Text = ('z' * 12000) + [string][char]0xD800 } '(Unable to translate|fallback|surrogate)'
+$bounded = [System.Windows.Automation.TestDocument]::new()
+$bounded.Text = 'z' * 300000
+$bounded.SupportsValue = $false
+$editor.Document = $bounded
+if ((Read-ReadonlyAutomationText $editor).Length -ne 300000) { throw 'The exact total bound should be accepted without ValuePattern.' }
+'Production readonly reader reconstructed over 10,000 UTF-16 units exactly, checked Unicode and rejected truncation, staleness and invalid bounds.'

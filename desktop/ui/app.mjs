@@ -1,6 +1,6 @@
 import {createChecksView} from "./checks-view.mjs";
 import {parseCheckReport} from "./reports.mjs";
-import {banner, canLaunch, canRunChecks, catalogCards, catalogNotice, checkList, components, esc, finalStep, guide, icon, indexCatalog, overview, routes, runtimeTitle, scopeName, terminalActions} from "./presentation.mjs";
+import {banner, canLaunch, canRunChecks, catalogCards, catalogNotice, checkList, components, esc, finalStep, guide, guidePlatformList, guideTerminalNote, icon, indexCatalog, overview, overviewCatalogLabel, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, terminalActions} from "./presentation.mjs";
 
 const view = document.getElementById("view");
 const workbenchScroll = document.querySelector(".workbench-scroll");
@@ -71,7 +71,8 @@ function refocus(saved) {
   if (document.activeElement !== target) target.focus({preventScroll:true});
 }
 
-const views = {overview,guide};
+let renderedRoute = null;
+let guideStep, guideScope;
 let catalogMount = null;
 const checksView = createChecksView(view,() => state.view);
 const rail = {
@@ -118,18 +119,79 @@ function syncNotice() {
   }
 }
 
+function setDisabled(button,value) {
+  if (button.disabled !== value) button.disabled = value;
+}
+
+function syncRefresh(button) {
+  // The label is a text node after the decorative icon; do not replace either.
+  writeText(button.lastChild,refreshLabel(state));
+  setDisabled(button,refreshDisabled(state));
+}
+
+function syncOverview() {
+  if (renderedRoute !== "overview") {
+    // Guide progress changes only while that route is open.
+    view.innerHTML = overview(state);
+    return;
+  }
+  const badge = document.getElementById("overview-runtime-state");
+  const tone = runtimeBadgeClass(state);
+  if (badge.className !== tone) badge.className = tone;
+  writeText(badge,runtimeTitle(state));
+  writeText(document.getElementById("overview-runtime-description"),state.runtime.detail);
+  writeText(document.getElementById("overview-catalog-count"),overviewCatalogLabel(state));
+  syncRefresh(view.querySelector('[data-action="refresh"]'));
+}
+
+function syncGuide() {
+  const step = state.guide.step;
+  const scope = scopeName(state);
+  if (renderedRoute !== "guide" || guideStep !== step) {
+    view.innerHTML = guide(state);
+    guideStep = step;
+    guideScope = scope;
+    return;
+  }
+  if (step === 0 && guideScope !== scope) {
+    document.getElementById("guide-platform-list").innerHTML = guidePlatformList(state);
+    guideScope = scope;
+  }
+  if (step !== 1 && step !== finalStep) return;
+  const action = step === 1 ? "setup" : "install";
+  const terminal = view.querySelector('[data-terminal="' + action + '"]');
+  setDisabled(terminal,!canLaunch(state,action));
+  if (step === 1) {
+    const refresh = view.querySelector('[data-action="refresh"]');
+    const banner = refresh.closest(".banner");
+    writeText(banner.querySelector("strong"),runtimeTitle(state));
+    writeText(banner.querySelector("p"),state.runtime.detail);
+    syncRefresh(refresh);
+  }
+  const note = document.getElementById("guide-terminal-note");
+  const text = guideTerminalNote(state,action);
+  const hidden = !text;
+  if (note.hidden !== hidden) note.hidden = hidden;
+  writeText(note,text);
+}
+
 function render() {
-  const saved = focusIdentity();
+  const active = document.activeElement;
+  const saved = focusIdentity(active);
   syncRail();
   if (state.view !== "checks") checksView.reset();
   if (state.view === "components") syncCatalog();
   else {
     catalogMount = null;
     if (state.view === "checks") checksView.update(state);
-    else view.innerHTML = views[state.view](state);
+    else if (state.view === "overview") syncOverview();
+    else syncGuide();
   }
+  renderedRoute = state.view;
   syncNotice();
-  refocus(saved);
+  // A mounted Continue/Back can share a data-step with the guide sidebar.
+  // Resolve by selector only if the original can no longer retain focus.
+  if (saved && (active !== document.activeElement || active.disabled)) refocus(saved);
 }
 
 function announce(text) {
@@ -454,7 +516,7 @@ function handleAction(action) {
     renderSelection();
     document.getElementById("catalog-search")?.focus();
   }
-  if (action === "finish" || action === "skip") {
+  if (state.view === "guide" && (action === "finish" || action === "skip")) {
     state.guide.finished = action === "finish" || state.guide.finished;
     state.guide.skipped = action === "skip";
     saveGuide();
@@ -479,7 +541,7 @@ document.addEventListener("click", event => {
   if (action) handleAction(action);
   if (check) void runCheck(check);
   if (terminal) confirmTerminal(terminal,control);
-  if (step !== undefined && Number(step) >= 0 && Number(step) <= finalStep) {
+  if (state.view === "guide" && step !== undefined && Number(step) >= 0 && Number(step) <= finalStep) {
     state.guide.step = Number(step);
     state.guide.skipped = false;
     saveGuide();

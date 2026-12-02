@@ -85,8 +85,12 @@ changes app source, runtime sandbox or other applications.
   dimensions and DPI. Separate functional QA still tests keyboard-only
   navigation and layouts at minimum and large sizes. After natural completion, it opens
   **Show frame timing JSON** and reads the readonly field through UI
-  Automation's ValuePattern or readonly TextPattern. It never reads the
-  clipboard or changes debugger, OS, user privileges, registry or sandbox
+  Automation's readonly TextPattern in bounded character ranges. The
+  exact checked ranges must make progress to the document end and agree
+  across two independent chunk partitions. A ValuePattern, when exposed,
+  corroborates only the prefix: hosted Windows returned exactly 10,000
+  characters before truncating that property. No clipboard or other field
+  is used. The test never changes debugger, OS, user privileges, registry or sandbox
   settings. The product records only on explicit request, keeps the receipt
   local to the current window, and never captures typed text. The driver
   uses one capture from its freshly created private profile, not an idle
@@ -130,7 +134,7 @@ References: [Microsoft's WebView2 ephemeral debugger documentation](https://lear
 [Win32 window geometry](https://learn.microsoft.com/en-us/windows/win32/winmsg/windows),
 and [known hosted WebView2 restrictions](https://github.com/tauri-apps/wry/issues/1782).
 
-The readonly API is documented in Microsoft's [UI Automation ValuePattern](https://learn.microsoft.com/en-us/dotnet/api/system.windows.automation.valuepattern?view=windowsdesktop-10.0) and [TextPattern readonly attribute](https://learn.microsoft.com/en-us/dotnet/api/system.windows.automation.textpattern.isreadonlyattribute?view=windowsdesktop-10.0).
+The readonly API is documented in Microsoft's [UI Automation ValuePattern](https://learn.microsoft.com/en-us/dotnet/api/system.windows.automation.valuepattern?view=windowsdesktop-10.0), [TextPattern readonly attribute](https://learn.microsoft.com/en-us/dotnet/api/system.windows.automation.textpattern.isreadonlyattribute?view=windowsdesktop-10.0), and [TextPatternRange](https://learn.microsoft.com/en-us/dotnet/api/system.windows.automation.text.textpatternrange?view=netframework-4.8.1).
 
 See Microsoft's [WebView2 browser and user-data-folder process model](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) for the ownership relationship checked by the Windows harness.
 

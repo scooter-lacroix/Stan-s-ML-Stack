@@ -77,23 +77,25 @@ function terminalWait(state) {
   return "";
 }
 
-const refresh = (state) => button(state.probing ? "Detecting…" : "Refresh connection", "action", "refresh", "ghost", "refresh", state.probing || state.startup === "loading");
+export const refreshLabel = state => state.probing ? "Detecting…" : "Refresh connection";
+export const refreshDisabled = state => state.probing || state.startup === "loading";
+const refresh = state => button(refreshLabel(state),"action","refresh","ghost","refresh",refreshDisabled(state));
 const launch = (state, action, label, kind = "primary", blocked = false) => button(label, "terminal", action, kind, "terminal", blocked || !canLaunch(state, action));
 
-function shortcut(route, symbol, tone, label, copy) {
-  return '<a class="surface shortcut" href="#' + route + '">' + box(symbol,tone) + '<span><strong>' + label + '</strong><span class="small-copy">' + copy + '</span></span><span class="arrow">' + icon("arrow") + '</span></a>';
+function shortcut(route, symbol, tone, label, copy, copyId = "") {
+  return '<a class="surface shortcut" href="#' + route + '">' + box(symbol,tone) + '<span><strong>' + label + '</strong><span class="small-copy"' + (copyId ? ' id="' + esc(copyId) + '"' : '') + '>' + copy + '</span></span><span class="arrow">' + icon("arrow") + '</span></a>';
 }
+export const overviewCatalogLabel = state => state.catalog.length ? state.catalog.length + " entries in the bundled catalog" : "Software and tooling";
+export const runtimeBadgeClass = state => "badge " + (state.runtime.available === true ? "ok" : state.runtime.available === false ? "gold" : "neutral");
+
 export function overview(state) {
-  const hasRuntime = state.runtime.available === true;
   const guideText = state.guide.finished ? "Reopen the guide" : state.guide.skipped || state.guide.step > 0 ? "Resume guided setup" : "Open guided setup";
-  const catalogLine = state.catalog.length ? state.catalog.length + " entries in the bundled catalog" : "Software and tooling";
-  const healthTone = hasRuntime ? "ok" : state.runtime.available === false ? "gold" : "neutral";
   return '<section class="hero" aria-labelledby="page-title"><img class="hero-art" src="./atelier.svg" width="602" height="420" alt="">'
     + '<div class="hero-content"><p class="eyebrow">RUSTY STACK / WORKSPACE</p><h1 id="page-title">Your ML workstation.</h1>'
     + '<p>Set up your local stack, explore components, and check what’s running where you work.</p><div class="actions">'
     + go(guideText,"guide","primary","compass") + go("Browse components","components","secondary") + '</div></div><span class="hero-mark" aria-hidden="true">FIG. 01 / COMPUTE MODULE</span></section>'
-    + '<div class="dashboard"><section class="surface summary"><div class="summary-head">' + box("terminal","red") + badge(runtimeTitle(state), healthTone)
-    + '</div><div><h2>Runtime connection</h2><p class="quiet">' + esc(state.runtime.detail) + '</p></div>'
+    + '<div class="dashboard"><section class="surface summary"><div class="summary-head">' + box("terminal","red") + '<span id="overview-runtime-state" class="' + runtimeBadgeClass(state) + '">' + esc(runtimeTitle(state)) + '</span>'
+    + '</div><div><h2>Runtime connection</h2><p id="overview-runtime-description" class="quiet">' + esc(state.runtime.detail) + '</p></div>'
     + '<div class="actions">' + refresh(state) + go("View checks","checks","ghost") + '</div></section>'
     + '<section class="surface summary"><div class="summary-head">' + box("compass","gold") + badge(state.guide.finished ? "Guide complete" : "Step " + (state.guide.step+1) + " of " + guideSteps.length, "gold")
     + '</div><div><h2>' + (state.guide.finished ? "Verify what’s installed" : guideSteps[state.guide.step]) + '</h2><p class="quiet">'
@@ -103,7 +105,7 @@ export function overview(state) {
     + '</p></div><p class="summary-note"><span class="eyebrow">' + (state.guide.finished ? "FOLLOW-UP" : "GUIDED SETUP") + '</span> '
     + (state.guide.finished ? "Verification does not install components." : "You can skip or return at any time.") + '</p></section></div>'
     + '<div class="section-title"><h2>At your fingertips</h2><span class="small-copy">Start with a read-only check or plan your next update.</span></div>'
-    + '<div class="shortcuts">' + shortcut("components","layers","","Component library",catalogLine)
+    + '<div class="shortcuts">' + shortcut("components","layers","","Component library",overviewCatalogLabel(state),"overview-catalog-count")
     + shortcut("checks","pulse","red","Workstation checks","Inspect updates, verification, and available benchmarks") + '</div>';
 }
 
@@ -263,17 +265,35 @@ function platformInstructions(state) {
     + '<li>From your desktop’s applications menu, search for <strong>Terminal</strong> and open it normally. If Flatpak policy blocks handoff, you can still type the commands shown here into that terminal. Do not loosen the sandbox just to make the app connect.</li>';
   return '<li>Open your desktop’s applications menu, search for <strong>Terminal</strong>, and open it in the same user account as Rusty Stack.</li><li>Checking or installing software in a different account or environment can return a different result. Use your normal account, not a root shell.</li>';
 }
+export function guidePlatformList(state) {
+  return platformInstructions(state) + '<li>Try <code>pwd</code> in the Linux terminal. It prints the current folder without changing anything. You will need an internet connection and free disk space for the downloads later, not for this test.</li>';
+}
+
+export function guideTerminalNote(state,action) {
+  if (action === "setup" && !terminalAvailable(state,action) && !state.probing) {
+    return "Automatic handoff needs both Cargo and a supported terminal. You can still run the command in your target terminal.";
+  }
+  if (action === "install" && !terminalAvailable(state,action)) {
+    return "The app needs a detected CLI and terminal for handoff. You can run the shown command in the target terminal yourself.";
+  }
+  return terminalWait(state);
+}
+
+function guideNote(state,action) {
+  const text = guideTerminalNote(state,action);
+  return '<p id="guide-terminal-note" class="small-copy"' + (text ? '' : ' hidden') + '>' + esc(text) + '</p>';
+}
+
 function guideBody(state, step) {
   switch (step) {
-    case 0: return '<p class="quiet">A terminal is a window where you type a command and press Enter to run it. First, open the one that will run your ML tools. The app does not install drivers, Rust, or WSL on launch.</p><ul>'
-      + platformInstructions(state) + '<li>Try <code>pwd</code> in the Linux terminal. It prints the current folder without changing anything. You will need an internet connection and free disk space for the downloads later, not for this test.</li></ul>';
+    case 0: return '<p class="quiet">A terminal is a window where you type a command and press Enter to run it. First, open the one that will run your ML tools. The app does not install drivers, Rust, or WSL on launch.</p><ul id="guide-platform-list">'
+      + guidePlatformList(state) + '</ul>';
     case 1: return '<p class="quiet">CLI means command-line interface: the Rusty Stack tool you can run by name in the terminal. It inspects and installs your ML tools. Cargo, Rust’s package manager, installs the CLI when it is missing.</p>'
       + '<ul><li>In the target terminal, run <code>cargo --version</code>. If Cargo is missing, enter <code>rust-lang.org/tools/install/</code> in your browser and follow the Linux or WSL instructions inside that same environment. Reopen its terminal and try the version check again.</li>'
       + '<li>Use <code>cargo install rusty-stack --locked</code>, or open the terminal below. It can take several minutes. Leave the terminal open until Cargo finishes.</li>'
       + '<li>If Cargo says it cannot find a compiler or other system dependencies, read its error before retrying. Once installed, try <code>rusty-stack --version</code> in the same terminal, then refresh the connection here.</li></ul>'
       + banner(runtimeTitle(state),state.runtime.detail,launch(state,"setup","Set up the CLI","primary") + refresh(state))
-      + (!terminalAvailable(state,"setup") && !state.probing ? '<p class="small-copy">Automatic handoff needs both Cargo and a supported terminal. You can still run the command in your target terminal.</p>'
-        : terminalWait(state) ? '<p class="small-copy">' + esc(terminalWait(state)) + '</p>' : '');
+      + guideNote(state,"setup");
     case 2: return '<p class="quiet">A read-only check tells you which tools the CLI sees without installing or updating anything.</p>'
       + '<ul><li>Use <strong>Scan for updates</strong> to see available updates. The CLI may write a diagnostic log or check a configured update manifest. You can cancel if it takes too long.</li>'
       + '<li>Use <strong>Verify installed tools</strong> to check what is already present. Missing components can be normal on a fresh machine. Read the actual result before you install.</li>'
@@ -284,8 +304,7 @@ function guideBody(state, step) {
       + '<li>Use the terminal to review choices before proceeding. If it fails or you close it, reopen it to see whether setup still needs to run. Run verification afterward to check the result.</li>'
       + '<li>To update later, browse components, select what you want to review, and confirm the final choices in the terminal.</li></ul>'
       + '<div class="actions">' + launch(state,"install","Open stack installer") + go("Browse components","components","ghost","layers") + '</div>'
-      + (!terminalAvailable(state,"install") ? '<p class="small-copy">The app needs a detected CLI and terminal for handoff. You can run the shown command in the target terminal yourself.</p>'
-        : terminalWait(state) ? '<p class="small-copy">' + esc(terminalWait(state)) + '</p>' : '');
+      + guideNote(state,"install");
   }
 }
 export function guide(state) {
