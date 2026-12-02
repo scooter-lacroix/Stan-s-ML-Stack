@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import {spawn,spawnSync} from "node:child_process";
+import {execFile,spawn,spawnSync} from "node:child_process";
 import {existsSync} from "node:fs";
 import {mkdir,readFile,writeFile} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
+import {promisify} from "node:util";
 import {setTimeout as sleep} from "node:timers/promises";
 
 const [appPath,out,profile] = process.argv.slice(2);
@@ -21,7 +22,7 @@ const evidence = {
   system:{os:os.release(),cpu:os.cpus()[0]?.model,logicalCpus:os.cpus().length,memoryBytes:os.totalmem(),runner:process.env.RUNNER_OS ?? null},
   limits:["Virtual Windows runner; no physical GPU, panel or WSL guest performance claim.",
     "Screenshots are from the installed WebView2 content surface, without title bar.",
-    "Keyboard events target only the installed WebView2 via CDP, not OS-wide input.",
+    "CDP keyboard events target only the installed WebView2; the UIA fallback uses SendInput only after verifying the owned HWND is foreground.",
     "RSS sums working sets and can double-count shared pages. Private commit is not resident memory.",
     "Frame timestamps are native WebView requestAnimationFrame scheduling intervals, not hardware presentation.",
     "Cold launch and idle measurements include the disposable WebView2 debug configuration; cold time includes reading readiness via CDP."],
@@ -229,11 +230,32 @@ async function settledIdle() {
   return {before,after,...coreUse(before,after)};
 }
 
+const runChild = promisify(execFile);
+async function uiAutomation(route) {
+  const file = fileURLToPath(new URL("./windows-native-uia.ps1",import.meta.url));
+  const {stdout,stderr} = await runChild("powershell.exe",[
+    "-NoLogo","-NoProfile","-NonInteractive","-File",file,"-AppPid",String(app.pid),"-Route",route
+  ],{windowsHide:true,timeout:25000,maxBuffer:32768});
+  assert.equal(stderr.trim(),"","Unexpected native keyboard helper diagnostics.");
+  const description = JSON.parse(stdout.replace(/^\uFEFF/,"").trim());
+  assert.equal(description.route,route);
+  assert.deepEqual(description.nativeKeys,route === "Overview" ? ["Enter"] : ["Tab","Enter"]);
+  return description;
+}
+
+async function captureOwnedClient(filename) {
+  const file = path.join(out,filename);
+  await native.request({op:"screen",pid:app.pid,path:file});
+  const image = await readFile(file);
+  assert.equal(image.subarray(0,8).toString("hex"),"89504e470d0a1a0a");
+  return filename;
+}
+
 async function recordUnavailableDebugger() {
   // Windows may disallow app debugging. Preserve evidence that can genuinely
   // be gathered from the OS without changing system policy or the package.
   evidence.osFallback = {viewports:[],lesson:
-    "Native geometry and client pixels only. WebView keyboard, CSS overflow and frame timing were not tested."};
+    "Stock native HWND/Win32 and UI Automation evidence only. DOM overflow, WebView frame scheduling and physical composition remain unverified."};
   const nativeWindow = await until(
     () => native.request({op:"window",pid:app.pid}).catch(() => null),
     "the installed app's visible HWND");
@@ -246,18 +268,29 @@ async function recordUnavailableDebugger() {
     const geometry = await native.request({op:"window",pid:app.pid,width,height:clientHeight});
     assert.ok(Math.abs(geometry.clientWidth*96/geometry.dpi-width)<=5);
     assert.ok(Math.abs(geometry.clientHeight*96/geometry.dpi-clientHeight)<=10);
-    const item = {name,geometry,requested:{width,height:clientHeight},screenshot:null};
+    const item = {name,geometry,requested:{width,height:clientHeight},views:[]};
     evidence.osFallback.viewports.push(item);
     await sleep(380);
-    try {
-      const png = path.join(out,"native-os-" + name + ".png");
-      await native.request({op:"screen",pid:app.pid,path:png});
-      const image = await readFile(png);
-      assert.equal(image.subarray(0,8).toString("hex"),"89504e470d0a1a0a");
-      item.screenshot = path.basename(png);
-    } catch (err) { item.screenshotError = err.message; }
+    // Preserve the initial owned Overview even on runners where the stock
+    // accessibility provider is also unavailable.
+    try { item.initialCapture = await captureOwnedClient("native-os-" + name + ".png"); }
+    catch (err) { item.initialCaptureError = err.message; }
+    for (const route of ["Overview","Catalog","Guide","Overview"]) {
+      try {
+        const result = await uiAutomation(route);
+        if (item.views.some(v=>v.route===route)) continue; // final Overview restores shell state
+        item.views.push(result);
+        result.screenshot = await captureOwnedClient("native-os-" + name + "-" + route.toLowerCase() + ".png");
+      } catch (err) {
+        item.nativeUiError = String(err.stderr || err.message).trim();
+        break;
+      }
+    }
     await save();
   }
+  evidence.osFallback.nativeKeyboardVerified = evidence.osFallback.viewports.length === 2 &&
+    evidence.osFallback.viewports.every(item => !item.nativeUiError &&
+      ["Overview","Catalog","Guide"].every(route=>item.views.some(view=>view.route===route && view.screenshot)));
   // The suppressed debugger is not a proof that the app layout works, but we
   // can still measure idle after allowing its startup probe to settle.
   await sleep(8500);
@@ -275,6 +308,14 @@ try {
   await until(() => app.pid,"the exact NSIS-installed application PID");
   coldSample = scheduleCold();
   coldTimer = setInterval(() => { coldSample = coldSample.then(scheduleCold); },400);
+  const initialWindow = await until(() => native.request({op:"window",pid:app.pid}).catch(() => null),
+    "the first visible native HWND before any QA resizing",15000);
+  evidence.cold.initialNativeWindow = {atMs:performance.now()-startupMs,...initialWindow};
+  console.log("Initial Win32 client " + initialWindow.clientWidth + "×" + initialWindow.clientHeight +
+    ", outer " + initialWindow.outerWidth + "×" + initialWindow.outerHeight +
+    ", work area " + initialWindow.workWidth + "×" + initialWindow.workHeight +
+    ", whole window fits: " + initialWindow.withinWorkArea);
+  await save();
   evidence.debugger = {portFileObserved:false,matchedTarget:false};
   const target = await until(async () => {
     const entry = await activePortFile(profile);

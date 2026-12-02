@@ -8,6 +8,7 @@ import {performance} from "node:perf_hooks";
 import {setTimeout as sleep} from "node:timers/promises";
 import {findAppPid,sampleProcessTree} from "./process-tree.mjs";
 import {measureIdle,summarizeIdle} from "./render-idle.mjs";
+import {associateTrace,cleanupRecorder,finishWorkload,installSimpleInteractivePage,startRecorder,takeRecorder} from "./phase-trace.mjs";
 
 const [appRun,out] = process.argv.slice(2);
 assert.ok(appRun && out,"Usage: native-ui.mjs ABSOLUTE_APPRUN ABSOLUTE_OUTPUT_DIRECTORY");
@@ -117,12 +118,14 @@ async function blankAndSimpleControl() {
   const blank = await measureIdle(session.pid,execution);
   await execution("document.body.style.background='#0e0d10'; document.body.style.color='#f7f0f2'; const h=document.createElement('h1'); h.textContent='Simple WebKit baseline'; document.body.append(h);");
   const simple = await measureIdle(session.pid,execution);
+  await execution(installSimpleInteractivePage);
+  const simpleInteractive = await nativeFrameSample(session.pid,{observeMemory:false});
   await closePackagedSession();
-  return {blank,simple};
+  return {blank,simple,simpleInteractive};
 }
 
 async function nativeFrameSample(pid,{observeMemory=true} = {}) {
-  await execution("const f=window.__rustyQaFrames={intervals:[],previous:null}; function next(now){if(f.previous!==null)f.intervals.push(now-f.previous);f.previous=now;if(f.intervals.length<180)requestAnimationFrame(next);} requestAnimationFrame(next);");
+  await execution(startRecorder);
   const samples = observeMemory ? [sampleProcessTree(pid)] : [];
   let sampleError;
   const peak = observeMemory ? setInterval(() => {
@@ -137,10 +140,10 @@ async function nativeFrameSample(pid,{observeMemory=true} = {}) {
       xdo("key","ctrl+a","BackSpace");
       await navigate("overview","Your ML workstation.");
     }
-    const raw = await until(async () => {
-      const frames = await execution("return window.__rustyQaFrames.intervals;");
-      return frames.length === 180 ? frames : null;
-    },"180 WebKit timing samples");
+    await execution(finishWorkload);
+    const trace = await api("POST","/session/" + id + "/execute/async",{script:takeRecorder,args:[]});
+    const raw = trace.frames.slice(0,180).map(frame => frame.delta);
+    assert.equal(raw.length,180,"A comparable frame sample needs its original 180 intervals");
     if (sampleError) throw sampleError;
     const sorted = raw.slice().sort((a,b) => a-b);
     const quantile = p => sorted[Math.ceil(p * sorted.length) - 1];
@@ -150,8 +153,12 @@ async function nativeFrameSample(pid,{observeMemory=true} = {}) {
     };
     return {frameTimesMs:raw, percentilesMs:{p50:quantile(.5),p95:quantile(.95),p99:quantile(.99),max:sorted.at(-1)},
       countAbove20ms:sorted.filter(n => n > 20).length,countAbove34ms:sorted.filter(n => n > 34).length,
-      processSampleCount:samples.length, maxObservedRssKiB:max("totalRssKiB"), maxObservedPssKiB:max("totalPssKiB")};
-  } finally { clearInterval(peak); }
+      processSampleCount:samples.length, maxObservedRssKiB:max("totalRssKiB"), maxObservedPssKiB:max("totalPssKiB"),
+      observedEvents:trace.events, phaseTrace:associateTrace(trace)};
+  } finally {
+    clearInterval(peak);
+    await execution(cleanupRecorder);
+  }
 }
 
 try {
@@ -255,6 +262,10 @@ try {
     frameMs:interaction.percentilesMs, above20Ms:interaction.countAbove20ms, above34Ms:interaction.countAbove34ms,
     liveBackdropFrameMs:liveBackdropInteraction.percentilesMs,
     liveBackdropAbove20Ms:liveBackdropInteraction.countAbove20ms,liveBackdropAbove34Ms:liveBackdropInteraction.countAbove34ms,
+    simpleInteractiveFrameOnlyMs:controls.simpleInteractive.percentilesMs,
+    simpleInteractiveAbove20Ms:controls.simpleInteractive.countAbove20Ms,
+    phaseComparison:{default:pureFrameInteraction.phaseTrace,liveBackdrop:pureLiveBackdropInteraction.phaseTrace,
+      simpleInteractive:controls.simpleInteractive.phaseTrace},
     idleMs:idle.elapsedMs, idleCpuPercentOfOneCore:idle.cpuPercentOfOneCore, idleRssKiB:idle.after.totalRssKiB,
     idlePssKiB:idle.after.totalPssKiB, maxObservedRssKiB:interaction.maxObservedRssKiB, maxObservedPssKiB:interaction.maxObservedPssKiB
   }));

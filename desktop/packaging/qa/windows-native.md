@@ -23,7 +23,8 @@ changes app source, runtime sandbox or other applications.
   at 600×480 and 1400×860. Capture the real WebView content of Overview,
   Catalog and Guided Setup at both sizes; verify the canonical live catalog,
   no horizontal layout overflow, and WebView focus/Tab/Enter navigation.
-  The report separately says whether each window fits the virtual work area.
+  The report separately says whether each window fits the virtual work
+  area, including the first visible window before any QA resizing.
 - **Cold and idle:** process-tree snapshots provide sampled working-set and
   private-commit bytes, not unique RSS/PSS. Matched-identity cumulative CPU
   deltas over five seconds express percent of one core; appeared/exited
@@ -36,11 +37,14 @@ changes app source, runtime sandbox or other applications.
   and max, plus interval counts above 16.67, 20 and 33.33 ms. These are
   scheduling intervals, not physical presentation or certification on actual
   GPU/display hardware. The test does not run WSL component installation.
-- **Incomplete probe:** if WebView2 debugging is refused, try native Win32
-  geometry/idle and window-only screenshot capture with foreground/visibility
-  assertions. Save the actual evidence or the actual error. Keyboard/layout
-  assertions and frame observation remain unverified, and the independent QA
-  job stays failed. Do not downgrade or reconfigure the Runtime for a pass.
+- **Incomplete CDP probe:** if WebView2 debugging is refused, capture
+  foreground-verified, window-only screenshots and idle/geometry with native
+  Win32. Windows PowerShell's stock UI Automation checks accessible nav focus,
+  headings, and the live ROCm catalog control; actual Win32 Tab/Enter input is
+  sent only while the owned window is foreground. Retain proof for each
+  route/size. DOM overflow and frame observation are still unverified without
+  CDP, and the independent QA job stays failed. Do not downgrade or reconfigure
+  the Runtime for a pass.
 
 References: [Microsoft's WebView2 ephemeral debugger documentation](https://learn.microsoft.com/en-us/microsoft-edge/web-platform/devtools-mcp-server),
 [Win32 window geometry](https://learn.microsoft.com/en-us/windows/win32/winmsg/windows),

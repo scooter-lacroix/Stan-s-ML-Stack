@@ -170,7 +170,13 @@ session. The old-blur variant repeats the same interactive frame workload.
 Both styles run that workload once with frame timing alone and once with the
 legacy peak-PSS sampling. The frame-only trace has no process-memory reads;
 the paired legacy trace is retained because PSS reads can contend with the
-renderer and because the peak is only sampled. A separate non-sticky diagnostic is observational only. No hardware or WebKit
+renderer and because the peak is only sampled. Passive DOM event entry
+timestamps report how much of the actual interaction the first 180 frames
+cover. The recorder also reports intervals across the whole interaction and
+counts those adjacent to native clicks, hash changes, and catalog input.
+An equivalent sequence is executed against a minimal same-size WebKit
+control document. Event adjacency is not proof of compositor paint causation.
+A separate non-sticky diagnostic is observational only. No hardware or WebKit
 acceleration switches are used.'
 
 This uses a software virtual display. Native WebKit frame intervals are
