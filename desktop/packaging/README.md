@@ -93,6 +93,16 @@ The VM checks both the standalone native renderer-to-Rust handshake and
 the running app's mapped library paths/content, not just the builder's
 `pkg-config` output.
 
+The same builder generates `rusty-stack-desktop-linux-x86_64.third-party.tar.gz`
+and its SHA-256 sidecar. Its manifest identifies the exact AppImage, records
+Debian binary and source package versions, and distinguishes matched ELF
+copies from unattributed entries. It includes the vendor copyright files and
+the Debian common license texts. The AppImage embeds the common license texts
+too, and the builder checks them byte-for-byte after extraction. The sidecar
+is not the app's license, a complete software bill of materials, or a source
+distribution. The native Flatpak instead uses the separately installed GNOME
+runtime, whose commit is recorded by CI.
+
 After downloading the candidate and its receipts, use an ordinary user on a
 disposable host. Restore its execute bit and run the exact standalone bytes
 with the normal no-FUSE fallback (this does not certify FUSE mounts):

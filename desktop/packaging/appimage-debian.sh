@@ -31,7 +31,11 @@ mkdir -p -- "$(dirname -- "$output")"
         }
         engine_version="$version"
     done
-    apt-get install --yes --no-install-recommends build-essential binutils libxdo-dev librsvg2-dev \
+    # Debian slim normally filters docs, locales and other package paths at
+    # unpack time. Include everything for this install so dpkg --verify covers
+    # the authentic archive contents without special-casing missing records.
+    apt-get -o 'Dpkg::Options::=--path-include=*' install --yes --no-install-recommends \
+        build-essential binutils libxdo-dev librsvg2-dev \
         ca-certificates curl file patchelf pkg-config python3 \
         glib-networking gsettings-desktop-schemas libgtk-3-bin librsvg2-common \
         "${packages[@]/%/\/trixie-security}"

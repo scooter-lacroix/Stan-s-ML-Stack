@@ -39,10 +39,10 @@ jobs:
           cargo fmt --all -- --check
           cargo test --locked -p rusty-stack-desktop-engine
           cargo clippy --locked -p rusty-stack-desktop-engine --all-targets -- -D warnings
-      - name: Test diagnostic evidence and packaged ELF provenance scoring
+      - name: Test diagnostics, ELF provenance and Debian notice archives
         run: |
           node --test desktop/packaging/qa/*.test.mjs
-          python3 -B -m unittest discover -s desktop/packaging -p 'test_appimage*.py'
+          python3 -B -m unittest discover -s desktop/packaging -p 'test_*.py'
       - name: Exercise Chromium UI interactions and axe accessibility
         run: |
           qa="$RUNNER_TEMP/rusty-desktop-browser-tools"
@@ -108,13 +108,17 @@ jobs:
           (cd "$stage" && "$bundle" --appimage-extract > extraction.log)
           python3 -B desktop/packaging/appimage_elf.py "$bundle" "$stage/squashfs-root" \
             dist/debian-security-webkit.txt dist/appimage-abi.json
-          (cd dist && sha256sum "$package" > "$package.sha256")
+          notices=rusty-stack-desktop-linux-x86_64.third-party.tar.gz
+          python3 -B desktop/packaging/third_party_notices.py "$bundle" "$stage/squashfs-root" \
+            dist/appimage-abi.json "dist/$notices"
+          (cd dist && sha256sum "$package" > "$package.sha256" && sha256sum "$notices" > "$notices.sha256")
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         id: appimage-package
         with:
           name: internal-stage-appimage-trixie-${{ github.run_attempt }}
           path: |
             dist/rusty-stack-desktop-linux-x86_64.AppImage*
+            dist/rusty-stack-desktop-linux-x86_64.third-party.tar.gz*
             dist/debian-security-webkit.txt
             dist/appimage-abi.json
           if-no-files-found: error
@@ -149,7 +153,7 @@ jobs:
         id: linux-engine
         run: |
           package=rusty-stack-desktop-linux-x86_64.AppImage
-          (cd dist && sha256sum -c "$package.sha256")
+          (cd dist && sha256sum -c "$package.sha256" rusty-stack-desktop-linux-x86_64.third-party.tar.gz.sha256)
           chmod +x "dist/$package"
           bash desktop/packaging/verify-appimage-host.sh "dist/$package" dist/appimage-abi.json linux-engine-evidence
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -165,6 +169,7 @@ jobs:
           name: rusty-stack-desktop-appimage-${{ github.run_attempt }}
           path: |
             dist/rusty-stack-desktop-linux-x86_64.AppImage*
+            dist/rusty-stack-desktop-linux-x86_64.third-party.tar.gz*
             dist/appimage-abi.json
             dist/debian-security-webkit.txt
             linux-engine-evidence/runtime-map.json
