@@ -451,7 +451,7 @@ impl LlamaCppInstaller {
     fn record_verified_rocr_scope(&self, home: &str) -> Result<(), String> {
         let shared = crate::installer::load_mlstack_env_exports(home);
         let [(_, rocr), (_, hip), (_, cuda)] = crate::installer::selected_gpu_visibility(&shared);
-        let Some(rocr) = rocr.as_deref().or_else(|| shared.get("ROCR_VISIBLE_DEVICES").map(String::as_str)) else {
+        let Some(rocr) = rocr.as_deref() else {
             return Ok(());
         };
         if !is_canonical_uuid_mask(rocr) {
@@ -1470,19 +1470,11 @@ impl LlamaCppInstaller {
         }
         let shared = crate::installer::load_mlstack_env_exports(home);
         let [(_, rocr), (_, hip), (_, cuda)] = crate::installer::selected_gpu_visibility(&shared);
-        // Match the launcher: an inherited relative alias does not discard a
-        // configured managed physical base. An explicit ROCr value still wins.
-        let rocr = rocr.as_deref().or_else(|| {
-            (hip.as_deref().is_some_and(|mask| !mask.is_empty())
-                || cuda.as_deref().is_some_and(|mask| !mask.is_empty()))
-                .then(|| shared.get("ROCR_VISIBLE_DEVICES").map(String::as_str))
-                .flatten()
-        });
         validate_source_device_coverage(
             &self.config.gpu_arch,
             &self.config.channel,
             &crate::gpu::detect_amd_gpus(),
-            rocr,
+            rocr.as_deref(),
             hip.as_deref(),
             cuda.as_deref(),
         )?;

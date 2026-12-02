@@ -2346,6 +2346,12 @@ fn gpu_visibility_with(
     let mut masks = GPU_VISIBILITY_KEYS.map(|name| (name, process(name)));
     if masks.iter().all(|(_, value)| value.is_none()) {
         masks = GPU_VISIBILITY_KEYS.map(|name| (name, shared.get(name).cloned()));
+    } else if masks[0].1.is_none()
+        && masks[1..].iter().any(|(_, value)| value.as_deref().is_some_and(|mask| !mask.is_empty()))
+    {
+        // An operator's nonempty relative mask narrows the managed physical
+        // set. Never combine it with the stale managed HIP/CUDA aliases.
+        masks[0].1 = shared.get(GPU_VISIBILITY_KEYS[0]).cloned();
     }
     // HIP and CUDA are aliases. Keep the effective one without treating
     // CUDA as a second relative filter. Keep explicit empty values intact.
@@ -9023,7 +9029,7 @@ mod tests {
     }
 
     #[test]
-    fn process_gpu_masks_are_not_combined_with_stale_shared_masks() {
+    fn relative_override_retains_only_managed_physical_mask() {
         let shared = HashMap::from([
             ("ROCR_VISIBLE_DEVICES".into(), "2".into()),
             ("HIP_VISIBLE_DEVICES".into(), "0".into()),
@@ -9033,12 +9039,21 @@ mod tests {
         assert_eq!(configured[1].1.as_deref(), Some("0"));
         let process = gpu_visibility_with(&shared, |key|
             (key == "HIP_VISIBLE_DEVICES").then(|| "1".into()));
-        assert_eq!(process[0].1, None, "never invent a physical ROCr mask from HIP position");
+        assert_eq!(process[0].1.as_deref(), Some("2"));
         assert_eq!(process[1].1.as_deref(), Some("1"));
         let explicit_clear = gpu_visibility_with(&shared, |key|
             (key == "ROCR_VISIBLE_DEVICES").then(String::new));
         assert_eq!(explicit_clear[0].1.as_deref(), Some(""));
         assert_eq!(explicit_clear[1].1, None);
+        let explicit_rocr = gpu_visibility_with(&shared, |key|
+            (key == "ROCR_VISIBLE_DEVICES").then(|| "4,7".into()));
+        assert_eq!(explicit_rocr[0].1.as_deref(), Some("4,7"));
+        assert_eq!(explicit_rocr[1].1, None);
+        let empty_hip = gpu_visibility_with(&shared, |key|
+            (key == "HIP_VISIBLE_DEVICES").then(String::new));
+        assert_eq!(empty_hip[0].1, None);
+        assert_eq!(empty_hip[1].1.as_deref(), Some(""));
+
     }
 
     #[test]
@@ -9071,7 +9086,7 @@ mod tests {
             resolved(shared, |key| (key == "CUDA_VISIBLE_DEVICES").then(|| "2".into()), || {
                 panic!("explicit mask")
             }),
-            [None, None, Some("2".into())],
+            [Some("1".into()), None, Some("2".into())],
         );
         assert_eq!(
             resolved(HashMap::new(), |_| None, || Ok("1,3".into())),
@@ -9081,6 +9096,31 @@ mod tests {
             resolved(HashMap::new(), |_| None, || Ok(String::new())),
             [None, None, None],
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_child_matches_launcher_for_relative_only_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env_file = tmp.path().join("managed");
+        std::fs::write(&env_file, "export ROCR_VISIBLE_DEVICES=1\nexport HIP_VISIBLE_DEVICES=9\nexport CUDA_VISIBLE_DEVICES=9\n").unwrap();
+        let shared = HashMap::from([
+            ("ROCR_VISIBLE_DEVICES".into(), "1".into()),
+            ("HIP_VISIBLE_DEVICES".into(), "9".into()),
+            ("CUDA_VISIBLE_DEVICES".into(), "9".into()),
+        ]);
+        let dump = r#"printf '%s|%s|%s' "${ROCR_VISIBLE_DEVICES-unset}" "${HIP_VISIBLE_DEVICES-unset}" "${CUDA_VISIBLE_DEVICES-unset}""#;
+        let mut child = Command::new("sh");
+        child.env_clear().args(["-c", dump]);
+        let masks = gpu_visibility_with(&shared, |key| (key == "HIP_VISIBLE_DEVICES").then(|| "0".into()));
+        apply_script_gpu_visibility(&mut child, masks, || panic!("already has a managed physical mask")).unwrap();
+        let child = child.output().unwrap();
+        let script = format!("{}\n{dump}", crate::gpu::source_gpu_environment_shell(r#""$1""#));
+        let launch = Command::new("sh").env_clear().env("HIP_VISIBLE_DEVICES", "0")
+            .args(["-c", &script, "_"]).arg(&env_file).output().unwrap();
+        assert!(child.status.success() && launch.status.success());
+        assert_eq!(child.stdout, b"1|0|unset");
+        assert_eq!(launch.stdout, child.stdout);
     }
 
     #[test]
