@@ -1,25 +1,44 @@
 import {esc} from "./text.mjs";
 
-// The trace is an illustration of the route, not measured telemetry. All user-
-// visible state is supplied by the active bridge and is also ordinary text.
-const trace='<svg class="bus-lines" viewBox="0 0 560 140" preserveAspectRatio="none" aria-hidden="true" focusable="false" fill="none"><path d="M0 47h91l34-27h141l36 28h258M0 40h85l35-28h155l36 28h249M0 87h87l38 28h141l33-26h261M0 97h80l36 28h157l33-27h254" stroke="currentColor"/><path d="M0 69h112l31-22h103l33 25h281" class="trace-active"/><g class="trace-ports"><circle cx="112" cy="69" r="3"/><circle cx="279" cy="72" r="3"/></g></svg>';
 export function chapter(index,section,title,description) {
   return '<header class="page-head"><p class="eyebrow"><span>'+esc(index)+'</span> / '+esc(section)+'</p><h1 id="page-title">'+esc(title)+'</h1><p>'+esc(description)+'</p></header>';
 }
-function task(number,route,title,description,detail,detailId="") {
-  return '<li><a class="task-row"'+(route==="guide"?' id="overview-guide-row"':'')+' href="#'+route+'"><span class="task-index" aria-hidden="true">'+number+'</span><span><strong>'+esc(title)+'</strong><span class="task-description">'+esc(description)+'</span></span><span class="task-detail"'+(detailId?' id="'+detailId+'"':'')+'>'+esc(detail)+'</span><svg aria-hidden="true" viewBox="0 0 16 16" class="route-arrow" fill="none"><path d="M3 12 12 3M4 3h8v8" stroke="currentColor" stroke-width="1.4"/></svg></a></li>';
+// Only bounded observations cross between routes. Raw reports stay on Checks.
+export function observedCheck(label, outcome, mode, parsed) {
+  const verified=parsed?.kind==="verify" && parsed.items.length>0 && ["core","enhanced"].includes(mode)
+    && ((outcome.ok===true && outcome.exitCode===0 && parsed.missing===0)
+      || (outcome.ok===false && outcome.exitCode===1 && parsed.missing>0))
+    && !outcome.outputTruncated && !outcome.cancelled && !outcome.error;
+  return {activity:{label,detail:outcome.cancelled||outcome.error?.kind==="canceled"?"Cancelled."
+    :outcome.error?.kind==="timeout"?"Timed out. Open System checks for the result."
+    :verified?parsed.detected+" detected · "+parsed.missing+" not detected."
+    :outcome.ok===true&&parsed?.success!==false?"Command finished. See System checks for its output."
+    :"Check did not pass. See System checks for details."},
+    inventory:verified?{detected:parsed.detected,total:parsed.items.length,items:parsed.items,label:parsed.detected+" detected",detail:parsed.missing+" not detected in the "+(mode==="core"?"core":"enhanced")+" verification. This is the last check, not a live inventory."}:null};
 }
-export function controlRoom({target,runtime,detail,tone,source,count,guideLabel,guideStep,guideTotal,guideFinished,guideTitle,showWelcome=false,native=false,activeMarkup,secondMarkup,targetMarkup=""}) {
-  return chapter("01","Workspace","Control room","Choose what to run, inspect the target, and review changes before they reach your machine.")
-    +'<section class="signal-console" aria-labelledby="signal-target"><div class="signal-context"><p class="instrument-label"><span class="channel-mark" aria-hidden="true"></span>Execution path</p><h2 id="signal-target" data-signal-target>'+esc(target)+'</h2><p id="overview-runtime-description" class="quiet">'+esc(detail)+'</p><div class="actions">'+activeMarkup+secondMarkup+'</div></div>'
-    +'<div class="signal-map" role="group" aria-label="Current execution path">'+trace+'<dl class="signal-facts"><div><dt>01 / Target</dt><dd data-signal-target>'+esc(target)+'</dd></div><div><dt>02 / Runtime</dt><dd id="overview-runtime-state" class="'+esc(tone)+'">'+esc(runtime)+'</dd></div><div><dt>03 / Source</dt><dd>'+esc(source)+'</dd></div></dl></div></section>'
-    +'<aside class="orientation" aria-label="New to Rusty Stack"'+(showWelcome?'':' hidden')+'><span class="orientation-code">FIELD GUIDE / 01</span><p><strong>Start here if this is your first stack.</strong> Learn what runs where before installing anything.</p><a href="#guide">Start guided setup</a><button type="button" class="orientation-dismiss" '+(native?'data-native-action="pause-intro"':'data-action="pause-intro"')+'>Not now</button></aside>'
-    +'<div class="workspace-rack"><section class="work-orders" aria-labelledby="tasks-heading"><div class="section-rule"><h2 id="tasks-heading">Work queue</h2><span>Actions</span></div><ol>'
-    +task("01","components","Component library","Inspect sources, versions and available controls.",count,"overview-catalog-count")
-    +task("02","checks","System checks","Verify an installation or open the available diagnostics.","Inspect")
-    +task("03","guide",guideLabel,"Follow the setup for this target, at your own pace.",guideFinished?"Reopen":"Step "+guideStep+" of "+guideTotal)
-    +'</ol></section><section class="session-panel" aria-labelledby="session-heading"><div class="section-rule"><h2 id="session-heading">Session</h2><span>Local</span></div>'
-    +(targetMarkup?'<div id="session-target" class="target-control">'+targetMarkup+'</div>':'<div id="session-target" class="session-pair"><span>Execution target</span><strong data-signal-target>'+esc(target)+'</strong></div>')
-    +'<div class="session-pair"><span>Guided setup</span><strong id="session-guide-position">'+esc(guideFinished?"Guide complete":guideStep+" of "+guideTotal+" steps")+'</strong></div>'
-    +'<div class="next-lesson"><p class="instrument-label">Setup checkpoint</p><h3 id="overview-guide-title">'+esc(guideFinished?'Verify what’s installed':guideTitle)+'</h3><p id="completed-guide-note"'+(guideFinished?'':' hidden')+'>Finishing the guide does not install the stack. <a href="#checks">Check this target</a> before drawing conclusions.</p></div></section></div>';
+export const noInventory=()=>({label:"Not checked yet",detail:"The catalog lists available software, not what is installed. Run a read-only check to see what this machine reports."});
+export const noActivity=()=>({label:"No checks yet",detail:"Completed check results appear here for this target during this session."});
+export function inventoryEvidence(inventory) {
+  if (!Array.isArray(inventory?.items)||!inventory.items.length) return "";
+  return '<div class="inventory-meter"><meter min="0" max="'+inventory.total+'" value="'+inventory.detected+'" aria-label="Detected out of checked items">'+inventory.detected+' of '+inventory.total+'</meter></div>'
+    +'<details class="inventory-details"><summary>View checked tools <span>'+inventory.total+'</span></summary><ul aria-label="Observed tool states">'
+    +inventory.items.map(item=>'<li><span>'+esc(item.label)+'</span><strong>'+esc(item.status??(item.installed?"Detected":"Not detected"))+'</strong></li>').join("")+'</ul></details>';
+}
+export function controlRoom({target,runtime,detail,tone,source,count,guideLabel,guideStep,guideTotal,guideFinished,guideTitle,
+  showWelcome=false,native=false,inventory=noInventory(),activity=noActivity(),primaryMarkup,browseMarkup,refreshMarkup="",targetMarkup=""}) {
+  return '<header class="page-head control-room-head"><div><p class="eyebrow"><span>01</span> / Workspace</p><h1 id="page-title">Control room</h1></div>'
+    +'<div class="target-stamp"><span class="instrument-label">Execution target</span><strong id="signal-target" data-signal-target>'+esc(target)+'</strong></div></header>'
+    +'<section class="signal-console" aria-labelledby="inventory-title"><div class="signal-context"><p class="instrument-label"><span class="channel-mark" aria-hidden="true"></span>Installation evidence</p>'
+    +'<h2 id="inventory-title">Component inventory</h2><p class="inventory-reading" id="overview-inventory-reading">'+esc(inventory.label)+'</p>'
+    +'<p class="quiet" id="overview-inventory-description">'+esc(inventory.detail)+'</p><div id="overview-inventory-items">'+inventoryEvidence(inventory)+'</div><div class="actions">'+primaryMarkup+browseMarkup+'</div></div>'
+    +'<div class="connection-strip"><p class="instrument-label">Connection</p><div class="connection-signal"><span id="overview-runtime-state" class="'+esc(tone)+'">'+esc(runtime)+'</span></div>'
+    +'<p id="overview-runtime-description" class="quiet">'+esc(detail)+'</p>'+(refreshMarkup?'<div class="actions">'+refreshMarkup+'</div>':'')
+    +'<div id="session-target"'+(targetMarkup?' class="target-control"':'')+'>'+targetMarkup+'</div></div></section>'
+    +'<div class="workspace-rack"><section class="receipt-rack" aria-labelledby="receipt-title"><div class="section-rule"><h2 id="receipt-title">Latest activity</h2><span>This session</span></div>'
+    +'<div class="receipt-record"><span class="instrument-label">Last result</span><h3 id="overview-activity-label">'+esc(activity.label)+'</h3><p id="overview-activity-detail" class="quiet">'+esc(activity.detail)+'</p><a class="text-action" href="#checks">Open system checks →</a></div>'
+    +'<div class="source-line"><span>'+esc(source)+'</span><strong id="overview-catalog-count">'+esc(count)+'</strong></div></section>'
+    +'<section class="guide-checkpoint" aria-labelledby="checkpoint-title"><div class="section-rule"><h2 id="checkpoint-title">Setup checkpoint</h2><span id="session-guide-position">'+esc(guideFinished?"Guide complete":guideStep+" of "+guideTotal+" steps")+'</span></div>'
+    +'<p class="instrument-label">Next lesson</p><h3 id="overview-guide-title">'+esc(guideFinished?"Verify what’s installed":guideTitle)+'</h3><a class="task-row" id="overview-guide-row" href="#guide"><strong>'+esc(guideLabel)+'</strong><span class="task-detail">'+esc(guideFinished?"Reopen":"Step "+guideStep+" of "+guideTotal)+'</span></a>'
+    +'<p id="completed-guide-note" class="quiet"'+(guideFinished?'':' hidden')+'>Finishing the guide does not install the stack. <a href="#checks">Check this target</a> before drawing conclusions.</p></section></div>'
+    +'<aside class="orientation" aria-label="New to Rusty Stack"'+(showWelcome?'':' hidden')+'><span class="orientation-code">FIRST RUN</span><p><strong>New to this stack?</strong> Learn what runs on this machine before installing anything.</p><a href="#guide">Start guided setup</a><button type="button" class="orientation-dismiss" '+(native?'data-native-action="pause-intro"':'data-action="pause-intro"')+'>Not now</button></aside>';
 }

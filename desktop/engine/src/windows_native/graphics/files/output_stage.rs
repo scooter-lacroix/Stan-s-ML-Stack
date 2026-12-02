@@ -14,8 +14,14 @@ use std::{
     path::{Path, PathBuf},
     ptr::{self, null_mut},
 };
+use windows_sys::Wdk::Storage::FileSystem::{
+    FileRenameInformation, NtSetInformationFile, FILE_RENAME_INFORMATION,
+};
 use windows_sys::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GENERIC_READ},
+    Foundation::{
+        ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GENERIC_READ, NTSTATUS,
+        STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS,
+    },
     Security::{
         AddAccessAllowedAceEx,
         Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
@@ -28,13 +34,16 @@ use windows_sys::Win32::{
         SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::{
-        CreateDirectoryW, FileDispositionInfo, FileRenameInfo, GetFinalPathNameByHandleW,
+        CreateDirectoryW, FileDispositionInfo, GetFinalPathNameByHandleW,
         GetVolumeInformationByHandleW, SetFileInformationByHandle, DELETE, FILE_ALL_ACCESS,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL,
     },
-    System::Threading::{GetCurrentProcess, OpenProcessToken},
+    System::{
+        Threading::{GetCurrentProcess, OpenProcessToken},
+        IO::IO_STATUS_BLOCK,
+    },
 };
 
 // Windows SDK: fileapi.h/winnt.h. Kept here to avoid pulling all SystemServices.
@@ -110,15 +119,13 @@ impl Parent {
         chain.reverse();
         let mut pinned = Vec::with_capacity(chain.len());
         for piece in chain {
-            pinned.push(
-                open_plain_directory(piece, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).map_err(
-                    |_| {
-                        cannot_stage(
-                            "Windows could not safely hold the selected output folder open.",
-                        )
-                    },
-                )?,
-            );
+            let mut access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+            if piece == path {
+                access |= FILE_TRAVERSE;
+            }
+            pinned.push(open_plain_directory(piece, access).map_err(|_| {
+                cannot_stage("Windows could not safely hold the selected output folder open.")
+            })?);
         }
         let directory = pinned
             .pop()
@@ -386,33 +393,68 @@ impl OutputStage {
         &self,
         source: &File,
         destination: &Path,
-    ) -> bool {
+    ) -> Result<(), PublishError> {
         // The leaf is the only user-controlled value in the rename request.
         // The receiving directory is the same pinned handle used for staging.
-        let Some(name) = destination
+        let name = destination
             .file_name()
             .filter(|_| destination.parent() == Some(&self.parent.selected))
-        else {
-            return false;
-        };
+            .ok_or(PublishError::InvalidDestination)?;
         rename_without_replacement(source, &self.parent.directory, name)
     }
 }
 
-fn rename_without_replacement(source: &File, parent: &File, name: &OsStr) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::windows_native::graphics) enum PublishError {
+    InvalidDestination,
+    Occupied,
+    Windows(NTSTATUS),
+}
+
+impl PublishError {
+    pub(in crate::windows_native::graphics) fn message(&self, refusal: &str) -> String {
+        match self {
+            Self::Occupied => refusal.into(),
+            Self::InvalidDestination => {
+                format!("{refusal} The requested name did not match the pinned output folder.")
+            }
+            Self::Windows(status) => {
+                format!("{refusal} Windows rename status: 0x{:08X}.", *status as u32)
+            }
+        }
+    }
+}
+
+fn rename_without_replacement(
+    source: &File,
+    parent: &File,
+    name: &OsStr,
+) -> Result<(), PublishError> {
     let filename: Vec<u16> = name.encode_wide().collect();
-    if filename.is_empty() || filename.contains(&0) {
-        return false;
+    if filename.is_empty()
+        || filename
+            .iter()
+            .any(|c| matches!(*c, 0 | 0x2F | 0x3A | 0x5C))
+        || name == "."
+        || name == ".."
+    {
+        return Err(PublishError::InvalidDestination);
     }
     let filename_bytes = size_of_val(filename.as_slice());
-    let total = size_of::<FILE_RENAME_INFO>() + filename_bytes + size_of::<u16>();
+    let total = (offset_of!(FILE_RENAME_INFORMATION, FileName) + filename_bytes + size_of::<u16>())
+        .max(size_of::<FILE_RENAME_INFORMATION>());
+    let length = u32::try_from(total).map_err(|_| PublishError::InvalidDestination)?;
     let mut storage = vec![0usize; total.div_ceil(size_of::<usize>())];
-    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    // SAFETY: aligned zero-initialized storage includes the whole variable
-    // tail and terminator. Zero ReplaceIfExists asks the OS for no replace.
-    // Both handles remain live. The previously validated basename cannot
-    // be an absolute path, an alternate stream or an ancestor.
-    unsafe {
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    let mut completion = IO_STATUS_BLOCK::default();
+    // Use the documented user-mode Nt entry point for FILE_RENAME_INFORMATION.
+    // It explicitly supports a single leaf relative to an open target directory.
+    // Never substitute an absolute path if the filesystem refuses the rename.
+    // SAFETY: aligned zeroed storage contains the whole flexible tail, with
+    // ReplaceIfExists=false. Production source handles are opened synchronously
+    // by staged_file/staged_directory (no FILE_FLAG_OVERLAPPED), so no pending
+    // I/O outlives the storage; both checked handles stay live through the call.
+    let status = unsafe {
         ptr::addr_of_mut!((*info).RootDirectory).write(parent.as_raw_handle());
         ptr::addr_of_mut!((*info).FileNameLength).write(filename_bytes as u32);
         ptr::copy_nonoverlapping(
@@ -420,12 +462,18 @@ fn rename_without_replacement(source: &File, parent: &File, name: &OsStr) -> boo
             ptr::addr_of_mut!((*info).FileName).cast(),
             filename.len(),
         );
-        SetFileInformationByHandle(
+        NtSetInformationFile(
             source.as_raw_handle(),
-            FileRenameInfo,
+            &mut completion,
             info.cast(),
-            total as u32,
-        ) != 0
+            length,
+            FileRenameInformation,
+        )
+    };
+    match status {
+        STATUS_SUCCESS => Ok(()),
+        STATUS_OBJECT_NAME_COLLISION => Err(PublishError::Occupied),
+        status => Err(PublishError::Windows(status)),
     }
 }
 
@@ -502,17 +550,66 @@ mod tests {
         fs::write(&staged, b"known private bytes").unwrap();
         let file = staged_file(&staged).unwrap();
         let checked_id = file_id(&file);
-        let selected = home.path().join("fresh.pfm");
+        let selected = home.path().join("fresh café.pfm");
         fs::write(&selected, b"keep existing").unwrap();
-        assert!(!stage.rename(&file, &selected));
+        assert_eq!(
+            stage.rename(&file, &selected),
+            Err(PublishError::Occupied),
+            "pinned single-file collision (native status on unexpected failure)"
+        );
         assert_eq!(fs::read(&selected).unwrap(), b"keep existing");
-        assert!(!stage.rename(&file, &scratch.join("not-selected.pfm")));
+        assert_eq!(
+            stage.rename(&file, &scratch.join("not-selected.pfm")),
+            Err(PublishError::InvalidDestination)
+        );
         fs::remove_file(&selected).unwrap();
-        assert!(stage.rename(&file, &selected));
+        stage.rename(&file, &selected).expect("publish pinned file");
         assert_eq!(file_id(&File::open(&selected).unwrap()), checked_id);
         drop(file);
         drop(stage);
         assert!(!scratch.exists());
         assert_eq!(fs::read(&selected).unwrap(), b"known private bytes");
+    }
+
+    #[test]
+    fn publishes_same_open_folder_never_replacing_an_occupied_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let stage = OutputStage::new(home.path()).unwrap();
+        let scratch = stage.path().to_owned();
+        let source = scratch.join("staged");
+        let destination = home.path().join("results");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("child.pfm"), b"new child").unwrap();
+        fs::create_dir(&destination).unwrap();
+
+        let directory = staged_directory(&source).unwrap();
+        let checked_id = file_id(&directory);
+        assert_eq!(
+            stage.rename(&directory, &destination),
+            Err(PublishError::Occupied),
+            "pinned folder collision (native status on unexpected failure)"
+        );
+        assert!(fs::read_dir(&destination).unwrap().next().is_none());
+        fs::remove_dir(&destination).unwrap();
+        stage
+            .rename(&directory, &destination)
+            .expect("publish pinned folder");
+        drop(directory);
+
+        let opened = open_plain_directory(&destination, FILE_READ_ATTRIBUTES).unwrap();
+        assert_eq!(file_id(&opened), checked_id);
+        assert_eq!(
+            fs::read(destination.join("child.pfm")).unwrap(),
+            b"new child"
+        );
+        drop(stage);
+        assert!(!scratch.exists());
+    }
+
+    #[test]
+    fn diagnostics_expose_only_the_native_code() {
+        let refused = PublishError::Windows(0xC000000D_u32 as i32).message("Not saved.");
+        assert_eq!(refused, "Not saved. Windows rename status: 0xC000000D.");
+        assert_eq!(PublishError::Occupied.message("Not saved."), "Not saved.");
     }
 }

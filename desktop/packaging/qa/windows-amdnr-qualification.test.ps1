@@ -21,7 +21,8 @@ $functions=Import-QualificationDefinitions 'windows-amdnr-qualification.ps1' @(
     'Get-QualificationFailureCode','Get-QualificationExactTextPattern','Assert-QualificationSelection',
     'Read-QualificationReceipt','Assert-QualificationPlain','Get-QualificationHash')
 . ([scriptblock]::Create($functions -join [Environment]::NewLine))
-$functions=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Wait-QualificationState','Resolve-QualificationFilenameRole','Get-QualificationFilenameLeaf')
+$functions=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Wait-QualificationState','Resolve-QualificationFilenameRole',
+    'Get-QualificationFilenameLeaf','Test-QualificationFilenameName','New-QualificationFilenameOutline')
 . ([scriptblock]::Create($functions -join [Environment]::NewLine))
 
 function Assert-QualificationCase([object] $Seen,[object] $Wanted) {
@@ -59,12 +60,12 @@ try {
 
 # 1001 can occur on unrelated controls or on the right native edit under
 # the right combo. Only the owned relationship is significant.
-$address=@{id='1001';Writable=$true;FilenameCombo=$false;FilenameLabel=$false;ClassicEdit=$false}
-$search=@{id='1001';Writable=$true;FilenameCombo=$false;FilenameLabel=$false;ClassicEdit=$false}
-$filename=@{id='1001';Writable=$true;FilenameCombo=$true;FilenameLabel=$false;ClassicEdit=$false}
-$labelled=@{id='different';Writable=$true;FilenameCombo=$false;FilenameLabel=$true;ClassicEdit=$false}
-$classic=@{id='1152';Writable=$true;FilenameCombo=$false;FilenameLabel=$false;ClassicEdit=$true}
-$readonly=@{id='1152';Writable=$false;FilenameCombo=$false;FilenameLabel=$false;ClassicEdit=$true}
+$address=@{id='1001';Writable=$true;FilenameName=$false;FilenameCombo=$false;FilenameLabel=$false;ClassicEdit=$false}
+$search=@{id='1001';Writable=$true;FilenameName=$false;FilenameCombo=$false;FilenameLabel=$false;ClassicEdit=$false}
+$filename=@{id='1001';Writable=$true;FilenameName=$false;FilenameCombo=$true;FilenameLabel=$false;ClassicEdit=$false}
+$labelled=@{id='different';Writable=$true;FilenameName=$false;FilenameCombo=$false;FilenameLabel=$true;ClassicEdit=$false}
+$classic=@{id='1152';Writable=$true;FilenameName=$false;FilenameCombo=$false;FilenameLabel=$false;ClassicEdit=$true}
+$readonly=@{id='1152';Writable=$false;FilenameName=$false;FilenameCombo=$false;FilenameLabel=$false;ClassicEdit=$true}
 Assert-QualificationCase (@(@($address,$search,$filename) | Where-Object id -CEQ '1001').Count) 3
 Assert-QualificationCase (Resolve-QualificationFilenameRole @($address,$search)).status 'not-proved'
 Assert-QualificationCase (Resolve-QualificationFilenameRole @($address,$search,$filename)).status 'filename-combo-edit'
@@ -72,6 +73,31 @@ Assert-QualificationCase (Resolve-QualificationFilenameRole @($address,$labelled
 Assert-QualificationCase (Resolve-QualificationFilenameRole @($search,$classic)).status 'classic-filename-edit'
 Assert-QualificationCase (Resolve-QualificationFilenameRole @($classic,$labelled)).status 'ambiguous'
 Assert-QualificationCase (Resolve-QualificationFilenameRole @($search,$readonly)).status 'not-proved'
+
+# UIA Edit itself may carry the label while its compound provider supplies
+# no LabeledBy and no native HWND. A generic edit never qualifies on that basis.
+foreach ($english in @('File name','File name:')) {
+    Assert-QualificationCase (Test-QualificationFilenameName $english) $true
+}
+foreach ($nearMiss in @('Filename','File name pattern','file name:','Search','Address','Private path / File name:','')) {
+    Assert-QualificationCase (Test-QualificationFilenameName $nearMiss) $false
+}
+$aui=@{Writable=$true;FilenameName=$true;FilenameCombo=$false;FilenameLabel=$false;ClassicEdit=$false}
+Assert-QualificationCase (Resolve-QualificationFilenameRole @($aui,$address,$search)).status 'named-filename-edit'
+Assert-QualificationCase (Resolve-QualificationFilenameRole @($aui,$classic)).status 'ambiguous'
+$aui.Writable=$false
+Assert-QualificationCase (Resolve-QualificationFilenameRole @($aui,$address,$search)).status 'not-proved'
+$outline=New-QualificationFilenameOutline 123
+Assert-QualificationCase ($outline.controlCount -eq 64 -and $outline.ownedTree -eq 0 -and
+    $outline.exactFilenameName -eq 0 -and $outline.knownRoleMissingValue -eq 0 -and
+    -not $outline.typed -and -not $outline.closed) $true
+# The externally collected probe exposes only bounded counts and state.
+foreach ($entry in $outline.GetEnumerator()) {
+    if ($entry.Key -ceq 'state') { Assert-QualificationCase $entry.Value 'not-proved' }
+    elseif ($entry.Value -isnot [int] -and $entry.Value -isnot [bool]) {
+        throw 'Picker outline included a provider value.'
+    }
+}
 Assert-QualificationCase (Get-QualificationFilenameLeaf 'Choose the reference PFM before denoising' $contract.picker) 'baseline.pfm'
 Assert-QualificationCase (Get-QualificationFilenameLeaf 'Choose the already-denoised PFM' $contract.picker) 'denoised.pfm'
 Assert-QualificationCase (Get-QualificationFilenameLeaf 'Save as a new RGB PFM (no overwrite)' $contract.picker) 'exclusive-output.pfm'
@@ -100,12 +126,16 @@ $helper=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows-amdnr-qualifica
 $native=[Regex]::Match($helper,"(?ms)^Add-Type -TypeDefinition @'\r?\n(?<code>.*?)\r?\n'@$")
 if (-not $native.Success) { throw 'Expected the actual scoped Win32 input helper.' }
 Add-Type -TypeDefinition $native.Groups['code'].Value -CompilerOptions '/langversion:5'
-# P/Invoke stays private. Test the actual path used after Enter is callable
+# Test the supported verdict used after Enter is callable
 # from PowerShell, not another private method that compiles but fails on use.
 $hasClosed=[RustyAmdNrQaNative].GetMethod('HasClosed',[type[]]@([IntPtr]))
 Assert-QualificationCase ($null -ne $hasClosed -and $hasClosed.IsPublic -and $hasClosed.IsStatic -and
     $hasClosed.ReturnType -eq [bool]) $true
 Assert-QualificationCase ([RustyAmdNrQaNative]::HasClosed([IntPtr]::Zero)) $false
+# A missing native handle for a virtual provider is a negative on only the
+# Win32 branch; it must not read Win32 or masquerade as proven SDK ownership.
+Assert-QualificationCase ([RustyAmdNrQaNative]::IsFilenameDialogItem([IntPtr]::Zero,[IntPtr]::Zero,0,$true)) $false
+Assert-QualificationCase ([RustyAmdNrQaNative]::IsFilenameComboEdit([IntPtr]::Zero,[IntPtr]::Zero,0)) $false
 $nativeClosure=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Set-QualificationFilename')
 Assert-QualificationCase ($nativeClosure -cmatch '\[RustyAmdNrQaNative\]::HasClosed\(\$oldOwnedDialog\)') $true
 Write-Output 'Internal AMDNR QA privacy, exact WARP receipt, owned filename role/scope, scoped wait and public picker closure helper passed.'

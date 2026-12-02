@@ -26,7 +26,7 @@ COMMANDS = {
 MAX_STREAM = 128 * 1024
 
 
-def interpret(operation, code, raw):
+def interpret(operation, code, raw, companion_mode="same-sha"):
     value = json.loads(raw)
     if operation == "benchmark":
         if (value.get("name") != "gpu-capability" or type(value.get("success")) is not bool
@@ -40,6 +40,8 @@ def interpret(operation, code, raw):
         return {"name": "gpu-capability", "success": value["success"], "exitCode": code,
                 "durationMs": value["execution_time_ms"]}
     _, mode, total = VERIFY[operation]
+    combined_enhanced = companion_mode == "combined" and operation == "enhanced"
+    total += int(combined_enhanced)  # the independently reviewed CLI adds FreeToken
     rows = value.get("items")
     if (value.get("mode") != mode or value.get("total") != total or not isinstance(rows, list)
             or len(rows) != total or any(type(row.get("installed")) is not bool for row in rows)):
@@ -49,8 +51,10 @@ def interpret(operation, code, raw):
     if (len(seen) != total or value.get("passed") != passed or value.get("failed") != total - passed
             or value.get("all_passed") is not (passed == total) or code != (0 if passed == total else 1)):
         raise ValueError("verification result contradicts exit or item inventory")
-    if operation == "enhanced" and not (seen.get("enhanced-env") is seen.get("basic-env") is True):
-        raise ValueError("enhanced verification did not inspect the controlled HOME fixture")
+    if operation == "enhanced" and (
+            not (seen.get("enhanced-env") is seen.get("basic-env") is True)
+            or ("freetoken" in seen) != combined_enhanced):
+        raise ValueError("enhanced verification did not inspect the expected companion inventory and controlled HOME")
     return {"mode": mode, "items": total, "detected": passed, "missing": total - passed, "exitCode": code}
 
 
@@ -162,14 +166,14 @@ def main():
             return 64
         # An exact named request goes to the real CLI. Its private bootstrap
         # exits before the venv exists; no uv, curl, sudo or package tool is on PATH.
-        env["PATH"] = str(fixture / "empty-path")
-        env["MLSTACK_PYTHON_BIN"] = str(fixture / "fail-python")
+        env["PATH"] = str(fixture / "bootstrap-bin")
+        target = home / ".mlstack/envs" / ENV_NAME
+        env["QA_VENV_TARGET"] = str(target)
         env["QA_VENV_RECEIPT"] = str(fixture / "bootstrap")
         result = subprocess.run([cli, *incoming], env=env, timeout=12, check=False)
-        target = home / ".mlstack/envs" / ENV_NAME
         observed = (fixture / "bootstrap").read_text().splitlines()
         settings = home / ".mlstack/config/config.json"
-        if (result.returncode != 1 or observed != ["-m", "venv", str(target)]
+        if (result.returncode != 1 or observed != ["-m", "venv", "--without-pip", str(target)]
                 or target.exists() or settings.exists()):
             return 65
         evidence = {"exitCode": result.returncode, "interactive": True, "exactNamedTarget": True,
@@ -179,7 +183,7 @@ def main():
         result = subprocess.run([cli, *incoming], env=env, timeout=90, capture_output=True, check=False)
         if len(result.stdout) > MAX_STREAM or len(result.stderr) > MAX_STREAM:
             return 65
-        evidence = interpret(operation, result.returncode, result.stdout)
+        evidence = interpret(operation, result.returncode, result.stdout, mode)
         if operation == "benchmark" and not (home / ".rusty-stack/tmp/rusty_bench.py").is_file():
             return 65
         # Retain the genuine CLI's original response and status for the actual WebView.

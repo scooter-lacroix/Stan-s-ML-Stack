@@ -215,7 +215,7 @@ function Find-OwnedRouteTitle {
     # inside that main prevents a same-named chrome/work-queue link from
     # falsely certifying navigation (notably the Guided setup link).
     $markers = @{
-        'Control room' = 'Work queue'
+        'Control room' = 'Latest activity'
         'Component library' = 'Search native components'
         'System checks' = 'Frame diagnostics'
         'Guided setup' = 'Continue'

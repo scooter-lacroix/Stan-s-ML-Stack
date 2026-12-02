@@ -472,6 +472,7 @@ jobs:
         env:
           QA_PACKAGE: ${{ matrix.package }}
         run: |
+          native_args=()
           case "$QA_PACKAGE" in
             appimage)
               name=rusty-stack-desktop-linux-x86_64.AppImage
@@ -481,9 +482,16 @@ jobs:
             flatpak)
               name=rusty-stack-desktop-linux-x86_64.flatpak
               (cd dist && sha256sum -c "$name.sha256")
-              flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-              flatpak install --user --noninteractive --assumeyes flathub org.gnome.Platform/x86_64/51
-              flatpak install --user --noninteractive --assumeyes --no-deps --bundle "dist/$name"
+              scope="$(mktemp -d "$RUNNER_TEMP/rusty-installed-flatpak.XXXXXX")"
+              trap 'rm -rf -- "$scope"' EXIT
+              mkdir -m700 "$scope"/{home,data,config,cache}
+              (
+                export HOME="$scope/home" XDG_DATA_HOME="$scope/data" XDG_CONFIG_HOME="$scope/config" XDG_CACHE_HOME="$scope/cache"
+                flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+                flatpak install --user --noninteractive --assumeyes flathub org.gnome.Platform/x86_64/51
+                flatpak install --user --noninteractive --assumeyes --no-deps --bundle "dist/$name"
+              )
+              native_args+=(--flatpak-data-home "$scope/data")
               ;;
             *) exit 64 ;;
           esac
@@ -493,7 +501,7 @@ jobs:
           digest="$(sha256sum "$cli" | cut -d ' ' -f 1)"
           /usr/bin/python3 -B desktop/packaging/qa/host-installed-operations.py "$QA_PACKAGE" \
             "dist/$name" "$cli" "$digest" "$RUNNER_TEMP/installed-host-workbench.json" \
-            --package-source "$source"
+            --package-source "$source" "${native_args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.host-operations.conclusion != 'skipped'
         with:

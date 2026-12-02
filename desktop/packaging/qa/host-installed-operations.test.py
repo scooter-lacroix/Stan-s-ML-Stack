@@ -1,11 +1,14 @@
 """Unit proofs of receipt interpretation and safety; not installed UI evidence."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 HERE = Path(__file__).resolve().parent
@@ -44,6 +47,14 @@ class ReceiptTests(unittest.TestCase):
                     {**good, "items": [items[0]] * 23}, {**good, "passed": 4}]:
             with self.assertRaises(ValueError):
                 cli.interpret("enhanced", 1, json.dumps(bad))
+        combined = {**good, "items": [*items, {"component_id": "freetoken", "installed": False}],
+                    "total": 24, "failed": 22}
+        self.assertEqual(cli.interpret("enhanced", 1, json.dumps(combined), "combined")["items"], 24)
+        with self.assertRaises(ValueError):
+            cli.interpret("enhanced", 1, json.dumps(combined))
+        combined["items"][-1] = {"component_id": "unknown-not-freetoken", "installed": False}
+        with self.assertRaises(ValueError):
+            cli.interpret("enhanced", 1, json.dumps(combined), "combined")
         items[1] = {"component_id": "enhanced-env", "installed": False}
         with self.assertRaises(ValueError):
             cli.interpret("enhanced", 1, json.dumps({**good, "passed": 1, "failed": 22}))
@@ -155,6 +166,64 @@ class ReceiptTests(unittest.TestCase):
                     for phase in cli.SCHEMA_PHASES:
                         self.assertIsNone(host.read_receipt(root, "schema-target-" + phase))
                     host.no_install(root)
+
+    def test_private_broker_environment_is_ready_before_flatpak_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "session"
+            data = root / "flatpak-data"
+            work.mkdir(mode=0o700)
+            data.mkdir(mode=0o700)
+            fake_cli = root / "preverified-companion"
+            fake_cli.touch()
+            opts = SimpleNamespace(package="flatpak", flatpak_data_home=data, cli=fake_cli, mode="same-sha")
+            env = host.session_environment(opts, work)
+            self.assertEqual(set(env), {"HOME", "CARGO_HOME", "LANG", "PATH", "XDG_DATA_HOME", "TMPDIR",
+                                       "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "RUSTY_QA_PRIVATE_DESKTOP"})
+            self.assertEqual(Path(env["XDG_DATA_HOME"]), data)
+            self.assertTrue((Path(env["CARGO_HOME"]) / "bin/rusty-stack").is_file())
+            self.assertTrue((Path(env["HOME"]) / ".mlstack_env").is_file())
+            self.assertTrue(all(Path(env[key]).is_relative_to(work) for key in {"HOME", "CARGO_HOME", "XDG_RUNTIME_DIR"}))
+            sym = root / "symlink"
+            sym.symlink_to(data)
+            with self.assertRaises(host.Unverified):
+                host.private_flatpak_data(sym)
+            self.assertEqual(host.private_flatpak_data(data), data)
+
+    def test_flatpak_preflight_passes_actual_printenv_and_never_adds_a_permission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dispatcher = root / "exact-argv-witness"
+            dispatcher.write_text(
+                '#!/bin/sh\n'
+                'test "$#" = 9 && test "$1/$2/$3/$4/$5/$6/$7/$8" = '
+                '"run/--user/--command=/usr/bin/flatpak-spawn/io.github.scooterlacroix.RustyStack/--host/--directory=///usr/bin/printenv/HOME" || exit 49\n'
+                'test "$9" = CARGO_HOME || exit 50\n'
+                'exec /usr/bin/printenv "$8" "$9"\n')
+            dispatcher.chmod(0o700)
+            requested = {"HOME": str(root / "home"), "CARGO_HOME": str(root / "cargo")}
+            command = ["actual-installed-flatpak", "run"]
+            with patch.dict(os.environ, requested, clear=True):
+                self.assertEqual(host.flatpak_bridge(dispatcher, command, requested), command)
+            with patch.dict(os.environ, {"HOME": requested["HOME"]}, clear=True):
+                with self.assertRaisesRegex(host.Unverified, "^flatpak-host-bridge-exit$"):
+                    host.flatpak_bridge(dispatcher, command, requested)
+            with patch.dict(os.environ, {**requested, "CARGO_HOME": "/must-not-expose"}, clear=True):
+                with self.assertRaisesRegex(host.Unverified, "^flatpak-private-environment-mismatch$"):
+                    host.flatpak_bridge(dispatcher, command, requested)
+
+    def test_diagnostic_categories_never_serialize_private_exception_content(self):
+        class GobjectError(Exception):
+            pass
+        for error, code in [
+            (FileNotFoundError("/private/path/not-for-evidence"), "native-resource-unavailable"),
+            (KeyError("private-original-field"), "native-fields-missing"),
+            (subprocess.CalledProcessError(99, ["/private/command"]), "native-helper-nonzero"),
+            (subprocess.TimeoutExpired(["/private/command"], 2), "native-helper-timeout"),
+            (GobjectError("private IPC name"), "atspi-dbus-call-failed"),
+            (RuntimeError("private key"), "native-stage-internal-error"),
+        ]:
+            self.assertEqual(host.exception_reason(error, GobjectError), code)
 
     def test_partial_wrong_or_stale_receipts_never_count(self):
         with tempfile.TemporaryDirectory() as tmp:

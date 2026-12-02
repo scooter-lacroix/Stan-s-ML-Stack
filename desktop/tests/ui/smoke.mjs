@@ -7,6 +7,7 @@ import {createRequire} from "node:module";
 import {desktopSampleHost, frameSample, sampleIdle} from "./perf.mjs";
 import {verifyFirstFrameActivation,verifyFrameLoader} from "./frame-loader.mjs";
 import {monitorReportDigest,verifyReportParts} from "./report-parts.mjs";
+import {verifyRouteFocus} from "./route-focus.mjs";
 import {verifyStableRuntimeViews} from "./runtime-view.mjs";
 import {verifyTemporalAdapterRevocation,verifyTemporalStage} from "./temporal-controls.mjs";
 import {verifyLibraryReplacement} from "./library-view.mjs";
@@ -554,6 +555,17 @@ const runAll = async () => {
     assert.equal(await wide.getByRole("list",{name:"Verified components"}).getByRole("listitem").count(),2);
     await wide.getByText("Raw CLI output",{exact:true}).click();
     await wide.getByLabel("CLI output",{exact:true}).waitFor();
+    await wide.getByRole("navigation").getByRole("link",{name:"Workspace"}).click();
+    await wide.getByText("1 detected",{exact:true}).waitFor();
+    await wide.getByText("View checked tools",{exact:false}).click();
+    const inventory=wide.getByRole("list",{name:"Observed tool states"});
+    assert.equal(await inventory.getByRole("listitem").count(),2);
+    await inventory.getByRole("listitem").filter({hasText:"ROCm"}).getByText("Detected",{exact:true}).waitFor();
+    await inventory.getByRole("listitem").filter({hasText:"PyTorch"}).getByText("Not detected",{exact:true}).waitFor();
+    assert.equal(await wide.getByRole("meter",{name:"Detected out of checked items"}).getAttribute("value"),"1");
+    await screenshot(wide,"overview-observed-inventory");
+    await audit(wide,"Actual inventory receipt on Overview");
+    await wide.getByRole("navigation").getByRole("link",{name:"Checks"}).click();
     await screenshot(wide,"checks-verified-1440");
     await audit(wide,"verification report at 1440");
     await wide.getByRole("button",{name:"Run installation verification"}).click();
@@ -781,6 +793,40 @@ const runAll = async () => {
       assert.equal(colors.placeholder,colors.canvasText,"Search hint must use the system text color");
     }
 
+    for (const [width,height,dpr,forcedColors] of [[600,480,1,"none"],[300,480,2,"active"]]) {
+      const compactGuide=await newPage({viewport:{width,height},deviceScaleFactor:dpr,forcedColors,reducedMotion:"reduce"});
+      await compactGuide.goto(origin);
+      await compactGuide.getByRole("navigation").getByRole("link",{name:"Guided setup",exact:true}).click();
+      const goTo=compactGuide.getByRole("combobox",{name:"Guide step 1 of 4",exact:true});
+      await goTo.waitFor();
+      assert.deepEqual(await goTo.locator("option").allTextContents(),["Choose where your tools run","Connect the Rusty Stack CLI","Check before you change","Install the stack"]);
+      assert.equal(await compactGuide.getByRole("list",{name:"Guide steps",exact:true}).count(),0);
+      const next=compactGuide.getByRole("button",{name:"Continue",exact:true});
+      if (width===600) {
+        assert.equal(await compactGuide.evaluate(()=>{
+          const intro=document.querySelector(".guide-card > p.quiet");
+          const next=document.querySelector(".guide-card .actions [data-step='1']");
+          const visible=node=>{const r=node.getBoundingClientRect(); return r.top>=0&&r.bottom<=innerHeight;};
+          return window.scrollY===0 && intro.textContent.includes("First, open the one that will run your ML tools.")
+            && visible(intro) && visible(next);
+        }),true,"First terminal instruction and Continue must fit without scrolling at the minimum size");
+      }
+      await noOverflow(compactGuide,"short Guide at "+width+" CSS px");
+      await audit(compactGuide,"short Guide at "+width+" CSS px");
+      await compactGuide.keyboard.press("Tab");
+      assert.equal(await goTo.evaluate(node=>node===document.activeElement),true);
+      await compactGuide.keyboard.press("Tab");
+      assert.equal(await compactGuide.getByRole("button",{name:"Pause guide",exact:true}).evaluate(node=>node===document.activeElement),true);
+      await compactGuide.keyboard.press("Tab");
+      assert.equal(await next.evaluate(node=>node===document.activeElement),true);
+      await goTo.focus();
+      await compactGuide.keyboard.press("ArrowDown");
+      const lesson=compactGuide.getByRole("heading",{name:"Connect the Rusty Stack CLI",exact:true});
+      await lesson.waitFor();
+      assert.equal(await lesson.evaluate(node=>node===document.activeElement),true);
+      await compactGuide.close();
+    }
+
     const manualNamed=await newPage({viewport:{width:600,height:650},reducedMotion:"reduce",forcedColors:"active"},
       {legacyInstall:true,manualSetupReply:true});
     await manualNamed.goto(origin+"/#preferences");
@@ -826,6 +872,23 @@ const runAll = async () => {
     assert.equal(await early.getByRole("button",{name:"Open stack installer"}).isDisabled(),false);
     assert.equal(await early.getByText("Terminal launch requested",{exact:true}).count(),0);
 
+    const directInventory=await newPage();
+    try {
+      await directInventory.goto(origin+"/");
+      const check=directInventory.getByRole("button",{name:"Check installed components"});
+      await check.click();
+      await directInventory.getByText("Check did not pass. See System checks for details.").waitFor();
+      await directInventory.getByText("Not checked yet",{exact:true}).waitFor();
+      await check.click();
+      await directInventory.getByText("1 detected · 1 not detected.").waitFor();
+      assert.equal(await directInventory.getByRole("meter").getAttribute("value"),"1");
+      await check.click();
+      await directInventory.getByText("Check did not pass. See System checks for details.").waitFor();
+      assert.equal(await directInventory.getByRole("meter").getAttribute("value"),"1");
+      await directInventory.getByText(/This is the last check, not a live inventory/).waitFor();
+      assert.deepEqual(await directInventory.evaluate(()=>window.fixtureCalls.filter(([k])=>k==="run_check").map(([,args])=>args.kind)),["verify","verify","verify"]);
+    } finally { await directInventory.close(); }
+    await verifyRouteFocus({newPage,origin});
     await verifyStableRuntimeViews(newPage,origin,catalog);
     await verifyFrameLoader(newPage,origin);
     const diagnostics = await newPage({viewport:{width:1180,height:790},reducedMotion:"reduce"});

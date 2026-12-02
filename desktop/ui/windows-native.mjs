@@ -377,9 +377,20 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   function overview() {
     const status=info();
     const guideLabel=guide.finished?"Reopen the guide":guide.skipped||guide.step?"Resume guided setup":"Open guided setup";
+    let inventory={label:"Not checked yet",detail:"Check this PC to see the state of the native recipes. Discovery does not install or run them."};
+    if (loadState==="ready") {
+      let detected=0,incomplete=0,absent=0;
+      for (const finding of discovery.values()) {
+        if (finding.status==="present") detected++; else if (finding.status==="incomplete") incomplete++; else if (finding.status==="notInstalled") absent++;
+      }
+      const items=Array.from(discovery,([id,finding])=>({label:recipes.get(id).name,status:observedLabels[finding.status]}));
+      inventory={items,total:items.length,detected,label:detected+" detected",detail:incomplete+" need attention · "+absent+" not installed. Runtime verification is separate from discovery."};
+    } else if (loadState==="error") inventory={label:"Discovery unavailable",detail:"The last scan did not complete. Check this PC again before relying on local component state."};
+    const activity=latest?{label:outcomeTitle(latest.operation,latest.result,latest.kind),detail:latest.recipe.name+". See the result below for its reported outcome."}
+      :loadState==="ready"?{label:"Native discovery completed",detail:"Read-only inspection of "+discovery.size+" native recipe records."}:undefined;
     return controlRoom({target:"Windows (this PC)",runtime:status.title,detail:status.detail,tone:"status-tone "+status.tone,
       source:"Windows native recipes",count:recipes.size+" available recipes",guideLabel,guideStep:guide.step+1,guideTotal:steps.length,
-      guideTitle:steps[guide.step],native:true,guideFinished:guide.finished,showWelcome:!guide.finished&&!guide.skipped&&!guide.step,activeMarkup:checkButton(),secondMarkup:go("Browse native components","components","secondary"),targetMarkup:targetPicker()})
+      guideTitle:steps[guide.step],native:true,guideFinished:guide.finished,showWelcome:!guide.finished&&!guide.skipped&&!guide.step,inventory,activity,primaryMarkup:checkButton(),browseMarkup:go("Browse native components","components","secondary"),targetMarkup:targetPicker()})
       +'<div id="native-operation"></div>';
   }
   function guideFoundationActions(operation) {

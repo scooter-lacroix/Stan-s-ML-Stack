@@ -54,7 +54,7 @@ def run_checked_host(args, env):
         return status, stdout.read(131072).decode("utf-8"), stderr.read(131072).decode("utf-8")
 
 
-def verify_check_modes(cli, root):
+def verify_check_modes(cli, root, *, combined=False):
     env = command(root, cli, allow_host_path=True)
     env["MLSTACK_BENCHMARK_PYTHON"] = sys.executable
     # Changing the workbench's synthetic HOME changes real enhanced checks.
@@ -63,7 +63,7 @@ def verify_check_modes(cli, root):
     reports = []
     for operation, mode, total in [
         ("verify", "full", 6),
-        ("verify-enhanced", "enhanced", 23),
+        ("verify-enhanced", "enhanced", 24 if combined else 23),
         ("verify-build", "build", 9),
     ]:
         status, stdout, stderr = run_checked_host([operation], env)
@@ -74,6 +74,7 @@ def verify_check_modes(cli, root):
         if mode == "enhanced":
             by_id = {item["component_id"]: item["installed"] for item in report["items"]}
             assert by_id["basic-env"] is by_id["enhanced-env"] is True
+            assert ("freetoken" in by_id) is combined
         reports.append({"mode": mode, "items": total, "exitCode": status})
     status, stdout, stderr = run_checked_host(["run-benchmark", "gpu-capability"], env)
     report = json.loads(stdout)
@@ -88,12 +89,15 @@ TARGET_MARKER = "RUSTY_INSTALL_TARGET/1\n"
 OPTIONS_MARKER = "RUSTY_INSTALL_OPTIONS/1\n"
 
 
-def prepare_bootstrap(root, env):
-    bootstrap = root / "bin/fail-python"
-    bootstrap.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/bootstrap-argv"\nexit 77\n',
-                         encoding="ascii")
+def prepare_bootstrap(root, env, name):
+    bootstrap = root / "bin/python3"
+    bootstrap.write_text(
+        '#!/bin/sh\n'
+        'test "$#" -eq 4 && test "$1/$2/$3" = -m/venv/--without-pip && '
+        'test "$4" = "$QA_VENV_TARGET" || exit 78\n'
+        'printf "%s\\n" "$@" > "$HOME/bootstrap-argv"\nexit 77\n', encoding="ascii")
     bootstrap.chmod(0o700)
-    env["MLSTACK_PYTHON_BIN"] = str(bootstrap)
+    env["QA_VENV_TARGET"] = str(root / ".mlstack/envs" / name)
     # No uv fallback or unknown external commands in this launch sandbox.
     env["PATH"] = str(root / "bin")
 
@@ -118,9 +122,9 @@ def assert_bootstrap(root, name, result, blocked):
         assert not bootstrap.exists(), "unsupported reviewed installation reached bootstrap"
     else:
         assert result.returncode == 0, (result.stdout, result.stderr)
-        assert f"failed to create named env '{name}'" in result.stdout, result.stdout
+        assert f"Reviewed install failed: failed to create venv at {target}" in result.stdout
         assert "Rusty Stack command exited with status 1." in result.stdout, result.stdout
-        assert bootstrap.read_text().splitlines() == ["-m", "venv", str(target)]
+        assert bootstrap.read_text().splitlines() == ["-m", "venv", "--without-pip", str(target)]
     return {"bootstrapReached": bootstrap.exists(), "venvCreated": False}
 
 
@@ -138,9 +142,9 @@ def check_target_schema(env, root, supported):
 def named_bootstrap_boundary(cli, root, unrelated, supported):
     env = command(root, cli, allow_host_path=True)
     status = check_target_schema(env, root, supported)
-    prepare_bootstrap(root, env)
-    env.update({"MLSTACK_USER_HOME": str(unrelated), "MLSTACK_ENV_NAME": "stale"})
     name = "Lab_QA-1"
+    prepare_bootstrap(root, env, name)
+    env.update({"MLSTACK_USER_HOME": str(unrelated), "MLSTACK_ENV_NAME": "stale"})
     result = run_pty_install(name, env)
     boundary = assert_bootstrap(root, name, result,
                                None if supported else "the CLI could not confirm the reviewed target")
@@ -158,8 +162,8 @@ def advanced_bootstrap_boundary(cli, root, mode, target_supported):
         assert status == 0 and stdout == OPTIONS_MARKER, (status, stdout)
     else:
         assert status != 0 or stdout != OPTIONS_MARKER
-    prepare_bootstrap(root, env)
     name = "Advanced-QA"
+    prepare_bootstrap(root, env, name)
     result = run_pty_install(name, env, "--onnx-method", "migraphx", "--onnx-version", "1.27.1",
                              "--vllm-version-lag", "0", "--vllm-min-age-days", "90")
     # Test the actual short circuit: options support alone cannot authorize
@@ -194,7 +198,7 @@ def main():
                                  capture_output=True, text=True, check=True, timeout=10).stdout.strip()
         target_supported = option.target_mode == "combined"
         named_receipt = named_bootstrap_boundary(cli, named, unrelated, target_supported)
-        verify_receipts, benchmark = verify_check_modes(cli, checks)
+        verify_receipts, benchmark = verify_check_modes(cli, checks, combined=target_supported)
         advanced_receipt = advanced_bootstrap_boundary(cli, advanced, option.install_options_mode, target_supported) \
             if option.install_options_mode else None
     print(json.dumps({"schemaVersion": 2, "cli": version, "sha256": digest, "targetMode": option.target_mode,

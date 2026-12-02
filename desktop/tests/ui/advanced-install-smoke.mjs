@@ -66,7 +66,7 @@ const options=engine==="chromium"?{executablePath:process.env.CHROMIUM_BIN||unde
 const browser=await playwright[engine].launch(options);
 const evidence=process.env.QA_OUTPUT;
 const advanced=page=>page.locator(".advanced-install");
-const disclosure=page=>advanced(page).locator("summary");
+const disclosure=page=>advanced(page).locator(":scope > summary");
 const choice=(page,label)=>page.getByRole("combobox",{name:label,exact:true});
 const button=(page,name)=>page.getByRole("button",{name,exact:true});
 const plan=page=>page.getByRole("dialog",{name:"Review installation"});
@@ -94,27 +94,66 @@ async function review(page) {
 }
 
 async function testLayout(page,name) {
+  const panel=advanced(page);
   const summary=disclosure(page);
   await summary.focus();
   await page.keyboard.press("Enter");
-  await advanced(page).getByRole("heading",{name:"Where to make these choices in the terminal"}).waitFor();
+  const guide=panel.getByRole("region",{name:"In the terminal",exact:true});
+  await guide.waitFor();
   assert.equal(await summary.evaluate(node=>node===document.activeElement),true,"open details in place");
   await page.keyboard.press("Tab");
   assert.equal(await choice(page,"ONNX installation method").evaluate(node=>node===document.activeElement),true);
   assert.equal(await choice(page,"MIGraphX wheel version").isDisabled(),true);
-  const shape=await advanced(page).evaluate(node=>({
+  for (const [label,pair] of [
+    ["ONNX Runtime",["ONNX installation method","MIGraphX wheel version"]],
+    ["vLLM source releases",["vLLM version lag","vLLM minimum release age"]]
+  ]) {
+    const group=panel.getByRole("group",{name:label,exact:true});
+    assert.equal(await group.getByRole("combobox").count(),2);
+    for (const field of pair) assert.ok(await group.getByRole("combobox",{name:field,exact:true}).isVisible());
+  }
+  const shape=await panel.evaluate(node=>({
     panel:node.clientWidth,scroll:node.scrollWidth,root:document.documentElement.clientWidth,rootScroll:document.documentElement.scrollWidth,
-    columns:getComputedStyle(node.querySelector(".advanced-install-fields")).gridTemplateColumns.split(" ").length,
+    cards:getComputedStyle(node.querySelector(".advanced-install-fields")).gridTemplateColumns.split(" ").length,
+    pairColumns:[...node.querySelectorAll(".advanced-install-pair-fields")].map(pair=>getComputedStyle(pair).gridTemplateColumns.split(" ").length),
     running:node.getAnimations({subtree:true}).filter(animation=>animation.playState==="running").length
   }));
   assert.ok(shape.scroll<=shape.panel+1&&shape.rootScroll<=shape.root+1,JSON.stringify(shape));
-  assert.equal(shape.columns,name==="wide"?2:1,JSON.stringify(shape));
+  assert.equal(shape.cards,name==="wide"?2:1,JSON.stringify(shape));
+  assert.deepEqual(shape.pairColumns,name.startsWith("compact")?[2,2]:[1,1],JSON.stringify(shape));
   assert.equal(shape.running,0);
+  const steps=guide.locator("details > summary");
+  assert.equal(await steps.count(),3);
+  assert.equal(await guide.locator("details[open]").count(),0);
+  await guide.getByText("Version lag",{exact:true}).waitFor({state:"hidden"});
+  if (evidence) await panel.screenshot({path:join(evidence,engine+"-"+name+".png")});
+  const beforeHelp=await readCalls(page);
+  const clear=button(page,"Clear advanced choices");
+  await clear.focus();
+  await page.keyboard.press("Tab");
+  assert.equal(await steps.nth(0).evaluate(node=>node===document.activeElement),true,"steps follow the settings on Tab");
+  await page.keyboard.press("Enter");
+  await guide.getByText(/CLI can create the selected Python environment/).waitFor();
+  await page.keyboard.press("Tab");
+  assert.equal(await steps.nth(1).evaluate(node=>node===document.activeElement),true);
+  await page.keyboard.press("Space");
+  await guide.getByText(/can use its pinned fallback/).waitFor();
+  await page.keyboard.press("Tab");
+  assert.equal(await steps.nth(2).evaluate(node=>node===document.activeElement),true);
+  await page.keyboard.press("Enter");
+  await guide.getByText(/Desktop doesn’t switch Python tools/).waitFor();
+  await page.keyboard.press("Enter");
+  await guide.getByText(/Desktop doesn’t switch Python tools/).waitFor({state:"hidden"});
+  assert.equal(await steps.nth(2).evaluate(node=>node===document.activeElement),true,"collapsing keeps focus");
+  assert.deepEqual(await readCalls(page),beforeHelp,"help cannot change or run the plan");
   if (process.env.AXE_CORE) {
     const violations=await page.evaluate(async()=>(await axe.run(document.querySelector(".advanced-install"))).violations.map(item=>item.id));
     assert.deepEqual(violations,[]);
   }
-  if (evidence) await advanced(page).screenshot({path:join(evidence,engine+"-"+name+".png")});
+  if (evidence && name==="wide") await guide.screenshot({path:join(evidence,engine+"-terminal-guide.png")});
+  await steps.nth(0).press("Enter");
+  await steps.nth(1).press("Enter");
+  assert.equal(await guide.locator("details[open]").count(),0);
 }
 
 try {
@@ -146,6 +185,10 @@ try {
   await choose(page,"MIGraphX wheel version",2);
   await choose(page,"Installer environment",1);
   await page.getByRole("textbox",{name:"Environment name"}).pressSequentially("vision-lab");
+  if (evidence) {
+    await choice(page,"ONNX installation method").focus();
+    await advanced(page).screenshot({path:join(evidence,engine+"-selected.png")});
+  }
   await disclosure(page).focus();
   await page.keyboard.press("Enter");
   assert.equal(await advanced(page).evaluate(node=>node.open),false);
@@ -162,6 +205,19 @@ try {
   assert.equal(await plan(page).getByRole("alert").count(),0);
   assert.equal(await plan(page).getByRole("button",{name:"Open terminal"}).count(),0);
   assert.equal(await plan(page).getByRole("button",{name:"Close",exact:true}).evaluate(node=>node===document.activeElement),true);
+  const manual=plan(page).locator(".advanced-install-recovery");
+  const manualSteps=manual.locator("details > summary");
+  assert.equal(await manual.locator("details[open]").count(),0);
+  await manual.getByText("cargo install rusty-stack --locked",{exact:true}).waitFor({state:"hidden"});
+  await manualSteps.nth(0).focus();
+  await page.keyboard.press("Enter");
+  await manual.getByText(/If you cannot confirm it, cancel and update the CLI first/).waitFor();
+  await page.keyboard.press("Tab");
+  assert.equal(await manualSteps.nth(1).evaluate(node=>node===document.activeElement),true);
+  await page.keyboard.press("Space");
+  await manual.getByText("cargo install rusty-stack --locked",{exact:true}).waitFor();
+  assert.equal(await plan(page).getByRole("button",{name:"Open terminal"}).count(),0);
+  if (evidence) await plan(page).screenshot({path:join(evidence,engine+"-manual-recovery.png")});
   if (process.env.AXE_CORE) {
     const violations=await page.evaluate(async()=>(await axe.run(document.querySelector("dialog[open]"))).violations.map(item=>item.id));
     assert.deepEqual(violations,[]);
@@ -227,14 +283,19 @@ try {
   assert.deepEqual(errors,[]);
   await page.close();
 
-  const compact=await openPage(600,engine==="chromium"?{forcedColors:"active"}:{});
+  const compact=await openPage(600);
   await testLayout(compact,"compact");
   await compact.close();
+  if (engine==="chromium") {
+    const forcedColors=await openPage(600,{forcedColors:"active"});
+    await testLayout(forcedColors,"compact-forced-colors");
+    await forcedColors.close();
+  }
   const largeText=await openPage(600);
   await largeText.evaluate(()=>document.documentElement.style.fontSize="200%");
   await testLayout(largeText,"large-text");
   await largeText.close();
-  console.log(`Advanced installer keyboard, exact reviews, legacy fallback, scope reset, and layout passed (${engine})`);
+  console.log(`Advanced installer paired groups, keyboard guides, exact reviews, legacy recovery, scope reset, and layout passed (${engine})`);
 } finally {
   await browser.close();
   await new Promise(resolve=>server.close(resolve));

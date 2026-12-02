@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,28 @@ def wait_for(probe, reason, timeout=15):
     raise Unverified(reason)
 
 
+def exception_reason(error, glib_error=()):
+    # Never include exception messages, paths, D-Bus names, exit strings,
+    # window titles or arbitrary structured data in the persisted receipt.
+    for kind, reason in (
+        (glib_error, "atspi-dbus-call-failed"),
+        (subprocess.TimeoutExpired, "native-helper-timeout"),
+        (subprocess.CalledProcessError, "native-helper-nonzero"),
+        (FileNotFoundError, "native-resource-unavailable"),
+        (PermissionError, "native-resource-denied"),
+        (ProcessLookupError, "owned-process-disappeared"),
+        (OSError, "native-os-error"),
+        (UnicodeError, "native-response-encoding"),
+        (AttributeError, "native-binding-api-unavailable"),
+        (KeyError, "native-fields-missing"),
+        (ValueError, "native-response-invalid"),
+        (TypeError, "native-binding-type-error"),
+    ):
+        if isinstance(error, kind):
+            return reason
+    return "native-stage-internal-error"
+
+
 def sha256(file):
     with file.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -75,10 +98,15 @@ def set_up_fixture(root, cli, mode="same-sha"):
     home.mkdir(exist_ok=True, mode=0o700)
     cargo_bin = root / "cargo/bin"
     cargo_bin.mkdir(parents=True, mode=0o700)
-    (root / "empty-path").mkdir(mode=0o700)
+    bootstrap_bin = root / "bootstrap-bin"
+    bootstrap_bin.mkdir(mode=0o700)
     (home / ".mlstack_env").write_text("# Enhanced ML Stack Environment Setup Script\n", encoding="ascii")
-    bootstrap = root / "fail-python"
-    bootstrap.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$QA_VENV_RECEIPT"\nexit 77\n', encoding="ascii")
+    bootstrap = bootstrap_bin / "python3"
+    bootstrap.write_text(
+        '#!/bin/sh\n'
+        'test "$#" -eq 4 && test "$1/$2/$3" = -m/venv/--without-pip && '
+        'test "$4" = "$QA_VENV_TARGET" || exit 78\n'
+        'printf "%s\\n" "$@" > "$QA_VENV_RECEIPT"\nexit 77\n', encoding="ascii")
     bootstrap.chmod(0o700)
     wrapper = cargo_bin / "rusty-stack"
     arguments = ("/usr/bin/python3", "-I", "-B", HERE / "host-installed-operations-cli.py", root, cli, mode)
@@ -93,42 +121,72 @@ def safe_permissions(flatpak):
             and "org.freedesktop.Flatpak=talk" in permissions)
 
 
-def launch_package(confinement, mode, bundle, stage, cli, companion_mode):
+def fixture_environment(stage):
+    return {"HOME": str(stage / "home"), "CARGO_HOME": str(stage / "cargo")}
+
+
+def flatpak_bridge(flatpak, command, requested):
+    # Same cwd and original host session as the product bridge, which does
+    # not forward a sandbox --env into flatpak-session-helper's HostCommand.
+    args = [flatpak, "run", "--user", "--command=/usr/bin/flatpak-spawn", APP_ID,
+            "--host", "--directory=/", "/usr/bin/printenv", *requested]
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        try:
+            result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=stdout,
+                                    stderr=stderr, timeout=10, check=False)
+        except subprocess.TimeoutExpired:
+            raise Unverified("flatpak-host-bridge-timeout") from None
+        except OSError:
+            raise Unverified("flatpak-host-bridge-executable-unavailable") from None
+        require(stdout.tell() <= 4096 and stderr.tell() <= 4096, "flatpak-host-bridge-output-bound")
+        stdout.seek(0)
+        actual = stdout.read()
+        expected = b"".join(os.fsencode(value) + b"\n" for value in requested.values())
+        require(result.returncode == 0, "flatpak-host-bridge-exit")
+        require(actual == expected, "flatpak-private-environment-mismatch")
+    # No --env, --filesystem, policy override, or debug mode in this launch.
+    return command
+
+
+def launch_package(confinement, mode, bundle, stage, checkpoint):
+    requested = fixture_environment(stage)
+    require(all(os.environ.get(key) == value and Path(value).is_dir()
+                for key, value in requested.items()), "fixture-session-environment-mismatch")
+    directory = stage / "application"
+    directory.mkdir(mode=0o700)
+    checkpoint("verified-package-deployment")
     try:
-        command, env, app_inode, _, commits = confinement.host_launch(mode, bundle, stage)
-    except (confinement.Unverified, OSError, subprocess.SubprocessError):
-        raise Unverified("exact-package-or-deployment") from None
-    requested = set_up_fixture(stage, cli, companion_mode)
+        command, env, app_inode, _, commits = confinement.host_launch(mode, bundle, directory)
+    except confinement.Unverified:
+        raise Unverified("exact-package-or-deployment-unverified") from None
     if mode == "appimage":
         env.update(requested)
         return command, env, app_inode, None
     flatpak = "/usr/bin/flatpak"
+    checkpoint("flatpak-permissions")
     require(safe_permissions(flatpak), "flatpak-host-permissions")
-    options = [f"--env={key}={value}" for key, value in requested.items()]
-    # Verify the unmodified installed Flatpak bridge uses only the private
-    # contract values before opening a workbench which could reach the CLI.
-    try:
-        bridge = run([flatpak, "run", "--user", *options, "--command=/usr/bin/flatpak-spawn", APP_ID,
-                      "--host", "/usr/bin/printenv", "HOME", "CARGO_HOME"])
-    except (OSError, subprocess.SubprocessError):
-        raise Unverified("flatpak-private-home-unavailable") from None
-    require(bridge.splitlines() == list(requested.values()), "flatpak-private-home-mismatch")
-    return [flatpak, "run", "--user", *options, APP_ID], None, app_inode, commits
+    checkpoint("flatpak-host-bridge")
+    return flatpak_bridge(flatpak, command, requested), env, app_inode, commits
 
 
 class NativeWindow:
-    def __init__(self, atspi, confinement, process, app_inode):
+    def __init__(self, atspi, confinement, process, app_inode, checkpoint):
         self.atspi, self.confinement, self.process, self.app_inode = atspi, confinement, process, app_inode
+        checkpoint("owned-native-process")
         self.owner = wait_for(self.find_owned_process, "exact-native-process")
         self.ticks = confinement.generation(self.owner)
         status = confinement.fields(confinement.bounded(self.owner / "status"))
         self.pid_domain = set(status["NSpid"].split())
+        checkpoint("owned-x-window")
         self.id = wait_for(self.find_window, "owned-visible-window")
+        checkpoint("owned-x-geometry")
         self.x("windowmove", self.id, "16", "16")
         self.x("windowsize", self.id, *map(str, DISPLAY_SIZE))
         self.x("windowfocus", self.id)
         wait_for(self.geometry, "workbench-viewport")
+        checkpoint("owned-x-focus")
         wait_for(self.focused, "workbench-focus")
+        checkpoint("owned-atspi-registration")
         self.application = wait_for(self.find_application, "owned-atspi-application", timeout=20)
 
     def x(self, *args):
@@ -275,13 +333,15 @@ def no_install(stage):
     require(not (stage / "unexpected-invocation.json").exists(), "unexpected-companion-invocation")
 
 
-def operate(win, stage, companion_mode):
+def operate(win, stage, companion_mode, checkpoint):
     roles = win.atspi.Role
     text_roles = (roles.TEXT, roles.STATIC, roles.LABEL, roles.PARAGRAPH, roles.STATUS_BAR)
+    checkpoint("checks-navigation")
     win.click("Checks", roles.LINK)
     win.control("System checks", roles.HEADING)
     results = {}
     for operation, picker, index, launch, heading in OPERATIONS:
+        checkpoint("host-check-" + operation)
         win.select(picker, index)
         win.click(launch, roles.PUSH_BUTTON)
         result = wait_for(lambda: read_receipt(stage, operation), "genuine-companion-unverified", 95)
@@ -295,12 +355,14 @@ def operate(win, stage, companion_mode):
             win.control(f"{result['detected']} detected · {result['missing']} not detected", *text_roles)
         win.control(f"This operation did not install or update software. Exit code: {result['exitCode']}.", *text_roles)
         results[operation] = {**result, "observedResult": True}
+    checkpoint("named-environment-input")
     win.select("Installer environment", 1)
     win.click("Environment name", roles.ENTRY, roles.TEXT)
     win.assert_target()
     win.x("type", "--clearmodifiers", ENV_NAME)
 
     def select_advanced():
+        checkpoint("advanced-options-input")
         win.click("Advanced installer settings", roles.TOGGLE_BUTTON, roles.PUSH_BUTTON)
         win.select("ONNX installation method", 1)  # explicit MIGraphX
         win.select("MIGraphX wheel version", 2)     # 1.27.1, not the default marker
@@ -311,6 +373,7 @@ def operate(win, stage, companion_mode):
     supported = companion_mode == "combined"
 
     def preview(index):
+        checkpoint(f"named-review-{index}")
         win.control("Review install plan", roles.PUSH_BUTTON)
         (stage / f"preview-{index}-expected").touch(exist_ok=False)
         win.click("Review install plan", roles.PUSH_BUTTON)
@@ -352,6 +415,7 @@ def operate(win, stage, companion_mode):
     preview(1)
     close("Cancel")
     preview(2)
+    checkpoint("approved-terminal")
     win.control("Open terminal", roles.PUSH_BUTTON)
     (stage / "confirm-input-expected").touch(exist_ok=False)
     win.click("Open terminal", roles.PUSH_BUTTON)
@@ -369,12 +433,22 @@ def operate(win, stage, companion_mode):
              "optionsProbes": 4, "terminalRecheckedSchemas": True}}
 
 
+def receipt(options):
+    return {"schemaVersion": 3, "package": options.package, "status": "unverified",
+            "mode": options.mode, "packageSource": options.package_source, "companionSource": options.companion_source}
+
+
 def probe(options, workspace):
-    report = {"schemaVersion": 3, "package": options.package, "status": "unverified",
-              "mode": options.mode, "packageSource": options.package_source, "companionSource": options.companion_source}
+    report = receipt(options)
+    glib_error = ()
+
+    def checkpoint(stage):
+        report["stage"] = stage
+
     try:
+        checkpoint("private-session")
         stage = workspace / "package"
-        stage.mkdir(mode=0o700)
+        require(stage.is_dir(), "private-package-stage-missing")
         confinement = exact_package_support()
         # This child gets a freshly created private Xvfb and session bus, never
         # a user DISPLAY. Avoid debugger, renderer/Flatpak or accessibility policy changes.
@@ -383,39 +457,73 @@ def probe(options, workspace):
         require((Path("/tmp/.X11-unix") / ("X"+display[1])).is_socket()
                 and re.match(r"^unix:path=", os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""))
                 and auth.is_relative_to(workspace) and auth.is_file(), "private-display-or-bus")
+        checkpoint("package-and-companion-checksum")
         try:
             report["artifactSha256"] = confinement.checked_archive(options.bundle)
         except (confinement.Unverified, OSError):
             raise Unverified("artifact-checksum") from None
         report["cliSha256"] = sha256(options.cli)
         require(report["cliSha256"] == options.cli_sha256, "wrong-source-built-companion")
-        command, env, owned_app, commits = launch_package(confinement, options.package, options.bundle, stage, options.cli, options.mode)
+        command, env, owned_app, commits = launch_package(confinement, options.package, options.bundle, stage, checkpoint)
         if commits:
             report["flatpakCommit"], report["runtimeCommit"] = commits
+        checkpoint("atspi-binding")
         try:
             import gi
             gi.require_version("Atspi", "2.0")
-            from gi.repository import Atspi
-            require(Atspi.init() == 0, "private-atspi-init")
-            Atspi.set_timeout(2000, 8000)
+            from gi.repository import Atspi, GLib
         except (ImportError, ValueError):
             raise Unverified("private-atspi-unavailable") from None
+        glib_error = GLib.Error
+        checkpoint("atspi-private-bus")
+        require(Atspi.init() == 0, "private-atspi-init")
+        Atspi.set_timeout(2000, 8000)
+        checkpoint("native-app-launch")
         with confinement.ordinary_process(command, env) as process:
-            window = NativeWindow(Atspi, confinement, process, owned_app)
-            report.update(operate(window, stage, options.mode))
+            window = NativeWindow(Atspi, confinement, process, owned_app, checkpoint)
+            report.update(operate(window, stage, options.mode, checkpoint))
+        checkpoint("complete")
         report.update(status="verified", inputMethod="private-native-x11-xtest",
                       displayProof="owned window and accessible visible result",
                       installedComponents=False, privilegeChanges=False)
     except Unverified as error:
-        report["reason"] = str(error)  # All custom messages above are static categories.
-    except Exception:
-        # Never publish raw accessibility labels, paths, kernel output or stderr.
-        report["reason"] = "owned-native-qualification-unavailable"
+        report["reason"] = str(error)  # This local class is raised only with fixed reason codes.
+    except Exception as error:
+        report["reason"] = exception_reason(error, glib_error)
     # Exclusive output: cannot replace another result or follow an output symlink.
     with options.output.open("x", encoding="ascii") as output:
         json.dump(report, output, indent=2)
         output.write("\n")
     return 0 if report["status"] == "verified" else 1
+
+
+def session_environment(options, workspace):
+    stage = workspace / "package"
+    stage.mkdir(mode=0o700)
+    fixture = set_up_fixture(stage, options.cli, options.mode)
+    private_dirs = {key: workspace / leaf for key, leaf in (
+        ("XDG_RUNTIME_DIR", "runtime"), ("XDG_CONFIG_HOME", "config"),
+        ("XDG_CACHE_HOME", "cache"), ("TMPDIR", "tmp")
+    )}
+    if options.package == "appimage":
+        private_dirs["XDG_DATA_HOME"] = workspace / "data"
+    for folder in private_dirs.values():
+        folder.mkdir(mode=0o700)
+    env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "RUSTY_QA_PRIVATE_DESKTOP": str(workspace),
+           **{key: str(value) for key, value in private_dirs.items()}, **fixture}
+    if options.package == "flatpak":
+        env["XDG_DATA_HOME"] = str(options.flatpak_data_home)
+    return env
+
+
+def private_flatpak_data(path):
+    info = path.lstat()
+    actual_user_data = (Path(os.environ.get("XDG_DATA_HOME") or
+                             str(Path(os.environ["HOME"]) / ".local/share"))).resolve()
+    require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700
+            and info.st_uid == os.geteuid() and path.resolve() != actual_user_data,
+            "flatpak-deployment-must-be-private")
+    return path.resolve(strict=True)
 
 
 def main():
@@ -428,6 +536,7 @@ def main():
     parser.add_argument("--package-source", required=True, help="exact package source commit")
     parser.add_argument("--mode", choices=("same-sha", "combined"), default="same-sha")
     parser.add_argument("--companion-source", help="required only for locally owner-approved combined qualification")
+    parser.add_argument("--flatpak-data-home", type=Path, help="private 0700 XDG deployment for the exact Flatpak")
     parser.add_argument("--private-workspace", type=Path, help=argparse.SUPPRESS)
     options = parser.parse_args()
     if (not sys.platform.startswith("linux") or os.geteuid() == 0
@@ -453,28 +562,20 @@ def main():
         return probe(options, workspace)
     if options.output.exists() or options.output.is_symlink():
         parser.error("a new evidence path is required")
+    if (options.package == "flatpak") != (options.flatpak_data_home is not None):
+        parser.error("Flatpak requires its explicit private deployment; AppImage does not use one")
+    if options.flatpak_data_home:
+        try:
+            options.flatpak_data_home = private_flatpak_data(options.flatpak_data_home)
+        except (OSError, Unverified):
+            parser.error("supply the private, owned 0700 Flatpak deployment, not the regular user data directory")
     with tempfile.TemporaryDirectory(prefix="rusty-installed-host-") as temp:
         workspace = Path(temp)
-        runtime = workspace / "runtime"
-        runtime.mkdir(mode=0o700)
-        private_dirs = {key: workspace / leaf for key, leaf in (
-            ("HOME", "observer-home"), ("XDG_CONFIG_HOME", "config"),
-            ("XDG_CACHE_HOME", "cache"), ("TMPDIR", "tmp")
-        )}
-        for folder in private_dirs.values():
-            folder.mkdir(mode=0o700)
-        env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": str(runtime),
-               "RUSTY_QA_PRIVATE_DESKTOP": str(workspace), **{key:str(value) for key, value in private_dirs.items()}}
-        if options.package == "flatpak":
-            # Read the preinstalled user's exact deployment; keep the run's
-            # HOME, config/cache, session bus and X cookie private.
-            env["XDG_DATA_HOME"] = os.environ.get("XDG_DATA_HOME") or str(Path(os.environ["HOME"]) / ".local/share")
-        else:
-            data = workspace / "data"
-            data.mkdir(mode=0o700)
-            env["XDG_DATA_HOME"] = str(data)
-        args = ["/usr/bin/dbus-run-session", "--", "/usr/bin/xvfb-run", "-a", "-s",
-                "-screen 0 1920x1080x24 -nolisten tcp", sys.executable, "-B", __file__,
+        env = session_environment(options, workspace)
+        # Start X first so the private D-Bus service activation environment
+        # also has the real private DISPLAY and XAUTHORITY for native helpers.
+        args = ["/usr/bin/xvfb-run", "-a", "-s", "-screen 0 1920x1080x24 -nolisten tcp",
+                "/usr/bin/dbus-run-session", "--", sys.executable, "-B", __file__,
                 options.package, str(options.bundle), str(options.cli), options.cli_sha256,
                 str(options.output), "--package-source", options.package_source, "--mode", options.mode]
         if not same:
@@ -493,7 +594,7 @@ def main():
             exit_code = 1
         if not options.output.is_file():
             with options.output.open("x", encoding="ascii") as output:
-                json.dump({"schemaVersion": 3, "package": options.package, "status": "unverified",
+                json.dump({**receipt(options), "stage": "private-supervisor",
                            "reason": "private-native-display-did-not-produce-receipt"}, output)
         return exit_code
 

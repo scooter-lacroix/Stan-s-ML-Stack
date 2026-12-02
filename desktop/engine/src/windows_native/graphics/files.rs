@@ -145,10 +145,9 @@ impl NewPfm {
         // Recheck just before publishing: a dialog's absent destination is
         // not a reservation. The Win32 move itself never replaces or copies.
         Self::validate(&self.0)?;
-        if !stage.rename(&source.0, &self.0) {
-            return Err("Could not save the new PFM without replacing an existing file. Nothing was overwritten.".into());
-        }
-        Ok(())
+        stage.rename(&source.0, &self.0).map_err(|failure| failure.message(
+            "Could not save the new PFM without replacing an existing file. Nothing was overwritten."
+        ))
     }
 }
 

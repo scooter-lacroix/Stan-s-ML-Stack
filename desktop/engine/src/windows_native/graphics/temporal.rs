@@ -118,12 +118,9 @@ impl NewResultFolder {
 
     fn publish(&self, scratch: &files::OutputStage, staged: CheckedFolder) -> Result<(), String> {
         self.check_destination()?;
-        if !scratch.rename(&staged.0, &self.0) {
-            return Err(
-                "Could not save the new temporal result folder. Nothing was replaced.".into(),
-            );
-        }
-        Ok(())
+        scratch.rename(&staged.0, &self.0).map_err(|failure| {
+            failure.message("Could not save the new temporal result folder. Nothing was replaced.")
+        })
     }
 }
 

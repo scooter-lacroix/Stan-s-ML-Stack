@@ -1,16 +1,20 @@
+import {observedCheck,noInventory,inventoryEvidence} from "./workbench.mjs";
 import {createOperations} from "./operations-view.mjs";
 import {createPreferences,scopeFor} from "./preferences.mjs";
 import {createTerminalReview} from "./terminal-review.mjs";
 import {createLibrary,libraryFacts,libraryMarkup} from "./library-view.mjs";
 import {createChecksView} from "./checks-view.mjs";
 import {parseCheckReport} from "./reports.mjs";
-import {banner, canLaunch, canRunChecks, catalogBar, catalogNotice, checkList, esc, finalStep, guide, guideSteps, guidePlatformList, guideTerminalNote, icon, indexCatalog, overview, overviewCatalogLabel, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, windowsTargetPicker} from "./presentation.mjs";
+import {banner, canLaunch, canRunChecks, catalogBar, catalogNotice, checkList, esc, finalStep, guide, guideSteps, guidePlatformList, guideTerminalNote, icon, indexCatalog, overview, overviewActivity, overviewCatalogLabel, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, windowsTargetPicker} from "./presentation.mjs";
 
 const view = document.getElementById("view");
 const workbenchScroll = document.querySelector(".workbench-scroll");
 const fixedChrome = window.matchMedia("(min-width: 791px)");
 const modal = document.getElementById("confirmation");
 const announcement = document.getElementById("announcement");
+const routeTitles = Object.freeze({
+  overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup",preferences:"Preferences"
+});
 const oldGuideKey = "rusty-stack.guide.v1";
 const sessionGuides = new Map();
 const windowsTargetKey = "rusty-stack.windows-target.v1";
@@ -80,6 +84,7 @@ const state = {
   category: "",
   guide: emptyGuide(),
   hostBusy:false,
+  workspaceInventory:null,workspaceActivity:null,
   probing: false,
   job: null,
   result: null,
@@ -88,6 +93,8 @@ const state = {
   terminalReceipt: null,
   notice: null
 };
+
+view.setAttribute("aria-label",routeTitles[state.view]);
 
 function routeFromLocation() {
   const requested = location.hash.slice(1);
@@ -140,6 +147,7 @@ const preferences=createPreferences({
 });
 const operations=createOperations({
   invoke,createReceipt:()=>new window.__TAURI__.core.Channel(),announce,defaultsFor:scope=>preferences.defaultsFor(scope),
+  onObservation:(label,outcome,mode,structured)=>rememberObservation(label,outcome,mode,structured),
   onActivityChange:()=>{state.hostBusy=operations.blocksHostActions();render();}
 });
 const terminalReview=createTerminalReview({state,view,modal,invoke,announce,render,canLaunch,scopeName,
@@ -205,10 +213,12 @@ function syncRefresh(button) {
   setDisabled(button,refreshDisabled(state));
 }
 
+let renderedInventory=null;
 function syncOverview() {
   if (renderedRoute !== "overview") {
     // Guide progress changes only while that route is open.
     view.innerHTML = overview(state,state.platform==="windows"?targetPicker():"");
+    renderedInventory=state.workspaceInventory;
     return;
   }
   const target=scopeName(state);
@@ -222,6 +232,22 @@ function syncOverview() {
   writeText(view.querySelector("#session-guide-position"),finished?"Guide complete":(step+1)+" of "+guideSteps.length+" steps");
   const welcome=view.querySelector(".orientation");
   if (welcome.hidden!==Boolean(finished||skipped||step)) welcome.hidden=Boolean(finished||skipped||step);
+  const inventory=state.workspaceInventory??noInventory(),activity=overviewActivity(state);
+  if (state.workspaceInventory!==renderedInventory) {
+    const panel=view.querySelector("#overview-inventory-items"),wasOpen=panel.querySelector("details")?.open;
+    renderedInventory=state.workspaceInventory;
+    panel.innerHTML=inventoryEvidence(renderedInventory);
+    if (wasOpen&&panel.querySelector("details")) panel.querySelector("details").open=true;
+  }
+  writeText(view.querySelector("#overview-inventory-reading"),inventory.label);
+  writeText(view.querySelector("#overview-inventory-description"),inventory.detail);
+  writeText(view.querySelector("#overview-activity-label"),activity.label);
+  writeText(view.querySelector("#overview-activity-detail"),activity.detail);
+  setDisabled(view.querySelector('[data-check="verify"]'),!canRunChecks(state));
+  const cancel=view.querySelector("#overview-cancel-check");
+  if (cancel.hidden===Boolean(state.job)) cancel.hidden=!state.job;
+  setDisabled(cancel,Boolean(state.job?.cancelPending||state.job?.cancelRequested));
+
   const badge = document.getElementById("overview-runtime-state");
   const tone = runtimeBadgeClass(state);
   if (badge.className !== tone) badge.className = tone;
@@ -291,8 +317,7 @@ function render() {
       if (state.view==="checks") checksView.update(state,windowsView);
       else windowsView.mount(state.view);
     } else {
-      const titles={overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup"};
-      view.innerHTML='<header class="page-head"><h1 id="page-title">'+titles[state.view]+'</h1></header>'
+      view.innerHTML='<header class="page-head"><h1 id="page-title">'+routeTitles[state.view]+'</h1></header>'
         +'<section class="surface summary"><h2>Native setup unavailable</h2><p class="quiet">'
         +'The native Windows workspace could not load. Existing WSL 2 remains a separate target.</p>'+targetPicker()+'</section>';
     }
@@ -336,12 +361,15 @@ window.addEventListener("hashchange", () => {
   const from = state.view;
   terminalReview.leaveRoute();
   state.view = next;
+  view.setAttribute("aria-label",routeTitles[next]);
   const desktop = fixedChrome.matches;
   // Reset the old content before replacing it, not during the new layout.
   if (desktop) workbenchScroll.scrollTop = 0;
+  // Focus the already-mounted landmark before replacing its contents.
+  view.focus({preventScroll:true});
   render();
   if (!desktop) window.scrollTo(0,0);
-  view.focus({preventScroll:true});
+  if (document.activeElement!==view && !modal.open) view.focus({preventScroll:true});
   checksView.routeArrived(from,next,document.activeElement===view);
 });
 
@@ -530,6 +558,12 @@ function filterCatalog(feedback=false) {
   renderSelection();
 }
 
+function rememberObservation(label,outcome,mode,structured) {
+  const record=observedCheck(label,outcome,mode,structured);
+  state.workspaceActivity=record.activity;
+  if (record.inventory) state.workspaceInventory=record.inventory;
+}
+
 async function runCheck(kind) {
   if (!Object.hasOwn(checkList,kind) || !canRunChecks(state)) return;
   const job = {kind,route:state.view,focus:focusIdentity(),cancelPending:false,cancelRequested:false,cancelError:""};
@@ -548,6 +582,7 @@ async function runCheck(kind) {
   }
   state.job = null;
   state.result = {kind,...result,report:result.outputTruncated ? null : parseCheckReport(kind,result.output)};
+  rememberObservation(checkList[kind].short,result,kind==="verify"?"core":null,state.result.report);
   render();
   if (state.view === job.route && document.activeElement === view) refocus(job.focus);
   announce(checkList[kind].short + (result.cancelled ? " cancelled." : state.result.report || result.ok ? " finished." : " failed."));
@@ -590,6 +625,7 @@ function selectWindowsTarget(next,control) {
   state.result=null;
   // Terminal outcomes belong to the host that produced them, not the new target.
   state.notice=null;
+  state.workspaceInventory=null;state.workspaceActivity=null;
   state.runtime={available:null,detail:"The selected runtime has not been checked."};
   state.capabilities={terminal:false,cargo:false};
   renderedRoute=null;
@@ -628,6 +664,16 @@ function handleAction(action) {
   }
 }
 
+function selectGuideStep(value) {
+  const step=Number(value);
+  if (state.view!=="guide" || nativeSelected() || !/^[0-9]+$/.test(value) || step>finalStep) return;
+  state.guide.step=step;
+  state.guide.skipped=false;
+  saveGuide();
+  render();
+  document.getElementById("guide-step-title").focus();
+}
+
 document.addEventListener("click", event => {
   const control = event.target.closest("button,.skip-link");
   if (!control || control.disabled) return;
@@ -648,13 +694,7 @@ document.addEventListener("click", event => {
     const ids=terminal==="update"?state.catalog.map(item=>item.id).filter(id=>state.selected.has(id)):[];
     if (terminal!=="update" || (ids.length && !catalogMount?.conflicted)) void terminalReview.open(terminal,ids,control);
   }
-  if (state.view === "guide" && step !== undefined && Number(step) >= 0 && Number(step) <= finalStep) {
-    state.guide.step = Number(step);
-    state.guide.skipped = false;
-    saveGuide();
-    render();
-    document.getElementById("guide-step-title").focus();
-  }
+  if (event.isTrusted && step !== undefined) selectGuideStep(step);
   if (event.isTrusted && dialog === "close") terminalReview.close();
   if (event.isTrusted && dialog === "launch") void terminalReview.launch();
 });
@@ -669,6 +709,7 @@ view.addEventListener("input", event => {
 });
 view.addEventListener("change", event => {
   const target = event.target;
+  if (target.id === "host-guide-step") { if (event.isTrusted) selectGuideStep(target.value); return; }
   if (target.id === "windows-execution-target") { selectWindowsTarget(target.value,target); return; }
   if (target.id === "catalog-category") {
     if (nativeSelected()) { windowsView?.category(target.value); return; }

@@ -242,7 +242,7 @@ const outputLimit = 128*1024;
  * discovery and must consult blocksHostActions() before starting another host
  * or native operation. Unmounting a route never cancels an admitted check.
  */
-export function createOperations({invoke,createReceipt,announce=()=>{},onActivityChange=()=>{},defaultsFor=()=>null}) {
+export function createOperations({invoke,createReceipt,announce=()=>{},onActivityChange=()=>{},onObservation=()=>{},defaultsFor=()=>null}) {
   let context=emptyContext, preferred=defaultsForChoices(), choices=defaultsForChoices(), entries=new Map();
   let mount=null, job=null, result=null, review=null, launch=null, receiptNote=null, pendingCancellation=null;
   const busy=()=>Boolean(job||review||launch||pendingCancellation);
@@ -425,6 +425,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
     if (job!==active) return;
     job=null;
     result={request,...outcome};
+    onObservation(labelFor(request),outcome,request.kind==="verify"?request.mode:null,outcome.structured);
     activityChanged();
     announce(labelFor(request)+": "+titleForResult(result).toLowerCase()+".");
   }

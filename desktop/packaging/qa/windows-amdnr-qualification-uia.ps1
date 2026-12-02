@@ -16,13 +16,22 @@ public static class RustyAmdNrQaNative {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
+    [StructLayout(LayoutKind.Sequential)] struct Rect { public int left, top, right, bottom; }
+    [StructLayout(LayoutKind.Sequential)] struct ComboInfo {
+        public uint size; public Rect item, button; public uint buttonState;
+        public IntPtr combo, edit, list;
+    }
     [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent, IntPtr child);
+    [DllImport("user32.dll")] static extern bool GetComboBoxInfo(IntPtr combo, ref ComboInfo info);
     [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr dialog, int id);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint message, UIntPtr wParam, StringBuilder text,
+        uint flags, uint timeoutMs, out UIntPtr result);
     [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint n, Input[] i, int size);
 
     public static bool Owned(IntPtr hwnd, uint pid) {
@@ -49,15 +58,57 @@ public static class RustyAmdNrQaNative {
         GetWindowText(hwnd,name,name.Capacity); GetClassName(hwnd,klass,klass.Capacity);
         return name.ToString()==title && klass.ToString()=="#32770" ? hwnd : IntPtr.Zero;
     }
-    public static bool IsFilenameDialogItem(IntPtr dialog, IntPtr child, uint pid, bool combo) {
+    static bool InDialogThread(IntPtr dialog, IntPtr child, uint pid) {
         if (!Owned(dialog,pid) || !Owned(child,pid) || !IsChild(dialog,child)) return false;
-        // WinSDK dlgs.h: cmb13 (0x047c) and edt1 (0x0480). IDs are
-        // meaningful here only when resolved from this actual dialog.
-        if (GetDlgItem(dialog,combo ? 0x047c : 0x0480)!=child) return false;
-        var klass=new StringBuilder(32);
-        GetClassName(child,klass,klass.Capacity);
-        var name=klass.ToString();
+        uint dialogPid, childPid;
+        var thread=GetWindowThreadProcessId(dialog,out dialogPid);
+        return thread!=0 && thread==GetWindowThreadProcessId(child,out childPid) &&
+            dialogPid==pid && childPid==pid;
+    }
+    static string ClassOf(IntPtr hwnd) {
+        var name=new StringBuilder(32);
+        GetClassName(hwnd,name,name.Capacity);
+        return name.ToString();
+    }
+    public static bool IsFilenameDialogItem(IntPtr dialog, IntPtr child, uint pid, bool combo) {
+        if (child==IntPtr.Zero || !InDialogThread(dialog,child,pid)) return false;
+        // Legacy WinSDK dlgs.h roles. GetDlgItem requires the actual parent
+        // of the control; a modern Common Item Dialog can nest containers.
+        var parent=GetAncestor(child,1); // GA_PARENT, not the owner of a popup
+        if (parent!=dialog && !InDialogThread(dialog,parent,pid)) return false;
+        if (GetDlgItem(parent,combo ? 0x047c : 0x0480)!=child) return false;
+        if (parent!=dialog) {
+            // Child IDs are local to their parent, not global to the dialog.
+            // Require the SDK pairing with stc3 in a nested container too.
+            var label=GetDlgItem(parent,0x0442);
+            if (!InDialogThread(dialog,label,pid) || ClassOf(label)!="Static") return false;
+            var labelText=new StringBuilder(32);
+            uint WmGetText=0x000d, responseFlags=0x23; // BLOCK | ABORTIFHUNG | ERRORONEXIT
+            UIntPtr chars;
+            // GetWindowText only reads captions across processes. Query
+            // this exact owned static label with a bounded WM_GETTEXT.
+            if (SendMessageTimeout(label,WmGetText,(UIntPtr)labelText.Capacity,labelText,responseFlags,100,out chars)==IntPtr.Zero ||
+                chars.ToUInt64()==0 || chars.ToUInt64()>=(ulong)(labelText.Capacity-1)) return false;
+            var known=labelText.ToString().Replace("&","");
+            if (known!="File name" && known!="File name:") return false;
+        }
+        var name=ClassOf(child);
         return combo ? name=="ComboBox" || name=="ComboBoxEx32" : name=="Edit";
+    }
+    public static bool IsFilenameComboEdit(IntPtr dialog, IntPtr edit, uint pid) {
+        if (edit==IntPtr.Zero || !InDialogThread(dialog,edit,pid) || ClassOf(edit)!="Edit") return false;
+        // The edit inside cmb13 often has a generic ID. Accept it only when
+        // GetComboBoxInfo identifies it as the actual item of that named role.
+        var combo=GetAncestor(edit,1);
+        if (!InDialogThread(dialog,combo,pid)) return false;
+        var parent=GetAncestor(combo,1);
+        if (!IsFilenameDialogItem(dialog,combo,pid,true) &&
+            !(IsFilenameDialogItem(dialog,parent,pid,true) && ClassOf(parent)=="ComboBoxEx32")) {
+            return false;
+        }
+        if (ClassOf(combo)!="ComboBox" && ClassOf(combo)!="ComboBoxEx32") return false;
+        var info=new ComboInfo {size=(uint)Marshal.SizeOf(typeof(ComboInfo))};
+        return GetComboBoxInfo(combo,ref info) && info.edit==edit;
     }
     static Input KeyEvent(ushort vk, ushort scan, uint flags) {
         return new Input {type=1,value=new Parts {key=new Key {vk=vk,scan=scan,flags=flags}}};
@@ -240,12 +291,13 @@ function Resolve-QualificationFilenameRole {
     # Never promote a generic Edit by ID 1001 or position. A canonical
     # relationship must identify exactly one editable, visible control.
     $proved=@($Candidates | Where-Object {
-        $_.Writable -and ($_.FilenameCombo -or $_.FilenameLabel -or $_.ClassicEdit)
+        $_.Writable -and ($_.FilenameName -or $_.FilenameCombo -or $_.FilenameLabel -or $_.ClassicEdit)
     })
     if ($proved.Count -eq 0) { return @{status='not-proved';candidate=$null} }
     if ($proved.Count -ne 1) { return @{status='ambiguous';candidate=$null} }
     $selected=$proved[0]
-    $basis=if ($selected.FilenameCombo) {'filename-combo-edit'}
+    $basis=if ($selected.FilenameName) {'named-filename-edit'}
+        elseif ($selected.FilenameCombo) {'filename-combo-edit'}
         elseif ($selected.FilenameLabel) {'labeled-filename-edit'} else {'classic-filename-edit'}
     return @{status=$basis;candidate=$selected}
 }
@@ -261,14 +313,33 @@ function Test-QualificationWithinDialog {
     return $false
 }
 
+function Test-QualificationFilenameName([string] $Name) {
+    return $Name -cin @('File name:','File name')
+}
+
 function Test-QualificationKnownFilenameLabel {
     param([System.Windows.Automation.AutomationElement] $Node,
         [System.Windows.Automation.AutomationElement] $Dialog,
         [System.Windows.Automation.TreeWalker] $Walker)
     $label=$Node.Current.LabeledBy
-    return $null -ne $label -and $label.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text -and
-        $label.Current.Name -cin @('File name:','File name') -and
+    return $null -ne $label -and $label.Current.ProcessId -eq $app.Id -and
+        $label.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text -and
+        (Test-QualificationFilenameName $label.Current.Name) -and
         (Test-QualificationWithinDialog $label $Dialog $Walker)
+}
+
+function New-QualificationFilenameOutline([int] $Count) {
+    # Do not retain labels, generic IDs, class names, handles, coordinates,
+    # keyboard text or paths. All counters describe fixed role predicates.
+    return [ordered]@{
+        state='not-proved'; controlCount=[Math]::Min($Count,64)
+        ownedTree=0; enabledOnScreen=0; keyboardFocusable=0; qualified=0
+        qualifiedNativeHandle=0; genericId1001=0; writableUnrelated=0
+        exactFilenameName=0; exactFilenameLabel=0; filenameCombo=0; classicFilenameEdit=0
+        knownRoleMissingValue=0; knownRoleReadonly=0
+        writableFilenameNames=0; writableFilenameCombos=0; writableLabeledEdits=0; writableClassicEdits=0
+        typed=$false; closed=$false
+    }
 }
 
 function Find-QualificationFilenameEditor {
@@ -277,52 +348,69 @@ function Find-QualificationFilenameEditor {
     $filter=[System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Edit)
     $edits=$Dialog.FindAll([System.Windows.Automation.TreeScope]::Descendants,$filter)
-    $outline=[ordered]@{
-        state='not-proved'; controlCount=[Math]::Min($edits.Count,64); genericId1001=0
-        writableFilenameCombos=0; writableLabeledEdits=0; writableClassicEdits=0
-        typed=$false; closed=$false
-    }
+    $outline=New-QualificationFilenameOutline $edits.Count
     $script:receipt.filePicker=$outline
     if ($edits.Count -gt 64) { throw 'native-filename-scope-unbounded' }
     $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
     $candidates=@(
         foreach ($edit in $edits) {
             $current=$edit.Current
+            if ($current.ProcessId -ne $app.Id -or -not (Test-QualificationWithinDialog $edit $Dialog $walker)) { continue }
+            $outline.ownedTree++
+            if ($current.AutomationId -ceq '1001') { $outline.genericId1001++ }
+            if ($current.IsEnabled -and -not $current.IsOffscreen) { $outline.enabledOnScreen++ }
+            if ($current.IsKeyboardFocusable) { $outline.keyboardFocusable++ }
             if (-not $current.IsEnabled -or $current.IsOffscreen -or
                 -not $current.IsKeyboardFocusable -or $current.IsPassword) { continue }
-            if ($current.AutomationId -ceq '1001') { $outline.genericId1001++ }
-            if (-not (Test-QualificationWithinDialog $edit $Dialog $walker)) { continue }
+            $outline.qualified++
+            $native=[IntPtr]$current.NativeWindowHandle
+            if ($native -ne [IntPtr]::Zero) { $outline.qualifiedNativeHandle++ }
+
+            # Native UIA Edit names can carry the label directly; subcontrols
+            # of compound controls are not required to provide LabeledBy.
+            $filenameName=Test-QualificationFilenameName $current.Name
             $filenameLabel=Test-QualificationKnownFilenameLabel $edit $Dialog $walker
-            $classicEdit=[RustyAmdNrQaNative]::IsFilenameDialogItem(
-                $DialogHwnd,[IntPtr]$current.NativeWindowHandle,$app.Id,$false)
-            $filenameCombo=$false
-            $parent=$walker.GetParent($edit)
-            for ($depth=0;$depth -lt 12 -and $null -ne $parent -and -not $parent.Equals($Dialog);$depth++) {
-                if ($parent.Current.ControlType -eq [System.Windows.Automation.ControlType]::ComboBox) {
-                    # Use only the nearest enclosing ComboBox. Other
-                    # editable combos include address/search machinery.
+            $classicEdit=[RustyAmdNrQaNative]::IsFilenameDialogItem($DialogHwnd,$native,$app.Id,$false)
+            $filenameCombo=[RustyAmdNrQaNative]::IsFilenameComboEdit($DialogHwnd,$native,$app.Id)
+            if (-not $filenameCombo) {
+                $parent=$walker.GetParent($edit)
+                for ($depth=0;$depth -lt 12 -and $null -ne $parent -and -not $parent.Equals($Dialog);$depth++) {
                     $box=$parent.Current
-                    if (-not $box.IsOffscreen -and $box.IsEnabled) {
-                        $filenameCombo=$box.Name -cin @('File name:','File name') -or
-                            (Test-QualificationKnownFilenameLabel $parent $Dialog $walker) -or
-                            [RustyAmdNrQaNative]::IsFilenameDialogItem(
-                                $DialogHwnd,[IntPtr]$box.NativeWindowHandle,$app.Id,$true)
+                    if ($box.ControlType -eq [System.Windows.Automation.ControlType]::ComboBox) {
+                        # Only the nearest combo can qualify. This excludes a
+                        # generic edit in another nested address/search combo.
+                        if ($box.ProcessId -eq $app.Id -and -not $box.IsOffscreen -and $box.IsEnabled) {
+                            $filenameCombo=(Test-QualificationFilenameName $box.Name) -or
+                                (Test-QualificationKnownFilenameLabel $parent $Dialog $walker) -or
+                                [RustyAmdNrQaNative]::IsFilenameDialogItem(
+                                    $DialogHwnd,[IntPtr]$box.NativeWindowHandle,$app.Id,$true)
+                        }
+                        break
                     }
-                    break
+                    $parent=$walker.GetParent($parent)
                 }
-                $parent=$walker.GetParent($parent)
             }
-            if (-not ($filenameCombo -or $filenameLabel -or $classicEdit)) { continue }
+            if ($filenameName) { $outline.exactFilenameName++ }
+            if ($filenameLabel) { $outline.exactFilenameLabel++ }
+            if ($filenameCombo) { $outline.filenameCombo++ }
+            if ($classicEdit) { $outline.classicFilenameEdit++ }
             $value=$null
-            $writable=$edit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$value) -and
-                -not $value.Current.IsReadOnly
+            $hasValue=$edit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$value)
+            $writable=$hasValue -and -not $value.Current.IsReadOnly
+            if (-not ($filenameName -or $filenameLabel -or $filenameCombo -or $classicEdit)) {
+                if ($writable) { $outline.writableUnrelated++ }
+                continue
+            }
+            if (-not $hasValue) { $outline.knownRoleMissingValue++ }
+            elseif (-not $writable) { $outline.knownRoleReadonly++ }
             if ($writable) {
+                if ($filenameName) { $outline.writableFilenameNames++ }
                 if ($filenameCombo) { $outline.writableFilenameCombos++ }
                 if ($filenameLabel) { $outline.writableLabeledEdits++ }
                 if ($classicEdit) { $outline.writableClassicEdits++ }
             }
-            @{Editor=$edit; ValuePattern=$value; Writable=$writable; FilenameCombo=$filenameCombo
-                FilenameLabel=$filenameLabel; ClassicEdit=$classicEdit}
+            @{Editor=$edit; ValuePattern=$value; Writable=$writable; FilenameName=$filenameName
+                FilenameCombo=$filenameCombo; FilenameLabel=$filenameLabel; ClassicEdit=$classicEdit}
         }
     )
     $resolution=Resolve-QualificationFilenameRole $candidates
@@ -372,9 +460,10 @@ function Set-QualificationFilename {
     }
     $editor=$resolved.Editor
     Focus-QualificationControl $editor $dialog
-    if (-not $editor.Current.HasKeyboardFocus) { throw 'uia-focus-not-witnessed' }
+    if ([RustyAmdNrQaNative]::Dialog($window,$app.Id,$Title) -ne $dialog) { throw 'native-file-dialog-not-owned' }
+    if (-not $editor.Current.HasKeyboardFocus -or $resolved.ValuePattern.Current.IsReadOnly) { throw 'uia-focus-not-witnessed' }
     [RustyAmdNrQaNative]::SelectAll($dialog,$app.Id)
-    if (-not $editor.Current.HasKeyboardFocus) { throw 'uia-focus-not-witnessed' }
+    if (-not $editor.Current.HasKeyboardFocus -or $resolved.ValuePattern.Current.IsReadOnly) { throw 'uia-focus-not-witnessed' }
     [RustyAmdNrQaNative]::Type($dialog,$app.Id,$Path)
     $null=Wait-QualificationState {
         param($ownedEditor,$ownedValue,$expectedPath,$ownedHandle)

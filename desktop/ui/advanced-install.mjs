@@ -1,55 +1,60 @@
-// Read-only handoff for settings that older companions own inside their
-// interactive install flow. This never claims to read the user's CLI config.
+// Only trusted, static guide strings are interpolated here.
+const disclose = (label,body) => '<details class="advanced-install-step"><summary>'+label
+  +'</summary><div class="advanced-install-step-body">'+body+'</div></details>';
+const chooseComponents = 'Use <kbd>Space</kbd> to select <strong>ONNX Runtime</strong> or <strong>vLLM</strong>. '
+  +'Press <kbd>Enter</kbd> to open <strong>Configuration</strong>.';
+const configure = 'Use the arrow keys to reach a setting and <kbd>Enter</kbd> to cycle its choices. '
+  +'Press <kbd>n</kbd> to review and continue. Press <kbd>s</kbd> only if you want to save terminal settings for future runs.';
+
+// The companion owns these controls in the terminal. This is not a view of the
+// user's saved CLI settings, and opening any step has no side effects.
 const terminalGuide = `<section class="advanced-install-guide" aria-labelledby="advanced-install-guide">
-  <h3 id="advanced-install-guide">Where to make these choices in the terminal</h3>
-  <ol>
-    <li>Review your installation in Desktop, then open the terminal. The CLI can create the selected Python environment before its installer appears.</li>
-    <li>In the terminal, continue to component selection. Use <kbd>Space</kbd> to select <strong>ONNX Runtime</strong> or <strong>vLLM</strong> if needed. Press <kbd>Enter</kbd> to open <strong>Configuration</strong>.</li>
-    <li>Move to a setting with the arrow keys. Press <kbd>Enter</kbd> to cycle choices. Press <kbd>n</kbd> to review and continue; press <kbd>s</kbd> only if you want to save terminal settings for future runs.</li>
-    <li>Review the components and their dependencies before starting. Environments, packages and host tools are managed by the CLI, not by this guide.</li>
-  </ol>
-  <dl class="advanced-install-topics">
-    <div>
+  <h3 id="advanced-install-guide">In the terminal</h3>
+  <p>Choose the components you want, then check the destination and dependencies before you install.</p>
+  ${disclose("1. Open the installer and choose components",
+    "<p>Review the plan in Desktop, then open the terminal. The CLI can create the selected Python environment before the installer appears.</p>"
+    +"<p>"+chooseComponents+"</p>")}
+  ${disclose("2. Set ONNX or vLLM options",
+    `<p>${configure}</p>
+    <dl class="advanced-install-reference">
       <dt>ONNX install method</dt>
-      <dd><strong>MIGraphX wheel</strong> is the normal PyPI package. <strong>Legacy ROCm wheel</strong> may not match the installed ROCm. <strong>Source build</strong> compiles against the installed ROCm tools and takes longer and needs build prerequisites.</dd>
-    </div>
-    <div>
-      <dt>ONNX version</dt>
-      <dd>The current installer pins the MIGraphX wheel to <strong>1.27.1</strong> by default, with <strong>1.25.0</strong> as its legacy override. The override does not choose a version for the legacy ROCm wheel or source build.</dd>
-    </div>
-    <div>
+      <dd><strong>MIGraphX wheel</strong> is the normal PyPI package. The <strong>Legacy ROCm wheel</strong> may not match the installed ROCm. A <strong>source build</strong> compiles against your installed ROCm tools, takes longer and needs build prerequisites.</dd>
+      <dt>MIGraphX wheel version</dt>
+      <dd>The companion pins <strong>1.27.1</strong> by default; <strong>1.25.0</strong> is the legacy override. This pin does not change the ROCm wheel or source build.</dd>
       <dt>vLLM source release</dt>
-      <dd><strong>vLLM version lag</strong> skips the newest 0–5 candidates (default: 1). <strong>vLLM min release age</strong> adds 7, 14, 30, 60 or 90 days (default: off). The source build aims for the newest release satisfying both. If no release qualifies or the lookup fails, the installer can use its pinned fallback instead.</dd>
-    </div>
-    <div>
-      <dt>Install method and Python</dt>
-      <dd>The terminal’s <strong>Install Method</strong> on the final review is separate from the environment chosen in Desktop. Leave it on <strong>auto</strong> unless you need the terminal’s <strong>global</strong> or <strong>venv</strong> package-handling option. When creating a managed environment the CLI tries <strong>uv</strong> if available, then falls back to Python’s <strong>venv</strong>. Desktop doesn’t switch Python tools.</dd>
-    </div>
-  </dl>
+      <dd><strong>Version lag</strong> skips the newest 0–5 candidates (default: 1). <strong>Minimum release age</strong> sets a floor of 7, 14, 30, 60 or 90 days (default: off). The CLI aims for the newest release that satisfies both. If none qualifies or the lookup fails, it can use its pinned fallback.</dd>
+    </dl>`)}
+  ${disclose("3. Check the destination and review changes",
+    `<p>Review the components and their dependencies before starting. The CLI manages environments, packages and host tools.</p>
+    <p>The final review’s <strong>Install Method</strong> is separate from the environment chosen in Desktop. Leave it on <strong>auto</strong> unless you need the CLI’s <strong>global</strong> or <strong>venv</strong> package handling.</p>
+    <p>To create a managed environment, the CLI tries <strong>uv</strong> if available, then Python’s <strong>venv</strong>. Desktop doesn’t switch Python tools.</p>`)}
 </section>`;
 
-const fields = [
+const onnxFields = [
   {
     key:"onnxMethod", flag:"--onnx-method", label:"ONNX installation method",
-    help:"Affects ONNX Runtime only if you select that component in the terminal.",
+    help:"Choose a package or build against your installed ROCm tools.",
     values:[["migraphx","MIGraphX wheel (PyPI)"],["prebuilt","Legacy ROCm wheel (PyPI)"],["source","Build ONNX from source"]]
   },
   {
     key:"onnxVersion", flag:"--onnx-version", label:"MIGraphX wheel version",
-    help:"Choose MIGraphX explicitly to set a pin. Legacy 1.25.0 is for deliberate compatibility testing, not the recommended default.",
+    help:"Available with the MIGraphX wheel. Use legacy 1.25.0 only to test compatibility.",
     values:[["default","Companion’s default pin"],["1.27.1","Pin 1.27.1"],["1.25.0","Pin 1.25.0 (legacy)"]]
-  },
+  }
+];
+const vllmFields = [
   {
     key:"vllmVersionLag", flag:"--vllm-version-lag", label:"vLLM version lag",
-    help:"Skip this many newest release candidates. Applies only when building selected vLLM from source.",
+    help:"Skip this many of the newest release candidates.",
     numeric:true, values:[[0,"0 · Skip none"],...[1,2,3,4,5].map(value=>[value,String(value)])]
   },
   {
     key:"vllmMinAgeDays", flag:"--vllm-min-age-days", label:"vLLM minimum release age",
-    help:"Combine with version lag. The CLI may use its fallback if no eligible release is found.",
+    help:"Works with version lag. If none qualify, the CLI may use its pinned fallback.",
     numeric:true, values:[[0,"Off · No age minimum"],...[7,14,30,60,90].map(value=>[value,value+" days"])]
   }
 ];
+const fields = [...onnxFields,...vllmFields];
 const hasValue = (field,value) => field.values.some(([candidate])=>candidate===value);
 const inputId = key => "advanced-install-"+key;
 const markupFor = ({key,label,help,values}) => `<div class="host-op-control">
@@ -61,9 +66,24 @@ const markupFor = ({key,label,help,values}) => `<div class="host-op-control">
   <p id="${inputId(key)}-hint">${help}</p>
 </div>`;
 
+function pair(name,label,description,options) {
+  const hint=inputId(name)+"-group-hint";
+  return `<fieldset class="advanced-install-pair" aria-describedby="${hint}">
+    <legend>${label}</legend>
+    <p id="${hint}">${description}</p>
+    <div class="advanced-install-pair-fields">${options.map(markupFor).join("")}</div>
+  </fieldset>`;
+}
+
 function content() {
-  return `<p>Optional choices for this installation only. Desktop checks the installed CLI when you review the plan. You’ll still choose the components in the terminal. Blank overrides keep the installer’s settings.</p>
-    <div class="advanced-install-fields" role="group" aria-label="One-run inference options">${fields.map(markupFor).join("")}</div>
+  return `<div class="advanced-install-intro">
+      <p><strong>These choices apply to this install only.</strong> You still choose components in the terminal.</p>
+      <p>Desktop checks your CLI when you review. Choose “Keep installer setting” to leave an option unchanged.</p>
+    </div>
+    <div class="advanced-install-fields">
+      ${pair("onnx","ONNX Runtime","Only used if you select ONNX Runtime in the terminal.",onnxFields)}
+      ${pair("vllm","vLLM source releases","Only used when building vLLM from source.",vllmFields)}
+    </div>
     <div class="host-op-buttons"><button type="button" class="button ghost" data-advanced-install-reset>Clear advanced choices</button></div>
     ${terminalGuide}`;
 }
@@ -147,10 +167,14 @@ export function verifyInstallCommand(request,{disposition,commands}) {
 }
 
 export function manualInstallHelp(request) {
-  return '<h3>Manual install with this CLI</h3>'
+  return '<div class="advanced-install-recovery"><h3>Manual install with this CLI</h3>'
     +'<p>Desktop could not verify that the installed CLI supports this reviewed install plan. It will not open a terminal for this plan.</p>'
     +(request.options?'<p>Your advanced choices remain in Desktop. The manual command does not pass them.</p>':'')
-    +'<ol class="review-effects"><li>To enable handoff, install or update the Rusty Stack CLI in the selected environment. See Guided setup for <code>cargo install rusty-stack --locked</code>, then review this installation again.</li>'
-    +'<li>To continue manually, open the terminal for the selected environment and run the command shown above. Check the destination in the installer before proceeding. If you cannot confirm it, cancel and update the CLI first.</li>'
-    +'<li>Use <kbd>Space</kbd> to choose components and <kbd>Enter</kbd> to open <strong>Configuration</strong>. Set ONNX or vLLM options there. Press <kbd>n</kbd> to review and continue, or <kbd>s</kbd> only if you want to save the settings.</li></ol>';
+    +'<p>To continue, run the command above yourself after checking the destination, or update the CLI and review again in Desktop.</p>'
+    +disclose("Run the command yourself",
+      "<p>Open the terminal for the selected environment and run the command shown above. Check the destination in the installer before proceeding. If you cannot confirm it, cancel and update the CLI first.</p>"
+      +"<p>"+chooseComponents+" Set your ONNX or vLLM options there. "+configure+"</p>")
+    +disclose("Update the CLI to retry in Desktop",
+      "<p>Install or update the Rusty Stack CLI for the selected host or WSL distribution. See Guided setup for <code>cargo install rusty-stack --locked</code>, then review this installation again.</p>")
+    +'</div>';
 }

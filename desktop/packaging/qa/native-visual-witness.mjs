@@ -1,6 +1,6 @@
 // Supplemental product screenshots only; never an input to the frame gate.
 import assert from "node:assert/strict";
-import {writeFile} from "node:fs/promises";
+import {readFile,writeFile} from "node:fs/promises";
 import path from "node:path";
 
 export async function captureOrdinaryVisuals({out,bundle,head,open,close,resize,navigate,
@@ -11,7 +11,7 @@ export async function captureOrdinaryVisuals({out,bundle,head,open,close,resize,
   const artifactSha256=await hashBundle(bundle);
   assert.match(artifactSha256,/^[a-f0-9]{64}$/);
   const report={schemaVersion:1,status:"unverified",artifactName,artifactSha256,sourceCommit:head||null,
-    scope:"Ordinary extracted AppImage; packaged UI with disposable home, no installation, terminal, GPU or network action. Separate from timing acceptance.",
+    scope:"Ordinary extracted AppImage; packaged UI with disposable home, no installation, terminal handoff, GPU compute or network action. Includes a read-only core CLI verification after all timing workloads.",
     images:[]};
   let stage="open-owned-native-package";
   let owner;
@@ -68,11 +68,17 @@ export async function captureOrdinaryVisuals({out,bundle,head,open,close,resize,
       await resize(owner.win,width,height);
       stage=size+"-first-run-guide";
       await navigate("guide","Guided setup");
-      const step=".guide-steps [data-step='0'][aria-current='step']";
-      assert.ok(await execution(`return !!document.querySelector(${quote(step)}) &&
-        document.getElementById("guide-step-title")?.textContent.trim()==="Choose where your tools run" &&
-        document.querySelector(".guide-card")?.textContent.includes("A terminal is a window") &&
-        !!document.querySelector(".guide-card [data-action='skip']");`),"Expected the actual skippable first-run guide.");
+      const step=size==="compact" ? "#host-guide-step" : ".guide-steps [data-step='0'][aria-current='step']";
+      assert.ok(await execution(`const step=document.querySelector(${quote(step)}), intro=document.querySelector(".guide-card > p.quiet");
+        const heading=document.getElementById("guide-step-title");
+        const next=document.querySelector(".guide-card .actions [data-step='1']");
+        const visible=node=>{const r=node?.getBoundingClientRect();return r?.height>0&&r.top>=0&&r.bottom<=innerHeight;};
+        const exactLesson=heading?.textContent.trim()==="Choose where your tools run" &&
+          intro?.textContent.includes("First, open the one that will run your ML tools.") &&
+          !!document.querySelector(".guide-card [data-action='skip']");
+        return exactLesson && visible(heading) && visible(intro) && visible(next) && !!step &&
+          (${size==="wide"} || (step.value==="0" && step.selectedOptions[0].textContent.trim()===heading.textContent.trim()));`),
+        "Expected the actual first lesson, full selected step and Continue above the fold.");
       await tabTo(step);
       await capture("ordinary-"+stage,step);
 
@@ -93,7 +99,9 @@ export async function captureOrdinaryVisuals({out,bundle,head,open,close,resize,
         "Expected a fresh advanced disclosure, not a persisted install draft.");
       await click(summary);
       await until(()=>execution(`return document.querySelector(".advanced-install")?.open &&
-        document.getElementById("advanced-install-guide")?.textContent.trim()==="Where to make these choices in the terminal";`),
+        document.getElementById("advanced-install-guide")?.textContent.trim()==="In the terminal" &&
+        Array.from(document.querySelectorAll("fieldset.advanced-install-pair > legend"),node=>node.textContent.trim()).join("|")==="ONNX Runtime|vLLM source releases" &&
+        document.querySelectorAll(".advanced-install-step:not([open])").length===3;`),
         "actual expanded inference form and terminal explanation");
       await choose("advanced-install-onnxMethod","ONNX installation method","migraphx","MIGraphX wheel (PyPI)");
       await choose("advanced-install-onnxVersion","MIGraphX wheel version","1.27.1","Pin 1.27.1");
@@ -106,6 +114,24 @@ export async function captureOrdinaryVisuals({out,bundle,head,open,close,resize,
       await tabTo("#advanced-install-onnxMethod",true);
       await capture("ordinary-"+stage,"#advanced-install-onnxMethod");
     }
+    stage="ordinary-workspace-core-inventory";
+    await navigate("overview","Control room");
+    await until(()=>execution(`return document.querySelector("#overview-runtime-state")?.textContent==="CLI detected" && document.querySelector('[data-check="verify"]')?.disabled===false;`),"ready core verification");
+    const verify='.signal-console [data-check="verify"]';
+    await click(verify);
+    await until(()=>execution('return !!document.querySelector("#overview-inventory-items meter");'),"actual parsed core inventory");
+    const counts=await execution(`const meter=document.querySelector("#overview-inventory-items meter");
+      return {checked:meter.max,detected:meter.value,recorded:document.querySelectorAll("#overview-inventory-items li").length};`);
+    assert.ok(Number.isInteger(counts.detected)&&counts.detected>=0&&counts.detected<=counts.checked);
+    assert.equal(counts.checked,6);assert.equal(counts.checked,counts.recorded);
+    assert.equal((await readFile(process.env.RUSTY_QA_HOST_RECEIPT+".inventory","utf8")).trim(),
+      "Exact verify --full --json argv, host HOME, clean injected paths, preserved ROCm env");
+    const details="#overview-inventory-items summary";
+    await click(details);
+    await until(()=>execution('return !!document.querySelector("#overview-inventory-items details[open]");'),"open real inventory evidence");
+    await tabTo(details,true);
+    await capture("ordinary-wide-observed-inventory",details);
+    report.inventory={command:"verify --full --json",...counts};
     report.status="verified";
   } finally {
     if (report.status!=="verified") report.incompleteStage=stage;

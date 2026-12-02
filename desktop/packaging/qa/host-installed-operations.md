@@ -30,12 +30,18 @@ exact artifact and checksum sidecar, and the hash of its locked CLI:
   --package-source PACKAGE_COMMIT
 ```
 
-For `flatpak`, pass the .flatpak artifact and preinstall it and its
-matching GNOME runtime in the disposable runner. The verifier opens the
-installed application and checks the deployed commit against the
-artifact. It preflights private host HOME/CARGO_HOME through the
-ordinary bridge. If the bridge cannot supply both, the result stays
-unverified. No sandbox permissions or user HOME are substituted.
+For `flatpak`, use an explicitly private, ordinary user deployment.
+Create a fresh 0700 directory for `XDG_DATA_HOME` and install the .flatpak
+artifact and its matching GNOME runtime there, with private HOME/config/cache.
+Pass the same data directory with `--flatpak-data-home /path/to/private/data`.
+This is not the account's usual Flatpak installation. The verifier opens
+the installed application and verifies its deployed commit against the
+artifact. The same-bus ordinary bridge confirms its host command sees
+exactly the fixture HOME and CARGO_HOME before the actual app launches.
+There is no Flatpak sandbox override or fallback to the usual user
+HOME. Per-run app `--env` values are not host broker values; the private
+D-Bus session is started with the intended host environment, under the
+private display.
 
 The driver uses dedicated Xvfb (no TCP), private D-Bus and a fresh Xauth
 cookie. It identifies the exact packaged process, native window and
@@ -76,6 +82,10 @@ is responsible for establishing source-to-binary identity first:
   --package-source PACKAGE_COMMIT --mode combined --companion-source COMBINED_COMMIT
 ```
 
+The reviewed combined companion has an enhanced inventory of 24 items
+with FreeToken, rather than the standalone desktop CLI's 23. Both
+preserve the core (6) and build (9) inventories and the benchmark check.
+
 The positive lane selects MIGraphX wheel 1.27.1, explicit vLLM lag 0
 and minimum release age 30 days in each reviewed plan. It checks the
 exact displayed argv with `--reviewed-target` after the named
@@ -83,12 +93,16 @@ destination and before the optional flags. Cancel stays nonmutating.
 After a fresh review and approval it observes both genuine marker
 queries at the native prelaunch gate and again inside a real terminal.
 The actual exact reviewed CLI then reaches the isolated named Python
-bootstrap. An intentionally failing bootstrap proves the destination
-and stops without creating the environment, installing any component,
+bootstrap. The reviewed CLI clears inherited Python overrides; only
+a fixture `python3` is on PATH. It records precisely
+`-m venv --without-pip EXACT_PRIVATE_DESTINATION` and intentionally fails, proving the destination
+without creating the environment, installing any component,
 or writing installer settings. This does not prove that component
 settings after bootstrap were applied.
 
 Receipts distinguish same-source manual-only verification from combined
 positive terminal qualification, and record separate package/source
-identities. Both actual packages must produce their own `verified`
+identities. Unverified results also name a finite stage and error
+category; they never expose subprocess output, D-Bus arguments, window
+content, private paths or exception messages. Both actual packages must produce their own `verified`
 receipt. Shell/unit tests do not establish installed-package behavior.

@@ -1,5 +1,5 @@
 import {esc} from "./text.mjs";
-import {chapter,controlRoom} from "./workbench.mjs";
+import {chapter,controlRoom,noActivity} from "./workbench.mjs";
 export {esc};
 export const routes = ["overview", "components", "checks", "guide", "preferences"];
 
@@ -88,11 +88,19 @@ const launch = (state, action, label, kind = "primary", blocked = false) => butt
 
 export const overviewCatalogLabel = state => state.catalog.length ? state.catalog.length+" catalog entries" : "Awaiting catalog";
 export const runtimeBadgeClass = state => "status-tone "+(state.runtime.available===true?"ok":state.runtime.available===false?"gold":"neutral");
+export function overviewActivity(state) {
+  if (state.job) return {label:checkList[state.job.kind].short+" in progress",detail:state.job.cancelRequested?"Cancellation requested. Waiting for the host result.":"The host is checking this target. You can stop the check."};
+  if (state.hostBusy) return {label:"Host operation in progress",detail:"Open System checks to follow the active operation."};
+  return state.workspaceActivity??noActivity();
+}
 export function overview(state, targetMarkup="") {
   const guideLabel=state.guide.finished?"Reopen the guide":state.guide.skipped||state.guide.step?"Resume guided setup":"Open guided setup";
   return controlRoom({target:scopeName(state),runtime:runtimeTitle(state),detail:state.runtime.detail,tone:runtimeBadgeClass(state),
     source:"Bundled manifest",count:overviewCatalogLabel(state),guideLabel,guideStep:state.guide.step+1,guideTotal:guideSteps.length,
-    guideTitle:guideSteps[state.guide.step],guideFinished:state.guide.finished,showWelcome:!state.guide.finished&&!state.guide.skipped&&!state.guide.step,activeMarkup:go("Browse components","components","primary","arrow"),secondMarkup:refresh(state),targetMarkup});
+    guideTitle:guideSteps[state.guide.step],guideFinished:state.guide.finished,showWelcome:!state.guide.finished&&!state.guide.skipped&&!state.guide.step,inventory:state.workspaceInventory??undefined,activity:overviewActivity(state),
+    primaryMarkup:button("Check installed components","check","verify","primary","shield",!canRunChecks(state))
+      +'<button type="button" class="button ghost" data-action="cancel" id="overview-cancel-check"'+(state.job?'':' hidden')+(state.job?.cancelPending||state.job?.cancelRequested?' disabled':'')+'>Cancel check</button>',
+    browseMarkup:go("Browse components","components","ghost","arrow"),refreshMarkup:refresh(state),targetMarkup});
 }
 
 function categoryInfo(value) {
@@ -275,9 +283,12 @@ function guideBody(state, step) {
 export function guide(state) {
   const step = state.guide.step;
   return chapter("04","Field guide","Guided setup","Start from scratch, or jump to the step you need. Your place in the guide stays on this device.")
-    + '<div class="guide-intro-actions"><span>Walkthrough · four steps</span>'+button('Pause guide','action','skip','ghost')+'</div><div class="guide-layout"><ol class="surface guide-steps" aria-label="Guide steps">'
+    + '<div class="guide-intro-actions" data-host-guide><span>Walkthrough · four steps</span>'
+    + '<div class="guide-step-select"><label for="host-guide-step">Guide step '+(step+1)+' of '+guideSteps.length+'</label>'
+    + '<select id="host-guide-step">'+guideSteps.map((label,index)=>'<option value="'+index+'"'+(step===index?' selected':'')+'>'+esc(label)+'</option>').join("")+'</select></div>'
+    + button('Pause guide','action','skip','ghost')+'</div><div class="guide-layout"><ol class="surface guide-steps" aria-label="Guide steps">'
     + guideSteps.map((label,index) => '<li><button class="step-link" type="button" data-step="' + index + '"' + (index === step ? ' aria-current="step"' : '') + '><span class="step-no">0' + (index + 1) + '</span><span>' + label + '</span></button></li>').join("")
-    + '</ol><section class="surface guide-card" aria-labelledby="guide-step-title">'
+    + '</ol><section class="surface guide-card" aria-labelledby="guide-step-title"'+(step===0?' data-guide-first':'')+'>'
     + '<p class="step-label">STEP 0' + (step + 1) + ' / 0' + guideSteps.length + '</p><h2 id="guide-step-title" tabindex="-1">' + guideSteps[step] + '</h2>'
     + guideBody(state,step) + '<div class="actions">'
     + (step ? button("Back","step",String(step - 1),"ghost","back") : "")
