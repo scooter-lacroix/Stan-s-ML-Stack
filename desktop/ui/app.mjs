@@ -53,8 +53,7 @@ function routeFromLocation() {
   return routes.includes(requested) ? requested : "overview";
 }
 
-function focusIdentity() {
-  const node = document.activeElement;
+function focusIdentity(node = document.activeElement) {
   if (!view.contains(node) || node === view) return null;
   const key = Object.keys(node.dataset).find(k => ["action","check","step","terminal","component"].includes(k));
   if (key) return {selector:"[data-" + key + '="' + CSS.escape(node.dataset[key]) + '"]'};
@@ -230,7 +229,7 @@ function confirmTerminal(action, origin) {
   if (!Object.hasOwn(terminalActions,action) || !canLaunch(state,action) || modal.open || state.launching) return;
   const components = action === "update" ? state.catalog.map(item => item.id).filter(id => state.selected.has(id)) : [];
   if (action === "update" && !components.length) return;
-  state.handoff = {action, components, origin, focus:focusIdentity()};
+  state.handoff = {action, components, origin, route:state.view, focus:focusIdentity(origin)};
   const details = terminalActions[action];
   const command = [details.command,...components].join(" ");
   modal.innerHTML = '<h2 id="dialog-title">' + details.title + '</h2><p id="dialog-body">Rusty Stack will request a terminal in ' + esc(scopeName(state).toLowerCase()) + '. Review the command and follow the steps there. Opening a terminal does not verify that the work finished.</p>'
@@ -266,7 +265,9 @@ async function launchTerminal() {
         state.notice = {title:"Terminal launcher reported a problem",detail:outcome.detail,error:true};
         announce("Terminal launcher reported a problem.");
       }
+      const restoreFocus = state.view === handoff.route && document.activeElement === view;
       render();
+      if (restoreFocus) refocus(handoff.focus);
     };
     receipt.onmessage = settle;
     state.terminalReceipt = receipt;
@@ -295,7 +296,10 @@ modal.addEventListener("cancel", event => {
 modal.addEventListener("close", () => {
   const handoff = state.handoff;
   state.handoff = null;
-  if (handoff?.origin.isConnected) handoff.origin.focus({preventScroll:true});
+  const active = document.activeElement;
+  // The queued close event must not undo focus the user moved after closing.
+  if (handoff?.route !== state.view || (active !== document.body && active !== view && !modal.contains(active))) return;
+  if (handoff.origin.isConnected && !handoff.origin.disabled) handoff.origin.focus({preventScroll:true});
   else if (handoff?.focus) refocus(handoff.focus);
   else view.focus({preventScroll:true});
 });

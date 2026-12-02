@@ -49,11 +49,13 @@ esac
 verb=$1; shift
 case $verb in
     probe)
-        cli=no; cargo=no; term=no
-        find_tool rusty-stack >/dev/null && cli=yes
-        find_tool cargo >/dev/null && cargo=yes
-        if [ "$1" = windows ] || terminal >/dev/null; then term=yes; fi
-        printf 'RUSTY_DESKTOP/1 %s %s %s\n' "$cli" "$cargo" "$term"
+        # POSIX shell functions share variables. Keep protocol flags
+        # separate from terminal() and find_tool() internals.
+        cli_ready=no; cargo_ready=no; terminal_ready=no
+        find_tool rusty-stack >/dev/null && cli_ready=yes
+        find_tool cargo >/dev/null && cargo_ready=yes
+        if [ "$1" = windows ] || terminal >/dev/null; then terminal_ready=yes; fi
+        printf 'RUSTY_DESKTOP/1 %s %s %s\n' "$cli_ready" "$cargo_ready" "$terminal_ready"
         ;;
     scan|verify|benchmarks)
         cli=$(find_tool rusty-stack) || { echo "The Rusty Stack CLI was not found. Open Guided setup, then retry." >&2; exit 127; }

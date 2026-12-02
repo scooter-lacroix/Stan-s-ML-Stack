@@ -21,6 +21,33 @@ env:
   RUSTUP_TOOLCHAIN: '1.100.1'
 
 jobs:
+  quality:
+    name: Desktop Rust and browser accessibility checks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: Check workspace formatting and lint and test the desktop engine
+        working-directory: desktop
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
+          cargo fmt --all -- --check
+          cargo test --locked -p rusty-stack-desktop-engine
+          cargo clippy --locked -p rusty-stack-desktop-engine --all-targets -- -D warnings
+      - name: Exercise Chromium UI interactions and axe accessibility
+        run: |
+          qa="$RUNNER_TEMP/rusty-desktop-browser-tools"
+          npm install --prefix "$qa" --ignore-scripts --no-audit --no-fund --no-package-lock \
+            playwright@1.57.0 axe-core@4.10.3
+          node "$qa/node_modules/playwright/cli.js" install --with-deps --only-shell chromium
+          env PLAYWRIGHT_MODULE="$qa/node_modules/playwright" AXE_CORE="$qa/node_modules/axe-core/axe.min.js" \
+            node desktop/tests/ui/smoke.mjs
+
   appimage:
     name: Linux x86_64 AppImage build and launch
     runs-on: ubuntu-22.04
@@ -91,13 +118,15 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           cargo install tauri-driver --locked --version 2.2.0
           dpkg-query -W webkit2gtk-driver
-      - name: Verify actual WebKit layout, navigation, keyboard and idle metrics
+      - name: Build the real CLI for benign package-to-host verification
+        run: env -u GITHUB_INSTALLER_TOKEN cargo build --locked --manifest-path rusty-stack/Cargo.toml --bin rusty-stack
+      - name: Verify actual WebKit layout, keyboard, host CLI and idle metrics
         id: native-ui
         run: |
           package=rusty-stack-desktop-linux-x86_64.AppImage
           (cd dist && sha256sum -c "$package.sha256")
           chmod +x "dist/$package"
-          bash desktop/packaging/native-ui.sh "dist/$package" native-ui-evidence
+          bash desktop/packaging/native-ui.sh "dist/$package" native-ui-evidence rusty-stack/target/debug/rusty-stack
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && steps.native-ui.conclusion != 'skipped'
         with:

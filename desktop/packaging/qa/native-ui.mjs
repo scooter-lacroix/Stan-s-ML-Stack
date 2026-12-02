@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import {performance} from "node:perf_hooks";
 import {setTimeout as sleep} from "node:timers/promises";
-import {findAppPid,idleSample,sampleProcessTree} from "./process-tree.mjs";
+import {findAppPid,sampleProcessTree} from "./process-tree.mjs";
+import {measureIdle,summarizeIdle} from "./render-idle.mjs";
 
 const [appRun,out] = process.argv.slice(2);
 assert.ok(appRun && out,"Usage: native-ui.mjs ABSOLUTE_APPRUN ABSOLUTE_OUTPUT_DIRECTORY");
@@ -66,6 +67,58 @@ async function screenshot(name) {
 }
 
 const xdo = (...args) => execFileSync("xdotool",args,{timeout:5000,encoding:"utf8"}).trim();
+async function openPackagedSession() {
+  const connected = await api("POST","/session",{
+    capabilities:{alwaysMatch:{"tauri:options":{application:appRun}},firstMatch:[{}]}
+  },45000);
+  assert.ok(connected.sessionId,"WebKitWebDriver returned no session");
+  id = connected.sessionId;
+  await until(async () => await readTitle() === "Your ML workstation.","the real packaged overview");
+  await until(async () => {
+    const probe = await execution("return {label:document.getElementById('connection-label')?.textContent, detail:document.querySelector('.summary .quiet')?.textContent};");
+    if (["CLI not detected","Desktop connection unavailable"].includes(probe.label)) {
+      throw Error(probe.detail || "The real CLI was not detected in the packaged host profile.");
+    }
+    return probe.label === "CLI detected";
+  },"native CLI scope detection");
+  const pid = await until(() => findAppPid(path.dirname(appRun)),"the AppImage's own process");
+  const windows = xdo("search","--all","--onlyvisible","--pid",String(pid),"--name","^Rusty Stack$").split("\n");
+  assert.equal(windows.length,1,"Expected one native Rusty Stack window");
+  const win = windows[0];
+  xdo("windowfocus","--sync",win);
+  return {pid,win};
+}
+
+async function closePackagedSession() {
+  if (!id) return;
+  await api("DELETE","/session/" + id,undefined,5000);
+  id = undefined;
+  await until(() => !findAppPid(path.dirname(appRun)),"the previous AppImage process to close");
+}
+
+async function resize(win,width,height) {
+  // Resizing a centered window without moving it can leave part offscreen.
+  // Use matching wholly visible geometry for the app and empty controls.
+  xdo("windowmove",win,"16","16");
+  xdo("windowsize",win,String(width),String(height));
+  return until(async () => {
+    const d = await dimensions();
+    return Math.abs(d.width-width) <= 8 && Math.abs(d.height-height) <= 48 ? d : null;
+  },"native viewport " + width + "×" + height);
+}
+
+async function blankAndSimpleControl() {
+  const session = await openPackagedSession();
+  await resize(session.win,1600,960);
+  await api("POST","/session/" + id + "/url",{url:"about:blank"});
+  assert.equal(await execution("return location.href;"),"about:blank","Blank comparison must really navigate out of the app DOM");
+  const blank = await measureIdle(session.pid,execution);
+  await execution("document.body.style.background='#0e0d10'; document.body.style.color='#f7f0f2'; const h=document.createElement('h1'); h.textContent='Simple WebKit baseline'; document.body.append(h);");
+  const simple = await measureIdle(session.pid,execution);
+  await closePackagedSession();
+  return {blank,simple};
+}
+
 async function nativeFrameSample(pid) {
   await execution("const f=window.__rustyQaFrames={intervals:[],previous:null}; function next(now){if(f.previous!==null)f.intervals.push(now-f.previous);f.previous=now;if(f.intervals.length<180)requestAnimationFrame(next);} requestAnimationFrame(next);");
   const samples = [sampleProcessTree(pid)];
@@ -104,28 +157,25 @@ try {
     try { return await api("GET","/status",undefined,700); }
     catch { return null; }
   },"the loopback WebDriver");
-  const connected = await api("POST","/session",{
-    capabilities:{alwaysMatch:{"tauri:options":{application:appRun}},firstMatch:[{}]}
-  },45000);
-  assert.ok(connected.sessionId,"WebKitWebDriver returned no session");
-  id = connected.sessionId;
-  await until(async () => await readTitle() === "Your ML workstation.","the real packaged overview");
-  await until(async () => {
-    const label = await execution("return document.getElementById('connection-label')?.textContent ?? '';");
-    return /CLI detected|CLI not detected/.test(label);
-  },"native CLI scope detection");
-  const pid = await until(() => findAppPid(path.dirname(appRun)),"the AppImage's own process");
-  const windows = xdo("search","--all","--onlyvisible","--pid",String(pid),"--name","^Rusty Stack$").split("\n");
-  assert.equal(windows.length,1,"Expected one native Rusty Stack window");
-  const win = windows[0];
-  xdo("windowfocus","--sync",win);
+  const {pid,win} = await openPackagedSession();
+  await resize(win,1600,960);
+  const beforeSnapshots = await measureIdle(pid,execution);
+  // Invoke a benign real CLI operation through the packaged UI. The external
+  // launcher audit runs before the CLI and never changes its stdout.
+  await navigate("checks","Check your workstation.");
+  await click('[data-check="benchmarks"]');
+  const cliOutput = await until(async () => {
+    const result = await execution("return {status:document.querySelector('#operation .badge')?.textContent, output:document.querySelector('#operation pre.output')?.textContent, diagnostics:document.querySelector('#operation pre[aria-label=\"CLI diagnostics\"]')?.textContent};");
+    if (result.status === "Check failed") throw Error(result.diagnostics || result.output || "The real CLI check failed.");
+    return result.status === "Command finished" && result.output?.includes("Available benchmarks:") && result.output.includes("gpu-capability") ? result.output : null;
+  },"genuine Rusty Stack bench --list output");
+  const hostAudit = await readFile(process.env.RUSTY_QA_HOST_RECEIPT,"utf8");
+  assert.match(hostAudit,/Exact bench --list argv, host HOME, clean injected paths, preserved ROCm env/);
+  await writeFile(path.join(out,"host-benchmark-list.txt"),cliOutput);
+  await navigate("overview","Your ML workstation.");
   const viewports = [];
   for (const [name,width,height] of [["min",600,480],["medium",1000,700],["wide",1600,960]]) {
-    xdo("windowsize",win,String(width),String(height));
-    const viewport = await until(async () => {
-      const d = await dimensions();
-      return Math.abs(d.width-width) <= 8 && Math.abs(d.height-height) <= 48 ? d : null;
-    },"native " + name + " viewport (" + width + "×" + height + ")");
+    const viewport = await resize(win,width,height);
     assert.ok(viewport.contents <= viewport.width,"Overview overflows on native " + name);
     viewports.push({name,requested:{width,height},actual:viewport});
     await screenshot(name + "-overview");
@@ -154,18 +204,42 @@ try {
     await navigate("overview","Your ML workstation.");
   }
 
-  await sleep(300); // settle the final navigation before measuring idle
-  const idle = await idleSample(pid,5000);
+  const idle = await measureIdle(pid,execution);
   const interaction = await nativeFrameSample(pid);
+  const visualComparisons = {};
+  // A/B control: restore the old always-on live blur in this disposable test
+  // only. Never override the packaged UI during the primary measurements.
+  await execution("const style=document.querySelector('.topbar').style; style.setProperty('background','#141115e8','important'); style.setProperty('backdrop-filter','blur(7px)','important'); style.setProperty('-webkit-backdrop-filter','blur(7px)','important');");
+  const liveBackdrop = await measureIdle(pid,execution);
+  assert.match(liveBackdrop.contentsAfter.topbar.filter,/blur\(7px\)/,
+    "The old-blur comparison must actually activate WebKit's live effect");
+  const liveBackdropInteraction = await nativeFrameSample(pid);
+  await execution("const style=document.querySelector('.topbar').style; style.removeProperty('background'); style.removeProperty('backdrop-filter'); style.removeProperty('-webkit-backdrop-filter');");
+  visualComparisons.liveBackdrop = liveBackdrop;
+  await execution("for(const el of document.querySelectorAll('.topbar,.rail'))el.style.setProperty('position','static','important');");
+  visualComparisons.withoutSticky = await measureIdle(pid,execution);
+  const webkitUserAgent = await execution("return navigator.userAgent;");
+  await closePackagedSession();
+  const controls = await blankAndSimpleControl();
   const evidence = {
     mode:"Extracted release AppImage, real WebKitGTK under a software Xvfb display",
     limitations:"WebKit rAF timestamps measure browser scheduling, not physical compositor presentation. RSS includes shared mappings; PSS can be unavailable. No hardware GPU, display refresh, or low-end host claim.",
     host:{os:os.release(),arch:os.arch(),cpu:os.cpus()[0]?.model,logicalCpus:os.availableParallelism(),
-      webkitUserAgent:await execution("return navigator.userAgent;"), display:process.env.DISPLAY},
-    viewports,idle,interaction
+      webkitUserAgent, display:process.env.DISPLAY},
+    viewports,idle,interaction,beforeSnapshots,visualComparisons,liveBackdropInteraction,controls,hostOperation:{arguments:["bench","--list"],audit:hostAudit.trim()}
   };
   await writeFile(path.join(out,"native-linux-ui.json"),JSON.stringify(evidence,null,2) + "\n");
-  console.log("Verified real native AppImage, 9 screenshots, responsive layout, catalog search, keyboard focus and guide navigation.");
+  console.log("Native UI metrics (software virtual display): " + JSON.stringify({
+    viewports, idleComparisons:{beforeSnapshots:summarizeIdle(beforeSnapshots),afterSnapshots:summarizeIdle(idle),
+      blank:summarizeIdle(controls.blank),simple:summarizeIdle(controls.simple),
+      ...Object.fromEntries(Object.entries(visualComparisons).map(([name,m]) => [name,summarizeIdle(m)]))},
+    frameMs:interaction.percentilesMs, above20Ms:interaction.countAbove20ms, above34Ms:interaction.countAbove34ms,
+    liveBackdropFrameMs:liveBackdropInteraction.percentilesMs,
+    liveBackdropAbove20Ms:liveBackdropInteraction.countAbove20ms,liveBackdropAbove34Ms:liveBackdropInteraction.countAbove34ms,
+    idleMs:idle.elapsedMs, idleCpuPercentOfOneCore:idle.cpuPercentOfOneCore, idleRssKiB:idle.after.totalRssKiB,
+    idlePssKiB:idle.after.totalPssKiB, maxObservedRssKiB:interaction.maxObservedRssKiB, maxObservedPssKiB:interaction.maxObservedPssKiB
+  }));
+  console.log("Verified real native AppImage, 9 screenshots, responsive layout, catalog search, keyboard focus, guide navigation and genuine bench --list through the host.");
 } finally {
   if (id) await api("DELETE","/session/" + id,undefined,5000).catch(error => console.error(error.message));
   driver.kill("SIGTERM");

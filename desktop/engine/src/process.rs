@@ -128,7 +128,9 @@ pub(crate) async fn run(
             #[cfg(unix)]
             if let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
                 // SAFETY: pid is a live child; its process group was set to that PID.
-                unsafe { libc::kill(-pid, libc::SIGKILL); }
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
             }
             let _ = child.start_kill();
             let _ = child.wait().await;

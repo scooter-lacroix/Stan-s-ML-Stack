@@ -62,7 +62,11 @@ export async function idleSample(root, milliseconds) {
   const initial = new Map(before.entries.map(p => [p.key,p.ticks]));
   const sameTree = before.entries.length === after.entries.length && after.entries.every(p => initial.has(p.key));
   const usedTicks = sameTree ? after.entries.reduce((sum,p) => sum + p.ticks - initial.get(p.key),0) : null;
+  const percent = ticks => ticks / hz * 100000 / elapsedMs;
   return {elapsedMs, before, after, clockTicksPerSecond:hz,
-    cpuPercentOfOneCore:usedTicks === null ? null : usedTicks / hz * 100000 / elapsedMs,
+    cpuPercentOfOneCore:usedTicks === null ? null : percent(usedTicks),
+    processCpuPercentOfOneCore:after.entries.map(p => ({process:p.command,
+      cpuPercentOfOneCore:initial.has(p.key) ? percent(p.ticks - initial.get(p.key)) : null,
+      rssKiB:p.rssKiB,pssKiB:p.pssKiB})),
     note:sameTree ? "Same process identities for the complete sample." : "Process tree changed; CPU could not be measured over this interval."};
 }

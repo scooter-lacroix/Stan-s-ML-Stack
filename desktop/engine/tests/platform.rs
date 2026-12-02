@@ -28,20 +28,22 @@ fn shell(home: &Path, script: &str, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-fn terminal_wrapper(home: &Path, name: &str) -> String {
-    let launcher = home.join(name);
-    executable(&launcher, "printf '%s\\0' \"$@\"");
-    // Replace the terminal's one fixed path, disable earlier system defaults,
-    // and leave later candidates alone. Tests do not need an installed desktop.
-    let paths: Vec<&str> = HOST
-        .lines()
+fn terminal_paths() -> impl Iterator<Item = &'static str> {
+    HOST.lines()
         .find_map(|line| line.trim().strip_prefix("for term in "))
         .unwrap()
         .split_once(';')
         .unwrap()
         .0
         .split_whitespace()
-        .collect();
+}
+
+fn terminal_wrapper(home: &Path, name: &str) -> String {
+    let launcher = home.join(name);
+    executable(&launcher, "printf '%s\\0' \"$@\"");
+    // Replace the terminal's one fixed path, disable earlier system defaults,
+    // and leave later candidates alone. Tests do not need an installed desktop.
+    let paths: Vec<&str> = terminal_paths().collect();
     let path = *paths
         .iter()
         .find(|p| p.ends_with(&format!("/{name}")))
@@ -120,4 +122,36 @@ fn all_jobs_see_the_host_home_not_the_gui_working_directory() {
     let missing = shell(&home.path().join("missing"), HOST, args);
     assert_eq!(missing.status.code(), Some(126));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("host home directory"));
+}
+
+#[test]
+fn probe_emits_exact_boolean_flags_even_when_no_terminal_exists() {
+    let home = tempfile::tempdir().unwrap();
+    let script = terminal_paths().fold(
+        "PATH=/nonexistent; export PATH\n".to_owned() + HOST,
+        |script, p| script.replace(p, "/nonexistent/rusty-desktop-terminal"),
+    );
+    let missing = shell(home.path(), &script, &["probe", "linux"]);
+    assert!(missing.status.success());
+    assert_eq!(
+        std::str::from_utf8(&missing.stdout).unwrap(),
+        "RUSTY_DESKTOP/1 no no no\n"
+    );
+    assert!(missing.stderr.is_empty());
+
+    // Detect files without executing them. The bogus stdout would break the
+    // private protocol if probing ran either installed tool.
+    for tool in ["cargo", "rusty-stack"] {
+        executable(
+            &home.path().join(".cargo/bin").join(tool),
+            "echo should-not-run",
+        );
+    }
+    let provisioned = shell(home.path(), &script, &["probe", "linux"]);
+    assert!(provisioned.status.success());
+    assert_eq!(
+        std::str::from_utf8(&provisioned.stdout).unwrap(),
+        "RUSTY_DESKTOP/1 yes yes no\n"
+    );
+    assert!(provisioned.stderr.is_empty());
 }

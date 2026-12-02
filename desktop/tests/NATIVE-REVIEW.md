@@ -1,0 +1,23 @@
+# Native QA and evidence
+
+An artifact is not a release. The job that creates each package installs or expands it on its target OS, opens the installed WebView, and waits for the renderer to round-trip the manifest count through native IPC. A missing CLI does not prevent browsing. Linux AppImage UI QA is an additional job, not a substitute for an actual installed launch on Windows and Flatpak.
+
+## Findings that changed the implementation
+
+| Failure or risk | Correction and regression |
+| --- | --- |
+| A cancellation could arrive before the subprocess group existed, or the CLI could leave descendants holding output pipes. | Establish the group before the EOF lease reader; clean surviving group members after an ordinary exit; deterministic delayed-setsid and orphan-child tests. |
+| Accepting a cancel request could discard a real result that was already complete. | Report definitive typed cancellation from Rust; tests cover cancellation and a result winning the race. Distinguish diagnostic truncation from report truncation. |
+| A terminal launcher surviving 400 ms was treated as a confirmed handoff. | Report only a launch request; send bounded late error receipts, require a real PTY before running mutating commands, and retain the result in the visible terminal. Restore keyboard focus without stealing it after navigation. |
+| AppImage could pass bundled GTK/loader paths or a sandbox cwd to the host. | Strip only AppDir-owned additions at host dispatch, preserve user ROCm paths, enter the host home, and test the actual packaged bridge. Distinguish WSL 1 from the actual default WSL 2 distribution, not any installed distribution. |
+| A failed terminal search overwrote a probe flag with the last path examined. | Keep the protocol flag separate from candidate iteration; exact no-tools/no-terminal and installed-tools/no-terminal regressions. |
+| Software-rendered WebKit missed frames and used CPU even with no application timers. | Compare the actual installed app with a matched clean WebView on the same runner, record per-process CPU/PSS and frame distributions. Replace the always-on sticky backdrop filter with prepainted glass; restore the old treatment only in an independent comparison. Never disable acceleration, cap data, or change the workload to manufacture a pass. |
+
+## Interpreting the measurements
+
+- [First native AppImage UI run](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/46846031797) at `6c71716`: nine actual WebKit screenshots at 600, 1000, and 1600 CSS pixels, keyboard and catalog checks passed. The Xvfb software renderer **missed** the 60-Hz interaction goal: 16/49/64 ms p50/p95/p99; maximum 68 ms, 33 of 180 above 20 ms. At the 1600×960 overview, 5.04 seconds idle averaged 125.9% of one CPU; process-tree PSS ended at 538,242 KiB. The WebKit web process accounted for 626 ticks, the Rust/GTK parent for 9, and the network process for zero. Peak sampled process-tree PSS was 553,050 KiB. Browser-only Chromium measurements did not predict this result.
+- See the **Packaged AppImage native UI and performance QA** job for each candidate's fresh matched controls, normal app workload, preserved legacy-blur variant, full frame distribution, per-process PSS/RSS and timing limitations. Uploads intentionally retain logs/screenshots even on a failed QA job so failure is diagnosable. The workflow does not infer physical 60-Hz presentation or hardware GPU usage from software WebKit rAF.
+- In a disposable Linux x86_64 VM (AMD EPYC 9V74; 9 logical CPUs visible), the release engine's bounded native microbenchmark reported 38 µs for a cold 22-item manifest, 0.94 ns p95 for cached access vs. 0.47 ns instrumentation baseline, and 149 ns p95 / 1.70 µs p99 for validating three IDs. These are **batch mean** measurements across 2,000 batches of 64 operations, not a claim about every call. The instrumented real CLI in the same tree returned its 750-byte benchmark listing in 30 ms.
+- Separately, against the genuine same-tip `rusty-stack` binary using an empty temporary HOME, all three host actions ran: scan read-only returned complete `scan_only` JSON / no applied operations (115 ms, exit 0); verification returned a real missing-components report (165 ms, exit 1 as expected on the empty system); benchmark list returned the expected names (8 ms, exit 0). No ML package, model or GPU driver was installed. WSL distro selection unit tests are not a live WSL/GPU integration test.
+
+Run `cargo run --locked --release --manifest-path desktop/Cargo.toml --example workbench_probe -- --cli` with the companion on your host for a fresh backend baseline. See [UI QA](ui/README.md) and [packaging](../packaging/README.md) to reproduce the renderer and installation checks.

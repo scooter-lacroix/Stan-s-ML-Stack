@@ -30,7 +30,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         started.elapsed()
     );
     let ids = ["rocm", "pytorch", "llama-cpp"].map(String::from);
-    sample("Empty instrumentation loop", || { black_box(()); });
+    sample("Empty instrumentation loop", || {
+        black_box(());
+    });
     sample("Cached manifest access", || {
         black_box(catalog().unwrap());
     });

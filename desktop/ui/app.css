@@ -42,7 +42,9 @@ svg.icon{display:block; flex:none; width:1.125em; height:1.125em}
 .foot-version{font-size:.73rem; color:var(--muted)}
 .workbench{min-width:0}
 .topbar{height:3.85rem; padding:0 clamp(.9rem,3vw,3rem); display:flex; align-items:center; justify-content:space-between; gap:.6rem; background:#111015; border-bottom:1px solid #29242d; position:sticky; top:0; z-index:2}
-@supports (backdrop-filter:blur(7px)){.topbar{background:#141115e8; backdrop-filter:blur(7px)}}
+/* Prepaint the frosted sheen. A live backdrop on a sticky, always-visible
+   surface needlessly makes WebKit resample everything beneath the bar. */
+.topbar{background:linear-gradient(112deg,#1b171df7,#141116f8 52%,#17121bf7); box-shadow:inset 0 1px #ffffff05}
 .scope{display:flex; min-width:0; align-items:center; gap:.5rem; color:var(--muted); font-size:.79rem; font-weight:580}
 .scope .icon{color:var(--subtle)}
 .connection{display:inline-flex; align-items:center; gap:.41rem; text-align:left; background:#231e26; border:1px solid #3b303d; border-radius:999px; padding:.29rem .66rem; min-height:1.95rem; color:var(--muted); line-height:1.2; font-size:.69rem; font-weight:600; transition:color 140ms ease,border-color 140ms ease}
@@ -171,7 +173,7 @@ dialog .actions{justify-content:flex-end; margin-top:1rem}
   .navigation{flex-direction:row; flex-wrap:wrap; margin-top:.51rem; gap:.19rem}
   .navigation a{min-height:2.16rem; padding:.32rem .49rem; font-size:.79rem; gap:.33rem}
   .navigation a[aria-current=page]::before{inset:auto .43rem .16rem; width:auto; height:1px}
-  .topbar{position:relative; height:auto; min-height:2.65rem; padding-block:.24rem; background:#141115; backdrop-filter:none}
+  .topbar{position:relative; height:auto; min-height:2.65rem; padding-block:.24rem; background:#141115}
   .hero{min-height:18rem}
   .hero-content{width:76%}
   .hero-art{right:-1.65rem; width:70%}

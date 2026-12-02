@@ -176,11 +176,33 @@ const runAll = async () => {
     await wide.getByRole("alert").getByText("Fixture terminal is unavailable.").waitFor();
     await wide.getByRole("button",{name:"Open terminal"}).click();
     await wide.getByText("Terminal launch requested",{exact:true}).first().waitFor();
-    assert.equal(await wide.getByRole("button",{name:"Review updates"}).isDisabled(),true);
+    const reviewUpdates = wide.getByRole("button",{name:"Review updates"});
+    assert.equal(await reviewUpdates.isDisabled(),true);
+    await wide.waitForFunction(() => document.activeElement.id === "view");
     await wide.evaluate(() => window.finishTerminalReceipt("Terminal fixture could not open the display."));
     await wide.getByRole("alert").getByText("Terminal fixture could not open the display.",{exact:true}).waitFor();
-    assert.equal(await wide.getByRole("button",{name:"Review updates"}).isDisabled(),false);
+    assert.equal(await reviewUpdates.isDisabled(),false);
+    assert.equal(await reviewUpdates.evaluate(control => document.activeElement === control),true);
     assert.deepEqual(await wide.evaluate(() => window.fixtureCalls.filter(([name]) => name === "open_terminal").at(-1)),["open_terminal",{action:"update",components:["rocm","migraphx-python"]}]);
+
+    await reviewUpdates.click();
+    await wide.getByRole("button",{name:"Open terminal"}).click();
+    await wide.getByText("Terminal launch requested",{exact:true}).first().waitFor();
+    const catalogSearch = wide.getByRole("searchbox",{name:"Search components"});
+    await catalogSearch.focus();
+    await wide.evaluate(() => window.finishTerminalReceipt("Terminal fixture failed after focus moved."));
+    await wide.getByRole("alert").getByText("Terminal fixture failed after focus moved.",{exact:true}).waitFor();
+    assert.equal(await catalogSearch.evaluate(control => document.activeElement === control),true);
+
+    await reviewUpdates.click();
+    await wide.getByRole("button",{name:"Open terminal"}).click();
+    await wide.getByText("Terminal launch requested",{exact:true}).first().waitFor();
+    await wide.getByRole("navigation").getByRole("link",{name:"Overview"}).click();
+    await wide.getByRole("heading",{name:"Your ML workstation."}).waitFor();
+    await wide.evaluate(() => window.finishTerminalReceipt("Terminal fixture failed after navigation."));
+    await wide.getByRole("alert").getByText("Terminal fixture failed after navigation.",{exact:true}).waitFor();
+    assert.equal(await wide.evaluate(() => document.activeElement.id),"view");
+    await wide.getByRole("navigation").getByRole("link",{name:"Components"}).click();
     await wide.getByRole("button",{name:"Clear selection"}).click();
     assert.equal(await wide.getByRole("checkbox",{name:"Select ROCm for review",exact:true}).isChecked(),false);
 

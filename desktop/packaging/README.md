@@ -134,8 +134,17 @@ To repeat locally on a disposable Linux test host with Node 24, WebKitWebDriver,
 
 ```sh
 cargo install tauri-driver --locked --version 2.2.0
-bash desktop/packaging/native-ui.sh dist/rusty-stack-desktop-linux-x86_64.AppImage native-ui-evidence
+env -u GITHUB_INSTALLER_TOKEN cargo build --locked --manifest-path rusty-stack/Cargo.toml --bin rusty-stack
+bash desktop/packaging/native-ui.sh dist/rusty-stack-desktop-linux-x86_64.AppImage \
+    native-ui-evidence rusty-stack/target/debug/rusty-stack
 ```
+
+The native job first runs the benign `bench --list` operation in the app with
+the genuine CLI built from the checkout. An external test-only audit checks the
+exact argv, host working directory, preservation of a sample ROCm setting, and
+removal of AppRun's path injections before executing that CLI. It records both
+the audit and the output that arrived in the installed UI. No workload or
+installer runs.
 
 The native job tests the 600, 1000 and 1600 px window widths, checks catalog
 results from the live backend, sends physical-equivalent X11 keyboard events
@@ -143,9 +152,23 @@ to reach the guide, and captures Overview, Catalog and Guided Setup at each
 width. WebKit's screenshot captures the actual content, not the window chrome.
 The separate QA artifact contains the nine PNGs, process/timing JSON, and
 driver/extraction logs. CPU uses Linux process ticks over a five-second idle
-window. RSS and available PSS include the measured app's descendant WebKit
-processes, not the X server or the test driver. Peak values are sampled maxima,
-not a continuous allocation measurement.
+window with a startup/resize/input settling period. RSS and available PSS
+include the measured app's descendant WebKit processes, not the X server or
+the test driver. Peak values are sampled maxima, not a continuous allocation
+measurement. Per-process tick deltas, active animations, Canvas/Video counts,
+and JS-scheduled callback counts help separate renderer work from app polling.
+Callback counts cover registrations during the sample, not timers scheduled
+earlier. Standard paint entries cover initial page paint; they are not a
+compositor trace.
+
+The main workload uses the unmodified release app. Additional diagnostics use
+that identical extracted binary and fully visible 1600×960 geometry: before
+and after the screenshot workload, a separate fresh AppRun session driven to
+actual `about:blank` and then a minimal dark document, and a live-backdrop A/B
+control that restores the old 7 px blur only inside the disposable WebDriver
+session. The old-blur variant repeats the same interactive frame workload.
+A separate non-sticky diagnostic is observational only. No hardware or WebKit
+acceleration switches are used.'
 
 This uses a software virtual display. Native WebKit frame intervals are
 scheduling observations, not proof of physical compositor presentation,
