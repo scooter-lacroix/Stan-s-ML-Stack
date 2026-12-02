@@ -39,8 +39,10 @@ jobs:
           cargo fmt --all -- --check
           cargo test --locked -p rusty-stack-desktop-engine
           cargo clippy --locked -p rusty-stack-desktop-engine --all-targets -- -D warnings
-      - name: Test diagnostic evidence scoring
-        run: node --test desktop/packaging/qa/*.test.mjs
+      - name: Test diagnostic evidence and packaged ELF provenance scoring
+        run: |
+          node --test desktop/packaging/qa/*.test.mjs
+          python3 -B -m unittest discover -s desktop/packaging -p 'test_appimage*.py'
       - name: Exercise Chromium UI interactions and axe accessibility
         run: |
           qa="$RUNNER_TEMP/rusty-desktop-browser-tools"
@@ -51,56 +53,81 @@ jobs:
             node desktop/tests/ui/smoke.mjs
 
   appimage:
-    name: Linux x86_64 AppImage build and launch
-    runs-on: ubuntu-22.04
+    name: Linux x86_64 Debian security AppImage candidate
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
+    container:
+      # Official Debian 13.8 slim; OCI linux/amd64 manifest, not the moving tag.
+      image: docker.io/library/debian:trixie-20261123-slim@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
+    defaults:
+      run:
+        shell: bash
     outputs:
       artifact-id: ${{ steps.appimage-package.outputs.artifact-id }}
     env:
       APPIMAGE_EXTRACT_AND_RUN: '1'
     steps:
+      - name: Provision checkout prerequisites from signed Debian indexes
+        run: |
+          apt-get -o APT::Update::Error-Mode=any update
+          apt-get install --yes --no-install-recommends ca-certificates git
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
-      - name: Install native build and smoke dependencies
+      - name: Install authenticated security WebKitGTK and pinned Rust tools
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends libwebkit2gtk-4.1-dev libxdo-dev librsvg2-dev patchelf xvfb xauth dbus-daemon
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-          rustc --version
-          pkg-config --modversion webkit2gtk-4.1
+          bash desktop/packaging/appimage-debian.sh dist/debian-security-webkit.txt
+          rustup_installer="$(mktemp -d)"
+          trap 'rm -rf -- "$rustup_installer"' EXIT
+          curl --proto '=https' --fail --silent --show-error --location --max-time 90 \
+            'https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-unknown-linux-gnu/rustup-init' \
+            --output "$rustup_installer/rustup-init"
+          (cd "$rustup_installer" && echo '4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10  rustup-init' | sha256sum -c)
+          chmod +x "$rustup_installer/rustup-init"
+          "$rustup_installer/rustup-init" -y --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN" --no-modify-path
+          "$HOME/.cargo/bin/rustc" --version --verbose
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Compile and bundle the AppImage
         working-directory: desktop
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
-          npm run bundle:appimage
-      - name: Extract and launch the actual package
+          npm exec --offline -- tauri build --ci --bundles appimage --config packaging/appimage-debian.conf.json -- --locked
+      - name: Extract and audit all ELF objects and Debian engine copies without executing the desktop
         run: |
           shopt -s nullglob
           bundles=(desktop/target/release/bundle/appimage/*.AppImage)
           [[ "${#bundles[@]}" -eq 1 ]]
-          mkdir -p dist
-          package=dist/rusty-stack-desktop-linux-x86_64.AppImage
-          install -m755 "${bundles[0]}" "$package"
-          bash desktop/packaging/verify-appimage.sh "$package"
-          (cd dist && sha256sum "${package##*/}" > "${package##*/}.sha256")
+          package=rusty-stack-desktop-linux-x86_64.AppImage
+          install -m755 "${bundles[0]}" "dist/$package"
+          stage="$(mktemp -d)"
+          trap 'rm -rf -- "$stage"' EXIT
+          bundle="$(realpath "dist/$package")"
+          (cd "$stage" && "$bundle" --appimage-extract > extraction.log)
+          python3 -B desktop/packaging/appimage_elf.py "$bundle" "$stage/squashfs-root" \
+            dist/debian-security-webkit.txt dist/appimage-abi.json
+          (cd dist && sha256sum "$package" > "$package.sha256")
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         id: appimage-package
         with:
-          name: rusty-stack-desktop-appimage-${{ github.run_attempt }}
-          path: dist/rusty-stack-desktop-linux-x86_64.AppImage*
+          name: internal-stage-appimage-trixie-${{ github.run_attempt }}
+          path: |
+            dist/rusty-stack-desktop-linux-x86_64.AppImage*
+            dist/debian-security-webkit.txt
+            dist/appimage-abi.json
           if-no-files-found: error
           compression-level: 0
-          retention-days: 14
+          retention-days: 3
 
   native-linux-ui:
     name: Packaged AppImage native UI and performance QA
     needs: appimage
-    runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    # Test on a full VM as the ordinary runner user. We do not relax a Docker
+    # profile or disable WebKit's sandbox to make a desktop work in CI.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -113,21 +140,54 @@ jobs:
           artifact-ids: ${{ needs.appimage.outputs.artifact-id }}
           merge-multiple: true
           path: dist
-      - name: Install the native WebKit driver and virtual display
+      - name: Install only host compositor and runtime prerequisites
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends webkit2gtk-driver xvfb xauth dbus-daemon xdotool mesa-utils
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install --yes --no-install-recommends xvfb xauth dbus-daemon bubblewrap xdg-dbus-proxy \
+            libgl1-mesa-dri libgl1 libegl1 libgbm1 fonts-dejavu-core gsettings-desktop-schemas
+      - name: Launch the standalone artifact and identify its actual mapped engine
+        id: linux-engine
+        run: |
+          package=rusty-stack-desktop-linux-x86_64.AppImage
+          (cd dist && sha256sum -c "$package.sha256")
+          chmod +x "dist/$package"
+          bash desktop/packaging/verify-appimage-host.sh "dist/$package" dist/appimage-abi.json linux-engine-evidence
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && steps.linux-engine.conclusion != 'skipped'
+        with:
+          name: rusty-stack-desktop-trixie-engine-launch-${{ github.run_attempt }}
+          path: linux-engine-evidence/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload the smoke-verified AppImage, checksum and provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rusty-stack-desktop-appimage-${{ github.run_attempt }}
+          path: |
+            dist/rusty-stack-desktop-linux-x86_64.AppImage*
+            dist/appimage-abi.json
+            dist/debian-security-webkit.txt
+            linux-engine-evidence/runtime-map.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Install host WebKit WebDriver and native diagnostics
+        run: |
+          driver_package=webkitgtk-webdriver
+          if ! apt-cache show "$driver_package" >/dev/null 2>&1; then
+            driver_package=webkit2gtk-driver
+          fi
+          sudo apt-get install --yes --no-install-recommends "$driver_package" xdotool mesa-utils
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           cargo install tauri-driver --locked --version 2.2.0
-          dpkg-query -W webkit2gtk-driver
+          dpkg-query -W "$driver_package"
+          dpkg-query -S "$(command -v WebKitWebDriver)"
       - name: Build the real CLI for benign package-to-host verification
         run: env -u GITHUB_INSTALLER_TOKEN cargo build --locked --manifest-path rusty-stack/Cargo.toml --bin rusty-stack
       - name: Verify actual WebKit layout, keyboard, host CLI and idle metrics
         id: native-ui
         run: |
           package=rusty-stack-desktop-linux-x86_64.AppImage
-          (cd dist && sha256sum -c "$package.sha256")
-          chmod +x "dist/$package"
           bash desktop/packaging/native-ui.sh "dist/$package" native-ui-evidence rusty-stack/target/debug/rusty-stack
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && steps.native-ui.conclusion != 'skipped'
@@ -139,11 +199,45 @@ jobs:
       - name: Release gate | sustained 60 Hz in the hosted WebKit interaction
         run: node desktop/packaging/qa/frame-budget.mjs native-ui-evidence/native-linux-ui.json
 
+  appimage-noble-compat:
+    name: Standalone Debian security AppImage on Ubuntu 24.04
+    needs: appimage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.appimage.outputs.artifact-id }}
+          merge-multiple: true
+          path: dist
+      - name: Verify the same standalone AppImage without a host WebKit driver
+        id: noble-smoke
+        run: |
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install --yes --no-install-recommends xvfb xauth dbus-daemon bubblewrap xdg-dbus-proxy \
+            libgl1-mesa-dri libgl1 libegl1 libgbm1 fonts-dejavu-core gsettings-desktop-schemas
+          package=rusty-stack-desktop-linux-x86_64.AppImage
+          (cd dist && sha256sum -c "$package.sha256")
+          chmod +x "dist/$package"
+          bash desktop/packaging/verify-appimage-host.sh "dist/$package" dist/appimage-abi.json noble-compat-evidence
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && steps.noble-smoke.conclusion != 'skipped'
+        with:
+          name: rusty-stack-desktop-appimage-ubuntu24-compat-${{ github.run_attempt }}
+          path: noble-compat-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
   flatpak:
     name: Linux x86_64 Flatpak build, install and launch
     # The current GNOME SDK uses appstreamcli compose. Jammy's Builder still calls the removed appstream-compose.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      artifact-id: ${{ steps.flatpak-package.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -183,11 +277,41 @@ jobs:
           dbus-run-session -- xvfb-run -a bash desktop/packaging/expect-desktop-ready.sh \
             flatpak run --user "$APP_ID" --smoke-test
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: flatpak-package
         with:
           name: rusty-stack-desktop-flatpak-${{ github.run_attempt }}
           path: dist/rusty-stack-desktop-linux-x86_64.flatpak*
           if-no-files-found: error
           compression-level: 0
+          retention-days: 14
+
+  flatpak-jammy-compat:
+    name: GNOME 51 Flatpak install and host bridge on Ubuntu 22.04
+    needs: flatpak
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.flatpak.outputs.artifact-id }}
+          merge-multiple: true
+          path: dist
+      - name: Install a current Flathub runtime and launch the real bundle on the older host
+        id: jammy-smoke
+        run: |
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install --yes --no-install-recommends flatpak xvfb xauth dbus-daemon
+          bash desktop/packaging/verify-flatpak-host.sh "$APP_ID" jammy-compat-evidence \
+            dist/rusty-stack-desktop-linux-x86_64.flatpak
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && steps.jammy-smoke.conclusion != 'skipped'
+        with:
+          name: rusty-stack-desktop-flatpak-ubuntu22-compat-${{ github.run_attempt }}
+          path: jammy-compat-evidence/
+          if-no-files-found: warn
           retention-days: 14
 
   nsis:

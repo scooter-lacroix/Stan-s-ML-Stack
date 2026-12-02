@@ -174,7 +174,9 @@ for(let i=0;i<count;i++) {
   const row=document.createElement("div");
   row.className="component";
   row.dataset.controlId="control-"+i;
-  row.style.cssText="box-sizing:border-box;background:#1a171d;border-bottom:1px solid #362f39;height:"+Math.min(32,total-i*32)+"px";
+  // The final row may be shorter than a line box in a given WebKit/font.
+  // Clip text so its overflow cannot inflate the matched native scroll range.
+  row.style.cssText="box-sizing:border-box;overflow:hidden;white-space:nowrap;background:#1a171d;border-bottom:1px solid #362f39;height:"+Math.min(32,total-i*32)+"px";
   row.textContent="Native scroll control "+(i+1);
   pane.append(row);
 }

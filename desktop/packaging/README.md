@@ -8,11 +8,16 @@ Releases, a store, or Flathub.
 | Platform | Native file | Install/launch smoke |
 | --- | --- | --- |
 | Windows x64 | `rusty-stack-desktop-windows-x64-setup.exe` | Run the unsigned NSIS setup as the existing user into a new temporary path, then run its installed executable. |
-| Linux x86-64 | `rusty-stack-desktop-linux-x86_64.AppImage` | Extract the genuine bundle and run its generated `AppRun`, not the build-tree binary. |
+| Linux x86-64 | `rusty-stack-desktop-linux-x86_64.AppImage` | Run the standalone bundle, extract and verify its actual mapped security-patched engine, then exercise the native UI and real host CLI. |
 | Linux x86-64 | `rusty-stack-desktop-linux-x86_64.flatpak` | Install the exported native Flatpak into the disposable runner; verify permissions and the host bridge, then run the installed app with its declared runtime. |
 
-Every CI artifact contains the exact package and a SHA-256 sidecar. Packages
-are uploaded only after smoke succeeds. A bounded process must return **42**
+Every package artifact contains the exact bytes and a SHA-256 sidecar. NSIS and
+Flatpak package uploads require their own native smoke. The AppImage build
+upload is a three-day internal **stage** with its vendor/ABI audit so
+independent VMs can download those exact bytes. The normal AppImage artifact
+is uploaded only after standalone native startup and the live mapped-engine
+check. An artifact upload is not release approval if downstream native QA or
+performance gates are red. A bounded process must return **42**
 after startup and the first real frontend render send the bundled catalog
 count back through Tauri IPC. A missing bundle, timeout, signal, startup error,
 or exit 0 fails. Successful smoke does not imply GPU compatibility, driver
@@ -52,23 +57,67 @@ distribution after user setup.
 
 ### Linux: AppImage
 
-Build on Ubuntu 22.04 to keep its glibc baseline, with WebKitGTK 4.1, GTK 3,
-the normal Tauri Linux dependencies, Rust and Node 24. CI also installs Xvfb,
-Xauth and a D-Bus session launcher. See [Tauri's AppImage guidance](https://v2.tauri.app/distribute/appimage/).
-The bundle intentionally does not add the GStreamer media framework; the UI has
-no media surfaces.
+The AppImage preview candidate is built on official Debian 13 `trixie-slim`,
+pinned to the platform digest in the workflow. It embeds WebKitGTK **4.1**
+and JavaScriptCoreGTK from currently authenticated `trixie-security` indexes.
+The security floor is the Debian-reviewed minimum in
+`appimage-debian.sh` ([Debian's security package status](https://security-tracker.debian.org/tracker/source-package/webkit2gtk)).
+Review the vendor's status whenever making a distributable candidate. Rebuild
+and repeat launch/QA on current vendor packages after browser-engine fixes:
+unlike the Flatpak runtime, the copied AppImage engine does not update itself.
+GTK 3 and libsoup 3 are used; Qt and the optional GStreamer media bundle are not.
+
+Use the official builder container from the workflow, a pinned Rust
+toolchain, and Node 24. From the mounted checkout inside the builder:
 
 ```bash
+bash desktop/packaging/appimage-debian.sh dist/debian-security-webkit.txt
 cd desktop
 npm ci --ignore-scripts --no-audit --no-fund
-APPIMAGE_EXTRACT_AND_RUN=1 npm run bundle:appimage
-cd ..
-bash desktop/packaging/verify-appimage.sh desktop/target/release/bundle/appimage/*.AppImage
+APPIMAGE_EXTRACT_AND_RUN=1 npm exec --offline -- tauri build --ci --bundles appimage \
+  --config packaging/appimage-debian.conf.json -- --locked
 ```
 
-After downloading a normal standalone artifact, restore its executable bit
-(`chmod +x rusty-stack-desktop-linux-x86_64.AppImage`) if needed. The temporary
-CI extraction does not require a FUSE mount.
+Follow the workflow's extraction/audit step to generate `appimage-abi.json`.
+It inventories the outer launcher and every ELF file in the unpacked payload
+(including modules, subprocesses and aliases), required named `GLIBC_*` and
+`GLIBCXX_*` versions and the maximum mandatory x86-64 GNU ISA level recorded
+by ELF metadata. An unmarked object is not a CPU baseline certificate, and
+metadata cannot substitute for a real target-host launch. The receipt ties
+vendor build IDs and executable/read-only section hashes to the actual
+copied engine, including the GPU helper from the same Debian package that
+Tauri 2.13 does not include automatically. The audit accepts the known Tauri
+GTK read-only AppDir path relocation and dynamic-linker metadata relocation,
+not changed executable code.
+The VM checks both the standalone native renderer-to-Rust handshake and
+the running app's mapped library paths/content, not just the builder's
+`pkg-config` output.
+
+After downloading the candidate and its receipts, use an ordinary user on a
+disposable host. Restore its execute bit and run the exact standalone bytes
+with the normal no-FUSE fallback (this does not certify FUSE mounts):
+
+```bash
+chmod +x rusty-stack-desktop-linux-x86_64.AppImage
+sha256sum -c rusty-stack-desktop-linux-x86_64.AppImage.sha256
+bash desktop/packaging/verify-appimage-host.sh rusty-stack-desktop-linux-x86_64.AppImage \
+  appimage-abi.json linux-engine-evidence
+```
+
+Compatibility is reported from actual runner results, not inferred from the
+distribution's release date. Native WebKit interaction/host CLI QA runs on a
+full Ubuntu 26.04 VM with the sandbox policy unchanged. The standalone Ubuntu
+24.04 job is an independent ABI/launch check of the exact Debian-built bytes.
+It must not be described as passing until that job passes. A host WebDriver
+version is logged separately from the proven mapped AppImage engine version.
+
+The Ubuntu 22.04 AppImage at commit
+[`472a728`](https://github.com/scooter-lacroix/Stan-s-ML-Stack/commit/472a728a569be35f4c104ecf87f2a64b2666d66b)
+is engineering comparison only, not a preview or release asset.
+Canonical [shipped 2.50.4 on Jammy](https://ubuntu.com/security/notices/USN-7957-1)
+and [no longer builds later WebKitGTK for this series](https://ubuntu.com/security/CVE-2026-112626#notes).
+The new AppImage does not advertise Jammy compatibility. Older Linux host
+support has a separate installed GNOME 51 Flatpak check on Ubuntu 22.04.
 
 ### Linux: native Flatpak
 
@@ -78,7 +127,11 @@ receive supported runtime updates; CI logs the resolved commits and Rust and
 WebKit toolchain versions. Use Flatpak Builder 1.4.2 or newer to support the
 SDK's modern `appstreamcli compose`; the Flatpak CI job uses Ubuntu 24.04.
 The package deliberately does not include or run an
-AppImage inside a Flatpak. Compile under the GNOME SDK against WebKitGTK 4.1
+AppImage inside a Flatpak. A separate Ubuntu 22.04 job downloads
+the exact audited build artifact by ID, installs the current GNOME 51 runtime
+from Flathub, installs the bundle as a user, and tests the live renderer and
+host bridge with the older Flatpak client. The older runner does not rebuild
+the package or turn off its sandbox. Compile under the GNOME SDK against WebKitGTK 4.1
 and GTK 3, then export the native compiled executable from `/app/bin`.
 
 ```bash
