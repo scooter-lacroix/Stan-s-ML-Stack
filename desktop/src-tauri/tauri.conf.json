@@ -1,0 +1,64 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "Rusty Stack",
+  "mainBinaryName": "rusty-stack-desktop",
+  "identifier": "io.github.scooterlacroix.RustyStack",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "enableGTKAppId": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Rusty Stack",
+        "width": 1180,
+        "height": 790,
+        "minWidth": 600,
+        "minHeight": 480,
+        "resizable": true,
+        "center": true,
+        "theme": "Dark",
+        "backgroundColor": "#0e0d10"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "appimage",
+      "nsis"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "category": "DeveloperTool",
+    "publisher": "Rusty Stack",
+    "homepage": "https://github.com/scooter-lacroix/Stan-s-ML-Stack",
+    "license": "MIT",
+    "shortDescription": "Workstation studio for the Rusty Stack toolchain",
+    "longDescription": "Explore Rusty Stack components, check your workstation, and guide your ML stack setup on Linux or Windows with WSL.",
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  }
+}

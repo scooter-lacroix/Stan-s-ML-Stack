@@ -1,0 +1,7 @@
+[workspace]
+members = ["engine", "src-tauri"]
+resolver = "2"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

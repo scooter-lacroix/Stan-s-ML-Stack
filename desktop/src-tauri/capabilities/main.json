@@ -1,0 +1,7 @@
+{
+  "identifier": "local-workbench",
+  "description": "The bundled main window may invoke only the six typed Rusty Stack workbench operations. No remote origins, shell plugin, filesystem or generic process access.",
+  "local": true,
+  "windows": ["main"],
+  "permissions": ["allow-startup", "allow-probe-runtime", "allow-run-check", "allow-cancel-check", "allow-open-terminal", "allow-ui-ready"]
+}

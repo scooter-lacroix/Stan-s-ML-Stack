@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 602 420" fill="none">
+  <defs>
+    <linearGradient id="top" x1="90" y1="40" x2="555" y2="285" gradientUnits="userSpaceOnUse"><stop stop-color="#503037"/><stop offset=".45" stop-color="#2a181f"/><stop offset="1" stop-color="#15111b"/></linearGradient>
+    <linearGradient id="edge" x1="141" y1="192" x2="553" y2="315" gradientUnits="userSpaceOnUse"><stop stop-color="#784148"/><stop offset=".42" stop-color="#381f29"/><stop offset="1" stop-color="#201925"/></linearGradient>
+    <linearGradient id="trim" x1="102" y1="153" x2="567" y2="313" gradientUnits="userSpaceOnUse"><stop stop-color="#fd8b7d" stop-opacity=".75"/><stop offset=".57" stop-color="#e46972" stop-opacity=".42"/><stop offset="1" stop-color="#9d81d0" stop-opacity=".37"/></linearGradient>
+    <linearGradient id="tile" x1="223" y1="149" x2="403" y2="255" gradientUnits="userSpaceOnUse"><stop stop-color="#a13c46"/><stop offset=".54" stop-color="#5c2734"/><stop offset="1" stop-color="#2e1a2a"/></linearGradient>
+    <radialGradient id="halo"><stop stop-color="#cc3f49" stop-opacity=".24"/><stop offset="1" stop-color="#cc3f49" stop-opacity="0"/></radialGradient>
+    <pattern id="pads" width="10" height="10" patternUnits="userSpaceOnUse"><circle cx="5" cy="5" r="1.2" fill="#e2a498" opacity=".24"/></pattern>
+  </defs>
+  <ellipse cx="341" cy="205" rx="240" ry="181" fill="url(#halo)"/>
+  <g stroke="#ad7581" stroke-opacity=".17" stroke-width="1">
+    <path d="M73 227l210-114 266 87-197 115-279-88ZM41 253l242-133 303 96-233 136L41 253ZM10 289l273-149 307 97-235 148L10 289Z"/>
+    <path d="M107 200 441 311M132 186l336 110M159 170l337 110M186 154l338 110M213 139l339 110M242 122l337 111M95 274l218-125M134 287l219-125M171 299l222-124M210 312l222-125M250 326l222-127M289 339l223-126"/>
+  </g>
+  <g fill="#b77e9a">
+    <circle cx="41" cy="253" r="2.7"/><circle cx="549" cy="200" r="2.3"/><circle cx="552" cy="265" r="2.1"/><circle cx="134" cy="287" r="2.1"/><circle cx="289" cy="339" r="2.1"/>
+  </g>
+  <path d="m106 210 181-103 259 82-1 25-187 111-253-86Z" fill="#100d14" stroke="#33232f"/>
+  <path d="m107 199 180-100 254 84v22L357 316l-250-86Z" fill="url(#edge)"/>
+  <path d="m107 199 180-100 254 84-184 111Z" fill="url(#top)" stroke="url(#trim)"/>
+  <path d="M108 218l250 86 183-109M357 294v22" stroke="url(#trim)" opacity=".62"/>
+  <path d="m143 198 146-81 216 70-151 91Z" stroke="#b3808d" stroke-opacity=".44"/>
+  <path d="m153 199 137-76 204 66-141 84Z" fill="url(#pads)" opacity=".74"/>
+  <path d="M207 201v-16l90-51 132 44v17l-90 55Z" fill="#130e17" stroke="#75404f"/>
+  <path d="m207 185 90-51 132 44-90 55Z" fill="url(#tile)" stroke="url(#trim)"/>
+  <path d="m226 187 73-41 110 36-71 43Z" stroke="#e09288" stroke-opacity=".66"/>
+  <path d="m238 188 61-34 94 31-56 34Z" fill="#20121c" stroke="#e77077" stroke-opacity=".54"/>
+  <path d="m263 184 38-22 66 22-37 22Z" fill="#38202c" stroke="#ff8984" stroke-opacity=".58"/>
+  <path d="m285 184 21-12 30 10 3 4-7 4-17-1 4 8-10 6-7-14-12 7-7-3Zm16 3 14-8 11 4-4 2Z" fill="#ff9a8a"/>
+  <g stroke-linecap="round" stroke="#d27e80" opacity=".57">
+    <path d="M194 186l-18 10 12 4m11-17-18 10 12 4m11-18-18 11 12 4m11-18-18 11 12 4m11-18-18 10 12 4m11-18-18 11 12 4m126 57 14 5 20-11m-28 1 14 5 20-11m-28 1 14 5 20-12m-29 2 14 5 20-12m-28 2 14 5 20-11m-28 1 14 5 20-12"/>
+  </g>
+  <g fill="#efa992"><circle cx="147" cy="199" r="2"/><circle cx="290" cy="120" r="2"/><circle cx="498" cy="187" r="2"/><circle cx="354" cy="275" r="2"/></g>
+  <g stroke="#ff9b8a" stroke-linecap="round" opacity=".68"><path d="m109 212 68 23m-48 1 14 5m6 2 14 5m6 2 14 5m202 33 42-25"/></g>
+  <g fill="#9c87c4"><circle cx="488" cy="239" r="2.5"/><circle cx="498" cy="233" r="2.5"/><circle cx="508" cy="227" r="2.5"/></g>
+  <g stroke="#e8b182" stroke-opacity=".47"><path d="M105 149h37l29-16h25M476 145h23l15-10h37M427 304h23l23 19h27"/></g>
+  <g fill="#e4aa85"><circle cx="105" cy="149" r="2"/><circle cx="551" cy="135" r="2"/><circle cx="500" cy="323" r="2"/></g>
+  <g fill="#e4aa85" fill-opacity=".65" font-family="monospace" font-size="9" letter-spacing="2"><text x="104" y="138">RS / 01</text><text x="472" y="122">WORKSTATION</text><text x="442" y="341">COMPUTE LAYER</text></g>
+</svg>

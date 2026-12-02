@@ -45,15 +45,24 @@ pub fn checked_selection(ids: &[String]) -> Result<(), String> {
     let mut seen = HashSet::with_capacity(ids.len());
     let mut groups = HashSet::new();
     for id in ids {
-        let entry = components.iter().find(|c| c.id == *id)
-            .filter(|c| c.id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-                && c.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        let entry = components
+            .iter()
+            .find(|c| c.id == *id)
+            .filter(|c| {
+                c.id.as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                    && c.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
             .ok_or("This selection contains an unknown component. Refresh the catalog.")?;
         if !seen.insert(&entry.id) {
             return Err(format!("{} was selected twice.", entry.id));
         }
         if !entry.exclusive_group.is_empty() && !groups.insert(&entry.exclusive_group) {
-            return Err(format!("Choose only one implementation in {}.", entry.exclusive_group));
+            return Err(format!(
+                "Choose only one implementation in {}.",
+                entry.exclusive_group
+            ));
         }
     }
     Ok(())
@@ -62,7 +71,9 @@ pub fn checked_selection(ids: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn strings(ids: &[&str]) -> Vec<String> { ids.iter().map(|id| id.to_string()).collect() }
+    fn strings(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
 
     #[test]
     fn canonical_manifest_roundtrips_and_each_id_is_selectable() {
@@ -81,8 +92,14 @@ mod tests {
 
     #[test]
     fn refuse_empty_flags_duplicates_unknowns_and_mutually_exclusive_groups() {
-        for ids in [&[][..], &["--yes"], &["rocm;echo nope"], &["rocm", "rocm"], &["UNKNOWN"],
-                    &["flash-attn-ck", "flash-attn-triton"]] {
+        for ids in [
+            &[][..],
+            &["--yes"],
+            &["rocm;echo nope"],
+            &["rocm", "rocm"],
+            &["UNKNOWN"],
+            &["flash-attn-ck", "flash-attn-triton"],
+        ] {
             assert!(checked_selection(&strings(ids)).is_err(), "{ids:?}");
         }
         assert!(checked_selection(&strings(&["rocm", "pytorch", "llama-cpp"])).is_ok());

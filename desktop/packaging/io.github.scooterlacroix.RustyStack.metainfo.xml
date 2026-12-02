@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.scooterlacroix.RustyStack</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Rusty Stack</name>
+  <summary>Set up and inspect a local machine-learning workstation</summary>
+  <developer id="io.github.scooterlacroix">
+    <name>Rusty Stack contributors</name>
+  </developer>
+  <description>
+    <p>Find machine-learning tools in the Rusty Stack catalog, run checks against
+    the installed command-line tool, and follow setup steps in the guided
+    workspace.</p>
+    <p>The desktop app opens a terminal for installation and update commands.
+    The command-line tool and its components remain on the Linux host, outside
+    this Flatpak.</p>
+  </description>
+  <launchable type="desktop-id">io.github.scooterlacroix.RustyStack.desktop</launchable>
+  <url type="homepage">https://github.com/scooter-lacroix/Stan-s-ML-Stack</url>
+  <url type="bugtracker">https://github.com/scooter-lacroix/Stan-s-ML-Stack/issues</url>
+  <content_rating type="oars-1.1"/>
+</component>

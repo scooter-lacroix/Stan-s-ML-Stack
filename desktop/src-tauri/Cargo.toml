@@ -1,0 +1,20 @@
+[package]
+name = "rusty-stack-desktop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "A native desktop workbench for Rusty Stack"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+rusty-stack-desktop-engine = { path = "../engine" }
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", default-features = false, features = ["wry", "x11", "dbus", "compression", "common-controls-v6"] }
+tokio = { version = "1", features = ["sync"] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

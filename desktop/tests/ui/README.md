@@ -1,0 +1,95 @@
+# Frontend QA and performance
+
+The packaged app uses these same frontend files directly. The browser suite runs
+them with a synthetic, contract-compatible Tauri bridge. It derives the fixture
+catalog from the repository's bundled manifest, serves assets only on loopback,
+and makes no GitHub, external manifest, installer, or package-manager calls.
+No fixture bridge, analytics, external font, remote visual asset, or timer loop
+ships in the frontend. The native startup notification is a single post-render
+IPC call with the actual loaded catalog count.
+
+## Reproduce the browser checks
+
+Install QA dependencies into a disposable directory, not into the app:
+
+```sh
+qa_dir="$(mktemp -d)"
+npm install --prefix "$qa_dir" --ignore-scripts --no-audit --no-fund --no-package-lock playwright@1.57.0 axe-core@4.10.3
+node "$qa_dir/node_modules/playwright/cli.js" install chromium
+PLAYWRIGHT_MODULE="$qa_dir/node_modules/playwright" \
+AXE_CORE="$qa_dir/node_modules/axe-core/axe.min.js" \
+QA_OUTPUT="$qa_dir/screenshots" node desktop/tests/ui/smoke.mjs
+
+# Timings: no axe script in the renderer during this measurement.
+PLAYWRIGHT_MODULE="$qa_dir/node_modules/playwright" FRAME_SAMPLE=1 node desktop/tests/ui/smoke.mjs
+```
+
+Set `CHROMIUM_BIN` to a known compatible Chrome for Testing headless
+executable if the Playwright downloads are blocked. The browser serves the test
+page under a local, restrictive CSP (no inline script or style in the app), and
+can optionally inject the test-only axe engine via Playwright's test setup.
+
+## Implementation acceptance and coverage
+
+| Area | Acceptance | Browser evidence |
+| --- | --- | --- |
+| Shell and responsiveness | One visible, named page heading. Navigation adapts from left rail to wrapped top navigation. No horizontal overflow, cropped actions, or text/illustration collisions. | 1920, 1440, 900, and 600 CSS px; 300 CSS px simulates the reflow available at 200% of the 600 px minimum. Full-page captures include wide and minimum launches, low-width overview, Flatpak walkthrough, selected catalog, and checks/results. |
+| Design and readability | Dark workspace with red actions, purple technical accents, and gold guidance. Text and glyphs carry state independently of hue. Decoration is not announced. Glass is small and bounded; no ongoing decorative animation. | Visual inspection of overview, catalog, guide and check captures. Chromium assertions cover reduced-motion CSS, no animation at idle, and 300 px forced-color reflow. |
+| Keyboard/accessibility | Tab reveals Skip and jumps to main; route changes focus content; labels, heading/landmark structure, visible focus, reflow; confirmation defaults to Cancel, Escape dismisses without side effects and returns focus. Check output and diagnostics can be reached by keyboard. | Playwright focus assertions and axe-core 4.10.3. Forced colors use user palette semantics and remove hero drawing. |
+| Component workflow | Show the bundled manifest without claiming installation state. Compose search and category filter. Keep selection when hidden by filters. Never pass unchecked IDs or free-form shell text to the bridge. | All 22 canonical entries, filtered catalog, selection/clear, exact terminal argument order, confirmation, launch failure and recovery. |
+| Non-installing checks | Starting a check does not block navigation. Show pending work, cancel exactly that operation, distinguish failure from a valid report with missing tools, keep stdout and stderr separate, do not interpret truncated/unfamiliar output as complete. | Concurrent controls, navigation while scan is pending, cancellation, valid scan/verification results, missing tools, escaped malformed raw text, diagnostics, truncation, benchmark output, and no idle bridge traffic. |
+| Beginner setup | Explain host vs WSL vs Flatpak, Cargo prerequisites, exact commands, no side effects until an explicit handoff. Skip, reopen, and resume a guide across reload. Progress in guide is not evidence of an installed stack. | Linux overview, Windows default WSL steps, Flatpak guidance, missing runtime, setup and install commands, visible terminal confirmation, and persisted step. |
+| No native connection | Display an actual status and scope; let user reconnect or read guide, do not invent results or entries. | Startup error/retry and no-bridge mode. |
+
+The complete Chromium fixture suite passed. Axe reported zero violations across
+the wide overview, catalog, confirmation, and verification report, the
+600 px Flatpak walkthrough, and the 300 px forced-color guide. Axe still marks
+some gradient-background contrast for manual inspection, rather than clearing it
+automatically. Representative foreground/background pair ratios from the
+source palette: hero red on deep-red gradient peak 5.58:1, hero body text on
+dark illustration shade 6.40:1, sidebar subtitle on rail gradient 6.00:1, primary
+button text/fill 7.62:1, and purple pill 8.46:1. Screenshots are fixture results,
+not attestations about a real user's installed tools.
+
+## Measured and outstanding performance
+
+Chrome for Testing 143.0.7499.4 (headless), x86-64 Linux cloud container on
+AMD EPYC 9V74, 1440 × 900, no axe injection:
+
+* 150 rAF intervals, with synthetic hover in/out, route navigation, and catalog
+  filter work: p50 16.7 ms, p95/p99/max 16.8 ms. Zero intervals above 20 ms,
+  zero above 34 ms, and no reported Long Tasks.
+* In separate 2.5 second intervals: no renderer JS or layout changes while
+  idle, and no IPC or CSS animations at idle. Browser process-group CPU was
+  0.00% of one core for a blank tab and 0.79% for the workspace; this short
+  sample includes Chromium and CDP instrumentation noise. Process-group PSS
+  141,505 → 180,042 KiB; renderer heap used 515,348 → 2,035,308 bytes. PSS includes
+  Chromium, multiple Chromium child processes, asset caches, the app, and the
+  fixture. It is not native app RSS and should not be used as an app budget.
+
+A headless 60-Hz rAF clock does not certify consistent presentation at 60 fps
+on real displays, WebView2, or WebKitGTK. Native acceptance remains a separate
+measurement on a normal workstation and a representative slower integrated-GPU
+host (including 60 Hz and 200% system scale where available):
+
+1. Record machine, CPU/GPU, display refresh/scaling, compositor, OS and WebView
+   build. Start a fresh installed app and record 30 seconds after it settles
+   and a separate cold startup. Compare idle process-group CPU/PSS (or private
+   working set), peak memory, compositor activity, and hardware GPU usage
+   against an empty WebView on the same host. Include browser helpers. Do not
+   count preloaded test instrumentation toward production footprint.
+2. Record actual presentation/frame timestamps for repeated scroll, window
+   resize, hover, tab focus, modal and catalog-filter interactions with native
+   tooling (e.g. ETW/PresentMon and Windows Performance Analyzer for Windows,
+   or the Linux compositor profiler and WebKit profiler). Report p50/p95/p99,
+   maximum, distribution around 16.67 ms at 60 Hz, and dropped frames; rerun
+   with reduced motion. Investigate recurrent spikes or elevated idle work
+   instead of raising thresholds. Confirm compositor blur is not a sustained
+   GPU workload.
+3. While real checks finish, repeat the interaction trace and time check
+   dispatch, receipt, cancellation, and view completion separately. Measure
+   package-manager, WSL startup and download delays separately from response
+   of the UI. Check timeout/error/cancellation paths and exact terminal
+   behavior on native Linux, default WSL, and Flatpak host handoff. Review
+   keyboard focus, screen reader, force-colors, resize and reduced motion
+   from the installed app. Save screenshots showing the native result.

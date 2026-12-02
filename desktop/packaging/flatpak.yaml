@@ -1,0 +1,36 @@
+# Copied to a disposable staging directory by build-flatpak.sh.
+# Build sources contain the locked crates and no node_modules or target files.
+app-id: io.github.scooterlacroix.RustyStack
+runtime: org.gnome.Platform
+runtime-version: '49'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: rusty-stack-desktop
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  - --talk-name=org.freedesktop.Flatpak
+modules:
+  - name: rusty-stack
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_NET_OFFLINE: 'true'
+    build-commands:
+      - pkg-config --atleast-version=2.40 webkit2gtk-4.1
+      - pkg-config --exists gtk+-3.0
+      - cargo --version
+      - rustc --version
+      - cd desktop && cargo build --locked --offline --release -p rusty-stack-desktop
+      - install -Dm755 desktop/target/release/rusty-stack-desktop /app/bin/rusty-stack-desktop
+      - install -Dm644 desktop/packaging/io.github.scooterlacroix.RustyStack.desktop /app/share/applications/io.github.scooterlacroix.RustyStack.desktop
+      - install -Dm644 desktop/packaging/io.github.scooterlacroix.RustyStack.metainfo.xml /app/share/metainfo/io.github.scooterlacroix.RustyStack.metainfo.xml
+      - install -Dm644 desktop/src-tauri/icons/128x128@2x.png /app/share/icons/hicolor/256x256/apps/io.github.scooterlacroix.RustyStack.png
+      - install -Dm644 LICENSE /app/share/licenses/rusty-stack-desktop/LICENSE
+    sources:
+      - type: dir
+        path: offline-source

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Rusty Stack</title>
+  <link rel="icon" href="./mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./app.css">
+  <script src="./app.mjs" type="module"></script>
+</head>
+<body>
+  <a class="skip-link" href="#view">Skip to main content</a>
+  <div class="shell">
+    <aside class="rail">
+      <a class="brand" href="#overview" aria-label="Rusty Stack overview">
+        <img src="./mark.svg" width="36" height="36" alt="">
+        <span>Rusty Stack <small>Workstation studio</small></span>
+      </a>
+      <nav class="navigation" aria-label="Workspace">
+        <p class="rail-label">WORKSPACE</p>
+        <a href="#overview" data-route="overview"><span data-icon="grid"></span>Overview</a>
+        <a href="#components" data-route="components"><span data-icon="layers"></span>Components</a>
+        <a href="#checks" data-route="checks"><span data-icon="pulse"></span>Checks</a>
+        <a href="#guide" data-route="guide"><span data-icon="compass"></span>Guided setup</a>
+      </nav>
+      <div class="rail-foot">
+        <span class="rail-label">DESKTOP WORKSPACE</span>
+        <span id="desktop-version" class="foot-version">Rusty Stack</span>
+      </div>
+    </aside>
+    <div class="workbench">
+      <header class="topbar">
+        <span class="scope"><span data-icon="monitor"></span><span id="platform">Workstation</span></span>
+        <button class="connection" type="button" id="connection" data-go="checks"><span class="lamp"></span><span id="connection-label">Connecting…</span></button>
+      </header>
+      <main class="view" id="view" aria-labelledby="page-title" tabindex="-1"></main>
+    </div>
+  </div>
+  <div class="announcer" aria-live="polite" role="status" id="announcement"></div>
+  <dialog aria-labelledby="dialog-title" aria-describedby="dialog-body" id="confirmation"></dialog>
+  <noscript>Rusty Stack Desktop requires JavaScript to connect to its local runtime.</noscript>
+</body>
+</html>
