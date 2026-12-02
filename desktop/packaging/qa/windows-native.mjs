@@ -8,6 +8,7 @@ import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
 import {promisify} from "node:util";
 import {setTimeout as sleep} from "node:timers/promises";
+import {measurePresentMon} from "./windows-native-presentmon.mjs";
 
 const [appPath,out,profile] = process.argv.slice(2);
 assert.equal(process.platform,"win32","Run Windows native QA on a real Windows runner.");
@@ -239,8 +240,32 @@ async function uiAutomation(route) {
   assert.equal(stderr.trim(),"","Unexpected native keyboard helper diagnostics.");
   const description = JSON.parse(stdout.replace(/^\uFEFF/,"").trim());
   assert.equal(description.route,route);
-  assert.deepEqual(description.nativeKeys,route === "Overview" ? ["Enter"] : ["Tab","Enter"]);
+  if (route === "Scroll") {
+    assert.equal(description.observedMovement,true);
+    assert.ok(description.presses >= 20,"The trace must contain real repeated keyboard scrolling.");
+  } else {
+    assert.deepEqual(description.nativeKeys,route === "Overview" ? ["Enter"] : ["Tab","Enter"]);
+  }
   return description;
+}
+
+async function optionalPresentMon() {
+  try {
+    return await measurePresentMon({
+      exe:process.env.RUSTY_QA_PRESENTMON,
+      privateDir:profile,
+      roles:()=>native.request({op:"webview-roles",pid:app.pid}),
+      prepare:async()=>{
+        const hwnd = await native.request({op:"window",pid:app.pid});
+        assert.equal(hwnd.withinWorkArea,true,"Presentation sampling requires the owned window to fit on screen.");
+        await uiAutomation("Catalog");
+      },
+      runMotion:()=>uiAutomation("Scroll")
+    });
+  } catch (err) {
+    return {verified:false,reason:"Official PresentMon diagnostic could not be run against an owned viewport.",
+      details:String(err.stderr || err.message).slice(0,1600)};
+  }
 }
 
 async function captureOwnedClient(filename) {
@@ -295,6 +320,7 @@ async function recordUnavailableDebugger() {
   // can still measure idle after allowing its startup probe to settle.
   await sleep(8500);
   evidence.osFallback.idle = await settledIdle();
+  evidence.presentMon = await optionalPresentMon();
 }
 
 try {
@@ -313,9 +339,13 @@ try {
   evidence.cold.initialNativeWindow = {atMs:performance.now()-startupMs,...initialWindow};
   console.log("Initial Win32 client " + initialWindow.clientWidth + "×" + initialWindow.clientHeight +
     ", outer " + initialWindow.outerWidth + "×" + initialWindow.outerHeight +
+    " at (" + initialWindow.outerX + "," + initialWindow.outerY + ")" +
     ", work area " + initialWindow.workWidth + "×" + initialWindow.workHeight +
+    " at (" + initialWindow.workX + "," + initialWindow.workY + ")" +
     ", whole window fits: " + initialWindow.withinWorkArea);
   await save();
+  assert.equal(initialWindow.withinWorkArea,true,
+    "The shipped app's first visible native window must fit its monitor work area before any QA resize.");
   evidence.debugger = {portFileObserved:false,matchedTarget:false};
   const target = await until(async () => {
     const entry = await activePortFile(profile);
@@ -401,6 +431,7 @@ try {
     frameTimeMs:{p50:quantile(.50),p95:quantile(.95),p99:quantile(.99),max:sorted.at(-1)},
     intervalsAbove16_67:sorted.filter(n=>n>16.67).length, intervalsAbove20:sorted.filter(n=>n>20).length,
     intervalsAbove33_33:sorted.filter(n=>n>33.33).length, processAfter:await processSample()};
+  evidence.presentMon = await optionalPresentMon();
   evidence.completed = true;
   await save();
   console.log("Owned installed Windows WebView2: views, keyboard, responsive geometry, runtime probe, idle process tree and interaction intervals recorded.");
@@ -408,7 +439,8 @@ try {
   evidence.completed = false;
   evidence.failure = String(err.stack ?? err);
   evidence.win32HelperDiagnostics = helperStderr;
-  if (app?.pid && evidence.cold.overviewReadyMs === undefined && !appError && app.exitCode === null) {
+  if (app?.pid && evidence.cold.initialNativeWindow?.withinWorkArea === true &&
+      evidence.cold.overviewReadyMs === undefined && !appError && app.exitCode === null) {
     closed = true;
     clearInterval(coldTimer);
     await coldSample;

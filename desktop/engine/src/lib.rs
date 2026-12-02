@@ -12,3 +12,5 @@ pub use catalog::{catalog, checked_selection, Component};
 pub use host::{check, open_terminal, probe, Action, Capabilities, Check, Host, Probe, Runtime};
 pub use process::{Report, RunError};
 pub use terminal::{Terminal, TerminalReceipt};
+
+pub mod window_bounds;

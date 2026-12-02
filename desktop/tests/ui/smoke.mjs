@@ -19,7 +19,7 @@ const catalog = manifest.components.map(item => ({
 }));
 const allowed = new Map([
   ["/","index.html"], ["/app.css","app.css"], ["/app.mjs","app.mjs"], ["/presentation.mjs","presentation.mjs"],
-  ["/reports.mjs","reports.mjs"], ["/atelier.svg","atelier.svg"], ["/mark.svg","mark.svg"]
+  ["/reports.mjs","reports.mjs"], ["/checks-view.mjs","checks-view.mjs"], ["/atelier.svg","atelier.svg"], ["/mark.svg","mark.svg"]
 ]);
 const mime = new Map([[".html","text/html"], [".css","text/css"], [".mjs","text/javascript"], [".svg","image/svg+xml"]]);
 const server = createServer(async (req,res) => {
@@ -65,6 +65,8 @@ const runAll = async () => {
         let pending;
         let scanRuns = 0;
         let verifyRuns = 0;
+        let largeRuns = 0;
+        let probeRuns = 0;
         let startFails = config.startFails ?? 0;
         let launchFails = config.launchFails ?? 0;
         window.fixtureCalls = calls;
@@ -85,9 +87,19 @@ const runAll = async () => {
             case "ui_ready": return null;
             case "probe_runtime": {
               if (config.missing) return {runtime:{available:false,detail:"CLI was not found in the target environment."},capabilities:{terminal:true,cargo:config.cargo ?? true}};
-              return {runtime:{available:true,detail:"Rusty Stack is available in the target environment."},capabilities:{terminal:!config.terminalMissing,cargo:true}};
+              const detected = {runtime:{available:true,detail:"Rusty Stack is available in the target environment."},capabilities:{terminal:!config.terminalMissing,cargo:true}};
+              if (config.deferProbe && ++probeRuns > 1) {
+                return new Promise(resolve => { window.finishFixtureProbe = () => resolve(detected); });
+              }
+              return detected;
             }
             case "run_check": {
+              if (config.largeStreams) {
+                largeRuns++;
+                const text = (prefix,character) => prefix + character.repeat(128 * 1024 - prefix.length);
+                return {ok:true,exitCode:0,output:text("stdout " + largeRuns + " <script>not executed</script>\r\n","x"),
+                  diagnostics:text("stderr " + largeRuns + " <b>not markup</b>\r\n","y")};
+              }
               if (args.kind === "scan") {
                 if (++scanRuns === 1) return new Promise((resolve,reject) => {pending = {resolve,reject};});
                 return {ok:true,diagnostics:"Fixture manifest warning.",exitCode:0,output:JSON.stringify({
@@ -161,7 +173,49 @@ const runAll = async () => {
       return cards.length === window.mountedCards.length
         && cards.every((card,index) => card === window.mountedCards[index]);
     });
-    await wide.getByRole("searchbox",{name:"Search components"}).fill("migraphx");
+    const componentSearch = wide.getByRole("searchbox",{name:"Search components"});
+    const updatesReview = wide.getByRole("button",{name:"Review updates"});
+    const tritonAlternative = wide.getByRole("checkbox",{name:"Select FlashAttention (Triton) for review",exact:true});
+    const ckAlternative = wide.getByRole("checkbox",{name:"Select FlashAttention (CK) for review",exact:true});
+    await componentSearch.fill("flashattention");
+    await tritonAlternative.focus();
+    await wide.keyboard.press("Space");
+    assert.equal(await updatesReview.isDisabled(),false);
+    await ckAlternative.focus();
+    await wide.keyboard.press("Space");
+    assert.equal(await ckAlternative.evaluate(control => document.activeElement === control),true);
+    const conflict = wide.getByRole("status").getByText(/Deselect all but one option from this group: FlashAttention \(Triton\), FlashAttention \(CK\)\./);
+    await conflict.waitFor();
+    assert.equal(await updatesReview.getAttribute("aria-describedby"),"selection-conflict");
+    assert.equal(await updatesReview.isDisabled(),true);
+    await wide.setViewportSize({width:600,height:480});
+    await noOverflow(wide,"catalog selection conflict 600");
+    await audit(wide,"catalog selection conflict at 600");
+    await wide.setViewportSize({width:1440,height:900});
+    await wide.getByRole("button",{name:"Clear selection"}).focus();
+    await wide.keyboard.press("Tab");
+    assert.equal(await wide.evaluate(() => document.activeElement.dataset.component),"flash-attn");
+    assert.equal(await wide.getByRole("dialog").count(),0);
+    assert.equal(await wide.evaluate(() => window.fixtureCalls.some(([name]) => name === "open_terminal")),false);
+
+    await componentSearch.fill("flashattention (triton)");
+    assert.equal(await ckAlternative.count(),0);
+    await wide.getByText("2 selected across all filters",{exact:true}).waitFor();
+    await conflict.waitFor();
+    assert.equal(await updatesReview.isDisabled(),true);
+    await tritonAlternative.focus();
+    await wide.keyboard.press("Space");
+    await conflict.waitFor({state:"hidden"});
+    assert.equal(await updatesReview.getAttribute("aria-describedby"),null);
+    assert.equal(await updatesReview.isDisabled(),false);
+    await updatesReview.focus();
+    await wide.keyboard.press("Enter");
+    await wide.getByText("rusty-stack update flash-attn-ck",{exact:true}).waitFor();
+    await wide.keyboard.press("Escape");
+    await wide.getByRole("dialog").waitFor({state:"hidden"});
+    assert.equal(await wide.evaluate(() => window.fixtureCalls.some(([name]) => name === "open_terminal")),false);
+    await wide.getByRole("button",{name:"Clear selection"}).click();
+    await componentSearch.fill("migraphx");
     assert.equal(await wide.locator(".component:not([hidden])").count(),2);
     assert.equal(await catalogIdentity(),true);
     assert.equal(await wide.getByRole("checkbox",{name:"Select ROCm for review",exact:true}).count(),0);
@@ -242,6 +296,11 @@ const runAll = async () => {
     await wide.getByText("Cancelled",{exact:true}).waitFor();
     await wide.getByRole("button",{name:"Run installation verification"}).click();
     await wide.getByText("Check failed",{exact:true}).waitFor();
+    assert.equal(await wide.locator("#operation pre").count(),0);
+    await wide.getByText("Raw CLI output",{exact:true}).click();
+    await wide.getByText("CLI diagnostics",{exact:true}).click();
+    await wide.getByRole("region",{name:"CLI output"}).waitFor();
+    await wide.getByRole("region",{name:"CLI diagnostics"}).waitFor();
     assert.equal(await wide.locator("#operation pre.output script").count(),0);
     assert.match(await wide.getByLabel("CLI output",{exact:true}).textContent(),/not markup/);
     assert.match(await wide.getByLabel("CLI diagnostics",{exact:true}).textContent(),/<b>not markup<\/b>/);
@@ -263,19 +322,89 @@ const runAll = async () => {
     assert.equal(await scanResults.getByRole("listitem").count(),1);
     await scanResults.getByText("PyTorch",{exact:true}).waitFor();
     assert.equal(await scanResults.getByText("MIGraphX",{exact:true}).count(),0);
-    await wide.getByLabel("CLI diagnostics",{exact:true}).getByText("Fixture manifest warning.").waitFor();
+    await wide.getByText("CLI diagnostics",{exact:true}).click();
+    await wide.getByRole("region",{name:"CLI diagnostics"}).getByText("Fixture manifest warning.").waitFor();
     await wide.getByRole("button",{name:"Run benchmark list"}).click();
     await wide.getByText("Command finished",{exact:true}).waitFor();
+    assert.equal(await wide.getByText(/gpu-capability/).count(),0);
+    await wide.getByText("Raw CLI output",{exact:true}).click();
     await wide.getByText(/gpu-capability/).waitFor();
     await screenshot(wide,"checks-output-1440");
     const raced = await newPage({viewport:{width:900,height:680}},{completeBeforeCancel:true,smoke:false});
     await raced.goto(origin + "/#checks");
     await raced.getByRole("button",{name:"Run update scan"}).click();
     await raced.getByRole("button",{name:"Cancel check"}).click();
+    await raced.getByText("Raw CLI output",{exact:true}).click();
     await raced.getByText("Actual result won cancellation race").waitFor();
     assert.equal(await raced.getByText("Cancelled",{exact:true}).count(),0);
     assert.equal(await raced.evaluate(() => window.fixtureCalls.some(([name]) => name === "ui_ready")),false);
     await raced.close();
+    const large = await newPage({viewport:{width:1000,height:720}},{largeStreams:true,smoke:false,deferProbe:true});
+    await large.goto(origin + "/#checks");
+    await large.getByRole("button",{name:"CLI detected"}).waitFor();
+    await large.evaluate(() => {
+      window.qaStableChrome = ["platform","desktop-version","connection-label"].map(id => document.getElementById(id).firstChild);
+      window.qaStableCheck = document.querySelector('[data-check="benchmarks"]');
+    });
+    const runLarge = large.getByRole("button",{name:"Run benchmark list"});
+    const showOutput = large.locator('[data-report-stream="output"] summary');
+    const showDiagnostics = large.locator('[data-report-stream="diagnostics"] summary');
+    const outputText = large.getByRole("region",{name:"CLI output"});
+    const diagnosticsText = large.getByRole("region",{name:"CLI diagnostics"});
+    const currentStream = (prefix,character) => prefix + character.repeat(128 * 1024 - prefix.length);
+    await runLarge.click();
+    await showOutput.waitFor();
+    assert.equal(await large.locator("#operation pre").count(),0);
+    assert.ok(await large.locator("#operation").textContent().then(text => text.length < 500));
+    assert.equal(await large.evaluate(() => {
+      return window.qaStableCheck === document.querySelector('[data-check="benchmarks"]')
+        && ["platform","desktop-version","connection-label"].every((id,i) => document.getElementById(id).firstChild === window.qaStableChrome[i]);
+    }),true,"Stable check controls and static chrome must not be replaced by a result");
+    await showOutput.focus();
+    await large.keyboard.press("Enter");
+    await outputText.waitFor();
+    assert.equal(await outputText.textContent(),currentStream("stdout 1 <script>not executed</script>\r\n","x"));
+    assert.equal(await diagnosticsText.count(),0);
+    await showDiagnostics.focus();
+    await large.keyboard.press("Space");
+    await diagnosticsText.waitFor();
+    assert.equal(await diagnosticsText.textContent(),currentStream("stderr 1 <b>not markup</b>\r\n","y"));
+    assert.equal(await large.locator("#operation pre script,#operation pre b").count(),0);
+    await large.evaluate(() => {
+      window.qaStableDisclosures = Array.from(document.querySelectorAll("#operation pre"));
+    });
+    await large.getByRole("button",{name:"Refresh connection"}).click();
+    await large.getByRole("button",{name:"Detecting CLI…"}).waitFor();
+    await showDiagnostics.focus();
+    await large.evaluate(() => window.finishFixtureProbe());
+    await large.getByRole("button",{name:"CLI detected"}).waitFor();
+    assert.equal(await showDiagnostics.evaluate(summary => document.activeElement === summary),true,
+      "Completing a background refresh must not move focus from the expanded current report");
+    assert.equal(await large.evaluate(() => Array.from(document.querySelectorAll("#operation pre")).every((node,i) =>
+      node === window.qaStableDisclosures[i]) && document.querySelectorAll("#operation pre").length === 2),true,
+      "Refreshing host status must not rebuild expanded result streams");
+    await showOutput.focus();
+    await large.keyboard.press("Enter");
+    await outputText.waitFor({state:"detached"});
+    assert.equal(await showOutput.evaluate(summary => document.activeElement === summary),true);
+    await runLarge.click();
+    await showOutput.waitFor();
+    assert.equal(await large.locator("#operation pre").count(),0);
+    await showOutput.focus();
+    await large.keyboard.press("Enter");
+    await outputText.waitFor();
+    assert.equal(await outputText.textContent(),currentStream("stdout 2 <script>not executed</script>\r\n","x"));
+    assert.equal(await diagnosticsText.count(),0);
+    await large.getByRole("navigation").getByRole("link",{name:"Overview"}).click();
+    await large.getByRole("navigation").getByRole("link",{name:"Checks"}).click();
+    await showDiagnostics.waitFor();
+    assert.equal(await large.locator("#operation pre").count(),0);
+    await showDiagnostics.focus();
+    await large.keyboard.press("Enter");
+    await diagnosticsText.waitFor();
+    assert.equal(await diagnosticsText.textContent(),currentStream("stderr 2 <b>not markup</b>\r\n","y"));
+    await large.close();
+
     const startCalls = await wide.evaluate(() => window.fixtureCalls.length);
     await wide.waitForTimeout(700); // Intentional idle observation interval; not used for synchronization.
     assert.equal(await wide.evaluate(() => window.fixtureCalls.length),startCalls,"idle app must not poll the native bridge");
@@ -374,7 +503,7 @@ const runAll = async () => {
     await disconnected.getByRole("button",{name:"Desktop connection unavailable"}).waitFor();
     assert.equal(await disconnected.locator(".component").count(),0);
     assert.deepEqual(errors,[]);
-    console.log("UI smoke passed: connected/disconnected/retry, 22 manifest entries, search and category composition, selected terminals, confirmation/focus/Escape, check cancellation, verification failure and structured report, scan summary, raw fallback, diagnostics/truncation, benchmark output, walkthrough persistence, Windows and Flatpak semantics, 1920/1440/900/600/300 CSS px, reduced motion, no idle IPC.");
+    console.log("UI smoke passed: connected/disconnected/retry, 22 manifest entries, search and category composition, selected terminals, confirmation/focus/Escape, check cancellation, verification failure and structured report, scan summary, raw fallback, diagnostics/truncation, 128 KiB exact lazy streams, stable controls, benchmark output, walkthrough persistence, Windows and Flatpak semantics, 1920/1440/900/600/300 CSS px, reduced motion, no idle IPC.");
   } finally { await browser.close(); }
 };
 try { await runAll(); }

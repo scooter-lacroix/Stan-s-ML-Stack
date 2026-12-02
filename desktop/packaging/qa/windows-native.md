@@ -24,7 +24,9 @@ changes app source, runtime sandbox or other applications.
   Catalog and Guided Setup at both sizes; verify the canonical live catalog,
   no horizontal layout overflow, and WebView focus/Tab/Enter navigation.
   The report separately says whether each window fits the virtual work
-  area, including the first visible window before any QA resizing.
+  area. The very first visible window must be fully inside its current monitor
+  work area, including on monitors whose coordinates start below zero. The
+  exact screen rectangles are recorded before the test can change window size.
 - **Cold and idle:** process-tree snapshots provide sampled working-set and
   private-commit bytes, not unique RSS/PSS. Matched-identity cumulative CPU
   deltas over five seconds express percent of one core; appeared/exited
@@ -37,6 +39,18 @@ changes app source, runtime sandbox or other applications.
   and max, plus interval counts above 16.67, 20 and 33.33 ms. These are
   scheduling intervals, not physical presentation or certification on actual
   GPU/display hardware. The test does not run WSL component installation.
+- **Optional real ETW presentation:** set `RUSTY_QA_PRESENTMON` to the absolute
+  path of the official portable `PresentMon-2.6.0-x64.exe` from the
+  [Intel release](https://github.com/GameTechDev/PresentMon/releases/tag/v2.6.0).
+  The driver verifies its pinned SHA-256 before executing. No package install,
+  service, driver, elevation, group change, global setting, input telemetry or
+  raw ETL file. It scopes a unique short ETW session to one already-owned
+  WebView2 GPU child (or a single renderer if no GPU process is present), then
+  distinguishes one evidenced swapchain of a visible native window during
+  a real catalog keyboard-scroll QPC interval. Output is displayed-interval
+  counts and percentiles from virtual DWM only. Incomplete/sparse data,
+  absent motion, ambiguous swapchains, target churn and insufficient ETW
+  privilege all say unverified. The default runner token is never changed.
 - **Incomplete CDP probe:** if WebView2 debugging is refused, capture
   foreground-verified, window-only screenshots and idle/geometry with native
   Win32. Windows PowerShell's stock UI Automation checks accessible nav focus,

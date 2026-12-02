@@ -124,6 +124,31 @@ async function blankAndSimpleControl() {
   return {blank,simple,simpleInteractive};
 }
 
+async function optionalCssAblations() {
+  if (process.env.RUSTY_QA_CSS_ABLATIONS !== "1") return null;
+  const {pid,win} = await openPackagedSession();
+  await resize(win,1600,960);
+  const pure = () => nativeFrameSample(pid,{observeMemory:false});
+  const record = {unmodified:await pure()};
+  // QA-only stylesheet overrides, applied in a fresh session after all
+  // acceptance evidence. No screenshots of these unshipped appearances.
+  for (const [name,rules] of Object.entries({
+    muteArtworkPaint:[".hero-art{visibility:hidden!important}"],
+    oldCatalogReflow:["html{scrollbar-gutter:auto!important}",
+      ".catalog-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,19rem),1fr))!important}"]
+  })) {
+    const stylesheet = "Array.from(document.styleSheets).find(s=>s.href?.endsWith('/app.css'))";
+    await execution("const sheet=" + stylesheet + "; for(const rule of " + JSON.stringify(rules) + ") sheet.insertRule(rule,sheet.cssRules.length);");
+    try {
+      record[name] = await pure();
+    } finally {
+      await execution("const sheet=" + stylesheet + "; for(let i=0;i<" + rules.length + ";i++) sheet.deleteRule(sheet.cssRules.length-1);");
+    }
+  }
+  await closePackagedSession();
+  return record;
+}
+
 async function nativeFrameSample(pid,{observeMemory=true} = {}) {
   await execution(startRecorder);
   const samples = observeMemory ? [sampleProcessTree(pid)] : [];
@@ -174,6 +199,19 @@ try {
   // launcher audit runs before the CLI and never changes its stdout.
   await navigate("checks","Check your workstation.");
   await click('[data-check="benchmarks"]');
+  await until(async () => {
+    const status = await execution("return document.querySelector('#operation .badge')?.textContent;");
+    if (status === "Check failed") {
+      if (await execution("return Boolean(document.querySelector('#operation details[data-report-stream=diagnostics]'));")) {
+        await click('#operation details[data-report-stream="diagnostics"] summary');
+        const detail = await until(() => execution("return document.querySelector('#operation details[data-report-stream=diagnostics] pre')?.textContent;"),"CLI failure details");
+        throw Error(detail);
+      }
+      throw Error("The genuine CLI check did not finish successfully.");
+    }
+    return status === "Command finished";
+  },"genuine Rusty Stack CLI completion");
+  await click('#operation details[data-report-stream="output"] summary');
   const cliOutput = await until(async () => {
     const result = await execution("return {status:document.querySelector('#operation .badge')?.textContent, output:document.querySelector('#operation pre.output')?.textContent, diagnostics:document.querySelector('#operation pre[aria-label=\"CLI diagnostics\"]')?.textContent};");
     if (result.status === "Check failed") throw Error(result.diagnostics || result.output || "The real CLI check failed.");
@@ -240,13 +278,14 @@ try {
   const webkitUserAgent = await execution("return navigator.userAgent;");
   await closePackagedSession();
   const controls = await blankAndSimpleControl();
+  const cssAblations = await optionalCssAblations();
   const evidence = {
     mode:"Extracted release AppImage, real WebKitGTK under a software Xvfb display",
     limitations:"WebKit rAF timestamps measure browser scheduling, not physical compositor presentation. RSS includes shared mappings; PSS can be unavailable. No hardware GPU, display refresh, or low-end host claim.",
     host:{os:os.release(),arch:os.arch(),cpu:os.cpus()[0]?.model,logicalCpus:os.availableParallelism(),
       webkitUserAgent, display:process.env.DISPLAY},
     viewports,idle,interaction,pureFrameInteraction,beforeSnapshots,afterPrimaryInteraction,visualComparisons,
-    liveBackdropInteraction,pureLiveBackdropInteraction,controls,hostOperation:{arguments:["bench","--list"],audit:hostAudit.trim()}
+    liveBackdropInteraction,pureLiveBackdropInteraction,controls,cssAblations,hostOperation:{arguments:["bench","--list"],audit:hostAudit.trim()}
   };
   await writeFile(path.join(out,"native-linux-ui.json"),JSON.stringify(evidence,null,2) + "\n");
   console.log("Native UI metrics (software virtual display): " + JSON.stringify({
@@ -269,6 +308,8 @@ try {
     idleMs:idle.elapsedMs, idleCpuPercentOfOneCore:idle.cpuPercentOfOneCore, idleRssKiB:idle.after.totalRssKiB,
     idlePssKiB:idle.after.totalPssKiB, maxObservedRssKiB:interaction.maxObservedRssKiB, maxObservedPssKiB:interaction.maxObservedPssKiB
   }));
+  if (cssAblations) console.log("Optional test-only CSS controls: " + JSON.stringify(
+    Object.fromEntries(Object.entries(cssAblations).map(([name,trace])=>[name,trace.phaseTrace]))));
   console.log("Verified real native AppImage, 9 screenshots, responsive layout, catalog search, keyboard focus, guide navigation and genuine bench --list through the host.");
 } finally {
   if (id) await api("DELETE","/session/" + id,undefined,5000).catch(error => console.error(error.message));

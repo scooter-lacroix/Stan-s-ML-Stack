@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory=$true)][int] $AppPid,
-    [Parameter(Mandatory=$true)][ValidateSet('Overview', 'Catalog', 'Guide')][string] $Route
+    [Parameter(Mandatory=$true)][ValidateSet('Overview', 'Catalog', 'Guide', 'Scroll')][string] $Route
 )
 # Windows PowerShell 5.1 ships the native .NET Framework UI Automation client.
 # Every accessibility query starts at the owned installed app's HWND.
@@ -46,8 +46,9 @@ public static class RustyQaKeys {
         // Never queue a key to a process whose window we did not launch.
         if (GetForegroundWindow() != hwnd)
             throw new InvalidOperationException("The installed app lost native foreground focus.");
-        var down = new Input { type=1, value=new InputUnion { key=new KeyInput { vk=vk } } };
-        var up = new Input { type=1, value=new InputUnion { key=new KeyInput { vk=vk, flags=2 } } };
+        uint extended = vk >= 33 && vk <= 40 ? 1u : 0u; // KEYEVENTF_EXTENDEDKEY for navigation keys.
+        var down = new Input { type=1, value=new InputUnion { key=new KeyInput { vk=vk, flags=extended } } };
+        var up = new Input { type=1, value=new InputUnion { key=new KeyInput { vk=vk, flags=extended | 2u } } };
         if (SendInput(2, new [] { down, up }, Marshal.SizeOf(typeof(Input))) != 2)
             throw new Win32Exception(Marshal.GetLastWin32Error(), "Sending native keyboard input failed.");
     }
@@ -92,6 +93,34 @@ function Assert-Focus {
         $candidate = Find-AppControl $Name
         $null -ne $candidate -and $candidate.Current.HasKeyboardFocus
     } "keyboard focus on '$Name'"
+}
+
+if ($Route -eq 'Scroll') {
+    # Exercise real scrolling at approximately held-key autorepeat cadence.
+    # UIA coordinates prove movement, while QPC limits PresentMon analysis to
+    # the active input interval. No idle gap is treated as a dropped frame.
+    $search = Wait-AppState { Find-AppControl 'Search components' } 'catalog search'
+    $initial = $search.Current.BoundingRectangle.Top
+    $moved = $false
+    $presses = 0
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $qpcStartMs = [Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency
+    while ($clock.ElapsedMilliseconds -lt 4500) {
+        $key = if (([Math]::Floor($presses / 20) % 2) -eq 0) { 40 } else { 38 }
+        [RustyQaKeys]::Press($window, $key) # VK_DOWN, then VK_UP
+        $presses++
+        Start-Sleep -Milliseconds 70
+        if (-not $moved -and ($presses % 8) -eq 0) {
+            $current = Find-AppControl 'Search components'
+            if ($null -ne $current) {
+                $moved = $current.Current.IsOffscreen -or [Math]::Abs($current.Current.BoundingRectangle.Top - $initial) -gt 20
+            }
+        }
+    }
+    $qpcEndMs = [Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency
+    if (-not $moved) { throw 'Owned catalog did not show a native scroll offset, so no frame sample is certified.' }
+    Write-Output (@{ route=$Route; presses=$presses; qpcStartMs=$qpcStartMs; qpcEndMs=$qpcEndMs; observedMovement=$true } | ConvertTo-Json -Compress)
+    exit 0
 }
 
 $destinations = @{

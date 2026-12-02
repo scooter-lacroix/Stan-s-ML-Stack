@@ -1,5 +1,6 @@
+import {createChecksView} from "./checks-view.mjs";
 import {parseCheckReport} from "./reports.mjs";
-import {banner, canLaunch, catalogCards, catalogNotice, checkList, checks, components, esc, finalStep, guide, icon, indexCatalog, overview, routes, runtimeTitle, scopeName, terminalActions} from "./presentation.mjs";
+import {banner, canLaunch, canRunChecks, catalogCards, catalogNotice, checkList, components, esc, finalStep, guide, icon, indexCatalog, overview, routes, runtimeTitle, scopeName, terminalActions} from "./presentation.mjs";
 
 const view = document.getElementById("view");
 const modal = document.getElementById("confirmation");
@@ -64,32 +65,68 @@ function focusIdentity(node = document.activeElement) {
 function refocus(saved) {
   if (!saved) return;
   const node = view.querySelector(saved.selector);
-  if (node && !node.disabled) node.focus({preventScroll:true});
-  else view.focus({preventScroll:true});
+  const target = node && !node.disabled ? node : view;
+  if (document.activeElement !== target) target.focus({preventScroll:true});
 }
 
-const views = {overview,checks,guide};
+const views = {overview,guide};
 let catalogMount = null;
+const checksView = createChecksView(view);
+const rail = {
+  links:new Map(Array.from(document.querySelectorAll("[data-route]"),link => [link.dataset.route,link])),
+  platform:document.getElementById("platform"),
+  version:document.getElementById("desktop-version"),
+  connection:document.getElementById("connection"),
+  label:document.getElementById("connection-label"),
+  active:null
+};
+let noticeNode = null;
+let renderedNotice = null;
+
+function writeText(node,text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function syncRail() {
+  if (rail.active !== state.view) {
+    rail.links.get(rail.active)?.removeAttribute("aria-current");
+    rail.links.get(state.view)?.setAttribute("aria-current","page");
+    rail.active = state.view;
+  }
+  writeText(rail.platform,state.platform === "windows" ? "Windows / WSL"
+    : state.platform === "linux" ? (state.sandbox === "flatpak" ? "Linux / Flatpak" : "Linux workstation") : "Workstation");
+  writeText(rail.version,state.version ? "Desktop " + state.version : "Rusty Stack");
+  const connection = state.probing ? "loading" : state.runtime.available === true ? "available" : state.runtime.available === false ? "unavailable" : "loading";
+  if (rail.connection.dataset.state !== connection) rail.connection.dataset.state = connection;
+  writeText(rail.label,runtimeTitle(state));
+}
+
+function syncNotice() {
+  if (!state.notice) {
+    noticeNode?.remove();
+    noticeNode = renderedNotice = null;
+  } else if (state.notice !== renderedNotice || !noticeNode?.isConnected) {
+    noticeNode?.remove();
+    noticeNode = document.createElement("div");
+    noticeNode.className = "spaced-notice";
+    noticeNode.innerHTML = banner(state.notice.title,state.notice.detail,
+      '<button type="button" class="button ghost" data-action="dismiss">Dismiss notice</button>',state.notice.error);
+    view.prepend(noticeNode);
+    renderedNotice = state.notice;
+  }
+}
+
 function render() {
   const saved = focusIdentity();
-  document.querySelectorAll("[data-route]").forEach(link => {
-    if (link.dataset.route === state.view) link.setAttribute("aria-current","page");
-    else link.removeAttribute("aria-current");
-  });
-  document.getElementById("platform").textContent = state.platform === "windows" ? "Windows / WSL"
-    : state.platform === "linux" ? (state.sandbox === "flatpak" ? "Linux / Flatpak" : "Linux workstation") : "Workstation";
-  document.getElementById("desktop-version").textContent = state.version ? "Desktop " + state.version : "Rusty Stack";
-  document.getElementById("connection").dataset.state = state.probing ? "loading" : state.runtime.available === true ? "available" : state.runtime.available === false ? "unavailable" : "loading";
-  document.getElementById("connection-label").textContent = runtimeTitle(state);
-  if (state.view === "components") {
-    syncCatalog();
-    view.querySelector(":scope > .spaced-notice")?.remove();
-  } else {
+  syncRail();
+  if (state.view !== "checks") checksView.reset();
+  if (state.view === "components") syncCatalog();
+  else {
     catalogMount = null;
-    view.innerHTML = views[state.view](state);
+    if (state.view === "checks") checksView.update(state);
+    else view.innerHTML = views[state.view](state);
   }
-  if (state.notice) view.insertAdjacentHTML("afterbegin", '<div class="spaced-notice">' + banner(state.notice.title,state.notice.detail,
-    '<button type="button" class="button ghost" data-action="dismiss">Dismiss notice</button>', state.notice.error) + '</div>');
+  syncNotice();
   refocus(saved);
 }
 
@@ -177,12 +214,35 @@ async function refresh() {
 
 function renderSelection() {
   if (!catalogMount) return;
-  const {count,clear,review} = catalogMount;
+  const {count,clear,review,conflicted} = catalogMount;
   const selected = state.selected.size;
   const label = selected + " selected" + (selected ? " across all filters" : "");
   if (count.textContent !== label) count.textContent = label;
   clear.disabled = !selected;
-  review.disabled = !selected || !canLaunch(state,"update");
+  review.disabled = !selected || conflicted || !canLaunch(state,"update");
+}
+
+function validateCatalogSelection() {
+  const mount = catalogMount;
+  if (!mount) return;
+  const groups = new Map();
+  for (const id of state.selected) {
+    const row = mount.rows.get(id);
+    const group = row?.item.exclusiveGroup;
+    if (!group) continue;
+    const names = groups.get(group);
+    if (names) names.push(row.title);
+    else groups.set(group,[row.title]);
+  }
+  const conflicts = [...groups.values()].filter(names => names.length > 1);
+  const message = conflicts.length ? ". Deselect all but one option " + (conflicts.length === 1 ? "from this group: " : "from each group: ")
+    + conflicts.map(names => names.join(", ")).join("; ") + "." : "";
+  if (mount.conflict.textContent !== message) {
+    mount.conflict.textContent = message;
+    if (message) mount.review.setAttribute("aria-describedby","selection-conflict");
+    else mount.review.removeAttribute("aria-describedby");
+  }
+  mount.conflicted = conflicts.length > 0;
 }
 
 function syncCatalog() {
@@ -193,6 +253,8 @@ function syncCatalog() {
       empty:document.getElementById("catalog-empty"),
       status:document.getElementById("catalog-status"),
       count:document.getElementById("selection-count"),
+      conflict:document.getElementById("selection-conflict"),
+      conflicted:false,
       clear:view.querySelector('[data-action="clear"]'),
       review:view.querySelector('[data-terminal="update"]'),
       source:null,
@@ -207,11 +269,12 @@ function syncCatalog() {
     mount.empty.insertAdjacentHTML("beforebegin",catalogCards(entries,state.selected));
     mount.rows.clear();
     // The template emits one card per index entry in the same manifest order.
-    for (const [position,{item,search}] of entries.entries()) {
+    for (const [position,{item,title,search}] of entries.entries()) {
       const card = mount.list.children[position];
-      mount.rows.set(item.id,{category:item.category,search,card,checkbox:card.querySelector("[data-component]")});
+      mount.rows.set(item.id,{item,title,search,card,checkbox:card.querySelector("[data-component]")});
     }
     mount.source = state.catalog;
+    validateCatalogSelection();
   }
   filterCatalog();
   renderSelection();
@@ -229,7 +292,7 @@ function filterCatalog(feedback = false) {
   const category = state.category;
   let hasMatch = false;
   for (const row of rows.values()) {
-    const hidden = !((!category || row.category === category) && (!query || row.search.includes(query)));
+    const hidden = !((!category || row.item.category === category) && (!query || row.search.includes(query)));
     if (row.card.hidden !== hidden) row.card.hidden = hidden;
     hasMatch ||= !hidden;
   }
@@ -247,7 +310,7 @@ function filterCatalog(feedback = false) {
 }
 
 async function runCheck(kind) {
-  if (!Object.hasOwn(checkList,kind) || state.job || state.launching || state.probing || state.runtime.available !== true) return;
+  if (!Object.hasOwn(checkList,kind) || !canRunChecks(state)) return;
   const job = {kind,route:state.view,focus:focusIdentity(),cancelPending:false,cancelRequested:false,cancelError:""};
   state.job = job;
   state.result = null;
@@ -291,7 +354,7 @@ function cancelCheck() {
 function confirmTerminal(action, origin) {
   if (!Object.hasOwn(terminalActions,action) || !canLaunch(state,action) || modal.open || state.launching) return;
   const components = action === "update" ? state.catalog.map(item => item.id).filter(id => state.selected.has(id)) : [];
-  if (action === "update" && !components.length) return;
+  if (action === "update" && (!components.length || catalogMount?.conflicted)) return;
   state.handoff = {action, components, origin, route:state.view, focus:focusIdentity(origin)};
   const details = terminalActions[action];
   const command = [details.command,...components].join(" ");
@@ -380,6 +443,7 @@ function handleAction(action) {
       if (row) row.checkbox.checked = false;
     }
     state.selected.clear();
+    validateCatalogSelection();
     renderSelection();
     document.getElementById("catalog-search")?.focus();
   }
@@ -433,6 +497,7 @@ view.addEventListener("change", event => {
   if (catalogMount?.rows.get(id)?.checkbox === target) {
     if (target.checked) state.selected.add(id);
     else state.selected.delete(id);
+    validateCatalogSelection();
     renderSelection();
   }
 });

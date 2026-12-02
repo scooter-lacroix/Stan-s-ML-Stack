@@ -151,7 +151,7 @@ export function catalogCards(entries, selected) {
 }
 function catalogBar(state) {
   const count = state.selected.size;
-  return '<span class="quiet" aria-live="polite" id="selection-count">' + count + ' selected' + (count ? ' across all filters' : '') + '</span>'
+  return '<span class="quiet" role="status"><span id="selection-count">' + count + ' selected' + (count ? ' across all filters' : '') + '</span><strong id="selection-conflict"></strong></span>'
     + '<div class="actions">' + button("Clear selection","action","clear","ghost","",!count) + launch(state,"update","Review updates","primary",!count) + '</div>';
 }
 export function catalogNotice(state) {
@@ -187,10 +187,8 @@ function reportSummary(report) {
       + '</div>' + badge(item.classification,item.classification === "safe" ? "ok" : "gold") + '</li>').join("");
   return '<p class="report-count">' + line + '</p>' + (visible ? '<ul class="report-list" aria-label="Visible update entries">' + rows + '</ul>' : '');
 }
-function outputView(result) {
-  if (!result.output) return "";
-  const output = '<pre class="output" tabindex="0" role="region" aria-label="CLI output">' + esc(result.output) + '</pre>';
-  return result.report ? '<details class="report-raw"><summary>Raw CLI output</summary>' + output + '</details>' : output;
+function streamDisclosure(stream,label) {
+  return '<details class="report-raw" data-report-stream="' + stream + '"><summary>' + label + '</summary></details>';
 }
 
 export function operation(state) {
@@ -210,16 +208,25 @@ export function operation(state) {
     + (Number.isInteger(result.exitCode) ? " Exit code: " + result.exitCode + "." : "") + '</p>'
     + (result.outputTruncated ? '<p class="quiet">The CLI output exceeded the capture limit. Partial output is shown without a structured summary.</p>' : '')
     + (result.diagnosticsTruncated ? '<p class="quiet">The CLI diagnostics exceeded the capture limit. Partial diagnostics are shown.</p>' : '')
-    + reportSummary(result.report) + outputView(result)
-    + (result.diagnostics ? '<h3 class="diagnostic-title">CLI diagnostics</h3><pre class="output" tabindex="0" role="region" aria-label="CLI diagnostics">' + esc(result.diagnostics) + '</pre>' : '')
+    + reportSummary(result.report)
+    + (result.output ? streamDisclosure("output","Raw CLI output") : '')
+    + (result.diagnostics ? streamDisclosure("diagnostics","CLI diagnostics") : '')
     + '</section>';
 }
+export function canRunChecks(state) {
+  return !state.job && !state.launching && !state.probing && state.runtime.available === true;
+}
+
+export function checkStatus(state) {
+  return banner(runtimeTitle(state), scopeName(state) + ": " + state.runtime.detail,
+    refresh(state) + (state.runtime.available !== true ? go("Open guide","guide","ghost") : ""),state.startup === "error");
+}
+
 export function checks(state) {
   return heading("RUNTIME & ACTIVITY","Check your workstation.","These checks inspect the CLI’s target environment without installing or updating components.")
-    + banner(runtimeTitle(state), scopeName(state) + ": " + state.runtime.detail, refresh(state) + (state.runtime.available !== true ? go("Open guide","guide","ghost") : ""),state.startup === "error")
-    + '<div class="check-grid">' + Object.entries(checkList).map(([key,item]) => '<section class="surface check">' + box(item.icon,item.tone)
-      + '<h2>' + item.title + '</h2><p class="quiet">' + item.description + '</p>' + button("Run " + item.short.toLowerCase(),"check",key,"secondary","arrow",!!state.job || state.probing || state.runtime.available !== true) + '</section>').join("") + '</div>'
-    + '<div id="operation">' + operation(state) + '</div>';
+    + '<div id="check-runtime"></div><div class="check-grid">' + Object.entries(checkList).map(([key,item]) => '<section class="surface check">' + box(item.icon,item.tone)
+      + '<h2>' + item.title + '</h2><p class="quiet">' + item.description + '</p>' + button("Run " + item.short.toLowerCase(),"check",key,"secondary","arrow",!canRunChecks(state)) + '</section>').join("") + '</div>'
+    + '<div id="operation"></div>';
 }
 
 const guideSteps = ["Choose where your tools run","Connect the Rusty Stack CLI","Check before you change","Install the stack"];

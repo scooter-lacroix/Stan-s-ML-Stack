@@ -34,7 +34,7 @@ public static class RustyQaWin32 {
 
     public class WindowSample {
         public int dpi, clientWidth, clientHeight, outerX, outerY, outerWidth, outerHeight;
-        public int workWidth, workHeight, clientX, clientY;
+        public int workX, workY, workWidth, workHeight, clientX, clientY;
         public bool withinWorkArea;
     }
 
@@ -135,6 +135,7 @@ public static class RustyQaWin32 {
                     dpi = dpi, clientWidth = client.right, clientHeight = client.bottom,
                     outerWidth = outer.right - outer.left, outerHeight = outer.bottom - outer.top,
                     outerX = outer.left, outerY = outer.top,
+                    workX = info.work.left, workY = info.work.top,
                     workWidth = info.work.right - info.work.left, workHeight = info.work.bottom - info.work.top,
                     withinWorkArea = withinWorkArea, clientX = origin.x, clientY = origin.y
                 };
@@ -193,6 +194,20 @@ while ($null -ne ($line = [Console]::ReadLine())) {
             }
             'processes' {
                 $sample = @([RustyQaWin32]::ProcessTree([uint32]$request.pid))
+            }
+            'webview-roles' {
+                # Only inspect command-line flags of separately verified descendants.
+                # Output a role and identity, never the command line itself.
+                $sample = @(
+                    foreach ($entry in [RustyQaWin32]::ProcessTree([uint32]$request.pid)) {
+                        if ($entry.name -ne 'msedgewebview2') { continue }
+                        $info = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $entry.pid) -Property ProcessId, ParentProcessId, CommandLine
+                        if ($null -ne $info -and $info.ParentProcessId -eq $entry.parent -and
+                            $info.CommandLine -match '(?:^|[\s"])--type=(gpu-process|renderer)(?:[\s"]|$)') {
+                            @{ pid=$entry.pid; startTicks=$entry.startTicks; role=$Matches[1] }
+                        }
+                    }
+                )
             }
             'screen' {
                 # Do not read the rest of the desktop or an obscured window.

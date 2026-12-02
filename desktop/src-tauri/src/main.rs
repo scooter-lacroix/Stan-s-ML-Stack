@@ -1,11 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod first_window;
 use rusty_stack_desktop_engine as engine;
 use serde::Serialize;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex, MutexGuard,
 };
-use tauri::State;
+use tauri::{Manager, State};
 use tokio::sync::{watch, Semaphore};
 
 struct Workbench {
@@ -149,6 +150,18 @@ fn ui_ready(
 fn main() {
     let smoke = std::env::args_os().skip(1).any(|arg| arg == "--smoke-test");
     tauri::Builder::default()
+        .setup(|app| {
+            let window = app.get_webview_window("main").ok_or_else(|| {
+                std::io::Error::other("configured main workbench window was not created")
+            })?;
+            if let Err(err) = first_window::fit(&window) {
+                // Don't strand the user in an invisible process if the window
+                // manager cannot supply or apply pre-show geometry.
+                eprintln!("Initial window fitting unavailable: {err}");
+            }
+            window.show()?;
+            Ok(())
+        })
         .manage(Workbench {
             check: Mutex::new(None),
             probe: Semaphore::new(1),

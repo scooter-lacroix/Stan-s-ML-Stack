@@ -39,6 +39,8 @@ jobs:
           cargo fmt --all -- --check
           cargo test --locked -p rusty-stack-desktop-engine
           cargo clippy --locked -p rusty-stack-desktop-engine --all-targets -- -D warnings
+      - name: Test diagnostic evidence scoring
+        run: node --test desktop/packaging/qa/frame-budget.test.mjs desktop/packaging/qa/windows-native-presentmon.test.mjs
       - name: Exercise Chromium UI interactions and axe accessibility
         run: |
           qa="$RUNNER_TEMP/rusty-desktop-browser-tools"
@@ -134,6 +136,8 @@ jobs:
           path: native-ui-evidence/
           if-no-files-found: error
           retention-days: 14
+      - name: Release gate | sustained 60 Hz in the hosted WebKit interaction
+        run: node desktop/packaging/qa/frame-budget.mjs native-ui-evidence/native-linux-ui.json
 
   flatpak:
     name: Linux x86_64 Flatpak build, install and launch
@@ -261,6 +265,20 @@ jobs:
           if ($saved -cne "$actual  $artifact") { throw 'Installed-Windows test bundle did not match its SHA-256 sidecar.' }
           New-Item -ItemType Directory -Path windows-native-evidence | Out-Null
           $saved | Set-Content -LiteralPath windows-native-evidence/package.sha256 -Encoding ascii
+          Remove-Item Env:RUSTY_QA_PRESENTMON -ErrorAction SilentlyContinue
+          # Optional portable collector for this diagnostic job only. Never
+          # install a service, elevate, or make the NSIS receipt depend on ETW.
+          $presentMon = Join-Path $env:RUNNER_TEMP 'PresentMon-2.6.0-x64.exe'
+          try {
+            Invoke-WebRequest -Uri 'https://github.com/GameTechDev/PresentMon/releases/download/v2.6.0/PresentMon-2.6.0-x64.exe' -OutFile $presentMon -TimeoutSec 20
+            $collectorHash = (Get-FileHash -LiteralPath $presentMon -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($collectorHash -cne 'b2a706bc6ad475749e3b7e3409263aa1e6906d45bdcf993f6dbc0f660188f1af') {
+              throw 'Pinned PresentMon checksum mismatch.'
+            }
+            $env:RUSTY_QA_PRESENTMON = $presentMon
+          } catch {
+            Write-Warning "Optional native frame instrumentation unavailable: $($_.Exception.Message)"
+          }
           & ./desktop/packaging/verify-nsis.ps1 -Installer $bundle -NativeQaOutput windows-native-evidence
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && steps.native-windows-ui.conclusion != 'skipped'

@@ -16,12 +16,13 @@ const catalog = manifest.components.map(item => ({
   id:item.id, version:item.version, category:item.category, validationTier:item.validation_tier,
   dependencies:item.dependencies ?? [], exclusiveGroup:item.exclusive_group ?? "", minRocmVersion:item.min_rocm_version ?? ""
 }));
-const names = ["index.html","app.css","app.mjs","presentation.mjs","reports.mjs","atelier.svg","mark.svg"];
+const names = ["index.html","app.css","app.mjs","presentation.mjs","reports.mjs","checks-view.mjs","atelier.svg","mark.svg"];
+const baselineFiles = new Set(execFileSync("git",["ls-tree","-r","--name-only",baselineRef,"desktop/ui"],{cwd:root,encoding:"utf8"}).trim().split("\n"));
 const mime = {"html":"text/html","css":"text/css","mjs":"text/javascript","svg":"image/svg+xml"};
 const assets = new Map();
 for (const name of names) {
   const path = "desktop/ui/" + name;
-  assets.set("/baseline/" + name,execFileSync("git",["show",baselineRef + ":" + path],{cwd:root}));
+  if (baselineFiles.has(path)) assets.set("/baseline/" + name,execFileSync("git",["show",baselineRef + ":" + path],{cwd:root}));
   assets.set("/candidate/" + name,await readFile(new URL(path,root)));
 }
 const server = createServer((req,res) => {
