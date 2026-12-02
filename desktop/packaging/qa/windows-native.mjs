@@ -255,8 +255,10 @@ async function uiAutomation(route) {
     assert.equal(description.observedMovement,true);
     assert.ok(description.presses >= 20,"The trace must contain real repeated keyboard scrolling.");
   } else if (route === "Frames") {
-    assert.ok(typeof description.captureJson === "string" && description.captureJson.length <= 300000,
-      "The local frame timing report must come from the bounded accessible readonly control.");
+    assert.ok(description.inputMode==="owned-pointer-focus-and-keyboard" &&
+      (description.captureJson===null || (typeof description.captureJson==="string" && description.captureJson.length<=300000)) &&
+      (description.failure || typeof description.captureJson==="string"),
+    "The local frame timing report must come from the bounded accessible readonly control.");
   } else {
     assert.deepEqual(description.nativeKeys,route === "Overview" ? ["Enter"] : ["Tab","Enter"]);
   }
@@ -299,22 +301,38 @@ async function attestOwnedProfile() {
 }
 
 async function optionalUiaFrames() {
-  const evidence = {verified:false,source:"read-only in-app frame timing and native keyboard UI Automation"};
+  const evidence = {verified:false,source:"read-only in-app frame timing with owned native pointer focus and keyboard navigation"};
   try {
     const viewport = await native.request({op:"frame-window",pid:app.pid,minWidth:minimum.minWidth,minHeight:minimum.minHeight});
     validateUiaFrameViewport(viewport,app.pid);
     evidence.viewport = viewport;
+    evidence.viewportPurpose = "largest fitting work-area viewport for the native same-route rail pointer focus; min and max functional checks remain separate";
+    console.log("Windows hybrid timing uses actual " + viewport.clientWidth + "×" + viewport.clientHeight +
+      " physical client at " + viewport.dpi + " DPI.");
     evidence.profileProof = {allocatedAtMs:profileAllocatedAtMs,before:await attestOwnedProfile()};
     const {captureJson,...observation} = await uiAutomation("Frames");
     evidence.observation = observation;
-    evidence.capture = JSON.parse(captureJson);
+    if (captureJson !== null) {
+      try { evidence.capture = JSON.parse(captureJson); }
+      catch (error) {
+        evidence.receiptParseError = error.message;
+        evidence.partialCaptureJson = captureJson; // already bounded and from the exact readonly app control
+        if (!observation.failure) throw error;
+      }
+    }
+    if (observation.failure) {
+      try { evidence.profileProof.after = await attestOwnedProfile(); }
+      catch (error) { evidence.profileEndError = error.message; }
+      const failure=observation.failure;
+      throw Error("Native UIA " + failure.stage + " (turn " + failure.turn + "): " + failure.reason);
+    }
     evidence.profileProof.after = await attestOwnedProfile();
     const verified = validateUiaFrameReceipt(evidence,app.pid);
     evidence.active = {captureId:verified.captureId,elapsedMs:verified.elapsedMs,
       completedNavigationPairs:verified.completedNavigationPairs,intervalCount:verified.framesMs.length};
     evidence.verified = true;
     console.log("Validated the local eight-second frame timing report via readonly UIA, with " +
-      verified.completedNavigationPairs + " native keyboard navigation pairs and " + verified.framesMs.length + " active rAF intervals.");
+      verified.completedNavigationPairs + " hybrid pointer/keyboard navigation pairs and " + verified.framesMs.length + " active rAF intervals.");
   } catch (error) {
     evidence.reason = String(error.stderr || error.message).trim().slice(0,2000);
     console.log("Windows UIA frame timing is unverified: " + evidence.reason);

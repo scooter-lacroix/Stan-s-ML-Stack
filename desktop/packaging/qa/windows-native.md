@@ -68,12 +68,17 @@ changes app source, runtime sandbox or other applications.
 - **Local timing when CDP and ETW are unavailable:** use the same installed
   app’s normal **Checks → Measure frame timing → Start 8-second capture**
   controls. The stock UI Automation helper verifies the owned foreground
-  HWND and uses native Shift+Tab and Enter for eight alternating
-  Components/Overview pairs. It verifies every focus move through the
-  owned UI Automation tree, without resetting focus during the capture,
-  and independently records the visible heading and timing of each route.
-  The real frame viewport is measured with the same DPI-adjusted minimum
-  and monitor work-area calculation used for cold startup. After natural completion, it opens
+  HWND and uses a hybrid pointer/keyboard workload for eight alternating
+  Components/Overview pairs. In each turn a physical-equivalent click gives
+  focus to the current route’s rail link without navigating. Win32 and UI
+  Automation both verify the click hits that exact unobscured owned link;
+  the old heading must stay the same. One native Tab or Shift+Tab reaches
+  the next rail link; Enter really activates it. The helper verifies the
+  newly focused link and the newly visible heading independently. It
+  measures the largest fitting real viewport so compact document scrolling
+  does not put the rail offscreen during capture, and records the actual
+  dimensions and DPI. Separate functional QA still tests keyboard-only
+  navigation and layouts at minimum and large sizes. After natural completion, it opens
   **Show frame timing JSON** and reads the readonly field through UI
   Automation's ValuePattern or readonly TextPattern. It never reads the
   clipboard or changes debugger, OS, user privileges, registry or sandbox
@@ -88,12 +93,15 @@ changes app source, runtime sandbox or other applications.
   The gate requires an actual leading rAF and one that reaches the
   requested eight-second deadline inside the recorder's 250 ms completion
   grace; elapsed time or the watchdog alone is not a full sample. It aligns
-  every app event to the external keyboard witness,
-  rejects missing or unfocused activity, and recomputes the interval from
+  each actual route event to the external hybrid witness,
+  rejects missing, obscured, off-target or unfocused activity, and recomputes the interval from
   raw timestamps before the first real key through the first frame after
   the final route arrival. It never uses the app's displayed percentiles
   as an authority. The downloadable report contains both independent
-  timelines for audit. UIA observation and rAF timings do not prove
+  timelines for audit. On failure it preserves the scoped stage, turn,
+  foreground and last known QA control plus completed turns, and may read
+  the current readonly report after natural expiry if still foreground.
+  It never re-arms or certifies a partial attempt. UIA observation and rAF timings do not prove
   physical presentation even on a physical host.
 - **Release bar:** the Windows frame gate runs separately after uploading
   evidence. An attributable ETW trace takes precedence and uses 16.667 ms
@@ -112,3 +120,5 @@ and [known hosted WebView2 restrictions](https://github.com/tauri-apps/wry/issue
 The readonly API is documented in Microsoft's [UI Automation ValuePattern](https://learn.microsoft.com/en-us/dotnet/api/system.windows.automation.valuepattern?view=windowsdesktop-10.0) and [TextPattern readonly attribute](https://learn.microsoft.com/en-us/dotnet/api/system.windows.automation.textpattern.isreadonlyattribute?view=windowsdesktop-10.0).
 
 See Microsoft's [WebView2 browser and user-data-folder process model](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) for the ownership relationship checked by the Windows harness.
+
+See Microsoft's [physical UI Automation click coordinates](https://learn.microsoft.com/en-us/dotnet/api/system.windows.automation.automationelement.getclickablepoint?view=netframework-4.8.1).

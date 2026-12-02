@@ -16,9 +16,9 @@ const catalog = manifest.components.map(item => ({
   id:item.id, version:item.version, category:item.category, validationTier:item.validation_tier,
   dependencies:item.dependencies ?? [], exclusiveGroup:item.exclusive_group ?? "", minRocmVersion:item.min_rocm_version ?? ""
 }));
-const names = ["index.html","app.css","app.mjs","presentation.mjs","reports.mjs","checks-view.mjs","atelier.svg","mark.svg"];
+const names = ["index.html","app.css","app.mjs","presentation.mjs","reports.mjs","checks-view.mjs","frame-diagnostics.mjs","frame-timing.mjs","atelier.svg","mark.svg","panel-corner.png"];
 const baselineFiles = new Set(execFileSync("git",["ls-tree","-r","--name-only",baselineRef,"desktop/ui"],{cwd:root,encoding:"utf8"}).trim().split("\n"));
-const mime = {"html":"text/html","css":"text/css","mjs":"text/javascript","svg":"image/svg+xml"};
+const mime = {"html":"text/html","css":"text/css","mjs":"text/javascript","svg":"image/svg+xml","png":"image/png"};
 const assets = new Map();
 for (const name of names) {
   const path = "desktop/ui/" + name;

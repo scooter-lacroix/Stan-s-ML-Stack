@@ -2,8 +2,37 @@ import {canRunChecks,checks,checkStatus,operation} from "./presentation.mjs";
 
 const streams = {output:"CLI output", diagnostics:"CLI diagnostics"};
 
-export function createChecksView(view,frameDiagnostics) {
+export function createChecksView(view,route) {
   let mount = null;
+  let generation = 0;
+  let frameDiagnostics = null;
+  let frameModule = null;
+
+  async function loadFrameModule(id) {
+    // An import cannot be canceled. Do not retain the departed mount or open
+    // the panel on a later visit unless that visit independently requested it.
+    const loaded = await (frameModule ??= import("./frame-diagnostics.mjs").catch(() => null));
+    if (mount?.id !== id) return;
+    if (!loaded) {
+      mount.frameStatus.textContent = "Frame diagnostics could not load. Close and reopen Rusty Stack Desktop to try again. Other checks still work.";
+      return;
+    }
+    const {frameSection,frameButton} = mount;
+    const focusStart = document.hasFocus() && document.activeElement === frameButton;
+    frameSection.removeEventListener("click",activateFrameDiagnostics);
+    frameDiagnostics = loaded.createFrameDiagnostics(route);
+    frameDiagnostics.mount(frameSection,{focusStart});
+  }
+
+  function activateFrameDiagnostics(event) {
+    if (!event.isTrusted || !(event.target instanceof Element) || !mount || mount.frameLoadRequested
+        || event.target.closest('button[data-frame-action="load"]') !== mount.frameButton) return;
+    mount.frameLoadRequested = true;
+    // Native disabled would remove keyboard focus while the local script loads.
+    mount.frameButton.setAttribute("aria-disabled","true");
+    mount.frameStatus.textContent = "Loading local frame diagnostics…";
+    void loadFrameModule(mount.id);
+  }
   view.addEventListener("toggle",event => {
     const disclosure = event.target;
     if (!mount?.result || !(disclosure instanceof HTMLDetailsElement)
@@ -31,7 +60,10 @@ export function createChecksView(view,frameDiagnostics) {
     update(state) {
       if (!mount) {
         view.innerHTML = checks(state);
+        const frameSection = view.querySelector("#frame-diagnostics");
         mount = {
+          id:++generation,
+          frameSection,
           status:view.querySelector("#check-runtime"),
           buttons:view.querySelectorAll("[data-check]"),
           operation:view.querySelector("#operation"),
@@ -40,7 +72,12 @@ export function createChecksView(view,frameDiagnostics) {
           job:null,
           result:null
         };
-        frameDiagnostics.mount(view.querySelector("#frame-diagnostics"));
+        if (frameDiagnostics) frameDiagnostics.mount(frameSection);
+        else {
+          mount.frameButton = frameSection.querySelector('[data-frame-action="load"]');
+          mount.frameStatus = frameSection.querySelector("#frame-load-status");
+          frameSection.addEventListener("click",activateFrameDiagnostics);
+        }
       }
       const status = checkStatus(state);
       if (mount.statusMarkup !== status) {
@@ -64,8 +101,13 @@ export function createChecksView(view,frameDiagnostics) {
       }
     },
     reset() {
-      if (mount) frameDiagnostics.unmount();
+      if (!mount) return;
+      if (frameDiagnostics) frameDiagnostics.unmount();
+      else mount.frameSection.removeEventListener("click",activateFrameDiagnostics);
       mount = null;
+    },
+    routeArrived(from,to,viewFocused) {
+      frameDiagnostics?.routeArrived(from,to,viewFocused);
     }
   };
 }

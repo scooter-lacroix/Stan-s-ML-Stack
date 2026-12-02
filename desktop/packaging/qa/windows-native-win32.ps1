@@ -178,7 +178,18 @@ public static class RustyQaWin32 {
 
     public static WindowSample FrameWindow(int pid, int minWidth, int minHeight) {
         if (minWidth <= 0 || minHeight <= 0) throw new ArgumentException("Expected configured frame viewport minimums.");
-        var sample = Window(pid,minWidth,minHeight);
+        // The compact product scrolls the whole document, including its
+        // rail. Use the largest visible client for the hybrid rail workload;
+        // the separate functional QA still explicitly verifies the minimum.
+        var current = Window(pid,0,0);
+        int horizontalChrome = current.outerWidth-current.clientWidth;
+        int verticalChrome = current.outerHeight-current.clientHeight;
+        int physicalWidth = current.workWidth-horizontalChrome-24;
+        int physicalHeight = current.workHeight-verticalChrome-24;
+        if (physicalWidth <= 0 || physicalHeight <= 0) throw new InvalidOperationException("No visible native viewport for frame timing.");
+        int cssWidth = (int)Math.Floor(physicalWidth*96.0/current.dpi);
+        int cssHeight = (int)Math.Floor(physicalHeight*96.0/current.dpi);
+        var sample = Window(pid,cssWidth,cssHeight);
         var state = GeometryState(sample,minWidth,minHeight);
         if (state != "usable") throw new InvalidOperationException("Installed frame viewport is not usable: " + state);
         return sample;

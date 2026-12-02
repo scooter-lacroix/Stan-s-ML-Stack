@@ -215,6 +215,31 @@ async function nativeScrollScenario() {
   return {production,simple};
 }
 
+// Native asset-protocol check in a fresh session, after performance evidence.
+// WebDriver delivers normal pointer events; no alternate module URL or CSP.
+async function verifyOptionalCapture() {
+  const {win} = await openPackagedSession();
+  try {
+    await resize(win,1000,700);
+    await navigate("checks","Check your workstation.");
+    await click('[data-frame-action="load"]');
+    const visible = selector => execution("return !!document.querySelector("+JSON.stringify(selector)+");");
+    await until(() => visible('[data-frame-action="start"]'),"native import of the opted-in frame diagnostics");
+    await click('[data-frame-action="start"]');
+    await until(() => visible('[data-frame-action="cancel"]'),"armed native recorder");
+    await click('[data-frame-action="cancel"]');
+    await until(() => visible('[data-frame-action="json"]'),"retained partial capture");
+    await click('[data-frame-action="json"]');
+    const receipt = await execution("const field=document.querySelector('#frame-timing-json-panel textarea'); return field?.readOnly ? JSON.parse(field.value) : null;");
+    assert.ok(receipt?.schemaVersion===1 && /^[0-9a-f]{24}$/.test(receipt.captureId));
+    assert.equal(receipt.status,"cancelled","A cancelled local sample must remain partial");
+    assert.ok(receipt.startRoute==="checks" && receipt.endRoute==="checks");
+    return {schemaVersion:receipt.schemaVersion,status:receipt.status,startRoute:receipt.startRoute,endRoute:receipt.endRoute};
+  } finally {
+    await closePackagedSession();
+  }
+}
+
 async function optionalCssAblations() {
   if (process.env.RUSTY_QA_CSS_ABLATIONS !== "1") return null;
   const {pid,win} = await openPackagedSession();
@@ -224,12 +249,17 @@ async function optionalCssAblations() {
     const record = {referenceBefore:await sample()};
     // Fresh QA-only session after the unmodified gate and screenshots.
     // Probe painting and geometry without changing the shipping appearance.
+    // The previous composite flat-shell control improved both tails. Split
+    // its *effective* native paint operations; retain ordinary product QA.
     const variants = {
-      muteArtworkPaint:[".hero-art{visibility:hidden!important}"],
-      flatSurfaces:[".hero::before,.hero::after,.topbar,.shell{background-image:none!important;box-shadow:none!important}",
-        ".surface,.hero,.badge,.icon-box{border-radius:0!important;box-shadow:none!important}"],
-      oldCatalogReflow:["html,.workbench-scroll{scrollbar-gutter:auto!important}",
-        ".catalog-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,19rem),1fr))!important}"]
+      topbarImage:[".topbar{background-image:none!important}"],
+      topbarSheen:[".topbar{box-shadow:none!important}"],
+      heroScrim:[".hero::before,.hero::after{background-image:none!important}"],
+      heroClip:[".hero{border-radius:0!important}"],
+      originalCatalogBorder:[".component.surface{border-color:var(--line)!important;border-radius:var(--radius)!important;background:var(--panel)!important;border-image:none!important}"],
+      squareCatalogBorder:[".component.surface{border:1px solid var(--line)!important;border-radius:0!important;background:var(--panel)!important;border-image:none!important}"],
+      otherSurfaceCorners:[".surface:not(.component){border-radius:0!important}"],
+      smallCorners:[".badge,.icon-box{border-radius:0!important}"]
     };
     const stylesheet = "Array.from(document.styleSheets).find(s=>s.href?.endsWith('/app.css'))";
     const order = Object.keys(variants);
@@ -443,6 +473,9 @@ try {
   }));
   if (cssAblations) console.log("Optional test-only CSS controls: " + JSON.stringify(
     Object.fromEntries(Object.entries(cssAblations).map(([name,trace])=>[name,trace.phaseTrace]))));
+  const optionalCapture = await verifyOptionalCapture();
+  await writeFile(path.join(out,"native-opt-in-capture.json"),JSON.stringify(optionalCapture,null,2)+"\n");
+  console.log("Verified the optional recorder on the packaged asset protocol: explicit load, start, cancel, truthful readonly result.");
   console.log("Verified real native AppImage, 9 screenshots, responsive layout, catalog search, keyboard focus, guide navigation, native workbench scrolling and genuine bench --list through the host.");
 } finally {
   if (id) await api("DELETE","/session/" + id,undefined,5000).catch(error => console.error(error.message));

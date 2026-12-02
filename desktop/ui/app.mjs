@@ -1,5 +1,4 @@
 import {createChecksView} from "./checks-view.mjs";
-import {createFrameDiagnostics} from "./frame-diagnostics.mjs";
 import {parseCheckReport} from "./reports.mjs";
 import {banner, canLaunch, canRunChecks, catalogCards, catalogNotice, checkList, components, esc, finalStep, guide, icon, indexCatalog, overview, routes, runtimeTitle, scopeName, terminalActions} from "./presentation.mjs";
 
@@ -74,8 +73,7 @@ function refocus(saved) {
 
 const views = {overview,guide};
 let catalogMount = null;
-const frameDiagnostics = createFrameDiagnostics(() => state.view);
-const checksView = createChecksView(view,frameDiagnostics);
+const checksView = createChecksView(view,() => state.view);
 const rail = {
   links:new Map(Array.from(document.querySelectorAll("[data-route]"),link => [link.dataset.route,link])),
   platform:document.getElementById("platform"),
@@ -156,7 +154,7 @@ window.addEventListener("hashchange", () => {
   render();
   if (!desktop) window.scrollTo(0,0);
   view.focus({preventScroll:true});
-  frameDiagnostics.routeArrived(from,next,document.activeElement===view);
+  checksView.routeArrived(from,next,document.activeElement===view);
 });
 
 function displayError(err, fallback) {

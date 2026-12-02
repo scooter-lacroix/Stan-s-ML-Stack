@@ -8,6 +8,7 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName WindowsBase
 Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -25,6 +26,26 @@ public static class RustyQaKeys {
     }
     [StructLayout(LayoutKind.Sequential)]
     private struct Input { public uint type; public InputUnion value; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point { public int x, y; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect { public int left, top, right, bottom; }
+
+    [DllImport("user32.dll")]
+    static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")]
+    static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")]
+    static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll", SetLastError=true)]
+    static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll", SetLastError=true)]
+    static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
+    [DllImport("user32.dll", SetLastError=true)]
+    static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll", SetLastError=true)]
+    static extern bool GetCursorPos(out Point point);
 
     [DllImport("user32.dll")]
     static extern IntPtr GetForegroundWindow();
@@ -45,6 +66,52 @@ public static class RustyQaKeys {
     public static void AssertForeground(IntPtr hwnd) {
         if (!IsWindowVisible(hwnd) || GetForegroundWindow() != hwnd)
             throw new InvalidOperationException("The installed app lost native foreground focus.");
+    }
+
+    public static bool IsForeground(IntPtr hwnd) {
+        return IsWindowVisible(hwnd) && GetForegroundWindow() == hwnd;
+    }
+
+    static void CheckPoint(IntPtr hwnd, Point screen) {
+        AssertForeground(hwnd);
+        Rect client;
+        var origin = new Point();
+        if (!GetClientRect(hwnd, out client) || !ClientToScreen(hwnd, ref origin))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot inspect the owned app client for pointer input.");
+        if (screen.x < origin.x || screen.x >= origin.x + client.right ||
+            screen.y < origin.y || screen.y >= origin.y + client.bottom)
+            throw new InvalidOperationException("UI Automation hit point was outside the owned app client.");
+        IntPtr hit = WindowFromPoint(screen);
+        if (hit != hwnd && GetAncestor(hit, 2) != hwnd)
+            throw new InvalidOperationException("The named rail link was obscured; no pointer input was sent.");
+    }
+
+    public static void CheckOwnedPoint(IntPtr hwnd, int x, int y) {
+        IntPtr restore = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        if (restore == IntPtr.Zero) throw new InvalidOperationException("Cannot observe physical UIA screen coordinates.");
+        try { CheckPoint(hwnd, new Point { x=x, y=y }); }
+        finally { SetThreadDpiAwarenessContext(restore); }
+    }
+
+    public static void ClickOwnedPoint(IntPtr hwnd, int x, int y) {
+        IntPtr restore = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        if (restore == IntPtr.Zero) throw new InvalidOperationException("Cannot target physical UIA screen coordinates.");
+        try {
+            var point = new Point { x=x, y=y };
+            CheckPoint(hwnd, point);
+            Point actual;
+            if (!SetCursorPos(x,y) || !GetCursorPos(out actual))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot position the pointer on the owned app.");
+            if (actual.x != x || actual.y != y) throw new InvalidOperationException("Pointer moved before the scoped click.");
+            CheckPoint(hwnd,point);
+            var down = new Input { type=0, value=new InputUnion { mouse=new MouseInput { flags=2u } } };
+            var up = new Input { type=0, value=new InputUnion { mouse=new MouseInput { flags=4u } } };
+            if (SendInput(2, new [] { down, up }, Marshal.SizeOf(typeof(Input))) != 2) {
+                int error = Marshal.GetLastWin32Error();
+                if (IsForeground(hwnd)) SendInput(1, new [] { up }, Marshal.SizeOf(typeof(Input)));
+                throw new Win32Exception(error, "Sending owned pointer input failed.");
+            }
+        } finally { SetThreadDpiAwarenessContext(restore); }
     }
 
     public static void ReverseTab(IntPtr hwnd) {
@@ -159,111 +226,221 @@ if ($Route -eq 'Frames') {
         return $value
     }
 
-    # Cache static navigation controls before recording. Verify dynamic headings
-    # separately inside the owned UI tree after every actual route transition.
-    $checks = Wait-AppState { Find-AppControl 'Checks' } 'Checks navigation link'
-    $overview = Wait-AppState { Find-AppControl 'Overview' } 'Overview navigation link'
-    $catalog = Wait-AppState { Find-AppControl 'Components' } 'Components navigation link'
-    Focus-AndPressEnter $checks 'Checks'
-    $begin = Wait-AppState { Find-AppControl 'Measure frame timing' } 'optional frame timing control'
-    Focus-AndPressEnter $begin 'Measure frame timing'
-    $confirm = Wait-AppState { Find-AppControl 'Start 8-second capture' } 'explicit frame timing confirmation'
-    $confirm.SetFocus()
-    $null = Wait-WhileForeground { $confirm.Current.HasKeyboardFocus } 'keyboard focus on the capture confirmation'
+    function Find-RailLink {
+        param ([string] $Label)
+        $name = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::NameProperty,$Label)
+        $type = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Hyperlink)
+        $condition = [System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@($name,$type))
+        $links = $automation.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+        if ($links.Count -gt 1) { throw "Accessible rail link '$Label' was not unique in the installed app." }
+        if ($links.Count -eq 1) { return $links[0] }
+    }
 
+    function Find-VerifiedRailPoint {
+        param ([System.Windows.Automation.AutomationElement] $Link)
+        [RustyQaKeys]::AssertForeground($window)
+        if ($Link.Current.IsOffscreen) {
+            $pattern = $null
+            if (-not $Link.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern,[ref] $pattern)) {
+                throw 'The real rail link is offscreen and exposes no standard UIA ScrollItemPattern.'
+            }
+            $pattern.ScrollIntoView() # No synthetic focus or invocation.
+            $null = Wait-WhileForeground { -not $Link.Current.IsOffscreen } 'the active rail link in view'
+        }
+        $bounds = $Link.Current.BoundingRectangle
+        if ($bounds.IsEmpty -or $bounds.Width -le 1 -or $bounds.Height -le 1) {
+            throw 'The exact named rail link had no usable accessible screen bounds.'
+        }
+        $point = [System.Windows.Point]::new(0,0)
+        if (-not $Link.TryGetClickablePoint([ref]$point)) {
+            # Some providers omit the preferred clickable point. The
+            # rectangle midpoint is only a candidate and must still pass
+            # both native and exact UI Automation hit-testing.
+            $point = [System.Windows.Point]::new(($bounds.Left + $bounds.Width / 2),($bounds.Top + $bounds.Height / 2))
+        }
+        $x = [int][Math]::Round($point.X)
+        $y = [int][Math]::Round($point.Y)
+        $screen = [System.Windows.Point]::new($x,$y)
+        if (-not $bounds.Contains($screen)) {
+            throw 'The reported clickable point was not inside the exact named rail link.'
+        }
+        [RustyQaKeys]::CheckOwnedPoint($window,$x,$y)
+        $node = [System.Windows.Automation.AutomationElement]::FromPoint($screen)
+        $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+        for ($depth = 0; $depth -lt 8 -and $null -ne $node; $depth++) {
+            if ($node.Equals($Link)) { return @{x=$x;y=$y} }
+            if ($node.Equals($automation)) { break }
+            $node = $walker.GetParent($node)
+        }
+        throw 'The owned native hit did not identify the exact named accessible rail link.'
+    }
+
+    function Read-ScopedNamedFocus {
+        # Restrict the failure log to the owned tree and standard QA names.
+        $condition = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::HasKeyboardFocusProperty,$true)
+        $focused = $automation.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition)
+        if ($null -eq $focused) { return $null }
+        $known = @('Overview','Components','Checks','Guided setup','Cancel frame capture','Measure frame timing',
+            'Start 8-second capture','Frame timing results','Show frame timing JSON','Frame timing JSON',
+            'Your ML workstation.','Explore components.','Check your workstation.','Search components')
+        $name = $focused.Current.Name
+        return @{name=$(if ($name -cin $known) { $name }); controlType=$focused.Current.ControlType.ProgrammaticName}
+    }
+
+    $links = @{}
+    $labels = @{checks='Checks';overview='Overview';components='Components'}
+    $titles = @{checks='Check your workstation.';overview='Your ML workstation.';components='Explore components.'}
     $captureDurationMs = 8000
     $edgeGraceMs = 250
-    $watch = [Diagnostics.Stopwatch]::StartNew()
-    $armPressed = $watch.Elapsed.TotalMilliseconds
-    [RustyQaKeys]::Press($window, 13)
-    $null = Wait-WhileForeground { Find-AppControl 'Cancel frame capture' } 'live capture indicator'
-    $armObserved = $watch.Elapsed.TotalMilliseconds
-    # Allow the normal recorder to establish its leading frame before real
-    # input. Only the later keyboard-to-arrival intervals enter the gate.
-    while ($watch.Elapsed.TotalMilliseconds -lt ($armObserved + $edgeGraceMs + 25)) {
-        [RustyQaKeys]::AssertForeground($window)
-        Start-Sleep -Milliseconds 32
-    }
-
-    $focusCondition = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::HasKeyboardFocusProperty, $true)
-    function Read-OwnedFocus {
-        $node = $automation.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $focusCondition)
-        if ($null -ne $node) { return ($node.GetRuntimeId() -join ',') }
-    }
-
     $observations = [Collections.Generic.List[object]]::new()
+    $receipt = @{route=$Route;windowPid=$AppPid;inputMode='owned-pointer-focus-and-keyboard';foregroundVerified=$false
+        reportReadMethod='readonly-ui-automation';arm=$null;reopen=$null;readAtMs=$null;captureJson=$null;failure=$null}
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $stage = 'locate-owned-rail'
     $from = 'checks'
+    $turn = -1
+    $inProgress = $null
+    $armPressed = $null
+    $armObserved = $null
     $firstTabMs = $null
-    for ($turn = 0; $turn -lt 16; $turn++) {
-        $toCatalog = ($turn % 2) -eq 0
-        $targetLink = if ($toCatalog) { $catalog } else { $overview }
-        $targetRoute = if ($toCatalog) { 'components' } else { 'overview' }
-        $title = if ($toCatalog) { 'Explore components.' } else { 'Your ML workstation.' }
-        # Use the application's own focus order during capture. Query the
-        # owned UIA subtree to witness each move before issuing another key.
-        $tabs = [Collections.Generic.List[double]]::new()
-        while ($tabs.Count -lt 12 -and -not $targetLink.Current.HasKeyboardFocus) {
-            $priorFocus = Wait-WhileForeground { Read-OwnedFocus } 'the current owned keyboard focus'
-            $at = $watch.Elapsed.TotalMilliseconds
-            [RustyQaKeys]::ReverseTab($window)
-            $tabs.Add($at)
-            if ($null -eq $firstTabMs) { $firstTabMs = $at }
-            $null = Wait-WhileForeground {
-                $focused = Read-OwnedFocus
-                if ($focused -and $focused -cne $priorFocus) { $focused }
-            } 'the next owned focus target reached by reverse Tab'
+
+    function Wait-NaturalEnd {
+        $lastArm = if ($null -ne $armObserved) { $armObserved } else { $armPressed }
+        while ($watch.Elapsed.TotalMilliseconds -lt ($lastArm + $captureDurationMs + $edgeGraceMs + 100)) {
+            [RustyQaKeys]::AssertForeground($window)
+            Start-Sleep -Milliseconds 32
         }
-        if ($tabs.Count -eq 0 -or -not $targetLink.Current.HasKeyboardFocus) {
-            throw "Native reverse Tab did not reach the expected $targetRoute link."
+    }
+    function Read-FrameReceipt {
+        [RustyQaKeys]::AssertForeground($window)
+        $reopenPressed = $watch.Elapsed.TotalMilliseconds
+        if ($null -eq (Find-AppControl $titles.checks)) { Focus-AndPressEnter $links.checks 'Checks' }
+        $null = Wait-WhileForeground { Find-AppControl 'Frame timing results' } 'retained frame timing results'
+        $reopenObserved = $watch.Elapsed.TotalMilliseconds
+        $field = Find-AppControl 'Frame timing JSON'
+        if ($null -eq $field) {
+            $reveal = Wait-WhileForeground { Find-AppControl 'Show frame timing JSON' } 'receipt disclosure'
+            Focus-AndPressEnter $reveal 'Show frame timing JSON'
+            $field = Wait-WhileForeground { Find-AppControl 'Frame timing JSON' } 'readonly frame timing JSON'
         }
-        $pressed = $watch.Elapsed.TotalMilliseconds
-        [RustyQaKeys]::Press($window, 13)
-        $heading = Wait-WhileForeground {
-            $node = Find-AppControl $title
-            if ($null -ne $node -and -not $node.Current.IsOffscreen) { $node }
-        } "visible route heading '$title'"
-        $observations.Add(@{
-            fromRoute=$from; route=$targetRoute; heading=$heading.Current.Name; enterKey='Enter'
-            tabChord='Shift+Tab'; tabPressesMs=$tabs.ToArray(); pressedMs=$pressed; observedMs=$watch.Elapsed.TotalMilliseconds
-        })
-        $from = $targetRoute
-        if ($watch.Elapsed.TotalMilliseconds -ge ($captureDurationMs - 50)) { throw 'Eight real navigation pairs did not complete inside the capture.' }
-        # Preserve the minimum sustained span without adding fixed pauses
-        # when genuine input/route observation has already consumed the slot.
-        if ($turn -lt 15) {
-            $nextAt = $firstTabMs + 145 * ($turn + 1)
-            while ($watch.Elapsed.TotalMilliseconds -lt $nextAt) {
-                [RustyQaKeys]::AssertForeground($window)
-                Start-Sleep -Milliseconds 16
+        [RustyQaKeys]::AssertForeground($window)
+        $value = Read-ReadonlyAutomationText $field
+        [RustyQaKeys]::AssertForeground($window)
+        $receipt.reopen = @{pressedMs=$reopenPressed;observedMs=$reopenObserved}
+        $receipt.readAtMs = $watch.Elapsed.TotalMilliseconds
+        $receipt.captureJson = $value
+    }
+
+    try {
+        foreach ($key in @('checks','overview','components')) {
+            $label = $labels[$key]
+            $links[$key] = Wait-AppState { Find-RailLink $label } "navigation link '$label'"
+        }
+        $stage = 'prepare-opt-in-diagnostics'
+        Focus-AndPressEnter $links.checks 'Checks'
+        $begin = Wait-AppState { Find-AppControl 'Measure frame timing' } 'optional frame timing control'
+        Focus-AndPressEnter $begin 'Measure frame timing'
+        $confirm = Wait-AppState { Find-AppControl 'Start 8-second capture' } 'explicit frame timing confirmation'
+        $confirm.SetFocus()
+        $null = Wait-WhileForeground { $confirm.Current.HasKeyboardFocus } 'capture confirmation focus'
+        $watch.Restart()
+        $stage = 'arm-capture'
+        $armPressed = $watch.Elapsed.TotalMilliseconds
+        [RustyQaKeys]::Press($window,13)
+        $null = Wait-WhileForeground { Find-AppControl 'Cancel frame capture' } 'live capture indicator'
+        $armObserved = $watch.Elapsed.TotalMilliseconds
+        $receipt.arm = @{pressedMs=$armPressed;observedMs=$armObserved}
+        $stage = 'acquire-leading-frame'
+        while ($watch.Elapsed.TotalMilliseconds -lt ($armObserved + $edgeGraceMs + 25)) {
+            [RustyQaKeys]::AssertForeground($window)
+            Start-Sleep -Milliseconds 32
+        }
+
+        for ($turn = 0; $turn -lt 16; $turn++) {
+            $to = if (($turn % 2) -eq 0) { 'components' } else { 'overview' }
+            $inProgress = @{fromRoute=$from;route=$to}
+            $activeLink = $links[$from]
+            $targetLink = $links[$to]
+            $oldTitle = $titles[$from]
+            $title = $titles[$to]
+
+            $stage = 'verify-owned-rail-hit'
+            $point = Find-VerifiedRailPoint $activeLink
+            $pointer = @{x=$point.x;y=$point.y;atMs=$watch.Elapsed.TotalMilliseconds;hitVerified=$true}
+            $inProgress.pointer = $pointer
+            $stage = 'focus-current-rail-with-pointer'
+            [RustyQaKeys]::ClickOwnedPoint($window,$point.x,$point.y)
+            $same = Wait-WhileForeground {
+                if ($activeLink.Current.HasKeyboardFocus) { Find-AppControl $oldTitle }
+            } 'pointer focus on the unchanged route'
+            $pointer.link = $activeLink.Current.Name
+            $pointer.heading = $same.Current.Name
+            $pointer.observedMs = $watch.Elapsed.TotalMilliseconds
+
+            $stage = 'tab-to-next-rail-link'
+            $tabAt = $watch.Elapsed.TotalMilliseconds
+            if ($null -eq $firstTabMs) { $firstTabMs = $tabAt }
+            if ($from -ceq 'overview') {
+                $inProgress.tabChord = 'Tab'
+                [RustyQaKeys]::Press($window,9)
+            } else {
+                $inProgress.tabChord = 'Shift+Tab'
+                [RustyQaKeys]::ReverseTab($window)
+            }
+            $inProgress.tabPressedMs = $tabAt
+            $null = Wait-WhileForeground { $targetLink.Current.HasKeyboardFocus } "keyboard focus on '$to'"
+            $inProgress.tabFocusedLink = $targetLink.Current.Name
+            $inProgress.tabObservedMs = $watch.Elapsed.TotalMilliseconds
+
+            $stage = 'activate-route-and-observe-heading'
+            $inProgress.enterKey = 'Enter'
+            $inProgress.pressedMs = $watch.Elapsed.TotalMilliseconds
+            [RustyQaKeys]::Press($window,13)
+            $heading = Wait-WhileForeground {
+                $node = Find-AppControl $title
+                if ($null -ne $node -and -not $node.Current.IsOffscreen) { $node }
+            } "visible route heading '$title'"
+            $inProgress.heading = $heading.Current.Name
+            $inProgress.observedMs = $watch.Elapsed.TotalMilliseconds
+            $observations.Add($inProgress)
+            $inProgress = $null
+            $from = $to
+            if ($watch.Elapsed.TotalMilliseconds -ge ($captureDurationMs - 50)) {
+                throw 'Eight real navigation pairs did not complete inside the capture.'
+            }
+            if ($turn -lt 15) {
+                $nextAt = $firstTabMs + 145 * ($turn + 1)
+                while ($watch.Elapsed.TotalMilliseconds -lt $nextAt) {
+                    [RustyQaKeys]::AssertForeground($window)
+                    Start-Sleep -Milliseconds 16
+                }
             }
         }
-    }
 
-    # A completed recorder is retained when leaving Checks. Stay foreground
-    # until the natural 8s deadline plus its 250ms acquisition grace, then
-    # reopen the read-only UI without adding any events to the recording.
-    while ($watch.Elapsed.TotalMilliseconds -lt ($armObserved + $captureDurationMs + $edgeGraceMs + 100)) {
-        [RustyQaKeys]::AssertForeground($window)
-        Start-Sleep -Milliseconds 32
+        $stage = 'natural-completion'
+        Wait-NaturalEnd
+        $stage = 'read-readonly-receipt'
+        Read-FrameReceipt
+        $receipt.foregroundVerified = $true
+    } catch {
+        $message = [string]$_.Exception.Message
+        $foreground = [RustyQaKeys]::IsForeground($window)
+        $focus = $null
+        if ($foreground) { try { $focus = Read-ScopedNamedFocus } catch { } }
+        $receipt.failure = @{stage=$stage;turn=$turn;fromRoute=$from;foreground=$foreground;lastOwnedFocus=$focus
+            atMs=$watch.Elapsed.TotalMilliseconds;reason=$message;currentTurn=$inProgress}
+        # One ordinary report read after natural expiry, never a new capture,
+        # focus recovery or cross-window input. Keep the failing disposition.
+        if ($null -ne $armPressed -and $foreground -and $null -eq $receipt.captureJson -and $stage -cne 'read-readonly-receipt') {
+            try { Wait-NaturalEnd; Read-FrameReceipt }
+            catch { $receipt.failure.partialReportError = [string]$_.Exception.Message }
+        }
     }
-    $reopenPressed = $watch.Elapsed.TotalMilliseconds
-    Focus-AndPressEnter $checks 'Checks'
-    $null = Wait-WhileForeground { Find-AppControl 'Frame timing results' } 'retained frame timing results'
-    $reopenObserved = $watch.Elapsed.TotalMilliseconds
-    $reveal = Wait-WhileForeground { Find-AppControl 'Show frame timing JSON' } 'frame timing receipt disclosure'
-    Focus-AndPressEnter $reveal 'Show frame timing JSON'
-    $field = Wait-WhileForeground { Find-AppControl 'Frame timing JSON' } 'readonly frame timing JSON'
-    [RustyQaKeys]::AssertForeground($window)
-    $value = Read-ReadonlyAutomationText $field
-    [RustyQaKeys]::AssertForeground($window)
-    Write-Output (@{
-        route=$Route; windowPid=$AppPid; foregroundVerified=$true; reportReadMethod='readonly-ui-automation'
-        arm=@{pressedMs=$armPressed; observedMs=$armObserved}
-        reopen=@{pressedMs=$reopenPressed; observedMs=$reopenObserved}
-        readAtMs=$watch.Elapsed.TotalMilliseconds
-        navigation=$observations.ToArray(); captureJson=$value
-    } | ConvertTo-Json -Compress -Depth 7)
+    $receipt.navigation = $observations.ToArray()
+    Write-Output ($receipt | ConvertTo-Json -Compress -Depth 9)
     exit 0
 }
 

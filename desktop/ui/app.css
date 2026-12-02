@@ -121,6 +121,12 @@ svg.icon{display:block; flex:none; width:1.125em; height:1.125em}
 .catalog-bar{background:#231d27; border:1px solid #413444; border-radius:11px; padding:.63rem .74rem; display:flex; align-items:center; justify-content:space-between; gap:.55rem; flex-wrap:wrap; margin-bottom:.72rem}
 .catalog-grid{display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,19rem),1fr)); gap:.65rem}
 .component{display:flex; flex-direction:column; gap:.55rem; padding:.85rem; min-width:0}
+/* All static catalog cards share one 80px local nine-slice. It matches the
+   17px radius, 1px line and panel fill without rerasterizing every card
+   during navigation/filtering. Keep real system borders in forced colors. */
+@media(forced-colors:none){
+  .component.surface{border-color:transparent; border-radius:0; background:transparent; border-image:url("./panel-corner.png") 36 fill / 18px stretch}
+}
 .component-head{display:flex; align-items:flex-start; gap:.65rem}
 .component-head h2{font-size:1rem; letter-spacing:-.016em; line-height:1.3}
 .component-head .icon-box{width:2.02rem; height:2.02rem}
@@ -143,6 +149,7 @@ svg.icon{display:block; flex:none; width:1.125em; height:1.125em}
 .operation progress:not([value])::-webkit-progress-bar{background:none}
 .operation .quiet{margin-top:.48rem}
 #frame-diagnostics .actions{margin-top:.8rem}
+#frame-load-status:empty{margin:0}
 .frame-json{display:block; inline-size:100%; resize:vertical; font-family:ui-monospace,monospace}
 .output{color:#e9dbe6; border:1px solid #423547; background:#141017; border-radius:10px; padding:.76rem; max-height:min(28rem,60vh); overflow:auto; font-size:.78rem; white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4; margin:.7rem 0 0}
 .guide-layout{display:grid; grid-template-columns:minmax(9rem,.75fr) minmax(0,2fr); gap:.72rem; align-items:start}

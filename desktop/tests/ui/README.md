@@ -102,6 +102,17 @@ switch views or edit the component filter; finish before the eight seconds
 end. Return to **Checks** for the result or to cancel. Each start replaces the
 previous capture in this window; closing/reloading the window removes it. No
 data is written to disk, sent, or copied to an OS clipboard by the app.
+The two local diagnostics modules load only when **Measure frame timing** is
+activated, not at startup or on entering **Checks**. If the local assets cannot
+load, reopen the desktop window; other checks remain available.
+
+An interleaved Chromium and WPE WebKit resource comparison against the eager
+implementation at `a20973b` measured 71,294 → 53,994 decoded JavaScript bytes
+through startup and passive Checks (17,300 bytes avoided). Chromium also
+observed 17,302 fewer UTF-16 code units parsed. Opting in loaded 73,822 bytes
+total, 2,528 more than the eager implementation. These are resource and
+parser counts rather than native startup duration, network traffic, or
+process memory measurements.
 
 **Show frame timing JSON** exposes a readonly multiline text field with the
 accessible name **Frame timing JSON**. The raw receipt can also be inspected
@@ -138,7 +149,9 @@ time. The ephemeral 24-hex capture ID identifies only this attempt.
   presentation, display refresh rate, or GPU frame pacing.
 
 Run recorder boundary tests with `node --test desktop/tests/ui/frame-timing.test.mjs`.
-The regular UI smoke covers real keyboard events, route pairing, absence of
-typed text and native IPC, readonly disclosure, visibility cleanup, and
-typical/narrow results. Headless visibility coverage exercises the visibility
+The regular UI smoke covers no module fetch before opt-in, a delayed first
+keyboard activation, no focus steal or stale open after navigation, a missing
+module with usable checks, no duplicate reload, real keyboard events, route
+pairing, absence of typed text and native IPC, readonly disclosure, visibility
+cleanup, and typical/narrow results. Headless visibility coverage exercises the visibility
 observer with a fixture; it does not claim OS minimize/restore coverage.

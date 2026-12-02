@@ -1,4 +1,5 @@
 import {createFrameRecorder} from "./frame-timing.mjs";
+import {frameDiagnosticIntro} from "./presentation.mjs";
 
 const KEY_ACTIONS = new Map([
   ["Enter","activate"],[" ","activate"],["Tab","focus-navigation"],["Escape","dismiss"],
@@ -84,7 +85,7 @@ export function createFrameDiagnostics(route) {
         +'<div class="actions"><button type="button" class="button ghost" data-frame-action="json" aria-expanded="false" aria-controls="frame-timing-json-panel">Show frame timing JSON</button>'
         +actionButton("Measure frame timing","prepare")+'</div><div id="frame-timing-json-panel" hidden></div>';
     } else {
-      body='<p class="quiet">Measure this window’s frame scheduling while you navigate or filter. A short capture stays local and does not record typed text.</p>'
+      body=frameDiagnosticIntro
         +'<div class="actions">'+actionButton("Measure frame timing","prepare")+'</div>';
     }
     section.innerHTML='<h2 id="frame-diagnostics-title" tabindex="-1">'+heading+'</h2>'+body;
@@ -182,10 +183,12 @@ export function createFrameDiagnostics(route) {
     }
   }
   return {
-    mount(node) {
+    mount(node,initialActivation) {
       section=node;
+      prepared=Boolean(initialActivation);
       section.addEventListener("click",onClick);
       render();
+      if (initialActivation?.focusStart) section.querySelector('[data-frame-action="start"]').focus({preventScroll:true});
     },
     unmount() {
       section?.removeEventListener("click",onClick);

@@ -11,6 +11,8 @@ use tauri::{Manager, State};
 use tokio::sync::{watch, Semaphore};
 
 struct Workbench {
+    // The app stays in the same host/Flatpak context for this process lifetime.
+    host: engine::Host,
     check: Mutex<Option<watch::Sender<bool>>>,
     probe: Semaphore,
     operation: Semaphore,
@@ -46,7 +48,7 @@ struct Startup {
 
 #[tauri::command]
 fn startup(state: State<'_, Workbench>) -> Result<Startup, String> {
-    let host = engine::Host::current();
+    let host = state.host;
     let catalog = engine::catalog()?;
     if state.smoke {
         state.initialized.store(true, Ordering::Release);
@@ -71,7 +73,7 @@ async fn probe_runtime(state: State<'_, Workbench>) -> Result<engine::Probe, Str
         .probe
         .try_acquire()
         .map_err(|_| "A runtime check is already in progress.")?;
-    Ok(engine::probe(engine::Host::current()).await)
+    Ok(engine::probe(state.host).await)
 }
 
 #[tauri::command]
@@ -93,7 +95,7 @@ async fn run_check(
         rx
     };
     let _release = Running(&state);
-    engine::check(engine::Host::current(), kind, rx).await
+    engine::check(state.host, kind, rx).await
 }
 
 #[tauri::command]
@@ -120,7 +122,7 @@ async fn open_terminal(
         .clone()
         .try_acquire_owned()
         .map_err(|_| "A previous terminal launcher is still running.")?;
-    let launcher = engine::open_terminal(engine::Host::current(), action, components).await?;
+    let launcher = engine::open_terminal(state.host, action, components).await?;
     tauri::async_runtime::spawn(async move {
         let report = launcher.receipt().await;
         drop(terminal_slot);
@@ -167,6 +169,7 @@ fn main() {
             Ok(())
         })
         .manage(Workbench {
+            host: engine::Host::current(),
             check: Mutex::new(None),
             probe: Semaphore::new(1),
             operation: Semaphore::new(1),

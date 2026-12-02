@@ -49,7 +49,7 @@ function ownedUia() {
   const evidence=clean();
   // Mirrors the installed window RPC (not the startup verifier's snapshot).
   const viewport={identity:{title:"Rusty Stack",pid:240,hwnd:"0x20216",windowClass:"Tauri Window"},
-    dpi:96,clientWidth:600,clientHeight:480,outerWidth:616,outerHeight:519,outerX:12,outerY:12,
+    dpi:96,clientWidth:984,clientHeight:657,outerWidth:1000,outerHeight:696,outerX:12,outerY:12,
     workWidth:1024,workHeight:720,workX:0,workY:0,clientX:20,clientY:43,
     effectiveMinWidth:600,effectiveMinHeight:480,withinWorkArea:true};
   const startedAtMs=12000, offset=12-startedAtMs;
@@ -64,8 +64,12 @@ function ownedUia() {
     const route=i%2===0 ? "components" : "overview";
     const heading=route==="components" ? "Explore components." : "Your ML workstation.";
     const tabPressedMs=160+i*168, pressedMs=tabPressedMs+18, observedMs=pressedMs+28;
-    navigation.push({fromRoute:previous,route,heading,tabPressesMs:[tabPressedMs],pressedMs,observedMs,
-      enterKey:"Enter",tabChord:"Shift+Tab"});
+    const links={checks:"Checks",components:"Components",overview:"Overview"};
+    const titles={checks:"Check your workstation.",components:"Explore components.",overview:"Your ML workstation."};
+    const pointer={x:120,y:220,atMs:tabPressedMs-14,observedMs:tabPressedMs-4,hitVerified:true,
+      link:links[previous],heading:titles[previous]};
+    navigation.push({fromRoute:previous,route,heading,pointer,tabPressedMs,tabObservedMs:tabPressedMs+8,pressedMs,observedMs,
+      enterKey:"Enter",tabChord:previous==="overview"?"Tab":"Shift+Tab",tabFocusedLink:links[route]});
     record(tabPressedMs+3,"keyboard",previous,{action:"focus-navigation"});
     record(pressedMs+2,"keyboard",previous,{action:"activate"});
     const request=record(pressedMs+5,"route-request",previous,{targetRoute:route,controlFocused:true});
@@ -76,7 +80,8 @@ function ownedUia() {
     location:"EBWebView",localStateBytes:1024,localStateBirthMs:1002};
   evidence.uiaFrame={verified:true,viewport,profileProof:{allocatedAtMs:1000,before:{...profile,checkedAtMs:2000},
     after:{...profile,checkedAtMs:10600}},observation:{
-    windowPid:240,route:"Frames",foregroundVerified:true,reportReadMethod:"readonly-ui-automation",
+    windowPid:240,route:"Frames",foregroundVerified:true,inputMode:"owned-pointer-focus-and-keyboard",
+    reportReadMethod:"readonly-ui-automation",
     arm:{pressedMs:1,observedMs:30},reopen:{pressedMs:8400,observedMs:8420},readAtMs:8460,navigation
   },capture:{
     schemaVersion:1,status:"completed",captureId:"1234567890abcdef01234567",
@@ -90,12 +95,12 @@ function ownedUia() {
   return evidence;
 }
 
-test("validates an app-local readonly UIA capture with native keyboard proof, not the app's display percentiles",()=>{
+test("validates an app-local readonly UIA capture with native pointer and keyboard proof, not the app's display percentiles",()=>{
   const evidence=ownedUia();
   const measured=assessWindows(evidence);
   assert.equal(measured.measured,true);
   assert.equal(measured.passed,true);
-  assert.match(measured.source,/UIA keyboard.*not physical presentation/);
+  assert.match(measured.source,/UIA pointer focus.*keyboard.*not physical presentation/);
   assert.equal(measured.p99,16);
   assert.ok(measured.count>=40 && measured.count<evidence.uiaFrame.capture.frameTimestampsMs.length-1);
   evidence.debugger.matchedTarget=true;
@@ -108,7 +113,7 @@ test("rejects raw HWND geometry without actual DPI-adjusted frame viewport minim
   viewport.effectiveMinWidth=viewport.effectiveMinHeight=0;
   assert.throws(()=>assessWindows(evidence),/recomputed nonzero DPI/);
   viewport.effectiveMinWidth=600;
-  viewport.effectiveMinHeight=481;
+  viewport.effectiveMinHeight=viewport.clientHeight+1;
   assert.throws(()=>assessWindows(evidence),/usable client/);
   viewport.effectiveMinHeight=480;
   viewport.dpi=0;
@@ -191,12 +196,12 @@ test("rejects replayable, unfocused, incomplete or synthetic app and native acti
     [e=>e.uiaFrame.capture.captureId="previous-run",/stale/],
     [e=>e.uiaFrame.capture.events[4].focused=false,/focused capture/],
     [e=>e.uiaFrame.capture.events.slice(4,8).forEach(event=>{event.atMs+=70}),/cannot be aligned/],
-    [e=>e.uiaFrame.capture.events[6].controlFocused=false,/trusted focused keyboard/],
+    [e=>e.uiaFrame.capture.events[6].controlFocused=false,/trusted focus navigation/],
     [e=>e.uiaFrame.capture.events[7].requestId=null,/matched route transition/],
     [e=>e.uiaFrame.capture.events[7].viewFocused=false,/matched route transition/],
     [e=>e.uiaFrame.capture.events[10].kind="catalog-edit",/matched route transition/],
     [e=>e.uiaFrame.observation.navigation[11].heading="Fake Overview",/visible heading/],
-    [e=>e.uiaFrame.observation.navigation[7].tabPressesMs=[],/keyboard route/],
+    [e=>e.uiaFrame.observation.navigation[7].tabFocusedLink="Checks",/keyboard route/],
     [e=>e.uiaFrame.observation.navigation.pop(),/exactly eight trusted/],
     [e=>e.uiaFrame.capture.events.pop(),/exactly eight trusted/],
     [e=>e.uiaFrame.observation.reopen.pressedMs=1800,/natural completion/],
@@ -214,24 +219,38 @@ test("rejects replayable, unfocused, incomplete or synthetic app and native acti
   }
 });
 
-test("matches every real reverse Tab, not just the final focus and visible heading",()=>{
-  const evidence=ownedUia(), {capture,observation}=evidence.uiaFrame;
-  const first=observation.navigation[0];
-  const tab=capture.events[0];
-  first.tabPressesMs.push(first.tabPressesMs[0]+8);
-  capture.events.splice(1,0,{...tab,atMs:tab.atMs+8});
-  const requestIds=new Map();
-  for (const [i,event] of capture.events.entries()) {
-    if (event.kind==="route-request") requestIds.set(event.id,i+1);
-    if (event.kind==="route-arrived") event.requestId=requestIds.get(event.requestId);
-    event.id=i+1;
+test("requires exact owned pointer focus before a single correct native tab",()=>{
+  for(const [edit,reason] of [
+    [s=>{s.pointer.hitVerified=false;},/named unchanged route/],
+    [s=>{s.pointer.x=19;},/owned frame viewport/],
+    [s=>{s.pointer.y=700;},/owned frame viewport/],
+    [s=>{s.pointer.link="Components";},/named unchanged route/],
+    [s=>{s.pointer.heading="Explore components.";},/named unchanged route/],
+    [s=>{s.pointer.observedMs=s.tabPressedMs+1;},/missing or out of order/],
+    [s=>{s.tabChord="Tab";},/keyboard route/],
+    [s=>{s.tabFocusedLink="Overview";},/focused link/]
+  ]) {
+    const evidence=ownedUia();
+    edit(evidence.uiaFrame.observation.navigation[0]);
+    assert.throws(()=>assessWindows(evidence),reason);
   }
-  assert.equal(assessWindows(evidence).passed,true);
-  first.tabPressesMs.pop();
-  assert.throws(()=>assessWindows(evidence),/matched route transition/);
-  first.tabPressesMs.push(first.tabPressesMs[0]+8);
-  capture.events[1].kind="catalog-edit";
-  assert.throws(()=>assessWindows(evidence),/every trusted native reverse Tab/);
+  const extra=ownedUia();
+  const first=extra.uiaFrame.capture.events[0];
+  extra.uiaFrame.capture.events.splice(1,0,{...first});
+  assert.throws(()=>assessWindows(extra),/no unpaired activity/);
+});
+
+test("structured partial native evidence never qualifies regardless of remaining complete-looking fields",()=>{
+  const evidence=ownedUia();
+  evidence.uiaFrame.observation.failure={stage:"tab-to-next-rail-link",turn:3,foreground:true,
+    reason:"Expected link lost focus",lastOwnedFocus:{name:"Components",controlType:"ControlType.Hyperlink"}};
+  evidence.uiaFrame.verified=false;
+  evidence.uiaFrame.reason="Native UIA tab-to-next-rail-link (turn 3): Expected link lost focus";
+  const result=assessWindows(evidence);
+  assert.equal(result.measured,false);
+  assert.match(result.reason,/turn 3/);
+  evidence.uiaFrame.verified=true;
+  assert.throws(()=>assessWindows(evidence),/owned foreground window/);
 });
 
 test("does not substitute a fast local UIA run for slow genuine ETW or CDP evidence",()=>{

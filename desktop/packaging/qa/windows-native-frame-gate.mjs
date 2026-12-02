@@ -44,7 +44,7 @@ export function assessWindows(evidence) {
     validateUiaFrameViewport(uia.viewport,first.identity.pid);
     raw = validateUiaFrameReceipt(uia,first.identity.pid).framesMs;
     slot = Math.ceil(ideal);
-    source = "Windows WebView2 / local opt-in frame timing and native UIA keyboard (rAF scheduling, not physical presentation)";
+    source = "Windows WebView2 / local opt-in frame timing and native UIA pointer focus + keyboard (rAF scheduling, not physical presentation)";
   } else {
     return {passed:false,measured:false,reason:"Windows 60-Hz evidence is unverified. PresentMon: " +
       (etw?.reason ?? "no attributable active trace") + ". WebView2: " +

@@ -5,6 +5,7 @@ import {createServer} from "node:http";
 import {mkdir, readFile} from "node:fs/promises";
 import {createRequire} from "node:module";
 import {desktopSampleHost, frameSample, sampleIdle} from "./perf.mjs";
+import {verifyFirstFrameActivation,verifyFrameLoader} from "./frame-loader.mjs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -21,8 +22,8 @@ const allowed = new Map([
   ["/","index.html"], ["/app.css","app.css"], ["/app.mjs","app.mjs"], ["/presentation.mjs","presentation.mjs"],
   ["/reports.mjs","reports.mjs"], ["/checks-view.mjs","checks-view.mjs"], ["/atelier.svg","atelier.svg"], ["/mark.svg","mark.svg"]
 ]);
-for (const name of ["frame-diagnostics.mjs","frame-timing.mjs"]) allowed.set("/"+name,name);
-const mime = new Map([[".html","text/html"], [".css","text/css"], [".mjs","text/javascript"], [".svg","image/svg+xml"]]);
+for (const name of ["frame-diagnostics.mjs","frame-timing.mjs","panel-corner.png"]) allowed.set("/"+name,name);
+const mime = new Map([[".html","text/html"], [".css","text/css"], [".mjs","text/javascript"], [".svg","image/svg+xml"], [".png","image/png"]]);
 const server = createServer(async (req,res) => {
   const file = allowed.get(new URL(req.url,"http://127.0.0.1").pathname);
   if (!file) { res.writeHead(404).end(); return; }
@@ -256,6 +257,20 @@ const runAll = async () => {
     await wide.getByRole("navigation").getByRole("link",{name:"Components"}).click();
     await wide.getByRole("heading",{name:"Explore components."}).waitFor();
     assert.equal(await wide.locator(".component").count(),catalog.length);
+    const cardPaint = wide.locator(".component").first();
+    const paint = await cardPaint.evaluate(async card => {
+      const source = new URL("./panel-corner.png",document.baseURI).href;
+      const css = getComputedStyle(card);
+      if (!css.borderImageSource.includes(source)) return null;
+      const image = new Image();
+      image.src = source;
+      await image.decode();
+      return [image.naturalWidth,image.naturalHeight,css.borderImageSlice];
+    });
+    assert.deepEqual(paint,[80,80,"36 fill"],"The actual local nine-slice must be available and decodable, not a transparent failed asset.");
+    await wide.emulateMedia({forcedColors:"active"});
+    assert.equal(await cardPaint.evaluate(card=>getComputedStyle(card).borderImageSource),"none","The system border must take over in forced colors.");
+    await wide.emulateMedia({forcedColors:"none"});
     await audit(wide,"full catalog at 1440");
     await wide.evaluate(() => {
       window.mountedCards = [...document.querySelectorAll("#catalog-list .component")];
@@ -641,17 +656,14 @@ const runAll = async () => {
     assert.equal(await early.getByRole("button",{name:"Open stack installer"}).isDisabled(),false);
     assert.equal(await early.getByText("Terminal launch requested",{exact:true}).count(),0);
 
+    await verifyFrameLoader(newPage,origin);
     const diagnostics = await newPage({viewport:{width:1180,height:790},reducedMotion:"reduce"});
     try {
       const control = name=>diagnostics.getByRole("button",{name,exact:true});
       const latest = () => diagnostics.getByRole("textbox",{name:"Frame timing JSON",exact:true});
       const links = diagnostics.getByRole("navigation");
-      await diagnostics.goto(origin + "/#checks");
-      await control("Measure frame timing").waitFor();
-      assert.equal(await latest().count(),0);
-      await control("Measure frame timing").click();
+      const loadedModules=await verifyFirstFrameActivation(diagnostics,origin);
       await diagnostics.getByText(/never the text you type/).waitFor();
-      await control("Start 8-second capture").focus();
       await diagnostics.evaluate(() => {window.armedFrameButton=document.activeElement;});
       await diagnostics.keyboard.press("Enter");
       await control("Cancel frame capture").waitFor();
@@ -749,6 +761,7 @@ const runAll = async () => {
       await diagnostics.getByText(/Capture stopped when the window became hidden/).waitFor();
       await control("Show frame timing JSON").click();
       assert.equal(JSON.parse(await latest().inputValue()).status,"hidden");
+      assert.deepEqual(loadedModules,["/frame-diagnostics.mjs","/frame-timing.mjs"],"Repeated measurements must not reload diagnostic modules.");
     } finally { await diagnostics.close(); }
 
     const disconnected = await newPage({},null);
