@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const BENCHMARK_RESULTS_MARKER: &str = "---BENCHMARK_RESULTS_START---";
@@ -55,7 +56,7 @@ pub fn collect_matching_logs(log_dirs: &[PathBuf], patterns: &[&str]) -> Vec<Pat
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if patterns.iter().any(|pat| name.contains(pat)) {
                     let path = entry.path();
-                    if path.is_file() {
+                    if fs::symlink_metadata(&path).is_ok_and(|meta| trusted_log_metadata(&meta)) {
                         matches.push(path);
                     }
                 }
@@ -77,6 +78,36 @@ pub fn find_latest_log_in_dirs(log_dirs: &[PathBuf], pattern: &str) -> Option<Pa
         .max_by_key(|path| file_modified(path))
         .cloned()
         .or_else(|| matches.last().cloned())
+}
+
+/// Open the file without following a final symlink and validate the actual
+/// descriptor before consuming any benchmark data.
+pub fn read_benchmark_log(path: &Path) -> io::Result<String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(all(unix, feature = "unix-deps"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    if !trusted_log_metadata(&file.metadata()?) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Untrusted benchmark log"));
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    Ok(contents)
+}
+
+fn trusted_log_metadata(metadata: &fs::Metadata) -> bool {
+    #[cfg(all(unix, feature = "unix-deps"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
 }
 
 pub fn is_json_log(path: &Path) -> bool {
@@ -310,4 +341,27 @@ fn file_modified(path: &PathBuf) -> Option<std::time::SystemTime> {
     fs::metadata(path)
         .ok()
         .and_then(|meta| meta.modified().ok())
+}
+
+
+#[cfg(all(test, unix, feature = "unix-deps"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn benchmark_reader_accepts_owned_files_and_rejects_unsafe_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("benchmark.log");
+        fs::write(&log, "benchmark results").unwrap();
+        assert_eq!(read_benchmark_log(&log).unwrap(), "benchmark results");
+
+        let link = directory.path().join("benchmark-link.log");
+        symlink(&log, &link).unwrap();
+        assert!(read_benchmark_log(&link).is_err());
+
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(read_benchmark_log(&log).is_err());
+        assert!(collect_matching_logs(&[directory.path().to_path_buf()], &["benchmark"]).is_empty());
+    }
 }

@@ -1,5 +1,5 @@
 use crate::benchmark_logs::{
-    benchmark_log_directories, extract_benchmark_json_value, find_latest_log_in_dirs,
+    benchmark_log_directories, extract_benchmark_json_value, find_latest_log_in_dirs, read_benchmark_log,
 };
 use crate::component_status::{
     component_verification_commands, is_component_installed_by_id, modules_available,
@@ -1670,7 +1670,7 @@ fn extract_benchmark_results(component_id: &str) -> Option<Vec<String>> {
     };
 
     let log_file = find_latest_log_in_dirs(&log_dirs, pattern)?;
-    let contents = std::fs::read_to_string(log_file).ok()?;
+    let contents = read_benchmark_log(&log_file).ok()?;
 
     let Some(json) = extract_benchmark_json_value(&contents) else {
         return Some(vec!["  No metrics found in log".to_string()]);
@@ -1858,7 +1858,7 @@ fn verify_benchmark_target(target_id: &str) -> Option<(bool, Vec<String>)> {
     };
 
     let mut output = vec![format!("Latest benchmark log: {}", log_file.display())];
-    let contents = match std::fs::read_to_string(&log_file) {
+    let contents = match read_benchmark_log(&log_file) {
         Ok(contents) => contents,
         Err(err) => {
             output.push(format!("Could not read benchmark log: {err}"));
