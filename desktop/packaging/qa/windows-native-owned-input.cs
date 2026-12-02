@@ -31,6 +31,8 @@ public static class RustyQaKeys {
     static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll", SetLastError=true)]
     static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
+    [DllImport("user32.dll")]
+    static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll", SetLastError=true)]
     static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll", SetLastError=true)]
@@ -59,6 +61,26 @@ public static class RustyQaKeys {
 
     public static bool IsForeground(IntPtr hwnd) {
         return IsWindowVisible(hwnd) && GetForegroundWindow() == hwnd;
+    }
+
+    public struct ClientObservation {
+        public int x, y, width, height, dpi;
+    }
+
+    public static ClientObservation ReadOwnedClient(IntPtr hwnd) {
+        AssertForeground(hwnd);
+        IntPtr restore = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        if (restore == IntPtr.Zero) throw new InvalidOperationException("Cannot observe the physical client.");
+        try {
+            Rect area;
+            var origin = new Point();
+            int dpi = (int)GetDpiForWindow(hwnd);
+            if (dpi <= 0 || !GetClientRect(hwnd, out area) || !ClientToScreen(hwnd, ref origin) ||
+                area.left != 0 || area.top != 0 || area.right <= 0 || area.bottom <= 0)
+                throw new InvalidOperationException("Cannot prove the physical client dimensions.");
+            AssertForeground(hwnd);
+            return new ClientObservation { x=origin.x, y=origin.y, width=area.right, height=area.bottom, dpi=dpi };
+        } finally { SetThreadDpiAwarenessContext(restore); }
     }
 
     static void CheckPoint(IntPtr hwnd, Point screen) {

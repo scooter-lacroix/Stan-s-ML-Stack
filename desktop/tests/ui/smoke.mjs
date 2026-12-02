@@ -46,6 +46,19 @@ await new Promise(resolve => server.listen(0,"127.0.0.1",resolve));
 const origin = "http://127.0.0.1:" + server.address().port;
 const outputPath = process.env.QA_OUTPUT;
 const errors = [];
+function contrast(foreground,background) {
+  const luminance=rgb=>{
+    const channels=rgb.match(/^rgb\((\d+), (\d+), (\d+)\)$/)?.slice(1).map(Number);
+    assert.ok(channels,"Expected an opaque sRGB color: "+rgb);
+    return channels.reduce((sum,channel,index)=>{
+      const v=channel/255;
+      return sum+(v<=.04045?v/12.92:((v+.055)/1.055)**2.4)*[.2126,.7152,.0722][index];
+    },0);
+  };
+  const a=luminance(foreground),b=luminance(background);
+  return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
+}
+
 const runAll = async () => {
   const browser = await chromium.launch({executablePath:process.env.CHROMIUM_BIN || undefined, args:["--disable-dev-shm-usage"]});
   try {
@@ -396,20 +409,12 @@ const runAll = async () => {
         && cards.every((card,index) => card === window.mountedCards[index]);
     });
     const componentSearch = wide.getByRole("searchbox",{name:"Search components"});
-    const placeholderContrast = await componentSearch.evaluate(input => {
-      const luminance = rgb => {
-        const channels = rgb.match(/^rgb\((\d+), (\d+), (\d+)\)$/)?.slice(1).map(value => Number(value) / 255);
-        if (!channels) throw Error("Expected an opaque sRGB color: " + rgb);
-        return channels.map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4)
-          .reduce((sum,value,index) => sum + value * [.2126,.7152,.0722][index],0);
-      };
-      const placeholder = getComputedStyle(input,"::placeholder");
-      const a = luminance(placeholder.color);
-      const b = luminance(getComputedStyle(input).backgroundColor);
-      return {ratio:(Math.max(a,b) + .05) / (Math.min(a,b) + .05),opacity:placeholder.opacity};
+    const searchPaint=await componentSearch.evaluate(input=>{
+      const placeholder=getComputedStyle(input,"::placeholder");
+      return {foreground:placeholder.color,background:getComputedStyle(input).backgroundColor,opacity:placeholder.opacity};
     });
-    assert.equal(placeholderContrast.opacity,"1");
-    assert.ok(placeholderContrast.ratio >= 4.5,"Normal-palette search hint must meet 4.5:1");
+    assert.equal(searchPaint.opacity,"1");
+    assert.ok(contrast(searchPaint.foreground,searchPaint.background)>=4.5,"Normal-palette search hint must meet 4.5:1");
     const updatesReview = wide.getByRole("button",{name:"Review updates"});
     const tritonAlternative = wide.getByRole("checkbox",{name:"Select FlashAttention (Triton) for review",exact:true});
     const ckAlternative = wide.getByRole("checkbox",{name:"Select FlashAttention (CK) for review",exact:true});
@@ -563,6 +568,17 @@ const runAll = async () => {
     await inventory.getByRole("listitem").filter({hasText:"ROCm"}).getByText("Detected",{exact:true}).waitFor();
     await inventory.getByRole("listitem").filter({hasText:"PyTorch"}).getByText("Not detected",{exact:true}).waitFor();
     assert.equal(await wide.getByRole("meter",{name:"Detected out of checked items"}).getAttribute("value"),"1");
+    await wide.getByRole("button",{name:"Check installed components",exact:true}).focus();
+    await wide.keyboard.press("Shift+Tab");
+    const ring=await wide.locator(".inventory-details > summary").evaluate(summary=>{
+      const style=getComputedStyle(summary), meter=document.querySelector(".inventory-meter meter");
+      return {focused:summary===document.activeElement&&summary.matches(":focus-visible"),
+        gap:summary.getBoundingClientRect().top-meter.getBoundingClientRect().bottom,
+        extent:parseFloat(style.outlineOffset)+parseFloat(style.outlineWidth)};
+    });
+    assert.ok(ring.focused&&ring.gap>=ring.extent,
+      "The keyboard outline must not intersect the native inventory meter: "+JSON.stringify(ring));
+
     await screenshot(wide,"overview-observed-inventory");
     await audit(wide,"Actual inventory receipt on Overview");
     await wide.getByRole("navigation").getByRole("link",{name:"Checks"}).click();
@@ -791,7 +807,54 @@ const runAll = async () => {
       assert.equal(colors.active,true);
       assert.equal(colors.adjust,"auto","Search must not opt out of system forced colors");
       assert.equal(colors.placeholder,colors.canvasText,"Search hint must use the system text color");
+      const palette=await narrow.locator("#selection-count").evaluate(count=>{
+        const root=getComputedStyle(document.documentElement);
+        return {text:getComputedStyle(count).color,surface:getComputedStyle(count.closest(".catalog-bar")).backgroundColor,
+          canvas:root.backgroundColor,canvasText:root.color};
+      });
+      assert.equal(palette.surface,palette.canvas,"The selection bar must keep the system surface, not the normal dark fill.");
+      assert.equal(palette.text,palette.canvasText);
+      const selection=narrow.getByRole("checkbox",{name:"Select ROCm for review",exact:true});
+      const atRest=await selection.evaluate(node=>{
+        const style=getComputedStyle(node);
+        return {appearance:style.appearance,outline:style.outlineWidth,ink:style.outlineColor,
+          canvasText:getComputedStyle(document.documentElement).color};
+      });
+      assert.equal(atRest.appearance,"auto","Keep the native checkbox.");
+      assert.equal(atRest.outline,"1px");
+      assert.equal(atRest.ink,atRest.canvasText);
+      await narrow.locator("#library-row-rocm").focus();
+      await narrow.keyboard.press("Tab");
+      assert.equal(await selection.evaluate(node=>node===document.activeElement&&node.matches(":focus-visible")&&
+        getComputedStyle(node).outlineWidth==="2px"),true,"The system focus ring must supersede the idle boundary.");
+      await narrow.keyboard.press("Space");
+      assert.equal(await selection.isChecked(),true);
+      await narrow.keyboard.press("Space");
+      assert.equal(await selection.isChecked(),false);
+      await narrow.getByRole("navigation").getByRole("link",{name:"Workspace",exact:true}).click();
+      const buttonPaint=await narrow.getByRole("button",{name:"Check installed components",exact:true}).evaluate(node=>{
+        const style=getComputedStyle(node),root=getComputedStyle(document.documentElement);
+        return {adjust:style.forcedColorAdjust,painting:[style.backgroundColor,style.color],system:[root.backgroundColor,root.color]};
+      });
+      assert.equal(buttonPaint.adjust,"auto","Do not opt out of user high contrast settings.");
+      assert.deepEqual(buttonPaint.painting,buttonPaint.system,"Use a paired system foreground and surface for enabled actions.");
+      await narrow.getByRole("navigation").getByRole("link",{name:"Components",exact:true}).click();
     }
+
+    await narrow.emulateMedia({forcedColors:"none"});
+    await narrow.getByRole("navigation").getByRole("link",{name:"Checks",exact:true}).click();
+    const destination=narrow.getByLabel("Installer environment");
+    await destination.press("End");
+    assert.equal(await destination.inputValue(),"named");
+    const named=await narrow.getByRole("textbox",{name:"Environment name",exact:true}).evaluate(input=>{
+      const inputStyle=getComputedStyle(input),hint=getComputedStyle(input,"::placeholder");
+      return {foreground:hint.color,opacity:hint.opacity,fill:inputStyle.backgroundColor,border:inputStyle.borderTopColor,
+        canvas:getComputedStyle(document.documentElement).backgroundColor};
+    });
+    assert.equal(named.opacity,"1");
+    assert.ok(contrast(named.foreground,named.fill)>=4.5,"The example in a blank environment field must remain readable.");
+    assert.ok(contrast(named.border,named.fill)>=3&&contrast(named.border,named.canvas)>=3,
+      "A blank environment field must be identifiable against both its fill and page surface.");
 
     for (const [width,height,dpr,forcedColors] of [[600,480,1,"none"],[300,480,2,"active"]]) {
       const compactGuide=await newPage({viewport:{width,height},deviceScaleFactor:dpr,forcedColors,reducedMotion:"reduce"});

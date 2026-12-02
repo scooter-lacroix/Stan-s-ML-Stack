@@ -3,6 +3,13 @@ import {esc} from "./text.mjs";
 export function chapter(index,section,title,description) {
   return '<header class="page-head"><p class="eyebrow"><span>'+esc(index)+'</span> / '+esc(section)+'</p><h1 id="page-title">'+esc(title)+'</h1><p>'+esc(description)+'</p></header>';
 }
+// Short windows use the native picker; tall layouts keep the named step rail.
+export function guideControls(steps, current, pickerId, pauseButton) {
+  return '<div class="guide-intro-actions" data-guide-controls><span>Walkthrough · four steps</span>'
+    +'<div class="guide-step-select"><label for="'+pickerId+'">Guide step '+(current+1)+' of '+steps.length+'</label>'
+    +'<select id="'+pickerId+'">'+steps.map((label,index)=>'<option value="'+index+'"'
+      +(current===index?' selected':'')+'>'+esc(label)+'</option>').join("")+'</select></div>'+pauseButton+'</div>';
+}
 // Only bounded observations cross between routes. Raw reports stay on Checks.
 export function observedCheck(label, outcome, mode, parsed) {
   const verified=parsed?.kind==="verify" && parsed.items.length>0 && ["core","enhanced"].includes(mode)

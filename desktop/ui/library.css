@@ -63,11 +63,14 @@
   .component-library{--lib-bg:Canvas;--lib-panel:Canvas;--lib-paper:CanvasText;--lib-muted:CanvasText;--lib-line:CanvasText;--lib-red:CanvasText;--lib-violet:Highlight;--lib-amber:CanvasText;background:Canvas;color:CanvasText}
   .library-inspect,.library-title,.library-proof-list{color:CanvasText;background:Canvas}
   .library-inspector .library-detail-head p{color:CanvasText}
-  .component-library .button.primary{background:ButtonFace;color:ButtonText;border-color:ButtonText}
+  .component-library .button.primary{background:Canvas;color:CanvasText;border-color:CanvasText}
   .component-library .button.primary:disabled{color:GrayText;border-color:GrayText}
   .library-tools input::placeholder{color:CanvasText}
   .library-index,.library-inspector,.library-tools :is(input,select),.library-close{background:Canvas;color:CanvasText;border-color:CanvasText}
   .library-inspect[aria-expanded=true]{border-inline-start-color:Highlight;background:Canvas;color:LinkText;text-decoration:underline}
+  /* Some WebKit palettes draw the unmarked box too close to Canvas.
+     Keep the native check mark and use the system outline only at rest. */
+  .library-pick input:not(:focus-visible){outline:1px solid CanvasText;outline-offset:0}
   .library-inspect:focus-visible,.library-close:focus-visible{outline-color:Highlight}
   .library-index-cap span,.library-row-meta,.library-title>p:last-child,.library-inspector p,.library-empty,.library-facts dt{color:CanvasText}
 }

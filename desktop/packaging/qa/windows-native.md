@@ -57,6 +57,26 @@ changes app source, runtime sandbox or other applications.
   game, install or download a vendor payload, or verify AMD compute.
   The frame metrics remain a separate result: native search/consent steps
   are not added to or scored as part of the original frame workload.
+- **Compact native Guide (separate result):** after all timing, idle and
+  native product observations, resize only the owned installed app to a
+  roughly 600×480 Windows client in DIPs. The report requires actual physical
+  `GetClientRect` dimensions, `ClientToScreen` origin, DPI and stable owned
+  geometry. At the start of Guided setup, require distinct UIA controls for
+  the native step title and initial explanation, the step picker, the
+  execution target set to **Windows (this PC)**, and enabled **Continue**.
+  Their bounds must all fit at once before any Guide content scrolling.
+  Press Down on the exact focused compact step picker and require the
+  second native step. Separately try **Pause guide → Resume guided setup**
+  and verify the nondefault step in the same live WebView2 profile. These
+  are navigation-only actions, not discovery, downloads or setup. The
+  optional `compactGuide` record holds fixed status codes and client-relative
+  bounds, not screenshots, screen locations, HWNDs, or UI text. A provider
+  that fails to expose the necessary controls or geometry says unverified;
+  observed clipping is a distinct diagnostic. Neither alters the existing native functional or frame gates. With an
+  already connected owned debugger, `Page.getLayoutMetrics` can separately
+  record the actual CSS layout viewport (no page script). Without it, the
+  client size in Windows DIPs is not a CSS viewport certification. UIA
+  bounds do not certify painted pixels, display scanout, or physical GPU.
 - **Frame observation:** measure real native WebView
   `requestAnimationFrame` intervals during repeated navigation on a native
   window fully within the monitor work area. Retain raw samples, p50/p95/p99

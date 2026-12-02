@@ -12,7 +12,7 @@ Implementation spec for the Windows-native track and agreed browser/desktop cont
 
 ## Visual and interaction specification
 
-1. **Overview:** preserve the art, hierarchy and four main routes. Display the chosen target in the header and a native runtime card reading *Ready to check this PC* until evidence arrives. **Check this PC** performs an explicit read-only operation. **Continue setup** opens the native guide. Target changes clear unconfirmed plans and prevent cross-target reuse.
+1. **Overview:** show the execution target, observed inventory, latest activity and guide checkpoint, not a decorative diagram or catalog count presented as installation. **Check this PC** performs a read-only discovery. A complete scan distinguishes detected, missing and incomplete managed recipes; it is not GPU verification. The setup checkpoint opens or resumes the native guide. Target changes clear unconfirmed plans and prevent cross-target reuse.
 2. **Guided setup, Windows (this PC):**
    - **Choose where to run.** Explain native Windows and existing WSL 2, why the packages stay separate, and that no driver, security setting, WSL feature or installer changes on launch.
    - **Check this PC.** Show Windows environment, AMD adapter/driver if detected, confirmed compatibility for the specific component/version where known, and distinct runtime/SDK evidence. Each result explains what was checked and the next step. Read-only detection and missing prerequisites never prompt for elevation.
@@ -34,7 +34,7 @@ Implementation spec for the Windows-native track and agreed browser/desktop cont
 
 - Browser fixture checks native default and scoped labels; no implicit WSL choice; correct target-tagged genuine-native requests, mixed detected/unavailable/inconclusive results and empty/error/retry states; late responses discarded on target change. Missing backend is safely unavailable. No native controls or requests from Linux and Flatpak. Deliberate confirmation sends only the audited recipe ID and typed action; opening installer is not verification.
 - Keyboard-only walkthrough, form semantics, modal focus, live announcements, reduced motion, forced colors, 600/1000/1600 widths and 300 CSS-px reflow. Preserve original black/red, purple/gold, layout and sparse motion. No new runtime dependencies or idle polling.
-- Installed Windows QA must check real native headings, real discovery state and focus. Its previous **Select ROCm for review** test exercised the Linux/WSL bundled manifest by default; update it for native behavior, not by introducing a fictitious available item. Preserve four route labels and frame diagnostics for existing native frame QA. Report hosted hardware and WSL limits honestly.
+- Installed Windows QA must check real native headings, real discovery state and focus. Its previous **Select ROCm for review** test exercised the Linux/WSL bundled manifest by default; update it for native behavior, not by introducing a fictitious available item. Preserve all five named destinations and the separate opt-in frame diagnostics. Report hosted hardware and WSL limits honestly.
 
 ## Managed removals and local graphics
 

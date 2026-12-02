@@ -33,25 +33,19 @@ can optionally inject the test-only axe engine via Playwright's test setup.
 
 | Area | Acceptance | Browser evidence |
 | --- | --- | --- |
-| Shell and responsiveness | One visible, named page heading. Navigation adapts from left rail to wrapped top navigation. No horizontal overflow, cropped actions, or text/illustration collisions. | 1920, 1440, 900, and 600 CSS px; 300 CSS px simulates the reflow available at 200% of the 600 px minimum. Full-page captures include wide and minimum launches, low-width overview, Flatpak walkthrough, selected catalog, and checks/results. |
+| Shell and responsiveness | One visible, named page heading. Five named destinations use a persistent top navigation on wide windows and a compact, wrapping header on small windows. No horizontal overflow, cropped actions, or obscured instructions. | 1920, 1440, 900, and 600 CSS px; 300 CSS px simulates the reflow available at 200% of the 600 px minimum. Full-page captures include wide and minimum launches, low-width overview, Flatpak walkthrough, selected catalog, and checks/results. |
 | Design and readability | Dark workspace with red actions, purple technical accents, and gold guidance. Text and glyphs carry state independently of hue. Decoration is not announced. Glass is small and bounded; no ongoing decorative animation. | Visual inspection of overview, catalog, guide and check captures. Chromium assertions cover reduced-motion CSS, no animation at idle, and 300 px forced-color reflow. |
-| Keyboard/accessibility | Tab reveals Skip and jumps to main; route changes focus content; labels, heading/landmark structure, visible focus, reflow; confirmation defaults to Cancel, Escape dismisses without side effects and returns focus. Check output and diagnostics can be reached by keyboard. | Playwright focus assertions and axe-core 4.10.3. Forced colors use user palette semantics and remove hero drawing. |
+| Keyboard/accessibility | Tab reveals Skip and jumps to main; route changes focus content; labels, heading/landmark structure, visible focus, reflow; confirmation defaults to Cancel, Escape dismisses without side effects and returns focus. Check output and diagnostics can be reached by keyboard. | Playwright focus assertions and axe-core 4.10.3. Forced colors use system palette semantics. The exact destination landmark is named before it receives focus; keyboard Back, Forward, Skip and the next Tab are exercised in both host and native-Windows fixtures. |
 | Component workflow | Show the bundled manifest without claiming installation state. Compose search and category filter. Keep selection when hidden by filters. Never pass unchecked IDs or free-form shell text to the bridge. | All 22 canonical entries, filtered catalog, selection/clear, exact terminal argument order, confirmation, launch failure and recovery. |
 | Non-installing checks | Starting a check does not block navigation. Show pending work, cancel exactly that operation, distinguish failure from a valid report with missing tools, keep stdout and stderr separate, do not interpret truncated/unfamiliar output as complete. | Concurrent controls, navigation while scan is pending, cancellation, valid scan/verification results, missing tools, escaped malformed raw text, diagnostics, truncation, benchmark output, and no idle bridge traffic. |
-| Beginner setup | Explain host vs WSL vs Flatpak, Cargo prerequisites, exact commands, no side effects until an explicit handoff. Skip, reopen, and resume a guide across reload. Progress in guide is not evidence of an installed stack. | Linux overview, Windows default WSL steps, Flatpak guidance, missing runtime, setup and install commands, visible terminal confirmation, and persisted step. |
+| Beginner setup | Explain host vs WSL vs Flatpak, Cargo prerequisites, exact commands, no side effects until an explicit handoff. Skip, reopen, and resume a guide across reload. Progress in guide is not evidence of an installed stack. | Linux and Flatpak host guides, Windows-native by default, explicit Existing WSL 2, scoped persistence, manual commands for older companions, and separately confirmed handoff for a compatible companion. |
 | No native connection | Display an actual status and scope; let user reconnect or read guide, do not invent results or entries. | Startup error/retry and no-bridge mode. |
 
-The complete Chromium fixture suite passed. Axe reported zero violations across
-the wide overview, catalog, confirmation, and verification report, the
-600 px Flatpak walkthrough, and the 300 px forced-color guide. Axe still marks
-some gradient-background contrast for manual inspection, rather than clearing it
-automatically. Representative foreground/background pair ratios from the
-source palette: hero red on deep-red gradient peak 5.58:1, hero body text on
-dark illustration shade 6.40:1, sidebar subtitle on rail gradient 6.00:1, primary
-button text/fill 7.62:1, and purple pill 8.46:1. Screenshots are fixture results,
-not attestations about a real user's installed tools.
+At source `18657fe`, the complete Chromium fixture suite exercised 31 axe states without automated violations, including the selected catalog, observed inventory and real keyboard focus. That does not clear manual contrast review, OS-renderer behavior, physical devices or real installations. The [current action and evidence matrix](../../docs/signal-desk.md) lists the separate installed gates; [contrast measurement](contrast.md) explains how to sample actual rendered foreground and background.
 
-## Measured and outstanding performance
+## Historical browser performance baseline
+
+The measurements below were produced with the earlier visual design. They are not a current native frame rate or memory guarantee.
 
 Chrome for Testing 143.0.7499.4 (headless), x86-64 Linux cloud container on
 AMD EPYC 9V74, 1440 × 900, no axe injection:
@@ -90,7 +84,7 @@ host (including 60 Hz and 200% system scale where available):
    dispatch, receipt, cancellation, and view completion separately. Measure
    package-manager, WSL startup and download delays separately from response
    of the UI. Check timeout/error/cancellation paths and exact terminal
-   behavior on native Linux, default WSL, and Flatpak host handoff. Review
+   behavior on native Linux, explicitly selected WSL 2 and Flatpak host handoff. Qualify native Windows components independently; no positive host-CLI result proves them. Review
    keyboard focus, screen reader, force-colors, resize and reduced motion
    from the installed app. Save screenshots showing the native result.
 

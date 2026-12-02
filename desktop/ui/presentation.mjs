@@ -1,5 +1,5 @@
 import {esc} from "./text.mjs";
-import {chapter,controlRoom,noActivity} from "./workbench.mjs";
+import {chapter,guideControls,controlRoom,noActivity} from "./workbench.mjs";
 export {esc};
 export const routes = ["overview", "components", "checks", "guide", "preferences"];
 
@@ -283,10 +283,8 @@ function guideBody(state, step) {
 export function guide(state) {
   const step = state.guide.step;
   return chapter("04","Field guide","Guided setup","Start from scratch, or jump to the step you need. Your place in the guide stays on this device.")
-    + '<div class="guide-intro-actions" data-host-guide><span>Walkthrough · four steps</span>'
-    + '<div class="guide-step-select"><label for="host-guide-step">Guide step '+(step+1)+' of '+guideSteps.length+'</label>'
-    + '<select id="host-guide-step">'+guideSteps.map((label,index)=>'<option value="'+index+'"'+(step===index?' selected':'')+'>'+esc(label)+'</option>').join("")+'</select></div>'
-    + button('Pause guide','action','skip','ghost')+'</div><div class="guide-layout"><ol class="surface guide-steps" aria-label="Guide steps">'
+    + guideControls(guideSteps,step,"host-guide-step",button("Pause guide","action","skip","ghost"))
+    + '<div class="guide-layout"><ol class="surface guide-steps" aria-label="Guide steps">'
     + guideSteps.map((label,index) => '<li><button class="step-link" type="button" data-step="' + index + '"' + (index === step ? ' aria-current="step"' : '') + '><span class="step-no">0' + (index + 1) + '</span><span>' + label + '</span></button></li>').join("")
     + '</ol><section class="surface guide-card" aria-labelledby="guide-step-title"'+(step===0?' data-guide-first':'')+'>'
     + '<p class="step-label">STEP 0' + (step + 1) + ' / 0' + guideSteps.length + '</p><h2 id="guide-step-title" tabindex="-1">' + guideSteps[step] + '</h2>'

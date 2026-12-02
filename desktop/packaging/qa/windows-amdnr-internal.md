@@ -34,9 +34,7 @@ in the same private environment. Pass new build and payload directories
 and separate `-EvidencePath` and `-TemporalEvidencePath` files. The latter
 records the same executable hash, two 12-sample sequence receipts and two
 132,225-pixel PFM fixtures (CPU and native WARP). The earlier spatial JSON,
-282 samples per backend and three GUI actions are unchanged. Temporal is
-not exposed through the desktop; follow the two-frame example in the
-component README for the private standalone CLI. Desktop unit tests exercise the type boundary, reported dimensions/dispatch, and no-overwrite move; cross-compilation alone does not run those native tests.
+282 samples per backend, and spatial Mix/Transfer/Residual actions remain distinct from temporal state. In the separately enabled desktop build, a verified stage that declares temporal support exposes **Frame history** with Reset and Carry forward, history/depth, mix, cap and jitter controls. The installed [temporal qualification](windows-amdnr-temporal-qualification.ps1) must exercise actual owned native dialogs and verify both resulting PFM pairs; standalone helper success is not evidence that the installed GUI completed. The component README also includes its separate CLI example. Rust unit tests exercise the type boundary, reported dimensions/dispatch, and no-overwrite move; cross-compilation alone does not run those native tests.
 
 
 ### CI evidence is not a private binary distribution

@@ -1,4 +1,4 @@
-import {chapter,controlRoom} from "./workbench.mjs";
+import {chapter,controlRoom,guideControls} from "./workbench.mjs";
 // Loaded only by the Windows workbench. Recipe IDs are backend verbs, not
 // commands, paths or URLs; the Windows engine revalidates every operation.
 import {banner,esc,frameDiagnosticsPanel} from "./presentation.mjs";
@@ -408,8 +408,8 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   function guideBody() {
     const status=info();
     switch (guide.step) {
-      case 0: return '<p class="quiet">Windows (this PC) runs tools directly in Windows. Choose Existing WSL 2 only if you want to work in a Linux distribution you already set up. Packages from one target do not install into the other.</p>'
-        +targetPicker()+'<p class="quiet">The guide does not install drivers, change security settings, or enable Windows features on launch.</p>';
+      case 0: return '<p class="quiet">Choose Windows (this PC) to run tools directly in Windows. Use Existing WSL 2 only for a Linux distribution you already set up.</p>'
+        +targetPicker()+'<p class="quiet" data-guide-note>Packages stay in the selected target. Opening the guide does not install drivers, change security settings, or enable Windows features.</p>';
       case 1: return '<p class="quiet">A read-only scan looks for the approved packages this build knows how to check. It does not install drivers or request administrator approval. An unlisted component is not evidence your hardware is unsupported.</p>'
         +banner(status.title,status.detail,checkButton(),loadState==="error");
       case 2: return '<p class="quiet">The native component library lists only recipes this build exposes. Read each recipe’s source, size and install scope before choosing to install. Some ROCm components are separate from framework or driver setup.</p>'
@@ -420,11 +420,12 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     }
   }
   function guideMarkup() {
-    return chapter("04","Field guide","Guided setup","Follow the native Windows setup in your own time. You can skip or reopen the guide.")
-      +'<div class="guide-intro-actions"><span>Walkthrough · four steps</span>'+action('Pause guide','skip','ghost')+'</div><div class="guide-layout"><ol class="surface guide-steps" aria-label="Native Windows guide steps">'
+    return chapter("04","Field guide","Guided setup","Set up tools on this Windows PC. You can pause and return anytime.")
+      +guideControls(steps,guide.step,"native-guide-step",action("Pause guide","skip"))
+      +'<div class="guide-layout"><ol class="surface guide-steps" aria-label="Native Windows guide steps">'
       +steps.map((step,i) => '<li><button class="step-link" type="button" data-native-action="step" data-native-id="'+i+'"'
         +(i===guide.step?' aria-current="step"':'')+'><span class="step-no">0'+(i+1)+'</span><span>'+step+'</span></button></li>').join("")
-      +'</ol><section class="surface guide-card" aria-labelledby="guide-step-title"><p class="step-label">STEP 0'+(guide.step+1)+' / 04</p>'
+      +'</ol><section class="surface guide-card" aria-labelledby="guide-step-title"'+(guide.step===0?' data-guide-first':'')+'><p class="step-label">STEP 0'+(guide.step+1)+' / 04</p>'
       +'<h2 id="guide-step-title" tabindex="-1">'+steps[guide.step]+'</h2>'+guideBody()
       +'<div id="native-operation"></div><div class="actions">'
       +(guide.step?action("Back","step","ghost",String(guide.step-1)):"")

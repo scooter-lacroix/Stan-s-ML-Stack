@@ -97,6 +97,7 @@ jobs:
           node desktop/tests/ui/operations-smoke.mjs
           node desktop/tests/ui/preferences-smoke.mjs
           node desktop/tests/ui/advanced-install-smoke.mjs
+          node desktop/tests/ui/windows-guide-layout.mjs
 
   appimage:
     name: Linux x86_64 Debian security AppImage candidate

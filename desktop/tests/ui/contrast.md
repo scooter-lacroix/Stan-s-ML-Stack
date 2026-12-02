@@ -59,3 +59,40 @@ were not exhaustively audited; this is not blanket accessibility conformance.
    using [SC 1.4.11](https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast.html).
    The browser smoke test checks the actual normal-palette placeholder
    colors and automatic system text color in both emulated forced palettes.
+
+## Signal Desk follow-up
+
+The redesigned Control room, observed inventory, Component library, compact
+Guided setup, paired inference settings, and Preferences were reviewed in
+Chromium 143 and WPE WebKit 26 with the committed 22-entry catalog and isolated
+IPC fixtures. Normal palettes at 600×480, 1000×700 (Chromium), 1600×960, and
+300×480 CSS px at DPR 2 had at least 6.19:1 in the sampled enabled text outside
+the named environment field. Disabled controls were recorded separately.
+Keyboard outlines were paired with an unfocused screenshot at the same scroll
+position after real Tab input.
+
+| Rendered state | Before → after |
+| --- | ---: |
+| WPE forced-dark enabled actions, including the connection control | 1.82 → 16.67 |
+| WPE forced-light catalog selection text | 1.28 → 21.00 |
+| WPE forced-light unchecked catalog box vs Canvas | 1.59 → 21.00 |
+| Chromium named environment example | 3.86 → 6.91 |
+| Named text field boundary vs outer page / inner fill, both engines | 1.71 → 3.57 / 1.56 → 3.25 |
+| WPE keyboard outline around “View checked tools,” minimum | 1.02 → 11.45 |
+
+To exercise the regressions in the app, run the browser smoke suite. In
+System checks, choose the named installer environment but leave the textbox
+empty. Verify the visible example and field boundary without preparing an
+install. Verify the forced dark and light palettes separately: use the system
+Canvas/CanvasText pair for the enabled primary actions and the catalog
+selection summary. The native checkbox keeps its check mark; the system
+CanvasText boundary marks it at rest and the distinct system Highlight
+outline marks keyboard focus. From a structured verification result, open the inventory
+disclosure and Tab to it; its keyboard outline must remain clear of the
+visible native meter. Do not substitute simulated focus styles.
+
+These are browser renderer receipts, not a claim about every platform or
+arbitrary OS palettes. Chromium kept some forced text ink in the masking pass,
+so those glyphs were visually/DOM reviewed rather than assigned ratios.
+Native select popups, unexamined hover/error states, and the packaged Windows
+system theme were not exhaustively tested.

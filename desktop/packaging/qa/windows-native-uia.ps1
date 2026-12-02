@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory=$true)][int] $AppPid,
-    [Parameter(Mandatory=$true)][ValidateSet('Overview', 'Catalog', 'Guide', 'Scroll', 'Frames', 'NativeDefault', 'NativeReadOnly')][string] $Route
+    [Parameter(Mandatory=$true)][ValidateSet('Overview', 'Catalog', 'Guide', 'CompactGuide', 'Scroll', 'Frames', 'NativeDefault', 'NativeReadOnly')][string] $Route
 )
 # Windows PowerShell 5.1 ships the native .NET Framework UI Automation client.
 # Every accessibility query starts at the owned installed app's HWND.
@@ -948,6 +948,12 @@ if ($Route -eq 'NativeReadOnly') {
     Write-Output (@{route=$Route;target='Windows (this PC)';selectionMethod=$choiceMethod
         discovery='Native discovery complete';typedFilter='rocm';clearedFilter=$true;reviews=$reviews.ToArray()
         legacyManifestPresent=$false;installExecuted=$false;optionalWslExercised=$false} | ConvertTo-Json -Compress -Depth 7)
+    exit 0
+}
+
+if ($Route -ceq 'CompactGuide') {
+    . (Join-Path $PSScriptRoot 'windows-native-compact-guide.ps1')
+    Write-Output ((Invoke-CompactGuide) | ConvertTo-Json -Compress -Depth 6)
     exit 0
 }
 

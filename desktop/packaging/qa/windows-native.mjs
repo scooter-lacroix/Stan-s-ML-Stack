@@ -12,6 +12,7 @@ import {setTimeout as sleep} from "node:timers/promises";
 import {measurePresentMon} from "./windows-native-presentmon.mjs";
 import {validateUiaFrameReceipt,validateUiaFrameViewport} from "./windows-native-uia-frames.mjs";
 import {classifyOwnedProfile} from "./windows-native-profile.mjs";
+import {compactGuideEvidence,isCompactGuideClient} from "./windows-native-compact-guide.mjs";
 import {requiredNativeRecipes,validateNativeDefault,validateNativeReadOnly,validateNativeStoreSnapshots} from "./windows-native-installed-evidence.mjs";
 
 const [appPath,out,profile] = process.argv.slice(2);
@@ -260,6 +261,8 @@ async function uiAutomation(route) {
       (description.captureJson===null || (typeof description.captureJson==="string" && description.captureJson.length<=300000)) &&
       (description.failure || typeof description.captureJson==="string"),
     "The local frame timing report must come from the bounded accessible readonly control.");
+  } else if (route === "CompactGuide") {
+    assert.equal(description.schema,1);
   } else if (route === "NativeDefault") {
     validateNativeDefault(description);
   } else if (route === "NativeReadOnly") {
@@ -473,6 +476,26 @@ async function verifyNativeProductAfterTiming() {
   }
 }
 
+async function recordCompactGuideAfterTiming() {
+  let before,after,report,layout;
+  try {
+    const request={op:"window",pid:app.pid};
+    await native.request({...request,width:600,height:480}); // modifies only the isolated test window
+    before=await native.request(request); // actual, not the requested outer window rectangle
+    if (isCompactGuideClient(before,app.pid)) {
+      try { report=await uiAutomation("CompactGuide"); }
+      catch { /* Missing or stopped UIA transport is not a passing witness. */ }
+      if (cdp && report?.status==="verified-native-client") {
+        try { layout=(await method("Page.getLayoutMetrics")).cssLayoutViewport; }
+        catch { /* Do not infer WebView CSS size from Win32 DIPs. */ }
+      }
+      after=await native.request(request);
+    }
+  } catch { /* Geometry or UIA is independently unverified. */ }
+  evidence.compactGuide=compactGuideEvidence(report,before,after,app.pid,layout);
+  console.log("Installed Windows compact Guide: "+evidence.compactGuide.status+" ("+evidence.compactGuide.stage+").");
+}
+
 async function runNativeQa() {
   await until(() => helperReady,"the Windows-only QA helper",30_000);
   evidence.nativeProduct = {verified:false,store:{beforeLaunch:await native.request({op:"native-store-snapshot"})}};
@@ -532,6 +555,7 @@ async function runNativeQa() {
     evidence.functional = {verified:true,source:"stock Win32 + Windows UI Automation",
       limits:"Private WebView2 debugging was unavailable; stock UIA does not certify DOM overflow or physical presentation."};
     await verifyNativeProductAfterTiming();
+    await recordCompactGuideAfterTiming();
     evidence.completed = true;
     await save();
     console.log("Installed Windows functional QA passed using stock UIA; Windows 60-Hz evidence is assessed separately.");
@@ -641,6 +665,7 @@ async function runNativeQa() {
     source:"owned WebView2 active navigation rAF",elapsedMs,completedNavigationPairs,framesMs:frames};
   evidence.presentMon = await optionalPresentMon();
   await verifyNativeProductAfterTiming();
+  await recordCompactGuideAfterTiming();
   evidence.completed = true;
   await save();
   console.log("Installed Windows functional QA passed with native WebView2. The active Windows frame evidence is assessed separately.");

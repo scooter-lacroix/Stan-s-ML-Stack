@@ -155,7 +155,8 @@ dialog h2{font-size:1.55rem;line-height:1.13;letter-spacing:-.04em}
 @media(max-width:650px){.guide-layout{gap:.9rem}.guide-card{padding-block-start:.65rem}.step-link{min-height:3.12rem}}
 @media(max-width:390px){.step-link{grid-template-columns:1.16rem minmax(0,1fr);min-height:3rem;gap:.26rem;padding:.4rem .28rem;font-size:.8rem}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
-@media(forced-colors:active){:root{color-scheme:light dark;--bg:Canvas;--panel:Canvas;--raised:Canvas;--line:CanvasText;--ink:CanvasText;--muted:CanvasText;--subtle:CanvasText;--red:LinkText;--red-solid:Highlight;--purple:CanvasText;--gold:CanvasText;--okay:CanvasText;--focus:Highlight}.chrome,.signal-console,.surface,.banner,.section-rule,.guide-card,dialog{color:CanvasText;background:Canvas;border-color:CanvasText}.brand,.navigation a,.task-row{color:LinkText}.navigation a[aria-current=page]::after,.page-head h1::after,.channel-mark{background:Highlight}.button,.button.primary,.button.secondary,.button.ghost,.connection,.step-link,.signal-context .actions>.button:first-child{background:ButtonFace;color:ButtonText;border-color:ButtonText}.button:disabled,.step-link:disabled{color:GrayText}.status-tone{color:CanvasText}}
+/* Canvas and CanvasText stay paired even when WebKit paints a light ButtonFace in a dark forced palette. */
+@media(forced-colors:active){:root{color-scheme:light dark;--bg:Canvas;--panel:Canvas;--raised:Canvas;--line:CanvasText;--ink:CanvasText;--muted:CanvasText;--subtle:CanvasText;--red:LinkText;--red-solid:Highlight;--purple:CanvasText;--gold:CanvasText;--okay:CanvasText;--focus:Highlight}.chrome,.signal-console,.surface,.banner,.section-rule,.guide-card,.catalog-bar,dialog{color:CanvasText;background:Canvas;border-color:CanvasText}.brand,.navigation a,.task-row{color:LinkText}.navigation a[aria-current=page]::after,.page-head h1::after,.channel-mark{background:Highlight}.button,.button.primary,.button.secondary,.button.ghost,.connection,.step-link,.signal-context .actions>.button:first-child{background:Canvas;color:CanvasText;border-color:CanvasText}.button:disabled,.step-link:disabled{color:GrayText;border-color:GrayText}.status-tone{color:CanvasText}}
 #announcement{inset:0 auto auto 0}
 .orientation{display:grid;grid-template-columns:auto 1fr auto auto;gap:.9rem;align-items:center;border-block-end:1px solid var(--line);padding:.8rem .1rem}
 .orientation-code{color:var(--gold);font:600 .66rem/1.4 ui-monospace,monospace;letter-spacing:.08em}.orientation p{font-size:.82rem;color:var(--muted)}.orientation strong{color:var(--ink)}.orientation a,.orientation-dismiss{font-size:.81rem;font-weight:600}.orientation-dismiss{border:0;background:transparent;color:var(--muted);text-decoration:underline;min-height:2.4rem}
@@ -165,8 +166,8 @@ dialog h2{font-size:1.55rem;line-height:1.13;letter-spacing:-.04em}
 .temporal-controls{border:1px solid var(--line);border-radius:5px;padding:.8rem;margin-block:.65rem}.temporal-controls legend{font-weight:620;padding-inline:.35rem}.temporal-controls-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.7rem}.temporal-field label{font-weight:600;font-size:.84rem}.temporal-help{display:block;font-size:.78rem;line-height:1.4;margin:.25rem 0 0;overflow-wrap:anywhere}
 @media(max-width:650px){.orientation{grid-template-columns:1fr auto;gap:.35rem .6rem}.orientation-code,.orientation p{grid-column:1/-1}.orientation a{justify-self:start}.orientation-dismiss{justify-self:end}.native-verifications>li{grid-template-columns:1fr;gap:.5rem}}
 @media(max-width:450px){.temporal-controls-grid{grid-template-columns:1fr}}
-@media(forced-colors:active){.native-target-picker select{background:Field;color:FieldText;border-color:FieldText}.orientation-dismiss{color:ButtonText;border:1px solid ButtonText}.orientation-code{color:CanvasText}}
-@media(forced-colors:active){.step-link[aria-current=step]{background:ButtonFace;color:ButtonText;border-inline-start-color:Highlight;text-decoration:underline}.step-link .step-no{color:inherit}}
+@media(forced-colors:active){.native-target-picker select{background:Field;color:FieldText;border-color:FieldText}.orientation-dismiss{color:CanvasText;background:Canvas;border:1px solid CanvasText}.orientation-code{color:CanvasText}}
+@media(forced-colors:active){.step-link[aria-current=step]{background:Canvas;color:CanvasText;border-inline-start-color:Highlight;text-decoration:underline}.step-link .step-no{color:inherit}}
 .guide-intro-actions{margin:-.3rem 0 .7rem;display:flex;align-items:center;justify-content:space-between;gap:.55rem;color:var(--subtle);font-size:.78rem}.guide-intro-actions .button{min-height:2.1rem;font-size:.78rem}
 .control-room-head{display:flex;justify-content:space-between;align-items:flex-end;gap:1rem;max-width:none;margin-bottom:1.12rem}
 .control-room-head h1{font-size:clamp(2.1rem,3vw,3.1rem);margin-bottom:0}.target-stamp{text-align:end;min-width:0}.target-stamp .instrument-label{justify-content:flex-end}
@@ -188,28 +189,28 @@ dialog h2{font-size:1.55rem;line-height:1.13;letter-spacing:-.04em}
 
 /* Use one keyboard step picker when height is scarce; the wide rail stays intact. */
 @media (max-height:560px), (max-width:390px){
-  #view:has(> [data-host-guide]){padding-block-start:.75rem}
-  [data-host-guide]{margin:0 0 .58rem;align-items:end}
-  [data-host-guide]>span,[data-host-guide]+.guide-layout>.guide-steps{display:none}
+  #view:has(> [data-guide-controls]){padding-block-start:.75rem}
+  [data-guide-controls]{margin:0 0 .58rem;align-items:end}
+  [data-guide-controls]>span,[data-guide-controls]+.guide-layout>.guide-steps{display:none}
   .guide-step-select{display:grid;flex:1;gap:.2rem;min-inline-size:0}
   .guide-step-select select{inline-size:100%;min-inline-size:0;min-block-size:2.3rem;padding:.28rem .42rem;border:1px solid #69605a;border-radius:4px;background:var(--raised);color:var(--ink);font-size:.87rem}
-  [data-host-guide] .button{flex:none;min-block-size:2.3rem}
-  .page-head:has(+ [data-host-guide]){margin-block-end:.48rem}
-  .page-head:has(+ [data-host-guide]) h1{font-size:clamp(1.68rem,5vw,2rem);line-height:1.08;margin:.14rem 0 .22rem}
-  .page-head:has(+ [data-host-guide]) p:not(.eyebrow){font-size:.9rem;line-height:1.38}
-  [data-host-guide]+.guide-layout{grid-template-columns:minmax(0,1fr)}
-  [data-host-guide]+.guide-layout .guide-card{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:.45rem;align-items:baseline;padding-block-start:.58rem}
-  [data-host-guide]+.guide-layout .guide-card>*{grid-column:1/-1}
-  [data-host-guide]+.guide-layout #guide-step-title{grid-area:1/1;min-width:0;font-size:clamp(1.32rem,4.2vw,1.75rem)}
-  [data-host-guide]+.guide-layout .step-label{grid-area:1/2;margin:0;white-space:nowrap}
-  [data-host-guide]+.guide-layout .guide-card>p.quiet{margin-block-start:.38rem;font-size:.95rem;line-height:1.45}
+  [data-guide-controls] .button{flex:none;min-block-size:2.3rem}
+  .page-head:has(+ [data-guide-controls]){margin-block-end:.48rem}
+  .page-head:has(+ [data-guide-controls]) h1{font-size:clamp(1.68rem,5vw,2rem);line-height:1.08;margin:.14rem 0 .22rem}
+  .page-head:has(+ [data-guide-controls]) p:not(.eyebrow){font-size:.9rem;line-height:1.38}
+  [data-guide-controls]+.guide-layout{grid-template-columns:minmax(0,1fr)}
+  [data-guide-controls]+.guide-layout .guide-card{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:.45rem;align-items:baseline;padding-block-start:.58rem}
+  [data-guide-controls]+.guide-layout .guide-card>*{grid-column:1/-1}
+  [data-guide-controls]+.guide-layout #guide-step-title{grid-area:1/1;min-width:0;font-size:clamp(1.32rem,4.2vw,1.75rem)}
+  [data-guide-controls]+.guide-layout .step-label{grid-area:1/2;margin:0;white-space:nowrap}
+  [data-guide-controls]+.guide-layout .guide-card>p.quiet{margin-block-start:.38rem;font-size:.95rem;line-height:1.45}
   /* Read the first instruction and offer Continue before the optional tips.
      The tips have no controls, so the keyboard order does not change. */
-  [data-guide-first] #guide-platform-list{order:1;margin-block:.68rem}
-  [data-host-guide]+.guide-layout [data-guide-first]>.actions{margin-block-start:.58rem;padding-block-start:.48rem}
+  [data-guide-first] :is(#guide-platform-list,[data-guide-note]){order:1;margin-block:.68rem}
+  [data-guide-controls]+.guide-layout [data-guide-first]>.actions{margin-block-start:.58rem;padding-block-start:.48rem}
 }
 @media (max-width:390px){
-  [data-host-guide]{display:grid;grid-template-columns:1fr auto}
+  [data-guide-controls]{display:grid;grid-template-columns:1fr auto}
   .guide-step-select{display:contents}
   .guide-step-select label{grid-column:1/-1}
 }
@@ -217,6 +218,7 @@ dialog h2{font-size:1.55rem;line-height:1.13;letter-spacing:-.04em}
   .guide-step-select select{background:Field;color:FieldText;border-color:FieldText}
 }
 
-.inventory-meter{max-width:28rem;margin-top:.62rem;line-height:.55}.inventory-meter meter{width:100%;height:.62rem;accent-color:var(--okay);border:0}
+/* Leave room for the summary’s outside focus ring below the native meter. */
+.inventory-meter{max-width:28rem;margin-block:.62rem .4rem;line-height:.55}.inventory-meter meter{width:100%;height:.62rem;accent-color:var(--okay);border:0}
 .inventory-details{max-width:28rem;font-size:.83rem}.inventory-details summary{width:fit-content;padding:.4rem 0;cursor:pointer;color:var(--ink);font-weight:600}.inventory-details summary span{margin-left:.25rem;color:var(--subtle);font:500 .72rem/1.2 ui-monospace,monospace}
 .inventory-details ul{list-style:none;margin:0;padding:0}.inventory-details li{display:flex;justify-content:space-between;gap:.6rem;padding:.3rem 0;border-block-start:1px solid var(--line)}.inventory-details li strong{color:var(--muted);font-weight:500}

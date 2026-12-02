@@ -7,6 +7,7 @@ $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Source,[ref]$tokens,[ref]$errors)
 if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
 & (Join-Path $PSScriptRoot 'windows-native-uia-inventory.test.ps1')
+& (Join-Path $PSScriptRoot 'windows-native-compact-guide.test.ps1')
 
 Add-Type -TypeDefinition @'
 using System;

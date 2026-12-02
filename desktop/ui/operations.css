@@ -40,6 +40,9 @@
   color:var(--host-ink); background:var(--host-plane); min-block-size:2.4rem;
   border:1px solid var(--host-line); border-radius:.4rem; padding:.32rem .5rem;
 }
+/* A textbox needs a visible boundary even before any content is entered. */
+.host-op-control input[type="text"]{border-color:#716766}
+.host-op-control input[type="text"]::placeholder{color:var(--subtle);opacity:1}
 .host-op-control .button{justify-self:start; margin-block-start:.18rem}
 .host-operations .button[aria-disabled=true]{
   color:var(--host-muted); background:transparent; border-color:var(--host-line); cursor:not-allowed; transform:none;
@@ -121,5 +124,7 @@
     --host-ink:CanvasText; --host-muted:CanvasText; --host-plane:Canvas;
     --host-warm:CanvasText; --host-line:ButtonText; --host-accent:Highlight
   }
+  .host-op-control input[type="text"]{border-color:FieldText}
+  .host-op-control input[type="text"]::placeholder{color:FieldText}
   .host-operations .button[aria-disabled=true]{color:GrayText; border-color:GrayText}
 }

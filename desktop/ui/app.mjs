@@ -710,6 +710,10 @@ view.addEventListener("input", event => {
 view.addEventListener("change", event => {
   const target = event.target;
   if (target.id === "host-guide-step") { if (event.isTrusted) selectGuideStep(target.value); return; }
+  if (target.id === "native-guide-step") {
+    if (event.isTrusted && nativeSelected()) windowsView?.handle("step",target.value,target,state.view);
+    return;
+  }
   if (target.id === "windows-execution-target") { selectWindowsTarget(target.value,target); return; }
   if (target.id === "catalog-category") {
     if (nativeSelected()) { windowsView?.category(target.value); return; }
