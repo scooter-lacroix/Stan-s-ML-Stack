@@ -61,31 +61,123 @@ function readCrop(win,kind) {
   } catch { throw new VisibleProbeError("private-window-ocr-failed"); }
 }
 
-function parseGeometry(win) {
-  return Object.fromEntries(x("getwindowgeometry","--shell",win).split("\n").map(line=>line.split("=",2)));
+const windowReasons=new Set([
+  "private-x-address-invalid","private-x-display-unavailable","private-x-display-size-mismatch",
+  "app-identity-lost-before-window","app-identity-lost","owned-window-not-mapped","owned-window-ambiguous",
+  "owned-window-search-failed","owned-window-result-invalid","owned-window-owner-unavailable",
+  "owned-window-owner-mismatch","owned-window-geometry-unavailable","owned-window-geometry-invalid",
+  "owned-window-move-failed","owned-window-resize-failed","owned-window-geometry-unsettled",
+  "owned-window-focus-request-failed","owned-window-focus-query-failed","owned-window-focus-unsettled",
+  "owned-window-focus-lost","owned-window-pointer-input-failed","owned-window-key-input-failed"
+]);
+const processStates=new Set(["starting","running","exited","exit-error","signaled","spawn-error"]);
+const commandStates=new Set(["timed-out","executable-not-found","output-bound","unsuccessful-exit","unavailable"]);
+
+export class OwnedWindowError extends Error {
+  constructor(reason,commandState) {
+    super("exact owned native window unavailable");
+    this.reason=windowReasons.has(reason)?reason:"unclassified-owned-window-failure";
+    if (commandStates.has(commandState)) this.commandState=commandState;
+  }
 }
 
-export async function openOwnedWindow(pid, appMatches) {
-  assert.match(process.env.DISPLAY??"",/^:\d+(?:\.0)?$/);
-  const win=x("search","--all","--onlyvisible","--pid",String(pid),"--name","^Rusty Stack$");
-  assert.match(win,/^\d+$/);
-  const verify=async (inBounds=true)=>{
-    assert.ok(await appMatches(pid));
-    assert.equal(x("getwindowpid",win),String(pid));
-    const rect=parseGeometry(win);
-    assert.equal(rect.WINDOW,win);
-    if (inBounds) {
-      assert.equal(Number(rect.WIDTH),width);
-      assert.equal(Number(rect.HEIGHT),height);
-      assert.ok(Number(rect.X)>=0&&Number(rect.X)+width<=1920&&Number(rect.Y)>=0&&Number(rect.Y)+height<=1080);
-    }
+// Expose only bounded categories, never X/window values or subprocess text.
+export function nativeWindowDiagnostic(error,processState) {
+  if (!(error instanceof OwnedWindowError)) return undefined;
+  return {reason:windowReasons.has(error.reason)?error.reason:"unclassified-owned-window-failure",
+    ...(commandStates.has(error.commandState)?{commandState:error.commandState}:{}),
+    ...(processStates.has(processState)?{launcherProcess:processState}:{})};
+}
+
+const commandState=error=>error?.code==="ETIMEDOUT"?"timed-out":
+  error?.code==="ENOENT"?"executable-not-found":
+  error?.code==="ENOBUFS"?"output-bound":
+  Number.isInteger(error?.status)?"unsuccessful-exit":"unavailable";
+const coordinate=value=>/^-?\d+$/.test(value??"")?Number(value):NaN;
+const windowId=value=>/^[1-9]\d{0,9}$/.test(value)&&Number(value)<=0xffffffff;
+
+export async function openOwnedWindow(pid, appMatches, {
+  command=x,display=process.env.DISPLAY,now=()=>performance.now(),pause=sleep,
+  readinessMs=6000
+}={}) {
+  const fail=reason=>{throw new OwnedWindowError(reason);};
+  const execute=(reason,...args)=>{
+    try {return command(...args);} catch (error) {throw new OwnedWindowError(reason,commandState(error));}
   };
-  await verify(false);
-  x("windowmove",win,"16","16");
-  x("windowsize",win,String(width),String(height));
-  x("windowfocus","--sync",win);
-  await verify();
-  assert.equal(x("getwindowfocus"),win);
+  async function waitFor(find,missing,deadline) {
+    do {
+      const result=await find();
+      if (result) return result;
+      if (now()>=deadline) break;
+      await pause(75);
+    } while (now()<deadline);
+    return fail(missing);
+  }
+  if (!/^:\d+(?:\.0)?$/.test(display??"")) fail("private-x-address-invalid");
+  const confirmDisplay=()=>{
+    const resolution=execute("private-x-display-unavailable","getdisplaygeometry");
+    if (resolution!=="1920 1080") fail("private-x-display-size-mismatch");
+  };
+  confirmDisplay();
+  const deadline=now()+readinessMs;
+  const win=await waitFor(async()=>{
+    if (!await appMatches(pid)) fail("app-identity-lost-before-window");
+    let result;
+    try {result=command("search","--all","--onlyvisible","--pid",String(pid),"--name","^Rusty Stack$");}
+    catch (error) {
+      // xdotool reports an ordinary miss with exit 1 and no stdout, but
+      // uses exit 1 for a lost display too. Check the private X server.
+      if (error?.status===1&&!String(error.stdout??"").trim()) {
+        confirmDisplay();
+        return null;
+      }
+      throw new OwnedWindowError("owned-window-search-failed",commandState(error));
+    }
+    if (!result) return null;
+    const windows=result.split("\n");
+    if (!windows.every(windowId)) fail("owned-window-result-invalid");
+    if (windows.length!==1) fail("owned-window-ambiguous");
+    return windows[0];
+  },"owned-window-not-mapped",deadline);
+
+  async function verifyOwner() {
+    if (!await appMatches(pid)) fail("app-identity-lost");
+    if (execute("owned-window-owner-unavailable","getwindowpid",win)!==String(pid)) {
+      fail("owned-window-owner-mismatch");
+    }
+  }
+
+  async function settledGeometry() {
+    await verifyOwner();
+    const geometry=execute("owned-window-geometry-unavailable","getwindowgeometry","--shell",win);
+    const fields=Object.fromEntries(geometry.split("\n").map(line=>line.split("=",2)));
+    const [left,top,w,h]=[fields.X,fields.Y,fields.WIDTH,fields.HEIGHT].map(coordinate);
+    if (fields.WINDOW!==win||![left,top,w,h].every(Number.isSafeInteger)||w<=0||h<=0) {
+      fail("owned-window-geometry-invalid");
+    }
+    return w===width&&h===height&&left>=0&&left+w<=1920&&top>=0&&top+h<=1080;
+  }
+
+  await verifyOwner();
+  execute("owned-window-move-failed","windowmove",win,"16","16");
+  execute("owned-window-resize-failed","windowsize",win,String(width),String(height));
+  // X resize/move can settle asynchronously. Never reissue them while waiting.
+  await waitFor(settledGeometry,"owned-window-geometry-unsettled",deadline);
+  execute("owned-window-focus-request-failed","windowfocus",win);
+
+  function focused() {
+    // Use XGetInputFocus, not xdotool's default WM-class normalization.
+    // A PID-owned, visible main window must itself have focus before input.
+    return execute("owned-window-focus-query-failed","getwindowfocus","-f")===win;
+  }
+  await waitFor(async()=>{
+    await verifyOwner();
+    return focused();
+  },"owned-window-focus-unsettled",deadline);
+
+  async function verify() {
+    if (!await settledGeometry()) fail("owned-window-geometry-unsettled");
+  }
 
   async function requireVisible(labels) {
     // Crops and OCR text stay in memory, and their names and expected content
@@ -103,13 +195,13 @@ export async function openOwnedWindow(pid, appMatches) {
   }
   async function activate(column,row) {
     await verify();
-    assert.equal(x("getwindowfocus"),win);
-    x("mousemove","--window",win,String(column),String(row),"click","1");
+    if (!focused()) fail("owned-window-focus-lost");
+    execute("owned-window-pointer-input-failed","mousemove","--window",win,String(column),String(row),"click","1");
   }
   async function keys(...names) {
     await verify();
-    assert.equal(x("getwindowfocus"),win);
-    x("key","--clearmodifiers",...names);
+    if (!focused()) fail("owned-window-focus-lost");
+    execute("owned-window-key-input-failed","key","--clearmodifiers",...names);
   }
 
   return {

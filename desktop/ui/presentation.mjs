@@ -172,13 +172,13 @@ export function catalogNotice(state) {
     : terminalWait(state) ? banner("Terminal action paused",terminalWait(state)) : "";
 }
 
-export function components(state) {
+export function components(state,cards) {
   return heading("COMPONENT LIBRARY", "Explore components.", "Browse the bundled manifest. Catalog versions and validation tiers are not claims about what is installed on this machine.")
     + '<div class="tool-strip"><div class="search"><label for="catalog-search">Search components</label><div class="searchbox">' + icon("search") + '<input id="catalog-search" aria-controls="catalog-list" type="search" maxlength="100" placeholder="For example, PyTorch" value="' + esc(state.query) + '"></div></div>'
     + '<div class="filter"><label for="catalog-category">Category</label><select id="catalog-category" aria-controls="catalog-list"><option value="">All categories</option>'
     + categories.map(([key,label]) => '<option value="' + key + '"' + (state.category === key ? ' selected' : '') + '>' + label + '</option>').join("")
     + '</select></div></div><div class="catalog-bar" id="catalog-bar">' + catalogBar(state)
-    + '</div><div class="catalog-grid" id="catalog-list"><p class="surface empty" id="catalog-empty" hidden></p></div>'
+    + '</div><div class="catalog-grid" id="catalog-list">' + cards + '<p class="surface empty" id="catalog-empty" hidden></p></div>'
     + '<div class="spaced-banner" id="catalog-status" hidden></div>';
 }
 

@@ -6,7 +6,7 @@ import {access,mkdir,readFile,readdir,readlink,realpath,stat,unlink} from "node:
 import {promisify} from "node:util";
 import {setTimeout as sleep} from "node:timers/promises";
 import {inspectWebProcess,verifyOnlyPackagedWebHelper} from "./sysprof-webprocess.mjs";
-import {openOwnedWindow,VisibleProbeError} from "./sysprof-owned-visual.mjs";
+import {nativeWindowDiagnostic,openOwnedWindow,VisibleProbeError} from "./sysprof-owned-visual.mjs";
 
 const execute=promisify(execFile);
 const appdir="/work/squashfs-root";
@@ -66,11 +66,16 @@ async function sha256(file) {
 
 function start(executable,args,options={}) {
   const child=spawn(executable,args,{cwd:"/work",stdio:"ignore",...options});
+  let state="starting";
+  child.once("spawn",()=>{state="running";});
   const result=new Promise(resolve=> {
-    child.once("error",()=>resolve(false));
-    child.once("exit",(code,signal)=>resolve({code,signal}));
+    child.once("error",()=>{state="spawn-error";resolve(false);});
+    child.once("exit",(code,signal)=>{
+      state=signal?"signaled":code===0?"exited":"exit-error";
+      resolve({code,signal});
+    });
   });
-  return {child,result};
+  return {child,result,state:()=>state};
 }
 
 async function stop(process,signal="SIGTERM") {
@@ -117,7 +122,7 @@ function summarizeMarks(tsv) {
   }));
 }
 
-let stage="isolation", identityDiagnostic=null;
+let stage="isolation", identityDiagnostic=null, windowDiagnostic=null, launchDiagnostic=null;
 const partial=[];
 let onlyBundledHelper=false;
 
@@ -135,15 +140,26 @@ async function run(index,profiled) {
   const launch=["/bin/sh","-c",'printf "%s\\n" "$$" > "$1"; exec "$2"',"rusty-probe",receipt,appdir+"/AppRun"];
   const host=profiled?start("sysprof-cli",[...opts,capture,"--",...launch],{env:appEnv}):
     start(launch[0],launch.slice(1),{env:appEnv});
-  let pid;
+  let pid, appReceipt="missing";
+  const launcher=profiled?"sysprof-child":"direct-app";
   try {
     stage=profiled?"collector-app-launch":"sandboxed-app-launch";
     pid=await until(async()=>{
-      const value=Number((await readFile(receipt,"utf8").catch(()=>null))?.trim());
-      return Number.isInteger(value)&&value>1&&await appMatches(value)?value:null;
+      const raw=await readFile(receipt,"utf8").catch(()=>null);
+      if (raw===null) return null;
+      const value=Number(raw.trim());
+      if (!Number.isSafeInteger(value)||value<=1) {
+        appReceipt="invalid";
+        return null;
+      }
+      if (!await appMatches(value)) {
+        appReceipt="executable-unverified";
+        return null;
+      }
+      return value;
     });
     stage="owned-native-window";
-    const window=await until(()=>openOwnedWindow(pid,appMatches).catch(()=>null));
+    const window=await openOwnedWindow(pid,appMatches);
     stage="owned-visible-initial-state";
     await window.initial();
 
@@ -181,6 +197,15 @@ async function run(index,profiled) {
       webProcess:{...identity,nestedRendererNetwork:rendererNetwork===null?"link-unavailable":"distinct"},
       observationWallMs:+(Number(BigInt(end)-BigInt(begin))/1e6).toFixed(2),
       marks};
+  } catch (error) {
+    if (stage==="collector-app-launch"||stage==="sandboxed-app-launch") {
+      launchDiagnostic={launcher,launcherProcess:host.state(),appReceipt};
+    } else if (stage==="owned-native-window"||stage==="owned-visible-initial-state"||
+        stage==="owned-visible-nav-and-search") {
+      const observed=nativeWindowDiagnostic(error,host.state());
+      if (observed) windowDiagnostic={launcher,...observed};
+    }
+    throw error;
   } finally {
     if(pid&&await appMatches(pid)){
       try{process.kill(pid,"SIGTERM");}catch(error){if(error.code!=="ESRCH")throw error;}
@@ -207,6 +232,8 @@ async function probe() {
   const samples=partial;
   for(const [i,profiled] of schedule.entries()) {
     identityDiagnostic=null;
+    windowDiagnostic=null;
+    launchDiagnostic=null;
     samples.push(await run(i,profiled));
   }
   assert.ok(samples.every(sample=>JSON.stringify(sample.dimensions)===JSON.stringify(samples[0].dimensions)));
@@ -228,6 +255,8 @@ else {
   catch (error) {
     console.log(JSON.stringify({schema:1,status:"probe-blocked",stage,
       ...(identityDiagnostic?{identityDiagnostic}:{}),
+      ...(windowDiagnostic?{windowDiagnostic}:{}),
+      ...(launchDiagnostic?{launchDiagnostic}:{}),
       ...(error instanceof VisibleProbeError?{visualReason:error.reason,unobservedMarkers:error.missing}:{}),
       ...(partial.length?{completedSamples:partial}:{})}));
   }

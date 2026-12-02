@@ -91,3 +91,23 @@ gave 37/41 and 32/42 ms. The unmodified candidate itself measured 40/46 ms
 and failed the unchanged navigation gate. We removed the image, kept the
 original CSS borders and retained the findings rather than shipping extra
 code on the strength of a browser fixture.
+
+## One catalog parse, no inactive DOM cache
+
+On the unchanged baseline `4233d57`, the installed WebKitGTK 2.54.3 app
+still missed navigation timing: p95/p99 30/32 ms without concurrent sampling
+versus 17/17 ms for the matched minimal control. Native wheel scrolling stayed
+17/17 ms on both. The isolated profiling run never acquired its X11 window;
+there is no paint or layout attribution from that run.
+
+The new candidate serializes the existing 22 cards into the catalog shell
+once at mount, rather than parsing a second time and replacing the mounted
+list. A live manifest change still updates its rows. No cache survives
+navigation. Four real catalog entries went from four shell + four separate
+card parses to four shell parses. Chromium screenshot/markup/geometry
+matched at 600, 1000 and 1600 CSS px and the same 343 nodes remained on
+Overview after GC. Across three local paired tests, WPE median p95 was
+unchanged (34 ms), median p99 improved 58 to 48 ms, but intervals above 34
+ms went from seven to eight. These are repeatable structural savings, not a
+release performance result. Use the actual packaged head's matched, trusted
+input cadence gate to assess the shipping renderer, without relaxing it.

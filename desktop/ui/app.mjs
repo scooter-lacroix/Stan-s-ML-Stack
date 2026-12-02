@@ -370,9 +370,22 @@ function validateCatalogSelection() {
   mount.conflicted = conflicts.length > 0;
 }
 
+function indexMountedCatalog(entries) {
+  const mount = catalogMount;
+  mount.rows.clear();
+  // The template emits one card per entry in the same manifest order.
+  for (const [position,{item,title,search}] of entries.entries()) {
+    const card = mount.list.children[position];
+    mount.rows.set(item.id,{item,title,search,card,checkbox:card.querySelector("[data-component]")});
+  }
+  mount.source = state.catalog;
+  validateCatalogSelection();
+}
+
 function syncCatalog() {
   if (!catalogMount) {
-    view.innerHTML = components(state);
+    const entries = indexCatalog(state.catalog);
+    view.innerHTML = components(state,catalogCards(entries,state.selected));
     catalogMount = {
       list:document.getElementById("catalog-list"),
       empty:document.getElementById("catalog-empty"),
@@ -386,21 +399,14 @@ function syncCatalog() {
       notice:"",
       rows:new Map()
     };
+    indexMountedCatalog(entries);
+  } else if (catalogMount.source !== state.catalog) {
+    const entries = indexCatalog(state.catalog);
+    catalogMount.list.replaceChildren(catalogMount.empty);
+    catalogMount.empty.insertAdjacentHTML("beforebegin",catalogCards(entries,state.selected));
+    indexMountedCatalog(entries);
   }
   const mount = catalogMount;
-  if (mount.source !== state.catalog) {
-    const entries = indexCatalog(state.catalog);
-    mount.list.replaceChildren(mount.empty);
-    mount.empty.insertAdjacentHTML("beforebegin",catalogCards(entries,state.selected));
-    mount.rows.clear();
-    // The template emits one card per index entry in the same manifest order.
-    for (const [position,{item,title,search}] of entries.entries()) {
-      const card = mount.list.children[position];
-      mount.rows.set(item.id,{item,title,search,card,checkbox:card.querySelector("[data-component]")});
-    }
-    mount.source = state.catalog;
-    validateCatalogSelection();
-  }
   filterCatalog();
   renderSelection();
   const notice = catalogNotice(state);
