@@ -181,6 +181,25 @@ fn extract_helper_payload(stdout: &str) -> Option<serde_json::Value> {
     None
 }
 
+fn benchmark_command(name: &str, python_bin: &str, helper: &Path) -> Command {
+    let managed_env = crate::gpu::source_gpu_environment_shell("\"$HOME/.mlstack_env\"");
+    let generation_scope = if name == "llama-cpp" {
+        crate::installers::components::llama_cpp::benchmark_device_scope_shell()
+    } else {
+        String::new()
+    };
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(format!("{managed_env}\n{generation_scope}\nexec \"$@\""))
+        .arg("_")
+        .arg(python_bin)
+        .arg(helper)
+        .arg(name)
+        .arg("--json");
+    command
+}
+
 fn run_python_benchmark(name: &str) -> BenchmarkResult {
     let start = Instant::now();
     let python_bin = resolve_benchmark_python();
@@ -197,23 +216,7 @@ fn run_python_benchmark(name: &str) -> BenchmarkResult {
         }
     };
 
-    // Source the canonical env so the benchmark inherits ROCR_VISIBLE_DEVICES
-    // (discrete GPUs only — the env is the single GPU source), GPU_ARCH, and
-    // MLSTACK_GPU_NAMES/VRAM. `bash -c '... exec "$@"'` runs python with the
-    // env active; "_" is $0, python_bin + args follow as "$@" ($1..).
-    let mut command = Command::new("bash");
-    command
-        .arg("-c")
-        .arg(format!(
-            "{}\nexec \"$@\"",
-            crate::gpu::source_gpu_environment_shell("\"$HOME/.mlstack_env\""),
-        ))
-        .arg("_")
-        .arg(&python_bin)
-        .arg(&helper)
-        .arg(name)
-        .arg("--json");
-    let output = command.output();
+    let output = benchmark_command(name, &python_bin, &helper).output();
 
     let parse_payload_result = |parsed: serde_json::Value| BenchmarkResult {
         name: parsed
@@ -454,19 +457,8 @@ def _ensure_cached_hf_model_weights(model_name):
 
 
 def _find_llama_cpp_binary():
-    root = os.path.expanduser("~/.mlstack/components/llama-cpp")
-    active = os.path.join(root, "active")
-    if os.path.lexists(active):
-        candidates = [os.path.join(os.path.realpath(active), "bin", "llama-bench")]
-    else:
-        candidates = [
-            os.path.join(root, "bin", "llama-bench"),
-            shutil.which("llama-bench"),
-        ]
-    for candidate in candidates:
-        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    return ""
+    # The Rust wrapper resolves the generation and applies its scope together.
+    return os.environ.get("RUSTY_STACK_LLAMA_BENCH", "")
 
 
 def _find_gguf_model():
@@ -586,34 +578,6 @@ def _llama_cpp():
             "metrics": {},
             "errors": ["no GGUF model found"],
         }, ["no GGUF model found"]
-
-    scope_path = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.realpath(bench))),
-        ".mlstack-verified-rocr-visible-devices",
-    )
-    if os.path.lexists(scope_path):
-        try:
-            if os.path.islink(scope_path) or not os.path.isfile(scope_path):
-                raise ValueError("invalid device scope file")
-            with open(scope_path, encoding="ascii") as stream:
-                contents = stream.read(4096)
-            if not contents.endswith("\n") or "\n" in contents[:-1]:
-                raise ValueError("invalid device scope record")
-            scope = contents[:-1]
-            tokens = scope.split(",")
-            if len({token.lower() for token in tokens}) != len(tokens) or not all(
-                token.startswith("GPU-") and token[4:] and
-                all(c in "0123456789abcdefABCDEF" for c in token[4:])
-                for token in tokens
-            ):
-                raise ValueError("invalid device scope UUIDs")
-            current_rocr = os.environ.get("ROCR_VISIBLE_DEVICES")
-            if current_rocr is not None and current_rocr != scope:
-                raise ValueError("requested ROCr mask differs from the installed device scope")
-            os.environ["ROCR_VISIBLE_DEVICES"] = scope
-        except (OSError, UnicodeError, ValueError) as err:
-            errors = [str(err)]
-            return False, {"name": "llama-cpp", "success": False, "metrics": {}, "errors": errors}, errors
 
     indices, gpu_names, gpu_vram, gpu_cus, gpu_arch = _gpu_info_from_env()
     if not indices:
@@ -2924,16 +2888,59 @@ print("OUTCOME=" + json.dumps(result))
         assert_eq!(result["success"], false, "partial failure must not pass: {result}");
         assert!(result["errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("exited 7")));
         assert_eq!(result["metrics"]["prefill_512_tps_gpu0"], 1.25);
-        fs::write(dir.join(".mlstack-verified-rocr-visible-devices"), "GPU-a\n").unwrap();
-        let scoped = std::process::Command::new("python3")
-            .arg(&script_path)
-            .env("ROCR_VISIBLE_DEVICES", "GPU-a,GPU-b")
-            .output().expect("run scoped benchmark fixture");
-        let stdout = String::from_utf8_lossy(&scoped.stdout);
-        assert!(scoped.status.success(), "{scoped:?}");
-        assert!(stdout.contains("requested ROCr mask differs from the installed device scope"), "{stdout}");
-        assert!(!stdout.contains("exited 7"), "the wider mask must not run a child");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_llama_benchmark_uses_generation_scope_and_caller_mask_precedence() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let root = home.join(".mlstack/components/llama-cpp");
+        let generation = root.join("generations/fixture");
+        fs::create_dir_all(generation.join("bin")).unwrap();
+        symlink(&generation, root.join("active")).unwrap();
+        fs::write(root.join(".mlstack-require-verified-gpu-scope"), "").unwrap();
+        let scope = generation.join(".mlstack-verified-rocr-visible-devices");
+        fs::write(&scope, "GPU-abc,GPU-def\n").unwrap();
+        fs::write(home.join(".mlstack_env"),
+            "export ROCR_VISIBLE_DEVICES=GPU-aaa\nexport HIP_VISIBLE_DEVICES=9\n").unwrap();
+        fs::create_dir_all(home.join(".mlstack/models")).unwrap();
+        fs::write(home.join(".mlstack/models/test.gguf"), "").unwrap();
+        let bench = generation.join("bin/llama-bench");
+        fs::write(&bench, r#"#!/bin/sh
+echo "$ROCR_VISIBLE_DEVICES" >> "$CAPTURE"
+printf '[{"n_prompt":512,"n_gen":0,"avg_ts":1.25,"stddev_ts":0.1}]'
+"#).unwrap();
+        fs::set_permissions(&bench, fs::Permissions::from_mode(0o755)).unwrap();
+        let helper = home.join("helper.py");
+        fs::write(&helper, PY_HELPER.trim_start().replace("__INTEGRATED_TOKENS__", &integrated_tokens_py())).unwrap();
+        let capture = home.join("capture");
+        let run = |rocr, hip| {
+            fs::write(&capture, "").unwrap();
+            let mut command = benchmark_command("llama-cpp", "python3", &helper);
+            command.env_clear().env("HOME", home).env("PATH", "/usr/bin:/bin").env("CAPTURE", &capture);
+            if let Some(rocr) = rocr { command.env("ROCR_VISIBLE_DEVICES", rocr); }
+            if let Some(hip) = hip { command.env("HIP_VISIBLE_DEVICES", hip); }
+            command.output().unwrap()
+        };
+        let defaults = run(None, None);
+        assert!(defaults.status.success(), "{defaults:?}");
+        let executed = fs::read_to_string(&capture).unwrap();
+        assert!(executed.lines().any(|line| line == "GPU-abc"), "{executed}");
+        assert!(executed.lines().any(|line| line == "GPU-def"), "{executed}");
+        let conflict = run(Some("GPU-aaa"), None);
+        assert_eq!(conflict.status.code(), Some(125), "{conflict:?}");
+        assert!(fs::read_to_string(&capture).unwrap().is_empty());
+        let relative = run(None, Some("1"));
+        assert!(relative.status.success(), "{relative:?}");
+        let executed = fs::read_to_string(&capture).unwrap();
+        assert!(!executed.is_empty() && executed.lines().all(|line| line == "GPU-def"), "{executed}");
+        fs::remove_file(&scope).unwrap();
+        let without_scope = run(None, None);
+        assert_eq!(without_scope.status.code(), Some(125), "{without_scope:?}");
+        assert!(fs::read_to_string(&capture).unwrap().is_empty());
     }
 
     #[test]
