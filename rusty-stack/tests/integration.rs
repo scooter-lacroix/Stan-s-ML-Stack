@@ -63,9 +63,8 @@ fn make_manifest(components: Vec<ManifestComponent>) -> Manifest {
     }
 }
 
-/// Create a signed test manifest.
-fn make_signed_manifest(components: Vec<ManifestComponent>, sequence: u64) -> Manifest {
-    create_signed_manifest(CURRENT_SCHEMA_VERSION, sequence, None, components)
+fn make_versioned_manifest(components: Vec<ManifestComponent>, sequence: u64) -> Manifest {
+    Manifest { sequence, ..make_manifest(components) }
 }
 
 /// Create a standard compatibility context for testing.
@@ -325,13 +324,13 @@ fn test_integration_lifecycle_failure_at_apply_halts_pipeline() {
 #[test]
 fn test_integration_upgrade_then_update_sees_newer_manifest() {
     // Pre-upgrade: old manifest with older versions
-    let pre_manifest = make_signed_manifest(
+    let pre_manifest = make_versioned_manifest(
         vec![make_mc("pytorch", "2.4.0", ValidationTier::Validated)],
         1,
     );
 
     // Post-upgrade: upgraded binary ships newer baseline
-    let post_manifest = make_signed_manifest(
+    let post_manifest = make_versioned_manifest(
         vec![make_mc("pytorch", "2.5.0", ValidationTier::Validated)],
         10, // higher sequence
     );
@@ -389,8 +388,8 @@ impl ManifestFetcher for TestFetcher {
 }
 
 #[test]
-fn test_integration_manifest_trust_chain_fresh_remote() {
-    let remote = make_signed_manifest(
+fn test_integration_manifest_trust_chain_rejects_unsigned_remote() {
+    let remote = make_versioned_manifest(
         vec![make_mc("pytorch", "2.5.0", ValidationTier::Validated)],
         10,
     );
@@ -401,19 +400,19 @@ fn test_integration_manifest_trust_chain_fresh_remote() {
     };
 
     let resolved = resolve_manifest(&fetcher);
-    assert_eq!(resolved.source, ManifestSource::FreshRemote);
+    assert_eq!(resolved.source, ManifestSource::Baseline);
 }
 
 #[test]
-fn test_integration_manifest_trust_chain_corrupted_to_cached() {
+fn test_integration_manifest_trust_chain_rejects_untrusted_cache() {
     // Corrupted remote (bad signature)
-    let mut bad_remote = make_signed_manifest(
+    let mut bad_remote = make_versioned_manifest(
         vec![make_mc("pytorch", "2.5.0", ValidationTier::Validated)],
         10,
     );
     bad_remote.signature = Some("corrupt".to_string());
 
-    let cached = make_signed_manifest(
+    let cached = make_versioned_manifest(
         vec![make_mc("pytorch", "2.4.0", ValidationTier::Validated)],
         5,
     );
@@ -424,7 +423,7 @@ fn test_integration_manifest_trust_chain_corrupted_to_cached() {
     };
 
     let resolved = resolve_manifest(&fetcher);
-    assert_eq!(resolved.source, ManifestSource::CachedRemote);
+    assert_eq!(resolved.source, ManifestSource::Baseline);
 }
 
 #[test]
@@ -1379,7 +1378,7 @@ fn test_integration_new_binary_parses_old_manifest_missing_fields() {
 
 #[test]
 fn test_integration_manifest_roundtrip_preserves_data() {
-    let original = make_signed_manifest(
+    let original = make_versioned_manifest(
         vec![
             make_mc("rocm", "7.2.1", ValidationTier::Validated),
             ManifestComponent {
