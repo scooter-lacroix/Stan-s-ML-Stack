@@ -8,7 +8,7 @@
 #include "temporal-hlsl.hpp"
 #include <d3d11.h>
 #include <d3dcompiler.h>
-#include <dxgi.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <bit>
@@ -97,6 +97,36 @@ private:
     HMODULE handle_;
 };
 
+AdapterIdentity hardware_identity(IDXGIAdapter1& adapter) {
+    DXGI_ADAPTER_DESC1 desc{};
+    require(adapter.GetDesc1(&desc),"Reading hardware adapter identity");
+    if ((desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)!=0) {
+        throw std::runtime_error("Requested hardware Direct3D device is software; no fallback was used.");
+    }
+    const AdapterIdentity result{desc.VendorId,static_cast<std::uint32_t>(desc.AdapterLuid.HighPart),
+                                 desc.AdapterLuid.LowPart};
+    if (!result.valid()) throw std::runtime_error("Windows did not identify the hardware adapter.");
+    return result;
+}
+
+AdapterIdentity expected_hardware_identity(IDXGIAdapter1& adapter) {
+    try { return hardware_identity(adapter); }
+    catch (const std::runtime_error&) { throw StaleAdapter(); }
+}
+
+ComPtr<IDXGIAdapter1> exact_adapter(const SystemModule& dxgi,AdapterIdentity expected) {
+    const auto create=dxgi.entry<decltype(&CreateDXGIFactory2)>("CreateDXGIFactory2");
+    ComPtr<IDXGIFactory4> factory;
+    require(create(0,IID_PPV_ARGS(factory.GetAddressOf())),"Opening the Windows graphics adapter list");
+    ComPtr<IDXGIAdapter1> adapter;
+    const LUID luid{expected.low,std::bit_cast<LONG>(expected.high)};
+    if (FAILED(factory->EnumAdapterByLuid(luid,IID_PPV_ARGS(adapter.GetAddressOf()))) || !adapter) {
+        throw StaleAdapter();
+    }
+    if (expected_hardware_identity(*adapter.Get())!=expected) throw StaleAdapter();
+    return adapter;
+}
+
 struct GpuSettings {
     UINT count;
     UINT operation;
@@ -119,32 +149,28 @@ static_assert(sizeof(GpuTemporal) == 48);
 
 class Direct3dStage final : public Stage {
 public:
-    explicit Direct3dStage(Backend backend) : runtime_(L"d3d11.dll") {
-        const D3D_DRIVER_TYPE type = backend == Backend::warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE;
-        const D3D_FEATURE_LEVEL wanted = D3D_FEATURE_LEVEL_11_0;
+    Direct3dStage(Backend backend,std::optional<AdapterIdentity> expected) : runtime_(L"d3d11.dll") {
+        ComPtr<IDXGIAdapter1> selected;
+        if (expected) selected=exact_adapter(dxgi_runtime_.emplace(L"dxgi.dll"),*expected);
+        const auto type=selected ? D3D_DRIVER_TYPE_UNKNOWN :
+            (backend==Backend::warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE);
+        const D3D_FEATURE_LEVEL wanted=D3D_FEATURE_LEVEL_11_0;
         const auto create=runtime_.entry<decltype(&D3D11CreateDevice)>("D3D11CreateDevice");
-        require(create(nullptr, type, nullptr, 0, &wanted, 1, D3D11_SDK_VERSION,
-                    &device_, nullptr, &context_), "Creating the requested Direct3D 11 device");
-        ComPtr<IDXGIDevice> dxgi;
-        ComPtr<IDXGIAdapter> adapter;
-        DXGI_ADAPTER_DESC identity{};
-        require(device_.As(&dxgi), "Querying DXGI device");
-        require(dxgi->GetAdapter(&adapter), "Reading the selected adapter");
-        require(adapter->GetDesc(&identity), "Reading the selected adapter identity");
-        vendor_ = identity.VendorId;
-        if (backend == Backend::hardware) {
-            ComPtr<IDXGIAdapter1> detailed;
-            DXGI_ADAPTER_DESC1 desc{};
-            require(adapter.As(&detailed), "Checking hardware adapter type");
-            require(detailed->GetDesc1(&desc), "Reading hardware adapter type");
-            if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) {
-                throw std::runtime_error("Requested hardware Direct3D device is software; no fallback was used.");
-            }
+        const auto created=create(selected.Get(),type,nullptr,0,&wanted,1,D3D11_SDK_VERSION,
+                                  &device_,nullptr,&context_);
+        if (expected && FAILED(created)) throw StaleAdapter();
+        require(created,"Creating the requested Direct3D 11 device");
+        try {
+            read_adapter(backend,expected);
+        } catch (const std::runtime_error&) {
+            if (expected) throw StaleAdapter();
+            throw;
         }
         shader_=make_shader(source_code,sizeof(source_code)-1,"rusty-amd-nr-stage");
     }
 
     std::uint32_t vendor_id() const noexcept override { return vendor_; }
+    std::optional<AdapterIdentity> adapter_identity() const noexcept override { return hardware_; }
 
     void run(std::span<const Pixel> source, std::span<const Pixel> baseline,
              std::span<Pixel> output, Parameters p) override {
@@ -226,6 +252,24 @@ public:
     }
 
 private:
+    void read_adapter(Backend backend,std::optional<AdapterIdentity> expected) {
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        require(device_.As(&dxgi),"Querying DXGI device");
+        require(dxgi->GetAdapter(&adapter),"Reading the selected adapter");
+        if (backend==Backend::hardware) {
+            ComPtr<IDXGIAdapter1> detailed;
+            require(adapter.As(&detailed),"Checking hardware adapter type");
+            hardware_=hardware_identity(*detailed.Get());
+            if (expected && hardware_!=expected) throw StaleAdapter();
+            vendor_=hardware_->vendor;
+        } else {
+            DXGI_ADAPTER_DESC desc{};
+            require(adapter->GetDesc(&desc),"Reading the WARP adapter vendor");
+            vendor_=desc.VendorId;
+        }
+    }
+
     ComPtr<ID3D11ComputeShader> make_shader(const char* source,std::size_t bytes,const char* label) {
         const SystemModule compiler(L"d3dcompiler_47.dll");
         const auto compile=compiler.entry<decltype(&D3DCompile)>("D3DCompile");
@@ -328,7 +372,8 @@ private:
         if (third && !edited_) create_input(edited_,edited_view_);
     }
 
-    SystemModule runtime_;  // Destroy every D3D object before unloading it.
+    SystemModule runtime_;
+    std::optional<SystemModule> dxgi_runtime_;  // Destroy every D3D object before unloading it.
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<ID3D11ComputeShader> shader_, residual_shader_, temporal_shader_;
@@ -338,10 +383,11 @@ private:
     ComPtr<ID3D11UnorderedAccessView> output_view_;
     std::size_t capacity_ = 0;
     std::uint32_t vendor_ = 0;
+    std::optional<AdapterIdentity> hardware_;
 };
 }
 
-std::unique_ptr<Stage> make_direct3d_stage(Backend backend) {
-    return std::make_unique<Direct3dStage>(backend);
+std::unique_ptr<Stage> make_direct3d_stage(Backend backend,std::optional<AdapterIdentity> expected) {
+    return std::make_unique<Direct3dStage>(backend,expected);
 }
 }

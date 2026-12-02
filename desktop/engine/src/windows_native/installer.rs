@@ -391,6 +391,17 @@ fn validate_key_files(
         _ => Err("Unknown native package verification.".into()),
     }
 }
+fn canceled_before_publication() -> Outcome {
+    Outcome {
+        ok: false,
+        summary: "Native operation canceled.".into(),
+        detail: "The operation stopped before changing an active installation.".into(),
+        location: None,
+        cancelled: Some(true),
+        managed_generation: None,
+    }
+}
+
 pub(super) async fn apply(
     id: &str,
     op: Operation,
@@ -408,6 +419,14 @@ pub(super) async fn apply(
     if matches!(op, Operation::Install) && generation.is_some() {
         return Err("A new installation cannot target an arbitrary generation.".into());
     }
+    let expected = if matches!(op, Operation::Verify | Operation::Remove) {
+        Some(generation.ok_or("Check this PC and review the exact managed generation first.")?)
+    } else {
+        None
+    };
+    if *cancel.borrow() {
+        return Ok(canceled_before_publication());
+    }
     if !matches!(op, Operation::Remove) {
         os::require_native_x64()?;
     }
@@ -415,10 +434,16 @@ pub(super) async fn apply(
     let root = store::directory(&base, r.id, r.version, matches!(op, Operation::Install))?
         .ok_or("No registered installation exists for this native component.")?;
     let _lock = store::lease(&root, matches!(op, Operation::Install))?;
-    canceled(&cancel)?;
+    if *cancel.borrow() {
+        return Ok(canceled_before_publication());
+    }
     if matches!(op, Operation::Remove) {
-        let expected = generation.ok_or("Review the exact managed generation before removal.")?;
-        let kept = store::remove(&root, r.id, r.version, expected)?;
+        let kept = store::remove(
+            &root,
+            r.id,
+            r.version,
+            expected.ok_or("Missing reviewed generation.")?,
+        )?;
         return Ok(Outcome {
             ok: true,
             summary: format!("{} removed from Rusty Stack.", r.name),
@@ -432,11 +457,12 @@ pub(super) async fn apply(
         });
     }
     if matches!(op, Operation::Verify) {
-        let (found, payload) = store::selected(&root, r.id, r.version)?
-            .ok_or("No selected component installation exists.")?;
-        if generation.is_some_and(|g| g != found) {
-            return Err("The reviewed component generation has changed. Refresh and retry.".into());
-        }
+        let (found, payload) = store::selected_exact(
+            &root,
+            r.id,
+            r.version,
+            expected.ok_or("Missing reviewed generation.")?,
+        )?;
         pulse("Verifying installed files", 0, None, &*observer);
         let detail = if id == "amd-nr-stage" {
             match backend {
@@ -551,9 +577,20 @@ pub(super) async fn apply(
         })
         .await?;
     }
-    canceled(&cancel)?;
+    if *cancel.borrow() {
+        return Ok(canceled_before_publication());
+    }
     pulse("Finishing the per-user installation", 0, None, &*observer);
-    let payload = blocking(move || stage.publish(&root, r.id, r.version)).await?;
+    let publish = blocking(move || {
+        if *cancel.borrow() {
+            return Ok(None);
+        }
+        stage.publish(&root, r.id, r.version).map(Some)
+    })
+    .await?;
+    let Some(payload) = publish else {
+        return Ok(canceled_before_publication());
+    };
     let detail=match id{
         "amd-nr-stage"=>"The independent local AMD NR graphics-stage port is installed with source and license notices. Verify it before processing your own images. It includes no neural model or game runtime.",
         "rocm"=>"The native AMD 10.2.0 SDK is installed. To configure an existing Command Prompt, CALL activate.cmd in the displayed folder; in PowerShell, dot-source Activate-RustyRocm.ps1 when your existing policy permits it. Only that shell changes. Use Verify to check your device; no driver, machine PATH or security settings were changed.",

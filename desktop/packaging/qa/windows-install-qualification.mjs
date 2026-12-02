@@ -122,10 +122,18 @@ const operationResult=ui=>ui.read(()=>{
   return section && {title:section.querySelector(".banner strong")?.textContent.trim(),text:section.textContent.trim(),
     location:section.querySelector("p.quiet code")?.textContent.trim()};
 });
-const card= (ui,id) => ui.read(id=>{
-  const element=document.querySelector('[data-native-card="'+id+'"]');
-  return element && !element.hidden && {badge:element.querySelector(".badge")?.textContent.trim(),location:element.querySelector("p.facts code")?.textContent.trim()};
+const recipeRow=(ui,id)=>ui.read(id=>{
+  const row=[...document.querySelectorAll("#catalog-list [data-native-card]")].find(el=>el.dataset.nativeCard===id);
+  return row && !row.hidden && {badge:row.querySelector(".library-row-status")?.textContent.trim()};
 },id);
+const inspectedRecipe=(ui,id)=>ui.read(id=>{
+  const row=document.getElementById("library-row-"+id);
+  const inspector=document.getElementById("library-inspector");
+  if (!inspector || inspector.hidden || row?.getAttribute("aria-expanded")!=="true") return null;
+  const facts=Object.fromEntries([...inspector.querySelectorAll("dt")].map(dt=>[dt.textContent.trim(),dt.nextElementSibling?.textContent.trim()]));
+  return {location:facts["Observed location"] ?? null,generation:facts["Managed generation"] ?? null};
+},id);
+const reviewedControl=(verb,id)=>"#library-inspector "+control(verb,id);
 const activeJob=ui=>ui.read(()=>Boolean(document.querySelector('[aria-label="Native operation"]')));
 async function requireResult(ui,titles,label,timeout,interval) {
   return until(async()=>{
@@ -136,18 +144,23 @@ async function requireResult(ui,titles,label,timeout,interval) {
 async function discover(ui,id) {
   await ui.click(control("discover"));
   return until(async()=>{
-    const found=await card(ui,id);
-    return !["Detected","Not installed","Needs attention"].includes(found?.badge) ? null : found;
+    const found=await recipeRow(ui,id);
+    if (!["Detected","Not installed","Needs attention"].includes(found?.badge)) return null;
+    const detail=await inspectedRecipe(ui,id);
+    if (!detail || (found.badge==="Detected" && (!detail.location || !detail.generation))) return null;
+    return {...found,...detail};
   },"native component discovery");
 }
 async function findRecipe(ui,id) {
   await until(()=>ui.read(()=>document.querySelector("#windows-execution-target")?.value==="native"),"Windows (this PC) default");
   await ui.click('[data-route="components"]');
-  await until(()=>ui.read(()=>document.querySelector("#page-title")?.textContent.trim()==="Explore components."),"installed component library");
+  await until(()=>ui.read(()=>document.querySelector("#page-title")?.textContent.trim()==="Component library"),"installed component library");
   await ui.click("#catalog-search");
   await ui.type(id);
   await until(()=>ui.read(id=>document.querySelector("#catalog-search")?.value===id,id),"typing the exact recipe ID");
-  assert.ok(await card(ui,id),"The approved native recipe was not shown.");
+  assert.ok(await recipeRow(ui,id),"The approved native recipe was not shown.");
+  await ui.click("#library-row-"+id);
+  await until(()=>inspectedRecipe(ui,id),"the selected recipe in the installed native inspector");
 }
 
 async function run(appInput,expectedAppHash,outInput,pwshInput) {
@@ -274,7 +287,7 @@ async function run(appInput,expectedAppHash,outInput,pwshInput) {
     stage="initial UI and consent";
     let ui=await launch();
     assert.equal((await discover(ui,review.recipe.id)).badge,"Not installed");
-    await ui.click(control("install",review.recipe.id));
+    await ui.click(reviewedControl("install",review.recipe.id));
     const consent=await until(()=>dialogView(ui),"native install consent");
     validateInstallDialog(consent,review.recipe);
     report.installConsent=consent;
@@ -307,8 +320,9 @@ async function run(appInput,expectedAppHash,outInput,pwshInput) {
     const found=await discover(ui,review.recipe.id);
     assert.equal(found.badge,"Detected");
     assert.ok(same(found.location,selected.payload));
+    assert.equal(found.generation,selected.state.generation);
     actionPending=true;
-    await ui.click(control("verify",review.recipe.id));
+    await ui.click(reviewedControl("verify",review.recipe.id));
     if (review.recipe.id==="onnxruntime-directml") {
       const consent=await until(()=>dialogView(ui),"first-AMD DirectML verification consent");
       validateDirectmlVerifyDialog(consent);
@@ -336,18 +350,18 @@ async function run(appInput,expectedAppHash,outInput,pwshInput) {
     await facts("afterVerify");
 
     stage="generation-bound removal";
-    assert.ok(same((await card(ui,review.recipe.id)).location,selected.payload));
+    assert.ok(same((await inspectedRecipe(ui,review.recipe.id)).location,selected.payload));
     const localWitness="rusty-install-qualification-personal-addition.txt";
     const witnessBody="Synthetic personal addition owned by this single qualification run.\n";
     await writeFile(path.join(selected.payload,localWitness),witnessBody,{flag:"wx"});
     const additionSha=await hashFile(path.join(selected.payload,localWitness));
-    await ui.click(control("remove",review.recipe.id));
+    await ui.click(reviewedControl("remove",review.recipe.id));
     const removalConsent=await until(()=>dialogView(ui),"generation-bound removal consent");
     validateRemovalDialog(removalConsent,review.recipe,selected.state.generation,p=>same(p,selected.payload));
     report.removalConsent={title:removalConsent.title,managedGeneration:removalConsent.fields["Managed generation"]};
     actionPending=true;
     await ui.click("dialog[open] "+control("apply"));
-    const removed=await requireResult(ui,["Managed installation deactivated","Removal did not finish"],"managed generation deactivation",90_000);
+    const removed=await requireResult(ui,["Managed installation deactivated","Deactivation did not finish"],"managed generation deactivation",90_000);
     actionPending=false;
     report.removalResult={title:removed.title,text:redact(removed.text)};
     assert.equal(removed.title,"Managed installation deactivated");

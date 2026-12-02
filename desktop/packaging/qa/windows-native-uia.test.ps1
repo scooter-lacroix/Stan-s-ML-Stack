@@ -23,6 +23,7 @@ namespace System.Windows.Automation {
         public static readonly ControlType Hyperlink = new ControlType("ControlType.Hyperlink");
         public static readonly ControlType Edit = new ControlType("ControlType.Edit");
         public static readonly ControlType Button = new ControlType("ControlType.Button");
+        public static readonly ControlType Group = new ControlType("ControlType.Group");
         public static readonly ControlType Text = new ControlType("ControlType.Text");
         public string ProgrammaticName { get; private set; }
         private ControlType(string name) { ProgrammaticName = name; }
@@ -76,6 +77,10 @@ namespace System.Windows.Automation {
             }
         }
     }
+    public sealed class TreeWalker {
+        public static readonly TreeWalker RawViewWalker = new TreeWalker();
+        public AutomationElement GetParent(AutomationElement child) { return child.Parent; }
+    }
     public sealed class AutomationElement {
         public const string NameProperty = "Name";
         public const string ControlTypeProperty = "ControlType";
@@ -87,7 +92,21 @@ namespace System.Windows.Automation {
         public bool IsKeyboardFocusable { get; set; } = true;
         public bool HasKeyboardFocus { get; set; }
         public bool IsOffscreen { get; set; }
+        public bool IsPassword { get; set; }
         public TestDocument Document { get; set; }
+        public AutomationElement Parent { get; set; }
+        public AutomationElement[] Children { get; set; } = new AutomationElement[0];
+        public AutomationElement FindFirst(TreeScope scope, PropertyCondition condition) {
+            if (scope != TreeScope.Descendants || condition.Property != NameProperty) {
+                throw new InvalidOperationException("Expected a descendant by exact product label.");
+            }
+            foreach (var child in Children) {
+                if (child.Name.Equals(condition.Value)) return child;
+                var nested = child.FindFirst(scope,condition);
+                if (nested != null) return nested;
+            }
+            return null;
+        }
         public bool TryGetCurrentPattern(object pattern, out object value) {
             value = null;
             if (Document == null) return false;
@@ -113,18 +132,32 @@ namespace System.Windows.Automation {
 $automation = [pscustomobject] @{
     Requested = [Collections.Generic.List[string]]::new()
     Named = @{}
+    Scoped = @{}
     Buttons = @{}
-    Focus = [System.Windows.Automation.AutomationElement]::new('Overview',[System.Windows.Automation.ControlType]::Hyperlink)
+    SearchMatches = @()
+    Focus = [System.Windows.Automation.AutomationElement]::new('Workspace',[System.Windows.Automation.ControlType]::Hyperlink)
 }
 $automation | Add-Member -MemberType ScriptMethod -Name FindAll -Value {
     param($Scope,$Condition)
-    if ($Scope.ToString() -cne 'Descendants' -or $Condition.Conditions.Count -ne 2) {
+    if ($Scope.ToString() -cne 'Descendants') { throw 'An observation left the owned subtree.' }
+    if ($Condition -is [System.Windows.Automation.PropertyCondition] -and $Condition.Property -ceq 'Name') {
+        return ,([System.Windows.Automation.AutomationElement[]]@($this.Scoped[$Condition.Value] | Where-Object { $null -ne $_ }))
+    }
+    if ($Condition.Conditions.Count -ne 2) {
         throw 'The rail query must stay inside the descendant subtree.'
     }
     $byName,$byType = $Condition.Conditions
+    if ([object]::ReferenceEquals($byType.Value,[System.Windows.Automation.ControlType]::Edit)) {
+        if ($byName.Property -cne 'Name' -or $byName.Value -cne 'Search native components' -or $byType.Property -cne 'ControlType') {
+            throw 'The catalog search was not qualified by exact owned name and Edit role.'
+        }
+        return ,([System.Windows.Automation.AutomationElement[]]@($this.SearchMatches | Where-Object {
+            $_.ControlType -eq $byType.Value -and $_.Name -ceq $byName.Value
+        }))
+    }
     if ([object]::ReferenceEquals($byType.Value,[System.Windows.Automation.ControlType]::Button)) {
         if ($byName.Property -cne 'Name' -or $byType.Property -cne 'ControlType' -or
-            $byName.Value -cnotin @('Measure frame timing','Start 8-second capture','Cancel frame capture','Read report in parts','Next report part')) {
+            $byName.Value -cnotin @('Measure frame timing','Start 8-second capture','Cancel frame capture','Read report in parts','Next report part','AMD ROCm SDK')) {
             throw 'Unexpected or too-broad diagnostic control query.'
         }
         if ($this.Buttons.ContainsKey($byName.Value)) {
@@ -137,7 +170,7 @@ $automation | Add-Member -MemberType ScriptMethod -Name FindAll -Value {
         throw 'The production rail query did not require an exact named hyperlink.'
     }
     $this.Requested.Add([string]$byName.Value)
-    if ($byName.Value -cnotin @('Checks','Overview','Components')) {
+    if ($byName.Value -cnotin @('Checks','Workspace','Components')) {
         throw "Unexpected native rail query '$($byName.Value)'; expected the exact accessible link name."
     }
     return ,([System.Windows.Automation.AutomationElement[]]@(
@@ -158,7 +191,9 @@ $automation | Add-Member -MemberType ScriptMethod -Name FindFirst -Value {
 }
 
 foreach ($helperName in @('Wait-AppState','Find-RailLink','Read-ScopedNamedFocus','Find-AppControl',
-    'Find-FrameButton','Read-FrameButtonFacts','Read-FramePreparationState')) {
+    'Find-FrameButton','Read-FrameButtonFacts','Read-FramePreparationState','Find-ExactNamedScope',
+    'Find-ExactDescendant','Find-OwnedRouteTitle','Find-OwnedRecipeRowButton',
+    'Find-OwnedCatalogSearch','Read-OwnedCatalogSearchPattern')) {
     $helper = @($ast.FindAll({
         param($item)
         $item -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -ceq $helperName
@@ -173,26 +208,26 @@ $railLoop = @($ast.FindAll({
 },$true))
 if ($railLoop.Count -ne 1) { throw 'Expected one production rail lookup loop.' }
 # Keep the cache and label map mirrored to the actual variable names in scope.
-$stubLabels = @{checks='Checks';overview='Overview';components='Components'}
+$stubLabels = @{checks='Checks';overview='Workspace';components='Components'}
 $labels = $railLabels = $stubLabels
 $links = @{}
 $railLinks = @{}
 . ([scriptblock]::Create($railLoop[0].Extent.Text))
 $cache = if ($railLinks.Count) { $railLinks } else { $links }
-if (($automation.Requested -join ',') -cne 'Checks,Overview,Components' -or $cache.Count -ne 3 -or
-    $cache.checks.Name -cne 'Checks' -or $cache.overview.Name -cne 'Overview' -or $cache.components.Name -cne 'Components') {
+if (($automation.Requested -join ',') -cne 'Checks,Workspace,Components' -or $cache.Count -ne 3 -or
+    $cache.checks.Name -cne 'Checks' -or $cache.overview.Name -cne 'Workspace' -or $cache.components.Name -cne 'Components') {
     throw 'Production did not cache all three exact rail hyperlinks in order.'
 }
 
 $focus = Read-ScopedNamedFocus
-if ($focus.name -cne 'Overview' -or $focus.controlType -cne 'ControlType.Hyperlink') { throw 'Expected the known focus label.' }
+if ($focus.name -cne 'Workspace' -or $focus.controlType -cne 'ControlType.Hyperlink') { throw 'Expected the known focus label.' }
 $automation.Focus = [System.Windows.Automation.AutomationElement]::new('private sample text',[System.Windows.Automation.ControlType]::Edit)
 $focus = Read-ScopedNamedFocus
 $payload = $focus | ConvertTo-Json -Compress
 if ($null -ne $focus.name -or $payload -notmatch '"name":null' -or $payload -match 'private sample text') {
     throw 'Unknown focused control names must serialize as null and never expose the text.'
 }
-'Production Windows UIA cache queried Checks, Overview, Components and preserved scoped null focus metadata.'
+'Production Windows UIA cache queried Checks, Workspace, Components and preserved scoped null focus metadata.'
 
 foreach ($assignmentName in @('titles','frameStatusLabels')) {
     $assignment = @($ast.FindAll({
@@ -204,8 +239,76 @@ foreach ($assignmentName in @('titles','frameStatusLabels')) {
     if ($assignment.Count -ne 1) { throw "Expected one production $$assignmentName assignment." }
     . ([scriptblock]::Create($assignment[0].Extent.Text))
 }
-$automation.Named[$titles.checks] = [System.Windows.Automation.AutomationElement]::new($titles.checks,[System.Windows.Automation.ControlType]::Text)
-$automation.Named['Frame diagnostics'] = [System.Windows.Automation.AutomationElement]::new('Frame diagnostics',[System.Windows.Automation.ControlType]::Text)
+function New-Node($name,$type) { [System.Windows.Automation.AutomationElement]::new($name,$type) }
+$text=[System.Windows.Automation.ControlType]::Text
+$group=[System.Windows.Automation.ControlType]::Group
+$link=[System.Windows.Automation.ControlType]::Hyperlink
+$button=[System.Windows.Automation.ControlType]::Button
+$searchLabel='Search native components'
+$caption=New-Node $searchLabel $text
+$edit=New-Node $searchLabel ([System.Windows.Automation.ControlType]::Edit)
+$edit.Document=[System.Windows.Automation.TestDocument]::new()
+$edit.Document.Text=''
+$edit.Document.ValueReadOnly=$false
+$automation.Named[$searchLabel]=$caption
+$automation.SearchMatches=@($caption)
+if ($null -ne (Find-OwnedCatalogSearch)) { throw 'A same-named label alone was accepted as the catalog editor.' }
+$automation.SearchMatches=@($caption,$edit)
+if (-not $edit.Equals((Find-OwnedCatalogSearch))) { throw 'The same-named accessible label masked the real Edit.' }
+if ((Read-OwnedCatalogSearchPattern $edit).Current.Value -cne '') { throw 'Expected the real writable, empty ValuePattern.' }
+$automation.SearchMatches+=New-Node $searchLabel ([System.Windows.Automation.ControlType]::Edit)
+$rejected=$false
+try { $null=Find-OwnedCatalogSearch } catch { $rejected=$_.Exception.Message -ceq 'Native search qualification: ambiguous owned Edit.' }
+if (-not $rejected) { throw 'Duplicate exact owned catalog edits were not rejected.' }
+$automation.SearchMatches=@($caption,$edit)
+foreach ($invalid in @(
+    @{state=$edit;property='IsPassword';value=$true;reason='disabled, not focusable, or a password field'},
+    @{state=$edit;property='IsEnabled';value=$false;reason='disabled, not focusable, or a password field'},
+    @{state=$edit;property='IsKeyboardFocusable';value=$false;reason='disabled, not focusable, or a password field'},
+    @{state=$edit.Document;property='SupportsValue';value=$false;reason='no ValuePattern'},
+    @{state=$edit.Document;property='ValueReadOnly';value=$true;reason='readonly'}
+)) {
+    $prior=$invalid.state.($invalid.property)
+    $invalid.state.($invalid.property)=$invalid.value
+    $rejected=$false
+    try { $null=Read-OwnedCatalogSearchPattern $edit } catch {
+        $rejected=$_.Exception.Message.Contains($invalid.reason)
+    } finally { $invalid.state.($invalid.property)=$prior }
+    if (-not $rejected) { throw 'An unqualified owned catalog edit could be used for real input.' }
+}
+'Production native catalog search rejects same-name labels, duplicates, disabled/unfocusable/password edits, and missing/readonly ValuePattern.'
+$navGuide=New-Node 'Guided setup' $link
+$guideTitle=New-Node 'Guided setup' $text
+$guideMain=New-Node 'Guided setup' $group
+$continue=New-Node 'Continue' $button
+$guideMain.Children=@($guideTitle,$continue)
+$guideTitle.Parent=$guideMain
+$continue.Parent=$guideMain
+$automation.Named['Guided setup']=$navGuide
+if ($null -ne (Find-OwnedRouteTitle 'Guided setup')) { throw 'A chrome link alone was accepted as a rendered route.' }
+$automation.Named['Continue']=$continue
+if (-not $guideMain.Equals((Find-OwnedRouteTitle 'Guided setup'))) { throw 'Did not attest the actual guide route behind its identically named chrome link.' }
+$recipe='AMD ROCm SDK'
+$recipeRow=New-Node $recipe $button
+$recipeTitle=New-Node $recipe $text
+$recipeInspector=New-Node $recipe $group
+$recipeInspector.Children=@($recipeTitle,(New-Node 'Install ROCm SDK' $button))
+$recipeTitle.Parent=$recipeInspector
+$automation.Buttons[$recipe]=$recipeRow
+$automation.Scoped[$recipe]=@($recipeRow,$recipeTitle,$recipeInspector)
+if (-not $recipeRow.Equals((Find-OwnedRecipeRowButton $recipe))) { throw 'Did not select the exact native recipe button.' }
+if (-not $recipeInspector.Equals((Find-ExactNamedScope $recipe 'Install ROCm SDK'))) { throw 'A named row masked the action-bearing inspector.' }
+$duplicate=New-Node $recipe $group
+$duplicate.Children=@(New-Node 'Install ROCm SDK' $button)
+$automation.Scoped[$recipe]=@($recipeRow,$recipeTitle,$recipeInspector,$duplicate)
+$rejected=$false
+try { $null=Find-ExactNamedScope $recipe 'Install ROCm SDK' } catch { $rejected=$_.Exception.Message -match 'ambiguous' }
+if (-not $rejected) { throw 'Duplicate exact owned action scopes were not rejected.' }
+$automation.Named['Frame diagnostics']=New-Node 'Frame diagnostics' $text
+$checksScope=New-Node $titles.checks $group
+$checksScope.Children=@($automation.Named['Frame diagnostics'])
+$automation.Named['Frame diagnostics'].Parent=$checksScope
+$automation.Scoped[$titles.checks]=@($checksScope)
 $automation.Named['Private sample field'] = [System.Windows.Automation.AutomationElement]::new('Private sample field',[System.Windows.Automation.ControlType]::Edit)
 $measure = [System.Windows.Automation.AutomationElement]::new('Measure frame timing',[System.Windows.Automation.ControlType]::Button)
 $automation.Buttons[$measure.Name] = $measure

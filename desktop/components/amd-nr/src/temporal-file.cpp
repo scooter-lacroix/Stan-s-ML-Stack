@@ -148,15 +148,26 @@ void write_results(TemporalOutput& transaction, const TemporalPaths& paths,PfmIn
 }
 }
 
-Extent temporal_files(const TemporalPaths& paths,Backend backend,TemporalControls p) {
+TemporalResult temporal_files(const TemporalPaths& paths,Backend backend,TemporalControls p,
+                              std::optional<AdapterIdentity> expected) {
     PfmInput edited(paths.edited);
     const auto extent=edited.extent();
     const auto rows=static_cast<std::uint32_t>(max_batch/extent.width);
     (void)temporal_window(extent,0,std::min(extent.height,rows));
-    auto stage=make_stage(backend);
+    // Reset or zero weight does not read prior data. Still validate the
+    // current frame dimensions so a reset cannot start an unaligned sequence.
+    if (!needs_history(p)) {
+        require_match(PfmInput(paths.base),extent);
+        require_match(PfmInput(paths.geometry),extent);
+    }
+    auto stage=make_stage(backend,expected);
+    const TemporalResult evidence{extent,expected ? stage->adapter_identity() : std::nullopt};
+    if (expected && evidence.adapter!=expected) {
+        throw StaleAdapter();
+    }
     TemporalOutput transaction(paths.output);
     write_results(transaction,paths,edited,*stage,extent,p,rows);
     transaction.commit();
-    return extent;
+    return evidence;
 }
 }

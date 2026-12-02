@@ -62,10 +62,10 @@ function ownedUia() {
   }
   for (let i=0;i<16;i++) {
     const route=i%2===0 ? "components" : "overview";
-    const heading=route==="components" ? "Explore components." : "Your ML workstation.";
+    const heading=route==="components" ? "Component library" : "Control room";
     const tabPressedMs=160+i*168, pressedMs=tabPressedMs+18, observedMs=pressedMs+28;
-    const links={checks:"Checks",components:"Components",overview:"Overview"};
-    const titles={checks:"Check your workstation.",components:"Explore components.",overview:"Your ML workstation."};
+    const links={checks:"Checks",components:"Components",overview:"Workspace"};
+    const titles={checks:"System checks",components:"Component library",overview:"Control room"};
     const pointer={x:120,y:220,atMs:tabPressedMs-14,observedMs:tabPressedMs-4,hitVerified:true,
       link:links[previous],heading:titles[previous]};
     navigation.push({fromRoute:previous,route,heading,pointer,tabPressedMs,tabObservedMs:tabPressedMs+8,pressedMs,observedMs,
@@ -225,10 +225,10 @@ test("requires exact owned pointer focus before a single correct native tab",()=
     [s=>{s.pointer.x=19;},/owned frame viewport/],
     [s=>{s.pointer.y=700;},/owned frame viewport/],
     [s=>{s.pointer.link="Components";},/named unchanged route/],
-    [s=>{s.pointer.heading="Explore components.";},/named unchanged route/],
+    [s=>{s.pointer.heading="Component library";},/named unchanged route/],
     [s=>{s.pointer.observedMs=s.tabPressedMs+1;},/missing or out of order/],
     [s=>{s.tabChord="Tab";},/keyboard route/],
-    [s=>{s.tabFocusedLink="Overview";},/focused link/]
+    [s=>{s.tabFocusedLink="Workspace";},/focused link/]
   ]) {
     const evidence=ownedUia();
     edit(evidence.uiaFrame.observation.navigation[0]);

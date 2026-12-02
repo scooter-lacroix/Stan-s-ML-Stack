@@ -37,6 +37,11 @@ public static class RustyAmdNrQaNative {
     public static void Require(IntPtr hwnd, uint pid) {
         if (!Owned(hwnd,pid) || GetForegroundWindow()!=hwnd) throw new InvalidOperationException("uia-lost-foreground");
     }
+    // Callable by Windows PowerShell; the only handle this verdict receives
+    // is the already-witnessed native file picker, never a replacement HWND.
+    public static bool HasClosed(IntPtr opened) {
+        return opened!=IntPtr.Zero && !IsWindow(opened);
+    }
     public static IntPtr Dialog(IntPtr owner, uint pid, string title) {
         var hwnd=GetForegroundWindow();
         if (!Owned(hwnd,pid) || hwnd==owner || GetAncestor(hwnd,3)!=owner) return IntPtr.Zero;
@@ -131,6 +136,11 @@ function Confirm-QualificationText {
     return $false
 }
 
+function Confirm-QualificationExactText {
+    param([System.Windows.Automation.AutomationElement] $Root,[string] $Text)
+    return Confirm-QualificationText $Root (Get-QualificationExactTextPattern $Text)
+}
+
 function Focus-QualificationControl {
     param([System.Windows.Automation.AutomationElement] $Control,[IntPtr] $Window)
     [RustyAmdNrQaNative]::Require($Window,$app.Id)
@@ -189,12 +199,27 @@ function Confirm-QualificationNativeTarget {
     }
 }
 
+function Find-QualificationCatalogSearch {
+    $name=[System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty,'Search native components')
+    $type=[System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Edit)
+    $condition=[System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@($name,$type))
+    $matches=$automation.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+    if ($matches.Count -gt 1) { throw 'native-search-not-unique' }
+    if ($matches.Count -eq 1 -and $matches[0].Current.Name -ceq 'Search native components') { return $matches[0] }
+}
+
 function Type-QualificationRecipe {
     param([System.Windows.Automation.AutomationElement] $Search)
-    Focus-QualificationControl $Search $window
+    $state=$Search.Current
+    if (-not $state.IsEnabled -or -not $state.IsKeyboardFocusable -or $state.IsPassword) {
+        throw 'native-search-not-fresh-editable'
+    }
     $pattern=$null
     if (-not $Search.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$pattern) -or
         $pattern.Current.IsReadOnly -or $pattern.Current.Value -cne '') { throw 'native-search-not-fresh-editable' }
+    Focus-QualificationControl $Search $window
     # The exact ASCII recipe is typed as natural physical keys, as in the
     # independently qualified normal Windows harness. Unicode input remains
     # confined to the exact owned COM filename editor.
@@ -203,10 +228,11 @@ function Type-QualificationRecipe {
         [RustyAmdNrQaNative]::Press($window,$app.Id,$vk)
     }
     $null=Wait-QualificationState {
-        param($ownedSearchValue)
+        param($ownedSearch,$ownedSearchValue)
         [RustyAmdNrQaNative]::Require($window,$app.Id)
-        $ownedSearchValue.Current.Value -ceq 'amd-nr-stage'
-    } 'recipe-filter-not-typed' 8 -QualificationProbeArgs @($pattern)
+        $ownedSearch.Current.HasKeyboardFocus -and -not $ownedSearchValue.Current.IsReadOnly -and
+            $ownedSearchValue.Current.Value -ceq 'amd-nr-stage'
+    } 'recipe-filter-not-typed' 8 -QualificationProbeArgs @($Search,$pattern)
 }
 
 function Resolve-QualificationFilenameRole {
@@ -305,19 +331,17 @@ function Find-QualificationFilenameEditor {
     return $resolution.candidate
 }
 
-function Get-QualificationFilenameLeaf([string] $DialogTitle) {
-    switch -CaseSensitive ($DialogTitle) {
-        'Choose the reference PFM before denoising' { return 'baseline.pfm' }
-        'Choose the already-denoised PFM' { return 'denoised.pfm' }
-        'Save as a new RGB PFM (no overwrite)' { return 'exclusive-output.pfm' }
-        default { throw 'native-filename-fixture-outside-scope' }
-    }
+function Get-QualificationFilenameLeaf([string] $DialogTitle,[object] $PickerContract) {
+    if ($DialogTitle -ceq $PickerContract.reference) { return 'baseline.pfm' }
+    if ($DialogTitle -ceq $PickerContract.denoised) { return 'denoised.pfm' }
+    if ($DialogTitle -ceq $PickerContract.output) { return 'exclusive-output.pfm' }
+    throw 'native-filename-fixture-outside-scope'
 }
 
 function Set-QualificationFilename {
-    param([string] $Title,[string] $Path)
+    param([string] $Title,[string] $Path,[object] $PickerContract)
     $script:receipt.filePicker=$null
-    $leaf=Get-QualificationFilenameLeaf $Title
+    $leaf=Get-QualificationFilenameLeaf $Title $PickerContract
     if ($Path -cne (Join-Path $scratch $leaf)) { throw 'native-filename-fixture-outside-scope' }
     Assert-QualificationPlain $scratch $true
     if ($leaf -cne 'exclusive-output.pfm' -or (Test-Path -LiteralPath $Path)) {
@@ -366,7 +390,7 @@ function Set-QualificationFilename {
     # overwrite prompts and external focus can both leave this picker alive.
     $null=Wait-QualificationState {
         param($oldOwnedDialog)
-        -not [RustyAmdNrQaNative]::IsWindow($oldOwnedDialog)
+        [RustyAmdNrQaNative]::HasClosed($oldOwnedDialog)
     } 'native-file-dialog-did-not-accept' 12 -QualificationProbeArgs @($dialog)
     $script:receipt.filePicker.closed=$true
 }

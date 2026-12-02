@@ -125,10 +125,13 @@ void near(Pixel actual, Pixel expected) {
 }
 }
 
-std::unique_ptr<Stage> make_stage(Backend backend) {
+std::unique_ptr<Stage> make_stage(Backend backend,std::optional<AdapterIdentity> expected) {
+    if (expected && (backend!=Backend::hardware || !expected->valid())) {
+        throw std::invalid_argument("A valid expected adapter is allowed only for hardware dispatch.");
+    }
     if (backend == Backend::cpu) return std::make_unique<CpuStage>();
 #ifdef _WIN32
-    return make_direct3d_stage(backend);
+    return make_direct3d_stage(backend,expected);
 #else
     throw std::runtime_error("Direct3D is only available in the Windows build; choose the CPU reference backend.");
 #endif

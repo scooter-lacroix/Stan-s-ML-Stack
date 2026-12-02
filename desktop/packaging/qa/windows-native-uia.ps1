@@ -132,6 +132,104 @@ function Find-VerifiedControlPoint {
     throw 'The owned native hit did not identify the exact named accessible control.'
 }
 
+function Find-RailLink {
+    param ([string] $ExactLinkName)
+    $name = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty,$ExactLinkName)
+    $type = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Hyperlink)
+    $condition = [System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@($name,$type))
+    $linkMatches = $automation.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+    if ($linkMatches.Count -gt 1) { throw "Accessible rail link '$ExactLinkName' was not unique in the installed app." }
+    if ($linkMatches.Count -eq 1) { return $linkMatches[0] }
+}
+
+function Find-ExactDescendant {
+    param ([System.Windows.Automation.AutomationElement] $ScopedParent,[string] $ExactDescendantName)
+    $condition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty,$ExactDescendantName)
+    $ScopedParent.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition)
+}
+
+function Find-OwnedCatalogSearch {
+    $name = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty,'Search native components')
+    $type = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Edit)
+    $condition = [System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@($name,$type))
+    $matches = $automation.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+    if ($matches.Count -gt 1) { throw 'Native search qualification: ambiguous owned Edit.' }
+    if ($matches.Count -eq 1 -and $matches[0].Current.Name -ceq 'Search native components') { return $matches[0] }
+}
+
+function Read-OwnedCatalogSearchPattern {
+    param ([System.Windows.Automation.AutomationElement] $Search)
+    $state = $Search.Current
+    if (-not $state.IsEnabled -or -not $state.IsKeyboardFocusable -or $state.IsPassword) {
+        throw 'Native search qualification: owned Edit is disabled, not focusable, or a password field.'
+    }
+    $pattern = $null
+    if (-not $Search.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)) {
+        throw 'Native search qualification: owned Edit exposes no ValuePattern.'
+    }
+    if ($pattern.Current.IsReadOnly) { throw 'Native search qualification: owned Edit is readonly.' }
+    return $pattern
+}
+
+function Find-OwnedRecipeRowButton {
+    param ([string] $ExactRecipeName)
+    $name = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty,$ExactRecipeName)
+    $button = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button)
+    $match = [System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@($name,$button))
+    $matches = $automation.FindAll([System.Windows.Automation.TreeScope]::Descendants,$match)
+    if ($matches.Count -gt 1) { throw 'The owned component button was ambiguous.' }
+    if ($matches.Count -eq 1) { return $matches[0] }
+}
+
+function Find-ExactNamedScope {
+    param ([string] $ScopeLabel,[string] $RequiredOwnedChild)
+    $name = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::NameProperty,$ScopeLabel)
+    $matches = $automation.FindAll([System.Windows.Automation.TreeScope]::Descendants,$name)
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    $scope = $null
+    foreach ($match in $matches) {
+        $candidate = $match
+        for ($depth=0;$depth -lt 8 -and $null -ne $candidate -and -not $candidate.Equals($automation);$depth++) {
+            if ($candidate.Current.Name -ceq $ScopeLabel -and $null -ne (Find-ExactDescendant $candidate $RequiredOwnedChild)) {
+                if ($null -ne $scope -and -not $scope.Equals($candidate)) { throw 'The exact named owned action scope was ambiguous.' }
+                $scope = $candidate
+                break
+            }
+            $candidate=$walker.GetParent($candidate)
+        }
+    }
+    return $scope
+}
+
+function Find-OwnedRouteTitle {
+    param ([string] $KnownTitle)
+    # Every named main is labelled by its own H1. A unique route control
+    # inside that main prevents a same-named chrome/work-queue link from
+    # falsely certifying navigation (notably the Guided setup link).
+    $markers = @{
+        'Control room' = 'Work queue'
+        'Component library' = 'Search native components'
+        'System checks' = 'Frame diagnostics'
+        'Guided setup' = 'Continue'
+    }
+    if (-not $markers.ContainsKey($KnownTitle)) { throw 'Unrecognized owned route title.' }
+    $candidate = if ($KnownTitle -ceq 'Component library') { Find-OwnedCatalogSearch }
+        else { Find-AppControl $markers[$KnownTitle] }
+    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+    for ($depth=0;$depth -lt 8 -and $null -ne $candidate -and -not $candidate.Equals($automation);$depth++) {
+        if ($candidate.Current.Name -ceq $KnownTitle) { return $candidate }
+        $candidate=$walker.GetParent($candidate)
+    }
+}
+
 if ($Route -eq 'Frames') {
     # Prove the input independently from the app recorder. No browser
     # debugging, clipboard interception, privilege/OS changes or JS injection.
@@ -255,17 +353,6 @@ if ($Route -eq 'Frames') {
         return $value
     }
 
-    function Find-RailLink {
-        param ([string] $ExactLinkName)
-        $name = [System.Windows.Automation.PropertyCondition]::new(
-            [System.Windows.Automation.AutomationElement]::NameProperty,$ExactLinkName)
-        $type = [System.Windows.Automation.PropertyCondition]::new(
-            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Hyperlink)
-        $condition = [System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@($name,$type))
-        $linkMatches = $automation.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
-        if ($linkMatches.Count -gt 1) { throw "Accessible rail link '$ExactLinkName' was not unique in the installed app." }
-        if ($linkMatches.Count -eq 1) { return $linkMatches[0] }
-    }
 
     function Read-ScopedNamedFocus {
         # Restrict the failure log to the owned tree and standard QA names.
@@ -273,9 +360,9 @@ if ($Route -eq 'Frames') {
             [System.Windows.Automation.AutomationElement]::HasKeyboardFocusProperty,$true)
         $focused = $automation.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition)
         if ($null -eq $focused) { return $null }
-        $known = @('Overview','Components','Checks','Guided setup','Cancel frame capture','Measure frame timing',
+        $known = @('Workspace','Components','Checks','Guided setup','Cancel frame capture','Measure frame timing',
             'Start 8-second capture','Frame timing results','Show frame timing JSON','Frame timing JSON',
-            'Your ML workstation.','Explore components.','Check your workstation.','Search components')
+            'Control room','Component library','System checks','Search components')
         $observedName = $focused.Current.Name
         $safeName = $null
         if ($observedName -cin $known) { $safeName = $observedName }
@@ -309,7 +396,7 @@ if ($Route -eq 'Frames') {
         # name only the product's known route headings and frame diagnostics.
         $activeRoutes = [Collections.Generic.List[string]]::new()
         foreach ($routeKey in @('checks','overview','components')) {
-            if ($null -ne (Find-AppControl $titles[$routeKey])) { $activeRoutes.Add($routeKey) }
+            if ($null -ne (Find-OwnedRouteTitle $titles[$routeKey])) { $activeRoutes.Add($routeKey) }
         }
         $statuses = @{}
         foreach ($statusKey in @('loading','loadFailed','prepared')) {
@@ -325,8 +412,8 @@ if ($Route -eq 'Frames') {
     }
 
     $railLinks = @{}
-    $railLabels = @{checks='Checks';overview='Overview';components='Components'}
-    $titles = @{checks='Check your workstation.';overview='Your ML workstation.';components='Explore components.'}
+    $railLabels = @{checks='Checks';overview='Workspace';components='Components'}
+    $titles = @{checks='System checks';overview='Control room';components='Component library'}
     # Windows PowerShell 5.1 can read BOM-less files as legacy ANSI.
     $frameStatusLabels = @{
         loading=('Loading local frame diagnostics' + [string][char]0x2026)
@@ -490,7 +577,7 @@ if ($Route -eq 'Frames') {
     function Read-FrameReceipt {
         [RustyQaKeys]::AssertForeground($window)
         $reopenPressed = $watch.Elapsed.TotalMilliseconds
-        if ($null -eq (Find-AppControl $titles.checks)) { Focus-AndPressEnter $railLinks.checks 'Checks' }
+        if ($null -eq (Find-OwnedRouteTitle $titles.checks)) { Focus-AndPressEnter $railLinks.checks 'Checks' }
         $null = Wait-WhileForeground { Find-AppControl 'Frame timing results' } 'retained frame timing results'
         $reopenObserved = $watch.Elapsed.TotalMilliseconds
         $field = Find-AppControl 'Frame timing JSON'
@@ -560,7 +647,7 @@ if ($Route -eq 'Frames') {
         }
         $stage = 'open-checks-with-keyboard'
         Focus-AndPressEnter $railLinks.checks 'Checks'
-        $null = Wait-AppState { Find-AppControl 'Check your workstation.' } 'Checks route before diagnostics'
+        $null = Wait-AppState { Find-OwnedRouteTitle 'System checks' } 'Checks route before diagnostics'
         $receipt.preArm.before = Read-FramePreparationState
 
         $stage = 'find-owned-measure-button'
@@ -628,7 +715,7 @@ if ($Route -eq 'Frames') {
             [RustyQaKeys]::ClickOwnedPoint($window,$point.x,$point.y)
             $same = Wait-WhileForeground {
                 param($expectedPointerLink,$expectedExistingHeading)
-                if ($expectedPointerLink.Current.HasKeyboardFocus) { Find-AppControl $expectedExistingHeading }
+                if ($expectedPointerLink.Current.HasKeyboardFocus) { Find-OwnedRouteTitle $expectedExistingHeading }
             } 'pointer focus on the unchanged route' -ForegroundArguments @($activeLink,$oldTitle)
             $pointer.link = $activeLink.Current.Name
             $pointer.heading = $same.Current.Name
@@ -658,7 +745,7 @@ if ($Route -eq 'Frames') {
             [RustyQaKeys]::Press($window,13)
             $heading = Wait-WhileForeground {
                 param($expectedRouteHeading)
-                $node = Find-AppControl $expectedRouteHeading
+                $node = Find-OwnedRouteTitle $expectedRouteHeading
                 if ($null -ne $node -and -not $node.Current.IsOffscreen) { $node }
             } "visible route heading '$title'" -ForegroundArguments @($title)
             $inProgress.heading = $heading.Current.Name
@@ -707,26 +794,6 @@ if ($Route -eq 'Frames') {
     exit 0
 }
 
-function Find-ExactDescendant {
-    param ([System.Windows.Automation.AutomationElement] $ScopedParent,[string] $ExactDescendantName)
-    $condition = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::NameProperty,$ExactDescendantName)
-    $ScopedParent.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition)
-}
-
-function Find-ExactNamedScope {
-    param ([string] $ScopeLabel,[string] $RequiredOwnedChild)
-    $candidate = Find-AppControl $ScopeLabel
-    $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
-    for ($depth=0;$depth -lt 8 -and $null -ne $candidate -and -not $candidate.Equals($automation);$depth++) {
-        if ($candidate.Current.Name -ceq $ScopeLabel -and $null -ne (Find-ExactDescendant $candidate $RequiredOwnedChild)) {
-            return $candidate
-        }
-        $candidate=$walker.GetParent($candidate)
-    }
-    return $null
-}
-
 function Read-NativeTargetChoice {
     $name = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::NameProperty,'Execution target')
@@ -752,7 +819,7 @@ function Read-NativeTargetChoice {
 }
 
 if ($Route -eq 'NativeDefault') {
-    $null = Wait-AppState { Find-AppControl 'Your ML workstation.' } 'the installed fresh Overview route'
+    $null = Wait-AppState { Find-OwnedRouteTitle 'Control room' } 'the installed fresh Overview route'
     $null = Wait-AppState { Find-AppControl 'Windows (this PC)' } 'the native Windows target label'
     $null = Wait-AppState { Find-AppControl 'Ready to check this PC' } 'the fresh unprobed native status'
     $choiceMethod = Read-NativeTargetChoice
@@ -782,51 +849,52 @@ function Read-ExpectedNativeRecipes {
 
 if ($Route -eq 'NativeReadOnly') {
     $expected = Read-ExpectedNativeRecipes (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'windows-native-expected.json') -Raw -Encoding UTF8)
-    $overview = Wait-AppState { Find-AppControl 'Overview' } 'Overview rail link'
-    Focus-AndPressEnter $overview 'Overview'
-    $null = Wait-AppState { Find-AppControl 'Your ML workstation.' } 'native Overview'
+    $overview = Wait-AppState { Find-RailLink 'Workspace' } 'Workspace nav link'
+    Focus-AndPressEnter $overview 'Workspace'
+    $null = Wait-AppState { Find-OwnedRouteTitle 'Control room' } 'native Overview'
     $choiceMethod = Read-NativeTargetChoice
     $discover = Wait-AppState { Find-AppControl 'Check this PC' } 'the real native discovery action'
     $point = Find-VerifiedControlPoint $discover 'Check this PC'
     [RustyQaKeys]::ClickOwnedPoint($window,$point.x,$point.y)
     $null = Wait-AppState { Find-AppControl 'Native discovery complete' } 'the completed native read-only discovery'
-    $catalog = Wait-AppState { Find-AppControl 'Components' } 'Components rail link'
+    $catalog = Wait-AppState { Find-RailLink 'Components' } 'Components rail link'
     Focus-AndPressEnter $catalog 'Components'
-    $null = Wait-AppState { Find-AppControl 'Explore components.' } 'native component library'
+    $null = Wait-AppState { Find-OwnedRouteTitle 'Component library' } 'native component library'
     if ($null -ne (Find-AppControl 'Select ROCm for review')) { throw 'A native Windows catalog exposed the legacy WSL manifest selection.' }
     foreach ($initialRecipe in $expected) {
         $null = Wait-AppState {
             param($nativeInitialRecipe)
-            Find-ExactNamedScope $nativeInitialRecipe.name $nativeInitialRecipe.installLabel
-        } "unfiltered native $($initialRecipe.category) catalog card" -AppStateArguments @($initialRecipe)
+            Find-OwnedRecipeRowButton $nativeInitialRecipe.name
+        } "unfiltered native $($initialRecipe.category) component button" -AppStateArguments @($initialRecipe)
     }
 
-    $search = Wait-AppState { Find-AppControl 'Search native components' } 'native catalog search'
-    if ($search.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit) { throw 'The native search is not an owned editable control.' }
+    $search = Wait-AppState { Find-OwnedCatalogSearch } 'unique owned native search Edit'
+    $inputPattern = Read-OwnedCatalogSearchPattern $search
+    if ($inputPattern.Current.Value -cne '') { throw 'Native search qualification: owned Edit was not initially empty.' }
     $null = Reveal-OwnedNamedControl $search 'Search native components'
+    [RustyQaKeys]::AssertForeground($window)
     $search.SetFocus()
-    Assert-Focus 'Search native components'
-    $inputPattern = $null
-    if (-not $search.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$inputPattern) -or
-        $inputPattern.Current.IsReadOnly -or $inputPattern.Current.Value -cne '') {
-        throw 'Native search did not expose a fresh editable field.'
-    }
+    $null = Wait-WhileForeground {
+        param($ownedSearch)
+        $ownedSearch.Current.HasKeyboardFocus -and -not $ownedSearch.Current.IsOffscreen
+    } 'focus on the unique owned native search Edit' -ForegroundArguments @($search)
     foreach ($vk in @(82,79,67,77)) { # r, o, c, m. No clipboard, scripts, or arbitrary keys.
         if (-not $search.Current.HasKeyboardFocus) { throw 'The owned native search lost keyboard focus.' }
         [RustyQaKeys]::Press($window,$vk)
     }
     $null = Wait-WhileForeground {
-        param($nativeInputPattern)
-        $nativeInputPattern.Current.Value -ceq 'rocm'
-    } 'actual typed native ROCm search' -ForegroundArguments @($inputPattern)
+        param($ownedSearch,$nativeInputPattern)
+        $ownedSearch.Current.HasKeyboardFocus -and -not $nativeInputPattern.Current.IsReadOnly -and
+            $nativeInputPattern.Current.Value -ceq 'rocm'
+    } 'actual typed native ROCm search' -ForegroundArguments @($search,$inputPattern)
     $rocmRecipe = $expected | Where-Object { $_.id -ceq 'rocm' }
-    $rocmCard = Wait-WhileForeground {
+    $null = Wait-WhileForeground {
         param($nativeRecipe)
-        Find-ExactNamedScope $nativeRecipe.name $nativeRecipe.installLabel
-    } 'matching approved ROCm card' -ForegroundArguments @($rocmRecipe)
+        Find-OwnedRecipeRowButton $nativeRecipe.name
+    } 'matching approved ROCm component button' -ForegroundArguments @($rocmRecipe)
     foreach ($unmatched in ($expected | Where-Object { $_.id -cne 'rocm' })) {
-        $hiddenCard = Find-ExactNamedScope $unmatched.name $unmatched.installLabel
-        if ($null -ne $hiddenCard) {
+        $hiddenRow = Find-OwnedRecipeRowButton $unmatched.name
+        if ($null -ne $hiddenRow) {
             throw 'Native ROCm search did not filter an unrelated recipe.'
         }
     }
@@ -835,21 +903,30 @@ if ($Route -eq 'NativeReadOnly') {
         [RustyQaKeys]::Press($window,$vk)
     }
     $null = Wait-WhileForeground {
-        param($nativeInputPattern)
-        $nativeInputPattern.Current.Value -ceq ''
-    } 'native search cleared by keyboard' -ForegroundArguments @($inputPattern)
+        param($ownedSearch,$nativeInputPattern)
+        $ownedSearch.Current.HasKeyboardFocus -and -not $nativeInputPattern.Current.IsReadOnly -and
+            $nativeInputPattern.Current.Value -ceq ''
+    } 'native search cleared by keyboard' -ForegroundArguments @($search,$inputPattern)
 
     $reviews = [Collections.Generic.List[object]]::new()
     foreach ($recipe in $expected) {
-        $card = Wait-AppState {
+        $row = Wait-AppState {
+            param($nativeRecipe)
+            Find-OwnedRecipeRowButton $nativeRecipe.name
+        } "native $($recipe.category) component button" -AppStateArguments @($recipe)
+        $null = Reveal-OwnedNamedControl $row $recipe.name
+        Focus-AndPressEnter $row $recipe.name
+        $details = Wait-WhileForeground {
             param($nativeRecipe)
             Find-ExactNamedScope $nativeRecipe.name $nativeRecipe.installLabel
-        } "native $($recipe.category) recipe" -AppStateArguments @($recipe)
+        } "the selected $($recipe.category) recipe inspector" -ForegroundArguments @($recipe)
         $status='Not installed'
-        if ($null -eq (Find-ExactDescendant $card $recipe.category) -or $null -eq (Find-ExactDescendant $card $status)) {
-            throw 'The known native recipe did not expose its source category and fresh native observation.'
+        foreach ($requiredDetail in @($recipe.category,$status,$recipe.source,$recipe.id)) {
+            if ($null -eq (Find-ExactDescendant $details $requiredDetail)) {
+                throw 'The inspected native recipe did not expose its exact ID, source, category and fresh local observation.'
+            }
         }
-        $install = Find-ExactDescendant $card $recipe.installLabel
+        $install = Find-ExactDescendant $details $recipe.installLabel
         if ($install.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button) { throw 'The exact native review control was not a button.' }
         $null = Reveal-OwnedNamedControl $install $recipe.installLabel
         Focus-AndPressEnter $install $recipe.installLabel
@@ -878,7 +955,7 @@ if ($Route -eq 'Scroll') {
     # Exercise real scrolling at approximately held-key autorepeat cadence.
     # UIA coordinates prove movement, while QPC limits PresentMon analysis to
     # the active input interval. No idle gap is treated as a dropped frame.
-    $search = Wait-AppState { Find-AppControl 'Search native components' } 'catalog search'
+    $search = Wait-AppState { Find-OwnedCatalogSearch } 'unique owned catalog search Edit'
     $initial = $search.Current.BoundingRectangle.Top
     $moved = $false
     $presses = 0
@@ -890,7 +967,7 @@ if ($Route -eq 'Scroll') {
         $presses++
         Start-Sleep -Milliseconds 70
         if (-not $moved -and ($presses % 8) -eq 0) {
-            $current = Find-AppControl 'Search native components'
+            $current = Find-OwnedCatalogSearch
             if ($null -ne $current) {
                 $moved = $current.Current.IsOffscreen -or [Math]::Abs($current.Current.BoundingRectangle.Top - $initial) -gt 20
             }
@@ -903,12 +980,12 @@ if ($Route -eq 'Scroll') {
 }
 
 $destinations = @{
-    'Overview' = @('Overview', 'Overview', 'Your ML workstation.')
-    'Catalog' = @('Overview', 'Components', 'Explore components.')
-    'Guide' = @('Checks', 'Guided setup', 'Set up your stack.')
+    'Overview' = @('Workspace', 'Workspace', 'Control room')
+    'Catalog' = @('Workspace', 'Components', 'Component library')
+    'Guide' = @('Checks', 'Guided setup', 'Guided setup')
 }
 $origin, $destination, $title = $destinations[$Route]
-$before = Wait-AppState { param($expectedOrigin) Find-AppControl $expectedOrigin } "navigation item '$origin'" -AppStateArguments @($origin)
+$before = Wait-AppState { param($expectedOrigin) Find-RailLink $expectedOrigin } "navigation item '$origin'" -AppStateArguments @($origin)
 $before.SetFocus()
 Assert-Focus $origin
 $keys = @()
@@ -919,9 +996,9 @@ if ($origin -ne $destination) {
 }
 [RustyQaKeys]::Press($window, 13) # VK_RETURN
 $keys += 'Enter'
-$heading = Wait-AppState { param($expectedHeading) Find-AppControl $expectedHeading } "route heading '$title'" -AppStateArguments @($title)
+$heading = Wait-AppState { param($expectedHeading) Find-OwnedRouteTitle $expectedHeading } "route heading '$title'" -AppStateArguments @($title)
 if ($Route -eq 'Catalog') {
-    $null = Wait-AppState { Find-AppControl 'Search native components' } 'installed-native catalog search'
+    $null = Wait-AppState { Find-OwnedCatalogSearch } 'unique installed-native catalog search Edit'
 }
 Write-Output (@{
     route=$Route; origin=$origin; destination=$destination; heading=$heading.Current.Name; nativeKeys=$keys

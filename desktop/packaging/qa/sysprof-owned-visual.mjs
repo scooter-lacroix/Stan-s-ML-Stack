@@ -4,26 +4,28 @@ import {execFileSync} from "node:child_process";
 import {setTimeout as sleep} from "node:timers/promises";
 
 const width=1600,height=960;
+// Calibrated against the real app at the fixed owned 1600×960 client.
 const crops=Object.freeze({
-  rail:"175x100+20+132",
-  runtime:"120x50+1452+0",
-  overview:"485x151+274+151",
-  components:"740x85+242+109",
-  search:"450x51+248+271",
-  cards:"1100x74+248+388"
+  navigation:"380x68+205+0",
+  runtime:"175x60+1395+4",
+  overview:"600x123+48+112",
+  components:"630x112+48+116",
+  search:"410x59+50+255",
+  rows:"500x220+50+424"
 });
-const rocmCards=text=>/\brocm\b/.test(text)&&/\brocm smi\b/.test(text);
+const points=Object.freeze({workspace:[296,32],components:[408,32],search:[245,286]});
+const rocmRows=text=>/\brocm foundation\b/.test(text)&&/\brocm smi foundation\b/.test(text);
 const headline={
-  rail:text=>/\boverview\b/.test(text)&&/\bcomponents\b/.test(text),
-  runtime:text=>/\bcli detected\b/.test(text),
-  overview:text=>/\byour ml workstation\b/.test(text),
-  components:text=>/\bexplore components\b/.test(text),
-  searchEmpty:text=>/\bfor example,? pytorch\b/.test(text),
-  searchFiltered:text=>/\brocm\b/.test(text)&&!text.includes("pytorch"),
-  cardsAll:text=>rocmCards(text)&&/\bpytorch\b/.test(text)&&/\btriton\b/.test(text),
-  cardsFiltered:text=>rocmCards(text)&&!/\b(?:pytorch|triton)\b/.test(text)
+  navigation:text=>/\bworkspace\b/.test(text)&&/\bcomponents\b/.test(text)&&/\bchecks\b/.test(text),
+  runtime:text=>/\bcli *detected\b/.test(text),
+  overview:text=>/\bcontrol room\b/.test(text),
+  components:text=>/\bcomponent library\b/.test(text),
+  searchEmpty:text=>/\bname,? id or category\b/.test(text),
+  searchFiltered:text=>/\brocm\b/.test(text)&&!text.includes("id or category"),
+  rowsAll:text=>rocmRows(text)&&/\bpytorch\b/.test(text)&&/\btriton\b/.test(text),
+  rowsFiltered:text=>rocmRows(text)&&!/\b(?:pytorch|triton)\b/.test(text)
 };
-const sources={searchEmpty:"search",searchFiltered:"search",cardsAll:"cards",cardsFiltered:"cards"};
+const sources={searchEmpty:"search",searchFiltered:"search",rowsAll:"rows",rowsFiltered:"rows"};
 const pngMagic=Buffer.from([137,80,78,71,13,10,26,10]);
 const maxCrop=512*1024;
 const maxText=4096;
@@ -47,7 +49,7 @@ function readCrop(win,kind) {
   let image;
   try {
     image=execFileSync("import",["-silent","-limit","memory","32MiB","-limit","map","0",
-      "-limit","disk","0","-window",win,"-crop",crops[kind],"+repage","-resize","180%",
+      "-limit","disk","0","-window",win,"-crop",crops[kind],"+repage","-resize",kind==="rows"?"220%":"180%",
       "-colorspace","Gray","-strip","png:-"],
       {stdio:["ignore","pipe","pipe"],timeout:1800,maxBuffer:maxCrop});
   } catch { throw new VisibleProbeError("private-window-crop-failed"); }
@@ -206,21 +208,21 @@ export async function openOwnedWindow(pid, appMatches, {
 
   return {
     dimensions:{width,height},
-    initial:()=>requireVisible(["rail","runtime","overview"]),
+    initial:()=>requireVisible(["navigation","runtime","overview"]),
     async workload() {
       let verifiedRoutes=0,verifiedFilters=0;
       for (let i=0;i<4;i++) {
-        await activate(95,202);
-        await requireVisible(["components","searchEmpty","cardsAll"]);
+        await activate(...points.components);
+        await requireVisible(["components","searchEmpty","rowsAll"]);
         verifiedRoutes++;
-        await activate(359,295);
+        await activate(...points.search);
         await keys("r","o","c","m");
-        await requireVisible(["searchFiltered","cardsFiltered"]);
+        await requireVisible(["searchFiltered","rowsFiltered"]);
         verifiedFilters++;
         await keys("ctrl+a","BackSpace");
-        await requireVisible(["searchEmpty","cardsAll"]);
+        await requireVisible(["searchEmpty","rowsAll"]);
         verifiedFilters++;
-        await activate(92,159);
+        await activate(...points.workspace);
         await requireVisible(["overview"]);
         verifiedRoutes++;
       }

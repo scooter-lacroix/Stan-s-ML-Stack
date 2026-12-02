@@ -8,8 +8,8 @@ const durationMs = 8000;
 const captureGraceMs = 250;
 const pairCount = 8;
 const slackMs = 8;
-const titles = Object.freeze({checks:"Check your workstation.",components:"Explore components.",overview:"Your ML workstation."});
-const links = Object.freeze({checks:"Checks",components:"Components",overview:"Overview"});
+const titles = Object.freeze({checks:"System checks",components:"Component library",overview:"Control room"});
+const links = Object.freeze({checks:"Checks",components:"Components",overview:"Workspace"});
 const isTime = value => Number.isFinite(value) && value >= 0;
 const monotonic = values => values.every((n,i)=>isTime(n) && (i===0 || n>=values[i-1]));
 

@@ -12,9 +12,9 @@ test("native workload retains the exact navigation, native input and clear actio
     api:async(...args)=>seen.push(["api",...args]),
     xdo:(...args)=>seen.push(["xdo",...args])
   });
-  const cycle=[["navigate","components","Explore components."],["element","#catalog-search"],
+  const cycle=[["navigate","components","Component library"],["element","#catalog-search"],
     ["api","POST","/owned/catalog/value",{text:"rocm"}],["xdo","key","ctrl+a","BackSpace"],
-    ["navigate","overview","Your ML workstation."]];
+    ["navigate","overview","Control room"]];
   assert.deepEqual(seen,[...cycle,...cycle,...cycle,...cycle]);
 });
 

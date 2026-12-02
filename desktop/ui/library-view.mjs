@@ -1,0 +1,183 @@
+// One connected list and one inspector per mounted library. The inspector
+// docks beside the list on wide windows and moves below the chosen row on
+// compact windows. No duplicate details, hidden route cache or timer.
+import {esc} from "./presentation.mjs";
+
+const sideBySide = "(min-width: 1150px)";
+const keyOf = id => "library-row-"+id;
+
+export function libraryMarkup({description, searchLabel, query="", extras="", context="", selection=""}) {
+  return '<section class="component-library" aria-labelledby="page-title">'
+    +'<header class="library-title"><p class="eyebrow">02 / Library</p><h1 id="page-title">Component library</h1><p>'+esc(description)+'</p></header>'
+    +'<div class="library-tools"><div><label for="catalog-search">'+esc(searchLabel)+'</label>'
+    +'<input id="catalog-search" aria-controls="catalog-list" type="search" maxlength="100" value="'+esc(query)+'" placeholder="Name, ID or category"></div>'
+    +'<div><label for="catalog-category">Category</label><select id="catalog-category" aria-controls="catalog-list"><option value="">All categories</option></select></div>'
+    +(extras?'<div class="library-tools-extra">'+extras+'</div>':'')+'</div>'+context+selection
+    +'<div class="library-layout"><div class="library-index"><div class="library-index-cap"><h2>Components</h2><span id="library-results-count"></span></div>'
+    +'<p class="library-read-key">'+(selection?'Catalog version and validation tier below are not installed status.':'Recipe version and the latest local observation are shown below.')+'</p>'
+    +'<ul id="catalog-list" class="library-list" role="list" aria-label="Components"></ul>'
+    +'<p id="catalog-empty" class="library-empty" hidden></p></div><div class="library-inspector-dock"></div></div></section>';
+}
+
+function rowMarkup(item, selected) {
+  const id=esc(item.id), name=esc(item.title), rowId=esc(keyOf(item.id));
+  return '<li class="component library-row" data-library-row="'+id+'"'+(item.native?' data-native-card="'+id+'"':'')+'>'
+    +'<div class="library-row-line"><button type="button" class="library-inspect" id="'+rowId+'" data-library-open="'+id+'"'
+    +' aria-labelledby="'+rowId+'-name" aria-describedby="'+rowId+'-meta" aria-controls="library-inspector" aria-expanded="false">'
+    +'<span class="library-row-name" id="'+rowId+'-name">'+name+'</span><span class="library-row-meta" id="'+rowId+'-meta">'
+    +'<span class="library-row-category">'+esc(item.label)+'</span><span class="library-row-version">'+esc(item.version||"Not reported")+'</span>'
+    +'<span class="library-row-status">'+esc(item.status||"Not reported")+'</span></span></button>'
+    +(selected?'<label class="library-pick"><input type="checkbox" aria-label="Select '+name+' for review" data-component="'+id+'"'
+      +(selected.has(item.id)?' checked':'')+'></label>':'')+'</div></li>';
+}
+
+export function libraryFacts(pairs) {
+  return '<dl class="library-facts">'+pairs.filter(([,value])=>value).map(([key,value])=>'<div><dt>'+esc(key)+'</dt><dd>'+esc(value)+'</dd></div>').join("")+'</dl>';
+}
+
+export function createLibrary(root, details) {
+  const list=root.querySelector("#catalog-list");
+  const empty=root.querySelector("#catalog-empty");
+  const tally=root.querySelector("#library-results-count");
+  const search=root.querySelector("#catalog-search");
+  const category=root.querySelector("#catalog-category");
+  const dock=root.querySelector(".library-inspector-dock");
+  const media=matchMedia(sideBySide);
+  const controller=new AbortController();
+  const inspector=document.createElement("section");
+  inspector.className="library-inspector";
+  inspector.id="library-inspector";
+  inspector.setAttribute("aria-labelledby","library-inspector-title");
+  dock.append(inspector);
+  const rows=new Map();
+  let opened=null, body="";
+  let optionsKey="";
+
+  function dockInspector() {
+    const row=rows.get(opened)?.card;
+    const parent=media.matches||!row ? dock : row;
+    if (inspector.parentNode!==parent) {
+      const active=document.activeElement;
+      const retained=inspector.contains(active);
+      parent.append(inspector);
+      if (retained && active.isConnected && document.activeElement!==active) active.focus({preventScroll:true});
+    }
+    inspector.hidden=!opened&&!media.matches;
+  }
+
+  function paintDetail() {
+    const row=rows.get(opened);
+    const next=row ? '<header class="library-detail-head"><div><p>COMPONENT / '+esc(row.item.label)+'</p>'
+      +'<h2 id="library-inspector-title" tabindex="-1">'+esc(row.title)+'</h2></div>'
+      +'<button type="button" class="library-close" data-library-close id="library-close">Close details</button></header>'
+      +details(row.item) : '<div class="library-unselected"><h2 id="library-inspector-title">Component details</h2>'
+      +'<p>Choose a component to see its details.</p></div>';
+    if (next!==body) { inspector.innerHTML=next; body=next; }
+    dockInspector();
+  }
+
+  function select(id, moveFocus) {
+    rows.get(opened)?.button.setAttribute("aria-expanded","false");
+    rows.get(opened)?.button.removeAttribute("aria-current");
+    opened=id;
+    if (id) {
+      rows.get(id)?.button.setAttribute("aria-expanded","true");
+      rows.get(id)?.button.setAttribute("aria-current","true");
+    }
+    paintDetail();
+    if (moveFocus) inspector.querySelector("#library-inspector-title")?.focus();
+  }
+
+  function dismiss() {
+    const origin=rows.get(opened);
+    select(null,false);
+    const target=origin&&!origin.card.hidden?origin.button:search;
+    target.focus();
+  }
+
+  root.addEventListener("click",event=>{
+    const option=event.target.closest("[data-library-open],[data-library-close]");
+    if (!option || !root.contains(option)) return;
+    if (option.hasAttribute("data-library-close")) dismiss();
+    else if (rows.get(option.dataset.libraryOpen)?.button===option) select(option.dataset.libraryOpen,true);
+  },{signal:controller.signal});
+  root.addEventListener("keydown",event=>{
+    if (event.key==="Escape" && opened && inspector.contains(event.target) && !event.defaultPrevented) {
+      event.preventDefault(); dismiss();
+    }
+  },{signal:controller.signal});
+  media.addEventListener("change",dockInspector);
+  paintDetail();
+
+  return {
+    rows, empty,
+    replace(items, selected) {
+      // Restore focus to the same control when it still exists, never to
+      // a different component after the manifest removes the active one.
+      const active=document.activeElement;
+      const previous=active?.closest("[data-library-row]")?.dataset.libraryRow;
+      const inDetails=inspector.contains(active);
+      const focusKey=inDetails?active.id:"";
+      const wasCheckbox=previous&&active.hasAttribute("data-component");
+      dock.append(inspector);
+      list.innerHTML=items.map(item=>rowMarkup(item,selected)).join("");
+      rows.clear();
+      for (const [position,item] of items.entries()) {
+        const card=list.children[position];
+        rows.set(item.id,{item,title:item.title,search:item.search,card,
+          button:card.querySelector("button"),checkbox:card.querySelector("[data-component]")});
+      }
+      const options=new Map(items.map(item=>[item.category,item.label]));
+      const key=JSON.stringify([...options]);
+      if (key!==optionsKey) {
+        const current=category.value;
+        category.innerHTML='<option value="">All categories</option>'+[...options].map(([id,label])=>
+          '<option value="'+esc(id)+'">'+esc(label)+'</option>').join("");
+        category.value=options.has(current)?current:"";
+        optionsKey=key;
+      }
+      select(rows.has(opened)?opened:null,false);
+      if (active!==document.activeElement) {
+        const same=focusKey?document.getElementById(focusKey):null;
+        const retained=inDetails
+          ? opened&&(inspector.contains(same)?same:inspector.querySelector("#library-inspector-title"))
+          : previous&&rows.get(previous)?.[wasCheckbox?"checkbox":"button"];
+        if (inDetails||previous) (retained||search).focus();
+      }
+    },
+    update(item) {
+      const row=rows.get(item.id);
+      if (!row) return;
+      const previous=row.item.status;
+      row.item=item;
+      if (previous!==item.status) row.card.querySelector(".library-row-status").textContent=item.status||"Not reported";
+    },
+    filter(query, value, emptyMessage) {
+      category.value=value;
+      const term=query.trim().toLowerCase();
+      const chosenCategory=category.value;
+      let visible=0;
+      for (const row of rows.values()) {
+        const match=(!chosenCategory||row.item.category===chosenCategory)&&(!term||row.search.includes(term));
+        if (row.card.hidden===match) row.card.hidden=!match;
+        if (match) visible++;
+      }
+      const found=visible>0;
+      if (empty.hidden!==found) empty.hidden=found;
+      if (!found && empty.textContent!==emptyMessage) empty.textContent=emptyMessage;
+      const count=visible+" of "+rows.size+" shown";
+      if (tally.textContent!==count) tally.textContent=count;
+      if (opened && rows.get(opened).card.hidden) {
+        const relocate=inspector.contains(document.activeElement);
+        select(null,false);
+        if (relocate) search.focus({preventScroll:true});
+      }
+      return visible;
+    },
+    refreshDetail:paintDetail,
+    dispose() {
+      controller.abort();
+      media.removeEventListener("change",dockInspector);
+    },
+  };
+}

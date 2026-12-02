@@ -8,6 +8,8 @@ import {desktopSampleHost, frameSample, sampleIdle} from "./perf.mjs";
 import {verifyFirstFrameActivation,verifyFrameLoader} from "./frame-loader.mjs";
 import {monitorReportDigest,verifyReportParts} from "./report-parts.mjs";
 import {verifyStableRuntimeViews} from "./runtime-view.mjs";
+import {verifyTemporalAdapterRevocation,verifyTemporalStage} from "./temporal-controls.mjs";
+import {verifyLibraryReplacement} from "./library-view.mjs";
 import {verifyNativeManagement,verifyNativeStageCredits,verifyNativeWindows,verifyResidualStage} from "./windows-native-smoke.mjs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
@@ -22,10 +24,14 @@ const catalog = manifest.components.map(item => ({
   dependencies:item.dependencies ?? [], exclusiveGroup:item.exclusive_group ?? "", minRocmVersion:item.min_rocm_version ?? ""
 }));
 const allowed = new Map([
-  ["/","index.html"], ["/app.css","app.css"], ["/app.mjs","app.mjs"], ["/presentation.mjs","presentation.mjs"],
-  ["/reports.mjs","reports.mjs"], ["/checks-view.mjs","checks-view.mjs"], ["/atelier.svg","atelier.svg"], ["/mark.svg","mark.svg"]
+  ["/","index.html"], ["/app.css","app.css"], ["/library.css","library.css"], ["/library-view.mjs","library-view.mjs"], ["/app.mjs","app.mjs"], ["/presentation.mjs","presentation.mjs"], ["/text.mjs","text.mjs"], ["/workbench.mjs","workbench.mjs"],
+  ["/operations-view.mjs","operations-view.mjs"], ["/operations.css","operations.css"],
+  ["/advanced-install.mjs","advanced-install.mjs"], ["/advanced-install.css","advanced-install.css"],
+  ["/preferences.mjs","preferences.mjs"], ["/preferences.css","preferences.css"],
+  ["/temporal-controls.mjs","temporal-controls.mjs"], ["/terminal-review.mjs","terminal-review.mjs"],
+  ["/reports.mjs","reports.mjs"], ["/checks-view.mjs","checks-view.mjs"], ["/mark.svg","mark.svg"]
 ]);
-for (const name of ["frame-diagnostics.mjs","frame-timing.mjs","windows-native.mjs"]) allowed.set("/"+name,name);
+for (const name of ["text.mjs","workbench.mjs","terminal-review.mjs","host-plan.mjs","preferences.mjs","operations-view.mjs","preferences.css","operations.css","frame-diagnostics.mjs","frame-timing.mjs","windows-native.mjs","temporal-controls.mjs"]) allowed.set("/"+name,name);
 const mime = new Map([[".html","text/html"], [".css","text/css"], [".mjs","text/javascript"], [".svg","image/svg+xml"]]);
 const server = createServer(async (req,res) => {
   const file = allowed.get(new URL(req.url,"http://127.0.0.1").pathname);
@@ -56,7 +62,7 @@ const runAll = async () => {
       if (!process.env.AXE_CORE) return;
       const findings = await page.evaluate(async () => {
         const result = await window.axe.run();
-        return {violations:result.violations.map(item => ({id:item.id,nodes:item.nodes.map(node => node.target)})),
+        return {violations:result.violations.map(item => ({id:item.id,nodes:item.nodes.map(node => ({target:node.target,reason:node.failureSummary}))})),
           needsReview:result.incomplete.map(item => ({id:item.id,count:item.nodes.length})),
           tested:result.passes.length};
       });
@@ -76,7 +82,9 @@ const runAll = async () => {
         let largeRuns = 0;
         let probeRuns = 0;
         let nativeScans=0, nativeOperation=null, nativeImageRuns=0;
-        const nativeFindings=new Map((config.nativeFindings ?? []).map(item=>[item.id,item]));
+        const nativeFindings=new Map((config.native?.components ?? []).map(({id})=>[id,
+          {id,status:"notInstalled",detail:"Fixture: no local generation was detected."}]));
+        for (const finding of config.nativeFindings ?? []) nativeFindings.set(finding.id,finding);
         let startFails = config.startFails ?? 0;
         let launchFails = config.launchFails ?? 0;
         window.fixtureCalls = calls;
@@ -88,19 +96,22 @@ const runAll = async () => {
           receipt.onmessage({detail});
         };
         window.__TAURI__ = {core:{Channel:class {}, invoke: async (command,args) => {
-          calls.push([command, command === "open_terminal" ? {action:args.action,components:args.components}
+          calls.push([command, command === "open_host_terminal" ? {request:args.request,confirmed:args.confirmed,target:args.target}
             : command === "windows_native_apply" || command === "windows_native_image"
               ? Object.fromEntries(Object.entries(args).filter(([key])=>key!=="progress")) : args]);
           switch (command) {
             case "startup": {
               if (startFails-- > 0) throw "Fixture startup was unavailable.";
               return {platform:config.platform ?? "linux",sandbox:config.sandbox ?? "native",version:"0.1.0",smokeRequired:config.smoke !== false,
-                catalog,windowsNative:config.native, runtime:{available:null,detail:"Not checked yet"},capabilities:{terminal:false,cargo:false}};
+                catalog:config.emptyCatalog?[]:catalog,windowsNative:config.native, runtime:{available:null,detail:"Not checked yet"},capabilities:{terminal:false,cargo:false}};
             }
             case "ui_ready": return null;
             case "windows_native_discover": {
-              if (++nativeScans===1 && config.nativeDiscoverError) throw "Cold fixture discovery failed.";
-              const result={components:[...nativeFindings.values()]};
+              ++nativeScans;
+              if (nativeScans===1 && config.nativeDiscoverError) throw "Cold fixture discovery failed.";
+              if (config.nativeDiscoveryFailureAt===nativeScans) throw "Fixture refresh failed.";
+              const normal=config.native.components.map(({id})=>nativeFindings.get(id)??{id,status:"notInstalled"});
+              const result={components:config.malformedNativeDiscoveryAt===nativeScans?[...normal,normal[0]]:normal};
               if (config.deferNativeDiscovery) {
                 return new Promise(resolve => {window.finishNativeDiscovery=()=>resolve(result);});
               }
@@ -110,11 +121,14 @@ const runAll = async () => {
               if (typeof args.progress?.onmessage!=="function" ||
                 !config.native?.components.some(item=>item.id===args.id) ||
                 !["install","verify","remove"].includes(args.operation)) throw "Invalid native request.";
+              const selected=nativeFindings.get(args.id);
+              if (args.operation!=="install" && (selected?.status!=="present" || selected.managedGeneration!==args.generation)) {
+                throw "Fixture generation changed since review.";
+              }
               if (config.deferNativeApply) return new Promise(resolve => {
                 nativeOperation=resolve;
                 window.emitNativeProgress=stage=>args.progress.onmessage(stage);
               });
-              const selected=nativeFindings.get(args.id);
               if (args.operation==="remove") {
                 if (selected?.status!=="present" || !selected.managedGeneration || selected.managedGeneration!==args.generation)
                   throw "Fixture generation changed since review.";
@@ -123,7 +137,9 @@ const runAll = async () => {
                   location:"C:/Users/Fixture/AppData/Local/Rusty Stack/components/"+args.id+"/removed-J9z0V1q2KsA6xp7L"};
               }
               return {ok:true,summary:args.operation==="install"?"Fixture wrote approved per-user files.":"Fixture loaded the native runtime.",
-                detail:"Fixture only; no real installer or GPU was used.",location:selected?.location ?? "C:/Users/Fixture/AppData/Local/Rusty Stack",
+                detail:(args.id==="amd-nr-stage" && args.operation==="verify" && args.backend==="warp" && config.nativeWarpFixtureDetail)
+                  || "Fixture only; no real installer or GPU was used.",
+                location:selected?.location ?? "C:/Users/Fixture/AppData/Local/Rusty Stack",
                 managedGeneration:config.nativeVerifyGenerationByBackend?.[args.backend] ??
                   config.nativeVerifyGeneration ?? selected?.managedGeneration};
             }
@@ -137,7 +153,8 @@ const runAll = async () => {
             }
             case "windows_native_cancel": {
               if (!nativeOperation) return false;
-              nativeOperation({ok:false,summary:"Native fixture canceled."});
+              const result=config.nativeCancelResult ?? {ok:false,cancelled:true,summary:"Native fixture canceled."};
+              nativeOperation(result);
               nativeOperation=null;
               return true;
             }
@@ -179,7 +196,18 @@ const runAll = async () => {
               pending = undefined;
               return true;
             }
-            case "open_terminal": {
+            case "preview_host_action": {
+              const request=args.request;
+              const command=request.kind==="setup"?"cargo install rusty-stack --locked":request.kind==="install"?
+                "rusty-stack install "+(request.target?.kind==="named"?"--env "+request.target.name:"--global"):
+                request.kind==="update"?"rusty-stack update "+request.components.join(" "):null;
+              if (!command) throw Error("Unexpected preview request");
+              const target=config.platform==="windows"?{kind:"wsl2",distribution:"Fixture WSL distro"}:
+                config.sandbox==="flatpak"?{kind:"flatpakHost"}:{kind:"linux"};
+              return {disposition:"terminal",commands:[command],effects:["Fixture represents an interactive host action."],
+                cautions:["Review the operation in the terminal."],target};
+            }
+            case "open_host_terminal": {
               if (launchFails-- > 0) throw "Fixture terminal is unavailable.";
               if (typeof args.receipt?.onmessage !== "function") throw Error("Missing terminal receipt channel.");
               terminalReceipt = args.receipt;
@@ -218,15 +246,13 @@ const runAll = async () => {
       const chrome = await scrollPage.evaluate(() => {
         const panel = document.querySelector(".workbench-scroll");
         const root = document.scrollingElement;
-        return {dpr:devicePixelRatio, staticRail:getComputedStyle(document.querySelector(".rail")).position,
-          staticBar:getComputedStyle(document.querySelector(".topbar")).position,
+        return {dpr:devicePixelRatio, chromePosition:getComputedStyle(document.querySelector("header.chrome")).position,
           noHorizontalOverflow:panel.scrollWidth<=panel.clientWidth,
           rootOverflow:getComputedStyle(root).overflowY, rootScrollRange:root.scrollHeight-root.clientHeight,
           workbenchMax:panel.scrollHeight-panel.clientHeight};
       });
       assert.equal(chrome.dpr,2);
-      assert.equal(chrome.staticRail,"static");
-      assert.equal(chrome.staticBar,"static");
+      assert.equal(chrome.chromePosition,"static");
       assert.equal(chrome.noHorizontalOverflow,true);
       assert.equal(chrome.rootOverflow,"hidden");
       assert.equal(chrome.rootScrollRange,0);
@@ -242,13 +268,13 @@ const runAll = async () => {
       await scrollPage.evaluate(() => new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));
       assert.equal((await position()).root,0);
 
-      await jump("Overview","Your ML workstation.");
-      await jump("Components","Explore components.");
+      await jump("Workspace","Control room");
+      await jump("Components","Component library");
       assert.deepEqual(await position(),{workbench:0,root:0});
       await scrollPage.mouse.move(470,520);
       await scrollPage.mouse.wheel(0,480);
-      await jump("Overview","Your ML workstation.");
-      await jump("Components","Explore components.");
+      await jump("Workspace","Control room");
+      await jump("Components","Component library");
       assert.deepEqual(await position(),{workbench:0,root:0});
       await scrollPage.keyboard.press("Tab");
       assert.equal(await scrollPage.evaluate(() => document.activeElement.id),"catalog-search");
@@ -257,7 +283,7 @@ const runAll = async () => {
       await scrollPage.getByRole("searchbox",{name:"Search components"}).fill("core");
       const lastMatch = scrollPage.getByRole("checkbox",{name:"Select llama.cpp for review",exact:true});
       await scrollPage.getByRole("searchbox",{name:"Search components"}).focus();
-      for (let n=0; n<catalog.length+3; n++) {
+      for (let n=0; n<2*catalog.length+5; n++) {
         if (await scrollPage.evaluate(() => document.activeElement.dataset.component==="llama-cpp")) break;
         await scrollPage.keyboard.press("Tab");
       }
@@ -288,6 +314,8 @@ const runAll = async () => {
       await audit(scrollPage,"fixed workbench catalog at 2400 px");
     } finally { await scrollPage.close(); }
 
+    await verifyLibraryReplacement(newPage,origin);
+
     const wide = await newPage({viewport:{width:1440,height:900}},{launchFails:1,deferTerminalReceipt:true});
     let baselineIdle, appIdle;
     if (process.env.FRAME_SAMPLE) baselineIdle = await sampleIdle(browser,wide,2500);
@@ -306,8 +334,35 @@ const runAll = async () => {
     await wide.keyboard.press("Enter");
     assert.equal(await wide.evaluate(() => document.activeElement.id),"view");
     await wide.getByRole("navigation").getByRole("link",{name:"Components"}).click();
-    await wide.getByRole("heading",{name:"Explore components."}).waitFor();
+    await wide.getByRole("heading",{name:"Component library"}).waitFor();
     assert.equal(await wide.locator(".component").count(),catalog.length);
+    const libraryList=wide.getByRole("list",{name:"Components",exact:true});
+    assert.equal(await libraryList.getByRole("listitem").count(),22);
+    const inspectRocm=libraryList.getByRole("button",{name:"ROCm",exact:true});
+    await inspectRocm.focus();
+    await wide.keyboard.press("Enter");
+    const rocmInspector=wide.getByRole("region",{name:"ROCm",exact:true});
+    const rocmHeading=rocmInspector.getByRole("heading",{name:"ROCm",exact:true});
+    await rocmHeading.waitFor();
+    assert.equal(await rocmHeading.evaluate(node=>node===document.activeElement),true);
+    assert.equal(await inspectRocm.getAttribute("aria-expanded"),"true");
+    assert.equal(await rocmInspector.evaluate(node=>node.parentNode.className),"library-inspector-dock");
+    await rocmInspector.getByText("Bundled Rusty Stack manifest",{exact:true}).waitFor();
+    await audit(wide,"wide component library and inspector");
+    await screenshot(wide,"library-wide-linux");
+    await wide.evaluate(()=>window.libraryInspector=document.getElementById("library-inspector"));
+    await wide.setViewportSize({width:600,height:550});
+    await wide.waitForFunction(()=>document.getElementById("library-inspector").parentNode.dataset.libraryRow==="rocm");
+    assert.equal(await rocmInspector.evaluate(node=>node===window.libraryInspector),true);
+    assert.equal(await rocmHeading.evaluate(node=>node===document.activeElement),true);
+    await noOverflow(wide,"compact inline component details");
+    await audit(wide,"compact inline component details");
+    await screenshot(wide,"library-compact-linux");
+    await wide.keyboard.press("Escape");
+    assert.equal(await inspectRocm.getAttribute("aria-expanded"),"false");
+    assert.equal(await inspectRocm.evaluate(node=>node===document.activeElement),true);
+    assert.equal(await rocmInspector.count(),0);
+    await wide.setViewportSize({width:1440,height:900});
     await audit(wide,"full catalog at 1440");
     await wide.evaluate(() => {
       window.mountedCards = [...document.querySelectorAll("#catalog-list .component")];
@@ -352,13 +407,16 @@ const runAll = async () => {
     await wide.setViewportSize({width:1440,height:900});
     await wide.getByRole("button",{name:"Clear selection"}).focus();
     await wide.keyboard.press("Tab");
+    assert.equal(await wide.evaluate(() => document.activeElement.dataset.libraryOpen),"flash-attn");
+    await wide.keyboard.press("Tab");
     assert.equal(await wide.evaluate(() => document.activeElement.dataset.component),"flash-attn");
     assert.equal(await wide.getByRole("dialog").count(),0);
-    assert.equal(await wide.evaluate(() => window.fixtureCalls.some(([name]) => name === "open_terminal")),false);
+    assert.equal(await wide.evaluate(() => window.fixtureCalls.some(([name]) => name === "open_host_terminal")),false);
 
     await componentSearch.fill("flashattention (triton)");
     assert.equal(await ckAlternative.count(),0);
     await wide.getByText("2 selected across all filters",{exact:true}).waitFor();
+    await wide.getByText("1 selection is hidden by filters.",{exact:true}).waitFor();
     await conflict.waitFor();
     assert.equal(await updatesReview.isDisabled(),true);
     await tritonAlternative.focus();
@@ -371,13 +429,15 @@ const runAll = async () => {
     await wide.getByText("rusty-stack update flash-attn-ck",{exact:true}).waitFor();
     await wide.keyboard.press("Escape");
     await wide.getByRole("dialog").waitFor({state:"hidden"});
-    assert.equal(await wide.evaluate(() => window.fixtureCalls.some(([name]) => name === "open_terminal")),false);
+    assert.equal(await wide.evaluate(() => window.fixtureCalls.some(([name]) => name === "open_host_terminal")),false);
     await wide.getByRole("button",{name:"Clear selection"}).click();
     await componentSearch.fill("migraphx");
     assert.equal(await wide.locator(".component:not([hidden])").count(),2);
     assert.equal(await catalogIdentity(),true);
     assert.equal(await wide.getByRole("checkbox",{name:"Select ROCm for review",exact:true}).count(),0);
     await wide.getByRole("combobox",{name:"Category"}).focus();
+    await wide.keyboard.press("Tab");
+    assert.equal(await wide.evaluate(() => document.activeElement.dataset.libraryOpen),"migraphx");
     await wide.keyboard.press("Tab");
     assert.equal(await wide.evaluate(() => document.activeElement.dataset.component),"migraphx");
     await wide.getByRole("checkbox",{name:"Select MIGraphX Python for review"}).check();
@@ -402,10 +462,13 @@ const runAll = async () => {
     await wide.keyboard.press("Escape");
     await wide.getByRole("dialog").waitFor({state:"hidden"});
     assert.match(await wide.evaluate(() => document.activeElement.textContent),/Review updates/);
-    assert.equal(await wide.evaluate(() => window.fixtureCalls.filter(([name]) => name === "open_terminal").length),0);
+    assert.equal(await wide.evaluate(() => window.fixtureCalls.filter(([name]) => name === "open_host_terminal").length),0);
     await wide.getByRole("button",{name:"Review updates"}).click();
     await wide.getByRole("button",{name:"Open terminal"}).click();
     await wide.getByRole("alert").getByText("Fixture terminal is unavailable.").waitFor();
+    assert.equal(await wide.getByRole("button",{name:"Review again to retry"}).isDisabled(),true);
+    await wide.getByRole("button",{name:"Cancel",exact:true}).click();
+    await wide.getByRole("button",{name:"Review updates",exact:true}).click();
     await wide.getByRole("button",{name:"Open terminal"}).click();
     await wide.getByText("Terminal launch requested",{exact:true}).first().waitFor();
     const reviewUpdates = wide.getByRole("button",{name:"Review updates"});
@@ -416,7 +479,7 @@ const runAll = async () => {
     assert.equal(await reviewUpdates.isDisabled(),false);
     assert.equal(await reviewUpdates.evaluate(control => document.activeElement === control),true);
     assert.equal(await catalogIdentity(),true);
-    assert.deepEqual(await wide.evaluate(() => window.fixtureCalls.filter(([name]) => name === "open_terminal").at(-1)),["open_terminal",{action:"update",components:["rocm","migraphx-python"]}]);
+    assert.deepEqual(await wide.evaluate(() => window.fixtureCalls.filter(([name]) => name === "open_host_terminal").at(-1)),["open_host_terminal",{request:{kind:"update",components:["rocm","migraphx-python"]},confirmed:true,target:{kind:"linux"}}]);
 
     await reviewUpdates.click();
     await wide.getByRole("button",{name:"Open terminal"}).click();
@@ -430,8 +493,8 @@ const runAll = async () => {
     await reviewUpdates.click();
     await wide.getByRole("button",{name:"Open terminal"}).click();
     await wide.getByText("Terminal launch requested",{exact:true}).first().waitFor();
-    await wide.getByRole("navigation").getByRole("link",{name:"Overview"}).click();
-    await wide.getByRole("heading",{name:"Your ML workstation."}).waitFor();
+    await wide.getByRole("navigation").getByRole("link",{name:"Workspace"}).click();
+    await wide.getByRole("heading",{name:"Control room"}).waitFor();
     await wide.evaluate(() => window.finishTerminalReceipt("Terminal fixture failed after navigation."));
     await wide.getByRole("alert").getByText("Terminal fixture failed after navigation.",{exact:true}).waitFor();
     assert.equal(await wide.evaluate(() => document.activeElement.id),"view");
@@ -447,8 +510,8 @@ const runAll = async () => {
     await wide.getByRole("checkbox",{name:"Select ROCm for review",exact:true}).check();
     assert.equal(await wide.getByRole("button",{name:"Review updates"}).isDisabled(),true);
     await wide.getByText("Finish or cancel the current check before opening a terminal.",{exact:true}).waitFor();
-    await wide.getByRole("navigation").getByRole("link",{name:"Overview"}).click();
-    await wide.getByRole("heading",{name:"Your ML workstation."}).waitFor();
+    await wide.getByRole("navigation").getByRole("link",{name:"Workspace"}).click();
+    await wide.getByRole("heading",{name:"Control room"}).waitFor();
     await wide.getByRole("navigation").getByRole("link",{name:"Checks"}).click();
     await wide.getByRole("button",{name:"Cancel check"}).click();
     await wide.getByText("Cancelled",{exact:true}).waitFor();
@@ -485,9 +548,9 @@ const runAll = async () => {
     await wide.getByRole("button",{name:"Run benchmark list"}).click();
     await wide.getByText("Command finished",{exact:true}).waitFor();
     await wide.getByText("Expand Raw CLI output below to see the available benchmarks. Exit code: 0.",{exact:true}).waitFor();
-    assert.equal(await wide.getByText(/gpu-capability/).count(),0);
+    assert.equal(await wide.locator("#operation").getByText(/gpu-capability/).count(),0);
     await wide.getByText("Raw CLI output",{exact:true}).click();
-    await wide.getByText(/gpu-capability/).waitFor();
+    await wide.locator("#operation").getByText(/gpu-capability/).waitFor();
     await screenshot(wide,"checks-output-1440");
 
     const spawnError = "Could not start the host command: fixture process missing.";
@@ -570,7 +633,7 @@ const runAll = async () => {
     await outputText.waitFor();
     assert.equal(await outputText.textContent(),currentStream("stdout 2 <script>not executed</script>\r\n","x"));
     assert.equal(await diagnosticsText.count(),0);
-    await large.getByRole("navigation").getByRole("link",{name:"Overview"}).click();
+    await large.getByRole("navigation").getByRole("link",{name:"Workspace"}).click();
     await large.getByRole("navigation").getByRole("link",{name:"Checks"}).click();
     await showDiagnostics.waitFor();
     assert.equal(await large.locator("#operation pre").count(),0);
@@ -591,9 +654,11 @@ const runAll = async () => {
     await verifyNativeWindows({newPage,origin,audit,screenshot,noOverflow});
     await verifyNativeManagement({newPage,origin,audit,screenshot,noOverflow});
     await verifyResidualStage({newPage,origin,audit,screenshot,noOverflow});
+    await verifyTemporalStage({newPage,origin,audit,noOverflow});
+    await verifyTemporalAdapterRevocation({newPage,origin});
     await verifyNativeStageCredits({newPage,origin,audit,noOverflow});
 
-    const windows = await newPage({viewport:{width:900,height:650}},{platform:"windows",missing:true});
+    const windows = await newPage({viewport:{width:900,height:650}},{platform:"windows",missing:true,deferTerminalReceipt:true});
     await windows.goto(origin + "/#guide");
     const windowsTarget=windows.getByLabel("Execution target");
     await windowsTarget.waitFor();
@@ -612,7 +677,19 @@ const runAll = async () => {
     await windows.getByRole("button",{name:"Set up the CLI"}).click();
     await windows.getByText("cargo install rusty-stack --locked",{exact:true}).last().waitFor();
     await windows.getByRole("button",{name:"Open terminal"}).click();
-    assert.deepEqual(await windows.evaluate(() => window.fixtureCalls.at(-1)),["open_terminal",{action:"setup",components:[]}]);
+    assert.deepEqual(await windows.evaluate(() => window.fixtureCalls.at(-1)),["open_host_terminal",{request:{kind:"setup"},confirmed:true,target:{kind:"wsl2",distribution:"Fixture WSL distro"}}]);
+    await windows.getByRole("button",{name:"Dismiss notice"}).waitFor();
+    await windows.getByRole("navigation").getByRole("link",{name:"Workspace"}).click();
+    assert.equal(await windowsTarget.isDisabled(),true,"A pending terminal receipt locks the selected host.");
+    await windows.evaluate(()=>window.finishTerminalReceipt("The WSL terminal could not open."));
+    await windows.getByRole("alert").getByText("The WSL terminal could not open.",{exact:true}).waitFor();
+    await windowsTarget.selectOption("native");
+    assert.equal(await windows.getByRole("button",{name:"Dismiss notice"}).count(),0,"The prior WSL outcome must not label this Windows PC.");
+    assert.equal(await windows.getByText("The WSL terminal could not open.",{exact:true}).count(),0);
+    assert.equal(await windows.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="open_host_terminal").length),1,"Retargeting must not retry a prior operation.");
+    await windowsTarget.selectOption("wsl2");
+    await windows.getByRole("navigation").getByRole("link",{name:"Guided setup"}).click();
+    await windows.getByRole("heading",{name:"Connect the Rusty Stack CLI"}).waitFor();
     await windows.getByRole("button",{name:"Skip for now"}).click();
     await windows.getByRole("link",{name:"Resume guided setup"}).waitFor();
     await windows.getByText("Step 2 of 4",{exact:true}).waitFor();
@@ -643,7 +720,7 @@ const runAll = async () => {
     await screenshot(narrow,"guide-flatpak-600");
     await audit(narrow,"Flatpak guide at 600, reduced motion");
     await narrow.getByRole("navigation").getByRole("link",{name:"Components"}).click();
-    await narrow.getByRole("heading",{name:"Explore components."}).waitFor();
+    await narrow.getByRole("heading",{name:"Component library"}).waitFor();
     await noOverflow(narrow,"catalog 600");
     await narrow.getByRole("searchbox",{name:"Search components"}).fill("core");
     const offscreenMatch = narrow.getByRole("checkbox",{name:"Select llama.cpp for review"});
@@ -655,8 +732,8 @@ const runAll = async () => {
     await narrow.getByRole("searchbox",{name:"Search components"}).fill("");
     await narrow.setViewportSize({width:300,height:440});
     await noOverflow(narrow,"catalog 300 CSS px (600 at 200% equivalent)");
-    await narrow.getByRole("navigation").getByRole("link",{name:"Overview"}).click();
-    await narrow.getByRole("heading",{name:"Your ML workstation."}).waitFor();
+    await narrow.getByRole("navigation").getByRole("link",{name:"Workspace"}).click();
+    await narrow.getByRole("heading",{name:"Control room"}).waitFor();
     await noOverflow(narrow,"overview 300 CSS px");
     await screenshot(narrow,"overview-300-css");
     await narrow.getByRole("navigation").getByRole("link",{name:"Checks"}).click();
@@ -694,7 +771,7 @@ const runAll = async () => {
     await retried.getByRole("button",{name:"Open terminal"}).click();
     await retried.getByText("Terminal launch requested",{exact:true}).first().waitFor();
     assert.equal(await retried.getByRole("button",{name:"Open stack installer"}).isDisabled(),false);
-    assert.deepEqual(await retried.evaluate(() => window.fixtureCalls.at(-1)),["open_terminal",{action:"install",components:[]}]);
+    assert.deepEqual(await retried.evaluate(() => window.fixtureCalls.at(-1)),["open_host_terminal",{request:{kind:"install",target:{kind:"managedGlobal"}},confirmed:true,target:{kind:"linux"}}]);
 
     const early = await newPage({}, {earlyTerminalDetail:"Launcher fixture failed before acknowledgement."});
     await early.goto(origin + "/#guide");
@@ -734,7 +811,7 @@ const runAll = async () => {
       assert.equal(await diagnostics.evaluate(() => document.activeElement!==window.armedFrameButton),true);
       await links.getByRole("link",{name:"Components",exact:true}).focus();
       await diagnostics.keyboard.press("Enter");
-      await diagnostics.getByRole("heading",{name:"Explore components."}).waitFor();
+      await diagnostics.getByRole("heading",{name:"Component library"}).waitFor();
       const field=diagnostics.getByRole("searchbox",{name:"Search components"});
       await field.focus();
       const privateFixture="do-not-record-this-input";
@@ -742,8 +819,8 @@ const runAll = async () => {
       await diagnostics.keyboard.type(privateFixture);
       await diagnostics.keyboard.press("Control+a");
       await diagnostics.keyboard.press("Backspace");
-      await links.getByRole("link",{name:"Overview",exact:true}).click();
-      await diagnostics.getByRole("heading",{name:"Your ML workstation."}).waitFor();
+      await links.getByRole("link",{name:"Workspace",exact:true}).click();
+      await diagnostics.getByRole("heading",{name:"Control room"}).waitFor();
       assert.equal(await diagnostics.getByRole("heading",{name:"Frame timing results"}).count(),0);
       await links.getByRole("link",{name:"Checks",exact:true}).click();
       await diagnostics.getByRole("heading",{name:"Frame timing results",exact:true}).waitFor({timeout:11000});
@@ -822,9 +899,14 @@ const runAll = async () => {
 
     const disconnected = await newPage({},null);
     await disconnected.goto(origin + "/#components");
-    await disconnected.getByText("No catalog received from the desktop runtime.").waitFor();
+    await disconnected.getByText("The runtime did not load the component library. Select Refresh connection to try again.",{exact:true}).waitFor();
+    await disconnected.getByRole("alert").getByText("Desktop catalog unavailable",{exact:true}).waitFor();
     await disconnected.getByRole("button",{name:"Desktop connection unavailable"}).waitFor();
     assert.equal(await disconnected.locator(".component").count(),0);
+    const emptyCatalog=await newPage({}, {emptyCatalog:true});
+    await emptyCatalog.goto(origin+"/#components");
+    await emptyCatalog.getByText("No catalog received from the desktop runtime.",{exact:true}).waitFor();
+    assert.equal(await emptyCatalog.getByText("Desktop catalog unavailable",{exact:true}).count(),0);
     assert.deepEqual(errors,[]);
     console.log("UI smoke passed: connected/disconnected/retry, 22 manifest entries, search and category composition, selected terminals, confirmation/focus/Escape, check cancellation, verification failure and structured report, scan summary, raw fallback, diagnostics/truncation, 128 KiB exact lazy streams, stable controls, benchmark output, walkthrough persistence, Windows and Flatpak semantics, 1920/1440/900/600/300 CSS px, reduced motion, no idle IPC.");
   } finally { await browser.close(); }

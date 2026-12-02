@@ -7,9 +7,11 @@ use super::{
 mod dialogs;
 mod files;
 mod receipt;
+mod temporal;
 
 use files::{local_disk, private_dir, read_locked};
-use serde::Deserialize;
+use receipt::{AdapterIdentity, BackendProof};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -19,6 +21,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
+pub use temporal::TemporalSettings;
 use tokio::sync::watch;
 
 pub(super) const ID: &str = "amd-nr-stage";
@@ -52,7 +55,7 @@ const AMD_NR: ComponentRecipe = ComponentRecipe {
     summary: "Run offline GPU image stages from a modified, standalone port of AMDNR source by 3zwr1.",
     source: "https://github.com/3zwr1/AMD-NR---OptiScaler/tree/f1fbfac5846987aae5adbf41a980aea82006a11d",
     download_bytes: 0,
-    image_kinds: Some(&["mix", "transfer", "residual"]),
+    image_kinds: Some(&["mix", "transfer", "residual", "temporal"]),
     credits: AMD_NR_RENDERER_CREDITS,
     install_label: "Install bundled image stages",
     verification: "WARP software Direct3D self-test and an independent physical-adapter self-test when selected.",
@@ -64,7 +67,25 @@ static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 struct Verified {
     payload: PathBuf,
     warp: bool,
-    hardware: bool,
+    hardware: Option<AdapterIdentity>,
+}
+
+impl Verified {
+    fn proof(&self, payload: &Path, backend: ImageBackend) -> Option<BackendProof> {
+        if self.payload != payload {
+            return None;
+        }
+        match backend {
+            ImageBackend::Warp => self.warp.then_some(BackendProof::Warp),
+            ImageBackend::Hardware => self.hardware.map(BackendProof::Hardware),
+        }
+    }
+
+    fn revoke_adapter(&mut self, payload: &Path, adapter: AdapterIdentity) {
+        if self.payload == payload && self.hardware == Some(adapter) {
+            self.hardware = None;
+        }
+    }
 }
 static VERIFIED: Mutex<Option<Verified>> = Mutex::new(None);
 
@@ -203,6 +224,7 @@ pub enum ImageKind {
     Mix,
     Transfer,
     Residual,
+    Temporal,
 }
 
 impl ImageKind {
@@ -211,11 +233,12 @@ impl ImageKind {
             Self::Mix => "mix",
             Self::Transfer => "transfer",
             Self::Residual => "residual",
+            Self::Temporal => "temporal",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ImageBackend {
     Warp,
@@ -254,6 +277,7 @@ impl ImageCurve {
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum ImageSettings {
+    Temporal(TemporalSettings),
     Mix {
         detail: f32,
         colour: f32,
@@ -271,6 +295,7 @@ pub enum ImageSettings {
 impl ImageSettings {
     fn validate(self, kind: ImageKind) -> Result<(), String> {
         match (kind, self) {
+            (ImageKind::Temporal, Self::Temporal(settings)) => settings.validate(),
             (ImageKind::Mix, Self::Mix { detail, colour })
                 if [detail, colour].iter().all(|v| (0.0..=1.0).contains(v)) =>
             {
@@ -356,7 +381,7 @@ pub(super) async fn verify_backend(
         if let Some(active) = current.as_mut().filter(|entry| entry.payload == payload) {
             match backend {
                 ImageBackend::Warp => active.warp = false,
-                ImageBackend::Hardware => active.hardware = false,
+                ImageBackend::Hardware => active.hardware = None,
             }
         }
     }
@@ -366,6 +391,9 @@ pub(super) async fn verify_backend(
     command
         .current_dir(scratch.path())
         .args(["self-test", "--backend", backend.flag()]);
+    if backend == ImageBackend::Hardware {
+        command.args(["--private-adapter-proof", "1"]);
+    }
     let report = os::run_owned(command, SELF_TEST_LIMIT, cancel.clone()).await?;
     let observed = receipt::self_test(report, backend)?;
     canceled(&cancel)?;
@@ -379,33 +407,30 @@ pub(super) async fn verify_backend(
         });
     }
     if let Some(active) = &mut *state {
-        match backend {
-            ImageBackend::Warp => active.warp = true,
-            ImageBackend::Hardware => active.hardware = true,
+        match observed.proof {
+            BackendProof::Warp => active.warp = true,
+            BackendProof::Hardware(adapter) => active.hardware = Some(adapter),
         }
     }
-    let hardware = match backend {
-        ImageBackend::Warp => "Microsoft WARP software Direct3D",
-        ImageBackend::Hardware => "physical Direct3D hardware (no software fallback)",
-    };
-    Ok(format!("{hardware} passed {} checked samples (vendor {:04x}). This is not a neural-inference test.", observed.samples, observed.vendor_id))
+    let samples = observed.samples;
+    Ok(match backend {
+        ImageBackend::Warp => format!(
+            "Microsoft WARP software Direct3D passed {samples} checked samples (vendor {:04x}). This is not a neural-inference test.",
+            observed.vendor_id
+        ),
+        ImageBackend::Hardware => format!(
+            "Physical Direct3D hardware passed {samples} checked samples without software fallback. This is not a neural-inference test."
+        ),
+    })
 }
 
-fn can_run(payload: &Path, backend: ImageBackend) -> Result<(), String> {
-    let state = VERIFIED
+fn can_run(payload: &Path, backend: ImageBackend) -> Result<BackendProof, String> {
+    VERIFIED
         .lock()
-        .map_err(|_| "Graphics verification is unavailable for this session.")?;
-    if state.as_ref().is_some_and(|v| {
-        v.payload == payload
-            && match backend {
-                ImageBackend::Warp => v.warp,
-                ImageBackend::Hardware => v.hardware,
-            }
-    }) {
-        Ok(())
-    } else {
-        Err("Verify the selected backend for this exact installed generation before processing an image.".into())
-    }
+        .map_err(|_| "Graphics verification is unavailable for this session.")?
+        .as_ref()
+        .and_then(|state| state.proof(payload, backend))
+        .ok_or_else(|| "Verify the selected backend for this exact installed generation before processing an image.".into())
 }
 
 fn graphics_root() -> Result<PathBuf, String> {
@@ -438,6 +463,105 @@ fn lease_selected_generation(
     Ok(operation)
 }
 
+struct ImageSelection<'a> {
+    generation: &'a str,
+    payload: PathBuf,
+    backend: ImageBackend,
+    before_dialogs: BackendProof,
+}
+
+struct LeasedSelection {
+    root: PathBuf,
+    proof: BackendProof,
+    _store: File,
+}
+
+impl<'a> ImageSelection<'a> {
+    fn select(generation: &'a str, backend: ImageBackend) -> Result<Self, String> {
+        let payload = selected_generation(&graphics_root()?, generation)?;
+        let before_dialogs = can_run(&payload, backend)?;
+        Ok(Self {
+            generation,
+            payload,
+            backend,
+            before_dialogs,
+        })
+    }
+
+    fn take_lease(&self) -> Result<LeasedSelection, String> {
+        // Native dialogs do not hold the component lease. Revalidate the exact
+        // generation and the backend proof after they return.
+        let root = graphics_root()?;
+        let operation = lease_selected_generation(&root, self.generation, &self.payload)?;
+        let proof = can_run(&self.payload, self.backend)?;
+        if proof != self.before_dialogs {
+            return Err(
+                "Graphics verification changed while choosing files. Verify and try again.".into(),
+            );
+        }
+        Ok(LeasedSelection {
+            root,
+            proof,
+            _store: operation,
+        })
+    }
+
+    fn revalidate_publication(&self, lease: &LeasedSelection) -> Result<(), String> {
+        if selected_generation(&lease.root, self.generation)? != self.payload {
+            return Err(
+                "Graphics selection changed during processing. Nothing was written.".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageOutcome {
+    #[serde(flatten)]
+    result: Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invalidated_graphics_backend: Option<ImageBackend>,
+}
+
+impl From<Outcome> for ImageOutcome {
+    fn from(result: Outcome) -> Self {
+        Self {
+            result,
+            invalidated_graphics_backend: None,
+        }
+    }
+}
+
+fn adapter_revocation(
+    report: &crate::Report,
+    selected: &ImageSelection<'_>,
+    requested: Option<AdapterIdentity>,
+) -> Result<Option<ImageOutcome>, String> {
+    let Some(adapter) = receipt::revoked_adapter(report, requested) else {
+        return Ok(None);
+    };
+    if let Some(state) = VERIFIED
+        .lock()
+        .map_err(|_| "Graphics verification is unavailable for this session.")?
+        .as_mut()
+    {
+        state.revoke_adapter(&selected.payload, adapter);
+    }
+    Ok(Some(ImageOutcome {
+        result: Outcome {
+            ok: false,
+            summary: "The verified Direct3D adapter is no longer available.".into(),
+            detail: "Verify Direct3D GPU again before selecting it. No files were saved and no reinstall is needed.".into(),
+            location: None,
+            cancelled: None,
+            managed_generation: Some(selected.generation.to_owned()),
+        },
+        invalidated_graphics_backend: Some(ImageBackend::Hardware),
+    }))
+}
+
 pub async fn image(
     window_owner: isize,
     generation: &str,
@@ -446,7 +570,7 @@ pub async fn image(
     backend: ImageBackend,
     cancel: watch::Receiver<bool>,
     progress: Arc<Observer>,
-) -> Result<Outcome, String> {
+) -> Result<ImageOutcome, String> {
     settings.validate(kind)?;
     if !recipe()
         .and_then(|entry| entry.image_kinds)
@@ -457,14 +581,15 @@ pub async fn image(
         );
     }
     if *cancel.borrow() {
-        return Ok(cancelled_outcome(generation));
+        return Ok(cancelled_outcome(generation).into());
     }
     if window_owner == 0 {
         return Err("The native file dialogs require the desktop window.".into());
     }
-    let root = graphics_root()?;
-    let payload = selected_generation(&root, generation)?;
-    can_run(&payload, backend)?;
+    let selected = ImageSelection::select(generation, backend)?;
+    if let ImageSettings::Temporal(settings) = settings {
+        return temporal::image(window_owner, &selected, settings, cancel, progress).await;
+    }
     let choice_cancel = cancel.clone();
     let choice_progress = progress.clone();
     let chosen = tokio::task::spawn_blocking(move || {
@@ -473,37 +598,37 @@ pub async fn image(
     .await
     .map_err(|_| "Windows file selection did not finish.")?;
     if *cancel.borrow() {
-        return Ok(cancelled_outcome(generation));
+        return Ok(cancelled_outcome(generation).into());
     }
     let Some(chosen) = chosen? else {
-        return Ok(cancelled_outcome(generation));
+        return Ok(cancelled_outcome(generation).into());
     };
     if *cancel.borrow() {
-        return Ok(cancelled_outcome(generation));
+        return Ok(cancelled_outcome(generation).into());
     }
-    // File dialogs can stay open indefinitely. Only after they close, take
-    // the same per-component lease used by install/verify/remove in every
-    // instance. Keep it through dispatch, the final no-replace move and receipt.
-    let root = graphics_root()?;
-    let _operation_lease = lease_selected_generation(&root, generation, &payload)?;
-    can_run(&payload, backend)?;
+    let lease = selected.take_lease()?;
+    let proof = lease.proof;
     let parent = chosen
         .output
         .path()
         .parent()
         .ok_or("The selected output does not have a parent directory.")?;
-    let temporary = private_dir(parent)?;
+    let temporary = files::OutputStage::new(parent)?;
     let staged = temporary.path().join("result.pfm");
     image_progress(&*progress, "Checking the installed image-stage executable");
-    let checked_exe = fixed_exe(&payload, &cancel, false).await;
+    let checked_exe = fixed_exe(&selected.payload, &cancel, false).await;
     if *cancel.borrow() {
-        return Ok(cancelled_outcome(generation));
+        return Ok(cancelled_outcome(generation).into());
     }
     let (exe, _asset_lock) = checked_exe?;
     let mut command = Command::new(exe);
     command
         .current_dir(temporary.path())
         .args([kind.operation(), "--backend", backend.flag()]);
+    let expected_adapter = proof.dispatched_adapter(settings.dispatched());
+    if let Some(adapter) = expected_adapter {
+        command.arg("--expected-adapter").arg(adapter.to_string());
+    }
     for (flag, input) in &chosen.inputs {
         command.arg(flag).arg(input.path());
     }
@@ -531,6 +656,9 @@ pub async fn image(
                 .arg("--fade")
                 .arg(fade.to_string());
         }
+        ImageSettings::Temporal(_) => {
+            return Err("Temporal images need the folder workflow.".into())
+        }
     }
     command.arg("--output").arg(&staged);
     let working = if !settings.dispatched() {
@@ -544,26 +672,28 @@ pub async fn image(
     image_progress(&*progress, working);
     let result = os::run_owned(command, IMAGE_LIMIT, cancel.clone()).await;
     if *cancel.borrow() {
-        return Ok(cancelled_outcome(generation));
+        return Ok(cancelled_outcome(generation).into());
     }
-    let result = receipt::ImageResult::parse(result?)?;
+    let result = result?;
+    if let Some(revoked) = adapter_revocation(&result, &selected, expected_adapter)? {
+        return Ok(revoked);
+    }
+    let result = receipt::ImageResult::parse(result)?;
     image_progress(&*progress, "Checking the new PFM before saving");
-    let product = result.check(kind, backend, settings)?;
+    let product = result.check(kind, proof, settings)?;
     let staged = product.shape.check_file(&staged)?;
     if *cancel.borrow() {
-        return Ok(cancelled_outcome(generation));
+        return Ok(cancelled_outcome(generation).into());
     }
     image_progress(&*progress, "Saving the selected new PFM filename");
     if *cancel.borrow() {
-        return Ok(cancelled_outcome(generation));
+        return Ok(cancelled_outcome(generation).into());
     }
-    if selected_generation(&root, generation)? != payload {
-        return Err("Graphics selection changed during processing. Nothing was written.".into());
-    }
+    selected.revalidate_publication(&lease)?;
     if *cancel.borrow() {
-        return Ok(cancelled_outcome(generation));
+        return Ok(cancelled_outcome(generation).into());
     }
-    chosen.output.publish(staged)?;
+    chosen.output.publish(&temporary, staged)?;
     let detail = if product.dispatched {
         let (width, height) = product.shape.dimensions();
         format!(
@@ -580,7 +710,8 @@ pub async fn image(
         location: Some(chosen.output.path().display().to_string()),
         cancelled: None,
         managed_generation: Some(generation.to_owned()),
-    })
+    }
+    .into())
 }
 
 fn image_progress(observer: &Observer, stage: &'static str) {
@@ -686,6 +817,58 @@ mod tests {
     }
 
     #[test]
+    fn proof_is_session_local_backend_and_generation_specific() {
+        let adapter: AdapterIdentity = "000010020000000000000007".parse().unwrap();
+        let mut state = Verified {
+            payload: PathBuf::from("generation-a"),
+            warp: true,
+            hardware: Some(adapter),
+        };
+        let selected = Path::new("generation-a");
+        assert_eq!(
+            state.proof(selected, ImageBackend::Hardware),
+            Some(BackendProof::Hardware(adapter))
+        );
+        assert_eq!(
+            state.proof(selected, ImageBackend::Warp),
+            Some(BackendProof::Warp)
+        );
+        assert!(state
+            .proof(Path::new("generation-b"), ImageBackend::Hardware)
+            .is_none());
+        state.hardware = None; // Re-verification invalidates the old value first.
+        assert!(state.proof(selected, ImageBackend::Hardware).is_none());
+        assert_eq!(
+            state.proof(selected, ImageBackend::Warp),
+            Some(BackendProof::Warp)
+        );
+    }
+
+    #[test]
+    fn adapter_loss_revokes_only_matching_hardware_proof() {
+        let adapter: AdapterIdentity = "000010020000000000000007".parse().unwrap();
+        let other: AdapterIdentity = "000010020000000000000008".parse().unwrap();
+        let mut state = Verified {
+            payload: PathBuf::from("generation-a"),
+            warp: true,
+            hardware: Some(adapter),
+        };
+        let payload = Path::new("generation-a");
+        state.revoke_adapter(Path::new("generation-b"), adapter);
+        state.revoke_adapter(payload, other);
+        assert_eq!(
+            state.proof(payload, ImageBackend::Hardware),
+            Some(BackendProof::Hardware(adapter))
+        );
+        state.revoke_adapter(payload, adapter);
+        assert!(state.proof(payload, ImageBackend::Hardware).is_none());
+        assert_eq!(
+            state.proof(payload, ImageBackend::Warp),
+            Some(BackendProof::Warp)
+        );
+    }
+
+    #[test]
     fn image_lease_allows_dialog_time_changes_but_protects_the_final_publish() {
         let temp = tempfile::tempdir().unwrap();
         let root = store::directory(temp.path(), ID, VERSION, true)
@@ -721,7 +904,8 @@ mod tests {
 
         let image = lease_selected_generation(&root, &generation, &second).unwrap();
         assert!(store::lease(&root, false).is_err());
-        let staged = temp.path().join("staged.pfm");
+        let scratch = files::OutputStage::new(temp.path()).unwrap();
+        let staged = scratch.path().join("staged.pfm");
         let output = temp.path().join("selected-output.pfm");
         let mut pfm = b"PF\n1 1\n-1.0\n".to_vec();
         pfm.extend([0; 12]);
@@ -732,7 +916,7 @@ mod tests {
             .unwrap();
         files::NewPfm::select(output.clone())
             .unwrap()
-            .publish(checked)
+            .publish(&scratch, checked)
             .unwrap();
         assert!(store::lease(&root, false).is_err());
         assert_eq!(selected_generation(&root, &generation).unwrap(), second);

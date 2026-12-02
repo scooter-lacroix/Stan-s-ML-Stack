@@ -96,6 +96,18 @@ pub(super) fn selected(
     regular(&payload, true)?;
     Ok(Some((ready.generation, payload)))
 }
+pub(super) fn selected_exact(
+    dir: &Path,
+    id: &str,
+    version: &str,
+    expected: &str,
+) -> Result<(String, PathBuf), String> {
+    let found = selected(dir, id, version)?.ok_or("No selected managed component exists.")?;
+    if found.0 != expected {
+        return Err("The reviewed component generation has changed. Refresh and retry.".into());
+    }
+    Ok(found)
+}
 pub(super) fn current(dir: &Path, id: &str, version: &str) -> Result<Option<PathBuf>, String> {
     Ok(selected(dir, id, version)?.map(|(_, p)| p))
 }
@@ -116,14 +128,7 @@ pub(super) fn lease(dir: &Path, create: bool) -> Result<fs::File, String> {
     Ok(f)
 }
 pub(super) fn remove(dir: &Path, id: &str, version: &str, expect: &str) -> Result<PathBuf, String> {
-    let Some((name, payload)) = selected(dir, id, version)? else {
-        return Err("No selected managed component exists.".into());
-    };
-    if name != expect {
-        return Err(
-            "This generation changed since review. Refresh before removing anything.".into(),
-        );
-    }
+    let (name, payload) = selected_exact(dir, id, version, expect)?;
     let suffix = name
         .strip_prefix("generation-")
         .ok_or("Unexpected generation identity.")?;
@@ -207,6 +212,46 @@ impl Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selected_exact_rejects_removed_and_replaced_generations_without_mutation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = directory(tmp.path(), "rocm", "10.2.0", true)
+            .unwrap()
+            .unwrap();
+        let first = Stage::new(&root)
+            .unwrap()
+            .publish(&root, "rocm", "10.2.0")
+            .unwrap();
+        let (first_id, first_path) = selected(&root, "rocm", "10.2.0").unwrap().unwrap();
+        assert_eq!(first_path, first);
+        assert_eq!(
+            selected_exact(&root, "rocm", "10.2.0", &first_id)
+                .unwrap()
+                .1,
+            first
+        );
+        let second = Stage::new(&root)
+            .unwrap()
+            .publish(&root, "rocm", "10.2.0")
+            .unwrap();
+        assert!(selected_exact(&root, "rocm", "10.2.0", &first_id).is_err());
+        assert!(
+            first.exists(),
+            "A stale verification must not deactivate the old payload."
+        );
+        let (second_id, second_path) = selected(&root, "rocm", "10.2.0").unwrap().unwrap();
+        assert_eq!(second, second_path);
+        assert!(remove(&root, "rocm", "10.2.0", &first_id).is_err());
+        assert_eq!(
+            selected_exact(&root, "rocm", "10.2.0", &second_id)
+                .unwrap()
+                .1,
+            second
+        );
+        remove(&root, "rocm", "10.2.0", &second_id).unwrap();
+        assert!(selected_exact(&root, "rocm", "10.2.0", &second_id).is_err());
+    }
+
     #[test]
     fn removing_selected_generation_preserves_old_sdk_in_both_install_orders() {
         for legacy_first in [true, false] {

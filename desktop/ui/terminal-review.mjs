@@ -1,0 +1,90 @@
+// Shared shortcut review for guided setup and the component index. The
+// backend resolves both command and target; the exact pair is retained from
+// review to acceptance. A terminal acknowledgement is not operation success.
+import {esc} from "./text.mjs";
+import {icon} from "./presentation.mjs";
+import {validatedPlan} from "./host-plan.mjs";
+const titles={setup:"Set up the CLI in a terminal",install:"Start the stack installer",update:"Review updates in a terminal"};
+const errorText=(err,fallback)=>typeof err==="string" && err.trim()?err:typeof err?.message==="string"&&err.message.trim()?err.message:fallback;
+export function createTerminalReview({state,view,modal,invoke,announce,render,canLaunch,scopeName,scope,focusIdentity,refocus,channel,installTarget}) {
+  function close() { if (state.handoff && !state.launching && modal.open) modal.close(); }
+  function fail(err) {
+    const node=modal.querySelector("#terminal-error");
+    node.hidden=false;
+    node.textContent=errorText(err,"The terminal could not start. No completion is confirmed.");
+  }
+  function active(ticket) { return state.handoff===ticket && modal.open && ticket.route===state.view && ticket.scope===scope(); }
+  async function open(action,components,origin) {
+    if (!Object.hasOwn(titles,action) || !canLaunch(state,action) || state.handoff || modal.open) return;
+    const request=action==="setup"?{kind:action}:action==="install"?{kind:action,target:installTarget()}:{kind:action,components};
+    const ticket={request,action,scope:scope(),origin,route:state.view,focus:focusIdentity(origin),plan:null};
+    state.handoff=ticket;
+    modal.innerHTML='<div class="terminal-review"><p class="instrument-label">Terminal handoff</p><h2 id="dialog-title">'+esc(titles[action])
+      +'</h2><p id="dialog-body">Review the destination and command before opening your terminal. Opening a window does not confirm that the work finished.</p>'
+      +'<div id="terminal-plan" role="status">Checking the selected target…</div><p id="terminal-error" class="quiet" role="alert" hidden></p>'
+      +'<div class="actions"><button type="button" class="button ghost" data-dialog="close" autofocus>Cancel</button>'
+      +'<button type="button" class="button primary" data-dialog="launch" disabled>'+icon("terminal")+'Open terminal</button></div></div>';
+    modal.showModal();
+    modal.querySelector('[data-dialog="close"]').focus({preventScroll:true});
+    try {
+      const data=validatedPlan(request,await invoke("preview_host_action",{request}),ticket.scope);
+      if (!active(ticket)) return;
+      ticket.plan=data;
+      const dest=data.target.kind==="wsl2"?"WSL 2 / "+data.target.distribution:scopeName(state);
+      modal.querySelector("#terminal-plan").innerHTML='<p class="review-destination"><strong>Target</strong> '+esc(dest)+'</p>'
+        +'<pre class="output" tabindex="0" role="region" aria-label="Command"><code>'+data.commands.map(esc).join("\n")+'</code></pre>'
+        +'<ul class="review-effects">'+[...data.effects,...data.cautions].map(note=>'<li>'+esc(note)+'</li>').join("")+'</ul>';
+      modal.querySelector('[data-dialog="launch"]').disabled=!canLaunch(state,action);
+    } catch (err) { if (active(ticket)) fail(err); }
+  }
+  async function launch() {
+    const ticket=state.handoff;
+    if (!ticket?.plan || !active(ticket) || !canLaunch(state,ticket.action)) return;
+    const launch=modal.querySelector('[data-dialog="launch"]'),cancel=modal.querySelector('[data-dialog="close"]');
+    state.launching=true;launch.disabled=cancel.disabled=true;launch.textContent="Requesting terminal…";
+    modal.querySelector("#terminal-error").hidden=true;
+    try {
+      const receipt=channel();
+      let accepted=false,early=false,earlyOutcome;
+      const settle=outcome=>{
+        if (state.terminalReceipt!==receipt) return;
+        if (!accepted) {early=true;earlyOutcome=outcome;return;}
+        state.terminalReceipt=null;
+        if (outcome?.detail) {
+          state.notice={title:"Terminal launcher reported a problem",detail:outcome.detail,error:true};
+          announce(state.notice.title+".");
+        }
+        const restore=ticket.route===state.view&&document.activeElement===view;
+        render();
+        if (restore) refocus(ticket.focus);
+      };
+      receipt.onmessage=settle;state.terminalReceipt=receipt;
+      await invoke("open_host_terminal",{request:ticket.request,confirmed:true,target:ticket.plan.target,receipt});
+      state.launching=false;accepted=true;
+      state.notice={title:"Terminal launch requested",detail:"Follow the prompts in the terminal if a window opens. Use System checks afterward to verify the result."};
+      modal.close();
+      if (!earlyOutcome?.detail) announce("Terminal launch requested.");
+      if (early) settle(earlyOutcome); else render();
+    } catch (err) {
+      state.terminalReceipt=null;state.launching=false;
+      if (!active(ticket)) {render();return;}
+      fail(err);cancel.disabled=false;
+      // The reviewed target may have changed. Require a new preview even if
+      // the failure was transient; do not retry with obsolete authorization.
+      ticket.plan=null;launch.disabled=true;
+      launch.textContent="Review again to retry";cancel.focus();
+    }
+  }
+  modal.addEventListener("cancel",event=>{if (state.handoff && state.launching) event.preventDefault();});
+  modal.addEventListener("close",()=>{
+    const ticket=state.handoff;
+    if (!ticket || modal.open) return;
+    state.handoff=null;
+    if (ticket.route!==state.view) return;
+    const node=document.activeElement;
+    if (node!==document.body && node!==view && !modal.contains(node)) return;
+    if (ticket.origin.isConnected && !ticket.origin.disabled) ticket.origin.focus({preventScroll:true});
+    else if (ticket.focus) refocus(ticket.focus); else view.focus({preventScroll:true});
+  });
+  return {open,launch,close,leaveRoute:close};
+}

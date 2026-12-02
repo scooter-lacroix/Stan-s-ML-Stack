@@ -63,8 +63,11 @@ test("receipts and removal are exact-generation bound and cannot point outside t
   assert.throws(()=>verifiedReceipt({...pointer,unapproved:"path"},rocm));
   const fields={Component:rocm.name,"Managed generation":generation,"Current location":"exact selected dir"};
   const valid={title:"Review native removal",focus:"Cancel",fields,
-    statement:"The files are kept in a recoverable folder, not deleted; machine and user PATH remain unchanged; this does not free disk space."};
+    statement:"The files are moved to a retained folder, not deleted. This app cannot restore that installation. Files outside this managed generation are not moved; machine and user PATH remain unchanged; this does not free disk space."};
   validateRemovalDialog(valid,rocm,generation,p=>p==="exact selected dir");
+  for (const [required,replaced] of [["cannot restore","can restore"],["are not moved","may be moved"]]) {
+    assert.throws(()=>validateRemovalDialog({...valid,statement:valid.statement.replace(required,replaced)},rocm,generation,()=>true));
+  }
   assert.throws(()=>validateRemovalDialog(valid,rocm,generation,p=>p==="other"));
   assert.throws(()=>validateRemovalDialog({...valid,fields:{...fields,"Managed generation":"generation-AAusDRa5vNG21EI9"}},rocm,generation,()=>true));
 });

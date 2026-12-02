@@ -4,8 +4,8 @@ function validCounter(value) {
 
 const classifications = ["safe", "guarded", "candidate", "experimental", "blocked"];
 
-function verifyReport(value) {
-  if (value?.mode !== "full" || !Array.isArray(value.items)
+function verifyReport(value,expectedMode) {
+  if (!["full","enhanced","build"].includes(expectedMode) || value?.mode !== expectedMode || !Array.isArray(value.items)
       || ![value.passed,value.failed,value.total].every(validCounter)
       || value.passed + value.failed !== value.total || value.items.length !== value.total) return null;
   let detected = 0;
@@ -39,10 +39,10 @@ function scanReport(value) {
 
 // Interpret only complete, known output. Never infer installed state from a failed,
 // truncated, prefixed, or newly formatted response. Raw logs remain available.
-export function parseCheckReport(kind, output) {
+export function parseCheckReport(kind, output, expectedMode="full") {
   if (kind !== "scan" && kind !== "verify") return null;
   try {
     const value = JSON.parse(output);
-    return kind === "verify" ? verifyReport(value) : scanReport(value);
+    return kind === "verify" ? verifyReport(value,expectedMode) : scanReport(value);
   } catch { return null; }
 }

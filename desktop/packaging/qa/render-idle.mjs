@@ -7,8 +7,8 @@ return {
   animations:document.getAnimations().map(a => ({state:a.playState,transition:a.transitionProperty,animation:a.animationName})),
   canvasCount:document.querySelectorAll("canvas").length,
   videoCount:document.querySelectorAll("video").length,
-  topbar:(() => {
-    const el=document.querySelector(".topbar");
+  chrome:(() => {
+    const el=document.querySelector(".chrome");
     if (!el) return null;
     const css=getComputedStyle(el);
     return {position:css.position,filter:css.backdropFilter||css.webkitBackdropFilter||"unsupported"};
@@ -51,5 +51,5 @@ export function summarizeIdle(sample) {
   return {elapsedMs:sample.elapsedMs,cpuPercentOfOneCore:sample.cpuPercentOfOneCore,
     rssKiB:sample.after.totalRssKiB,pssKiB:sample.after.totalPssKiB,
     processes:sample.processCpuPercentOfOneCore,domCallbacks:sample.scheduledDomCallbacks,
-    visibleAnimations:sample.contentsAfter.animations.length,topbar:sample.contentsAfter.topbar};
+    visibleAnimations:sample.contentsAfter.animations.length,chrome:sample.contentsAfter.chrome};
 }

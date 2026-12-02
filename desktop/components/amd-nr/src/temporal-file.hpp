@@ -7,5 +7,10 @@ namespace rnr {
 struct TemporalPaths {
     std::filesystem::path base,edited,geometry,history,previous_geometry,output;
 };
-Extent temporal_files(const TemporalPaths& paths,Backend backend,TemporalControls p);
+struct TemporalResult {
+    Extent extent;
+    std::optional<AdapterIdentity> adapter;
+};
+TemporalResult temporal_files(const TemporalPaths& paths,Backend backend,TemporalControls p,
+                              std::optional<AdapterIdentity> expected);
 }

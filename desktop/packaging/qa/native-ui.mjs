@@ -71,8 +71,8 @@ function assertFits(d,route) {
   assert.ok(d.scrollWidth <= d.clientWidth,route + " overflows the actual scroll container");
 }
 
-async function screenshot(name) {
-  await execution("document.querySelector('.workbench-scroll')?.scrollTo(0,0); window.scrollTo(0,0);");
+async function screenshot(name,{reset=true}={}) {
+  if (reset) await execution("document.querySelector('.workbench-scroll')?.scrollTo(0,0); window.scrollTo(0,0);");
   // Wait for a real native WebView render after scrolling, especially for sticky navigation.
   await api("POST","/session/" + id + "/execute/async",
     {script:"const done = arguments[0]; requestAnimationFrame(() => requestAnimationFrame(done));",args:[]});
@@ -91,9 +91,9 @@ async function openPackagedSession() {
   },45000);
   assert.ok(connected.sessionId,"WebKitWebDriver returned no session");
   id = connected.sessionId;
-  await until(async () => await readTitle() === "Your ML workstation.","the real packaged overview");
+  await until(async () => await readTitle() === "Control room","the real packaged overview");
   await until(async () => {
-    const probe = await execution("return {label:document.getElementById('connection-label')?.textContent, detail:document.querySelector('.summary .quiet')?.textContent};");
+    const probe = await execution("return {label:document.getElementById('connection-label')?.textContent, detail:document.getElementById('overview-runtime-description')?.textContent};");
     if (["CLI not detected","Desktop connection unavailable"].includes(probe.label)) {
       throw Error(probe.detail || "The real CLI was not detected in the packaged host profile.");
     }
@@ -199,7 +199,7 @@ async function nativeScrollScenario() {
       await closePackagedSession();
     }
   }
-  const production = await observe(() => navigate("components","Explore components."));
+  const production = await observe(() => navigate("components","Component library"));
   const reference = production.receipt?.witness.before;
   if (!reference) return {production,simple:null};
   const simple = await observe(async () => {
@@ -222,7 +222,7 @@ async function verifyOptionalCapture() {
   const {win} = await openPackagedSession();
   try {
     await resize(win,1000,700);
-    await navigate("checks","Check your workstation.");
+    await navigate("checks","System checks");
     await click('[data-frame-action="load"]');
     const visible = selector => execution("return !!document.querySelector("+JSON.stringify(selector)+");");
     await until(() => visible('[data-frame-action="start"]'),"native import of the opted-in frame diagnostics");
@@ -253,11 +253,10 @@ async function optionalCssAblations() {
     // The previous composite flat-shell control improved both tails. Split
     // its *effective* native paint operations; retain ordinary product QA.
     const variants = {
-      topbarImage:[".topbar{background-image:none!important}"],
-      topbarSheen:[".topbar{box-shadow:none!important}"],
-      heroScrim:[".hero::before,.hero::after{background-image:none!important}"],
-      heroClip:[".hero{border-radius:0!important}"],
-      catalogCorners:[".component{border-radius:0!important}"],
+      chromeGradient:[".chrome{background-image:none!important}"],
+      chromeSheen:[".chrome{box-shadow:none!important}"],
+      signalGradient:[".signal-console,.signal-map{background-image:none!important}"],
+      libraryCorners:[".library-index,.library-inspector{border-radius:0!important}"],
       otherSurfaceCorners:[".surface:not(.component){border-radius:0!important}"],
       smallCorners:[".badge,.icon-box{border-radius:0!important}"]
     };
@@ -325,7 +324,7 @@ try {
   const beforeSnapshots = await measureIdle(pid,execution);
   // Invoke a benign real CLI operation through the packaged UI. The external
   // launcher audit runs before the CLI and never changes its stdout.
-  await navigate("checks","Check your workstation.");
+  await navigate("checks","System checks");
   await click('[data-check="benchmarks"]');
   await until(async () => {
     const status = await execution("return document.querySelector('#operation .badge')?.textContent;");
@@ -348,7 +347,7 @@ try {
   const hostAudit = await readFile(process.env.RUSTY_QA_HOST_RECEIPT,"utf8");
   assert.match(hostAudit,/Exact bench --list argv, host HOME, clean injected paths, preserved ROCm env/);
   await writeFile(path.join(out,"host-benchmark-list.txt"),cliOutput);
-  await navigate("overview","Your ML workstation.");
+  await navigate("overview","Control room");
   const viewports = [];
   for (const [name,width,height] of [["min",600,480],["medium",1000,700],["wide",1600,960]]) {
     const viewport = await resize(win,width,height);
@@ -357,7 +356,7 @@ try {
     viewports.push({name,requested:{width,height},actual:viewport});
     await screenshot(name + "-overview");
 
-    await navigate("components","Explore components.");
+    await navigate("components","Component library");
     assert.equal(await execution("return document.querySelectorAll('.component').length;"),manifest.components.length);
     let d = await dimensions();
     assertFits(d,"Catalog at native " + name);
@@ -369,6 +368,20 @@ try {
     xdo("key","ctrl+a","BackSpace");
     await until(async () => await execution("return document.querySelectorAll('#catalog-list .component:not([hidden])').length;") === manifest.components.length,"native keyboard clearing of the catalog filter");
 
+    const row = "#catalog-list [data-library-open=rocm]";
+    await click(row);
+    assert.ok(await execution(`const button=document.querySelector("${row}"), inspector=document.getElementById("library-inspector");
+      const focused=document.getElementById("library-inspector-title");
+      return button?.getAttribute("aria-expanded")==="true" && focused===document.activeElement
+        && focused.textContent==="ROCm" && inspector.textContent.includes("Bundled Rusty Stack manifest")
+        && (innerWidth>=1150 ? inspector.parentElement?.classList.contains("library-inspector-dock")
+          : inspector.parentElement?.dataset.libraryRow==="rocm");`),"Real library inspector, catalog source and arranged focus");
+    assertFits(await dimensions(),"Catalog inspector at native " + name);
+    await screenshot(name + "-catalog-inspector",{reset:false});
+    xdo("key","Escape");
+    await until(() => execution(`const row=document.querySelector("${row}"); return document.activeElement===row
+      && row.getAttribute("aria-expanded")==="false";`),"native Escape restores focus to the selected component");
+    await execution("document.querySelector('.workbench-scroll')?.scrollTo(0,0); window.scrollTo(0,0);");
     if (name === "medium") {
       // A real wheel gesture tests nested scrolling independently of the
       // unchanged frame-budget workload used for matched comparisons.
@@ -379,20 +392,24 @@ try {
       await until(() => execution("const p=document.querySelector('.workbench-scroll'); return p.scrollTop>0 && window.scrollY===0;"),
         "wheel scroll confined to the workbench");
     }
-    await navigate("overview","Your ML workstation.");
+    await navigate("overview","Control room");
     if (name === "medium") {
       assert.equal(await execution("return document.querySelector('.workbench-scroll').scrollTop;"),0,
         "Native route navigation must reset its workbench scroll after wheel input");
     }
+    // The guide is not the first focusable child of the redesigned main.
+    // Position on its actual preceding workspace link and use native keys.
+    await execution("document.querySelector('nav [data-route=checks]').focus({preventScroll:true});");
+    assert.equal(await execution("return document.activeElement?.dataset.route;"),"checks");
     xdo("key","Tab");
-    await until(async () => await execution("return document.activeElement?.hash;") === "#guide","native Tab focus on the guide link");
+    await until(async () => await execution("return document.activeElement?.dataset.route;") === "guide","native Tab focus on the guide navigation link");
     xdo("key","Return");
-    await until(async () => await readTitle() === "Set up your stack.","keyboard opening of the guide");
+    await until(async () => await readTitle() === "Guided setup","keyboard opening of the guide");
     assert.equal(await execution("return document.activeElement.id;"),"view");
     d = await dimensions();
     assertFits(d,"Guide at native " + name);
     await screenshot(name + "-guide");
-    await navigate("overview","Your ML workstation.");
+    await navigate("overview","Control room");
   }
 
   parkPointer();
@@ -404,20 +421,20 @@ try {
   // earlier receipts; the pure frame trace above never reads smaps_rollup.
   const interaction = await nativeFrameSample(pid);
   const visualComparisons = {};
-  // A/B control: restore the old always-on live blur in this disposable test
+  // A/B control: restore the opt-in chrome live blur in this disposable test
   // only. Never override the packaged UI during the primary measurements.
-  await execution("const style=document.querySelector('.topbar').style; style.setProperty('background','#141115e8','important'); style.setProperty('backdrop-filter','blur(7px)','important'); style.setProperty('-webkit-backdrop-filter','blur(7px)','important');");
+  await execution("const style=document.querySelector('.chrome').style; style.setProperty('background','#141115e8','important'); style.setProperty('backdrop-filter','blur(7px)','important'); style.setProperty('-webkit-backdrop-filter','blur(7px)','important');");
   const liveBackdrop = await measureIdle(pid,execution);
-  assert.match(liveBackdrop.contentsAfter.topbar.filter,/blur\(7px\)/,
+  assert.match(liveBackdrop.contentsAfter.chrome.filter,/blur\(7px\)/,
     "The old-blur comparison must actually activate WebKit's live effect");
   const pureLiveBackdropInteraction = await nativeFrameSample(pid,{observeMemory:false});
   const liveBackdropInteraction = await nativeFrameSample(pid);
-  await execution("const style=document.querySelector('.topbar').style; style.removeProperty('background'); style.removeProperty('backdrop-filter'); style.removeProperty('-webkit-backdrop-filter');");
+  await execution("const style=document.querySelector('.chrome').style; style.removeProperty('background'); style.removeProperty('backdrop-filter'); style.removeProperty('-webkit-backdrop-filter');");
   visualComparisons.liveBackdrop = liveBackdrop;
   parkPointer();
   visualComparisons.defaultRestored = await measureIdle(pid,execution);
-  if (await execution("return [...document.querySelectorAll('.topbar,.rail')].some(el=>getComputedStyle(el).position==='sticky');")) {
-    await execution("for(const el of document.querySelectorAll('.topbar,.rail'))el.style.setProperty('position','static','important');");
+  if (await execution("return [...document.querySelectorAll('.chrome')].some(el=>getComputedStyle(el).position==='sticky');")) {
+    await execution("for(const el of document.querySelectorAll('.chrome'))el.style.setProperty('position','static','important');");
     visualComparisons.withoutSticky = await measureIdle(pid,execution);
   }
   const webkitUserAgent = await execution("return navigator.userAgent;");
@@ -498,7 +515,12 @@ try {
       console.warn("Optional native DOM-cost diagnostic could not produce evidence.");
     }
   }
-  console.log("Verified real native AppImage, 9 screenshots, responsive layout, catalog search, keyboard focus, guide navigation, native workbench scrolling and genuine bench --list through the host.");
+  const {captureOrdinaryVisuals}=await import("./native-visual-witness.mjs");
+  await captureOrdinaryVisuals({out,bundle:process.env.RUSTY_QA_APPIMAGE_BUNDLE,head:process.env.GITHUB_SHA,
+    open:openPackagedSession,close:closePackagedSession,resize,navigate,dimensions,assertFits,execution,click,screenshot,xdo,until,
+    hashBundle:async bundle=>(await execNative("sha256sum",[bundle],{timeout:60_000,encoding:"utf8"})).stdout.slice(0,64)});
+  console.log("Verified ordinary packaged screenshots for first-run guide, Preferences and draft inference controls separately from the timing gate.");
+  console.log("Verified real native AppImage, 12 screenshots, including actual library inspectors at all three sizes, responsive layout, catalog search, keyboard focus, guide navigation, native workbench scrolling and genuine bench --list through the host.");
 } finally {
   if (id) await api("DELETE","/session/" + id,undefined,5000).catch(error => console.error(error.message));
   driver.kill("SIGTERM");

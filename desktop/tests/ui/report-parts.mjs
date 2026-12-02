@@ -103,8 +103,8 @@ export async function verifyReportParts(page,raw,audit) {
     await read.click();
     await waitForMetadata("Computing SHA-256…");
     const routes=page.getByRole("navigation");
-    await routes.getByRole("link",{name:"Overview",exact:true}).click();
-    await page.getByRole("heading",{name:"Your ML workstation.",exact:true}).waitFor();
+    await routes.getByRole("link",{name:"Workspace",exact:true}).click();
+    await page.getByRole("heading",{name:"Control room",exact:true}).waitFor();
     await routes.getByRole("link",{name:"Checks",exact:true}).click();
     await page.getByRole("heading",{name:"Frame timing results",exact:true}).waitFor();
     assert.equal(await metadata.count(),0);

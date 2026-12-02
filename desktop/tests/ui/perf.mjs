@@ -54,8 +54,8 @@ export async function sampleIdle(browser,page,sampleMs) {
 }
 
 export async function frameSample(page) {
-  await page.getByRole("navigation").getByRole("link",{name:"Overview"}).click();
-  await page.getByRole("heading",{name:"Your ML workstation."}).waitFor();
+  await page.getByRole("navigation").getByRole("link",{name:"Workspace"}).click();
+  await page.getByRole("heading",{name:"Control room"}).waitFor();
   const metricsPromise = page.evaluate(async () => {
     const elapsed = [];
     const longTasks = [];
@@ -89,6 +89,6 @@ export async function frameSample(page) {
   await target.click();
   await page.getByRole("searchbox").fill("rocm");
   await page.getByRole("searchbox").fill("");
-  await page.getByRole("navigation").getByRole("link",{name:"Overview"}).click();
+  await page.getByRole("navigation").getByRole("link",{name:"Workspace"}).click();
   return metricsPromise;
 }

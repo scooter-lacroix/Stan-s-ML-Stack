@@ -11,7 +11,7 @@ function observeDomCost(mode,catalogSize) {
   const support=Object.create(null);
   let active=null, captured=0, completed=0, invalid=false, overflow=false;
   const eventTypes=["click","hashchange","input"];
-  const titles={components:"Explore components.",overview:"Your ML workstation."};
+  const titles={components:"Component library",overview:"Control room"};
   // Distinct observed spans; captured callbacks and wrappers add overhead.
   function add(key,start) {
     const elapsed=now()-start;

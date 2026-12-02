@@ -106,7 +106,9 @@ export function validateRemovalDialog(dialog,recipe,generation,sameLocation) {
   assert.equal(dialog.fields.Component,recipe.name);
   assert.equal(dialog.fields["Managed generation"],generation);
   assert.ok(sameLocation(dialog.fields["Current location"]), "The UI must confirm the exact selected generation path.");
-  assert.match(dialog.statement,/kept in a recoverable folder, not deleted/);
+  assert.match(dialog.statement,/moved to a retained folder, not deleted/);
+  assert.match(dialog.statement,/This app cannot restore that installation/);
+  assert.match(dialog.statement,/Files outside this managed generation are not moved/);
   assert.match(dialog.statement,/machine and user PATH/);
   assert.match(dialog.statement,/does not free disk space/);
 }

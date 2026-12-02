@@ -1,4 +1,7 @@
-export const routes = ["overview", "components", "checks", "guide"];
+import {esc} from "./text.mjs";
+import {chapter,controlRoom} from "./workbench.mjs";
+export {esc};
+export const routes = ["overview", "components", "checks", "guide", "preferences"];
 
 const paths = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.3"/><rect x="14" y="3" width="7" height="7" rx="1.3"/><rect x="3" y="14" width="7" height="7" rx="1.3"/><rect x="14" y="14" width="7" height="7" rx="1.3"/>',
@@ -19,11 +22,8 @@ const paths = {
 };
 
 export const icon = (id) => '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">' + (paths[id] ?? paths.info) + '</svg>';
-const chars = {"&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"};
-export const esc = (text) => String(text ?? "").replace(/[&<>"']/g, ch => chars[ch]);
 const button = (label, action, key, type = "secondary", symbol = "", disabled = false) => '<button type="button" class="button ' + type + '" data-' + action + '="' + key + '"' + (disabled ? ' disabled' : '') + '>' + (symbol ? icon(symbol) : '') + label + '</button>';
 const go = (label, path, type = "secondary", symbol = "") => '<a class="button ' + type + '" href="#' + path + '">' + (symbol ? icon(symbol) : '') + label + '</a>';
-const box = (symbol, tone = "") => '<span class="icon-box ' + tone + '">' + icon(symbol) + '</span>';
 const badge = (text, tone = "") => '<span class="badge ' + tone + '">' + esc(text) + '</span>';
 
 const categories = [
@@ -37,13 +37,7 @@ export const checkList = {
   verify: { title: "Verify installed tools", short: "Installation verification", icon: "shield", tone: "gold", description: "Check the Rusty Stack core components and see which ones are detected in the target environment." },
   benchmarks: { title: "List benchmarks", short: "Benchmark list", icon: "pulse", tone: "red", description: "See the benchmark names supported by your local CLI without running a GPU workload." }
 };
-export const terminalActions = {
-  setup: { title: "Set up the CLI in a terminal", command: "cargo install rusty-stack --locked" },
-  install: { title: "Start the stack installer", command: "rusty-stack install --global" },
-  update: { title: "Review updates in a terminal", command: "rusty-stack update" }
-};
 
-const heading = (area, title, description) => '<header class="page-head"><p class="eyebrow">' + area + '</p><h1 id="page-title">' + title + '</h1><p>' + description + '</p></header>';
 export function banner(title, details, extras = "", error = false) {
   return '<div class="banner' + (error ? ' error' : '') + '"' + (error ? ' role="alert"' : '') + '>' + icon("info") + '<div><strong>' + esc(title) + '</strong><p>' + esc(details) + '</p>' + (extras ? '<div class="actions">' + extras + '</div>' : '') + '</div></div>';
 }
@@ -74,7 +68,7 @@ function terminalAvailable(state, action) {
 }
 
 export function canLaunch(state, action) {
-  return terminalAvailable(state,action) && !state.job && !state.launching && !state.terminalReceipt;
+  return terminalAvailable(state,action) && !state.hostBusy && !state.job && !state.launching && !state.terminalReceipt;
 }
 
 function terminalWait(state) {
@@ -88,31 +82,13 @@ export const refreshDisabled = state => state.probing || state.startup === "load
 const refresh = state => button(refreshLabel(state),"action","refresh","ghost","refresh",refreshDisabled(state));
 const launch = (state, action, label, kind = "primary", blocked = false) => button(label, "terminal", action, kind, "terminal", blocked || !canLaunch(state, action));
 
-function shortcut(route, symbol, tone, label, copy, copyId = "") {
-  return '<a class="surface shortcut" href="#' + route + '">' + box(symbol,tone) + '<span><strong>' + label + '</strong><span class="small-copy"' + (copyId ? ' id="' + esc(copyId) + '"' : '') + '>' + copy + '</span></span><span class="arrow">' + icon("arrow") + '</span></a>';
-}
-export const overviewCatalogLabel = state => state.catalog.length ? state.catalog.length + " entries in the bundled catalog" : "Software and tooling";
-export const runtimeBadgeClass = state => "badge " + (state.runtime.available === true ? "ok" : state.runtime.available === false ? "gold" : "neutral");
-
-export function overview(state) {
-  const guideText = state.guide.finished ? "Reopen the guide" : state.guide.skipped || state.guide.step > 0 ? "Resume guided setup" : "Open guided setup";
-  return '<section class="hero" aria-labelledby="page-title"><img class="hero-art" src="./atelier.svg" width="602" height="420" alt="">'
-    + '<div class="hero-content"><p class="eyebrow">RUSTY STACK / WORKSPACE</p><h1 id="page-title">Your ML workstation.</h1>'
-    + '<p>Set up your local stack, explore components, and check what’s running where you work.</p><div class="actions">'
-    + go(guideText,"guide","primary","compass") + go("Browse components","components","secondary") + '</div></div><span class="hero-mark" aria-hidden="true">FIG. 01 / COMPUTE MODULE</span></section>'
-    + '<div class="dashboard"><section class="surface summary"><div class="summary-head">' + box("terminal","red") + '<span id="overview-runtime-state" class="' + runtimeBadgeClass(state) + '">' + esc(runtimeTitle(state)) + '</span>'
-    + '</div><div><h2>Runtime connection</h2><p id="overview-runtime-description" class="quiet">' + esc(state.runtime.detail) + '</p></div>'
-    + '<div class="actions">' + refresh(state) + go("View checks","checks","ghost") + '</div></section>'
-    + '<section class="surface summary"><div class="summary-head">' + box("compass","gold") + badge(state.guide.finished ? "Guide complete" : "Step " + (state.guide.step+1) + " of " + guideSteps.length, "gold")
-    + '</div><div><h2>' + (state.guide.finished ? "Verify what’s installed" : guideSteps[state.guide.step]) + '</h2><p class="quiet">'
-    + (state.guide.finished ? "Finishing the guide does not install the stack. Use the installation check to see what the CLI detects."
-      : state.guide.skipped || state.guide.step>0 ? "The guide will reopen at this step. You can still browse the catalog or run checks."
-      : "Start with the terminal for your machine. The guide explains the prerequisites before you install anything.")
-    + '</p></div><p class="summary-note"><span class="eyebrow">' + (state.guide.finished ? "FOLLOW-UP" : "GUIDED SETUP") + '</span> '
-    + (state.guide.finished ? "Verification does not install components." : "You can skip or return at any time.") + '</p></section></div>'
-    + '<div class="section-title"><h2>At your fingertips</h2><span class="small-copy">Start with a read-only check or plan your next update.</span></div>'
-    + '<div class="shortcuts">' + shortcut("components","layers","","Component library",overviewCatalogLabel(state),"overview-catalog-count")
-    + shortcut("checks","pulse","red","Workstation checks","Inspect updates, verification, and available benchmarks") + '</div>';
+export const overviewCatalogLabel = state => state.catalog.length ? state.catalog.length+" catalog entries" : "Awaiting catalog";
+export const runtimeBadgeClass = state => "status-tone "+(state.runtime.available===true?"ok":state.runtime.available===false?"gold":"neutral");
+export function overview(state, targetMarkup="") {
+  const guideLabel=state.guide.finished?"Reopen the guide":state.guide.skipped||state.guide.step?"Resume guided setup":"Open guided setup";
+  return controlRoom({target:scopeName(state),runtime:runtimeTitle(state),detail:state.runtime.detail,tone:runtimeBadgeClass(state),
+    source:"Bundled manifest",count:overviewCatalogLabel(state),guideLabel,guideStep:state.guide.step+1,guideTotal:guideSteps.length,
+    guideTitle:guideSteps[state.guide.step],guideFinished:state.guide.finished,showWelcome:!state.guide.finished&&!state.guide.skipped&&!state.guide.step,activeMarkup:go("Browse components","components","primary","arrow"),secondMarkup:refresh(state),targetMarkup});
 }
 
 function categoryInfo(value) {
@@ -136,52 +112,27 @@ export function indexCatalog(catalog) {
   let entries = catalogIndexes.get(catalog);
   if (!entries) {
     entries = catalog.map(item => {
-      const [,label,symbol,style] = categoryInfo(item.category);
+      const [,label] = categoryInfo(item.category);
       const title = titleFor(item);
       const search = (item.id + " " + title + " " + label).toLowerCase();
-      return {item,title,label,symbol,style,search};
+      return {...item,title,label,status:item.validationTier,search};
     });
     catalogIndexes.set(catalog,entries);
   }
   return entries;
 }
 
-export function catalogCards(entries, selected) {
-  return entries.map(({item,title,label,symbol,style}) => {
-    const facts = [
-      item.dependencies.length ? "Requires " + item.dependencies.join(", ") : "",
-      item.exclusiveGroup ? "Alternative in " + item.exclusiveGroup : "",
-      item.minRocmVersion ? "Catalog requires ROCm " + item.minRocmVersion + " or later" : ""
-    ].filter(Boolean);
-    return '<article class="surface component"><div class="component-head">' + box(symbol,style)
-      + '<div class="component-name"><h2>' + esc(title) + '</h2><span class="small-copy mono">' + esc(item.id) + '</span></div>'
-      + '<label class="checkbox-hit"><input type="checkbox" aria-label="Select ' + esc(title) + ' for review" data-component="' + esc(item.id) + '"' + (selected.has(item.id) ? ' checked' : '') + '></label></div>'
-      + (facts.length ? '<p class="facts">' + esc(facts.join(" · ")) + '</p>' : '')
-      + '<div class="tags">' + badge(label,"neutral") + badge(item.version || "Unspecified","neutral") + badge(item.validationTier || "Unspecified",item.validationTier === "Validated" ? "ok" : "gold")
-      + '</div></article>';
-  }).join("");
-}
-function catalogBar(state) {
+export function catalogBar(state) {
   const count = state.selected.size;
-  return '<span class="quiet" role="status"><span id="selection-count">' + count + ' selected' + (count ? ' across all filters' : '') + '</span><strong id="selection-conflict"></strong></span>'
+  return '<span class="quiet" role="status"><span id="selection-count">' + count + ' selected' + (count ? ' across all filters' : '') + '</span><strong id="selection-conflict"></strong><span id="library-hidden-selected" hidden></span></span>'
     + '<div class="actions">' + button("Clear selection","action","clear","ghost","",!count) + launch(state,"update","Review updates","primary",!count) + '</div>';
 }
 export function catalogNotice(state) {
-  return state.startup !== "ready" ? banner("Waiting for the desktop catalog", state.runtime.detail, refresh(state))
+  return state.startup === "error" ? banner("Desktop catalog unavailable",state.runtime.detail,refresh(state),true)
+    : state.startup !== "ready" ? banner("Waiting for the desktop catalog", state.runtime.detail, refresh(state))
     : !terminalAvailable(state,"update") ? banner("You can browse without the CLI", "Connect a Rusty Stack CLI and a terminal to review selected updates.", go("Open guided setup","guide","ghost"))
     : terminalWait(state) ? banner("Terminal action paused",terminalWait(state)) : "";
 }
-
-export function components(state,cards) {
-  return heading("COMPONENT LIBRARY", "Explore components.", "Browse the bundled manifest. Catalog versions and validation tiers are not claims about what is installed on this machine.")
-    + '<div class="tool-strip"><div class="search"><label for="catalog-search">Search components</label><div class="searchbox">' + icon("search") + '<input id="catalog-search" aria-controls="catalog-list" type="search" maxlength="100" placeholder="For example, PyTorch" value="' + esc(state.query) + '"></div></div>'
-    + '<div class="filter"><label for="catalog-category">Category</label><select id="catalog-category" aria-controls="catalog-list"><option value="">All categories</option>'
-    + categories.map(([key,label]) => '<option value="' + key + '"' + (state.category === key ? ' selected' : '') + '>' + label + '</option>').join("")
-    + '</select></div></div><div class="catalog-bar" id="catalog-bar">' + catalogBar(state)
-    + '</div><div class="catalog-grid" id="catalog-list">' + cards + '<p class="surface empty" id="catalog-empty" hidden></p></div>'
-    + '<div class="spaced-banner" id="catalog-status" hidden></div>';
-}
-
 
 function reportSummary(report) {
   if (!report) return "";
@@ -237,7 +188,7 @@ export function operation(state) {
     + '</section>';
 }
 export function canRunChecks(state) {
-  return !state.job && !state.launching && !state.probing && state.runtime.available === true;
+  return !state.hostBusy && !state.job && !state.handoff && !state.launching && !state.terminalReceipt && !state.probing && state.runtime.available === true;
 }
 
 export function checkStatus(state) {
@@ -256,13 +207,13 @@ export function frameDiagnosticsPanel() {
 }
 
 export function checks(state) {
-  return heading("RUNTIME & ACTIVITY","Check your workstation.","These checks inspect the CLI’s target environment without installing or updating components.")
-    + '<div id="check-runtime"></div><div class="check-grid">' + Object.entries(checkList).map(([key,item]) => '<section class="surface check">' + box(item.icon,item.tone)
-      + '<h2>' + item.title + '</h2><p class="quiet">' + item.description + '</p>' + button("Run " + item.short.toLowerCase(),"check",key,"secondary","arrow",!canRunChecks(state)) + '</section>').join("") + '</div>'
-    + '<div id="operation"></div>'+frameDiagnosticsPanel();
+  return chapter("03","Operations","System checks","Check an installation, choose a workload, or review a change for this target.")
+    +'<div id="check-runtime"></div><div class="quick-strip"><h2>Quick checks</h2><div class="actions">'
+    +Object.entries(checkList).map(([key,item])=> button("Run "+item.short.toLowerCase(),"check",key,"ghost",item.icon,!canRunChecks(state))).join("")
+    +'</div></div><div id="operation"></div><div id="host-operations-slot"></div>'+frameDiagnosticsPanel();
 }
 
-const guideSteps = ["Choose where your tools run","Connect the Rusty Stack CLI","Check before you change","Install the stack"];
+export const guideSteps = ["Choose where your tools run","Connect the Rusty Stack CLI","Check before you change","Install the stack"];
 export const finalStep = guideSteps.length - 1;
 
 function platformInstructions(state) {
@@ -310,17 +261,17 @@ function guideBody(state, step) {
       + '<li>If detection fails, confirm the CLI works in the target terminal, then refresh the result. On Windows, check the default WSL distribution; on Flatpak, use the Linux host.</li></ul>'
       + '<div class="actions">' + go("Go to checks","checks","ghost","pulse") + '</div>';
     default: return '<p class="quiet">When you are ready, open Rusty Stack’s interactive installer. Its prompts explain what will be installed and can request administrator approval for host tools.</p>'
-      + '<ul><li>The app opens <code>rusty-stack install --global</code> in a terminal. “Global” means the Rusty Stack managed default environment in your account, not that the desktop app runs as administrator.</li>'
+      + '<ul><li>Choose a per-user environment. “Managed default” is a Python environment under your account, not a system-wide Python installation. Use <strong>Choose install environment</strong> to name a separate one. The command review shows which destination will be used.</li>'
       + '<li>Use the terminal to review choices before proceeding. If it fails or you close it, reopen it to see whether setup still needs to run. Run verification afterward to check the result.</li>'
       + '<li>To update later, browse components, select what you want to review, and confirm the final choices in the terminal.</li></ul>'
-      + '<div class="actions">' + launch(state,"install","Open stack installer") + go("Browse components","components","ghost","layers") + '</div>'
+      + '<div class="actions">' + launch(state,"install","Open stack installer") + go("Choose install environment","checks","secondary","arrow") + '</div>'
       + guideNote(state,"install");
   }
 }
 export function guide(state) {
   const step = state.guide.step;
-  return heading("START HERE","Set up your stack.","Start from scratch, or jump to the step you need. Your place in the guide stays on this device.")
-    + '<div class="guide-layout"><ol class="surface guide-steps" aria-label="Guide steps">'
+  return chapter("04","Field guide","Guided setup","Start from scratch, or jump to the step you need. Your place in the guide stays on this device.")
+    + '<div class="guide-intro-actions"><span>Walkthrough · four steps</span>'+button('Pause guide','action','skip','ghost')+'</div><div class="guide-layout"><ol class="surface guide-steps" aria-label="Guide steps">'
     + guideSteps.map((label,index) => '<li><button class="step-link" type="button" data-step="' + index + '"' + (index === step ? ' aria-current="step"' : '') + '><span class="step-no">0' + (index + 1) + '</span><span>' + label + '</span></button></li>').join("")
     + '</ol><section class="surface guide-card" aria-labelledby="guide-step-title">'
     + '<p class="step-label">STEP 0' + (step + 1) + ' / 0' + guideSteps.length + '</p><h2 id="guide-step-title" tabindex="-1">' + guideSteps[step] + '</h2>'

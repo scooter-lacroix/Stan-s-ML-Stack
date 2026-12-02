@@ -4,14 +4,24 @@ mod catalog;
 mod host;
 #[cfg(unix)]
 mod host_env;
+mod install_options;
 mod process;
 mod terminal;
+mod workstation_plan;
 #[cfg(any(windows, test))]
 mod wsl;
 pub use catalog::{catalog, checked_selection, Component};
-pub use host::{check, open_terminal, probe, Action, Capabilities, Check, Host, Probe, Runtime};
+pub use host::{
+    check, check_host, open_host_terminal, preview_host_action, probe, Capabilities, Check, Host,
+    Probe, Runtime,
+};
+pub use install_options::InstallOptions;
 pub use process::{Report, RunError};
 pub use terminal::{Terminal, TerminalReceipt};
+pub use workstation_plan::{
+    Benchmark, Disposition, HostActionPlan, HostActionRequest, HostActionTarget, HostCheckRequest,
+    InstallTarget, VerifyMode,
+};
 
 #[cfg(any(windows, test))]
 pub mod window_bounds;

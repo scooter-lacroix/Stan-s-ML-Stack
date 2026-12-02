@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -24,6 +26,19 @@ struct TemporalBand;
 struct TemporalControls;
 
 enum class Backend { cpu, warp, hardware };
+
+struct AdapterIdentity {
+    std::uint32_t vendor, high, low;
+    constexpr bool valid() const noexcept { return vendor>0 && vendor<=0xffff && (high!=0 || low!=0); }
+    bool operator==(const AdapterIdentity&) const = default;
+};
+// Reserved exit status for losing the explicitly expected adapter before
+// any shader dispatch. Ordinary input, shader and output failures never use it.
+inline constexpr int stale_adapter_exit = 3;
+struct StaleAdapter : std::runtime_error {
+    StaleAdapter() : std::runtime_error("The verified Direct3D adapter is unavailable or changed. Verify it again.") {}
+};
+
 enum class Operation : std::uint32_t { mix, srgb_decode, srgb_encode, gamma_decode, gamma_encode };
 
 struct Parameters {
@@ -50,11 +65,12 @@ public:
                           std::span<const Pixel> geometry,std::span<Pixel> combined,
                           TemporalBand work,TemporalControls controls) = 0;
     virtual std::uint32_t vendor_id() const noexcept = 0;
+    virtual std::optional<AdapterIdentity> adapter_identity() const noexcept { return std::nullopt; }
 };
 
-std::unique_ptr<Stage> make_stage(Backend backend);
+std::unique_ptr<Stage> make_stage(Backend backend,std::optional<AdapterIdentity> expected=std::nullopt);
 #ifdef _WIN32
-std::unique_ptr<Stage> make_direct3d_stage(Backend backend);
+std::unique_ptr<Stage> make_direct3d_stage(Backend backend,std::optional<AdapterIdentity> expected);
 #endif
 std::string_view backend_name(Backend backend);
 std::size_t self_test(Stage& stage);

@@ -3,17 +3,26 @@
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 import struct
 import subprocess
 import tempfile
 
 
-def invoke(exe, *args, status=0):
-    result = subprocess.run([exe, *map(str, args)], capture_output=True, text=True,
-                            check=False, timeout=60)
-    assert result.returncode == status, (result.returncode, result.stdout, result.stderr)
-    return json.loads(result.stdout if status == 0 else result.stderr)
+def invoke(exe, *args, status=0, private=False):
+    try:
+        result = subprocess.run([exe, *map(str, args)], capture_output=True, text=True,
+                                check=False, timeout=60)
+        if private and result.returncode != status:
+            raise AssertionError("Private adapter helper status did not match the fixture.")
+        assert result.returncode == status, (result.returncode, result.stdout, result.stderr)
+        return json.loads(result.stdout if status == 0 else result.stderr)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        if private:
+            # TimeoutExpired includes argv, so do not print or chain it.
+            raise AssertionError("Private adapter helper returned no valid fixture evidence.") from None
+        raise
 
 
 def image(path, dimensions, pixels, *, endian="<", scale=1):
@@ -109,6 +118,18 @@ def run(exe, backend):
     samples = invoke(exe, "self-test", "--backend", backend)
     assert samples["verifiedSamples"] >= 282 and samples["available"] and samples["backend"] == backend
     assert samples["vendorId"] == probe["vendorId"]
+    assert set(samples) == {"schemaVersion", "operation", "backend", "available", "vendorId", "verifiedSamples"}
+    if backend == "warp":
+        assert samples["vendorId"] == 5140 and samples["verifiedSamples"] == 282
+    private = None
+    if backend == "hardware":
+        proven = invoke(exe, "self-test", "--backend", backend, "--private-adapter-proof", "1", private=True)
+        private = proven.pop("adapterIdentity")
+        assert (re.fullmatch("[0-9a-f]{24}", private) and int(private[:8], 16) == proven["vendorId"]
+                and int(private[8:], 16) != 0 and proven["verifiedSamples"] == 282)
+    else:
+        invalid = invoke(exe, "self-test", "--backend", backend, "--private-adapter-proof", "1", status=2)
+        assert invalid["status"] == "invalid-arguments" and "adapterIdentity" not in invalid
     with tempfile.TemporaryDirectory(prefix="rnr-stage-qa-") as temp:
         folder = Path(temp)
         before, denoised, composed = (folder / name for name in ("báseline.pfm", "denoised.pfm", "out.pfm"))
@@ -127,6 +148,38 @@ def run(exe, backend):
             close(expected_mix(baseline[i], predictions[i], 0.4, 0.25), result[i])
         close(predictions[3], result[3])
         output_bytes = composed.read_bytes()
+        assert "adapterIdentity" not in receipt
+        identity = "00001002fedcba9800000001"  # Synthetic, not a real machine's LUID.
+        denied = folder / "adapter-denied.pfm"
+        hardware_mix = lambda out, detail=0.4, colour=0.25: (
+            "mix", "--backend", "hardware", "--base", before, "--denoised", denoised,
+            "--output", out, "--detail", detail, "--colour", colour)
+        for malformed in (identity.upper(), identity[:-1], "00001002" + "0"*16):
+            failure = invoke(exe, *hardware_mix(denied), "--expected-adapter", malformed, status=2)
+            assert failure["detail"] == "The expected hardware adapter identity is invalid." and not denied.exists()
+        assert invoke(exe, *hardware_mix(denied, 1, 1), "--expected-adapter", identity,
+                      status=2)["detail"] == "An expected adapter is allowed only for hardware dispatch."
+        assert not denied.exists()
+        copy = folder / "adapter-free-copy.pfm"
+        copied = invoke(exe, *hardware_mix(copy, 1, 1))
+        assert not copied["dispatched"] and "adapterIdentity" not in copied
+        if private is not None:
+            bound = folder / "bound-hardware.pfm"
+            completion = invoke(exe, *hardware_mix(bound), "--expected-adapter", private, private=True)
+            assert completion.pop("adapterIdentity") == private and completion["dispatched"] is True
+            bound_dims, bound_pixels = read_image(bound)
+            assert bound_dims == (2, 2)
+            for i in range(3):
+                close(expected_mix(baseline[i], predictions[i], 0.4, 0.25), bound_pixels[i])
+            close(predictions[3], bound_pixels[3])
+            wrong_vendor = 0x10DE if int(private[:8], 16) != 0x10DE else 0x1002
+            wrong_adapter = f"{wrong_vendor:08x}" + private[8:]
+            failure = invoke(exe, *hardware_mix(denied), "--expected-adapter", wrong_adapter,
+                             status=3, private=True)
+            assert failure["status"] == "stale-adapter" and "adapterIdentity" not in failure and not denied.exists()
+        else:
+            result = invoke(exe, *mix(denied), "--expected-adapter", identity, status=2)
+            assert result["status"] == "invalid-arguments" and not denied.exists()
         invoke(exe, *mix(composed), status=1)
         assert composed.read_bytes() == output_bytes
         inactive = folder / "unchanged.pfm"

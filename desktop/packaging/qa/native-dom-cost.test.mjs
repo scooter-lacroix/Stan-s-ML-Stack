@@ -18,7 +18,7 @@ function fixture({blockedHook=false,stopTail=false}={}) {
     contains(node) {return node===notice||node===view;}
   }
   const view=new Element("view"),notice=new Element("catalog-status"),other=new Element("unrelated");
-  const heading={textContent:"Your ML workstation."},field={value:""};
+  const heading={textContent:"Control room"},field={value:""};
   document.getElementById=id=>({view,"catalog-search":field,"page-title":heading})[id];
   document.querySelector=()=>null;
   document.querySelectorAll=()=>Array(count);
@@ -45,7 +45,7 @@ function fixture({blockedHook=false,stopTail=false}={}) {
     const event={type,target,isTrusted:trusted};
     for (const {fn,capture} of bound.get(type)??[]) if (capture) fn(event);
     if (type==="hashchange") {
-      heading.textContent=location.hash==="#components"?"Explore components.":"Your ML workstation.";
+      heading.textContent=location.hash==="#components"?"Component library":"Control room";
       view.innerHTML="<span>local approved synthetic payload</span>";
       notice.insertAdjacentHTML("beforeend","synthetic fixture");
       other.innerHTML="unrelated secret"; // Must not contribute an operation.

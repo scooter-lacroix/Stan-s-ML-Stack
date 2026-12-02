@@ -1,4 +1,6 @@
 # Rusty Stack Desktop
+
+See [Signal Desk: actions, preferences and verification](docs/signal-desk.md) for the current desktop interface and exact qualification boundaries.
 A local Tauri 2 workbench for discovering the stack, checking an installation, and managing real native Windows components or the existing Linux CLI. The app is a new entry point; neither the CLI nor the package release workflow is replaced.
 
 ## Test a desktop build

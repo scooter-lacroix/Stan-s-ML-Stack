@@ -62,10 +62,12 @@ def suite(exe, backend):
         def run(label, *, history=older, guides=geom, prev=prior, depth="normal", reset="no", alpha=.5,
                 cap=0, jitter=(0, 0), status=0, expected_dims=dims):
             output = root / label
+            previous = ([] if prev is None else ["--previous-geometry", prev])
+            previous += ([] if history is None else ["--history", history])
             receipt = call(exe, "temporal", "--backend", backend, "--base", raw, "--edited", edit,
-                           "--geometry", guides, "--previous-geometry", prev, "--history", history,
-                           "--output-dir", output, "--depth", depth, "--reset", reset, "--alpha", alpha,
-                           "--cap", cap, "--jitter-x", jitter[0], "--jitter-y", jitter[1], status=status)
+                           "--geometry", guides, "--output-dir", output, "--depth", depth,
+                           "--reset", reset, "--alpha", alpha, "--cap", cap,
+                           "--jitter-x", jitter[0], "--jitter-y", jitter[1], *previous, status=status)
             assert not list(root.glob(".rusty-nr-temporal-*.tmp")), "hidden partial output left behind"
             if status:
                 return receipt
@@ -78,8 +80,11 @@ def suite(exe, backend):
         write(edit, dims, [e] * n)
         write(geom, dims, [dep] * n)
         write(prior, dims, [dep] * n)
-        # First frame has no prior history and doesn't require placeholder paths to exist.
-        out, correction = run("séquence-zéro", reset="yes", history=root/"absent", prev=root/"absent")
+        # GUI ABI: reset has no previous-frame fields. Carry cannot omit either.
+        out, correction = run("séquence-zéro", reset="yes", history=None, prev=None)
+        run("missing-prior-geo", prev=None, status=2)
+        run("missing-prior-history", history=None, status=2)
+        assert not (root/"missing-prior-geo").exists() and not (root/"missing-prior-history").exists()
         for rgb in out:
             near(rgb, e)
         for rgb in correction:

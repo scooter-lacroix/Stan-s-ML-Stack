@@ -18,7 +18,8 @@ function Import-QualificationDefinitions([string] $File,[string[]] $Names) {
     }
 }
 $functions=Import-QualificationDefinitions 'windows-amdnr-qualification.ps1' @(
-    'Get-QualificationFailureCode','Get-QualificationExpectedMixText')
+    'Get-QualificationFailureCode','Get-QualificationExactTextPattern','Assert-QualificationSelection',
+    'Read-QualificationReceipt','Assert-QualificationPlain','Get-QualificationHash')
 . ([scriptblock]::Create($functions -join [Environment]::NewLine))
 $functions=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Wait-QualificationState','Resolve-QualificationFilenameRole','Get-QualificationFilenameLeaf')
 . ([scriptblock]::Create($functions -join [Environment]::NewLine))
@@ -38,11 +39,12 @@ Assert-QualificationCase (Get-QualificationFailureCode ([Exception]::new($needle
 # The real renderer creates ONE accessible line with the exact component
 # prefix, a Unicode multiplication sign, and the actual chosen Win32 backend.
 $real='AMDNR image stages: Processed 2 '+[char]0x00D7+' 2 pixels using the warp Direct3D image stage.'
-$matcher=Get-QualificationExpectedMixText 'AMDNR image stages'
+$contract=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows-amdnr-qualification-contract.json')) | ConvertFrom-Json
+$matcher=Get-QualificationExactTextPattern ('AMDNR image stages: '+$contract.report.mixSummary)
 Assert-QualificationCase ($real -cmatch '^Processed 2 . 2 pixels using the warp Direct3D image stage\.$') $false
 Assert-QualificationCase ($real -cmatch $matcher) $true
 foreach ($falseReceipt in @($real.Replace('warp','hardware'),$real.Replace('2 pixels','8 pixels'),
-    $real.Replace([char]0x00D7,[char]0x0078),$real.Replace('AMDNR image stages','Other recipe'))) {
+    $real.Replace([char]0x00D7,[char]0x0078),$real.Replace('AMDNR image stages','Other recipe'),($real+[char]10))) {
     Assert-QualificationCase ($falseReceipt -cmatch $matcher) $false
 }
 
@@ -70,14 +72,40 @@ Assert-QualificationCase (Resolve-QualificationFilenameRole @($address,$labelled
 Assert-QualificationCase (Resolve-QualificationFilenameRole @($search,$classic)).status 'classic-filename-edit'
 Assert-QualificationCase (Resolve-QualificationFilenameRole @($classic,$labelled)).status 'ambiguous'
 Assert-QualificationCase (Resolve-QualificationFilenameRole @($search,$readonly)).status 'not-proved'
-Assert-QualificationCase (Get-QualificationFilenameLeaf 'Choose the reference PFM before denoising') 'baseline.pfm'
-Assert-QualificationCase (Get-QualificationFilenameLeaf 'Choose the already-denoised PFM') 'denoised.pfm'
-Assert-QualificationCase (Get-QualificationFilenameLeaf 'Save as a new RGB PFM (no overwrite)') 'exclusive-output.pfm'
-try { Get-QualificationFilenameLeaf 'Some unrelated dialog'; throw 'Unexpected filename scope success.' }
+Assert-QualificationCase (Get-QualificationFilenameLeaf 'Choose the reference PFM before denoising' $contract.picker) 'baseline.pfm'
+Assert-QualificationCase (Get-QualificationFilenameLeaf 'Choose the already-denoised PFM' $contract.picker) 'denoised.pfm'
+Assert-QualificationCase (Get-QualificationFilenameLeaf 'Save as a new RGB PFM (no overwrite)' $contract.picker) 'exclusive-output.pfm'
+try { Get-QualificationFilenameLeaf 'Some unrelated dialog' $contract.picker; throw 'Unexpected filename scope success.' }
 catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'native-filename-fixture-outside-scope' }
+
+$proofPattern=Get-QualificationExactTextPattern $contract.image.deviceProof
+Assert-QualificationCase ('Verification used WARP, not a physical GPU.' -cmatch $proofPattern) $false
+Assert-QualificationCase ($contract.image.deviceProof -cmatch $proofPattern) $true
+Assert-QualificationCase ($contract.image.deviceProof.Replace('with no software fallback','with software fallback') -cmatch $proofPattern) $false
+$selectionPath=Join-Path ([IO.Path]::GetTempPath()) ('amdnr-generation-fixture-'+[Guid]::NewGuid().ToString('N')+'.json')
+try {
+    $selection='{"schema":1,"id":"amd-nr-stage","version":"0.3.4.2-port.1","generation":"generation-P9z0V1q2KsA6xp7L"}'
+    [IO.File]::WriteAllText($selectionPath,$selection)
+    $initialHash=Get-QualificationHash $selectionPath
+    Assert-QualificationSelection $selectionPath 'generation-P9z0V1q2KsA6xp7L' $initialHash
+    # Same generation label is not a replay token for a changed receipt.
+    [IO.File]::WriteAllText($selectionPath,$selection+' ')
+    try {
+        Assert-QualificationSelection $selectionPath 'generation-P9z0V1q2KsA6xp7L' $initialHash
+        throw 'A changed generation receipt was accepted.'
+    } catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'selected-graphics-generation-changed' }
+} finally { [IO.File]::Delete($selectionPath) }
 
 $helper=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows-amdnr-qualification-uia.ps1'))
 $native=[Regex]::Match($helper,"(?ms)^Add-Type -TypeDefinition @'\r?\n(?<code>.*?)\r?\n'@$")
 if (-not $native.Success) { throw 'Expected the actual scoped Win32 input helper.' }
 Add-Type -TypeDefinition $native.Groups['code'].Value -CompilerOptions '/langversion:5'
-Write-Output 'Internal AMDNR QA privacy, exact WARP receipt, owned filename role/scope, scoped wait and C# 5 helper passed.'
+# P/Invoke stays private. Test the actual path used after Enter is callable
+# from PowerShell, not another private method that compiles but fails on use.
+$hasClosed=[RustyAmdNrQaNative].GetMethod('HasClosed',[type[]]@([IntPtr]))
+Assert-QualificationCase ($null -ne $hasClosed -and $hasClosed.IsPublic -and $hasClosed.IsStatic -and
+    $hasClosed.ReturnType -eq [bool]) $true
+Assert-QualificationCase ([RustyAmdNrQaNative]::HasClosed([IntPtr]::Zero)) $false
+$nativeClosure=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Set-QualificationFilename')
+Assert-QualificationCase ($nativeClosure -cmatch '\[RustyAmdNrQaNative\]::HasClosed\(\$oldOwnedDialog\)') $true
+Write-Output 'Internal AMDNR QA privacy, exact WARP receipt, owned filename role/scope, scoped wait and public picker closure helper passed.'

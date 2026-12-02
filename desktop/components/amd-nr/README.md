@@ -25,6 +25,14 @@ The credits below are preserved under those terms; inclusion identifies
 upstream provenance, not endorsement or inclusion of separate runtimes.
 This is an internal owner-held candidate, not a release.
 
+The desktop's hardware self-test privately binds its local-session proof to
+the DXGI adapter that handled the actual fixture. Desktop image dispatches
+reuse that exact adapter or stop before saving; they do not switch to a
+different GPU or to software. WARP and standalone reports contain no
+adapter identifier, and a full-strength mix copy does not open any GPU.
+For an earlier internal bundle, explicitly deactivate the old managed
+generation before installing the new helper. Neither action overwrites it.
+
 ### Upstream credits (AMDNR notice §5)
 
 Transcribed from upstream §5. References below to “this repository,”
@@ -174,7 +182,7 @@ halos, not all three complete images. It does not infer the edited image.
 ./rusty-amd-nr-stage.exe temporal-self-test --backend warp
 
 # Frame 0 starts a shot. The earlier history path arguments are not read.
-./rusty-amd-nr-stage.exe temporal --backend warp --base frame0-base.pfm --edited frame0-edited.pfm --geometry frame0-motion-depth.pfm --history unused.pfm --previous-geometry unused.pfm --output-dir result0 --alpha .5 --cap .25 --jitter-x 0 --jitter-y 0 --depth normal --reset yes
+./rusty-amd-nr-stage.exe temporal --backend warp --base frame0-base.pfm --edited frame0-edited.pfm --geometry frame0-motion-depth.pfm --output-dir result0 --alpha .5 --cap .25 --jitter-x 0 --jitter-y 0 --depth normal --reset yes
 
 # Frame 1 consumes the produced correction and frame 0's geometry, not its colour.
 ./rusty-amd-nr-stage.exe temporal --backend warp --base frame1-base.pfm --edited frame1-edited.pfm --geometry frame1-motion-depth.pfm --history result0/history.pfm --previous-geometry frame0-motion-depth.pfm --output-dir result1 --alpha .5 --cap .25 --jitter-x 0 --jitter-y 0 --depth normal --reset no
@@ -188,9 +196,10 @@ history, with per-pixel use gated by geometry. The receipt does not claim
 every pixel used history. Re-running against either existing result directory
 must fail and leave both of its outputs intact.
 
-This is an advanced, owner-held standalone CLI. It does not appear in
-the normal desktop or in the private installer's spatial image dialogs.
-It is not a denoiser, sequence generator, or drop-in for in-game rendering.
+The Temporal operation is available in the owner-held CLI and in the
+internal desktop's Gaming image-stage dialog. The normal desktop installer
+does not include this component. It is not a denoiser, sequence generator,
+or drop-in for in-game rendering.
 
 Process each frame in order using exactly aligned full-resolution RGB PFM
 planes. Supply a fresh edited frame each time. Current geometry R/G are
@@ -209,9 +218,18 @@ it. No inferred motion, depth, edits or elapsed frames are used.
 
 Choose `--reset yes` on the initial frame, a shot cut, or any alignment
 or mode change; output is its edited frame and zero residual history.
-`--alpha 0` also copies the edited frame and resets residual history. In
-both cases the exact flag set is required but unused file paths are not
-opened. On the following frame pass the preceding `history.pfm` and its
+Reset uses only the three current-frame inputs. With `--reset no`,
+supply both the previous geometry guide and the prior `history.pfm`.
+In the internal desktop use **Stabilize correction across frames** and
+select **Reset history** or **Carry forward** before opening the Windows
+file dialogs. The new result folder contains both files or is not saved.
+Its verified hardware backend is limited to the same adapter in that
+desktop session.
+`--alpha 0` also copies the edited frame and resets residual history. Reset
+and zero weight check the current base and geometry headers and do not
+read prior-frame samples; the internal desktop asks for the prior pair
+only in Carry forward mode. On the following frame pass the preceding
+`history.pfm` and its
 geometry as the two previous inputs. The output directory must be new:
 `colour.pfm` and `history.pfm` publish together without replacement on
 Windows or on Linux filesystems supporting `renameat2(RENAME_NOREPLACE)`.

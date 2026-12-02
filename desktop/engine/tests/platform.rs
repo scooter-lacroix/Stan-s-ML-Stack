@@ -68,36 +68,44 @@ fn console_uses_literal_argv_and_ptyxis_preserves_apostrophes_in_home_paths() {
     let cli = home.join(".cargo/bin/rusty-stack");
     executable(&cli, "exit 0");
 
-    let args = &["launch", "linux", "update", "llama-cpp"];
     for terminal in ["kgx", "ptyxis"] {
         let script = terminal_wrapper(&home, terminal);
-        let result = shell(&home, &script, args);
-        assert!(
-            result.status.success(),
-            "{terminal}: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let stdout = String::from_utf8(result.stdout).unwrap();
-        let received: Vec<&str> = stdout.trim_end_matches('\0').split('\0').collect();
-        if terminal == "kgx" {
-            assert_eq!(&received[..3], &["--", "/bin/sh", "-c"]);
-            assert_eq!(
-                &received[4..],
-                &[
-                    "rusty-stack-terminal",
-                    cli.to_str().unwrap(),
-                    "update",
-                    "llama-cpp"
-                ]
+        for (args, guard, argv) in [
+            (
+                &["launch", "linux", "update", "llama-cpp"][..],
+                "no",
+                &["update", "llama-cpp"][..],
+            ),
+            (
+                &["launch", "linux", "install-env", "Lab_1-test"][..],
+                "yes",
+                &["install", "--env", "Lab_1-test"][..],
+            ),
+        ] {
+            let result = shell(&home, &script, args);
+            assert!(
+                result.status.success(),
+                "{terminal}: {}",
+                String::from_utf8_lossy(&result.stderr)
             );
-        } else {
-            assert_eq!(received.len(), 2);
-            assert_eq!(received[0], "--execute");
-            assert!(received[1].starts_with("'/bin/sh' '-c' '"));
-            assert!(received[1].ends_with(&format!(
-                "'rusty-stack-terminal' '{}' 'update' 'llama-cpp'",
-                cli.to_str().unwrap().replace('\'', "'\\''")
-            )));
+            let stdout = String::from_utf8(result.stdout).unwrap();
+            let received: Vec<&str> = stdout.trim_end_matches('\0').split('\0').collect();
+            let mut expected = vec!["rusty-stack-terminal", guard, cli.to_str().unwrap()];
+            expected.extend_from_slice(argv);
+            if terminal == "kgx" {
+                assert_eq!(&received[..3], &["--", "/bin/sh", "-c"]);
+                assert_eq!(&received[4..], &expected);
+            } else {
+                assert_eq!(received.len(), 2);
+                assert_eq!(received[0], "--execute");
+                assert!(received[1].starts_with("'/bin/sh' '-c' '"));
+                let literal = expected
+                    .iter()
+                    .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(received[1].ends_with(&literal));
+            }
         }
     }
 }

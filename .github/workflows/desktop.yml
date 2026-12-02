@@ -6,10 +6,20 @@ on:
       - '.github/workflows/desktop.yml'
       - 'desktop/**'
       - 'rusty-stack/src/core/fixtures/baseline_manifest.json'
+      - 'rusty-stack/src/install_options.rs'
+      - 'rusty-stack/tests/install_options_cli.rs'
+      - 'rusty-stack/src/app.rs'
+      - 'rusty-stack/src/config.rs'
+      - 'rusty-stack/src/main.rs'
   workflow_dispatch:
     inputs:
       profile_paint:
         description: Run extra, non-gating native paint comparisons after acceptance measurements
+        required: false
+        type: boolean
+        default: false
+      qualify_installed_host_operations:
+        description: Run private installed AppImage/Flatpak host operations QA (evidence only)
         required: false
         type: boolean
         default: false
@@ -23,6 +33,7 @@ on:
         required: false
         type: boolean
         default: false
+
 
 permissions:
   contents: read
@@ -68,15 +79,24 @@ jobs:
           python3 -B -m unittest discover -s desktop/packaging -p 'test_*.py'
           python3 -B desktop/packaging/qa/confinement-linux.test.py
           python3 -B desktop/packaging/qa/windows-python.test.py
+          python3 -B desktop/packaging/qa/host-installed-operations.test.py
           pwsh -NoLogo -NoProfile -File desktop/packaging/qa/confinement-windows.test.ps1
+      - name: Verify opt-in installer options do not mutate saved defaults
+        working-directory: rusty-stack
+        run: |
+          cargo test --locked --test install_options_cli
+          cargo test --locked --lib install_options::tests::actual_tui_prefills_after_load_without_persisting_reviewed_values
       - name: Exercise Chromium UI interactions and axe accessibility
         run: |
           qa="$RUNNER_TEMP/rusty-desktop-browser-tools"
           npm install --prefix "$qa" --ignore-scripts --no-audit --no-fund --no-package-lock \
             playwright@1.57.0 axe-core@4.10.3
           node "$qa/node_modules/playwright/cli.js" install --with-deps --only-shell chromium
-          env PLAYWRIGHT_MODULE="$qa/node_modules/playwright" AXE_CORE="$qa/node_modules/axe-core/axe.min.js" \
-            node desktop/tests/ui/smoke.mjs
+          export PLAYWRIGHT_MODULE="$qa/node_modules/playwright" AXE_CORE="$qa/node_modules/axe-core/axe.min.js"
+          node desktop/tests/ui/smoke.mjs
+          node desktop/tests/ui/operations-smoke.mjs
+          node desktop/tests/ui/preferences-smoke.mjs
+          node desktop/tests/ui/advanced-install-smoke.mjs
 
   appimage:
     name: Linux x86_64 Debian security AppImage candidate
@@ -241,6 +261,20 @@ jobs:
           retention-days: 14
       - name: Release gate | sustained 60 Hz in the hosted WebKit interaction
         run: node desktop/packaging/qa/frame-budget.mjs native-ui-evidence/native-linux-ui.json
+      - name: Verify Preferences in two installed app processes with one private profile
+        id: installed-preferences
+        if: >-
+          !cancelled() && steps.native-ui.outcome == 'success'
+        run: |
+          bash desktop/packaging/qa/preferences-installed.sh dist/rusty-stack-desktop-linux-x86_64.AppImage \
+            rusty-stack/target/debug/rusty-stack "$RUNNER_TEMP/installed-preferences.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.installed-preferences.conclusion != 'skipped'
+        with:
+          name: installed-appimage-preferences-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/installed-preferences.json
+          if-no-files-found: warn
+          retention-days: 3
       - name: Optional diagnostic | acquire isolated WebKit marks after acceptance
         id: webkit-marks
         # This is a profiler, not an alternate way to pass the preceding gate.
@@ -397,6 +431,72 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+  linux-installed-host-operations:
+    name: Installed ${{ matrix.package }} host workbench operations (explicit owner QA)
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.qualify_installed_host_operations) ||
+      (github.event_name == 'pull_request' && github.run_attempt == '1' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      contains(github.event.pull_request.body, format('Qualify installed host operations at {0}.', github.event.pull_request.head.sha)))
+    needs: [appimage, flatpak]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [appimage, flatpak]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ matrix.package == 'appimage' && needs.appimage.outputs.artifact-id || needs.flatpak.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - name: Build the locked companion and provision only disposable test prerequisites
+        run: |
+          test "$(id -u)" -ne 0
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install --yes --no-install-recommends xvfb xauth xdotool xterm \
+            dbus-daemon bubblewrap xdg-dbus-proxy at-spi2-core gir1.2-atspi-2.0 python3-gi \
+            libgl1-mesa-dri libgl1 libegl1 libgbm1 fonts-dejavu-core gsettings-desktop-schemas flatpak libflatpak0
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          env -u GITHUB_INSTALLER_TOKEN cargo build --locked --manifest-path rusty-stack/Cargo.toml --bin rusty-stack
+      - name: Exercise the actual package and genuine companion through a fresh native display
+        id: host-operations
+        env:
+          QA_PACKAGE: ${{ matrix.package }}
+        run: |
+          case "$QA_PACKAGE" in
+            appimage)
+              name=rusty-stack-desktop-linux-x86_64.AppImage
+              (cd dist && sha256sum -c "$name.sha256")
+              chmod +x "dist/$name"
+              ;;
+            flatpak)
+              name=rusty-stack-desktop-linux-x86_64.flatpak
+              (cd dist && sha256sum -c "$name.sha256")
+              flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+              flatpak install --user --noninteractive --assumeyes flathub org.gnome.Platform/x86_64/51
+              flatpak install --user --noninteractive --assumeyes --no-deps --bundle "dist/$name"
+              ;;
+            *) exit 64 ;;
+          esac
+          cli=rusty-stack/target/debug/rusty-stack
+          digest="$(sha256sum "$cli" | cut -d ' ' -f 1)"
+          /usr/bin/python3 -B desktop/packaging/qa/host-installed-operations.py "$QA_PACKAGE" \
+            "dist/$name" "$cli" "$digest" "$RUNNER_TEMP/installed-host-workbench.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.host-operations.conclusion != 'skipped'
+        with:
+          name: private-installed-host-operations-${{ matrix.package }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/installed-host-workbench.json
+          if-no-files-found: warn
+          retention-days: 3
 
   flatpak-jammy-compat:
     name: GNOME 51 Flatpak install and host bridge on Ubuntu 22.04

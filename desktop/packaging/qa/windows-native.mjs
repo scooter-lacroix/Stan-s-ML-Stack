@@ -562,7 +562,7 @@ async function runNativeQa() {
     return socket.readyState === WebSocket.OPEN;
   },"the owned WebView2 debugging socket");
   await method("Page.bringToFront");
-  await until(async () => await title() === "Your ML workstation.","packaged Rusty Stack overview",25_000);
+  await until(async () => await title() === "Control room","packaged Rusty Stack overview",25_000);
   evidence.cold.overviewReadyMs = performance.now()-startupMs;
   closed = true;
   clearInterval(coldTimer);
@@ -582,22 +582,36 @@ async function runNativeQa() {
   for (const [name,width,height] of [["min",600,480],["wide",1400,860]]) {
     await geometry(name,width,height);
     await screenshot(name + "-overview");
-    await route("components","Explore components.");
+    await route("components","Component library");
     const ids = await evaluate("[...document.querySelectorAll('[data-native-card]')].map(card=>card.dataset.nativeCard)");
     for (const expected of requiredNativeRecipes) assert.ok(ids.includes(expected.id),"Missing actual native recipe: " + expected.id);
     assert.equal(await evaluate("Boolean(document.querySelector('[data-component]'))"),false,"Native catalog must not render the canonical WSL selectors.");
     assert.ok((await view()).layout <= width + 5,"Catalog content overflows " + name);
     await screenshot(name + "-catalog");
-    await route("overview","Your ML workstation.");
+    await click("#catalog-list [data-library-open=rocm]");
+    assert.ok(await evaluate(`(()=>{const row=document.querySelector("#catalog-list [data-library-open=rocm]");
+      const inspector=document.getElementById("library-inspector"), heading=document.getElementById("library-inspector-title");
+      return row?.getAttribute("aria-expanded")==="true" && heading===document.activeElement
+        && heading.textContent==="AMD ROCm SDK" && inspector.textContent.includes("Publisher source")
+        && (innerWidth>=1150 ? inspector.parentElement?.classList.contains("library-inspector-dock")
+          : inspector.parentElement?.dataset.libraryRow==="rocm");})()`),"Owned native catalog opened the inspected Windows recipe with focus");
+    assert.ok((await view()).layout <= width + 5,"Native inspector overflows " + name);
+    await screenshot(name + "-catalog-inspector");
+    await key("Escape",27);
+    await until(()=>evaluate(`(()=>{const row=document.querySelector("#catalog-list [data-library-open=rocm]");
+      return row?.getAttribute("aria-expanded")==="false" && row===document.activeElement;})()`),"native Escape restored focus to the component button");
+    await route("overview","Control room");
     await requireMainFocus();
+    await evaluate("document.querySelector('nav [data-route=checks]').focus({preventScroll:true})");
+    assert.equal(await evaluate("document.activeElement?.dataset.route"),"checks");
     await key("Tab",9);
-    await until(async () => await evaluate("document.activeElement?.hash") === "#guide","real WebView Tab focus");
+    await until(async () => await evaluate("document.activeElement?.dataset.route") === "guide","real WebView Tab focus on guide navigation");
     await key("Enter",13);
-    await until(async () => await title() === "Set up your stack.","real WebView Enter navigation");
+    await until(async () => await title() === "Guided setup","real WebView Enter navigation");
     await requireMainFocus();
     assert.ok((await view()).layout <= width + 5,"Guide content overflows " + name);
     await screenshot(name + "-guide");
-    await route("overview","Your ML workstation.");
+    await route("overview","Control room");
     await save();
   }
 
@@ -612,8 +626,8 @@ async function runNativeQa() {
   let completedNavigationPairs = 0;
   try {
     do {
-      await route("components","Explore components.");
-      await route("overview","Your ML workstation.");
+      await route("components","Component library");
+      await route("overview","Control room");
       completedNavigationPairs++;
     } while ((completedNavigationPairs < 8 || performance.now()-frameStarted < 2500) && completedNavigationPairs < 30);
   } finally {

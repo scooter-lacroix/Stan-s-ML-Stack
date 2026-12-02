@@ -5,7 +5,7 @@ use rusty_stack_desktop_engine as engine;
 use serde::Serialize;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex, MutexGuard,
+    Arc, Mutex, MutexGuard,
 };
 use tauri::{Manager, State};
 use tokio::sync::{watch, Semaphore};
@@ -16,8 +16,7 @@ struct Workbench {
     check: Mutex<Option<watch::Sender<bool>>>,
     native: Mutex<Option<watch::Sender<bool>>>,
     probe: Semaphore,
-    operation: Semaphore,
-    terminal: std::sync::Arc<Semaphore>,
+    operation: Arc<Semaphore>,
     smoke: bool,
     initialized: AtomicBool,
 }
@@ -27,11 +26,42 @@ impl Workbench {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    fn begin_terminal(&self) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+        self.operation
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "Wait for the current check or terminal request to finish.".into())
+    }
+
+    fn begin_check(&self) -> Result<(watch::Receiver<bool>, Running<'_>), engine::RunError> {
+        let operation = self
+            .operation
+            .try_acquire()
+            .map_err(|_| "A terminal is being opened or another check is running.")?;
+        let mut slot = self.check_slot();
+        if slot.is_some() {
+            return Err("Another check is still running. Cancel it or wait for the result.".into());
+        }
+        let (tx, rx) = watch::channel(false);
+        *slot = Some(tx);
+        Ok((
+            rx,
+            Running {
+                workbench: self,
+                _operation: operation,
+            },
+        ))
+    }
 }
-struct Running<'a>(&'a Workbench);
+struct Running<'a> {
+    workbench: &'a Workbench,
+    _operation: tokio::sync::SemaphorePermit<'a>,
+}
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        self.0.check_slot().take();
+        // Clear the cancellation slot while the workstation is still reserved.
+        self.workbench.check_slot().take();
     }
 }
 
@@ -85,21 +115,17 @@ async fn run_check(
     kind: engine::Check,
     state: State<'_, Workbench>,
 ) -> Result<engine::Report, engine::RunError> {
-    let _operation = state
-        .operation
-        .try_acquire()
-        .map_err(|_| "A terminal is being opened or another check is running.")?;
-    let rx = {
-        let mut slot = state.check_slot();
-        if slot.is_some() {
-            return Err("Another check is still running. Cancel it or wait for the result.".into());
-        }
-        let (tx, rx) = watch::channel(false);
-        *slot = Some(tx);
-        rx
-    };
-    let _release = Running(&state);
+    let (rx, _running) = state.begin_check()?;
     engine::check(state.host, kind, rx).await
+}
+
+#[tauri::command]
+async fn run_host_check(
+    request: engine::HostCheckRequest,
+    state: State<'_, Workbench>,
+) -> Result<engine::Report, engine::RunError> {
+    let (rx, _running) = state.begin_check()?;
+    engine::check_host(state.host, request, rx).await
 }
 
 #[tauri::command]
@@ -111,25 +137,26 @@ fn cancel_check(state: State<'_, Workbench>) -> bool {
 }
 
 #[tauri::command]
-async fn open_terminal(
-    action: engine::Action,
-    components: Vec<String>,
+async fn preview_host_action(
+    request: engine::HostActionRequest,
+    state: State<'_, Workbench>,
+) -> Result<engine::HostActionPlan, String> {
+    engine::preview_host_action(state.host, &request).await
+}
+
+#[tauri::command]
+async fn open_host_terminal(
+    request: engine::HostActionRequest,
+    confirmed: bool,
+    target: engine::HostActionTarget,
     receipt: tauri::ipc::Channel<engine::TerminalReceipt>,
     state: State<'_, Workbench>,
 ) -> Result<(), String> {
-    let _operation = state
-        .operation
-        .try_acquire()
-        .map_err(|_| "Wait for the current check or terminal request to finish.")?;
-    let terminal_slot = state
-        .terminal
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| "A previous terminal launcher is still running.")?;
-    let launcher = engine::open_terminal(state.host, action, components).await?;
+    let operation = state.begin_terminal()?;
+    let launcher = engine::open_host_terminal(state.host, request, confirmed, target).await?;
     tauri::async_runtime::spawn(async move {
         let report = launcher.receipt().await;
-        drop(terminal_slot);
+        drop(operation);
         // The window may have closed; this does not cancel an approved handoff.
         let _ = receipt.send(report);
     });
@@ -219,7 +246,7 @@ async fn windows_native_image(
     backend: engine::windows_native::graphics::ImageBackend,
     progress: tauri::ipc::Channel<engine::windows_native::InstallProgress>,
     state: State<'_, Workbench>,
-) -> Result<engine::windows_native::Outcome, String> {
+) -> Result<engine::windows_native::graphics::ImageOutcome, String> {
     let _permit = state
         .operation
         .try_acquire()
@@ -292,8 +319,7 @@ fn main() {
             check: Mutex::new(None),
             probe: Semaphore::new(1),
             native: Mutex::new(None),
-            operation: Semaphore::new(1),
-            terminal: std::sync::Arc::new(Semaphore::new(1)),
+            operation: Arc::new(Semaphore::new(1)),
             smoke,
             initialized: AtomicBool::new(false),
         })
@@ -301,8 +327,10 @@ fn main() {
             startup,
             probe_runtime,
             run_check,
+            run_host_check,
             cancel_check,
-            open_terminal,
+            preview_host_action,
+            open_host_terminal,
             windows_native_discover,
             windows_native_apply,
             windows_native_cancel,
@@ -311,4 +339,33 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("start Rusty Stack Desktop");
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_receipt_and_check_cannot_own_the_workstation_together() {
+        let workbench = Workbench {
+            host: engine::Host::Linux,
+            check: Mutex::new(None),
+            native: Mutex::new(None),
+            probe: Semaphore::new(1),
+            operation: Arc::new(Semaphore::new(1)),
+            smoke: false,
+            initialized: AtomicBool::new(false),
+        };
+        {
+            let _receipt = workbench.begin_terminal().unwrap();
+            assert!(workbench.begin_check().is_err());
+            assert!(workbench.begin_terminal().is_err());
+            assert!(workbench.operation.try_acquire().is_err(), "native lease");
+        }
+        {
+            let (_, _running) = workbench.begin_check().unwrap();
+            assert!(workbench.begin_terminal().is_err());
+        }
+        assert!(workbench.begin_terminal().is_ok());
+    }
 }

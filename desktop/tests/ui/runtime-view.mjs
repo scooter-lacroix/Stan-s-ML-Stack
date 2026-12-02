@@ -37,7 +37,7 @@ export async function verifyStableRuntimeViews(newPage,origin,catalog) {
   const page=await runtimePage(newPage,catalog,"linux");
   try {
     await page.goto(origin);
-    const hero=await page.locator(".hero").elementHandle();
+    const consolePanel=await page.locator(".signal-console").elementHandle();
     const browse=await link(page,"Browse components").elementHandle();
     const refresh=await button(page,"Refresh connection").elementHandle();
     const overviewRoots=await captureRoots(page);
@@ -46,7 +46,7 @@ export async function verifyStableRuntimeViews(newPage,origin,catalog) {
     await button(page,"Detecting…").waitFor();
     assert.equal(await button(page,"Detecting…").isDisabled(),true);
     assert.equal(await refresh.evaluate(node=>node.isConnected && node.disabled),true);
-    await page.getByText(catalog.length+" entries in the bundled catalog",{exact:true}).waitFor();
+    assert.equal(await page.locator("#overview-catalog-count").textContent(),catalog.length+" catalog entries");
     await page.evaluate(()=>window.completeProbe());
     await page.getByText("Fixture probe ready.",{exact:true}).waitFor();
     assert.equal(await focused(browse),true);
@@ -55,12 +55,12 @@ export async function verifyStableRuntimeViews(newPage,origin,catalog) {
     await refresh.focus();
     await page.keyboard.press("Enter");
     await button(page,"Detecting…").waitFor();
-    const guidedSetup=link(page,"Open guided setup");
+    const guidedSetup=page.locator('.task-row[href="#guide"]').filter({has:page.getByText("Open guided setup",{exact:true})});
     await guidedSetup.focus();
     await page.keyboard.press("Enter");
     const continueButton=button(page,"Continue");
     const next=await continueButton.elementHandle();
-    assert.equal(await hero.evaluate(node=>node.isConnected),false,"Overview must not remain mounted off-route.");
+    assert.equal(await consolePanel.evaluate(node=>node.isConnected),false,"Overview must not remain mounted off-route.");
     const guideRoots=await captureRoots(page);
     await next.focus();
     await page.evaluate(()=>window.completeProbe());
@@ -87,9 +87,9 @@ export async function verifyStableRuntimeViews(newPage,origin,catalog) {
     await page.keyboard.press("Enter");
     await page.getByRole("heading",{name:"Check before you change",exact:true}).waitFor();
     await button(page,"Skip for now").click();
-    await link(page,"Resume guided setup").waitFor();
+    await page.locator('.task-row[href="#guide"]').getByText("Resume guided setup",{exact:true}).waitFor();
     await page.getByText("Step 3 of 4",{exact:true}).waitFor();
-    assert.equal(await hero.evaluate(node=>node.isConnected),false,"Reentry must create a fresh Overview.");
+    assert.equal(await consolePanel.evaluate(node=>node.isConnected),false,"Reentry must create a fresh Overview.");
   } finally {await page.close();}
 
   const windows=await runtimePage(newPage,catalog,"windows");

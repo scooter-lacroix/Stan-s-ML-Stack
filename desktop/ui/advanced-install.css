@@ -1,0 +1,39 @@
+.advanced-install{
+  padding-block:.85rem; min-inline-size:0; container:advanced-install / inline-size;
+}
+.advanced-install summary::marker{color:var(--host-warm)}
+.advanced-install-guide{
+  min-inline-size:0; margin-block:.8rem .15rem; padding-inline-start:.85rem;
+  border-inline-start:1px solid var(--host-line);
+}
+.advanced-install-guide h3{
+  font-size:.94rem; line-height:1.35;
+}
+.advanced-install-guide ol{
+  margin:.45rem 0 .9rem; padding-inline-start:1.15rem; max-inline-size:67ch;
+}
+.advanced-install-guide li,.advanced-install-guide dd{
+  color:var(--host-muted); font-size:.83rem; line-height:1.52; overflow-wrap:anywhere;
+}
+.advanced-install-guide li+li{margin-block-start:.4rem}
+.advanced-install-guide :is(kbd,strong){color:var(--host-ink)}
+.advanced-install-topics{
+  display:grid; grid-template-columns:minmax(0,1fr);
+  gap:.55rem 1.05rem; margin:0; max-inline-size:68rem;
+}
+.advanced-install-topics > div{border-block-start:1px solid var(--host-line); padding-block:.5rem}
+.advanced-install-topics dt{color:var(--host-ink); font-size:.81rem; font-weight:650}
+.advanced-install-topics dd{margin:.22rem 0 0}
+.advanced-install-fields{
+  display:grid; grid-template-columns:minmax(0,1fr);
+  gap:.75rem .95rem; margin-block:.7rem .5rem;
+}
+.advanced-install-fields .host-op-control{
+  grid-template-rows:auto auto 1fr; max-inline-size:none;
+}
+.advanced-install-fields p{margin:0; font-size:.76rem}
+.advanced-install-fields select:disabled{cursor:not-allowed}
+@container advanced-install (min-width:37rem){
+  .advanced-install-fields,.advanced-install-topics{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+.advanced-install-count{margin-block-start:.55rem}

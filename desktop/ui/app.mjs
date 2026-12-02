@@ -1,13 +1,18 @@
+import {createOperations} from "./operations-view.mjs";
+import {createPreferences,scopeFor} from "./preferences.mjs";
+import {createTerminalReview} from "./terminal-review.mjs";
+import {createLibrary,libraryFacts,libraryMarkup} from "./library-view.mjs";
 import {createChecksView} from "./checks-view.mjs";
 import {parseCheckReport} from "./reports.mjs";
-import {banner, canLaunch, canRunChecks, catalogCards, catalogNotice, checkList, components, esc, finalStep, guide, guidePlatformList, guideTerminalNote, icon, indexCatalog, overview, overviewCatalogLabel, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, terminalActions, windowsTargetPicker} from "./presentation.mjs";
+import {banner, canLaunch, canRunChecks, catalogBar, catalogNotice, checkList, esc, finalStep, guide, guideSteps, guidePlatformList, guideTerminalNote, icon, indexCatalog, overview, overviewCatalogLabel, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, windowsTargetPicker} from "./presentation.mjs";
 
 const view = document.getElementById("view");
 const workbenchScroll = document.querySelector(".workbench-scroll");
 const fixedChrome = window.matchMedia("(min-width: 791px)");
 const modal = document.getElementById("confirmation");
 const announcement = document.getElementById("announcement");
-const storeKey = "rusty-stack.guide.v1";
+const oldGuideKey = "rusty-stack.guide.v1";
+const sessionGuides = new Map();
 const windowsTargetKey = "rusty-stack.windows-target.v1";
 let windowsView=null, legacyProbeRevision=0;
 function readWindowsTarget() {
@@ -16,7 +21,7 @@ function readWindowsTarget() {
 }
 function nativeSelected() { return state.platform==="windows" && state.windowsTarget==="native"; }
 function targetPicker() {
-  return windowsTargetPicker(state.windowsTarget,Boolean(state.job||state.launching||state.terminalReceipt||windowsView?.blocksSwitch()));
+  return windowsTargetPicker(state.windowsTarget,!canSwitchTarget());
 }
 
 const invoke = (command, args) => {
@@ -25,19 +30,39 @@ const invoke = (command, args) => {
   return core.invoke(command, args);
 };
 
-function readGuide() {
-  const defaults = {step:0, skipped:false, finished:false};
+const emptyGuide=()=>({step:0,skipped:false,finished:false});
+const activeScope=()=>scopeFor(state.platform,state.sandbox,state.windowsTarget);
+function validGuide(saved) {
+  return saved && Number.isInteger(saved.step) && saved.step>=0 && saved.step<=finalStep
+    && typeof saved.skipped==="boolean" && typeof saved.finished==="boolean";
+}
+function readGuide(scope) {
+  if (!scope || scope==="windows-native") return emptyGuide();
+  if (sessionGuides.has(scope)) return {...sessionGuides.get(scope)};
   try {
-    const raw = localStorage.getItem(storeKey);
-    if (!raw || raw.length > 150) return defaults;
-    const saved = JSON.parse(raw);
-    if (!Number.isInteger(saved?.step) || saved.step < 0 || saved.step > finalStep) return defaults;
-    return {step:saved.step, skipped:saved.skipped === true, finished:saved.finished === true};
-  } catch { return defaults; }
+    const scoped="rusty-stack.guide.v2."+scope;
+    let raw=localStorage.getItem(scoped);
+    if (raw===null) {
+      const old=localStorage.getItem(oldGuideKey);
+      if (old!==null && old.length<=150 && validGuide(JSON.parse(old))) {
+        localStorage.setItem(scoped,old);
+        localStorage.removeItem(oldGuideKey);
+        raw=old;
+      }
+    }
+    if (raw && raw.length<=150) {
+      const saved=JSON.parse(raw);
+      if (validGuide(saved)) return {step:saved.step,skipped:saved.skipped,finished:saved.finished};
+    }
+  } catch { /* A private session still works when local storage is unavailable. */ }
+  return emptyGuide();
 }
 function saveGuide() {
-  try { localStorage.setItem(storeKey, JSON.stringify(state.guide)); }
-  catch { /* Setup can still run in this session if persistent storage is unavailable. */ }
+  const scope=activeScope();
+  if (!scope||scope==="windows-native") return;
+  sessionGuides.set(scope,{...state.guide});
+  try { localStorage.setItem("rusty-stack.guide.v2."+scope,JSON.stringify(state.guide)); }
+  catch { /* The session checkpoint remains usable. */ }
 }
 
 const state = {
@@ -53,7 +78,8 @@ const state = {
   selected: new Set(),
   query: "",
   category: "",
-  guide: readGuide(),
+  guide: emptyGuide(),
+  hostBusy:false,
   probing: false,
   job: null,
   result: null,
@@ -75,10 +101,10 @@ function focusIdentity(node = document.activeElement) {
     return {selector:'[data-native-action="'+CSS.escape(node.dataset.nativeAction)+'"]'
       +(id?'[data-native-id="'+CSS.escape(id)+'"]':'')};
   }
+  if (node.id) return {selector:"#"+CSS.escape(node.id)};
   const key = Object.keys(node.dataset).find(k => ["action","check","step","terminal","component"].includes(k));
   if (key) return {selector:"[data-" + key + '="' + CSS.escape(node.dataset[key]) + '"]'};
-  if (!node.id) return null;
-  return {selector:"#" + CSS.escape(node.id)};
+  return null;
 }
 
 function refocus(saved) {
@@ -91,6 +117,37 @@ function refocus(saved) {
 let renderedRoute = null;
 let guideStep, guideScope;
 let catalogMount = null;
+function disposeCatalog() {
+  catalogMount?.library.dispose();
+  catalogMount=null;
+}
+function canSwitchTarget() {
+  return !(state.hostBusy || state.job || state.handoff || state.launching || state.terminalReceipt || modal.open || windowsView?.blocksSwitch());
+}
+function setGuideCheckpoint(scope,next) {
+  if (!scope || scope!==activeScope() || !validGuide(next)) return false;
+  if (scope==="windows-native") return windowsView?.setGuide(next)??false;
+  state.guide={...next}; saveGuide(); return true;
+}
+const preferences=createPreferences({
+  announce,
+  getContext:()=>({platform:state.platform,sandbox:state.sandbox,target:state.windowsTarget,
+    canChangeTarget:canSwitchTarget(),cli:state.startup==="ready"?{verify:true,benchmark:true,install:true}:null}),
+  setRuntimeTarget:next=>selectWindowsTarget(next),
+  getGuide:scope=>!scope||scope!==activeScope()?null:scope==="windows-native"?(windowsView?.guideState()??null):{...state.guide},
+  resetGuide:scope=>setGuideCheckpoint(scope,emptyGuide()),restoreGuide:setGuideCheckpoint,
+  openGuide:scope=>{if (!scope||scope!==activeScope()) return false; navigate("guide");return true;}
+});
+const operations=createOperations({
+  invoke,createReceipt:()=>new window.__TAURI__.core.Channel(),announce,defaultsFor:scope=>preferences.defaultsFor(scope),
+  onActivityChange:()=>{state.hostBusy=operations.blocksHostActions();render();}
+});
+const terminalReview=createTerminalReview({state,view,modal,invoke,announce,render,canLaunch,scopeName,
+  scope:activeScope,focusIdentity,refocus,channel:()=>new window.__TAURI__.core.Channel(),
+  installTarget:()=>preferences.defaultsFor(activeScope()).installTarget});
+for (const type of ["change","input","submit","keydown","click"]) view.addEventListener(type,event=>{
+  if (state.view==="preferences" && event.isTrusted) preferences.handle(event);
+});
 const checksView = createChecksView(view,() => state.view);
 const rail = {
   links:new Map(Array.from(document.querySelectorAll("[data-route]"),link => [link.dataset.route,link])),
@@ -151,10 +208,20 @@ function syncRefresh(button) {
 function syncOverview() {
   if (renderedRoute !== "overview") {
     // Guide progress changes only while that route is open.
-    view.innerHTML = overview(state) + (state.platform==="windows"
-      ? '<section class="surface summary"><h2>Execution target</h2>'+targetPicker()+'</section>' : '');
+    view.innerHTML = overview(state,state.platform==="windows"?targetPicker():"");
     return;
   }
+  const target=scopeName(state);
+  for (const node of view.querySelectorAll("[data-signal-target]")) writeText(node,target);
+  const {step,skipped,finished}=state.guide;
+  const row=view.querySelector("#overview-guide-row");
+  writeText(row.querySelector("strong"),finished?"Reopen the guide":skipped||step?"Resume guided setup":"Open guided setup");
+  writeText(row.querySelector(".task-detail"),finished?"Reopen":"Step "+(step+1)+" of "+guideSteps.length);
+  writeText(view.querySelector("#overview-guide-title"),finished?"Verify what’s installed":guideSteps[step]);
+  const doneNote=view.querySelector("#completed-guide-note");if (doneNote.hidden===finished) doneNote.hidden=!finished;
+  writeText(view.querySelector("#session-guide-position"),finished?"Guide complete":(step+1)+" of "+guideSteps.length+" steps");
+  const welcome=view.querySelector(".orientation");
+  if (welcome.hidden!==Boolean(finished||skipped||step)) welcome.hidden=Boolean(finished||skipped||step);
   const badge = document.getElementById("overview-runtime-state");
   const tone = runtimeBadgeClass(state);
   if (badge.className !== tone) badge.className = tone;
@@ -162,8 +229,11 @@ function syncOverview() {
   writeText(document.getElementById("overview-runtime-description"),state.runtime.detail);
   writeText(document.getElementById("overview-catalog-count"),overviewCatalogLabel(state));
   if (state.platform==="windows" && !view.querySelector("#windows-execution-target")) {
-    view.insertAdjacentHTML("beforeend",'<section class="surface summary"><h2>Execution target</h2>'+targetPicker()+'</section>');
+    const slot=view.querySelector("#session-target");
+    slot.className="target-control";slot.innerHTML=targetPicker();
   }
+  const picker=view.querySelector("#windows-execution-target");
+  if (picker) setDisabled(picker,!canSwitchTarget());
   syncRefresh(view.querySelector('[data-action="refresh"]'));
 }
 
@@ -174,7 +244,6 @@ function syncGuide() {
     view.innerHTML = guide(state);
     guideStep = step;
     guideScope = scope;
-    return;
   }
   if (step === 0 && guideScope !== scope) {
     document.getElementById("guide-platform-list").innerHTML = guidePlatformList(state);
@@ -182,6 +251,10 @@ function syncGuide() {
       document.getElementById("guide-platform-list").insertAdjacentHTML("beforebegin",targetPicker());
     }
     guideScope = scope;
+  }
+  if (step === 0 && state.platform==="windows") {
+    const selector=view.querySelector("#windows-execution-target");
+    if (selector) setDisabled(selector,!canSwitchTarget());
   }
   if (step !== 1 && step !== finalStep) return;
   const action = step === 1 ? "setup" : "install";
@@ -206,21 +279,36 @@ function render() {
   const saved = focusIdentity(active);
   syncRail();
   if (state.view !== "checks") checksView.reset();
-  if (nativeSelected()) {
-    catalogMount=null;
+  if (state.view!=="checks" || nativeSelected()) operations.unmount();
+  if (state.view!=="preferences" && renderedRoute==="preferences") preferences.unmount();
+  if (state.view==="preferences") {
+    disposeCatalog();
+    windowsView?.leaveRoute();
+    preferences.mount(view);
+  } else if (nativeSelected()) {
+    disposeCatalog();
     if (windowsView) {
       if (state.view==="checks") checksView.update(state,windowsView);
       else windowsView.mount(state.view);
     } else {
-      const titles={overview:"Your ML workstation.",components:"Explore components.",checks:"Check your workstation.",guide:"Set up your stack."};
+      const titles={overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup"};
       view.innerHTML='<header class="page-head"><h1 id="page-title">'+titles[state.view]+'</h1></header>'
         +'<section class="surface summary"><h2>Native setup unavailable</h2><p class="quiet">'
         +'The native Windows workspace could not load. Existing WSL 2 remains a separate target.</p>'+targetPicker()+'</section>';
     }
   } else if (state.view === "components") syncCatalog();
   else {
-    catalogMount = null;
-    if (state.view === "checks") checksView.update(state);
+    disposeCatalog();
+    if (state.view === "checks") {
+      checksView.update(state);
+      const slot=view.querySelector("#host-operations-slot");
+      const scope=activeScope();
+      if (slot && scope) {
+        operations.update({scope,targetLabel:scopeName(state),ready:!state.probing&&state.runtime.available===true,
+          terminal:state.capabilities.terminal===true,blocked:Boolean(state.job||state.handoff||state.launching||state.terminalReceipt),catalog:state.catalog});
+        operations.mount(slot);
+      }
+    }
     else if (state.view === "overview") syncOverview();
     else syncGuide();
   }
@@ -246,6 +334,7 @@ window.addEventListener("hashchange", () => {
   const next = routeFromLocation();
   if (next === state.view) return;
   const from = state.view;
+  terminalReview.leaveRoute();
   state.view = next;
   const desktop = fixedChrome.matches;
   // Reset the old content before replacing it, not during the new layout.
@@ -276,11 +365,12 @@ async function connect() {
     state.platform = context.platform;
     state.sandbox = context.sandbox;
     state.version = context.version;
+    if (state.platform==="windows") state.windowsTarget=readWindowsTarget();
+    if (!nativeSelected()) state.guide=readGuide(activeScope());
     state.catalog = context.catalog;
     state.runtime = context.runtime;
     state.capabilities = {...state.capabilities, ...context.capabilities};
     if (state.platform==="windows") {
-      state.windowsTarget=readWindowsTarget();
       try {
         const {createWindowsNativeView}=await import("./windows-native.mjs");
         windowsView=createWindowsNativeView({startup:context.windowsNative,invoke,
@@ -339,12 +429,16 @@ async function refresh() {
 
 function renderSelection() {
   if (!catalogMount) return;
-  const {count,clear,review,conflicted} = catalogMount;
+  const {count,clear,review,conflicted,hiddenSelected,rows} = catalogMount;
   const selected = state.selected.size;
   const label = selected + " selected" + (selected ? " across all filters" : "");
-  if (count.textContent !== label) count.textContent = label;
-  clear.disabled = !selected;
-  review.disabled = !selected || conflicted || !canLaunch(state,"update");
+  writeText(count,label);
+  let hidden=0;
+  for (const id of state.selected) if (rows.get(id)?.card.hidden) hidden++;
+  if (hiddenSelected.hidden!==(hidden===0)) hiddenSelected.hidden=hidden===0;
+  if (hidden) writeText(hiddenSelected,hidden+(hidden===1?" selection is":" selections are")+" hidden by filters.");
+  setDisabled(clear,!selected);
+  setDisabled(review,!selected || conflicted || !canLaunch(state,"update"));
 }
 
 function validateCatalogSelection() {
@@ -370,74 +464,70 @@ function validateCatalogSelection() {
   mount.conflicted = conflicts.length > 0;
 }
 
-function indexMountedCatalog(entries) {
-  const mount = catalogMount;
-  mount.rows.clear();
-  // The template emits one card per entry in the same manifest order.
-  for (const [position,{item,title,search}] of entries.entries()) {
-    const card = mount.list.children[position];
-    mount.rows.set(item.id,{item,title,search,card,checkbox:card.querySelector("[data-component]")});
-  }
-  mount.source = state.catalog;
-  validateCatalogSelection();
+function legacyComponentDetails(entry) {
+  const dependencies=entry.dependencies.map(id=>catalogMount.titles.get(id)||id);
+  return '<p class="library-detail-summary">Recorded by the bundled manifest. This is not a report of the current installation.</p>'
+    +libraryFacts([["Component ID",entry.id],["Catalog version",entry.version||"Not reported"],
+      ["Category",entry.label],["Validation tier",entry.validationTier||"Not reported"],
+      ["Dependencies",dependencies.length?dependencies.join(", "):"None listed"],
+      ["Minimum ROCm",entry.minRocmVersion?entry.minRocmVersion+" or later":"Not specified in the manifest"],
+      ["Exclusive group",entry.exclusiveGroup],["Source","Bundled Rusty Stack manifest"]])
+    +'<p class="library-detail-summary">Use the row checkbox to add this component to Review updates. See Checks for workstation observations.</p>'
+    +'<div class="actions"><a class="button ghost" href="#checks">Open workstation checks</a></div>';
 }
 
 function syncCatalog() {
   if (!catalogMount) {
-    const entries = indexCatalog(state.catalog);
-    view.innerHTML = components(state,catalogCards(entries,state.selected));
-    catalogMount = {
-      list:document.getElementById("catalog-list"),
-      empty:document.getElementById("catalog-empty"),
-      status:document.getElementById("catalog-status"),
-      count:document.getElementById("selection-count"),
-      conflict:document.getElementById("selection-conflict"),
-      conflicted:false,
-      clear:view.querySelector('[data-action="clear"]'),
-      review:view.querySelector('[data-terminal="update"]'),
-      source:null,
-      notice:"",
-      rows:new Map()
+    view.innerHTML=libraryMarkup({
+      description:"Find components in the bundled manifest, inspect requirements, and select updates to review.",
+      searchLabel:"Search components",query:state.query,
+      selection:'<div class="catalog-bar" id="catalog-bar">'+catalogBar(state)+'</div>',
+      context:'<div class="spaced-banner" id="catalog-status" hidden></div>',
+    });
+    const library=createLibrary(view,legacyComponentDetails);
+    catalogMount={
+      library,rows:library.rows,empty:library.empty,source:null,titles:new Map(),notice:"",conflicted:false,
+      status:view.querySelector("#catalog-status"),count:view.querySelector("#selection-count"),
+      conflict:view.querySelector("#selection-conflict"),hiddenSelected:view.querySelector("#library-hidden-selected"),
+      clear:view.querySelector('[data-action="clear"]'),review:view.querySelector('[data-terminal="update"]'),
     };
-    indexMountedCatalog(entries);
-  } else if (catalogMount.source !== state.catalog) {
-    const entries = indexCatalog(state.catalog);
-    catalogMount.list.replaceChildren(catalogMount.empty);
-    catalogMount.empty.insertAdjacentHTML("beforebegin",catalogCards(entries,state.selected));
-    indexMountedCatalog(entries);
   }
-  const mount = catalogMount;
+  const mount=catalogMount;
+  if (mount.source!==state.catalog) {
+    const items=indexCatalog(state.catalog);
+    if (state.startup==="ready") {
+      const titles=new Map(items.map(item=>[item.id,item.title]));
+      for (const id of state.selected) if (!titles.has(id)) state.selected.delete(id);
+      mount.titles=titles;
+    }
+    mount.library.replace(items,state.selected);
+    if (state.category&&!items.some(item=>item.category===state.category)) state.category="";
+    mount.source=state.catalog;
+    validateCatalogSelection();
+  }
+  const notice=catalogNotice(state);
+  if (notice!==mount.notice) {
+    mount.status.innerHTML=notice;
+    mount.status.hidden=!notice;
+    mount.notice=notice;
+  }
   filterCatalog();
-  renderSelection();
-  const notice = catalogNotice(state);
-  if (notice !== mount.notice) {
-    mount.status.innerHTML = notice;
-    mount.status.hidden = !notice;
-    mount.notice = notice;
-  }
+  mount.library.refreshDetail();
 }
 
-function filterCatalog(feedback = false) {
-  const {rows,empty} = catalogMount;
-  const query = state.query.trim().toLowerCase();
-  const category = state.category;
-  let hasMatch = false;
-  for (const row of rows.values()) {
-    const hidden = !((!category || row.item.category === category) && (!query || row.search.includes(query)));
-    if (row.card.hidden !== hidden) row.card.hidden = hidden;
-    hasMatch ||= !hidden;
+function filterCatalog(feedback=false) {
+  const mount=catalogMount;
+  if (!mount) return;
+  const wasEmpty=!mount.empty.hidden;
+  const empty=mount.rows.size?"No components match this search or category."
+    :state.startup==="loading"?"Loading the local component catalog…"
+    :state.startup==="error"?"The runtime did not load the component library. Select Refresh connection to try again."
+    :"No catalog received from the desktop runtime.";
+  const visible=mount.library.filter(state.query,state.category,empty);
+  if (feedback && mount.rows.size && wasEmpty!==(visible===0)) {
+    announce(visible?"Matching components are available.":empty);
   }
-  if (empty.hidden !== hasMatch) {
-    empty.hidden = hasMatch;
-    // Announce transitions across zero results, not every keypress.
-    if (feedback && rows.size) announce(hasMatch ? "Matching components are available." : "No components match this search or category.");
-  }
-  if (!hasMatch) {
-    const message = rows.size ? "No components match this search or category."
-      : state.startup === "loading" ? "Loading the local component catalog…"
-      : "No catalog received from the desktop runtime.";
-    if (empty.textContent !== message) empty.textContent = message;
-  }
+  renderSelection();
 }
 
 async function runCheck(kind) {
@@ -482,106 +572,33 @@ function cancelCheck() {
   });
 }
 
-function confirmTerminal(action, origin) {
-  if (!Object.hasOwn(terminalActions,action) || !canLaunch(state,action) || modal.open || state.launching) return;
-  const components = action === "update" ? state.catalog.map(item => item.id).filter(id => state.selected.has(id)) : [];
-  if (action === "update" && (!components.length || catalogMount?.conflicted)) return;
-  state.handoff = {action, components, origin, route:state.view, focus:focusIdentity(origin)};
-  const details = terminalActions[action];
-  const command = [details.command,...components].join(" ");
-  modal.innerHTML = '<h2 id="dialog-title">' + details.title + '</h2><p id="dialog-body">Rusty Stack will request a terminal in ' + esc(scopeName(state).toLowerCase()) + '. Review the command and follow the steps there. Opening a terminal does not verify that the work finished.</p>'
-    + '<pre class="output" tabindex="0" role="region" aria-label="Command"><code>' + esc(command) + '</code></pre><p id="terminal-error" class="quiet" hidden role="alert"></p>'
-    + '<div class="actions"><button type="button" class="button ghost" data-dialog="close" autofocus>Cancel</button><button type="button" class="button primary" data-dialog="launch">' + icon("terminal") + 'Open terminal</button></div>';
-  modal.showModal();
-}
-
-async function launchTerminal() {
-  const handoff = state.handoff;
-  if (!handoff || !canLaunch(state,handoff.action)) return;
-  const {action,components} = handoff;
-  const launchButton = modal.querySelector('[data-dialog="launch"]');
-  const closeButton = modal.querySelector('[data-dialog="close"]');
-  const error = modal.querySelector("#terminal-error");
-  state.launching = true;
-  launchButton.disabled = true;
-  closeButton.disabled = true;
-  error.hidden = true;
-  launchButton.textContent = "Requesting terminal…";
-  try {
-    const receipt = new window.__TAURI__.core.Channel();
-    let accepted = false;
-    let earlyOutcome;
-    const settle = outcome => {
-      if (state.terminalReceipt !== receipt) return;
-      if (!accepted) {
-        earlyOutcome = outcome;
-        return;
-      }
-      state.terminalReceipt = null;
-      if (outcome?.detail) {
-        state.notice = {title:"Terminal launcher reported a problem",detail:outcome.detail,error:true};
-        announce("Terminal launcher reported a problem.");
-      }
-      const restoreFocus = state.view === handoff.route && document.activeElement === view;
-      render();
-      if (restoreFocus) refocus(handoff.focus);
-    };
-    receipt.onmessage = settle;
-    state.terminalReceipt = receipt;
-    await invoke("open_terminal",{action,components,receipt});
-    state.notice = {title:"Terminal launch requested",detail:"If a window opens, follow the prompts there. Use Workstation checks afterward to verify the outcome."};
-    state.launching = false;
-    accepted = true;
-    modal.close();
-    if (!earlyOutcome?.detail) announce("Terminal launch requested.");
-    if (earlyOutcome) settle(earlyOutcome);
-    else render();
-  } catch (err) {
-    state.terminalReceipt = null;
-    state.launching = false;
-    error.textContent = displayError(err,"Unable to request a terminal. You can run the shown command manually.");
-    error.hidden = false;
-    launchButton.innerHTML = icon("terminal") + "Open terminal";
-    launchButton.disabled = false;
-    closeButton.disabled = false;
-    launchButton.focus();
-  }
-}
-modal.addEventListener("cancel", event => {
-  if (state.launching) event.preventDefault();
-});
-modal.addEventListener("close", () => {
-  const handoff = state.handoff;
-  state.handoff = null;
-  const active = document.activeElement;
-  // The queued close event must not undo focus the user moved after closing.
-  if (handoff?.route !== state.view || (active !== document.body && active !== view && !modal.contains(active))) return;
-  if (handoff.origin.isConnected && !handoff.origin.disabled) handoff.origin.focus({preventScroll:true});
-  else if (handoff?.focus) refocus(handoff.focus);
-  else view.focus({preventScroll:true});
-});
-
 function selectWindowsTarget(next,control) {
-  if (state.platform!=="windows" || (next!=="native" && next!=="wsl2") || next===state.windowsTarget) return;
-  if (state.job || state.launching || state.terminalReceipt || modal.open || windowsView?.blocksSwitch()) {
-    control.value=state.windowsTarget;
+  if (state.platform!=="windows" || (next!=="native" && next!=="wsl2")) return false;
+  if (next===state.windowsTarget) return true;
+  if (!canSwitchTarget()) {
+    if (control) control.value=state.windowsTarget;
     announce("Finish or cancel the active operation before changing the target.");
-    return;
+    return false;
   }
   if (nativeSelected()) windowsView?.deactivate();
   state.windowsTarget=next;
+  operations.update({scope:activeScope(),targetLabel:scopeName(state),ready:false,terminal:false,blocked:false,catalog:[]});
+  if (!nativeSelected()) state.guide=readGuide(activeScope());
   try { localStorage.setItem(windowsTargetKey,next); } catch { /* This session still has a valid target. */ }
   legacyProbeRevision++;
   state.probing=false;
   state.result=null;
+  // Terminal outcomes belong to the host that produced them, not the new target.
+  state.notice=null;
   state.runtime={available:null,detail:"The selected runtime has not been checked."};
   state.capabilities={terminal:false,cargo:false};
   renderedRoute=null;
-  catalogMount=null;
+  disposeCatalog();
   checksView.reset();
   render();
   if (next==="wsl2" && state.startup==="ready") void refresh();
   announce(next==="native" ? "Windows (this PC) selected." : "Existing WSL 2 selected.");
+  return true;
 }
 
 function handleAction(action) {
@@ -601,6 +618,7 @@ function handleAction(action) {
     renderSelection();
     document.getElementById("catalog-search")?.focus();
   }
+  if (state.view==="overview" && action==="pause-intro") {state.guide.skipped=true;saveGuide();render();view.focus({preventScroll:true});announce("Welcome dismissed. Guided setup is always in navigation.");}
   if (state.view === "guide" && (action === "finish" || action === "skip")) {
     state.guide.finished = action === "finish" || state.guide.finished;
     state.guide.skipped = action === "skip";
@@ -625,8 +643,11 @@ document.addEventListener("click", event => {
   if (nativeAction) { if (event.isTrusted && nativeSelected()) windowsView?.handle(nativeAction,nativeId,control,state.view); return; }
   if (go && routes.includes(go)) navigate(go);
   if (action) handleAction(action);
-  if (check && !nativeSelected()) void runCheck(check);
-  if (terminal && !nativeSelected()) confirmTerminal(terminal,control);
+  if (check && event.isTrusted && !nativeSelected()) void runCheck(check);
+  if (terminal && !nativeSelected() && event.isTrusted) {
+    const ids=terminal==="update"?state.catalog.map(item=>item.id).filter(id=>state.selected.has(id)):[];
+    if (terminal!=="update" || (ids.length && !catalogMount?.conflicted)) void terminalReview.open(terminal,ids,control);
+  }
   if (state.view === "guide" && step !== undefined && Number(step) >= 0 && Number(step) <= finalStep) {
     state.guide.step = Number(step);
     state.guide.skipped = false;
@@ -634,8 +655,8 @@ document.addEventListener("click", event => {
     render();
     document.getElementById("guide-step-title").focus();
   }
-  if (dialog === "close") modal.close();
-  if (dialog === "launch") void launchTerminal();
+  if (event.isTrusted && dialog === "close") terminalReview.close();
+  if (event.isTrusted && dialog === "launch") void terminalReview.launch();
 });
 
 view.addEventListener("input", event => {
@@ -650,6 +671,7 @@ view.addEventListener("change", event => {
   const target = event.target;
   if (target.id === "windows-execution-target") { selectWindowsTarget(target.value,target); return; }
   if (target.id === "catalog-category") {
+    if (nativeSelected()) { windowsView?.category(target.value); return; }
     state.category = target.value;
     filterCatalog(true);
   }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {readFile} from "node:fs/promises";
 import {requiredNativeRecipes} from "../../packaging/qa/windows-native-installed-evidence.mjs";
 
 const catalog = {
@@ -14,11 +15,20 @@ const catalog = {
       verification:"Check the locally present launcher only.",scope:"Current user's Rusty Stack native directory"}
   ]
 };
+const hipGeneration="generation-A9z0V1q2KsA6xp7L";
 const findings=[
-  {id:"hip-fixture",status:"present",detail:"Found native SDK files, compute was not checked.",location:"C:/Fixture/RustyStack/HIP"},
+  {id:"hip-fixture",status:"present",detail:"Found native SDK files, compute was not checked.",location:"C:/Fixture/RustyStack/HIP",managedGeneration:hipGeneration},
   {id:"launcher-fixture",status:"incomplete",detail:"Native launcher files need attention."},
-  {id:"not-allowlisted",status:"present",detail:"Must not enter the separated native catalog."}
 ];
+
+async function inspectComponent(page,name) {
+  const selector=page.getByRole("list",{name:"Components",exact:true}).getByRole("button",{name,exact:true});
+  await selector.click();
+  const detail=page.getByRole("region",{name,exact:true});
+  await detail.waitFor();
+  assert.equal(await detail.getByRole("heading",{name,exact:true}).evaluate(node=>node===document.activeElement),true);
+  return detail;
+}
 
 export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOverflow}) {
   const route=(page,name)=>page.getByRole("navigation").getByRole("link",{name,exact:true}).click();
@@ -50,10 +60,23 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     assert.equal(await sdk.isVisible(),false);
     assert.equal(await launcher.isVisible(),true);
     await search.fill("");
+    const category=page.getByRole("combobox",{name:"Category"});
+    await category.selectOption("Gaming");
+    assert.equal(await sdk.isVisible(),false);
+    assert.equal(await launcher.isVisible(),true);
+    await category.selectOption("");
     await audit(page,"Windows native component inventory");
     await screenshot(page,"windows-native-library");
     await noOverflow(page,"Windows native catalog");
-    const install=sdk.getByRole("button",{name:"Install Windows HIP SDK fixture"});
+    const sdkDetail=await inspectComponent(page,"Windows HIP SDK fixture");
+    await screenshot(page,"library-compact-native");
+    await page.setViewportSize({width:1440,height:900});
+    await page.waitForFunction(()=>document.querySelector(".library-inspector-dock #library-inspector")?.hidden===false);
+    await noOverflow(page,"Windows native wide inspector");
+    await audit(page,"Windows native wide inspector");
+    await screenshot(page,"library-wide-native");
+    await page.setViewportSize({width:1000,height:700});
+    const install=sdkDetail.getByRole("button",{name:"Install Windows HIP SDK fixture"});
     await install.focus();
     await page.keyboard.press("Enter");
     const dialog=page.getByRole("dialog",{name:"Review native install"});
@@ -73,13 +96,16 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     assert.equal(await countCalls(page,"windows_native_apply"),0,"Synthetic clicks must not confirm installs");
     await dialog.getByRole("button",{name:"Confirm install"}).click();
     await page.getByText("Installer reported success",{exact:true}).waitFor();
-    await sdk.getByText("Install reported",{exact:true}).waitFor();
-    assert.equal(await sdk.getByText("Verification passed",{exact:true}).count(),0);
-    await sdk.getByRole("button",{name:"Verify Windows HIP SDK fixture"}).click();
-    await sdk.getByText("Verification passed",{exact:true}).waitFor();
+    await sdk.locator(".library-row-status").getByText("Install reported",{exact:true}).waitFor();
+    assert.equal(await sdk.locator(".library-row-status").getByText("Verification passed",{exact:true}).count(),0);
+    const hipVerify=sdkDetail.getByRole("button",{name:"Verify Windows HIP SDK fixture"});
+    assert.equal(await hipVerify.isDisabled(),true,"Installer status cannot authorize a Verify without discovery.");
+    await page.getByRole("button",{name:"Check this PC",exact:true}).click();
+    await hipVerify.click();
+    await sdk.locator(".library-row-status").getByText("Verification passed",{exact:true}).waitFor();
     assert.deepEqual(await page.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="windows_native_apply")),[
       ["windows_native_apply",{id:"hip-fixture",operation:"install"}],
-      ["windows_native_apply",{id:"hip-fixture",operation:"verify"}]
+      ["windows_native_apply",{id:"hip-fixture",operation:"verify",generation:hipGeneration}]
     ]);
     assert.equal(await countCalls(page,"probe_runtime"),0);
     await route(page,"Checks");
@@ -87,7 +113,7 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     await page.getByRole("button",{name:"Measure frame timing",exact:true}).click();
     await page.getByRole("button",{name:"Start 8-second capture",exact:true}).waitFor();
     await page.getByRole("button",{name:"Back",exact:true}).click();
-    await route(page,"Overview");
+    await route(page,"Workspace");
     await picker.selectOption("wsl2");
     await page.getByRole("button",{name:"CLI detected"}).waitFor();
     assert.equal(await countCalls(page,"probe_runtime"),1);
@@ -95,6 +121,19 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     await page.getByLabel("Select ROCm for review").waitFor();
     assert.equal(await page.locator("[data-native-card]").count(),0);
   } finally { await page.close(); }
+
+  const malformed=await newPage({viewport:{width:1000,height:700}},{
+    platform:"windows",native:catalog,nativeFindings:findings,malformedNativeDiscoveryAt:1,
+  });
+  try {
+    await malformed.goto(origin+"/#components");
+    await malformed.getByRole("button",{name:"Check this PC",exact:true}).click();
+    await malformed.getByRole("alert").getByText("Native discovery failed",{exact:true}).waitFor();
+    assert.deepEqual(await malformed.locator("[data-native-card]").evaluateAll(rows=>rows.map(row=>row.dataset.nativeCard)),
+      ["hip-fixture","launcher-fixture"]);
+    assert.equal(await malformed.locator("#catalog-list").getByText("Detected",{exact:true}).count(),0);
+    assert.equal(await countCalls(malformed,"windows_native_apply"),0);
+  } finally { await malformed.close(); }
 
   const raced=await newPage({viewport:{width:900,height:650}},
     {platform:"windows",native:catalog,nativeFindings:findings,deferNativeDiscovery:true});
@@ -112,9 +151,11 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
   } finally { await raced.close(); }
 
   const cancel=await newPage({viewport:{width:600,height:500},reducedMotion:"reduce"},
-    {platform:"windows",native:catalog,deferNativeApply:true});
+    {platform:"windows",native:catalog,nativeFindings:findings,deferNativeApply:true});
   try {
     await cancel.goto(origin+"/#components");
+    await cancel.getByRole("button",{name:"Check this PC",exact:true}).click();
+    await inspectComponent(cancel,"Windows HIP SDK fixture");
     await cancel.getByRole("button",{name:"Verify Windows HIP SDK fixture",exact:true}).click();
     const cancelButton=cancel.getByRole("button",{name:"Cancel native operation"});
     await cancelButton.focus();
@@ -125,10 +166,31 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     assert.equal(await meter.getAttribute("value"),"1");
     assert.equal(await meter.getAttribute("max"),"3");
     await cancelButton.click();
-    await cancel.getByText(/Native fixture canceled/).waitFor();
+    await cancel.getByText("Native operation canceled",{exact:true}).waitFor();
     assert.equal(await countCalls(cancel,"windows_native_cancel"),1);
     assert.equal(await countCalls(cancel,"probe_runtime"),0);
   } finally { await cancel.close(); }
+
+  const cancelOutcomes=[
+    {result:{ok:false,summary:"Attachment check refused."},headline:"Verification did not pass",unconfirmed:true},
+    {result:{ok:true,summary:"Verification completed before the cancellation took effect.",managedGeneration:hipGeneration},
+      headline:"Verification passed",unconfirmed:false},
+  ];
+  for (const {result,headline,unconfirmed} of cancelOutcomes) {
+    const page=await newPage({viewport:{width:980,height:620}},{platform:"windows",native:catalog,nativeFindings:findings,
+      deferNativeApply:true,nativeCancelResult:result});
+    try {
+      await page.goto(origin+"/#components");
+      await page.getByRole("button",{name:"Check this PC",exact:true}).click();
+      const sdk=await inspectComponent(page,"Windows HIP SDK fixture");
+      await sdk.getByRole("button",{name:"Verify Windows HIP SDK fixture",exact:true}).click();
+      await page.getByRole("button",{name:"Cancel native operation",exact:true}).click();
+      const report=page.getByRole("region",{name:"Last native operation"});
+      await report.getByText(headline,{exact:true}).waitFor();
+      assert.equal(await report.getByText(/did not confirm cancellation/).count(),unconfirmed?1:0);
+      assert.equal(await report.getByText("Native operation canceled",{exact:true}).count(),0);
+    } finally { await page.close(); }
+  }
 
   const directmlVerification="Runs a small ONNX test on the first AMD hardware adapter Windows lists, without CPU fallback.";
   const reviewedRecipes=[...requiredNativeRecipes,{
@@ -156,8 +218,8 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     assert.deepEqual(await installedShape.locator("[data-native-card]:not([hidden])").evaluateAll(nodes=>nodes.map(node=>node.dataset.nativeCard)),["rocm"]);
     for (let i=0;i<4;i++) await installedShape.keyboard.press("Backspace");
     for (const recipe of reviewedRecipes) {
-      const card=installedShape.getByRole("article",{name:recipe.name,exact:true});
-      await card.getByText(recipe.category,{exact:true}).waitFor();
+      const card=await inspectComponent(installedShape,recipe.name);
+      await card.getByText("COMPONENT / "+recipe.category,{exact:true}).waitFor();
       await card.getByText("Not installed",{exact:true}).waitFor();
       const action=card.getByRole("button",{name:recipe.installLabel,exact:true});
       await action.focus();
@@ -177,27 +239,67 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     }
     assert.equal(await countCalls(installedShape,"probe_runtime"),0);
     assert.equal(await countCalls(installedShape,"windows_native_apply"),0);
-    const directml=installedShape.getByRole("article",{name:"ONNX Runtime (DirectML)",exact:true});
+    const directml=await inspectComponent(installedShape,"ONNX Runtime (DirectML)");
+    const unavailable=directml.getByRole("button",{name:"Verify ONNX Runtime (DirectML)",exact:true});
+    assert.equal(await unavailable.isDisabled(),true);
+  } finally { await installedShape.close(); }
+
+  const directmlGeneration="generation-Q9z0V1q2KsA6xp7L";
+  const installedDirectml=await newPage({viewport:{width:980,height:650}},{platform:"windows",
+    native:{schema:1,components:[{...reviewedRecipes.at(-1),version:"1",verification:directmlVerification,
+      summary:"Fixture.",scope:"Current user managed directory",downloadBytes:99}]},
+    nativeFindings:[{id:"onnxruntime-directml",status:"present",detail:"Managed.",location:"C:/Fixture/DirectML",managedGeneration:directmlGeneration}]});
+  try {
+    await installedDirectml.goto(origin+"/#components");
+    await installedDirectml.getByRole("button",{name:"Check this PC",exact:true}).click();
+    const directml=await inspectComponent(installedDirectml,"ONNX Runtime (DirectML)");
     const verify=directml.getByRole("button",{name:"Verify ONNX Runtime (DirectML)",exact:true});
-    const consent=installedShape.getByRole("dialog",{name:"Review DirectML verification"});
+    const consent=installedDirectml.getByRole("dialog",{name:"Review DirectML verification"});
     await verify.click();
     await consent.getByText(directmlVerification,{exact:true}).waitFor();
     await consent.getByText(/GPU settings and environment stay unchanged/).waitFor();
-    await audit(installedShape,"Windows DirectML verification consent");
-    await noOverflow(installedShape,"Windows DirectML verification consent");
+    await audit(installedDirectml,"Windows DirectML verification consent");
+    await noOverflow(installedDirectml,"Windows DirectML verification consent");
     assert.equal(await consent.getByRole("button",{name:"Cancel",exact:true}).evaluate(node=>node===document.activeElement),true);
-    await installedShape.evaluate(()=>document.querySelector("dialog [data-native-action=apply]").click());
-    assert.equal(await countCalls(installedShape,"windows_native_apply"),0,"Synthetic clicks must not approve DirectML verification");
-    await installedShape.keyboard.press("Escape");
+    await installedDirectml.evaluate(()=>document.querySelector("dialog [data-native-action=apply]").click());
+    assert.equal(await countCalls(installedDirectml,"windows_native_apply"),0,"Synthetic clicks must not approve DirectML verification");
+    await installedDirectml.keyboard.press("Escape");
     await consent.waitFor({state:"hidden"});
-    assert.equal(await countCalls(installedShape,"windows_native_apply"),0,"Cancel must not start a DirectML workload");
+    assert.equal(await countCalls(installedDirectml,"windows_native_apply"),0,"Cancel must not start a DirectML workload");
     await verify.click();
     await consent.getByRole("button",{name:"Run DirectML check",exact:true}).click();
     await directml.getByText("Verification passed",{exact:true}).waitFor();
-    assert.deepEqual(await installedShape.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="windows_native_apply")),[
-      ["windows_native_apply",{id:"onnxruntime-directml",operation:"verify"}]
+    assert.deepEqual(await installedDirectml.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="windows_native_apply")),[
+      ["windows_native_apply",{id:"onnxruntime-directml",operation:"verify",generation:directmlGeneration}]
     ]);
-  } finally { await installedShape.close(); }
+  } finally { await installedDirectml.close(); }
+
+  const failedRefresh=await newPage({viewport:{width:950,height:650}},{platform:"windows",native:catalog,nativeFindings:findings,
+    nativeDiscoveryFailureAt:2,malformedNativeDiscoveryAt:3});
+  try {
+    await failedRefresh.goto(origin+"/#components");
+    const check=failedRefresh.getByRole("button",{name:"Check this PC",exact:true});
+    const sdk=await inspectComponent(failedRefresh,"Windows HIP SDK fixture");
+    const verify=sdk.getByRole("button",{name:"Verify Windows HIP SDK fixture",exact:true});
+    const deactivate=sdk.getByRole("button",{name:"Deactivate Windows HIP SDK fixture",exact:true});
+    await check.click();
+    await verify.click();
+    await sdk.getByText("Verification passed",{exact:true}).waitFor();
+    await check.click();
+    await failedRefresh.getByText("Fixture refresh failed.",{exact:true}).waitFor();
+    assert.equal(await verify.isDisabled(),true);
+    assert.equal(await sdk.getByText("Verification passed",{exact:true}).count(),0);
+    assert.equal(await deactivate.count(),0);
+    await sdk.getByText("Last checked; refresh required",{exact:true}).waitFor();
+    await check.click();
+    await failedRefresh.getByText("The Windows runtime returned an incomplete discovery report.",{exact:true}).waitFor();
+    assert.equal(await verify.isDisabled(),true);
+    await check.click();
+    await sdk.getByText("Detected",{exact:true}).waitFor();
+    assert.equal(await verify.isEnabled(),true);
+    assert.equal(await sdk.getByText("Verification passed",{exact:true}).count(),0,"A fresh observation cannot replay old proof.");
+    assert.equal(await countCalls(failedRefresh,"windows_native_apply"),1);
+  } finally { await failedRefresh.close(); }
 
   const small=await newPage({viewport:{width:300,height:660},forcedColors:"active",reducedMotion:"reduce"},
     {platform:"windows",native:catalog});
@@ -245,26 +347,36 @@ const graphicsFinding = {
 const graphicsCatalog = {...catalog,components:[...catalog.components,graphicsRecipe]};
 
 export async function verifyNativeManagement({newPage,origin,audit,screenshot,noOverflow}) {
+  const qualification=JSON.parse(await readFile(new URL("../../packaging/qa/windows-amdnr-qualification-contract.json",import.meta.url),"utf8"));
+  const {image:spec,report:proof,removal:retire}=qualification;
+  const nativeLabels=await readFile(new URL("../../engine/src/windows_native/graphics/dialogs.rs",import.meta.url),"utf8");
+  for (const title of Object.values(qualification.picker)) assert.ok(nativeLabels.includes('w!("'+title+'")'),
+    "The qualification title must be used by the actual native picker source: "+title);
+  const fileContract=await readFile(new URL("../../engine/src/windows_native/graphics/files.rs",import.meta.url),"utf8");
+  for (const refusal of [proof.collisionBeforeWrite,proof.collisionAtPublish]) assert.ok(fileContract.includes('"'+refusal+'"'));
+  const exact=(region,line)=>region.getByText(line,{exact:true}).waitFor();
   const calls=(page,command)=>page.evaluate(command=>window.fixtureCalls.filter(([name])=>name===command),command);
-  const config={platform:"windows",native:graphicsCatalog,nativeFindings:[...findings,graphicsFinding]};
+  const unrelated=findings.map(entry=>entry.id==="hip-fixture"?{id:entry.id,status:"incomplete"}:entry);
+  const config={platform:"windows",native:graphicsCatalog,nativeFindings:[...unrelated,graphicsFinding]};
   const page=await newPage({viewport:{width:940,height:670}},{
-    ...config,nativeImageResults:[
+    ...config,nativeWarpFixtureDetail:proof.warpProof,nativeImageResults:[
       {ok:false,cancelled:true,summary:"Windows file selection was dismissed."},
-      {error:"That output filename already exists. Choose a new file."},
-      {ok:true,summary:"Processed one new file.",location:"C:/Fixture/新規 image.pfm"}
+      {error:proof.collisionBeforeWrite},
+      {ok:true,summary:"New PFM saved.",detail:proof.mixSummary,location:"C:/Fixture/新規 image.pfm"},
+      {error:proof.collisionAtPublish}
     ]
   });
   try {
     await page.goto(origin+"/#components");
-    const stage=page.getByRole("article",{name:graphicsRecipe.name,exact:true});
+    const stage=await inspectComponent(page,graphicsRecipe.name);
     const verify=stage.getByRole("button",{name:"Verify "+graphicsRecipe.name,exact:true});
     const verifyHardware=stage.getByRole("button",{name:"Verify Direct3D GPU",exact:true});
-    const use=stage.getByRole("button",{name:"Use native graphics stage",exact:true});
-    const remove=stage.getByRole("button",{name:"Remove "+graphicsRecipe.name,exact:true});
-    const report=page.getByRole("region",{name:"Last native operation"});
-    const removal=page.getByRole("dialog",{name:"Review native removal"});
-    const image=page.getByRole("dialog",{name:"Use native graphics stage"});
-    const choose=image.getByRole("button",{name:"Choose PFM files"});
+    const use=stage.getByRole("button",{name:spec.use,exact:true});
+    const remove=stage.getByRole("button",{name:"Deactivate "+graphicsRecipe.name,exact:true});
+    const report=page.getByRole("region",{name:proof.scope,exact:true});
+    const removal=page.getByRole("dialog",{name:retire.title,exact:true});
+    const image=page.getByRole("dialog",{name:spec.use,exact:true});
+    const choose=image.getByRole("button",{name:spec.approve,exact:true});
     await stage.waitFor();
     assert.equal(await verify.isDisabled(),true);
     assert.equal(await verifyHardware.isDisabled(),true);
@@ -273,18 +385,19 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     await page.getByRole("button",{name:"Check this PC",exact:true}).click();
     await stage.getByText("Detected",{exact:true}).waitFor();
     assert.equal(await use.count(),0,"Detected is not verified");
-    assert.equal(await page.locator('[data-native-id="hip-fixture"][data-native-action="remove"]').count(),0,
-      "Plain presence does not confer ownership or permit removal");
-    assert.equal(await page.locator('[data-native-id="launcher-fixture"][data-native-action="remove"]').count(),0,
-      "Incomplete or externally detected recipes are not removable");
+    const launcher=await inspectComponent(page,"Standalone launcher fixture");
+    await launcher.getByText("Needs attention",{exact:true}).waitFor();
+    assert.equal(await launcher.getByRole("button",{name:/^Deactivate /}).count(),0,
+      "An incomplete recipe cannot acquire a generation-bound deactivation action.");
+    assert.equal(await launcher.getByRole("button",{name:"Verify Standalone launcher fixture",exact:true}).isDisabled(),true);
+    await inspectComponent(page,graphicsRecipe.name);
 
     await remove.focus();
     await page.keyboard.press("Enter");
-    await removal.getByText("Managed generation",{exact:true}).waitFor();
-    await removal.getByText(generation,{exact:true}).waitFor();
-    await removal.getByText(graphicsFinding.location,{exact:true}).waitFor();
-    await removal.getByText(/does not free disk space/).waitFor();
-    assert.equal(await removal.getByRole("button",{name:"Cancel",exact:true}).evaluate(node=>node===document.activeElement),true);
+    for (const clause of [retire.componentLabel,retire.generationLabel,retire.locationLabel,generation,graphicsFinding.location,retire.body,retire.scope]) {
+      await exact(removal,clause);
+    }
+    assert.equal(await removal.getByRole("button",{name:qualification.cancel,exact:true}).evaluate(node=>node===document.activeElement),true);
     await audit(page,"Windows remove managed generation review");
     await screenshot(page,"windows-native-removal-review");
     await page.keyboard.press("Escape");
@@ -294,20 +407,29 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
 
     await verify.click();
     await use.waitFor();
+    await exact(report,proof.verified);
+    await exact(report,proof.warpProof);
+    await exact(stage,proof.warpOnlyBadge);
+    assert.equal(await stage.getByText(proof.hardwareBadge,{exact:true}).count(),0);
     assert.deepEqual(await calls(page,"windows_native_apply"),[
       ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,backend:"warp"}]
     ]);
-    assert.equal(await page.getByRole("button",{name:"Use native graphics stage",exact:true}).count(),1);
+    assert.equal(await page.getByRole("button",{name:spec.use,exact:true}).count(),1);
 
     await use.focus();
     await page.keyboard.press("Enter");
-    await image.getByText(/reference image before denoising/).waitFor();
-    await image.getByText(/existing files are never overwritten/).waitFor();
-    assert.equal(await image.getByRole("button",{name:"Cancel",exact:true}).evaluate(node=>node===document.activeElement),true);
+    assert.equal(await image.locator("#dialog-body").textContent(),spec.body);
+    for (const clause of [spec.body,spec.mixPlan,spec.scope,spec.deviceProof]) await exact(image,clause);
+    const operation=image.getByRole("combobox",{name:spec.operationLabel,exact:true});
+    const device=image.getByRole("combobox",{name:spec.deviceLabel,exact:true});
+    const selection = field => field.evaluate(node=>node.selectedOptions[0].textContent);
+    assert.equal(await selection(operation),spec.mixLabel);
+    assert.equal(await selection(device),spec.warpLabel);
+    assert.equal(await image.getByRole("button",{name:qualification.cancel,exact:true}).evaluate(node=>node===document.activeElement),true);
     assert.equal(await image.getByRole("option",{name:"Reconstruct correction",exact:true}).count(),0,
       "Previously approved stage without a capability declaration must not advertise residual reconstruction");
     assert.equal(await image.getByLabel("Processing device").inputValue(),"warp");
-    assert.equal(await image.getByRole("option",{name:"Direct3D GPU (not verified)",exact:true}).isDisabled(),true);
+    assert.equal(await image.getByRole("option",{name:spec.unverifiedHardware,exact:true}).isDisabled(),true);
     // Even forcing an unverified DOM choice cannot start native file selection.
     await image.getByLabel("Processing device").evaluate(node=>{node.value="hardware";});
     await choose.click();
@@ -351,11 +473,14 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     await screenshot(page,"windows-native-image-transfer");
     await noOverflow(page,"Windows graphics stage review");
     await choose.click();
-    await report.getByText(/That output filename already exists/).waitFor();
+    await exact(report,proof.imageFailed);
+    await exact(report,graphicsRecipe.name+": "+proof.collisionBeforeWrite);
     assert.equal(await report.getByText(/New output/).count(),0);
     await use.click();
     await choose.click();
-    await report.getByText("New PFM image saved",{exact:true}).waitFor();
+    await exact(report,proof.saved);
+    await exact(report,graphicsRecipe.name+": New PFM saved.");
+    await exact(report,proof.mixSummary);
     await report.getByText("C:/Fixture/新規 image.pfm",{exact:true}).waitFor();
     const imageCalls=[
       ["windows_native_image",{generation,kind:"mix",backend:"warp",settings:{detail:0.65,colour:0.25}}],
@@ -383,14 +508,21 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     await page.emulateMedia({forcedColors:"none",reducedMotion:"no-preference"});
     await page.setViewportSize({width:940,height:670});
 
+    await use.click();
+    await choose.click();
+    await exact(report,proof.imageFailed);
+    await exact(report,graphicsRecipe.name+": "+proof.collisionAtPublish);
+    assert.equal(await report.getByText(/New output/).count(),0);
+    assert.deepEqual(await calls(page,"windows_native_image"),[...imageCalls,imageCalls[0]]);
+
     await remove.click();
     await page.evaluate(()=>document.querySelector("dialog [data-native-action=apply]").click());
     assert.equal((await calls(page,"windows_native_apply")).length,2,"Synthetic clicks must not confirm removal");
-    await removal.getByRole("button",{name:"Deactivate and keep files",exact:true}).click();
-    await report.getByText("Managed installation deactivated",{exact:true}).waitFor();
+    await removal.getByRole("button",{name:retire.approve,exact:true}).click();
+    await exact(report,proof.removed);
     await report.getByText(/Retained files:/).waitFor();
     await report.getByText(/removed-J9z0V1q2KsA6xp7L/).waitFor();
-    await report.getByText(/No space was reclaimed/).waitFor();
+    await exact(report,proof.retained);
     await stage.getByText("Inactive",{exact:true}).waitFor();
     assert.equal(await use.count(),0);
     assert.equal(await remove.count(),0);
@@ -408,7 +540,7 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
   try {
     await stale.goto(origin+"/#components");
     await stale.getByRole("button",{name:"Check this PC",exact:true}).click();
-    const stage=stale.getByRole("article",{name:graphicsRecipe.name,exact:true});
+    const stage=await inspectComponent(stale,graphicsRecipe.name);
     await stage.getByText("Detected",{exact:true}).waitFor();
     await stage.getByRole("button",{name:"Verify "+graphicsRecipe.name,exact:true}).click();
     const use=stage.getByRole("button",{name:"Use native graphics stage",exact:true});
@@ -421,7 +553,7 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     assert.equal(await image.getByRole("option",{name:"Direct3D GPU (not verified)",exact:true}).isDisabled(),true);
     assert.equal(await image.getByLabel("Processing device").inputValue(),"warp");
     await stale.keyboard.press("Escape");
-    await stage.getByRole("button",{name:"Remove "+graphicsRecipe.name,exact:true}).click();
+    await stage.getByRole("button",{name:"Deactivate "+graphicsRecipe.name,exact:true}).click();
     const modal=stale.getByRole("dialog",{name:"Review native removal"});
     assert.equal(await modal.evaluate(node=>node.scrollWidth<=node.clientWidth),true);
     await audit(stale,"Windows remove at 300 CSS px forced colors");
@@ -445,7 +577,7 @@ export async function verifyResidualStage({newPage,origin,audit,screenshot,noOve
   const imageCalls=()=>page.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="windows_native_image"));
   try {
     await page.goto(origin+"/#components");
-    const stage=page.getByRole("article",{name:graphicsRecipe.name,exact:true});
+    const stage=await inspectComponent(page,graphicsRecipe.name);
     const launch=stage.getByRole("button",{name:"Use native graphics stage",exact:true});
     await stage.waitFor();
     assert.equal(await launch.count(),0);
@@ -506,7 +638,7 @@ export async function verifyNativeStageCredits({newPage,origin,audit,noOverflow}
     {platform:"windows",native:{schema:1,components:[...ordinaryRecipes,qualified]},nativeFindings:[graphicsFinding]});
   try {
     await page.goto(origin+"/#components");
-    const stage=page.getByRole("article",{name:qualified.name,exact:true});
+    const stage=await inspectComponent(page,qualified.name);
     const details=stage.locator("details");
     const toggle=details.locator("summary");
     await toggle.getByText("Source and credits",{exact:true}).waitFor();
@@ -547,7 +679,7 @@ export async function verifyNativeStageCredits({newPage,origin,audit,noOverflow}
     {platform:"windows",native:{schema:1,components:ordinaryRecipes}});
   try {
     await ordinary.goto(origin+"/#components");
-    await ordinary.getByRole("article",{name:"Standalone launcher fixture",exact:true}).waitFor();
+    await inspectComponent(ordinary,"Standalone launcher fixture");
     assert.equal(await ordinary.getByText("Source and credits",{exact:true}).count(),0);
     assert.equal(await ordinary.locator("#native-stage-credit-text").count(),0);
     assert.equal(await ordinary.locator("body").textContent().then(text=>text.includes(leak)),false);

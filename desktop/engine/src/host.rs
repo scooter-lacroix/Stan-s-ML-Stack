@@ -1,6 +1,10 @@
 use super::{
-    checked_selection,
+    install_options::{INSTALL_OPTIONS_SCHEMA, INSTALL_OPTIONS_UNAVAILABLE},
     process::{self, Report},
+    workstation_plan::{
+        describe_host_action, Disposition, HostActionPlan, HostActionRequest, HostActionTarget,
+        HostCheckRequest,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{path::Path, process::Stdio, time::Duration};
@@ -37,16 +41,43 @@ impl Host {
             "native"
         }
     }
+    async fn action_target(self) -> Result<HostActionTarget, String> {
+        match self {
+            Self::Linux => Ok(HostActionTarget::Linux {}),
+            Self::Flatpak => Ok(HostActionTarget::FlatpakHost {}),
+            Self::Windows => {
+                #[cfg(windows)]
+                return Ok(HostActionTarget::Wsl2 {
+                    distribution: super::wsl::default_distribution(&wsl_executable()?).await?,
+                });
+                #[cfg(not(windows))]
+                Err("Windows host requested on a non-Windows machine.".into())
+            }
+        }
+    }
     async fn command(self, visible: bool) -> Result<Command, String> {
-        let mut cmd = match self {
-            Self::Linux => {
+        self.command_for(visible, None).await
+    }
+    async fn command_for(
+        self,
+        visible: bool,
+        reviewed: Option<&HostActionTarget>,
+    ) -> Result<Command, String> {
+        let current = self.action_target().await?;
+        current.confirm(reviewed)?;
+        Self::bound_command(&current, visible)
+    }
+
+    fn bound_command(target: &HostActionTarget, visible: bool) -> Result<Command, String> {
+        let mut cmd = match target {
+            HostActionTarget::Linux {} => {
                 let mut c = Command::new("/bin/sh");
                 c.current_dir("/");
                 #[cfg(unix)]
                 super::host_env::clean_appimage_environment(&mut c);
                 c
             }
-            Self::Flatpak => {
+            HostActionTarget::FlatpakHost {} => {
                 let mut c = Command::new("/usr/bin/flatpak-spawn");
                 c.args(["--host", "--directory=/"]);
                 if !visible {
@@ -55,22 +86,30 @@ impl Host {
                 c.arg("/bin/sh");
                 c
             }
-            Self::Windows => {
+            HostActionTarget::Wsl2 { distribution } => {
                 #[cfg(windows)]
                 {
                     use std::os::windows::process::CommandExt;
-                    let wsl = wsl_executable()?;
-                    let distro = super::wsl::default_distribution(&wsl).await?;
-                    let mut c = std::process::Command::new(wsl);
+                    let mut c = std::process::Command::new(wsl_executable()?);
                     // NEW_CONSOLE is for explicitly confirmed terminal handoffs only.
                     c.creation_flags(if visible { 0x10 } else { 0x08000000 });
                     let mut c = Command::from(c);
                     c.env("WSL_UTF8", "1");
-                    c.args(["--distribution", &distro, "--cd", "/", "--exec", "/bin/sh"]);
+                    c.args([
+                        "--distribution",
+                        distribution,
+                        "--cd",
+                        "/",
+                        "--exec",
+                        "/bin/sh",
+                    ]);
                     c
                 }
                 #[cfg(not(windows))]
-                return Err("Windows host requested on a non-Windows machine.".into());
+                {
+                    let _ = distribution;
+                    return Err("Windows host requested on a non-Windows machine.".into());
+                }
             }
         };
         cmd.args(["-c", HOST, "rusty-stack-desktop"]);
@@ -199,6 +238,27 @@ pub enum Check {
 pub async fn check(
     host: Host,
     kind: Check,
+    cancel: watch::Receiver<bool>,
+) -> Result<Report, process::RunError> {
+    let verb = match kind {
+        Check::Scan => "scan",
+        Check::Verify => "verify",
+        Check::Benchmarks => "benchmarks",
+    };
+    run_host_check(host, &[verb], cancel).await
+}
+
+pub async fn check_host(
+    host: Host,
+    request: HostCheckRequest,
+    cancel: watch::Receiver<bool>,
+) -> Result<Report, process::RunError> {
+    run_host_check(host, &request.arguments()?, cancel).await
+}
+
+async fn run_host_check(
+    host: Host,
+    arguments: &[&str],
     mut cancel: watch::Receiver<bool>,
 ) -> Result<Report, process::RunError> {
     let mut c = tokio::select! {
@@ -208,41 +268,53 @@ pub async fn check(
         }
         result = host.command(false) => result?,
     };
-    c.arg(match kind {
-        Check::Scan => "scan",
-        Check::Verify => "verify",
-        Check::Benchmarks => "benchmarks",
-    });
+    c.args(arguments);
     process::run(c, Duration::from_secs(180), cancel).await
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Action {
-    Setup,
-    Install,
-    Update,
-}
-pub async fn open_terminal(
+pub async fn preview_host_action(
     host: Host,
-    action: Action,
-    components: Vec<String>,
+    request: &HostActionRequest,
+) -> Result<HostActionPlan, String> {
+    let mut plan = describe_host_action(request)?;
+    if matches!(plan.disposition, Disposition::Terminal) {
+        let target = host.action_target().await?;
+        if request.has_install_options() {
+            let mut cmd = Host::bound_command(&target, false)?;
+            cmd.arg("install-options-schema");
+            let (_hold, cancel) = watch::channel(false);
+            let supported = process::run(cmd, Duration::from_secs(8), cancel)
+                .await
+                .is_ok_and(|receipt| {
+                    receipt.ok
+                        && !receipt.output_truncated
+                        && receipt.output == INSTALL_OPTIONS_SCHEMA
+                });
+            if !supported {
+                return Err(INSTALL_OPTIONS_UNAVAILABLE.into());
+            }
+        }
+        plan.target = Some(target);
+    }
+    Ok(plan)
+}
+
+pub async fn open_host_terminal(
+    host: Host,
+    request: HostActionRequest,
+    confirmed: bool,
+    target: HostActionTarget,
 ) -> Result<crate::terminal::Terminal, String> {
-    let verb = match action {
-        Action::Update => {
-            checked_selection(&components)?;
-            "update"
-        }
-        _ if !components.is_empty() => {
-            return Err("This action does not take component IDs.".into())
-        }
-        Action::Setup => "setup",
-        Action::Install => "install",
-    };
-    let mut command = host.command(true).await?;
-    command
-        .args(["launch", host.platform(), verb])
-        .args(components);
+    launch_terminal(host, &request.terminal_arguments(confirmed)?, &target).await
+}
+
+async fn launch_terminal(
+    host: Host,
+    arguments: &[&str],
+    reviewed: &HostActionTarget,
+) -> Result<crate::terminal::Terminal, String> {
+    let mut command = host.command_for(true, Some(reviewed)).await?;
+    command.args(["launch", host.platform()]).args(arguments);
     // Leave the new Windows console and all of its interactive streams intact.
     let capture_diagnostics = host != Host::Windows;
     if capture_diagnostics {

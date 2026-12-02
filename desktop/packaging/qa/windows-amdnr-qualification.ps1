@@ -10,7 +10,7 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $receipt=[ordered]@{
     schemaVersion=1; status='unverified'; phase='preflight'; step='preflight'; failureCode=$null; elapsedMs=$null; appSha256=$null
-    install=$null; warp=$null; image=$null; removal=$null; filePicker=$null
+    library=$null; install=$null; warp=$null; image=$null; temporal=$null; removal=$null; filePicker=$null
     physicalHardware='not-tested'; neuralInference='not-tested'; scratchCleaned=$false
 }
 $phase='preflight'
@@ -25,11 +25,11 @@ function Get-QualificationFailureCode([Exception] $Failure) {
     # file paths or dumps. Match only exact stable codes, including wrapped
     # MethodInvocationException causes, or class the sanitized failure.
     $allowed=@(
-        'app-digest-mismatch', 'bundled-copy-mismatch', 'catalog-nav-unavailable',
+        'app-digest-mismatch', 'bundled-copy-mismatch', 'catalog-nav-unavailable', 'qualification-contract-invalid', 'selected-graphics-generation-changed',
         'deactivated-state-not-witnessed', 'discovery-control-unavailable', 'existing-managed-state',
         'filtered-catalog-state-unverified', 'fixture-output-not-new', 'fresh-managed-state-not-witnessed',
         'image-control-default-changed', 'image-input-or-output-integrity', 'image-review-unavailable',
-        'image-safety-disclosure-missing', 'image-warp-dispatch-not-confirmed', 'install-consent-unavailable',
+        'image-safety-disclosure-missing', 'image-warp-dispatch-not-confirmed', 'install-consent-unavailable', 'image-conservative-focus-missing', 'removal-safety-disclosure-missing',
         'installed-app-exited', 'installed-foreground-unavailable', 'installed-hwnd-unavailable',
         'installed-managed-state-not-witnessed', 'installed-uia-unavailable', 'installed-window-did-not-resume',
         'internal-install-evidence-missing', 'internal-install-scope-missing', 'internal-recipe-unavailable',
@@ -37,7 +37,7 @@ function Get-QualificationFailureCode([Exception] $Failure) {
         'native-catalog-unavailable', 'native-default-unavailable', 'native-file-dialog-did-not-accept',
         'native-file-dialog-not-owned', 'native-file-dialog-not-witnessed', 'native-filename-field-not-unique',
         'native-filename-field-unverified', 'native-filename-fixture-outside-scope', 'native-filename-scope-unbounded', 'native-filename-not-typed', 'native-interactive-windows-required', 'native-overview-unavailable',
-        'native-pfm-not-saved', 'native-search-not-fresh-editable', 'native-search-unavailable',
+        'native-pfm-not-saved', 'native-search-not-fresh-editable','native-search-not-unique', 'native-search-unavailable',
         'native-target-not-selected', 'native-target-selector-unavailable', 'non-plain-path',
         'not-current-user-internal-nsis', 'operation-unlocked-before-verifying', 'output-collision-mutated-files',
         'output-collision-not-refused', 'oversized-receipt', 'owned-app-still-running',
@@ -50,7 +50,13 @@ function Get-QualificationFailureCode([Exception] $Failure) {
         'uia-key-not-delivered', 'uia-lost-foreground', 'uia-no-readable-value',
         'uia-not-owned', 'uia-reveal-not-witnessed', 'uia-wrong-control', 'unexpected-legacy-catalog',
         'unfiltered-rocm-card-unavailable', 'verified-stage-not-usable', 'warp-sample-receipt-invalid',
-        'warp-verification-not-passed', 'wrong-product'
+        'warp-verification-not-passed', 'wrong-product',
+        'library-inspector-not-witnessed', 'temporal-select-missing', 'temporal-select-not-witnessed',
+        'temporal-number-not-witnessed', 'temporal-defaults-not-witnessed', 'temporal-mode-plan-not-witnessed',
+        'temporal-picker-scope', 'temporal-output-not-new', 'temporal-pair-not-saved',
+        'temporal-pair-inventory', 'temporal-pfm-size', 'temporal-pfm-header', 'temporal-pfm-nonfinite',
+        'temporal-pfm-numeric', 'temporal-warp-receipt-not-witnessed', 'temporal-carry-not-distinct',
+        'temporal-cancel-not-witnessed', 'temporal-collision-not-witnessed', 'temporal-fixture-changed'
     )
     $category='unexpected-qualification-error'
     $cause=$Failure
@@ -70,12 +76,37 @@ function Get-QualificationFailureCode([Exception] $Failure) {
     return $category
 }
 
-function Get-QualificationExpectedMixText([string] $RecipeName) {
-    # The installed UI includes the exact recipe prefix in this same text
-    # node. Use an explicit code point: Windows PowerShell 5.1 reads this
-    # repository script as ANSI without a UTF-8 BOM.
-    $expected=$RecipeName+': Processed 2 '+[char]0x00D7+' 2 pixels using the warp Direct3D image stage.'
-    return '^'+[Regex]::Escape($expected)+'$'
+function Get-QualificationExactTextPattern([string] $Expected) {
+    if ([string]::IsNullOrWhiteSpace($Expected)) { throw 'qualification-contract-invalid' }
+    return '\A'+[Regex]::Escape($Expected)+'\z'
+}
+
+function Assert-QualificationSelection([string] $Pointer,[string] $Generation,[string] $Hash) {
+    if ((Read-QualificationReceipt $Pointer).generation -cne $Generation -or
+        (Get-QualificationHash $Pointer) -cne $Hash) { throw 'selected-graphics-generation-changed' }
+}
+
+function Find-QualificationLibraryRow([string] $Name) {
+    $list=Find-QualificationNamed $automation 'Components' ([System.Windows.Automation.ControlType]::List)
+    return Find-QualificationNamed $list $Name ([System.Windows.Automation.ControlType]::Button)
+}
+function Find-QualificationInspector([string] $Name,[string] $Child) {
+    # The WebView accessibility projection of #library-inspector is the
+    # named details region, distinct from the collapsed library row button.
+    $scope=Find-QualificationScope $Name 'Close details'
+    if ($null -ne $scope -and (Find-QualificationNamed $scope 'Component ID') -and
+        (Find-QualificationNamed $scope $Child)) { return $scope }
+    return $null
+}
+function Assert-QualificationImageScope {
+    param([System.Windows.Automation.AutomationElement] $Dialog)
+    $spec=$qualificationContract.image
+    $deviceProof='Only backends verified for this generation can be selected. WARP runs in software. Direct3D GPU uses the adapter verified in this session, with no software fallback. If that adapter is unavailable, verify again.'
+    foreach ($statement in @($spec.body,$deviceProof,$spec.scope,$spec.mixPlan)) {
+        if (-not (Confirm-QualificationExactText $Dialog $statement)) { throw 'image-safety-disclosure-missing' }
+    }
+    $cancel=Find-QualificationNamed $Dialog $qualificationContract.cancel ([System.Windows.Automation.ControlType]::Button)
+    if ($null -eq $cancel -or -not $cancel.Current.HasKeyboardFocus) { throw 'image-conservative-focus-missing' }
 }
 
 function Get-QualificationHash([string] $Path) {
@@ -140,7 +171,9 @@ try {
     $bundled=Join-Path $installedDir 'amd-nr-internal'
     Assert-QualificationPlain $bundled $true
     $assetNames=@('rusty-amd-nr-stage.exe','AMDNR_NOTICE.txt','COPYING','provenance.json',
-        'source\desktop\components\amd-nr\src\direct3d.cpp')
+        'source\desktop\components\amd-nr\src\direct3d.cpp',
+        'source\desktop\components\amd-nr\src\temporal.cpp',
+        'source\desktop\components\amd-nr\src\temporal-file.cpp')
     $assetHashes=@{}
     foreach ($asset in $assetNames) {
         $file=Join-Path $bundled $asset
@@ -163,6 +196,13 @@ try {
     $step='load-native-uia-helper'
     . (Join-Path $PSScriptRoot 'windows-amdnr-qualification-uia.ps1')
     . (Join-Path $PSScriptRoot 'windows-amdnr-qualification-fixture.ps1')
+    . (Join-Path $PSScriptRoot 'windows-amdnr-temporal-qualification.ps1')
+    $step='load-reviewed-qualification-contract'
+    $contractPath=Join-Path $PSScriptRoot 'windows-amdnr-qualification-contract.json'
+    Assert-QualificationPlain $contractPath $false
+    if ((Get-Item -LiteralPath $contractPath).Length -gt 8192) { throw 'qualification-contract-invalid' }
+    $qualificationContract=[IO.File]::ReadAllText($contractPath) | ConvertFrom-Json
+    if ($qualificationContract.schemaVersion -ne 1) { throw 'qualification-contract-invalid' }
     $phase='launch-and-discover'
     $step='start-registered-app'
     $launch=[Diagnostics.ProcessStartInfo]::new($InstalledApp)
@@ -187,7 +227,7 @@ try {
     $automation=[System.Windows.Automation.AutomationElement]::FromHandle($window)
     if ($null -eq $automation -or $automation.Current.ProcessId -ne $app.Id) { throw 'installed-uia-unavailable' }
     $step='verify-clean-native-overview'
-    $null=Wait-QualificationState { Find-QualificationNamed $automation 'Your ML workstation.' } 'native-overview-unavailable'
+    $null=Wait-QualificationState { Find-QualificationNamed $automation 'Control room' } 'native-overview-unavailable'
     $null=Wait-QualificationState { Find-QualificationNamed $automation 'Ready to check this PC' } 'native-default-unavailable'
     Confirm-QualificationNativeTarget
     $step='activate-components-hyperlink'
@@ -196,24 +236,31 @@ try {
     } 'catalog-nav-unavailable'
     Enter-QualificationControl $catalogLink 'Components' -Hyperlink
     $step='verify-native-component-library'
-    $null=Wait-QualificationState { Find-QualificationNamed $automation 'Explore components.' } 'native-catalog-unavailable'
+    $null=Wait-QualificationState { Find-QualificationNamed $automation 'Component library' } 'native-catalog-unavailable'
     if (Find-QualificationNamed $automation 'Select ROCm for review') { throw 'unexpected-legacy-catalog' }
     $name='AMDNR image stages'
     $install='Install bundled image stages'
     $step='verify-unfiltered-stage-and-rocm'
-    $null=Wait-QualificationState { Find-QualificationScope $name $install } 'internal-recipe-unavailable'
-    $null=Wait-QualificationState { Find-QualificationScope 'AMD ROCm SDK' 'Install ROCm SDK' } 'unfiltered-rocm-card-unavailable'
+    $null=Wait-QualificationState { Find-QualificationLibraryRow $name } 'internal-recipe-unavailable'
+    $null=Wait-QualificationState { Find-QualificationLibraryRow 'AMD ROCm SDK' } 'unfiltered-rocm-card-unavailable'
     $step='type-owned-catalog-filter'
     $search=Wait-QualificationState {
-        Find-QualificationNamed $automation 'Search native components' ([System.Windows.Automation.ControlType]::Edit)
+        Find-QualificationCatalogSearch
     } 'native-search-unavailable'
     Type-QualificationRecipe $search
-    $step='verify-scoped-filtered-card'
-    $card=Wait-QualificationState {
-        param($stageName,$installLabel)
-        $scope=Find-QualificationScope $stageName $installLabel
-        if ($null -ne $scope -and -not (Find-QualificationScope 'AMD ROCm SDK' 'Install ROCm SDK')) { return $scope }
-    } 'filtered-catalog-state-unverified' 8 -QualificationProbeArgs @($name,$install)
+    $step='verify-filtered-library-row'
+    $row=Wait-QualificationState {
+        $stageRow=Find-QualificationLibraryRow $name
+        if ($null -ne $stageRow -and -not (Find-QualificationLibraryRow 'AMD ROCm SDK')) { return $stageRow }
+    } 'filtered-catalog-state-unverified' 8
+    $step='open-exact-library-inspector'
+    if (Find-QualificationInspector $name $install) { throw 'library-inspector-not-witnessed' }
+    Enter-QualificationControl $row $name
+    $card=Wait-QualificationState { Find-QualificationInspector $name $install } 'library-inspector-not-witnessed'
+    if (-not (Find-QualificationNamed $card 'Per-user scope') -or -not (Find-QualificationNamed $card 'amd-nr-stage')) {
+        throw 'library-inspector-not-witnessed'
+    }
+    $receipt.library=@{nativeRowOpened=$true; inspectorScoped=$true; exactRecipe=$true; nativeFilterWitnessed=$true}
     $step='activate-real-readonly-discovery'
     $discover=Wait-QualificationState {
         Find-QualificationNamed $automation 'Check this PC' ([System.Windows.Automation.ControlType]::Button)
@@ -222,7 +269,7 @@ try {
     $step='verify-fresh-managed-state'
     $card=Wait-QualificationState {
         param($stageName,$installLabel)
-        $found=Find-QualificationScope $stageName $installLabel
+        $found=Find-QualificationInspector $stageName $installLabel
         if ($null -ne $found -and (Find-QualificationNamed $found 'Not installed')) { $found }
     } 'fresh-managed-state-not-witnessed' -QualificationProbeArgs @($name,$install)
 
@@ -269,7 +316,7 @@ try {
     Enter-QualificationControl (Find-QualificationNamed $automation 'Check this PC') 'Check this PC'
     $step='verify-installed-discovery-state'
     $card=Wait-QualificationState {
-        $found=Find-QualificationScope $name $install
+        $found=Find-QualificationInspector $name $install
         if ($null -ne $found -and (Find-QualificationNamed $found 'Detected')) { $found }
     } 'installed-managed-state-not-witnessed'
     if (Find-QualificationNamed $card 'Use native graphics stage') { throw 'operation-unlocked-before-verifying' }
@@ -277,11 +324,20 @@ try {
     $step='activate-exact-warp-verification'
     Enter-QualificationControl (Find-QualificationNamed $card "Verify $name") "Verify $name"
     $step='verify-software-renderer-sample-count'
-    $report=Wait-QualificationState { Find-QualificationScope 'Last native operation' 'Verification passed' } 'warp-verification-not-passed' 70
-    if (-not (Confirm-QualificationText $report '^Microsoft WARP software Direct3D passed 282 checked samples \(vendor 1414\)\. This is not a neural-inference test\.$')) {
+    $report=Wait-QualificationState {
+        Find-QualificationScope $qualificationContract.report.scope $qualificationContract.report.verified
+    } 'warp-verification-not-passed' 70
+    if (-not (Confirm-QualificationExactText $report $qualificationContract.report.warpProof)) {
         throw 'warp-sample-receipt-invalid'
     }
-    $receipt.warp=@{backend='warp';samples=282;vendorId=5140;physicalHardwareClaimed=$false}
+    Assert-QualificationSelection $cursor $selected.generation $selectedHash
+    $verifiedCard=Find-QualificationInspector $name $qualificationContract.image.use
+    if ($null -eq $verifiedCard -or
+        $null -eq (Find-QualificationNamed $verifiedCard $qualificationContract.report.warpOnlyBadge) -or
+        $null -ne (Find-QualificationNamed $verifiedCard $qualificationContract.report.hardwareBadge)) {
+        throw 'warp-sample-receipt-invalid'
+    }
+    $receipt.warp=@{backend='warp';samples=282;vendorId=5140;physicalHardwareClaimed=$false;generationMatched=$true}
 
     $phase='synthetic-pfm'
     $step='create-synthetic-pfm-inputs'
@@ -297,18 +353,17 @@ try {
     if (Test-Path -LiteralPath $output) { throw 'fixture-output-not-new' }
 
     function Use-QualificationImage {
+        $spec=$qualificationContract.image
         $script:step='open-verified-file-only-stage'
-        $ready=Wait-QualificationState { Find-QualificationScope $name 'Use native graphics stage' } 'verified-stage-not-usable'
-        Enter-QualificationControl (Find-QualificationNamed $ready 'Use native graphics stage') 'Use native graphics stage'
+        Assert-QualificationSelection $cursor $selected.generation $selectedHash
+        $ready=Wait-QualificationState { Find-QualificationInspector $name $spec.use } 'verified-stage-not-usable'
+        Enter-QualificationControl (Find-QualificationNamed $ready $spec.use) $spec.use
         $script:step='verify-file-only-scope-and-device'
-        $imageDialog=Wait-QualificationState { Find-QualificationScope 'Use native graphics stage' 'Choose PFM files' } 'image-review-unavailable'
-        if (-not (Confirm-QualificationText $imageDialog '^Verification used WARP, not a physical GPU\.') -or
-            -not (Confirm-QualificationText $imageDialog 'Your inputs stay unchanged; existing files are never overwritten\.')) {
-            throw 'image-safety-disclosure-missing'
-        }
-        $op=Find-QualificationNamed $imageDialog 'Operation' ([System.Windows.Automation.ControlType]::ComboBox)
-        $device=Find-QualificationNamed $imageDialog 'Processing device' ([System.Windows.Automation.ControlType]::ComboBox)
-        foreach ($pair in @(@($op,'Mix detail and colour'),@($device,'WARP (software)'))) {
+        $imageDialog=Wait-QualificationState { Find-QualificationScope $spec.use $spec.approve } 'image-review-unavailable'
+        Assert-QualificationImageScope $imageDialog
+        $op=Find-QualificationNamed $imageDialog $spec.operationLabel ([System.Windows.Automation.ControlType]::ComboBox)
+        $device=Find-QualificationNamed $imageDialog $spec.deviceLabel ([System.Windows.Automation.ControlType]::ComboBox)
+        foreach ($pair in @(@($op,$spec.mixLabel),@($device,$spec.warpLabel))) {
             $control=$pair[0]; $expected=$pair[1]
             $pattern=$null
             if ($null -eq $control -or
@@ -321,13 +376,14 @@ try {
             if ($selectedOptions.Length -ne 1 -or $selectedOptions[0].Current.Name -cne $expected) { throw 'image-control-default-changed' }
         }
         $script:step='confirm-file-only-operation'
-        Enter-QualificationControl (Find-QualificationNamed $imageDialog 'Choose PFM files') 'Choose PFM files'
+        Assert-QualificationSelection $cursor $selected.generation $selectedHash
+        Enter-QualificationControl (Find-QualificationNamed $imageDialog $spec.approve) $spec.approve
         $script:step='pick-owned-reference-file'
-        Set-QualificationFilename 'Choose the reference PFM before denoising' $first
+        Set-QualificationFilename $qualificationContract.picker.reference $first $qualificationContract.picker
         $script:step='pick-owned-denoised-file'
-        Set-QualificationFilename 'Choose the already-denoised PFM' $second
+        Set-QualificationFilename $qualificationContract.picker.denoised $second $qualificationContract.picker
         $script:step='pick-owned-output-file'
-        Set-QualificationFilename 'Save as a new RGB PFM (no overwrite)' $output
+        Set-QualificationFilename $qualificationContract.picker.output $output $qualificationContract.picker
         $script:step='resume-owned-app-after-file-picker'
         $null=Wait-QualificationState {
             if ([RustyAmdNrQaNative]::GetForegroundWindow() -eq $window) { $true }
@@ -335,8 +391,11 @@ try {
     }
     Use-QualificationImage
     $step='verify-native-warp-output-receipt'
-    $imageReport=Wait-QualificationState { Find-QualificationScope 'Last native operation' 'New PFM image saved' } 'native-pfm-not-saved' 250
-    if (-not (Confirm-QualificationText $imageReport (Get-QualificationExpectedMixText $name))) {
+    $imageReport=Wait-QualificationState {
+        Find-QualificationScope $qualificationContract.report.scope $qualificationContract.report.saved
+    } 'native-pfm-not-saved' 250
+    if (-not (Confirm-QualificationExactText $imageReport ($name+': New PFM saved.')) -or
+        -not (Confirm-QualificationExactText $imageReport $qualificationContract.report.mixSummary)) {
         throw 'image-warp-dispatch-not-confirmed'
     }
     $step='verify-computed-pfm-and-input-digests'
@@ -347,8 +406,12 @@ try {
     $phase='exclusive-output'
     Use-QualificationImage
     $step='verify-existing-output-was-refused'
-    $collision=Wait-QualificationState { Find-QualificationScope 'Last native operation' 'Image operation did not finish' } 'output-collision-not-refused' 90
-    if (-not (Confirm-QualificationText $collision 'existing files are never overwritten|Nothing was overwritten') -or
+    $collision=Wait-QualificationState {
+        Find-QualificationScope $qualificationContract.report.scope $qualificationContract.report.imageFailed
+    } 'output-collision-not-refused' 90
+    $collisionProved=(Confirm-QualificationExactText $collision ($name+': '+$qualificationContract.report.collisionBeforeWrite)) -or
+        (Confirm-QualificationExactText $collision ($name+': '+$qualificationContract.report.collisionAtPublish))
+    if (-not $collisionProved -or
         $image.sha256 -cne (Get-QualificationHash $output) -or
         $firstHash -cne (Get-QualificationHash $first) -or $secondHash -cne (Get-QualificationHash $second)) {
         throw 'output-collision-mutated-files'
@@ -356,18 +419,35 @@ try {
     $image.backend='warp'; $image.inputFilesUnchanged=$true; $image.overwriteRejected=$true; $image.nativeDialogs=6
     $receipt.image=$image
 
+    $phase='synthetic-temporal-pfm'
+    $receipt.temporal=Invoke-QualificationTemporal $name $cursor $selected.generation $selectedHash
+
     $phase='remove-generation'
-    $step='activate-exact-generation-removal-review'
-    $card=Wait-QualificationState { Find-QualificationScope $name "Remove $name" } 'selected-removal-unavailable'
-    Enter-QualificationControl (Find-QualificationNamed $card "Remove $name") "Remove $name"
+    $step='activate-exact-generation-deactivation-review'
+    $deactivate="Deactivate $name"
+    $card=Wait-QualificationState { Find-QualificationInspector $name $deactivate } 'selected-removal-unavailable'
+    Enter-QualificationControl (Find-QualificationNamed $card $deactivate) $deactivate
     $step='verify-removal-scope-and-safe-default'
-    $remove=Wait-QualificationState { Find-QualificationScope 'Review native removal' 'Deactivate and keep files' } 'removal-consent-unavailable'
-    if ($null -eq (Find-QualificationNamed $remove $selected.generation) -or
-        $null -eq (Find-QualificationNamed $remove $payload) -or
-        -not (Find-QualificationNamed $remove 'Cancel').Current.HasKeyboardFocus) { throw 'removal-not-exactly-scoped' }
+    $removalSpec=$qualificationContract.removal
+    $remove=Wait-QualificationState { Find-QualificationScope $removalSpec.title $removalSpec.approve } 'removal-consent-unavailable'
+    foreach ($label in @($removalSpec.componentLabel,$name,$removalSpec.generationLabel,
+        $selected.generation,$removalSpec.locationLabel,$payload)) {
+        if ($null -eq (Find-QualificationNamed $remove $label)) { throw 'removal-not-exactly-scoped' }
+    }
+    $cancel=Find-QualificationNamed $remove $qualificationContract.cancel ([System.Windows.Automation.ControlType]::Button)
+    if ($null -eq $cancel -or -not $cancel.Current.HasKeyboardFocus) { throw 'removal-not-exactly-scoped' }
+    foreach ($statement in @($removalSpec.body,$removalSpec.scope)) {
+        if (-not (Confirm-QualificationExactText $remove $statement)) { throw 'removal-safety-disclosure-missing' }
+    }
     $step='grant-exact-reviewed-removal'
-    Enter-QualificationControl (Find-QualificationNamed $remove 'Deactivate and keep files') 'Deactivate and keep files'
-    $null=Wait-QualificationState { Find-QualificationScope 'Last native operation' 'Managed installation deactivated' } 'removal-not-witnessed' 60
+    Assert-QualificationSelection $cursor $selected.generation $selectedHash
+    Enter-QualificationControl (Find-QualificationNamed $remove $removalSpec.approve) $removalSpec.approve
+    $removed=Wait-QualificationState {
+        Find-QualificationScope $qualificationContract.report.scope $qualificationContract.report.removed
+    } 'removal-not-witnessed' 60
+    if (-not (Confirm-QualificationExactText $removed $qualificationContract.report.retained)) {
+        throw 'removal-safety-disclosure-missing'
+    }
     $step='attest-recovery-and-file-digests'
     $retired=Join-Path $component ('removed-'+$selected.generation.Substring('generation-'.Length))
     $tombstone=$retired+'.json'
@@ -381,7 +461,7 @@ try {
     Enter-QualificationControl (Find-QualificationNamed $automation 'Check this PC') 'Check this PC'
     $step='verify-deactivated-discovery-state'
     $null=Wait-QualificationState {
-        $card=Find-QualificationScope $name $install
+        $card=Find-QualificationInspector $name $install
         $null -ne $card -and $null -ne (Find-QualificationNamed $card 'Not installed')
     } 'deactivated-state-not-witnessed'
     foreach ($asset in $assetNames) {

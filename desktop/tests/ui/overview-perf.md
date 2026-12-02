@@ -55,7 +55,7 @@ equivalence alone is not sufficient reason to add the CSS variant below.
    ```
 
    For an optional raster comparison, generate lossless WebP directly from
-   `desktop/ui/atelier.svg` at 768 and 1536 pixels wide with a transparent
+   the [historical `desktop/ui/atelier.svg`](https://github.com/scooter-lacroix/Stan-s-ML-Stack/blob/c16779e5e07d5bac2db1af964d969b5d871c1129/desktop/ui/atelier.svg) at 768 and 1536 pixels wide with a transparent
    background; replace only the decorative image source and add 1x/2x
    candidates. Preserve its rendered CSS size, empty alternative text and
    layout. No engine or compositing feature toggles are needed.

@@ -94,13 +94,13 @@ export function associateTrace(t) {
 }
 
 export const installSimpleInteractivePage = String.raw`
-document.body.innerHTML='<nav><a href="#overview" data-route="overview">Overview</a> <a href="#components" data-route="components">Components</a></nav><main id="view" tabindex="-1"><h1 id="page-title">Your ML workstation.</h1><input id="catalog-search" aria-label="Search components" hidden></main>';
+document.body.innerHTML='<nav><a href="#overview" data-route="overview">Workspace</a> <a href="#components" data-route="components">Components</a></nav><main id="view" tabindex="-1"><h1 id="page-title">Control room</h1><input id="catalog-search" aria-label="Search components" hidden></main>';
 document.body.style.background='#0e0d10';
 document.body.style.color='#f7f0f2';
 for(const el of document.querySelectorAll("nav a"))el.style.color='#ff8580';
 window.addEventListener("hashchange",()=>{
   const open=location.hash==="#components";
-  document.getElementById("page-title").textContent=open?"Explore components.":"Your ML workstation.";
+  document.getElementById("page-title").textContent=open?"Component library":"Control room";
   document.getElementById("catalog-search").hidden=!open;
   document.getElementById("view").focus({preventScroll:true});
 });

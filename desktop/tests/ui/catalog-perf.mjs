@@ -2,7 +2,7 @@
 // Usage: PLAYWRIGHT_MODULE=/path/to/playwright CHROMIUM_BIN=/path/to/chrome node desktop/tests/ui/catalog-perf.mjs BASELINE_REF
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
-import {readFile} from "node:fs/promises";
+import {readFile,readdir} from "node:fs/promises";
 import {createServer} from "node:http";
 import {createRequire} from "node:module";
 
@@ -16,14 +16,13 @@ const catalog = manifest.components.map(item => ({
   id:item.id, version:item.version, category:item.category, validationTier:item.validation_tier,
   dependencies:item.dependencies ?? [], exclusiveGroup:item.exclusive_group ?? "", minRocmVersion:item.min_rocm_version ?? ""
 }));
-const names = ["index.html","app.css","app.mjs","presentation.mjs","reports.mjs","checks-view.mjs","frame-diagnostics.mjs","frame-timing.mjs","atelier.svg","mark.svg"];
-const baselineFiles = new Set(execFileSync("git",["ls-tree","-r","--name-only",baselineRef,"desktop/ui"],{cwd:root,encoding:"utf8"}).trim().split("\n"));
-const mime = {"html":"text/html","css":"text/css","mjs":"text/javascript","svg":"image/svg+xml"};
-const assets = new Map();
-for (const name of names) {
-  const path = "desktop/ui/" + name;
-  if (baselineFiles.has(path)) assets.set("/baseline/" + name,execFileSync("git",["show",baselineRef + ":" + path],{cwd:root}));
-  assets.set("/candidate/" + name,await readFile(new URL(path,root)));
+const safeAsset = name => /^[a-z0-9-]+\.(?:html|css|mjs|svg)$/.test(name);
+const baselineFiles=execFileSync("git",["ls-tree","--name-only",baselineRef+":desktop/ui"],{cwd:root,encoding:"utf8"}).trim().split("\n").filter(safeAsset);
+const mime={"html":"text/html","css":"text/css","mjs":"text/javascript","svg":"image/svg+xml"};
+const assets=new Map();
+for (const name of baselineFiles) assets.set("/baseline/"+name,execFileSync("git",["show",baselineRef+":desktop/ui/"+name],{cwd:root}));
+for (const file of await readdir(new URL("desktop/ui/",root),{withFileTypes:true})) {
+  if (file.isFile()&&safeAsset(file.name)) assets.set("/candidate/"+file.name,await readFile(new URL("desktop/ui/"+file.name,root)));
 }
 const server = createServer((req,res) => {
   const asset = req.url.endsWith("/") ? req.url + "index.html" : req.url;

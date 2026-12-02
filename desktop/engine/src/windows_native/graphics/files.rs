@@ -1,6 +1,8 @@
 //! Windows file boundary for checked local paths, immutable inputs and atomic
 //! no-overwrite publication. Receipt dimensions are bounded before inspection.
 use super::super::paths;
+mod output_stage;
+pub(super) use output_stage::{staged_directory, OutputStage};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read},
@@ -11,8 +13,7 @@ use std::{
     path::{Component, Path, PathBuf, Prefix},
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDriveTypeW, MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_READ, MOVEFILE_WRITE_THROUGH,
+    GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
 };
 
 const MAX_AXIS: u32 = 16_384;
@@ -140,24 +141,19 @@ impl NewPfm {
         }
     }
 
-    pub(super) fn publish(&self, source: StagedPfm<'_>) -> Result<(), String> {
+    pub(super) fn publish(&self, stage: &OutputStage, source: StagedPfm) -> Result<(), String> {
         // Recheck just before publishing: a dialog's absent destination is
         // not a reservation. The Win32 move itself never replaces or copies.
         Self::validate(&self.0)?;
-        let from = wide(source.0);
-        let to = wide(&self.0);
-        // SAFETY: both NUL-terminated local paths are live. Scratch is a child
-        // of the user-selected output parent; no copy or replace flag is set.
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        if !stage.rename(&source.0, &self.0) {
             return Err("Could not save the new PFM without replacing an existing file. Nothing was overwritten.".into());
         }
         Ok(())
     }
 }
 
-/// The worker's staged file was checked against its bounded receipt. This
-/// borrows the existing scratch path and does not create a second handle.
-pub(super) struct StagedPfm<'a>(&'a Path);
+/// A checked single output owns the exact file handle used to publish it.
+pub(super) struct StagedPfm(File);
 
 pub(super) struct PfmShape {
     width: u32,
@@ -182,9 +178,21 @@ impl PfmShape {
         (self.width, self.height)
     }
 
-    pub(super) fn check_file<'a>(&self, path: &'a Path) -> Result<StagedPfm<'a>, String> {
+    pub(super) fn check_file(&self, path: &Path) -> Result<StagedPfm, String> {
+        let mut file = output_stage::staged_file(path)?;
+        self.check_open(&mut file)?;
+        Ok(StagedPfm(file))
+    }
+
+    pub(super) fn check_pair_member(&self, path: &Path) -> Result<(), String> {
+        // NTFS cannot rename a directory containing open children. These
+        // handles close before publication; the proved owner-only workspace
+        // prevents other Windows users replacing either verified member.
+        self.check_open(&mut read_locked(path)?)
+    }
+
+    fn check_open(&self, file: &mut File) -> Result<(), String> {
         let expected = format!("PF\n{} {}\n-1.0\n", self.width, self.height);
-        let mut file = read_locked(path)?;
         // Validated dimensions bound the header to far less than 64 bytes.
         let mut raw = [0u8; 64];
         if file.metadata().map_err(|e| e.to_string())?.len()
@@ -194,7 +202,7 @@ impl PfmShape {
         {
             return Err("The staged PFM bytes did not match the completed image receipt.".into());
         }
-        Ok(StagedPfm(path))
+        Ok(())
     }
 }
 
@@ -205,7 +213,8 @@ mod tests {
     #[test]
     fn selected_output_rejects_a_later_collision_and_preserves_both_files() {
         let dir = tempfile::tempdir().unwrap();
-        let stage = dir.path().join("stage.pfm");
+        let private = OutputStage::new(dir.path()).unwrap();
+        let stage = private.path().join("stage.pfm");
         let path = dir.path().join("existing.pfm");
         let destination = NewPfm::select(path.clone()).unwrap();
         let shape = PfmShape::from_receipt(1, 1, 1).unwrap();
@@ -215,13 +224,14 @@ mod tests {
         std::fs::write(&path, b"preserve").unwrap();
         assert!(NewPfm::select(path.clone()).is_err());
         assert!(destination
-            .publish(shape.check_file(&stage).unwrap())
+            .publish(&private, shape.check_file(&stage).unwrap())
             .is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"preserve");
         assert_eq!(std::fs::read(&stage).unwrap(), bytes);
 
         let new = NewPfm::select(dir.path().join("résultat.pfm")).unwrap();
-        new.publish(shape.check_file(&stage).unwrap()).unwrap();
+        new.publish(&private, shape.check_file(&stage).unwrap())
+            .unwrap();
         assert_eq!(std::fs::read(new.path()).unwrap(), bytes);
         assert!(!stage.exists());
     }

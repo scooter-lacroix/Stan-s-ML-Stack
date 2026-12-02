@@ -7,6 +7,7 @@ if (( $# != 3 )); then
 fi
 bundle="$(realpath -- "$1")"
 [[ -f "$bundle" && -x "$bundle" ]]
+export RUSTY_QA_APPIMAGE_BUNDLE="$bundle"
 export RUSTY_QA_REAL_CLI="$(realpath -- "$3")"
 [[ -f "$RUSTY_QA_REAL_CLI" && -x "$RUSTY_QA_REAL_CLI" ]]
 output="$(mkdir -p -- "$2" && cd -- "$2" && pwd -P)"

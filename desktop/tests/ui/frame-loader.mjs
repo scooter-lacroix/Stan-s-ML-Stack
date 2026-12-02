@@ -30,11 +30,11 @@ export async function verifyFrameLoader(newPage,origin) {
     const timingRequest=departed.waitForRequest("**/frame-timing.mjs");
     await loadFrame(departed).click();
     await timingRequest;
-    await checkLinks.getByRole("link",{name:"Overview",exact:true}).click();
-    await departed.getByRole("heading",{name:"Your ML workstation."}).waitFor();
+    await checkLinks.getByRole("link",{name:"Workspace",exact:true}).click();
+    await departed.getByRole("heading",{name:"Control room"}).waitFor();
     await checkLinks.getByRole("link",{name:"Checks",exact:true}).click();
     // The main landmark persists across routes; wait for Checks to commit.
-    await departed.getByRole("heading",{name:"Check your workstation.",exact:true}).waitFor();
+    await departed.getByRole("heading",{name:"System checks",exact:true}).waitFor();
     const main=departed.getByRole("main");
     assert.equal(await main.evaluate(node=>node===document.activeElement),true);
     releaseDeparted();
@@ -80,7 +80,7 @@ export async function verifyFrameLoader(newPage,origin) {
     await moduleFailed.getByRole("button",{name:"Run benchmark list",exact:true}).click();
     await moduleFailed.getByText("Command finished",{exact:true}).waitFor();
     await moduleFailed.getByText("Raw CLI output",{exact:true}).click();
-    await moduleFailed.getByText(/gpu-capability/).waitFor();
+    await moduleFailed.getByRole("region",{name:"CLI output",exact:true}).getByText(/gpu-capability/).waitFor();
   } finally { await moduleFailed.close(); }
 }
 
@@ -90,7 +90,7 @@ export async function verifyFirstFrameActivation(diagnostics,origin) {
   const release=await delayFrameTiming(diagnostics);
   try {
     await diagnostics.goto(origin + "/");
-    await diagnostics.getByRole("heading",{name:"Your ML workstation."}).waitFor();
+    await diagnostics.getByRole("heading",{name:"Control room"}).waitFor();
     assert.deepEqual(fetched,[]);
     await navigation.getByRole("link",{name:"Checks",exact:true}).click();
     const measure=loadFrame(diagnostics);
