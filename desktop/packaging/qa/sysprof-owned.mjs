@@ -2,19 +2,20 @@ import assert from "node:assert/strict";
 import {execFile,execFileSync,spawn} from "node:child_process";
 import {createHash} from "node:crypto";
 import {createReadStream} from "node:fs";
-import {access,readFile,readdir,readlink,realpath,stat,unlink} from "node:fs/promises";
+import {access,mkdir,readFile,readdir,readlink,realpath,stat,unlink} from "node:fs/promises";
 import {createServer} from "node:net";
 import {once} from "node:events";
 import {promisify} from "node:util";
 import {setTimeout as sleep} from "node:timers/promises";
 import {runNavigationTyping} from "./native-workload.mjs";
+import {inspectWebProcess,verifyOnlyPackagedWebHelper} from "./sysprof-webprocess.mjs";
 import {cleanupRecorder,finishWorkload,installSimpleInteractivePage,startRecorder,takeRecorder,
   associateTrace} from "./phase-trace.mjs";
 
 const execute=promisify(execFile);
 const appdir="/work/squashfs-root";
 const app=appdir+"/usr/bin/rusty-stack-desktop";
-const web=appdir+"/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitWebProcess";
+const web=appdir+"/webkit-processes/WebKitWebProcess";
 const library=appdir+"/usr/lib/libwebkit2gtk-4.1.so.0";
 const opts=["--no-perf","--no-sysprofd","--no-decode","--no-cpu","--no-memory","--no-disk","--no-network","--no-battery"];
 const absentPaths=["/run/log/journal","/var/log/journal","/run/systemd/journal",
@@ -40,6 +41,7 @@ async function isolated(beforeDisplay) {
   const table=(await readFile("/proc/net/dev","utf8")).trim().split("\n").slice(2);
   assert.deepEqual(table.map(line=>line.split(":")[0].trim()),["lo"]);
   for(const path of absentPaths) assert.equal(await exists(path),false);
+  for(const leaf of ["block","bus","class","dev","devices"]) assert.deepEqual(await readdir("/sys/"+leaf),[]);
   for(const key of secretNames) assert.equal(process.env[key],undefined);
   assert.equal(process.env.HOME,"/work/home");
   assert.equal(process.env.XDG_RUNTIME_DIR,"/run/user");
@@ -104,45 +106,6 @@ async function until(fn,ms=6000) {
 
 const appMatches=async pid=>(await realpath("/proc/"+pid+"/exe").catch(()=>null))===app;
 
-async function ownedWebProcess(pid) {
-  if(!await appMatches(pid)) return null;
-  const maps=await readFile("/proc/"+pid+"/maps","utf8");
-  if(!maps.split("\n").some(line=>line.endsWith(" "+library))) return null;
-  const candidates=[];
-  // This proof runs only after the new /proc and PID namespace checks. Read
-  // only parent IDs; never another process's environment, arguments or memory.
-  for(const dir of await readdir("/proc")) {
-    if(!/^\d+$/.test(dir)) continue;
-    const status=await readFile("/proc/"+dir+"/status","utf8").catch(()=>null);
-    const parent=status?.match(/^PPid:\s*(\d+)$/m);
-    if(parent) candidates.push({pid:Number(dir),parent:Number(parent[1]),status});
-  }
-  const owned=new Set([pid]);
-  for(let changed=true;changed;) {
-    changed=false;
-    for(const {pid:candidate,parent} of candidates) {
-      if(owned.has(parent)&&!owned.has(candidate)) {owned.add(candidate);changed=true;}
-    }
-  }
-  const matches=[];
-  for(const {pid:candidate,status} of candidates) {
-    if(candidate===pid||!owned.has(candidate)||
-      await realpath("/proc/"+candidate+"/exe").catch(()=>null)!==web) continue;
-    const nestedPids=status.match(/^NSpid:[ \t]+(\d+(?:[ \t]+\d+)*)$/m)?.[1]
-      .split(/\s+/).map(Number);
-    const mounts=await readlink("/proc/"+candidate+"/ns/mnt").catch(()=>null);
-    if(!nestedPids||nestedPids.length<2||nestedPids[0]!==candidate||!mounts||
-        mounts===await readlink("/proc/self/ns/mnt")) return null;
-    const statLine=await readFile("/proc/"+candidate+"/stat","utf8").catch(()=>null);
-    const ticks=statLine?.slice(statLine.lastIndexOf(")") + 2).split(/\s+/)[19];
-    if(!ticks||!/^\d+$/.test(ticks)) return null;
-    matches.push({role:"WebProcess",outerPid:candidate,collectorPid:nestedPids.at(-1),
-      startTicks:ticks,sandboxed:true,verifiedArtifact:true});
-  }
-  // A redundant renderer may have the same namespace-relative PID. Reject
-  // ambiguous ownership; the collector only runs a single AppRun descendant.
-  return matches.length===1 ? matches[0] : null;
-}
 
 function wd(port) {
   let id;
@@ -212,7 +175,15 @@ document.addEventListener("input",e=>{
 `;
 const framesComplete="const done=arguments[0]; requestAnimationFrame(()=>requestAnimationFrame(done));";
 
-let stage="isolation";
+let stage="isolation", identityDiagnostic=null;
+const partial=[];
+let onlyBundledHelper=false;
+
+async function ownedWebProcess(pid,runtime) {
+  const result=await inspectWebProcess({pid,app,library,web,onlyBundledHelper,runtime});
+  identityDiagnostic=result.diagnostics;
+  return result.identity;
+}
 async function run(index,mode,profiled) {
   stage="private-loopback";
   const port=await privatePort();
@@ -220,7 +191,9 @@ async function run(index,mode,profiled) {
   assert.notEqual(port,inspector);
   const receipt="/work/child-"+index+".pid";
   const capture="/work/private-"+index+".syscap";
-  const appEnv={...process.env,TAURI_WEBVIEW_AUTOMATION:"true",
+  const runtime="/run/user/sample-"+index;
+  await mkdir(runtime,{mode:0o700});
+  const appEnv={...process.env,XDG_RUNTIME_DIR:runtime,TAURI_WEBVIEW_AUTOMATION:"true",
     WEBKIT_INSPECTOR_SERVER:"127.0.0.1:"+inspector,GTK_OVERLAY_SCROLLING:"1"};
   const launch=["/bin/sh","-c",'printf "%s\\n" "$$" > "$1"; exec "$2"',"rusty-probe",receipt,appdir+"/AppRun"];
   const driver=start("WebKitWebDriver",["--host=127.0.0.1","--port="+port]);
@@ -268,7 +241,7 @@ async function run(index,mode,profiled) {
     xdo("mousemove","1900","1060");
     await session.jsAsync(framesComplete);
     stage="sandboxed-WebProcess-identity";
-    const webProcess=await until(()=>ownedWebProcess(pid));
+    const webProcess=await until(()=>ownedWebProcess(pid,runtime));
 
     stage="matched-trusted-navigation";
     await session.script(counter);
@@ -287,7 +260,7 @@ async function run(index,mode,profiled) {
     assert.equal(navigationReached.length,8);
     assert.ok(trace.fullWorkload.count>0);
     stage="sandboxed-WebProcess-identity";
-    assert.deepEqual(await ownedWebProcess(pid),webProcess);
+    assert.deepEqual(await ownedWebProcess(pid,runtime),webProcess);
 
     stage="capture-flush-and-allowlist";
     if(profiled) {
@@ -328,8 +301,12 @@ async function probe() {
 
   const schedule=[["product",false],["minimal",false],["product",true],["minimal",true],
     ["minimal",true],["product",true],["minimal",false],["product",false]];
-  const samples=[];
-  for(const [i,[mode,profiled]] of schedule.entries()) samples.push(await run(i,mode,profiled));
+  onlyBundledHelper=await verifyOnlyPackagedWebHelper();
+  const samples=partial;
+  for(const [i,[mode,profiled]] of schedule.entries()) {
+    identityDiagnostic=null;
+    samples.push(await run(i,mode,profiled));
+  }
   assert.ok(samples.every(sample=>JSON.stringify(sample.dimensions)===JSON.stringify(samples[0].dimensions)));
   const profiles=samples.filter(x=>x.profiled);
   const populated=profiles.filter(x=>Object.keys(x.marks).some(key=>key.startsWith("WebKit (Web)/")));
@@ -344,5 +321,9 @@ async function probe() {
 if(process.argv[2]==="preflight") await isolated(true);
 else {
   try {console.log(JSON.stringify(await probe()));}
-  catch {console.log(JSON.stringify({schema:1,status:"probe-blocked",stage}));}
+  catch {
+    console.log(JSON.stringify({schema:1,status:"probe-blocked",stage,
+      ...(identityDiagnostic?{identityDiagnostic}:{}),
+      ...(partial.length?{completedSamples:partial}:{})}));
+  }
 }

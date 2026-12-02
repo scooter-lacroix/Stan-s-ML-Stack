@@ -14,9 +14,9 @@ LINKER = "/lib64/ld-linux-x86-64.so.2"
 ENGINE_FILES = (
     "usr/bin/rusty-stack-desktop",
     "usr/lib/libwebkit2gtk-4.1.so.0",
-    "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitWebProcess",
-    "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitNetworkProcess",
-    "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitGPUProcess",
+    "webkit-processes/WebKitWebProcess",
+    "webkit-processes/WebKitNetworkProcess",
+    "webkit-processes/WebKitGPUProcess",
     "usr/lib/libGLESv2.so.2",
 )
 

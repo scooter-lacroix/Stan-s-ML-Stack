@@ -2,7 +2,9 @@ param(
     [Parameter(Mandatory = $true)]
     [string] $Installer,
 
-    [string] $NativeQaOutput
+    [string] $NativeQaOutput,
+
+    [string] $ConfinementOutput
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,6 +40,15 @@ function Invoke-CheckedProcess {
 Invoke-CheckedProcess $installerPath @('/S', "/D=$installDir") 120 0 'NSIS install'
 Invoke-CheckedProcess (Join-Path $installDir 'rusty-stack-desktop.exe') @('--smoke-test') 45 42 'Native WebView smoke'
 Write-Output 'Installed native WebView completed the renderer-to-Rust handshake (exit 42).'
+
+if ($ConfinementOutput) {
+    # Independent ordinary launch from this exact smoke-tested installation.
+    $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ConfinementOutput)
+    [void](New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($output)) -Force)
+    $installed = Join-Path $installDir 'rusty-stack-desktop.exe'
+    & (Join-Path $PSScriptRoot 'qa/confinement-windows.ps1') -InstalledExe $installed `
+        -Installer $installerPath -OutputPath $output
+}
 
 if ($NativeQaOutput) {
     # Diagnostic only: the nsis packaging job does not request this hook.

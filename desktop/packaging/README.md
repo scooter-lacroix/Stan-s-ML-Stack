@@ -86,9 +86,24 @@ by ELF metadata. An unmarked object is not a CPU baseline certificate, and
 metadata cannot substitute for a real target-host launch. The receipt ties
 vendor build IDs and executable/read-only section hashes to the actual
 copied engine, including the GPU helper from the same Debian package that
-Tauri 2.13 does not include automatically. The audit accepts the known Tauri
-GTK read-only AppDir path relocation and dynamic-linker metadata relocation,
-not changed executable code.
+Tauri 2.13 does not include automatically. The final package discards
+Tauri's blanket GTK `/usr` string replacement and restores the exact vendor
+library before relocating only the Debian renderer-helper directory constant
+to the isolated `./webkit-processes` directory. Host system bind paths and
+the authentic `/usr/bin/bwrap` and `/usr/bin/xdg-dbus-proxy` paths do not
+change. The final launcher needs both distro packages; it never substitutes
+copies or changes machine sandbox policy. The GTK3 context enables the
+sandbox before any view and adds only the package's verified canonical
+helper directory as a read-only bind. The launcher replaces inherited loader
+paths with the exact bundled library directory. Actual effective renderer
+confinement is checked at native runtime, not assumed from setup alone.
+Upstream WebKit's AppImage bubblewrap path does not place the separately
+trusted network process in the same renderer sandbox.
+
+Repack the initially built AppImage using `appimage-repack.sh` as in CI,
+then audit only the final bytes. The official pinned appimagetool reuses the
+original native runtime; only its normal internal payload checksum field
+may change. The distributed SHA-256 covers the final whole package.
 
 Two intentional runtime companions also carry Debian package and exact
 payload identities. The matching `libgpg-error.so.0` provider stays with

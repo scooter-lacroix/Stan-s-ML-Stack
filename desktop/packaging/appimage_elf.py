@@ -23,6 +23,10 @@ RUNTIME_LAYERS = {
     GLES_FRONTEND: "libgles2",
 }
 MAPPED_LIBRARIES = {"libwebkit2gtk-4.1.so.0", "libjavascriptcoregtk-4.1.so.0"}
+WEBKIT_ENGINE = "libwebkit2gtk-4.1.so.0"
+VENDOR_WEBKIT_HELPER_DIR = "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1"
+BUNDLED_WEBKIT_HELPER_DIR = "webkit-processes"
+
 SECTION = re.compile(r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+[a-f0-9]+\s+([a-f0-9]+)\s+([a-f0-9]+)")
 SYSTEM_LOADER = re.compile(r"(?:libc\.so\.6|ld-linux-x86-64\.so\.2|libm\.so\.6|libpthread\.so\.0|librt\.so\.1|libdl\.so\.2)")
 
@@ -100,6 +104,27 @@ def describe(path, label, elf):
     }
 
 
+def relocate_webkit_rodata(data):
+    """Relocate the exact release helper directory, not any system mount path."""
+    original = ("/" + VENDOR_WEBKIT_HELPER_DIR).encode() + b"\0"
+    resource = ("./" + BUNDLED_WEBKIT_HELPER_DIR).encode() + b"\0"
+    if data.count(original) != 1 or resource in data or len(resource) > len(original):
+        raise ValueError("Unexpected authenticated Debian helper-directory ELF layout")
+    expected_hosts = (b"/usr/bin/bwrap\0", b"/usr/bin/xdg-dbus-proxy\0",
+                      b"/usr/share\0", b"/usr/lib\0")
+    if not all(value in data for value in expected_hosts):
+        raise ValueError("Missing original host helper or bind paths in Debian WebKit")
+    return data.replace(original, resource.ljust(len(original), b"\0"), 1)
+
+
+def section_location(elf, section):
+    for line in elf.splitlines():
+        match = SECTION.match(line)
+        if match and match[1] == section:
+            return tuple(int(value, 16) for value in match.groups()[1:])
+    raise ValueError(f"Missing required ELF section: {section}")
+
+
 def secure_vendor_copy(bundle_file, bundled_elf, vendor_path):
     def fingerprint(path, elf, relocate):
         sections = {}
@@ -114,13 +139,12 @@ def secure_vendor_copy(bundle_file, bundled_elf, vendor_path):
                 digest = hashlib.sha256()
                 stream.seek(offset)
                 if relocate and match[1] == ".rodata":
-                    # Tauri 2.13's built-in GTK plugin performs this exact
-                    # four-byte substitution in libwebkit* for AppDir paths.
-                    # Only normalize read-only data, never accept changed code.
+                    # Confinement requires original host bind/executable
+                    # paths. Match only the one declared package relocation.
                     data = stream.read(size)
                     if len(data) != size:
                         raise ValueError(f"Truncated section in {path}")
-                    digest.update(data.replace(b"/usr", b"././"))
+                    digest.update(relocate_webkit_rodata(data))
                     sections[match[1]] = digest.hexdigest()
                     continue
                 remaining = size
@@ -136,13 +160,13 @@ def secure_vendor_copy(bundle_file, bundled_elf, vendor_path):
             raise ValueError(f"Missing Debian GNU build ID or immutable code/data sections: {path}")
         return {"gnu_build_id": build_id[1], "section_sha256": sections}
 
-    relocate = bundle_file.name.startswith("libwebkit")
+    relocate = bundle_file.name == WEBKIT_ENGINE
     original = fingerprint(vendor_path, read_elf(vendor_path), relocate)
     if fingerprint(bundle_file, bundled_elf, False) != original:
         raise ValueError(f"AppImage {bundle_file.name} does not match the authenticated Debian engine")
     return {**original, "debian_input": str(vendor_path),
             "debian_input_sha256": sha256(vendor_path),
-            "section_normalization": "Tauri GTK AppDir path rewrite in vendor .rodata" if relocate else None,
+            "section_normalization": "Isolated AppDir helper-directory literal in vendor .rodata" if relocate else None,
             "payload_sha256": sha256(bundle_file)}
 
 

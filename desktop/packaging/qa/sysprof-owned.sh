@@ -32,7 +32,7 @@ assert all(re.fullmatch(r"[a-f0-9]{64}", value) for value in (digest, engine_dig
 assert engine["file"] == "usr/lib/libwebkit2gtk-4.1.so.0"
 with app.open("rb") as fh:
     assert hashlib.file_digest(fh, "sha256").hexdigest() == digest
-assert web_process["file"] == "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitWebProcess"
+assert web_process["file"] == "webkit-processes/WebKitWebProcess"
 print(digest, engine_digest, web_digest, version)
 PY
 )
@@ -47,6 +47,17 @@ printf '%s\n' '127.0.0.1 localhost' '::1 localhost' > "$stage/hosts"
 read -r -a cflags <<< "$(pkg-config --cflags sysprof-capture-4)"
 read -r -a libs <<< "$(pkg-config --static --libs sysprof-capture-4)"
 cc -std=c11 -O2 -Wall -Wextra -Werror "${cflags[@]}" "$qa/sysprof-mark-reader.c" "${libs[@]}" -o "$stage/read-marks"
+# Host WebDrivers attach to the already-running package. Mask optional host
+# renderer directories, never the authenticated AppDir or the GLVND libraries.
+mkdir -- "$stage/empty-helpers"
+masks=()
+for parent in /usr/lib /usr/lib64 /usr/libexec /usr/lib/x86_64-linux-gnu; do
+    for subdir in webkit2gtk-4.1 webkitgtk-4.1 webkitgtk-6.0; do
+        if [[ -d "$parent/$subdir" ]]; then
+            masks+=(--ro-bind "$stage/empty-helpers" "$parent/$subdir")
+        fi
+    done
+done
 # The /usr runtime is read-only; never bind the workspace, host /proc,/run,/var,/home,
 # an agent or CI socket, host env, kernel capabilities, credentials or /dev/dri.
 if timeout --signal=TERM --kill-after=4s 95s bwrap \
@@ -62,9 +73,10 @@ if timeout --signal=TERM --kill-after=4s 95s bwrap \
     --setenv EXPECTED_APPIMAGE_SHA "$expectedSha" --setenv EXPECTED_WEBKIT_SHA "$expectedEngineSha" \
     --setenv EXPECTED_WEBKIT_VERSION "$expectedVersion" --setenv EXPECTED_WEBPROCESS_SHA "$expectedWebProcessSha" \
     --ro-bind /usr/bin /usr/bin --ro-bind /usr/lib /usr/lib --ro-bind /usr/share /usr/share \
-    --ro-bind-try /usr/lib64 /usr/lib64 --ro-bind-try /usr/libexec /usr/libexec \
+    --ro-bind-try /usr/lib64 /usr/lib64 --ro-bind-try /usr/libexec /usr/libexec "${masks[@]}" \
     --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
     --tmpfs /work --tmpfs /tmp --tmpfs /run --tmpfs /var --proc /proc --dev /dev \
+    --dir /sys --dir /sys/block --dir /sys/bus --dir /sys/class --dir /sys/dev --dir /sys/devices \
     --dir /etc --ro-bind "$stage/passwd" /etc/passwd --ro-bind "$stage/group" /etc/group \
     --ro-bind "$stage/machine-id" /etc/machine-id --ro-bind "$stage/hosts" /etc/hosts \
     --ro-bind-try /etc/fonts /etc/fonts \
@@ -72,6 +84,7 @@ if timeout --signal=TERM --kill-after=4s 95s bwrap \
     --ro-bind "$app" /qa/bundle.AppImage --ro-bind "$stage/read-marks" /qa/read-marks \
     --ro-bind "$qa/sysprof-owned.mjs" /qa/probe.mjs \
     --ro-bind "$qa/native-workload.mjs" /qa/native-workload.mjs \
+    --ro-bind "$qa/sysprof-webprocess.mjs" /qa/sysprof-webprocess.mjs \
     --ro-bind "$qa/phase-trace.mjs" /qa/phase-trace.mjs \
     --chdir /work /bin/sh -ec '
         printf "%s\n" namespace-entered

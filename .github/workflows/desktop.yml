@@ -51,11 +51,15 @@ jobs:
           cargo fmt --all -- --check
           cargo test --locked -p rusty-stack-desktop-engine
           cargo clippy --locked -p rusty-stack-desktop-engine --all-targets -- -D warnings
+          rustc --edition=2021 --test -Dwarnings src-tauri/tests/appimage_scope.rs -o "$RUNNER_TEMP/appimage-scope"
+          "$RUNNER_TEMP/appimage-scope"
       - name: Test diagnostics, ELF provenance and Debian notice archives
         run: |
           node --test desktop/packaging/qa/*.test.mjs desktop/tests/ui/*.test.mjs
           pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-native-uia.test.ps1
           python3 -B -m unittest discover -s desktop/packaging -p 'test_*.py'
+          python3 -B desktop/packaging/qa/confinement-linux.test.py
+          pwsh -NoLogo -NoProfile -File desktop/packaging/qa/confinement-windows.test.ps1
       - name: Exercise Chromium UI interactions and axe accessibility
         run: |
           qa="$RUNNER_TEMP/rusty-desktop-browser-tools"
@@ -115,7 +119,7 @@ jobs:
           bundles=(desktop/target/release/bundle/appimage/*.AppImage)
           [[ "${#bundles[@]}" -eq 1 ]]
           package=rusty-stack-desktop-linux-x86_64.AppImage
-          install -m755 "${bundles[0]}" "dist/$package"
+          bash desktop/packaging/appimage-repack.sh "${bundles[0]}" dist/debian-security-webkit.txt "dist/$package"
           stage="$(mktemp -d)"
           trap 'rm -rf -- "$stage"' EXIT
           bundle="$(realpath "dist/$package")"
@@ -286,6 +290,45 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  appimage-confinement:
+    name: Ordinary AppImage renderer confinement (${{ matrix.host }})
+    needs: appimage
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.appimage.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - name: Install distribution sandbox and display dependencies
+        run: |
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install --yes --no-install-recommends xvfb xauth dbus-daemon bubblewrap xdg-dbus-proxy \
+            libgl1-mesa-dri libgl1 libegl1 libgbm1 fonts-dejavu-core gsettings-desktop-schemas
+      - name: Verify the exact package's ordinary renderer kernel boundary
+        id: confinement
+        run: |
+          package=dist/rusty-stack-desktop-linux-x86_64.AppImage
+          chmod +x "$package"
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24 -nolisten tcp' \
+            python3 -B desktop/packaging/qa/confinement-linux.py appimage "$package" confinement-evidence/confinement.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.confinement.conclusion != 'skipped'
+        with:
+          name: rusty-stack-appimage-confinement-${{ matrix.host }}-${{ github.run_attempt }}
+          path: confinement-evidence/
+          if-no-files-found: error
+          retention-days: 14
+
   flatpak:
     name: Linux x86_64 Flatpak build, install and launch
     # The current GNOME SDK uses appstreamcli compose. Jammy's Builder still calls the removed appstream-compose.
@@ -370,6 +413,48 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  flatpak-confinement:
+    name: Ordinary installed Flatpak renderer confinement (${{ matrix.host }})
+    needs: flatpak
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.flatpak.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - name: Install the exact bundle with its declared Flathub runtime
+        run: |
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install --yes --no-install-recommends flatpak libflatpak0 xvfb xauth dbus-daemon
+          package=dist/rusty-stack-desktop-linux-x86_64.flatpak
+          (cd dist && sha256sum -c "${package##*/}.sha256")
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive --assumeyes flathub org.gnome.Platform/x86_64/51
+          flatpak install --user --noninteractive --assumeyes --no-deps --bundle "$package"
+      - name: Authenticate the deployed ref and verify its ordinary renderer kernel boundary
+        id: confinement
+        run: |
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24 -nolisten tcp' \
+            python3 -B desktop/packaging/qa/confinement-linux.py flatpak \
+              dist/rusty-stack-desktop-linux-x86_64.flatpak confinement-evidence/confinement.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.confinement.conclusion != 'skipped'
+        with:
+          name: rusty-stack-flatpak-confinement-${{ matrix.host }}-${{ github.run_attempt }}
+          path: confinement-evidence/
+          if-no-files-found: error
+          retention-days: 14
+
   nsis:
     name: Windows x64 NSIS build, install and launch
     runs-on: windows-2025
@@ -416,6 +501,39 @@ jobs:
           path: dist/rusty-stack-desktop-windows-x64-setup.exe*
           if-no-files-found: error
           compression-level: 0
+          retention-days: 14
+
+  nsis-confinement:
+    name: Ordinary installed NSIS renderer confinement
+    needs: nsis
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.nsis.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - name: Verify exact installer and ordinary installed WebView2 primary-token boundary
+        id: confinement
+        shell: pwsh
+        run: |
+          $artifact = 'rusty-stack-desktop-windows-x64-setup.exe'
+          $bundle = Join-Path dist $artifact
+          $saved = (Get-Content -LiteralPath "$bundle.sha256" -Raw).Trim()
+          $actual = (Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($saved -cne "$actual  $artifact") { throw 'The exact installer SHA-256 did not match.' }
+          & ./desktop/packaging/verify-nsis.ps1 -Installer $bundle -ConfinementOutput confinement-evidence/confinement.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.confinement.conclusion != 'skipped'
+        with:
+          name: rusty-stack-nsis-confinement-${{ github.run_attempt }}
+          path: confinement-evidence/
+          if-no-files-found: error
           retention-days: 14
 
   windows-native-ui:

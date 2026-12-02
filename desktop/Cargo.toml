@@ -1,7 +1,12 @@
 [workspace]
 members = ["engine", "src-tauri"]
+exclude = ["src-tauri/vendor/wry"]
 resolver = "2"
 
 [profile.release]
 strip = "symbols"
 lto = "thin"
+
+[patch.crates-io]
+# GTK3 WebKit opts in before Wry creates any renderer. See src-tauri/vendor/README.md.
+wry = { path = "src-tauri/vendor/wry" }
