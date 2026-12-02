@@ -158,6 +158,12 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
       await installedShape.keyboard.press("Enter");
       const consent=installedShape.getByRole("dialog",{name:"Review native install"});
       await consent.getByText(recipe.source,{exact:true}).waitFor();
+      if (["onnxruntime-directml","mpi4py","wandb"].includes(recipe.id)) {
+        await consent.getByText("Before registering a new installation, Rusty Stack runs this local check: Fixture only.",{exact:true}).waitFor();
+        assert.equal(await consent.getByText(/does not launch the installed component/).count(),0);
+      } else {
+        await consent.getByText("This request does not launch the installed component.",{exact:true}).waitFor();
+      }
       assert.equal(await consent.getByRole("button",{name:"Cancel",exact:true}).evaluate(node=>node===document.activeElement),true);
       await installedShape.keyboard.press("Escape");
       await consent.waitFor({state:"hidden"});
@@ -225,6 +231,7 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     await page.goto(origin+"/#components");
     const stage=page.getByRole("article",{name:graphicsRecipe.name,exact:true});
     const verify=stage.getByRole("button",{name:"Verify "+graphicsRecipe.name,exact:true});
+    const verifyHardware=stage.getByRole("button",{name:"Verify Direct3D GPU",exact:true});
     const use=stage.getByRole("button",{name:"Use native graphics stage",exact:true});
     const remove=stage.getByRole("button",{name:"Remove "+graphicsRecipe.name,exact:true});
     const report=page.getByRole("region",{name:"Last native operation"});
@@ -233,6 +240,7 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     const choose=image.getByRole("button",{name:"Choose PFM files"});
     await stage.waitFor();
     assert.equal(await verify.isDisabled(),true);
+    assert.equal(await verifyHardware.isDisabled(),true);
     assert.equal(await use.count(),0);
     assert.equal(await remove.count(),0);
     await page.getByRole("button",{name:"Check this PC",exact:true}).click();
@@ -260,7 +268,7 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     await verify.click();
     await use.waitFor();
     assert.deepEqual(await calls(page,"windows_native_apply"),[
-      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation}]
+      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,backend:"warp"}]
     ]);
     assert.equal(await page.getByRole("button",{name:"Use native graphics stage",exact:true}).count(),1);
 
@@ -272,6 +280,12 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     assert.equal(await image.getByRole("option",{name:"Reconstruct correction",exact:true}).count(),0,
       "Previously approved stage without a capability declaration must not advertise residual reconstruction");
     assert.equal(await image.getByLabel("Processing device").inputValue(),"warp");
+    assert.equal(await image.getByRole("option",{name:"Direct3D GPU (not verified)",exact:true}).isDisabled(),true);
+    // Even forcing an unverified DOM choice cannot start native file selection.
+    await image.getByLabel("Processing device").evaluate(node=>{node.value="hardware";});
+    await choose.click();
+    assert.deepEqual(await calls(page,"windows_native_image"),[]);
+    await image.getByLabel("Processing device").selectOption("warp");
     assert.equal(await image.getByLabel("Denoised brightness").inputValue(),"0.65");
     assert.equal(await image.getByLabel("Denoised colour").inputValue(),"0.25");
     assert.equal(await image.getByRole("textbox").count(),0,"The renderer has no path input");
@@ -292,7 +306,15 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     await report.getByText("Image operation canceled",{exact:true}).waitFor();
     assert.equal(await report.getByText(/New output/).count(),0);
 
+    await verifyHardware.click();
+    await stage.getByText("Direct3D GPU verified",{exact:true}).waitFor();
+    await stage.getByText("WARP (software) verified",{exact:true}).waitFor();
+    assert.deepEqual(await calls(page,"windows_native_apply"),[
+      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,backend:"warp"}],
+      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,backend:"hardware"}],
+    ]);
     await use.click();
+    assert.equal(await image.getByLabel("Processing device").inputValue(),"warp","WARP stays the default when both checks pass");
     await image.getByLabel("Operation",{exact:true}).selectOption("transfer");
     await image.getByText(/one input image and a new output file/).waitFor();
     assert.equal(await image.getByRole("spinbutton").count(),0);
@@ -336,7 +358,7 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
 
     await remove.click();
     await page.evaluate(()=>document.querySelector("dialog [data-native-action=apply]").click());
-    assert.equal((await calls(page,"windows_native_apply")).length,1,"Synthetic clicks must not confirm removal");
+    assert.equal((await calls(page,"windows_native_apply")).length,2,"Synthetic clicks must not confirm removal");
     await removal.getByRole("button",{name:"Deactivate and keep files",exact:true}).click();
     await report.getByText("Managed installation deactivated",{exact:true}).waitFor();
     await report.getByText(/Retained files:/).waitFor();
@@ -346,14 +368,15 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     assert.equal(await use.count(),0);
     assert.equal(await remove.count(),0);
     assert.deepEqual(await calls(page,"windows_native_apply"),[
-      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation}],
+      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,backend:"warp"}],
+      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,backend:"hardware"}],
       ["windows_native_apply",{id:graphicsRecipe.id,operation:"remove",generation}],
     ]);
     assert.equal((await calls(page,"probe_runtime")).length,0);
   } finally { await page.close(); }
 
   const stale=await newPage({viewport:{width:300,height:650},forcedColors:"active",reducedMotion:"reduce"},{
-    ...config,nativeVerifyGeneration:"generation-X9z0V1q2KsA6xp7L"
+    ...config,nativeVerifyGenerationByBackend:{hardware:"generation-X9z0V1q2KsA6xp7L"}
   });
   try {
     await stale.goto(origin+"/#components");
@@ -361,8 +384,16 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     const stage=stale.getByRole("article",{name:graphicsRecipe.name,exact:true});
     await stage.getByText("Detected",{exact:true}).waitFor();
     await stage.getByRole("button",{name:"Verify "+graphicsRecipe.name,exact:true}).click();
+    const use=stage.getByRole("button",{name:"Use native graphics stage",exact:true});
+    await use.waitFor();
+    await stage.getByRole("button",{name:"Verify Direct3D GPU",exact:true}).click();
     await stale.getByRole("region",{name:"Last native operation"}).getByText(/did not confirm the selected generation/).waitFor();
-    assert.equal(await stage.getByRole("button",{name:"Use native graphics stage",exact:true}).count(),0);
+    await stage.getByText("Direct3D GPU check did not pass",{exact:true}).waitFor();
+    await use.click();
+    const image=stale.getByRole("dialog",{name:"Use native graphics stage"});
+    assert.equal(await image.getByRole("option",{name:"Direct3D GPU (not verified)",exact:true}).isDisabled(),true);
+    assert.equal(await image.getByLabel("Processing device").inputValue(),"warp");
+    await stale.keyboard.press("Escape");
     await stage.getByRole("button",{name:"Remove "+graphicsRecipe.name,exact:true}).click();
     const modal=stale.getByRole("dialog",{name:"Review native removal"});
     assert.equal(await modal.evaluate(node=>node.scrollWidth<=node.clientWidth),true);
@@ -374,7 +405,7 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     await stale.keyboard.press("End");
     await stale.waitForFunction(()=>document.activeElement.scrollTop>0,null,{timeout:3000});
     await stale.keyboard.press("Escape");
-    assert.equal((await calls(stale,"windows_native_apply")).length,1);
+    assert.equal((await calls(stale,"windows_native_apply")).length,2);
   } finally { await stale.close(); }
 }
 

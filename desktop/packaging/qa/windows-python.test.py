@@ -3,6 +3,7 @@
 import ast
 import hashlib
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -66,6 +67,49 @@ class WheelLocks(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), "only the app-managed package was used")
             self.assertEqual(result.stderr, "")
             self.assertFalse((site / "__pycache__").exists())
+
+    def test_directml_ordinal_is_refused_before_during_and_after_topology_drift(self):
+        guard = runpy.run_path(MOD / "dxgi.py")["ordinal_with_unchanged_topology"]
+        for states, reached_workload in [
+            ([False], False),
+            ([True, False], False),
+            ([True, True, False], True),
+        ]:
+            recent = iter(states)
+            ran = []
+            with self.assertRaisesRegex(RuntimeError, "adapter list changed"):
+                with guard(lambda: 2, lambda: next(recent)) as ordinal:
+                    ran.append(ordinal)
+            self.assertEqual(bool(ran), reached_workload)
+        with guard(lambda: 2, lambda: True) as ordinal:
+            self.assertEqual(ordinal, 2)
+
+    def test_directml_rejects_an_explicitly_mismatched_native_provider_ordinal(self):
+        smoke = runpy.run_path(MOD / "smoke.py")["exercise_directml"]
+
+        class Session:
+            def add_session_config_entry(self, key, value):
+                pass
+
+        class OtherAdapter:
+            def disable_fallback(self):
+                pass
+
+            def get_providers(self):
+                return ["DmlExecutionProvider"]
+
+            def get_provider_options(self):
+                return {"DmlExecutionProvider": {"device_id": "0"}}
+
+        class Ort:
+            SessionOptions = Session
+            InferenceSession = staticmethod(lambda *_args, **_kwargs: OtherAdapter())
+
+            class ExecutionMode:
+                ORT_SEQUENTIAL = 1
+
+        with self.assertRaisesRegex(RuntimeError, "different adapter"):
+            smoke(2, None, Ort)
 
     def test_small_onnx_fixture_uses_the_expected_model_artifact(self):
         # Exact embedded two-input graph: this digest catches replacement with

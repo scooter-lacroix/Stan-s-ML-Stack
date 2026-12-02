@@ -124,7 +124,8 @@ const runAll = async () => {
               }
               return {ok:true,summary:args.operation==="install"?"Fixture wrote approved per-user files.":"Fixture loaded the native runtime.",
                 detail:"Fixture only; no real installer or GPU was used.",location:selected?.location ?? "C:/Users/Fixture/AppData/Local/Rusty Stack",
-                managedGeneration:config.nativeVerifyGeneration ?? selected?.managedGeneration};
+                managedGeneration:config.nativeVerifyGenerationByBackend?.[args.backend] ??
+                  config.nativeVerifyGeneration ?? selected?.managedGeneration};
             }
             case "windows_native_image": {
               if (typeof args.progress?.onmessage!=="function" ||

@@ -48,11 +48,16 @@ def mpi_smoke():
 
 def directml_smoke():
     import runpy
-    find_amd = runpy.run_path('dxgi.py')['one_amd_adapter']
+    select_amd = runpy.run_path('dxgi.py')['stable_amd_adapter']
     import numpy as np
     import onnxruntime as ort
 
-    adapter = find_amd()
+    with select_amd() as adapter:
+        exercise_directml(adapter, np, ort)
+    print("RS_OK\tonnxruntime-directml")
+
+
+def exercise_directml(adapter, np, ort):
     # opset 13; two float[2] inputs X and Y, one Add with output Z. Embed the
     # actual ONNX protobuf rather than loading or downloading a remote model.
     model = bytes.fromhex(
@@ -70,8 +75,11 @@ def directml_smoke():
         ("DmlExecutionProvider", {"device_id": str(adapter)}),
     ])
     session.disable_fallback()
-    if session.get_providers()[0] != "DmlExecutionProvider":
+    if session.get_providers()[:1] != ["DmlExecutionProvider"]:
         raise RuntimeError("ONNX Runtime did not select DirectML")
+    reported = session.get_provider_options().get("DmlExecutionProvider", {}).get("device_id")
+    if reported is not None and str(reported) != str(adapter):
+        raise RuntimeError("DirectML reported a different adapter than the selected AMD device")
     (answer,) = session.run(["Z"], {
         "X": np.array([2, 7], dtype=np.float32),
         "Y": np.array([3, 8], dtype=np.float32),
@@ -83,8 +91,7 @@ def directml_smoke():
     kernels = [event["args"].get("provider") for event in events
                if event.get("cat") == "Node" and event.get("name", "").endswith("_kernel_time")]
     if kernels != ["DmlExecutionProvider"]:
-        raise RuntimeError("The DirectML AMD adapter did not execute the expected kernel")
-    print("RS_OK\tonnxruntime-directml")
+        raise RuntimeError("The DirectML provider did not execute the expected kernel")
 
 
 def installed_lock(path):

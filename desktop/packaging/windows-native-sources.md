@@ -52,3 +52,31 @@ The Windows multiarch archive was streamed in full from AMD over HTTPS on 2026-1
 
 
 A second full-origin read reproduced the same archive SHA-256 and checked the corresponding HIP version header and `bin/rocm_kpack.dll` (193,488 bytes, SHA-256 `453b5d4344996b3629eb431d7f89276344dd34a5b94224de61be60d256227e9a`). The exact Windows runtime imports KPack. Rusty Stack must not resolve the helper from a global or legacy SDK, and must not modify system DLL search policy. Native device verification also requires a matching Microsoft x64 VC++ runtime installed under ordinary Windows policy. A missing prerequisite is not permission to install it or change protection settings.
+
+### Why the standalone SDK cannot silently substitute for Windows PyTorch's wheel runtime
+
+This is a packaging distinction, not a verdict about a person's graphics card. The
+AMD [2.15 ROCm 10.2 host wheel](https://stable.repo.amd.com/rocm/pytorch/whl-next/torch/)
+for CPython 3.13/Windows x64 requires `rocm[libraries]~=10.2.0` and
+`rocm-bootstrap>=0.3.0`. Its actual `torch/_rocm_init.py` imports `rocm_sdk`
+and asks it to preload 13 named runtime components matching 10.2.*. The
+[10.2 selector published by AMD](https://stable.repo.amd.com/rocm/core/whl-next/rocm/)
+is a 29,416-byte, MIT-licensed source distribution (SHA-256
+`1ed367cf6fcaeb183ac2cb930605320c6486888881b7d523c998f521f328f027`).
+Its setuptools metadata is dynamic; its loader expects installed Python core
+and libraries packages and resolves DLLs relative to them. The separate bootstrap
+wheel detects hardware; it does not supply that loader. The
+[upstream packaging contract](https://github.com/ROCm/TheRock/blob/main/docs/packaging/python_packaging.md)
+does not provide a loader option for an unrelated SDK tarball directory.
+
+The exact native `gfx1100` dependency set includes both Torch's `gfx1100` and
+`gfx110x` overlays; `gfx1201` includes `gfx1201` plus `gfx12-0`.
+Each per-ISA package also declares its matching ROCm device wheel, whose
+metadata in turn pins the 10.2.0 shared libraries wheel. Neither elevated
+privileges, a PATH change, nor installing Torch with `--no-deps` satisfies
+that graph. This catalog does not ask users to build the selector at install
+time or quietly fetch another set of large runtime payloads. A future native
+recipe must qualify a separate complete, immutable wheel environment or an
+upstream-supported external SDK binding, and verify a real HIP tensor
+calculation on the chosen supported hardware. No AMD Tensor, CPU substitute,
+or RX 6000 coexistence result is inferred from the standalone SDK.

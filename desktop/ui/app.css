@@ -257,6 +257,7 @@ details[data-report-stream="diagnostics"] summary{color:var(--gold)}
 .native-setup-items{margin:.7rem 0; padding-inline-start:1.2rem}
 .native-setup-items li .actions{margin-top:.3rem}
 .native-setup-items li .badge{margin-inline-start:.2rem}
+.native-backend-proofs{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:.25rem;min-width:0}
 
 .native-confirmation-layout{display:grid; grid-template-rows:minmax(0,1fr) auto; max-block-size:calc(100vh - 4.1rem); max-block-size:calc(100dvh - 4.1rem)}
 .native-confirmation-review{min-block-size:0; overflow:auto; padding-inline-end:.16rem; scrollbar-gutter:stable}
