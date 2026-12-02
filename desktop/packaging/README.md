@@ -120,3 +120,33 @@ independent of the offline package compilation.
 
 Reference: [Flatpak manifest and runtime permissions](https://docs.flatpak.org/en/latest/manifests.html)
 and [Tauri's native Flatpak packaging guide](https://v2.tauri.app/distribute/flatpak/).
+
+## Native Linux UI evidence
+
+The separate `Packaged AppImage native UI and performance QA` job downloads the
+exact AppImage that passed the package smoke by its immutable artifact ID and
+checks the embedded SHA-256 sidecar. It runs the extracted AppRun under Xvfb
+using a disposable XDG profile and the [official Tauri WebDriver path](https://v2.tauri.app/develop/tests/webdriver/).
+It never swaps in the Chromium bridge fixture or a build-tree executable.
+
+To repeat locally on a disposable Linux test host with Node 24, WebKitWebDriver,
+`xdotool`, Xvfb/Xauth and D-Bus:
+
+```sh
+cargo install tauri-driver --locked --version 2.2.0
+bash desktop/packaging/native-ui.sh dist/rusty-stack-desktop-linux-x86_64.AppImage native-ui-evidence
+```
+
+The native job tests the 600, 1000 and 1600 px window widths, checks catalog
+results from the live backend, sends physical-equivalent X11 keyboard events
+to reach the guide, and captures Overview, Catalog and Guided Setup at each
+width. WebKit's screenshot captures the actual content, not the window chrome.
+The separate QA artifact contains the nine PNGs, process/timing JSON, and
+driver/extraction logs. CPU uses Linux process ticks over a five-second idle
+window. RSS and available PSS include the measured app's descendant WebKit
+processes, not the X server or the test driver. Peak values are sampled maxima,
+not a continuous allocation measurement.
+
+This uses a software virtual display. Native WebKit frame intervals are
+scheduling observations, not proof of physical compositor presentation,
+GPU use, or sustained 60 fps on a low-end workstation.

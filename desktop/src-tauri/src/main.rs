@@ -11,7 +11,8 @@ use tokio::sync::{watch, Semaphore};
 struct Workbench {
     check: Mutex<Option<watch::Sender<bool>>>,
     probe: Semaphore,
-    launch: Semaphore,
+    operation: Semaphore,
+    terminal: std::sync::Arc<Semaphore>,
     smoke: bool,
     initialized: AtomicBool,
 }
@@ -35,6 +36,8 @@ struct Startup {
     sandbox: &'static str,
     version: &'static str,
     catalog: &'static [engine::Component],
+    #[serde(rename = "smokeRequired")]
+    smoke_required: bool,
     runtime: engine::Runtime,
     capabilities: engine::Capabilities,
 }
@@ -43,12 +46,15 @@ struct Startup {
 fn startup(state: State<'_, Workbench>) -> Result<Startup, String> {
     let host = engine::Host::current();
     let catalog = engine::catalog()?;
-    state.initialized.store(true, Ordering::Release);
+    if state.smoke {
+        state.initialized.store(true, Ordering::Release);
+    }
     Ok(Startup {
         platform: host.platform(),
         sandbox: host.sandbox(),
         version: env!("CARGO_PKG_VERSION"),
         catalog,
+        smoke_required: state.smoke,
         runtime: engine::Runtime {
             available: None,
             detail: "Not checked yet.".into(),
@@ -70,7 +76,11 @@ async fn probe_runtime(state: State<'_, Workbench>) -> Result<engine::Probe, Str
 async fn run_check(
     kind: engine::Check,
     state: State<'_, Workbench>,
-) -> Result<engine::Report, String> {
+) -> Result<engine::Report, engine::RunError> {
+    let _operation = state
+        .operation
+        .try_acquire()
+        .map_err(|_| "A terminal is being opened or another check is running.")?;
     let rx = {
         let mut slot = state.check_slot();
         if slot.is_some() {
@@ -96,13 +106,26 @@ fn cancel_check(state: State<'_, Workbench>) -> bool {
 async fn open_terminal(
     action: engine::Action,
     components: Vec<String>,
+    receipt: tauri::ipc::Channel<engine::TerminalReceipt>,
     state: State<'_, Workbench>,
 ) -> Result<(), String> {
-    let _job = state
-        .launch
+    let _operation = state
+        .operation
         .try_acquire()
-        .map_err(|_| "A terminal is already being opened.")?;
-    engine::open_terminal(engine::Host::current(), action, components).await
+        .map_err(|_| "Wait for the current check or terminal request to finish.")?;
+    let terminal_slot = state
+        .terminal
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| "A previous terminal launcher is still running.")?;
+    let launcher = engine::open_terminal(engine::Host::current(), action, components).await?;
+    tauri::async_runtime::spawn(async move {
+        let report = launcher.receipt().await;
+        drop(terminal_slot);
+        // The window may have closed; this does not cancel an approved handoff.
+        let _ = receipt.send(report);
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -129,7 +152,8 @@ fn main() {
         .manage(Workbench {
             check: Mutex::new(None),
             probe: Semaphore::new(1),
-            launch: Semaphore::new(1),
+            operation: Semaphore::new(1),
+            terminal: std::sync::Arc::new(Semaphore::new(1)),
             smoke,
             initialized: AtomicBool::new(false),
         })

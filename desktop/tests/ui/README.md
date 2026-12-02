@@ -5,8 +5,8 @@ them with a synthetic, contract-compatible Tauri bridge. It derives the fixture
 catalog from the repository's bundled manifest, serves assets only on loopback,
 and makes no GitHub, external manifest, installer, or package-manager calls.
 No fixture bridge, analytics, external font, remote visual asset, or timer loop
-ships in the frontend. The native startup notification is a single post-render
-IPC call with the actual loaded catalog count.
+ships in the frontend. Only an explicitly launched package smoke test sends a single post-render
+IPC call with the actual loaded catalog count. Normal startup skips that call.
 
 ## Reproduce the browser checks
 

@@ -1,0 +1,172 @@
+import assert from "node:assert/strict";
+import {execFileSync,spawn} from "node:child_process";
+import {openSync,closeSync} from "node:fs";
+import {readFile,writeFile} from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {performance} from "node:perf_hooks";
+import {setTimeout as sleep} from "node:timers/promises";
+import {findAppPid,idleSample,sampleProcessTree} from "./process-tree.mjs";
+
+const [appRun,out] = process.argv.slice(2);
+assert.ok(appRun && out,"Usage: native-ui.mjs ABSOLUTE_APPRUN ABSOLUTE_OUTPUT_DIRECTORY");
+const manifest = JSON.parse(await readFile(new URL("../../../rusty-stack/src/core/fixtures/baseline_manifest.json",import.meta.url),"utf8"));
+const payload = value => JSON.stringify(value);
+const endpoint = "http://127.0.0.1:4444";
+const log = openSync(path.join(out,"tauri-driver.log"),"w");
+const driver = spawn("tauri-driver",["--port","4444","--native-port","4445"],{stdio:["ignore",log,log]});
+closeSync(log);
+let driverError;
+driver.on("error",error => { driverError = error; });
+let id;
+
+async function api(method,route,body,timeout=30000) {
+  const res = await fetch(endpoint + route,{method,headers:{"Content-Type":"application/json"},
+    body:body === undefined ? undefined : payload(body),signal:AbortSignal.timeout(timeout)});
+  const result = (await res.json()).value;
+  if (!res.ok) throw Error(method + " " + route + ": " + (result?.message || res.status));
+  return result;
+}
+
+async function until(check, label, milliseconds = 10000) {
+  const deadline = performance.now() + milliseconds;
+  while (performance.now() < deadline) {
+    if (driverError) throw driverError;
+    if (driver.exitCode !== null) throw Error("tauri-driver exited with status " + driver.exitCode);
+    const result = await check();
+    if (result) return result;
+    await sleep(90);
+  }
+  throw Error("Timed out waiting for " + label + ".");
+}
+
+const execution = script => api("POST","/session/" + id + "/execute/sync",{script,args:[]});
+const readTitle = () => execution("return document.getElementById('page-title')?.textContent;");
+const elementId = value => value["element-6066-11e4-a52e-4f735466cecf"];
+const element = async selector => {
+  const value = await api("POST","/session/" + id + "/element",{using:"css selector",value:selector});
+  return "/session/" + id + "/element/" + elementId(value);
+};
+async function click(selector) { await api("POST",(await element(selector)) + "/click",{}); }
+async function navigate(route,heading) {
+  await click('[data-route="' + route + '"]');
+  await until(async () => await readTitle() === heading,heading);
+  assert.equal(await execution("return document.activeElement.id;"),"view","Navigation must move focus to main");
+}
+const dimensions = () => execution("return {width:innerWidth,height:innerHeight,contents:document.documentElement.scrollWidth};");
+
+async function screenshot(name) {
+  await execution("window.scrollTo(0,0);");
+  // Wait for a real native WebView render after scrolling, especially for sticky navigation.
+  await api("POST","/session/" + id + "/execute/async",
+    {script:"const done = arguments[0]; requestAnimationFrame(() => requestAnimationFrame(done));",args:[]});
+  const image = Buffer.from(await api("GET","/session/" + id + "/screenshot"),"base64");
+  assert.equal(image.subarray(0,8).toString("hex"),"89504e470d0a1a0a","Screenshot must be a PNG returned by WebKit");
+  await writeFile(path.join(out,name + ".png"),image);
+}
+
+const xdo = (...args) => execFileSync("xdotool",args,{timeout:5000,encoding:"utf8"}).trim();
+async function nativeFrameSample(pid) {
+  await execution("const f=window.__rustyQaFrames={intervals:[],previous:null}; function next(now){if(f.previous!==null)f.intervals.push(now-f.previous);f.previous=now;if(f.intervals.length<180)requestAnimationFrame(next);} requestAnimationFrame(next);");
+  const samples = [sampleProcessTree(pid)];
+  let sampleError;
+  const peak = setInterval(() => {
+    try { samples.push(sampleProcessTree(pid)); }
+    catch (err) { sampleError ??= err; clearInterval(peak); }
+  },250);
+  try {
+    for (let i=0;i<4;i++) {
+      await navigate("components","Explore components.");
+      const field = await element("#catalog-search");
+      await api("POST",field + "/value",{text:"rocm"});
+      xdo("key","ctrl+a","BackSpace");
+      await navigate("overview","Your ML workstation.");
+    }
+    const raw = await until(async () => {
+      const frames = await execution("return window.__rustyQaFrames.intervals;");
+      return frames.length === 180 ? frames : null;
+    },"180 WebKit timing samples");
+    if (sampleError) throw sampleError;
+    const sorted = raw.slice().sort((a,b) => a-b);
+    const quantile = p => sorted[Math.ceil(p * sorted.length) - 1];
+    const max = field => {
+      const available = samples.map(x => x[field]).filter(Number.isFinite);
+      return available.length ? Math.max(...available) : null;
+    };
+    return {frameTimesMs:raw, percentilesMs:{p50:quantile(.5),p95:quantile(.95),p99:quantile(.99),max:sorted.at(-1)},
+      countAbove20ms:sorted.filter(n => n > 20).length,countAbove34ms:sorted.filter(n => n > 34).length,
+      processSampleCount:samples.length, maxObservedRssKiB:max("totalRssKiB"), maxObservedPssKiB:max("totalPssKiB")};
+  } finally { clearInterval(peak); }
+}
+
+try {
+  await until(async () => {
+    try { return await api("GET","/status",undefined,700); }
+    catch { return null; }
+  },"the loopback WebDriver");
+  const connected = await api("POST","/session",{
+    capabilities:{alwaysMatch:{"tauri:options":{application:appRun}},firstMatch:[{}]}
+  },45000);
+  assert.ok(connected.sessionId,"WebKitWebDriver returned no session");
+  id = connected.sessionId;
+  await until(async () => await readTitle() === "Your ML workstation.","the real packaged overview");
+  await until(async () => {
+    const label = await execution("return document.getElementById('connection-label')?.textContent ?? '';");
+    return /CLI detected|CLI not detected/.test(label);
+  },"native CLI scope detection");
+  const pid = await until(() => findAppPid(path.dirname(appRun)),"the AppImage's own process");
+  const windows = xdo("search","--all","--onlyvisible","--pid",String(pid),"--name","^Rusty Stack$").split("\n");
+  assert.equal(windows.length,1,"Expected one native Rusty Stack window");
+  const win = windows[0];
+  xdo("windowfocus","--sync",win);
+  const viewports = [];
+  for (const [name,width,height] of [["min",600,480],["medium",1000,700],["wide",1600,960]]) {
+    xdo("windowsize",win,String(width),String(height));
+    const viewport = await until(async () => {
+      const d = await dimensions();
+      return Math.abs(d.width-width) <= 8 && Math.abs(d.height-height) <= 48 ? d : null;
+    },"native " + name + " viewport (" + width + "×" + height + ")");
+    assert.ok(viewport.contents <= viewport.width,"Overview overflows on native " + name);
+    viewports.push({name,requested:{width,height},actual:viewport});
+    await screenshot(name + "-overview");
+
+    await navigate("components","Explore components.");
+    assert.equal(await execution("return document.querySelectorAll('.component').length;"),manifest.components.length);
+    let d = await dimensions();
+    assert.ok(d.contents <= d.width,"Catalog overflows on native " + name);
+    await screenshot(name + "-catalog");
+    await click("#catalog-search");
+    const field = await element("#catalog-search");
+    await api("POST",field + "/value",{text:"pytorch"});
+    await until(async () => await execution("return document.querySelectorAll('.component').length;") === 1,"catalog filter");
+    xdo("key","ctrl+a","BackSpace");
+    await until(async () => await execution("return document.querySelectorAll('.component').length;") === manifest.components.length,"native keyboard clearing of the catalog filter");
+
+    await navigate("overview","Your ML workstation.");
+    xdo("key","Tab");
+    await until(async () => await execution("return document.activeElement?.hash;") === "#guide","native Tab focus on the guide link");
+    xdo("key","Return");
+    await until(async () => await readTitle() === "Set up your stack.","keyboard opening of the guide");
+    assert.equal(await execution("return document.activeElement.id;"),"view");
+    d = await dimensions();
+    assert.ok(d.contents <= d.width,"Guide overflows on native " + name);
+    await screenshot(name + "-guide");
+    await navigate("overview","Your ML workstation.");
+  }
+
+  await sleep(300); // settle the final navigation before measuring idle
+  const idle = await idleSample(pid,5000);
+  const interaction = await nativeFrameSample(pid);
+  const evidence = {
+    mode:"Extracted release AppImage, real WebKitGTK under a software Xvfb display",
+    limitations:"WebKit rAF timestamps measure browser scheduling, not physical compositor presentation. RSS includes shared mappings; PSS can be unavailable. No hardware GPU, display refresh, or low-end host claim.",
+    host:{os:os.release(),arch:os.arch(),cpu:os.cpus()[0]?.model,logicalCpus:os.availableParallelism(),
+      webkitUserAgent:await execution("return navigator.userAgent;"), display:process.env.DISPLAY},
+    viewports,idle,interaction
+  };
+  await writeFile(path.join(out,"native-linux-ui.json"),JSON.stringify(evidence,null,2) + "\n");
+  console.log("Verified real native AppImage, 9 screenshots, responsive layout, catalog search, keyboard focus and guide navigation.");
+} finally {
+  if (id) await api("DELETE","/session/" + id,undefined,5000).catch(error => console.error(error.message));
+  driver.kill("SIGTERM");
+}

@@ -68,12 +68,19 @@ const runAll = async () => {
         let startFails = config.startFails ?? 0;
         let launchFails = config.launchFails ?? 0;
         window.fixtureCalls = calls;
-        window.__TAURI__ = {core:{invoke: async (command,args) => {
-          calls.push([command, args]);
+        let terminalReceipt;
+        window.finishTerminalReceipt = detail => {
+          if (!terminalReceipt) throw Error("No terminal launch request is pending.");
+          const receipt = terminalReceipt;
+          terminalReceipt = undefined;
+          receipt.onmessage({detail});
+        };
+        window.__TAURI__ = {core:{Channel:class {}, invoke: async (command,args) => {
+          calls.push([command, command === "open_terminal" ? {action:args.action,components:args.components} : args]);
           switch (command) {
             case "startup": {
               if (startFails-- > 0) throw "Fixture startup was unavailable.";
-              return {platform:config.platform ?? "linux",sandbox:config.sandbox ?? "native",version:"0.4.1",catalog,runtime:{available:null,detail:"Not checked yet"},capabilities:{terminal:false,cargo:false}};
+              return {platform:config.platform ?? "linux",sandbox:config.sandbox ?? "native",version:"0.1.0",smokeRequired:config.smoke !== false,catalog,runtime:{available:null,detail:"Not checked yet"},capabilities:{terminal:false,cargo:false}};
             }
             case "ui_ready": return null;
             case "probe_runtime": {
@@ -82,7 +89,7 @@ const runAll = async () => {
             }
             case "run_check": {
               if (args.kind === "scan") {
-                if (++scanRuns === 1) return new Promise(resolve => {pending = resolve;});
+                if (++scanRuns === 1) return new Promise((resolve,reject) => {pending = {resolve,reject};});
                 return {ok:true,diagnostics:"Fixture manifest warning.",exitCode:0,output:JSON.stringify({
                   apply:null,summary:{status:"scan_only",scan_only:true},plan:{summary:{total:2,safe:1,guarded:0,candidate:1,experimental:0,blocked:0},
                     plan:[{component_id:"pytorch",current_version:"2.11.0",proposed_version:"2.13.0",rationale:"Fixture safely upgradeable output",classification:"safe",visible:true},
@@ -92,18 +99,22 @@ const runAll = async () => {
               if (args.kind === "verify") {
                 if (++verifyRuns === 1) return {ok:false,exitCode:1,output:"Fixture stdout <script>not markup</script>",diagnostics:"Fixture diagnostic <b>not markup</b>"};
                 const output = JSON.stringify({mode:"full",items:[{label:"ROCm",installed:true},{label:"PyTorch",installed:false}],passed:1,failed:1,total:2,all_passed:false});
-                return {ok:false,exitCode:1,truncated:verifyRuns === 3,output};
+                return {ok:false,exitCode:1,outputTruncated:verifyRuns === 3, diagnosticsTruncated:verifyRuns === 2,output};
               }
               return {ok:true,exitCode:0,output:"gpu-capability\nmemory-bandwidth"};
             }
             case "cancel_check": {
               if (!pending) return false;
-              pending({ok:false,exitCode:null,output:"Cancelled"});
+              if (config.completeBeforeCancel) pending.resolve({ok:true,exitCode:0,output:"Actual result won cancellation race"});
+              else pending.reject({kind:"canceled",message:"Check canceled."});
               pending = undefined;
               return true;
             }
             case "open_terminal": {
               if (launchFails-- > 0) throw "Fixture terminal is unavailable.";
+              if (typeof args.receipt?.onmessage !== "function") throw Error("Missing terminal receipt channel.");
+              terminalReceipt = args.receipt;
+              if (!config.deferTerminalReceipt) window.finishTerminalReceipt(config.earlyTerminalDetail ?? null);
               return null;
             }
             default: throw Error("Unknown IPC " + command);
@@ -121,7 +132,7 @@ const runAll = async () => {
       assert.ok(dimensions.scroll <= dimensions.client, route + " overflows horizontally: " + JSON.stringify(dimensions));
     }
 
-    const wide = await newPage({viewport:{width:1440,height:900}},{launchFails:1});
+    const wide = await newPage({viewport:{width:1440,height:900}},{launchFails:1,deferTerminalReceipt:true});
     let baselineIdle, appIdle;
     if (process.env.FRAME_SAMPLE) baselineIdle = await sampleIdle(browser,wide,2500);
     await wide.goto(origin);
@@ -164,7 +175,11 @@ const runAll = async () => {
     await wide.getByRole("button",{name:"Open terminal"}).click();
     await wide.getByRole("alert").getByText("Fixture terminal is unavailable.").waitFor();
     await wide.getByRole("button",{name:"Open terminal"}).click();
-    await wide.getByText("Handed off to a terminal",{exact:true}).first().waitFor();
+    await wide.getByText("Terminal launch requested",{exact:true}).first().waitFor();
+    assert.equal(await wide.getByRole("button",{name:"Review updates"}).isDisabled(),true);
+    await wide.evaluate(() => window.finishTerminalReceipt("Terminal fixture could not open the display."));
+    await wide.getByRole("alert").getByText("Terminal fixture could not open the display.",{exact:true}).waitFor();
+    assert.equal(await wide.getByRole("button",{name:"Review updates"}).isDisabled(),false);
     assert.deepEqual(await wide.evaluate(() => window.fixtureCalls.filter(([name]) => name === "open_terminal").at(-1)),["open_terminal",{action:"update",components:["rocm","migraphx-python"]}]);
     await wide.getByRole("button",{name:"Clear selection"}).click();
     assert.equal(await wide.getByRole("checkbox",{name:"Select ROCm for review",exact:true}).isChecked(),false);
@@ -173,6 +188,10 @@ const runAll = async () => {
     await wide.getByRole("button",{name:"Run update scan"}).click();
     await wide.getByRole("progressbar",{name:"Check in progress"}).waitFor();
     assert.equal(await wide.getByRole("button",{name:"Run benchmark list"}).isDisabled(),true);
+    await wide.getByRole("navigation").getByRole("link",{name:"Components"}).click();
+    await wide.getByRole("checkbox",{name:"Select ROCm for review",exact:true}).check();
+    assert.equal(await wide.getByRole("button",{name:"Review updates"}).isDisabled(),true);
+    await wide.getByText("Finish or cancel the current check before opening a terminal.",{exact:true}).waitFor();
     await wide.getByRole("navigation").getByRole("link",{name:"Overview"}).click();
     await wide.getByRole("heading",{name:"Your ML workstation."}).waitFor();
     await wide.getByRole("navigation").getByRole("link",{name:"Checks"}).click();
@@ -206,6 +225,14 @@ const runAll = async () => {
     await wide.getByText("Command finished",{exact:true}).waitFor();
     await wide.getByText(/gpu-capability/).waitFor();
     await screenshot(wide,"checks-output-1440");
+    const raced = await newPage({viewport:{width:900,height:680}},{completeBeforeCancel:true,smoke:false});
+    await raced.goto(origin + "/#checks");
+    await raced.getByRole("button",{name:"Run update scan"}).click();
+    await raced.getByRole("button",{name:"Cancel check"}).click();
+    await raced.getByText("Actual result won cancellation race").waitFor();
+    assert.equal(await raced.getByText("Cancelled",{exact:true}).count(),0);
+    assert.equal(await raced.evaluate(() => window.fixtureCalls.some(([name]) => name === "ui_ready")),false);
+    await raced.close();
     const startCalls = await wide.evaluate(() => window.fixtureCalls.length);
     await wide.waitForTimeout(700); // Intentional idle observation interval; not used for synchronization.
     assert.equal(await wide.evaluate(() => window.fixtureCalls.length),startCalls,"idle app must not poll the native bridge");
@@ -277,8 +304,18 @@ const runAll = async () => {
     await retried.getByRole("button",{name:"Install the stack",exact:false}).click();
     await retried.getByRole("button",{name:"Open stack installer"}).click();
     await retried.getByRole("button",{name:"Open terminal"}).click();
-    await retried.getByText("Handed off to a terminal",{exact:true}).first().waitFor();
+    await retried.getByText("Terminal launch requested",{exact:true}).first().waitFor();
+    assert.equal(await retried.getByRole("button",{name:"Open stack installer"}).isDisabled(),false);
     assert.deepEqual(await retried.evaluate(() => window.fixtureCalls.at(-1)),["open_terminal",{action:"install",components:[]}]);
+
+    const early = await newPage({}, {earlyTerminalDetail:"Launcher fixture failed before acknowledgement."});
+    await early.goto(origin + "/#guide");
+    await early.getByRole("button",{name:"Install the stack",exact:false}).click();
+    await early.getByRole("button",{name:"Open stack installer"}).click();
+    await early.getByRole("button",{name:"Open terminal"}).click();
+    await early.getByRole("alert").getByText("Launcher fixture failed before acknowledgement.",{exact:true}).waitFor();
+    assert.equal(await early.getByRole("button",{name:"Open stack installer"}).isDisabled(),false);
+    assert.equal(await early.getByText("Terminal launch requested",{exact:true}).count(),0);
 
     const disconnected = await newPage({},null);
     await disconnected.goto(origin + "/#components");

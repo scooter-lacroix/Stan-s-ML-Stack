@@ -44,6 +44,7 @@ const state = {
   result: null,
   handoff: null,
   launching: false,
+  terminalReceipt: null,
   notice: null
 };
 
@@ -82,7 +83,7 @@ function render() {
   document.getElementById("connection-label").textContent = runtimeTitle(state);
   view.innerHTML = views[state.view](state);
   if (state.notice) view.insertAdjacentHTML("afterbegin", '<div class="spaced-notice">' + banner(state.notice.title,state.notice.detail,
-    '<button type="button" class="button ghost" data-action="dismiss">Dismiss notice</button>') + '</div>');
+    '<button type="button" class="button ghost" data-action="dismiss">Dismiss notice</button>', state.notice.error) + '</div>');
   refocus(saved);
 }
 
@@ -107,7 +108,7 @@ window.addEventListener("hashchange", () => {
 });
 
 function displayError(err, fallback) {
-  const text = typeof err === "string" ? err : err instanceof Error ? err.message : "";
+  const text = typeof err === "string" ? err : typeof err?.message === "string" ? err.message : "";
   return text.trim() || fallback;
 }
 
@@ -130,10 +131,12 @@ async function connect() {
     state.runtime = context.runtime;
     state.capabilities = {...state.capabilities, ...context.capabilities};
     const probing = refresh(); // Commits the first catalog-backed view before starting host detection.
-    await new Promise(resolve => requestAnimationFrame(resolve));
-    const componentCount = new Set(state.catalog.map(item => item.id)).size;
-    try { await invoke("ui_ready",{componentCount}); }
-    catch (err) { console.error(displayError(err,"Could not signal native desktop readiness.")); }
+    if (context.smokeRequired === true) {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      const componentCount = new Set(state.catalog.map(item => item.id)).size;
+      try { await invoke("ui_ready",{componentCount}); }
+      catch (err) { console.error(displayError(err,"Could not signal native desktop readiness.")); }
+    }
     await probing;
   } catch (err) {
     state.startup = "error";
@@ -149,6 +152,7 @@ async function refresh() {
     if (state.startup === "error") await connect();
     return;
   }
+  const origin = {route:state.view, focus:focusIdentity()};
   state.probing = true;
   state.runtime = {available:null,detail:"Looking for Cargo, a supported terminal and Rusty Stack in the target environment."};
   render();
@@ -160,6 +164,7 @@ async function refresh() {
   } finally {
     state.probing = false;
     render();
+    if (state.view === origin.route && document.activeElement === view) refocus(origin.focus);
     announce(runtimeTitle(state) + ".");
   }
 }
@@ -180,8 +185,8 @@ function renderCatalog() {
 }
 
 async function runCheck(kind) {
-  if (!Object.hasOwn(checkList,kind) || state.job || state.probing || state.runtime.available !== true) return;
-  const job = {kind,cancelPending:false,cancelled:false,cancelError:"", cancellation:null};
+  if (!Object.hasOwn(checkList,kind) || state.job || state.launching || state.probing || state.runtime.available !== true) return;
+  const job = {kind,route:state.view,focus:focusIdentity(),cancelPending:false,cancelRequested:false,cancelError:""};
   state.job = job;
   state.result = null;
   render();
@@ -190,30 +195,32 @@ async function runCheck(kind) {
   try {
     const response = await invoke("run_check",{kind});
     result = {ok:response.ok === true, output:String(response.output ?? ""), diagnostics:String(response.diagnostics ?? ""),
-      truncated:response.truncated === true, exitCode:response.exitCode};
+      outputTruncated:response.outputTruncated === true, diagnosticsTruncated:response.diagnosticsTruncated === true,
+      exitCode:response.exitCode};
   } catch (err) {
-    result = {ok:false, output:"", diagnostics:displayError(err,"The CLI did not run successfully."), exitCode:null};
+    result = {ok:false, cancelled:err?.kind === "canceled", output:"", diagnostics:displayError(err,"The CLI did not run successfully."), exitCode:null};
   }
-  if (job.cancellation) await job.cancellation;
   state.job = null;
-  state.result = job.cancelled ? {kind,ok:false,output:"",exitCode:null,cancelled:true} : {kind,...result,report:result.truncated ? null : parseCheckReport(kind,result.output)};
+  state.result = {kind,...result,report:result.outputTruncated ? null : parseCheckReport(kind,result.output)};
   render();
-  announce(checkList[kind].short + (job.cancelled ? " cancelled." : state.result.report || result.ok ? " finished." : " failed."));
+  if (state.view === job.route && document.activeElement === view) refocus(job.focus);
+  announce(checkList[kind].short + (result.cancelled ? " cancelled." : state.result.report || result.ok ? " finished." : " failed."));
 }
 
 function cancelCheck() {
   const job = state.job;
-  if (!job || job.cancelPending || job.cancelled) return;
+  if (!job || job.cancelPending || job.cancelRequested) return;
   job.cancelPending = true;
   job.cancelError = "";
   render();
-  job.cancellation = invoke("cancel_check").then(accepted => {
-    job.cancelled = accepted === true;
-    if (!job.cancelled) job.cancelError = "The check may already be finishing.";
+  void invoke("cancel_check").then(accepted => {
+    job.cancelRequested = accepted === true;
+    if (!job.cancelRequested) job.cancelError = "The check may already be finishing.";
   }, err => {
     job.cancelError = displayError(err,"The check could not be cancelled.");
   }).finally(() => {
     job.cancelPending = false;
+    if (state.job !== job) return;
     render();
     if (job.cancelError) announce(job.cancelError);
   });
@@ -226,7 +233,7 @@ function confirmTerminal(action, origin) {
   state.handoff = {action, components, origin, focus:focusIdentity()};
   const details = terminalActions[action];
   const command = [details.command,...components].join(" ");
-  modal.innerHTML = '<h2 id="dialog-title">' + details.title + '</h2><p id="dialog-body">Rusty Stack will open a terminal in ' + esc(scopeName(state).toLowerCase()) + '. Review the command and follow the steps there. Opening a terminal does not verify that the work finished.</p>'
+  modal.innerHTML = '<h2 id="dialog-title">' + details.title + '</h2><p id="dialog-body">Rusty Stack will request a terminal in ' + esc(scopeName(state).toLowerCase()) + '. Review the command and follow the steps there. Opening a terminal does not verify that the work finished.</p>'
     + '<pre class="output" tabindex="0" role="region" aria-label="Command"><code>' + esc(command) + '</code></pre><p id="terminal-error" class="quiet" hidden role="alert"></p>'
     + '<div class="actions"><button type="button" class="button ghost" data-dialog="close" autofocus>Cancel</button><button type="button" class="button primary" data-dialog="launch">' + icon("terminal") + 'Open terminal</button></div>';
   modal.showModal();
@@ -234,7 +241,7 @@ function confirmTerminal(action, origin) {
 
 async function launchTerminal() {
   const handoff = state.handoff;
-  if (!handoff || state.launching) return;
+  if (!handoff || !canLaunch(state,handoff.action)) return;
   const {action,components} = handoff;
   const launchButton = modal.querySelector('[data-dialog="launch"]');
   const closeButton = modal.querySelector('[data-dialog="close"]');
@@ -243,22 +250,43 @@ async function launchTerminal() {
   launchButton.disabled = true;
   closeButton.disabled = true;
   error.hidden = true;
-  launchButton.textContent = "Opening terminal…";
+  launchButton.textContent = "Requesting terminal…";
   try {
-    await invoke("open_terminal",{action,components});
-    state.notice = {title:"Handed off to a terminal",detail:"Follow the prompts there. When it finishes, use Workstation checks to see the result."};
+    const receipt = new window.__TAURI__.core.Channel();
+    let accepted = false;
+    let earlyOutcome;
+    const settle = outcome => {
+      if (state.terminalReceipt !== receipt) return;
+      if (!accepted) {
+        earlyOutcome = outcome;
+        return;
+      }
+      state.terminalReceipt = null;
+      if (outcome?.detail) {
+        state.notice = {title:"Terminal launcher reported a problem",detail:outcome.detail,error:true};
+        announce("Terminal launcher reported a problem.");
+      }
+      render();
+    };
+    receipt.onmessage = settle;
+    state.terminalReceipt = receipt;
+    await invoke("open_terminal",{action,components,receipt});
+    state.notice = {title:"Terminal launch requested",detail:"If a window opens, follow the prompts there. Use Workstation checks afterward to verify the outcome."};
+    state.launching = false;
+    accepted = true;
     modal.close();
-    render();
-    announce("Handed off to a terminal.");
+    if (!earlyOutcome?.detail) announce("Terminal launch requested.");
+    if (earlyOutcome) settle(earlyOutcome);
+    else render();
   } catch (err) {
-    error.textContent = displayError(err,"Unable to open a terminal. You can run the shown command manually.");
+    state.terminalReceipt = null;
+    state.launching = false;
+    error.textContent = displayError(err,"Unable to request a terminal. You can run the shown command manually.");
     error.hidden = false;
     launchButton.innerHTML = icon("terminal") + "Open terminal";
     launchButton.disabled = false;
     closeButton.disabled = false;
     launchButton.focus();
-  } finally {
-    state.launching = false;
   }
 }
 modal.addEventListener("cancel", event => {

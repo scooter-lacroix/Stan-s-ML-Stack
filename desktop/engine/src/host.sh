@@ -11,11 +11,41 @@ find_tool() {
     return 1
 }
 terminal() {
-    for term in /usr/bin/xdg-terminal-exec /usr/bin/x-terminal-emulator /usr/bin/gnome-terminal /usr/bin/konsole /usr/bin/xfce4-terminal /usr/bin/foot; do
-        if [ -x "$term" ]; then printf '%s\n' "$term"; return 0; fi
+    for term in /usr/bin/xdg-terminal-exec /usr/bin/x-terminal-emulator /usr/bin/ptyxis /usr/bin/gnome-terminal /usr/bin/kgx /usr/bin/konsole /usr/bin/xfce4-terminal /usr/bin/foot; do
+        if [ -f "$term" ] && [ -x "$term" ]; then printf '%s\n' "$term"; return 0; fi
     done
     return 1
 }
+# Most terminals take argv after a separator. Ptyxis instead takes one
+# string, decoded with GLib g_shell_parse_argv (not evaluated by a shell).
+# Quote each argument and preserve quote characters as adjacent quoted text.
+terminal_exec() {
+    term=$1; shift
+    case $term in
+        */ptyxis)
+            packed=
+            for arg do
+                packed="${packed}${packed:+ }'"
+                while case $arg in *"'"*) true;; *) false;; esac; do
+                    packed="$packed${arg%%"'"*}'\''"
+                    arg=${arg#*"'"}
+                done
+                packed="$packed$arg'"
+            done
+            exec "$term" --execute "$packed"
+            ;;
+        */x-terminal-emulator|*/konsole) exec "$term" -e "$@" ;;
+        */xfce4-terminal) exec "$term" -x "$@" ;;
+        *) exec "$term" -- "$@" ;;
+    esac
+}
+
+# A GUI can inherit an installer directory, a Windows mount or an AppDir.
+# Do not let that directory set the context for jobs on the actual host.
+case ${HOME-} in
+    /*) CDPATH= cd "$HOME" || { echo "Could not enter the host home directory." >&2; exit 126; } ;;
+    *) echo "The host did not provide an absolute home directory." >&2; exit 126 ;;
+esac
 verb=$1; shift
 case $verb in
     probe)
@@ -36,12 +66,23 @@ case $verb in
         # The persistent stdin pipe is a lease: EOF means the desktop left the
         # operation (including across a WSL/Flatpak process boundary).
         supervisor=$(find_tool setsid) || { echo "The host needs setsid (util-linux) for cancellable checks." >&2; exit 126; }
+        # setsid creates the group *before* its reader can see EOF. If the
+        # GUI cancels immediately, there is no pre-setsid kill race. The
+        # outer supervisor is outside the group so it can preserve CLI status
+        # while cleaning up helpers left behind after a normal CLI exit.
+        run_group='
+            parent=$$
+            exec 3<&0
+            ( IFS= read -r unused <&3 || :; kill -KILL "-$parent" 2>/dev/null || : ) & guard=$!
+            "$@" </dev/null 3<&-; rc=$?
+            kill "$guard" 2>/dev/null || :; wait "$guard" 2>/dev/null || :
+            exit "$rc"
+        '
         exec 3<&0
-        "$supervisor" "$cli" "$@" </dev/null 3<&- & worker=$!
-        ( IFS= read -r unused <&3 || :; kill -KILL "-$worker" 2>/dev/null || : ) & guard=$!
-        trap 'kill -KILL "-$worker" "$guard" 2>/dev/null || :' HUP TERM INT
-        wait "$worker"; status=$?
-        kill "$guard" 2>/dev/null || :; wait "$guard" 2>/dev/null || :
+        "$supervisor" /bin/sh -c "$run_group" rusty-stack-check "$cli" "$@" <&3 3<&- & session=$!
+        trap 'kill -KILL "-$session" 2>/dev/null || :' HUP INT TERM
+        wait "$session"; status=$?
+        kill -KILL "-$session" 2>/dev/null || :
         exit "$status"
         ;;
     launch)
@@ -53,16 +94,13 @@ case $verb in
             *) exit 64 ;;
         esac
         # $1 is the vetted executable. Every selected ID remains a separate argv.
-        # Leave the real terminal open to read errors and password prompts.
-        hold='cmd=$1; shift; "$cmd" "$@"; rc=$?; printf "\nRusty Stack command exited with status %s. Press Enter to close.\n" "$rc"; IFS= read -r unused || :; exit "$rc"'
+        # A console adapter without an actual TTY may not start a mutating action.
+        # Once the installer status is printed, it belongs to the terminal, not to
+        # the desktop's launcher status.
+        hold='[ -t 0 ] && [ -t 1 ] || { echo "No interactive terminal was attached. Run the command in your own terminal." >&2; exit 126; }; cmd=$1; shift; "$cmd" "$@"; rc=$?; printf "\nRusty Stack command exited with status %s. Press Enter to close.\n" "$rc"; IFS= read -r unused || :; exit 0'
         if [ "$platform" = windows ]; then exec /bin/sh -c "$hold" rusty-stack-terminal "$cli" "$@"; fi
         term=$(terminal) || { echo "No compatible host terminal was found." >&2; exit 126; }
-        case $term in
-            */x-terminal-emulator|*/konsole) sep=-e ;;
-            */xfce4-terminal) sep=-x ;;
-            *) sep=-- ;;
-        esac
-        exec "$term" "$sep" /bin/sh -c "$hold" rusty-stack-terminal "$cli" "$@"
+        terminal_exec "$term" /bin/sh -c "$hold" rusty-stack-terminal "$cli" "$@"
         ;;
     *) echo "Unknown Rusty Stack desktop operation." >&2; exit 64 ;;
 esac

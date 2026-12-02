@@ -62,9 +62,19 @@ export function runtimeTitle(state) {
   return "Runtime not checked";
 }
 
-export function canLaunch(state, action) {
-  return state.probing === false && state.capabilities.terminal === true
+function terminalAvailable(state, action) {
+  return !state.probing && state.capabilities.terminal === true
     && (action === "setup" ? state.capabilities.cargo === true : state.runtime.available === true);
+}
+
+export function canLaunch(state, action) {
+  return terminalAvailable(state,action) && !state.job && !state.launching && !state.terminalReceipt;
+}
+
+function terminalWait(state) {
+  if (state.job) return "Finish or cancel the current check before opening a terminal.";
+  if (state.launching || state.terminalReceipt) return "Finish the active terminal launch before starting another.";
+  return "";
 }
 
 const refresh = (state) => button(state.probing ? "Detecting…" : "Refresh connection", "action", "refresh", "ghost", "refresh", state.probing || state.startup === "loading");
@@ -112,7 +122,7 @@ export function catalogCards(state) {
   const query = state.query.trim().toLowerCase();
   const filtered = state.catalog.filter(item => (!state.category || item.category === state.category)
     && (!query || (item.id + " " + titleFor(item) + " " + categoryInfo(item.category)[1]).toLowerCase().includes(query)));
-  if (!filtered.length) return '<p class="surface empty">' + (state.catalog.length ? 'No components match this search or category.' : 'No catalog received from the desktop runtime.') + '</p>';
+  if (!filtered.length) return '<p class="surface empty">' + (state.catalog.length ? 'No components match this search or category.' : state.startup === "loading" ? 'Loading the local component catalog…' : 'No catalog received from the desktop runtime.') + '</p>';
   return filtered.map(item => {
     const [,label,symbol,style] = categoryInfo(item.category);
     const facts = [
@@ -135,7 +145,8 @@ function catalogBar(state) {
 }
 export function components(state) {
   const notice = state.startup !== "ready" ? banner("Waiting for the desktop catalog", state.runtime.detail, refresh(state))
-    : !canLaunch(state,"update") ? banner("You can browse without the CLI", "Connect a Rusty Stack CLI and a terminal to review selected updates.", go("Open guided setup","guide","ghost")) : "";
+    : !terminalAvailable(state,"update") ? banner("You can browse without the CLI", "Connect a Rusty Stack CLI and a terminal to review selected updates.", go("Open guided setup","guide","ghost"))
+    : terminalWait(state) ? banner("Terminal action paused",terminalWait(state)) : "";
   return heading("COMPONENT LIBRARY", "Explore components.", "Browse the bundled manifest. Catalog versions and validation tiers are not claims about what is installed on this machine.")
     + '<div class="tool-strip"><div class="search"><label for="catalog-search">Search components</label><div class="searchbox">' + icon("search") + '<input id="catalog-search" type="search" maxlength="100" placeholder="For example, PyTorch" value="' + esc(state.query) + '"></div></div>'
     + '<div class="filter"><label for="catalog-category">Category</label><select id="catalog-category"><option value="">All categories</option>'
@@ -172,8 +183,8 @@ export function operation(state) {
   const {job, result} = state;
   if (!job && !result) return "";
   if (job) return '<section class="surface operation" aria-labelledby="operation-title" aria-busy="true"><div class="operation-head"><h2 id="operation-title">' + esc(checkList[job.kind].short)
-      + '</h2>' + button(job.cancelPending ? "Stopping…" : "Cancel check","action","cancel","ghost","stop",job.cancelPending || job.cancelled) + '</div><progress aria-label="Check in progress"></progress>'
-      + '<p class="quiet">' + esc(job.cancelError || (job.cancelPending || job.cancelled ? "Waiting for the check to stop." : "Waiting for the CLI to finish. You can use the other views while it runs.")) + '</p></section>';
+      + '</h2>' + button(job.cancelPending ? "Stopping…" : "Cancel check","action","cancel","ghost","stop",job.cancelPending || job.cancelRequested) + '</div><progress aria-label="Check in progress"></progress>'
+      + '<p class="quiet">' + esc(job.cancelError || (job.cancelPending || job.cancelRequested ? "Waiting for the check to stop." : "Waiting for the CLI to finish. You can use the other views while it runs.")) + '</p></section>';
   const hasMissing = result.report?.kind === "verify" && result.report.missing > 0;
   const outcome = result.cancelled ? "Cancelled" : hasMissing ? "Components not detected" : result.ok ? "Command finished" : "Check failed";
   return '<section class="surface operation" aria-labelledby="operation-title"><div class="operation-head"><h2 id="operation-title">' + esc(checkList[result.kind].short) + '</h2>' + badge(outcome,result.ok && !hasMissing ? "ok" : "gold") + '</div>'
@@ -183,7 +194,8 @@ export function operation(state) {
       : result.ok ? "The CLI completed. Review its output for individual component results."
       : "Check the CLI output for the cause, then refresh the runtime or try again.")
     + (Number.isInteger(result.exitCode) ? " Exit code: " + result.exitCode + "." : "") + '</p>'
-    + (result.truncated ? '<p class="quiet">The CLI output exceeded the capture limit. Partial output is shown without a structured summary.</p>' : '')
+    + (result.outputTruncated ? '<p class="quiet">The CLI output exceeded the capture limit. Partial output is shown without a structured summary.</p>' : '')
+    + (result.diagnosticsTruncated ? '<p class="quiet">The CLI diagnostics exceeded the capture limit. Partial diagnostics are shown.</p>' : '')
     + reportSummary(result.report) + outputView(result)
     + (result.diagnostics ? '<h3 class="diagnostic-title">CLI diagnostics</h3><pre class="output" tabindex="0" role="region" aria-label="CLI diagnostics">' + esc(result.diagnostics) + '</pre>' : '')
     + '</section>';
@@ -218,7 +230,8 @@ function guideBody(state, step) {
       + '<li>Use <code>cargo install rusty-stack --locked</code>, or open the terminal below. It can take several minutes. Leave the terminal open until Cargo finishes.</li>'
       + '<li>If Cargo says it cannot find a compiler or other system dependencies, read its error before retrying. Once installed, try <code>rusty-stack --version</code> in the same terminal, then refresh the connection here.</li></ul>'
       + banner(runtimeTitle(state),state.runtime.detail,launch(state,"setup","Set up the CLI","primary") + refresh(state))
-      + (!canLaunch(state,"setup") && !state.probing ? '<p class="small-copy">Automatic handoff needs both Cargo and a supported terminal. You can still run the command in your target terminal.</p>' : '');
+      + (!terminalAvailable(state,"setup") && !state.probing ? '<p class="small-copy">Automatic handoff needs both Cargo and a supported terminal. You can still run the command in your target terminal.</p>'
+        : terminalWait(state) ? '<p class="small-copy">' + esc(terminalWait(state)) + '</p>' : '');
     case 2: return '<p class="quiet">A read-only check tells you which tools the CLI sees without installing or updating anything.</p>'
       + '<ul><li>Use <strong>Scan for updates</strong> to see available updates. The CLI may write a diagnostic log or check a configured update manifest. You can cancel if it takes too long.</li>'
       + '<li>Use <strong>Verify installed tools</strong> to check what is already present. Missing components can be normal on a fresh machine. Read the actual result before you install.</li>'
@@ -229,7 +242,8 @@ function guideBody(state, step) {
       + '<li>Use the terminal to review choices before proceeding. If it fails or you close it, reopen it to see whether setup still needs to run. Run verification afterward to check the result.</li>'
       + '<li>To update later, browse components, select what you want to review, and confirm the final choices in the terminal.</li></ul>'
       + '<div class="actions">' + launch(state,"install","Open stack installer") + go("Browse components","components","ghost","layers") + '</div>'
-      + (!canLaunch(state,"install") ? '<p class="small-copy">The app needs a detected CLI and terminal for handoff. You can run the shown command in the target terminal yourself.</p>' : '');
+      + (!terminalAvailable(state,"install") ? '<p class="small-copy">The app needs a detected CLI and terminal for handoff. You can run the shown command in the target terminal yourself.</p>'
+        : terminalWait(state) ? '<p class="small-copy">' + esc(terminalWait(state)) + '</p>' : '');
   }
 }
 export function guide(state) {

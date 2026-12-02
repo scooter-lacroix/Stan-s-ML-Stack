@@ -71,20 +71,39 @@ fn read_only_verbs_use_real_argv_no_shell_and_preserve_exit_stderr() {
 #[test]
 fn host_terminal_confirmation_does_not_silently_approve_the_cli() {
     let root = TempDir::new().unwrap();
+    let script = root.path().join("host.sh");
+    fs::write(&script, HOST).unwrap();
+    // A CLI failure is reported inside the terminal, independently of the
+    // desktop launcher receipt. A pipe without a TTY launches no CLI at all.
     for name in ["cargo", "rusty-stack"] {
-        tool(root.path(), name, "printf '<%s>\\n' \"$@\"; exit 0");
+        tool(root.path(), name, "printf '<%s>\\n' \"$@\"; exit 28");
     }
-    for (args, expected) in [
-        (vec!["setup"], "<install>\n<rusty-stack>\n<--locked>"),
-        (vec!["install"], "<install>\n<--global>"),
+    let missing_tty = host(root.path(), &["launch", "windows", "install"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(missing_tty.status.code(), Some(126));
+    assert!(missing_tty.stdout.is_empty());
+    assert!(String::from_utf8(missing_tty.stderr)
+        .unwrap()
+        .contains("No interactive terminal"));
+
+    for (action, expected) in [
+        ("setup", "<install>\n<rusty-stack>\n<--locked>"),
+        ("install", "<install>\n<--global>"),
         (
-            vec!["update", "pytorch", "llama-cpp"],
+            "update pytorch llama-cpp",
             "<update>\n<pytorch>\n<llama-cpp>",
         ),
     ] {
-        let mut verbs = vec!["launch", "windows"];
-        verbs.extend(args);
-        let mut child = host(root.path(), &verbs)
+        let terminal_command = format!("/bin/sh \"$RUSTY_TEST_SCRIPT\" launch windows {action}");
+        let mut child = Command::new("/usr/bin/script")
+            .args(["-q", "-e", "-c", &terminal_command, "/dev/null"])
+            .env("RUSTY_TEST_SCRIPT", &script)
+            .env("SHELL", "/bin/sh")
+            .env("HOME", root.path())
+            .env("CARGO_HOME", root.path())
+            .env("PATH", "/usr/bin:/bin")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -92,8 +111,11 @@ fn host_terminal_confirmation_does_not_silently_approve_the_cli() {
         child.stdin.take().unwrap().write_all(b"\n").unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
-        let text = String::from_utf8(output.stdout).unwrap();
-        assert!(text.contains(expected));
+        let text = String::from_utf8(output.stdout)
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert!(text.contains(expected), "{text:?}");
+        assert!(text.contains("Rusty Stack command exited with status 28."));
         assert!(!text.contains("--yes"));
     }
 }
@@ -136,4 +158,73 @@ fn dropping_the_desktop_pipe_stops_the_checks_process_group() {
                 .is_some_and(|(_, rest)| rest.starts_with('Z'))
         })
     });
+}
+
+#[test]
+fn immediate_eof_before_setsid_and_orphans_after_exit_do_not_escape() {
+    let root = TempDir::new().unwrap();
+    // Widen a normally sub-millisecond scheduler race: the former supervisor
+    // tried to kill a process group before this setsid invocation created it.
+    tool(
+        root.path(),
+        "setsid",
+        "sleep 0.08; exec /usr/bin/setsid \"$@\"",
+    );
+    tool(root.path(), "rusty-stack", "sleep 25; exit 0");
+    let mut c = host(root.path(), &["scan"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(c.stdin.take());
+    let until = Instant::now() + Duration::from_secs(3);
+    while c.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < until,
+            "immediate cancellation leaked the launched check"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // The CLI itself can exit after starting a child that retains output pipes.
+    tool(
+        root.path(),
+        "rusty-stack",
+        "sleep 25 & printf '%s\\n' \"$!\" > \"$HOME/orphan-pid\"; exit 6",
+    );
+    let mut c = host(root.path(), &["verify"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _keep = c.stdin.take().unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(s) = c.try_wait().unwrap() {
+            break s;
+        };
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(status.code(), Some(6));
+    let pid = fs::read_to_string(root.path().join("orphan-pid"))
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    loop {
+        if fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| {
+            s.split_once(") ")
+                .is_some_and(|(_, tail)| tail.starts_with('Z'))
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "descendant left running after real CLI exit"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

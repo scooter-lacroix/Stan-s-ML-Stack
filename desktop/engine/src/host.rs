@@ -37,12 +37,18 @@ impl Host {
             "native"
         }
     }
-    fn command(self, visible: bool) -> Result<Command, String> {
+    async fn command(self, visible: bool) -> Result<Command, String> {
         let mut cmd = match self {
-            Self::Linux => Command::new("/bin/sh"),
+            Self::Linux => {
+                let mut c = Command::new("/bin/sh");
+                c.current_dir("/");
+                #[cfg(unix)]
+                super::host_env::clean_appimage_environment(&mut c);
+                c
+            }
             Self::Flatpak => {
                 let mut c = Command::new("/usr/bin/flatpak-spawn");
-                c.arg("--host");
+                c.args(["--host", "--directory=/"]);
                 if !visible {
                     c.arg("--watch-bus");
                 }
@@ -53,11 +59,14 @@ impl Host {
                 #[cfg(windows)]
                 {
                     use std::os::windows::process::CommandExt;
-                    let mut c = std::process::Command::new(wsl_executable()?);
+                    let wsl = wsl_executable()?;
+                    let distro = super::wsl::default_distribution(&wsl).await?;
+                    let mut c = std::process::Command::new(wsl);
                     // NEW_CONSOLE is for explicitly confirmed terminal handoffs only.
                     c.creation_flags(if visible { 0x10 } else { 0x08000000 });
                     let mut c = Command::from(c);
-                    c.args(["--exec", "/bin/sh"]);
+                    c.env("WSL_UTF8", "1");
+                    c.args(["--distribution", &distro, "--cd", "/", "--exec", "/bin/sh"]);
                     c
                 }
                 #[cfg(not(windows))]
@@ -115,7 +124,7 @@ impl Probe {
     }
 }
 pub async fn probe(host: Host) -> Probe {
-    let mut cmd = match host.command(false) {
+    let mut cmd = match host.command(false).await {
         Ok(c) => c,
         Err(e) => return Probe::missing(e),
     };
@@ -152,11 +161,11 @@ pub async fn probe(host: Host) -> Probe {
             available: Some(available),
             detail: match (available, host) {
                 (true, Host::Windows) => {
-                    "Rusty Stack is available in your default WSL distribution."
+                    "Rusty Stack is available in your default WSL 2 distribution."
                 }
                 (true, _) => "Rusty Stack is available on your Linux host.",
                 (false, Host::Windows) => {
-                    "No Rusty Stack CLI found in the default WSL distribution. Open Guided setup."
+                    "No Rusty Stack CLI found in the default WSL 2 distribution. Open Guided setup."
                 }
                 (false, _) => "No Rusty Stack CLI found on the Linux host. Open Guided setup.",
             }
@@ -190,9 +199,15 @@ pub enum Check {
 pub async fn check(
     host: Host,
     kind: Check,
-    cancel: watch::Receiver<bool>,
-) -> Result<Report, String> {
-    let mut c = host.command(false)?;
+    mut cancel: watch::Receiver<bool>,
+) -> Result<Report, process::RunError> {
+    let mut c = tokio::select! {
+        biased;
+        Ok(_) = cancel.wait_for(|flag| *flag) => {
+            return Err(process::RunError::Canceled("Check canceled before starting the host operation.".into()));
+        }
+        result = host.command(false) => result?,
+    };
     c.arg(match kind {
         Check::Scan => "scan",
         Check::Verify => "verify",
@@ -212,7 +227,7 @@ pub async fn open_terminal(
     host: Host,
     action: Action,
     components: Vec<String>,
-) -> Result<(), String> {
+) -> Result<crate::terminal::Terminal, String> {
     let verb = match action {
         Action::Update => {
             checked_selection(&components)?;
@@ -224,33 +239,14 @@ pub async fn open_terminal(
         Action::Setup => "setup",
         Action::Install => "install",
     };
-    let mut command = host.command(true)?;
+    let mut command = host.command(true).await?;
     command
         .args(["launch", host.platform(), verb])
         .args(components);
-    // New console inherits its interactive stdin, stdout and stderr on Windows.
-    if host != Host::Windows {
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+    // Leave the new Windows console and all of its interactive streams intact.
+    let capture_diagnostics = host != Host::Windows;
+    if capture_diagnostics {
+        command.stdin(Stdio::null()).stdout(Stdio::null());
     }
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("Could not open the host terminal: {e}"))?;
-    // Admission, not completion: distinguish immediate launcher failure without
-    // blocking the workbench on a terminal that stays open for a whole install.
-    match tokio::time::timeout(Duration::from_millis(400), child.wait()).await {
-        Ok(Ok(s)) if s.success() => Ok(()),
-        Ok(Ok(s)) => Err(format!(
-            "The host terminal did not start ({s}). Refresh runtime status and see Guided setup."
-        )),
-        Ok(Err(e)) => Err(format!("Could not verify terminal handoff: {e}")),
-        Err(_) => {
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-            });
-            Ok(())
-        }
-    }
+    crate::terminal::Terminal::start(command, capture_diagnostics)
 }

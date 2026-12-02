@@ -25,6 +25,8 @@ jobs:
     name: Linux x86_64 AppImage build and launch
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    outputs:
+      artifact-id: ${{ steps.appimage-package.outputs.artifact-id }}
     env:
       APPIMAGE_EXTRACT_AND_RUN: '1'
     steps:
@@ -57,11 +59,51 @@ jobs:
           bash desktop/packaging/verify-appimage.sh "$package"
           (cd dist && sha256sum "${package##*/}" > "${package##*/}.sha256")
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: appimage-package
         with:
           name: rusty-stack-desktop-appimage-${{ github.run_attempt }}
           path: dist/rusty-stack-desktop-linux-x86_64.AppImage*
           if-no-files-found: error
           compression-level: 0
+          retention-days: 14
+
+  native-linux-ui:
+    name: Packaged AppImage native UI and performance QA
+    needs: appimage
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.appimage.outputs.artifact-id }}
+          merge-multiple: true
+          path: dist
+      - name: Install the native WebKit driver and virtual display
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends webkit2gtk-driver xvfb xauth dbus-daemon xdotool
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo install tauri-driver --locked --version 2.2.0
+          dpkg-query -W webkit2gtk-driver
+      - name: Verify actual WebKit layout, navigation, keyboard and idle metrics
+        id: native-ui
+        run: |
+          package=rusty-stack-desktop-linux-x86_64.AppImage
+          (cd dist && sha256sum -c "$package.sha256")
+          chmod +x "dist/$package"
+          bash desktop/packaging/native-ui.sh "dist/$package" native-ui-evidence
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && steps.native-ui.conclusion != 'skipped'
+        with:
+          name: rusty-stack-desktop-native-linux-qa-${{ github.run_attempt }}
+          path: native-ui-evidence/
+          if-no-files-found: error
           retention-days: 14
 
   flatpak:
