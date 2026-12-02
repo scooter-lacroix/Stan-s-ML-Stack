@@ -1,3 +1,4 @@
+use crate::installers::common::privilege::{trusted_sudo, trusted_system_path};
 use crate::state::{
     GPUInfo, HardwareState, PreflightCheck, PreflightResult, PreflightStatus, PreflightType,
     SystemInfo,
@@ -184,7 +185,7 @@ fn check_root_privileges(sudo_password: Option<&str>) -> PreflightCheck {
 }
 
 fn validate_sudo_password(password: &str) -> Result<bool> {
-    let mut command = Command::new("sudo");
+    let mut command = Command::new(trusted_sudo()?);
     command
         .arg("-S")
         .arg("-p")
@@ -193,7 +194,8 @@ fn validate_sudo_password(password: &str) -> Result<bool> {
         .arg("-v")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .env("PATH", trusted_system_path()?);
 
     let mut child = command.spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -206,11 +208,15 @@ fn validate_sudo_password(password: &str) -> Result<bool> {
 }
 
 fn check_cached_sudo() -> bool {
-    Command::new("sudo")
+    let (Ok(sudo), Ok(path)) = (trusted_sudo(), trusted_system_path()) else {
+        return false;
+    };
+    Command::new(sudo)
         .arg("-n")
         .arg("-v")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .env("PATH", path)
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
