@@ -4,41 +4,22 @@ use super::{
     installer::canceled, os, paths, store, ComponentRecipe, Context, InstallProgress, Observer,
     Outcome,
 };
+mod dialogs;
+mod files;
+mod receipt;
+
+use files::{local_disk, private_dir, read_locked};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsString,
-    fs::{File, OpenOptions},
-    io::{self, Read, Write},
-    os::windows::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::OpenOptionsExt,
-    },
-    path::{Component, Path, PathBuf, Prefix},
+    fs::File,
+    io::{Read, Write},
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::sync::watch;
-use windows::{
-    core::{w, Interface},
-    Win32::{
-        Foundation::HWND,
-        System::Com::{
-            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-            COINIT_APARTMENTTHREADED,
-        },
-        UI::Shell::{
-            Common::COMDLG_FILTERSPEC, FileOpenDialog, FileSaveDialog, IFileDialog,
-            IFileOpenDialog, IFileSaveDialog, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST,
-            FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_NODEREFERENCELINKS, FOS_OVERWRITEPROMPT,
-            FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
-        },
-    },
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    GetDriveTypeW, MoveFileExW, FILE_SHARE_READ, MOVEFILE_WRITE_THROUGH,
-};
 
 pub(super) const ID: &str = "amd-nr-stage";
 const VERSION: &str = "0.3.4.2-port.1";
@@ -53,12 +34,8 @@ const INSTALL_BYTES: u64 = {
     }
     sum
 };
-const MAX_AXIS: u32 = 16_384;
-const MAX_PIXELS: u64 = 67_108_864;
-const SELF_TEST_SAMPLES: u64 = 282;
 const SELF_TEST_LIMIT: Duration = Duration::from_secs(35);
 const IMAGE_LIMIT: Duration = Duration::from_secs(240);
-const CANCELED_HRESULT: i32 = 0x800704c7_u32 as i32;
 
 struct Asset {
     relative: &'static str,
@@ -335,17 +312,6 @@ impl ImageSettings {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SelfTest {
-    schema_version: u32,
-    operation: String,
-    backend: String,
-    available: bool,
-    vendor_id: u32,
-    verified_samples: u64,
-}
-
 async fn fixed_exe(
     payload: &Path,
     token: &watch::Receiver<bool>,
@@ -401,17 +367,7 @@ pub(super) async fn verify_backend(
         .current_dir(scratch.path())
         .args(["self-test", "--backend", backend.flag()]);
     let report = os::run_owned(command, SELF_TEST_LIMIT, cancel.clone()).await?;
-    let observed: SelfTest = read_report(report)?;
-    if observed.schema_version != 1
-        || observed.operation != "self-test"
-        || observed.backend != backend.flag()
-        || !observed.available
-        || observed.verified_samples != SELF_TEST_SAMPLES
-        || observed.vendor_id == 0
-        || observed.vendor_id > 0xffff
-    {
-        return Err("The graphics stage did not return the exact requested backend proof.".into());
-    }
+    let observed = receipt::self_test(report, backend)?;
     canceled(&cancel)?;
     let mut state = VERIFIED
         .lock()
@@ -432,7 +388,7 @@ pub(super) async fn verify_backend(
         ImageBackend::Warp => "Microsoft WARP software Direct3D",
         ImageBackend::Hardware => "physical Direct3D hardware (no software fallback)",
     };
-    Ok(format!("{hardware} passed {} checked samples (vendor {:04x}). This is not a neural-inference test.", observed.verified_samples, observed.vendor_id))
+    Ok(format!("{hardware} passed {} checked samples (vendor {:04x}). This is not a neural-inference test.", observed.samples, observed.vendor_id))
 }
 
 fn can_run(payload: &Path, backend: ImageBackend) -> Result<(), String> {
@@ -512,7 +468,7 @@ pub async fn image(
     let choice_cancel = cancel.clone();
     let choice_progress = progress.clone();
     let chosen = tokio::task::spawn_blocking(move || {
-        choose_paths(window_owner, kind, &choice_cancel, &*choice_progress)
+        dialogs::choose_paths(window_owner, kind, &choice_cancel, &*choice_progress)
     })
     .await
     .map_err(|_| "Windows file selection did not finish.")?;
@@ -533,6 +489,7 @@ pub async fn image(
     can_run(&payload, backend)?;
     let parent = chosen
         .output
+        .path()
         .parent()
         .ok_or("The selected output does not have a parent directory.")?;
     let temporary = private_dir(parent)?;
@@ -547,8 +504,8 @@ pub async fn image(
     command
         .current_dir(temporary.path())
         .args([kind.operation(), "--backend", backend.flag()]);
-    for (flag, path) in &chosen.inputs {
-        command.arg(flag).arg(path);
+    for (flag, input) in &chosen.inputs {
+        command.arg(flag).arg(input.path());
     }
     match settings {
         ImageSettings::Mix { detail, colour } => {
@@ -589,10 +546,10 @@ pub async fn image(
     if *cancel.borrow() {
         return Ok(cancelled_outcome(generation));
     }
-    let product: ImageResult = read_report(result?)?;
+    let result = receipt::ImageResult::parse(result?)?;
     image_progress(&*progress, "Checking the new PFM before saving");
-    product.check(kind, backend, settings)?;
-    check_pfm(&staged, &product)?;
+    let product = result.check(kind, backend, settings)?;
+    let staged = product.shape.check_file(&staged)?;
     if *cancel.borrow() {
         return Ok(cancelled_outcome(generation));
     }
@@ -606,12 +563,11 @@ pub async fn image(
     if *cancel.borrow() {
         return Ok(cancelled_outcome(generation));
     }
-    publish_pfm(&staged, &chosen.output)?;
+    chosen.output.publish(staged)?;
     let detail = if product.dispatched {
+        let (width, height) = product.shape.dimensions();
         format!(
-            "Processed {} × {} pixels using the {} Direct3D image stage.",
-            product.width,
-            product.height,
+            "Processed {width} × {height} pixels using the {} Direct3D image stage.",
             backend.flag()
         )
     } else {
@@ -621,7 +577,7 @@ pub async fn image(
         ok: true,
         summary: "New PFM saved.".into(),
         detail,
-        location: Some(chosen.output.display().to_string()),
+        location: Some(chosen.output.path().display().to_string()),
         cancelled: None,
         managed_generation: Some(generation.to_owned()),
     })
@@ -643,351 +599,6 @@ fn cancelled_outcome(generation: &str) -> Outcome {
         location: None,
         cancelled: Some(true),
         managed_generation: Some(generation.to_owned()),
-    }
-}
-
-fn read_report<T: serde::de::DeserializeOwned>(result: crate::Report) -> Result<T, String> {
-    if result.output_truncated || result.diagnostics_truncated {
-        return Err("The graphics stage did not supply bounded completion evidence.".into());
-    }
-    if !result.ok {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct Failure {
-            schema_version: u32,
-            status: String,
-            detail: String,
-        }
-        if let Ok(failure) = serde_json::from_str::<Failure>(&result.diagnostics) {
-            if failure.schema_version == 1
-                && matches!(&*failure.status, "failed" | "invalid-arguments")
-                && failure.detail.len() <= 240
-                && !failure.detail.chars().any(char::is_control)
-            {
-                return Err(failure.detail);
-            }
-        }
-        return Err(
-            "The installed graphics stage did not complete; no output was published.".into(),
-        );
-    }
-    serde_json::from_str(&result.output)
-        .map_err(|_| "The graphics stage result did not match its fixed interface.".into())
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ImageResult {
-    schema_version: u32,
-    status: String,
-    operation: String,
-    backend: String,
-    dispatched: bool,
-    width: u32,
-    height: u32,
-    pixels: u64,
-}
-impl ImageResult {
-    fn check(
-        &self,
-        kind: ImageKind,
-        backend: ImageBackend,
-        settings: ImageSettings,
-    ) -> Result<(), String> {
-        if self.schema_version != 1
-            || self.status != "completed"
-            || self.operation != kind.operation()
-            || self.backend != backend.flag()
-            || self.dispatched != settings.dispatched()
-            || !(1..=MAX_AXIS).contains(&self.width)
-            || !(1..=MAX_AXIS).contains(&self.height)
-            || self.pixels != u64::from(self.width) * u64::from(self.height)
-            || self.pixels > MAX_PIXELS
-        {
-            return Err(
-                "Graphics completion evidence is inconsistent with the requested image operation."
-                    .into(),
-            );
-        }
-        Ok(())
-    }
-}
-
-fn check_pfm(path: &Path, output: &ImageResult) -> Result<(), String> {
-    let expected = format!("PF\n{} {}\n-1.0\n", output.width, output.height);
-    let mut file = read_locked(path)?;
-    let mut raw = [0u8; 64];
-    if file.metadata().map_err(|e| e.to_string())?.len()
-        != expected.len() as u64 + output.pixels * 12
-        || file.read_exact(&mut raw[..expected.len()]).is_err()
-        || raw[..expected.len()] != *expected.as_bytes()
-    {
-        return Err("The staged PFM bytes did not match the completed image receipt.".into());
-    }
-    Ok(())
-}
-
-fn private_dir(parent: &Path) -> Result<tempfile::TempDir, String> {
-    local_disk(parent)?;
-    paths::regular(parent, true)?;
-    tempfile::Builder::new()
-        .prefix(".rusty-amdnr-")
-        .tempdir_in(parent)
-        .map_err(|e| format!("Could not create local graphics scratch space: {e}"))
-}
-
-fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain([0]).collect()
-}
-
-fn local_disk(path: &Path) -> Result<(), String> {
-    let mut components = path.components();
-    let prefix = match components.next() {
-        Some(Component::Prefix(p))
-            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
-        {
-            p.as_os_str()
-        }
-        _ => return Err("Choose a local Windows drive, not a device or network share.".into()),
-    };
-    if !matches!(components.next(), Some(Component::RootDir)) {
-        return Err("Choose an absolute file on a local Windows drive.".into());
-    }
-    let mut root = prefix.to_owned();
-    root.push("\\");
-    // DRIVE_REMOVABLE=2, DRIVE_FIXED=3; network, optical and unknown are excluded.
-    // SAFETY: the drive root is a terminated local string for the duration.
-    if !matches!(
-        unsafe { GetDriveTypeW(wide(Path::new(&root)).as_ptr()) },
-        2 | 3
-    ) {
-        return Err("The selected file is not on a local fixed/removable drive.".into());
-    }
-    for part in components {
-        if !matches!(part, Component::Normal(value) if value.to_str().is_some_and(|s| paths::normal_member(s.as_bytes()).is_ok_and(|p| p.is_some())))
-        {
-            return Err("The selected path has an unsupported Windows name.".into());
-        }
-    }
-    Ok(())
-}
-
-fn read_locked(path: &Path) -> Result<File, String> {
-    paths::regular(path, false)?;
-    OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(path)
-        .map_err(|e| format!("Could not safely open the selected local file: {e}"))
-}
-
-fn check_pfm_path(path: &Path, output: bool) -> Result<(), String> {
-    local_disk(path)?;
-    if !path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("pfm"))
-    {
-        return Err("Choose a three-channel .pfm file.".into());
-    }
-    for ancestor in path.ancestors().skip(1) {
-        if ancestor.is_absolute() {
-            paths::regular(ancestor, true)?;
-        }
-    }
-    if output {
-        match path.symlink_metadata() {
-            Ok(_) => {
-                Err("Choose a new .pfm filename; existing files are never overwritten.".into())
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err("Could not validate the selected output filename.".into()),
-        }
-    } else {
-        paths::regular(path, false)
-    }
-}
-
-fn publish_pfm(source: &Path, destination: &Path) -> Result<(), String> {
-    check_pfm_path(destination, true)?;
-    let from = wide(source);
-    let to = wide(destination);
-    // SAFETY: both NUL-terminated local paths are live. No replace, no copy
-    // across volumes; scratch is a child of the user-selected output parent.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
-        return Err("Could not save the new PFM without replacing an existing file. Nothing was overwritten.".into());
-    }
-    Ok(())
-}
-
-struct Picked {
-    inputs: Vec<(&'static str, PathBuf)>,
-    output: PathBuf,
-    _leases: Vec<File>,
-}
-
-fn input_fields(kind: ImageKind) -> &'static [(Choice, &'static str)] {
-    match kind {
-        ImageKind::Mix => &[
-            (Choice::Reference, "--base"),
-            (Choice::Denoised, "--denoised"),
-        ],
-        ImageKind::Transfer => &[(Choice::Transfer, "--input")],
-        ImageKind::Residual => &[
-            (Choice::Full, "--base"),
-            (Choice::LowBefore, "--low-base"),
-            (Choice::LowCorrected, "--low-edited"),
-        ],
-    }
-}
-
-fn choose_paths(
-    owner: isize,
-    kind: ImageKind,
-    cancel: &watch::Receiver<bool>,
-    progress: &Observer,
-) -> Result<Option<Picked>, String> {
-    if *cancel.borrow() {
-        return Ok(None);
-    }
-    // SAFETY: the blocking worker creates/uses/releases every COM object inside
-    // this single apartment. HWND originates from the trusted Tauri window.
-    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
-        .ok()
-        .map_err(|_| "Windows could not initialize its file dialogs.")?;
-    struct Apartment;
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            unsafe { CoUninitialize() };
-        }
-    }
-    let _apartment = Apartment;
-    let hwnd = HWND(owner as *mut _);
-    let fields = input_fields(kind);
-    let mut inputs = Vec::with_capacity(fields.len());
-    let mut leases = Vec::with_capacity(fields.len());
-    for &(field, flag) in fields {
-        if *cancel.borrow() {
-            return Ok(None);
-        }
-        image_progress(progress, field.selection());
-        let Some(path) = choose(hwnd, field)? else {
-            return Ok(None);
-        };
-        check_pfm_path(&path, false)?;
-        leases.push(read_locked(&path)?);
-        inputs.push((flag, path));
-    }
-    if *cancel.borrow() {
-        return Ok(None);
-    }
-    image_progress(progress, Choice::Output.selection());
-    let Some(output) = choose(hwnd, Choice::Output)? else {
-        return Ok(None);
-    };
-    check_pfm_path(&output, true)?;
-    Ok(Some(Picked {
-        inputs,
-        output,
-        _leases: leases,
-    }))
-}
-
-#[derive(Clone, Copy)]
-enum Choice {
-    Reference,
-    Denoised,
-    Transfer,
-    Full,
-    LowBefore,
-    LowCorrected,
-    Output,
-}
-impl Choice {
-    fn selection(self) -> &'static str {
-        match self {
-            Self::Reference => "Waiting for the reference PFM before denoising",
-            Self::Denoised => "Waiting for the already-denoised PFM",
-            Self::Transfer => "Waiting for an RGB PFM for color transfer",
-            Self::Full => "Waiting for the full-resolution base PFM",
-            Self::LowBefore => "Waiting for the low-resolution base PFM",
-            Self::LowCorrected => "Waiting for the matching low-resolution corrected PFM",
-            Self::Output => "Waiting for a new local PFM filename",
-        }
-    }
-}
-
-fn choose(hwnd: HWND, choice: Choice) -> Result<Option<PathBuf>, String> {
-    fn dialog_error<T>(error: windows::core::Error) -> Result<T, String> {
-        Err(format!(
-            "Windows could not complete the graphics file dialog (0x{:08x}).",
-            error.code().0 as u32
-        ))
-    }
-    // SAFETY: every method is called on the current initialized apartment and
-    // no COM pointer is shared with another thread. Native shell string buffers
-    // are freed below on success/error; files are not opened by the shell.
-    unsafe {
-        let output = matches!(choice, Choice::Output);
-        let dialog: IFileDialog = if output {
-            CoCreateInstance::<_, IFileSaveDialog>(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)
-                .and_then(|d| d.cast())
-                .or_else(dialog_error)?
-        } else {
-            CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
-                .and_then(|d| d.cast())
-                .or_else(dialog_error)?
-        };
-        let defaults = dialog.GetOptions().or_else(dialog_error)?;
-        let mut options = defaults
-            | FOS_FORCEFILESYSTEM
-            | FOS_PATHMUSTEXIST
-            | FOS_DONTADDTORECENT
-            | FOS_NOCHANGEDIR
-            | FOS_NODEREFERENCELINKS;
-        if output {
-            options &= !FOS_OVERWRITEPROMPT;
-        } else {
-            options |= FOS_FILEMUSTEXIST;
-        }
-        dialog.SetOptions(options).or_else(dialog_error)?;
-        dialog
-            .SetFileTypes(&[COMDLG_FILTERSPEC {
-                pszName: w!("RGB Portable Float Map (*.pfm)"),
-                pszSpec: w!("*.pfm"),
-            }])
-            .or_else(dialog_error)?;
-        dialog
-            .SetTitle(match choice {
-                Choice::Reference => w!("Choose the reference PFM before denoising"),
-                Choice::Denoised => w!("Choose the already-denoised PFM"),
-                Choice::Transfer => w!("Choose an RGB PFM for color transfer"),
-                Choice::Full => w!("Choose the full-resolution base PFM"),
-                Choice::LowBefore => w!("Choose the low-resolution base PFM before correction"),
-                Choice::LowCorrected => w!("Choose the corresponding low-resolution corrected PFM"),
-                Choice::Output => w!("Save as a new RGB PFM (no overwrite)"),
-            })
-            .or_else(dialog_error)?;
-        if output {
-            dialog
-                .SetDefaultExtension(w!("pfm"))
-                .or_else(dialog_error)?;
-        }
-        if let Err(error) = dialog.Show(Some(hwnd)) {
-            if error.code().0 == CANCELED_HRESULT {
-                return Ok(None);
-            }
-            return dialog_error(error);
-        }
-        let item = dialog.GetResult().or_else(dialog_error)?;
-        let name = item
-            .GetDisplayName(SIGDN_FILESYSPATH)
-            .or_else(dialog_error)?;
-        if name.is_null() {
-            return Err("Windows did not return a selected filesystem path.".into());
-        }
-        let path = PathBuf::from(OsString::from_wide(name.as_wide()));
-        CoTaskMemFree(Some(name.0.cast()));
-        Ok(Some(path))
     }
 }
 
@@ -1039,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn residual_requires_three_fixed_native_inputs_and_exact_numeric_ranges() {
+    fn residual_requires_exact_numeric_ranges_and_no_renderer_path() {
         let value: ImageSettings =
             serde_json::from_str(r#"{"strength":0.7,"limit":0.075,"fade":0.25}"#).unwrap();
         assert!(value.validate(ImageKind::Residual).is_ok());
@@ -1072,84 +683,6 @@ mod tests {
         ] {
             assert!(invalid.validate(ImageKind::Residual).is_err());
         }
-        assert_eq!(
-            input_fields(ImageKind::Residual)
-                .iter()
-                .map(|field| field.1)
-                .collect::<Vec<_>>(),
-            ["--base", "--low-base", "--low-edited"]
-        );
-    }
-
-    #[test]
-    fn successful_image_requires_the_selected_backend_and_real_dispatch_semantics() {
-        let mut result = ImageResult {
-            schema_version: 1,
-            status: "completed".into(),
-            operation: "mix".into(),
-            backend: "warp".into(),
-            dispatched: false,
-            width: 2,
-            height: 1,
-            pixels: 2,
-        };
-        let passthrough = ImageSettings::Mix {
-            detail: 1.0,
-            colour: 1.0,
-        };
-        assert!(result
-            .check(ImageKind::Mix, ImageBackend::Warp, passthrough)
-            .is_ok());
-        assert!(result
-            .check(ImageKind::Mix, ImageBackend::Hardware, passthrough)
-            .is_err());
-        result.dispatched = true;
-        assert!(result
-            .check(ImageKind::Mix, ImageBackend::Warp, passthrough)
-            .is_err());
-        let dispatched = ImageSettings::Mix {
-            detail: 0.65,
-            colour: 0.25,
-        };
-        assert!(result
-            .check(ImageKind::Mix, ImageBackend::Warp, dispatched)
-            .is_ok());
-        result.pixels = MAX_PIXELS + 1;
-        assert!(result
-            .check(ImageKind::Mix, ImageBackend::Warp, dispatched)
-            .is_err());
-    }
-
-    #[test]
-    fn publish_never_replaces_a_user_file_and_pfm_receipt_checks_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let stage = dir.path().join("private.pfm");
-        let destination = dir.path().join("existing.pfm");
-        let mut pfm = b"PF\n1 1\n-1.0\n".to_vec();
-        pfm.extend([0; 12]);
-        std::fs::write(&stage, &pfm).unwrap();
-        std::fs::write(&destination, b"preserve").unwrap();
-        let status = ImageResult {
-            schema_version: 1,
-            status: "completed".into(),
-            operation: "transfer".into(),
-            backend: "warp".into(),
-            dispatched: true,
-            width: 1,
-            height: 1,
-            pixels: 1,
-        };
-        check_pfm(&stage, &status).unwrap();
-        assert!(publish_pfm(&stage, &destination).is_err());
-        assert_eq!(std::fs::read(&destination).unwrap(), b"preserve");
-        assert_eq!(std::fs::read(&stage).unwrap(), pfm);
-        std::fs::write(&stage, &pfm[..pfm.len() - 1]).unwrap();
-        assert!(check_pfm(&stage, &status).is_err());
-        std::fs::write(&stage, &pfm).unwrap();
-        let new = dir.path().join("résultat.pfm");
-        publish_pfm(&stage, &new).unwrap();
-        assert_eq!(std::fs::read(&new).unwrap(), pfm);
-        assert!(!stage.exists());
     }
 
     #[test]
@@ -1193,7 +726,14 @@ mod tests {
         let mut pfm = b"PF\n1 1\n-1.0\n".to_vec();
         pfm.extend([0; 12]);
         std::fs::write(&staged, &pfm).unwrap();
-        publish_pfm(&staged, &output).unwrap();
+        let checked = files::PfmShape::from_receipt(1, 1, 1)
+            .unwrap()
+            .check_file(&staged)
+            .unwrap();
+        files::NewPfm::select(output.clone())
+            .unwrap()
+            .publish(checked)
+            .unwrap();
         assert!(store::lease(&root, false).is_err());
         assert_eq!(selected_generation(&root, &generation).unwrap(), second);
 

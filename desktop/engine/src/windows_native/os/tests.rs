@@ -1,5 +1,9 @@
 use super::*;
-use std::{fs, io::Write, os::windows::process::CommandExt};
+use std::{
+    fs,
+    io::{Read, Write},
+    os::windows::process::CommandExt,
+};
 use windows_sys::Win32::{
     Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
     Storage::FileSystem::SYNCHRONIZE,
@@ -50,40 +54,259 @@ fn quotes_and_unicode_roundtrip_through_windows_parser() {
     assert!(command_line(program, ["null\0byte"].into_iter()).is_err());
 }
 
-#[test]
-fn environment_never_inherits_arbitrary_python_or_gpu_control() {
-    let mut cmd = Command::new(r"C:\check.exe");
-    cmd.env_clear()
-        .env("HIP_PATH", r"C:\managed\hip")
-        .env("Path", r"C:\managed\hip\bin;C:\Windows\System32")
-        .env("PYTHONNOUSERSITE", "1")
-        .env_remove("PYTHONPATH");
-    let block = child_environment_from(&cmd, |name| match name {
-        "HIP_VISIBLE_DEVICES" => Some("GPU-ID0, 2".into()),
-        "CUDA_VISIBLE_DEVICES" => Some(OsString::new()),
-        _ => None,
-    })
-    .unwrap();
+// Keep the expected names independent of the production allowlist. Removing
+// a name from GPU_VISIBILITY must fail the tests, not shrink their coverage.
+const MASKS: [&str; 4] = [
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "CUDA_VISIBLE_DEVICES",
+    "GPU_DEVICE_ORDINAL",
+];
+const FILTERED: [&str; 6] = [
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
+    "HTTP_PROXY",
+    "RUSTY_UNAPPROVED_FIXTURE",
+];
+const ENV_EVIDENCE: &str = "RUSTY-TEST-WINDOWS-ENV/1 ";
+
+type EnvironmentProof = BTreeMap<String, Option<Vec<u16>>>;
+
+fn visibility_case(row: usize) -> [Option<OsString>; 4] {
+    assert!(row < MASKS.len());
+    let noncanonical_utf16 = OsString::from_wide(&[32, 9, 50, 44, 32, 0xd800, 61, 44, 48, 32]);
+    let variants = [
+        None,
+        Some("GPU-ID0, 2".into()),
+        Some(OsString::new()),
+        Some(noncanonical_utf16),
+    ];
+    std::array::from_fn(|index| variants[(row + index) % variants.len()].clone())
+}
+
+fn expected_masks(row: usize) -> EnvironmentProof {
+    MASKS
+        .into_iter()
+        .zip(visibility_case(row))
+        .map(|(key, value)| {
+            (
+                key.to_owned(),
+                value.map(|value| value.encode_wide().collect()),
+            )
+        })
+        .collect()
+}
+
+fn read_actual(keys: &[&str]) -> EnvironmentProof {
+    keys.iter()
+        .map(|&key| {
+            (
+                key.to_owned(),
+                env::var_os(key).map(|value| value.encode_wide().collect()),
+            )
+        })
+        .collect()
+}
+
+fn decode_block(block: &[u16]) -> BTreeMap<String, Vec<u16>> {
     assert!(block.ends_with(&[0, 0]));
-    let entries: Vec<_> = block[..block.len() - 2]
-        .split(|c| *c == 0)
-        .map(String::from_utf16)
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert!(entries.windows(2).all(|pair| pair[0] < pair[1]));
-    assert!(entries.contains(&r"HIP_PATH=C:\managed\hip".to_owned()));
-    assert!(entries.contains(&"PYTHONNOUSERSITE=1".to_owned()));
-    assert!(
-        !entries
+    let entries = block[..block.len() - 2].split(|&unit| unit == 0);
+    let mut ordered = None;
+    let mut out = BTreeMap::new();
+    for entry in entries {
+        let delimiter = entry
             .iter()
-            .any(|entry| entry.starts_with("PYTHONPATH=")
-                || entry.starts_with("HIP_VISIBLE_DEVICES="))
+            .position(|&unit| unit == u16::from(b'='))
+            .unwrap();
+        let name = String::from_utf16(&entry[..delimiter]).unwrap();
+        assert!(ordered.as_ref().is_none_or(|prior: &String| prior < &name));
+        ordered = Some(name.clone());
+        assert!(out.insert(name, entry[delimiter + 1..].to_vec()).is_none());
+    }
+    out
+}
+
+#[test]
+fn environment_keeps_all_visibility_states_exact_and_filters_arbitrary_variables() {
+    for row in 0..MASKS.len() {
+        let mut cmd = Command::new(r"C:\check.exe");
+        cmd.env_clear()
+            .env("HIP_PATH", r"C:\managed\hip")
+            .env("Path", r"C:\managed\hip\bin;C:\Windows\System32")
+            .env("PYTHONNOUSERSITE", "1");
+        let values = visibility_case(row);
+        let block = child_environment_from(&cmd, |name| {
+            if let Some(index) = MASKS.iter().position(|&key| key == name) {
+                values[index].clone()
+            } else if FILTERED.contains(&name) {
+                Some("must not leak from the parent".into())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        let entries = decode_block(&block);
+        for (key, expected) in expected_masks(row) {
+            assert_eq!(entries.get(&key), expected.as_ref(), "{key}, row {row}");
+        }
+        for key in FILTERED {
+            assert!(!entries.contains_key(key), "{key}");
+        }
+        assert_eq!(
+            entries["HIP_PATH"],
+            r"C:\managed\hip".encode_utf16().collect::<Vec<_>>()
+        );
+        assert_eq!(entries["PYTHONNOUSERSITE"], [u16::from(b'1')]);
+        assert!(child_environment_from(cmd.env("PYTHONPATH", r"C:\unmanaged"), |_| None).is_err());
+        assert!(child_environment_from(
+            cmd.env_remove("PYTHONPATH")
+                .env("PATH", r"C:\Windows\System32;;relative"),
+            |_| None,
+        )
+        .is_err());
+    }
+}
+
+fn assert_override_error(error: &str, key: &str) {
+    assert_eq!(
+        error,
+        format!("Unsupported or invalid child environment override: {key}.")
     );
-    cmd.env("PYTHONPATH", "C:\\unmanaged");
-    assert!(child_environment(&cmd).is_err());
-    cmd.env_remove("PYTHONPATH")
-        .env("PATH", r"C:\Windows\System32;;relative");
-    assert!(child_environment(&cmd).is_err());
+}
+
+#[tokio::test]
+async fn real_owned_child_preserves_visibility_without_mutating_the_test_runner() {
+    let starting = read_actual(&MASKS);
+    let system = system_directory().unwrap();
+    let windows = system.parent().unwrap();
+    for row in 0..MASKS.len() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("native-process-fixture-mode"),
+            "visibility-parent",
+        )
+        .unwrap();
+        fs::write(dir.path().join("visibility-case"), row.to_string()).unwrap();
+        let mut parent = fixture(dir.path());
+        parent
+            .creation_flags(CREATE_NO_WINDOW)
+            .env_clear()
+            .env("SystemRoot", windows)
+            .env("WINDIR", windows)
+            .env("LOCALAPPDATA", local_app_data().unwrap())
+            .env("PATH", &system)
+            .env("TEMP", dir.path())
+            .env("TMP", dir.path());
+        if let Some(profile) = env::var_os("USERPROFILE") {
+            parent.env("USERPROFILE", profile);
+        }
+        for (key, value) in MASKS.into_iter().zip(visibility_case(row)) {
+            if let Some(value) = value {
+                parent.env(key, value);
+            }
+        }
+        for key in FILTERED {
+            parent.env(key, "must not leak from the isolated parent");
+        }
+        let mut command = tokio::process::Command::from(parent);
+        command.kill_on_drop(true);
+        let result = tokio::time::timeout(Duration::from_secs(20), command.output())
+            .await
+            .expect("isolated fixture parent did not finish")
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "visibility row {row}: stdout={} stderr={}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("owned-visibility-verified")).unwrap(),
+            row.to_string(),
+        );
+    }
+    assert_eq!(
+        read_actual(&MASKS),
+        starting,
+        "global runner visibility changed"
+    );
+}
+
+fn visibility_parent(dir: &Path) {
+    let row: usize = fs::read_to_string(dir.join("visibility-case"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let expected = expected_masks(row);
+    assert_eq!(
+        read_actual(&MASKS),
+        expected,
+        "isolated parent's Windows environment"
+    );
+    assert!(read_actual(&FILTERED).values().all(Option::is_some));
+
+    let child = dir.join("owned-child");
+    fs::create_dir(&child).unwrap();
+    fs::write(
+        child.join("native-process-fixture-mode"),
+        "visibility-child",
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (_ctl, cancel) = watch::channel(false);
+        let mut clean = fixture(&child);
+        clean.env_clear(); // This must not implicitly strip real GPU visibility.
+        let report = run_owned(clean, Duration::from_secs(5), cancel.clone())
+            .await
+            .unwrap();
+        assert!(
+            report.ok
+                && report.exit_code == Some(0)
+                && !report.output_truncated
+                && !report.diagnostics_truncated,
+            "{report:?}",
+        );
+        let mut records = report
+            .output
+            .lines()
+            .filter_map(|line| line.strip_prefix(ENV_EVIDENCE));
+        let observed: EnvironmentProof =
+            serde_json::from_str(records.next().expect("no owned child receipt")).unwrap();
+        assert!(records.next().is_none());
+        let mut expected = expected;
+        expected.extend(FILTERED.into_iter().map(|key| (key.to_owned(), None)));
+        assert_eq!(observed, expected, "actual owned child's environment");
+
+        let rejected = dir.join("must-not-run");
+        fs::create_dir(&rejected).unwrap();
+        fs::write(rejected.join("native-process-fixture-mode"), "marker").unwrap();
+        for key in MASKS {
+            let mut insert_or_override = fixture(&rejected);
+            insert_or_override.env(key.to_ascii_lowercase(), "must not override, 0");
+            let error = run_owned(insert_or_override, Duration::from_secs(5), cancel.clone())
+                .await
+                .unwrap_err();
+            assert_override_error(&error, key);
+
+            let mut remove = fixture(&rejected);
+            remove.env_remove(key.to_ascii_lowercase());
+            let error = run_owned(remove, Duration::from_secs(5), cancel.clone())
+                .await
+                .unwrap_err();
+            assert_override_error(&error, key);
+            assert!(
+                !rejected.join("ran").exists(),
+                "child ran despite rejected edit: {key}"
+            );
+        }
+    });
+    fs::write(dir.join("owned-visibility-verified"), row.to_string()).unwrap();
 }
 
 #[test]
@@ -204,6 +427,13 @@ fn child_fixture() {
     };
     match mode.as_str() {
         "marker" => fs::write(dir.join("ran"), "yes").unwrap(),
+        "visibility-parent" => visibility_parent(&dir),
+        "visibility-child" => {
+            let mut proof = read_actual(&MASKS);
+            proof.extend(read_actual(&FILTERED));
+            // libtest --nocapture prints its test name without a newline.
+            println!("\n{ENV_EVIDENCE}{}", serde_json::to_string(&proof).unwrap());
+        }
         "capture" => {
             let mut byte = [0];
             assert_eq!(io::stdin().read(&mut byte).unwrap(), 0);

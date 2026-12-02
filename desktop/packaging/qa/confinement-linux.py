@@ -15,6 +15,8 @@ import subprocess
 import tempfile
 import time
 
+from confinement_host_policy import OwnedPolicyEvidence
+
 APP_ID = "io.github.scooterlacroix.RustyStack"
 APP_EXE = "rusty-stack-desktop"
 WEB_EXE = "WebKitWebProcess"
@@ -297,12 +299,17 @@ def verify_facts(owner, renderer, mode):
         raise Unverified("The AppImage renderer does not prove an additional seccomp filter.")
 
 
-def observe(mode, process, app_inode, web_inode, commits):
-    owners = [proc for proc in process_tree(process.pid) if stable_executable(proc, app_inode)]
+def observe(mode, process, app_inode, web_inode, commits, policy):
+    owned = list(process_tree(process.pid))
+    for proc in owned:
+        for role, expected in policy.executable_ids.items():
+            policy.observe(proc, role, expected, optional_inode, generation)
+    owners = [proc for proc in owned if stable_executable(proc, app_inode)]
     if len(owners) != 1:
         raise Unverified("Could not identify one native executable descended from the owned launch.")
     app = owners[0]
     owner = proc_facts(app)
+    policy.observe(app, "application", app_inode, optional_inode, generation)
     app_instance = None
     if mode == "flatpak":
         app_instance = validate_flatpak(flatpak_metadata(app), commits, sub_sandbox=False)
@@ -336,6 +343,7 @@ def observe(mode, process, app_inode, web_inode, commits):
         if facts.startTicks != start:
             raise Unverified("Renderer identity changed while sampling.")
         verify_facts(owner, facts, mode)
+        policy.observe(role, "renderer", web_inode, optional_inode, generation)
         result = {"role": WEB_EXE, **asdict(facts)}
         if mode == "flatpak":
             instance = validate_flatpak(flatpak_metadata(role), commits, sub_sandbox=True)
@@ -353,6 +361,8 @@ def audit(mode, bundle, report):
     if os.geteuid() == 0 or any(key in os.environ for key in SANDBOX_OVERRIDES):
         raise Unverified("Use an ordinary user and no WebKit sandbox, helper or inspector overrides.")
     report["artifactSha256"] = checked_archive(bundle)
+    policy = OwnedPolicyEvidence()
+    report["hostPolicyContext"] = policy.report
     with tempfile.TemporaryDirectory(prefix="rusty-confinement-") as temp:
         command, env, app, web, commits = host_launch(mode, bundle, Path(temp))
         with ordinary_process(command, env) as process:
@@ -361,7 +371,7 @@ def audit(mode, bundle, report):
             deadline = time.monotonic() + 20
             while process.poll() is None and time.monotonic() < deadline:
                 try:
-                    witness = observe(mode, process, app, web, commits)
+                    witness = observe(mode, process, app, web, commits, policy)
                     if witness == earlier:
                         report.update(witness)
                         return

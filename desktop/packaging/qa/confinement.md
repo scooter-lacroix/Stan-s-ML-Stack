@@ -53,6 +53,12 @@ observation for a correctly sandboxed process, and hosted Windows can deny
 a token query. Such a runner cannot give this proof; don't enable a developer
 switch, elevate access or infer confinement from a process name.
 
+Linux receipts separately record the installed versions of the relevant distro packages,
+known AppArmor profile file locations, namespace restrictions and allowlisted labels
+observed on the exact owned app/helper executables. A file on disk is not a loaded
+profile. Short-lived helpers may disappear before their label can be read. Neither
+these diagnostic facts nor a missing label changes the renderer acceptance checks.
+
 Primary references: [kernel procfs](https://docs.kernel.org/filesystems/proc.html),
 [Flatpak runtime metadata](https://docs.flatpak.org/en/latest/flatpak-command-reference.html#instance),
 [libflatpak bundle refs](https://docs.flatpak.org/en/latest/libflatpak-api-reference.html),

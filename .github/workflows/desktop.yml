@@ -58,6 +58,7 @@ jobs:
           node --test desktop/packaging/qa/*.test.mjs desktop/tests/ui/*.test.mjs
           pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-native-uia.test.ps1
           pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-amdnr-qualification-fixture.test.ps1
+          pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-amdnr-qualification.test.ps1
           pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-rocm-hosted-once.test.ps1
           python3 -B -m unittest discover -s desktop/packaging -p 'test_*.py'
           python3 -B desktop/packaging/qa/confinement-linux.test.py

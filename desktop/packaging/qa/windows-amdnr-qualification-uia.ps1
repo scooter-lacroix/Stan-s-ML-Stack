@@ -26,10 +26,10 @@ public static class RustyAmdNrQaNative {
         uint current;
         return hwnd!=IntPtr.Zero && IsWindowVisible(hwnd) && GetWindowThreadProcessId(hwnd,out current)!=0 && current==pid;
     }
-    public static void Focus(IntPtr hwnd, uint pid) {
+    public static bool TryFocus(IntPtr hwnd, uint pid) {
         if (!Owned(hwnd,pid)) throw new InvalidOperationException("uia-not-owned");
         if (GetForegroundWindow()!=hwnd) SetForegroundWindow(hwnd);
-        Require(hwnd,pid);
+        return Owned(hwnd,pid) && GetForegroundWindow()==hwnd;
     }
     public static void Require(IntPtr hwnd, uint pid) {
         if (!Owned(hwnd,pid) || GetForegroundWindow()!=hwnd) throw new InvalidOperationException("uia-lost-foreground");
@@ -64,34 +64,46 @@ public static class RustyAmdNrQaNative {
 '@
 
 function Wait-QualificationState {
-    param([scriptblock] $Probe, [string] $Failure, [int] $Seconds=25)
+    param([scriptblock] $QualificationProbe, [string] $QualificationFailure, [int] $QualificationSeconds=25,
+        [object[]] $QualificationProbeArgs=@())
     $watch=[Diagnostics.Stopwatch]::StartNew()
     do {
         if ($app.HasExited) { throw 'installed-app-exited' }
-        try { $seen=& $Probe }
+        try { $seen=& $QualificationProbe @QualificationProbeArgs }
         catch [System.Windows.Automation.ElementNotAvailableException] { $seen=$null }
         if ($seen) { return $seen }
         Start-Sleep -Milliseconds 100
-    } while ($watch.Elapsed.TotalSeconds -lt $Seconds)
-    throw $Failure
+    } while ($watch.Elapsed.TotalSeconds -lt $QualificationSeconds)
+    throw $QualificationFailure
 }
 
 function Find-QualificationNamed {
     param([System.Windows.Automation.AutomationElement] $Root,[string] $Name,[System.Windows.Automation.ControlType] $Kind)
+    if ($null -eq $Root) { return $null }
     $condition=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,$Name)
     if ($null -ne $Kind) {
         $type=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,$Kind)
-        $condition=[System.Windows.Automation.AndCondition]::new($condition,$type)
+        $condition=[System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@($condition,$type))
     }
-    return $Root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition)
+    $found=$Root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,$condition)
+    if ($null -ne $found -and $found.Current.Name -ceq $Name) { return $found }
+    return $null
 }
 
 function Find-QualificationScope {
     param([string] $Name,[string] $Child)
     $property=[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,$Name)
     $matches=$automation.FindAll([System.Windows.Automation.TreeScope]::Descendants,$property)
+    $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
     foreach ($item in $matches) {
-        if (Find-QualificationNamed $item $Child) { return $item }
+        # Chromium may expose the named heading as well as its named semantic
+        # group. Do not require the required control to be a child of a leaf,
+        # and never widen the search outside the exact named app subtree.
+        $scope=$item
+        for ($depth=0;$depth -lt 8 -and $null -ne $scope -and -not $scope.Equals($automation);$depth++) {
+            if ($scope.Current.Name -ceq $Name -and (Find-QualificationNamed $scope $Child)) { return $scope }
+            $scope=$walker.GetParent($scope)
+        }
     }
     return $null
 }
@@ -114,20 +126,27 @@ function Focus-QualificationControl {
         $scroll=$null
         if ($Control.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern,[ref]$scroll)) {
             $scroll.ScrollIntoView()
+            $null=Wait-QualificationState {
+                param($viewControl,$ownerWindow)
+                [RustyAmdNrQaNative]::Require($ownerWindow,$app.Id)
+                -not $viewControl.Current.IsOffscreen
+            } 'uia-reveal-not-witnessed' 5 -QualificationProbeArgs @($Control,$Window)
         }
     }
     $Control.SetFocus()
     $null=Wait-QualificationState {
-        [RustyAmdNrQaNative]::Require($Window,$app.Id)
-        $Control.Current.HasKeyboardFocus -and -not $Control.Current.IsOffscreen
-    } 'uia-focus-not-witnessed' 5
+        param($focusControl,$ownerWindow)
+        [RustyAmdNrQaNative]::Require($ownerWindow,$app.Id)
+        $focusControl.Current.HasKeyboardFocus -and -not $focusControl.Current.IsOffscreen
+    } 'uia-focus-not-witnessed' 5 -QualificationProbeArgs @($Control,$Window)
 }
 
 function Enter-QualificationControl {
-    param([System.Windows.Automation.AutomationElement] $Control,[string] $Name)
+    param([System.Windows.Automation.AutomationElement] $Control,[string] $Name,[switch] $Hyperlink)
+    $expectedRole=[System.Windows.Automation.ControlType]::Button
+    if ($Hyperlink) { $expectedRole=[System.Windows.Automation.ControlType]::Hyperlink }
     if ($null -eq $Control -or $Control.Current.Name -cne $Name -or
-        $Control.Current.ControlType -notin @([System.Windows.Automation.ControlType]::Button,
-        [System.Windows.Automation.ControlType]::Hyperlink)) { throw 'uia-wrong-control' }
+        $Control.Current.ControlType -ne $expectedRole) { throw 'uia-wrong-control' }
     Focus-QualificationControl $Control $window
     [RustyAmdNrQaNative]::Press($window,$app.Id,13)
 }
@@ -140,6 +159,41 @@ function Get-QualificationValue {
         throw 'uia-no-readable-value'
     }
     return $pattern.Current.Value
+}
+
+function Confirm-QualificationNativeTarget {
+    $picker=Wait-QualificationState {
+        Find-QualificationNamed $automation 'Execution target' ([System.Windows.Automation.ControlType]::ComboBox)
+    } 'native-target-selector-unavailable'
+    $selection=$null
+    if ($picker.TryGetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern,[ref]$selection)) {
+        $options=$selection.Current.GetSelection()
+        if ($options.Length -eq 1 -and $options[0].Current.Name -ceq 'Windows (this PC)') { return }
+        if ($options.Length -gt 0) { throw 'native-target-not-selected' }
+    }
+    if ((Get-QualificationValue $picker) -cnotin @('native','Windows (this PC)')) {
+        throw 'native-target-not-selected'
+    }
+}
+
+function Type-QualificationRecipe {
+    param([System.Windows.Automation.AutomationElement] $Search)
+    Focus-QualificationControl $Search $window
+    $pattern=$null
+    if (-not $Search.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$pattern) -or
+        $pattern.Current.IsReadOnly -or $pattern.Current.Value -cne '') { throw 'native-search-not-fresh-editable' }
+    # The exact ASCII recipe is typed as natural physical keys, as in the
+    # independently qualified normal Windows harness. Unicode input remains
+    # confined to the exact owned COM filename editor.
+    foreach ($vk in @(65,77,68,189,78,82,189,83,84,65,71,69)) {
+        if (-not $Search.Current.HasKeyboardFocus) { throw 'uia-focus-not-witnessed' }
+        [RustyAmdNrQaNative]::Press($window,$app.Id,$vk)
+    }
+    $null=Wait-QualificationState {
+        param($ownedSearchValue)
+        [RustyAmdNrQaNative]::Require($window,$app.Id)
+        $ownedSearchValue.Current.Value -ceq 'amd-nr-stage'
+    } 'recipe-filter-not-typed' 8 -QualificationProbeArgs @($pattern)
 }
 
 function Set-QualificationFilename {

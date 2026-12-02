@@ -29,6 +29,28 @@ def flatpak_info():
 
 
 class Confinement(unittest.TestCase):
+    def test_current_apparmor_labels_are_allowlisted_and_bound_to_owned_identity(self):
+        from confinement_host_policy import OwnedPolicyEvidence, label_only
+        with tempfile.TemporaryDirectory() as temp:
+            proc = Path(temp)
+            labels = proc / "attr/apparmor"
+            labels.mkdir(parents=True)
+            current = labels / "current"
+            current.write_text("flatpak (unconfined)\n")
+            self.assertEqual(label_only(proc), {"profile": "flatpak", "mode": "unconfined"})
+            current.write_text("private-application-name (enforce)\n")
+            self.assertEqual(label_only(proc), {"profile": "other", "mode": None})
+            observer = OwnedPolicyEvidence()
+            expected = (11, 23)
+            observer.observe(proc, "systemBwrap", expected, lambda _: (11, 24), lambda _: "1")
+            self.assertNotIn("systemBwrap", observer.seen)
+            generation = iter(("1", "2"))
+            observer.observe(proc, "systemBwrap", expected, lambda _: expected, lambda _: next(generation))
+            self.assertNotIn("systemBwrap", observer.seen)
+            current.write_text("bwrap-userns-restrict (enforce)")
+            observer.observe(proc, "systemBwrap", expected, lambda _: expected, lambda _: "1")
+            self.assertEqual(observer.seen["systemBwrap"]["mode"], "enforce")
+
     def test_appimage_adds_kernel_confinement(self):
         audit.verify_facts(APP, WEB, "appimage")
         for bad in ({"startTicks": "109"}, {"mountNamespace": APP.mountNamespace},
