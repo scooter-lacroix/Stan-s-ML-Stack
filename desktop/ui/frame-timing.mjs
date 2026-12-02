@@ -1,6 +1,7 @@
 // Bounded in-memory recorder. The browser supplies its own monotonic clock;
 // summarizing only after capture keeps computation out of the frame callback.
 export const CAPTURE_DURATION_MS = 8000;
+export const EDGE_ACQUISITION_MS = 250;
 const LIMITS = Object.freeze({frames:4096,events:512});
 const ROUTES = ["overview","components","checks","guide"];
 const KEY_ACTIONS = ["activate","focus-navigation","scroll-navigation","dismiss"];
@@ -77,6 +78,25 @@ function activeRange(capture, full) {
   return {...rangeSummary(frameTimestampsMs,firstFrameIndex,lastFrameIndex),...details};
 }
 
+function coverageFor(capture, observed, status) {
+  const frames=capture.frameTimestampsMs;
+  const targetEndAtMs=capture.startedAtMs+CAPTURE_DURATION_MS;
+  const firstFrameAtMs=Number.isFinite(frames[0]) ? frames[0] : null;
+  const lastFrameAtMs=Number.isFinite(frames.at(-1)) ? frames.at(-1) : null;
+  const leadingGapMs=firstFrameAtMs===null ? null : Math.max(0,firstFrameAtMs-capture.startedAtMs);
+  const trailingGapMs=lastFrameAtMs===null ? null : Math.max(0,targetEndAtMs-lastFrameAtMs);
+  const observedDurationMs=observed.status==="ok" ? lastFrameAtMs-firstFrameAtMs : null;
+  let reason;
+  if (observed.status!=="ok") reason=observed.status;
+  else if (status!=="completed") reason="interrupted";
+  else if (leadingGapMs>EDGE_ACQUISITION_MS) reason="late-start";
+  else if (lastFrameAtMs<targetEndAtMs) reason="before-deadline";
+  else if (lastFrameAtMs>targetEndAtMs+EDGE_ACQUISITION_MS || capture.endedAtMs>targetEndAtMs+EDGE_ACQUISITION_MS)
+    reason="late-close";
+  else reason="complete";
+  return {status:reason,targetEndAtMs,firstFrameAtMs,lastFrameAtMs,leadingGapMs,trailingGapMs,observedDurationMs};
+}
+
 export function createFrameRecorder(host) {
   let capture=null,frameId=null,deadlineId=null,pendingRequest=null;
   function finish(status) {
@@ -89,13 +109,23 @@ export function createFrameRecorder(host) {
     frameId=deadlineId=null;
     completed.endedAtMs=host.now();
     completed.endRoute=host.route();
+    // The browser can move out of focus before its queued lifecycle event
+    // reaches the recorder. A deadline cannot publish a nominal success then.
+    if (status==="completed") {
+      if (host.hidden()) status="hidden";
+      else if (!host.focused()) status="focus-lost";
+    }
     const values=completed.frameTimestampsMs;
-    const validClock=values.every((ms,i)=>Number.isFinite(ms) && (!i || ms>=values[i-1]))
-      && (values.length<2 || values.at(-1)>values[0]);
-    const full=validClock ? rangeSummary(values,0,values.length-1) : emptyRange("invalid-clock");
-    completed.status=status==="completed" && full.status!=="ok" ? "unavailable" : status;
-    completed.full=full;
-    completed.active=activeRange(completed,full);
+    const validClock=values.every((ms,i)=>Number.isFinite(ms) && (!i || ms>values[i-1]));
+    const observed=validClock ? rangeSummary(values,0,values.length-1) : emptyRange("invalid-clock");
+    const coverage=coverageFor(completed,observed,status);
+    completed.status=status!=="completed" || coverage.status==="complete" ? status
+      : observed.status==="ok" ? "incomplete" : "unavailable";
+    completed.coverage=coverage;
+    completed.observed=observed;
+    completed.full=completed.status==="completed" ? observed
+      : emptyRange(observed.status==="ok" ? "incomplete-coverage" : observed.status);
+    completed.active=activeRange(completed,observed);
     host.onResult(completed);
   }
   function frame(timestamp) {
@@ -130,8 +160,9 @@ export function createFrameRecorder(host) {
       if (host.hidden()) finish("hidden");
       else if (!host.focused()) finish("focus-lost");
       else {
-        // One watchdog for the explicit window. No polling if rAF is suspended.
-        deadlineId=host.scheduleDeadline(()=>finish("completed"),CAPTURE_DURATION_MS);
+        // Allow a real frame to cross the requested end. One eventual
+        // watchdog exposes the uncovered tail if the observer stalls.
+        deadlineId=host.scheduleDeadline(()=>finish("completed"),CAPTURE_DURATION_MS+EDGE_ACQUISITION_MS);
         frameId=host.requestFrame(frame);
       }
       return capture!==null;

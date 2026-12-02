@@ -218,26 +218,39 @@ async function nativeScrollScenario() {
 async function optionalCssAblations() {
   if (process.env.RUSTY_QA_CSS_ABLATIONS !== "1") return null;
   const {pid,win} = await openPackagedSession();
-  await resize(win,1600,960);
-  const pure = () => nativeFrameSample(pid,{observeMemory:false});
-  const record = {unmodified:await pure()};
-  // QA-only stylesheet overrides, applied in a fresh session after all
-  // acceptance evidence. No screenshots of these unshipped appearances.
-  for (const [name,rules] of Object.entries({
-    muteArtworkPaint:[".hero-art{visibility:hidden!important}"],
-    oldCatalogReflow:["html,.workbench-scroll{scrollbar-gutter:auto!important}",
-      ".catalog-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,19rem),1fr))!important}"]
-  })) {
+  try {
+    await resize(win,1600,960);
+    const sample = () => nativeFrameSample(pid,{observeMemory:false});
+    const record = {referenceBefore:await sample()};
+    // Fresh QA-only session after the unmodified gate and screenshots.
+    // Probe painting and geometry without changing the shipping appearance.
+    const variants = {
+      muteArtworkPaint:[".hero-art{visibility:hidden!important}"],
+      flatSurfaces:[".hero::before,.hero::after,.topbar,.shell{background-image:none!important;box-shadow:none!important}",
+        ".surface,.hero,.badge,.icon-box{border-radius:0!important;box-shadow:none!important}"],
+      oldCatalogReflow:["html,.workbench-scroll{scrollbar-gutter:auto!important}",
+        ".catalog-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,19rem),1fr))!important}"]
+    };
     const stylesheet = "Array.from(document.styleSheets).find(s=>s.href?.endsWith('/app.css'))";
-    await execution("const sheet=" + stylesheet + "; for(const rule of " + JSON.stringify(rules) + ") sheet.insertRule(rule,sheet.cssRules.length);");
-    try {
-      record[name] = await pure();
-    } finally {
-      await execution("const sheet=" + stylesheet + "; for(let i=0;i<" + rules.length + ";i++) sheet.deleteRule(sheet.cssRules.length-1);");
+    const order = Object.keys(variants);
+    // Each experiment runs once in each direction, with restored references at
+    // both ends. A single lucky virtualized frame isn't a product optimization.
+    for (const [round,keys] of [order,order.slice().reverse()].entries()) {
+      for (const name of keys) {
+        const rules = variants[name];
+        await execution("const sheet=" + stylesheet + "; for(const rule of " + JSON.stringify(rules) + ") sheet.insertRule(rule,sheet.cssRules.length);");
+        try {
+          record[name+(round+1)] = await sample();
+        } finally {
+          await execution("const sheet=" + stylesheet + "; for(let i=0;i<" + rules.length + ";i++) sheet.deleteRule(sheet.cssRules.length-1);");
+        }
+      }
     }
+    record.referenceAfter = await sample();
+    return record;
+  } finally {
+    await closePackagedSession();
   }
-  await closePackagedSession();
-  return record;
 }
 
 async function nativeFrameSample(pid,{observeMemory=true} = {}) {
@@ -386,8 +399,10 @@ try {
   const webkitUserAgent = await execution("return navigator.userAgent;");
   await closePackagedSession();
   const controls = await blankAndSimpleControl();
-  const cssAblations = await optionalCssAblations();
   const scroll = await nativeScrollScenario();
+  let cssAblations=null, cssAblationError=null;
+  try { cssAblations=await optionalCssAblations(); }
+  catch (error) { cssAblationError=error.message; console.warn("Optional, non-gating style diagnostic: "+error.message); }
   const evidence = {
     mode:"Extracted release AppImage, real WebKitGTK under a software Xvfb display",
     limitations:"WebKit rAF timestamps measure browser scheduling, not physical compositor presentation. RSS includes shared mappings; PSS can be unavailable. No hardware GPU, display refresh, or low-end host claim.",
@@ -396,7 +411,7 @@ try {
     viewports,idle,interaction,pureFrameInteraction,beforeSnapshots,afterPrimaryInteraction,visualComparisons,
     liveBackdropInteraction,pureLiveBackdropInteraction,controls:{...controls,simpleScroll:scroll.simple?.receipt ?? null},
     scrollInteraction:scroll.production.receipt,
-    scrollErrors:{product:scroll.production.error,simpleControl:scroll.simple?.error ?? null},cssAblations,hostOperation:{arguments:["bench","--list"],audit:hostAudit.trim()}
+    scrollErrors:{product:scroll.production.error,simpleControl:scroll.simple?.error ?? null},cssAblations,cssAblationError,hostOperation:{arguments:["bench","--list"],audit:hostAudit.trim()}
   };
   await writeFile(path.join(out,"native-linux-ui.json"),JSON.stringify(evidence,null,2) + "\n");
   console.log("Native UI metrics (software virtual display): " + JSON.stringify({

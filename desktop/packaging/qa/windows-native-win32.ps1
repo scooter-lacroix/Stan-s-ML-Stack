@@ -78,6 +78,30 @@ public static class RustyQaWin32 {
         public double cpuMs;
     }
 
+    [DllImport("shell32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    static extern IntPtr CommandLineToArgvW(string command, out int argc);
+    [DllImport("kernel32.dll", ExactSpelling=true)]
+    static extern IntPtr LocalFree(IntPtr address);
+
+    public static string BrowserProfileArgument(string command) {
+        if (String.IsNullOrWhiteSpace(command)) return null;
+        var args = CommandLineToArgvW(command, out int count);
+        if (args == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            const string Flag = "--user-data-dir=";
+            string profile = null;
+            for (int i = 1; i < count; i++) {
+                string arg = Marshal.PtrToStringUni(Marshal.ReadIntPtr(args, i * IntPtr.Size));
+                if (arg == "--") break;
+                if (arg == "--type" || arg.StartsWith("--type=", StringComparison.Ordinal)) return null;
+                if (!arg.StartsWith(Flag, StringComparison.Ordinal)) continue;
+                if (profile != null || arg.Length == Flag.Length) return null;
+                profile = arg.Substring(Flag.Length);
+            }
+            return profile;
+        } finally { LocalFree(args); }
+    }
+
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint processId);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
@@ -150,6 +174,14 @@ public static class RustyQaWin32 {
             throw new InvalidOperationException("The installed app must have exactly one visible owned Rusty Stack HWND.");
         var candidate = candidates[0];
         return ReadWindow(candidate.handle, candidate.tag, cssWidth, cssHeight, forScreenshot);
+    }
+
+    public static WindowSample FrameWindow(int pid, int minWidth, int minHeight) {
+        if (minWidth <= 0 || minHeight <= 0) throw new ArgumentException("Expected configured frame viewport minimums.");
+        var sample = Window(pid,minWidth,minHeight);
+        var state = GeometryState(sample,minWidth,minHeight);
+        if (state != "usable") throw new InvalidOperationException("Installed frame viewport is not usable: " + state);
+        return sample;
     }
 
     static WindowSample ReadWindow(IntPtr hwnd, WindowTag tag, int cssWidth, int cssHeight, bool forScreenshot) {
@@ -354,8 +386,35 @@ while ($null -ne ($line = [Console]::ReadLine())) {
             'window' {
                 $sample = [RustyQaWin32]::Window([int]$request.pid, [int]($request.width ?? 0), [int]($request.height ?? 0))
             }
+            'frame-window' {
+                $sample = [RustyQaWin32]::FrameWindow([int]$request.pid, [int]$request.minWidth, [int]$request.minHeight)
+            }
             'processes' {
                 $sample = @([RustyQaWin32]::ProcessTree([uint32]$request.pid))
+            }
+            'webview-profile' {
+                # Examine only the owned app and its direct WebView2 children.
+                # Never return a full command line or scan any profile folders.
+                $root = [uint32] $request.pid
+                $tree = @([RustyQaWin32]::ProcessTree($root))
+                $appIdentity = @($tree | Where-Object { $_.pid -eq $root -and $_.name -eq 'rusty-stack-desktop' })
+                if ($appIdentity.Count -ne 1) { throw 'No owned installed process for WebView2 profile attestation.' }
+                $sample = @(
+                    foreach ($entry in $tree) {
+                        if ($entry.parent -ne $root -or $entry.name -ne 'msedgewebview2') { continue }
+                        $info = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $entry.pid) -Property ProcessId, ParentProcessId, CommandLine
+                        if ($null -eq $info -or $info.ParentProcessId -ne $root -or $info.ProcessId -ne $entry.pid) { continue }
+                        $path = [RustyQaWin32]::BrowserProfileArgument($info.CommandLine)
+                        if (-not $path) { continue }
+                        $candidate = Get-Process -Id $entry.pid -ErrorAction SilentlyContinue
+                        if ($null -eq $candidate) { continue }
+                        try {
+                            if ($candidate.StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture) -cne $entry.startTicks) { continue }
+                            @{ parentPid=$root; ownerStartTicks=$appIdentity[0].startTicks; browserPid=$entry.pid;
+                               browserStartTicks=$entry.startTicks; dataDir=$path }
+                        } finally { $candidate.Dispose() }
+                    }
+                )
             }
             'webview-roles' {
                 # Only inspect command-line flags of separately verified descendants.

@@ -550,14 +550,18 @@ const runAll = async () => {
     await windows.getByRole("button",{name:"Open terminal"}).click();
     assert.deepEqual(await windows.evaluate(() => window.fixtureCalls.at(-1)),["open_terminal",{action:"setup",components:[]}]);
     await windows.getByRole("button",{name:"Skip for now"}).click();
-    await windows.getByRole("link",{name:"Resume guided setup"}).first().waitFor();
+    await windows.getByRole("link",{name:"Resume guided setup"}).waitFor();
+    await windows.getByText("Step 2 of 4",{exact:true}).waitFor();
+    await windows.getByRole("heading",{name:"Connect the Rusty Stack CLI"}).waitFor();
     await windows.reload();
-    await windows.getByRole("link",{name:"Resume guided setup"}).first().click();
+    await windows.getByRole("link",{name:"Resume guided setup"}).click();
     await windows.getByRole("heading",{name:"Connect the Rusty Stack CLI"}).waitFor();
     await windows.getByRole("button",{name:"Install the stack",exact:false}).click();
     assert.equal(await windows.getByRole("button",{name:"Open stack installer"}).isDisabled(),true);
     await windows.getByRole("button",{name:"Finish guide"}).click();
-    await windows.getByRole("link",{name:"Reopen the guide"}).first().waitFor();
+    await windows.getByRole("link",{name:"Reopen the guide"}).waitFor();
+    await windows.getByRole("heading",{name:"Verify what’s installed"}).waitFor();
+    await windows.getByText("Finishing the guide does not install the stack.",{exact:false}).waitFor();
     await noOverflow(windows,"guide resume 900");
 
     const narrow = await newPage({viewport:{width:600,height:480},reducedMotion:"reduce"},{sandbox:"flatpak",terminalMissing:true});
@@ -647,8 +651,12 @@ const runAll = async () => {
       assert.equal(await latest().count(),0);
       await control("Measure frame timing").click();
       await diagnostics.getByText(/never the text you type/).waitFor();
-      await control("Start 8-second capture").click();
+      await control("Start 8-second capture").focus();
+      await diagnostics.evaluate(() => {window.armedFrameButton=document.activeElement;});
+      await diagnostics.keyboard.press("Enter");
       await control("Cancel frame capture").waitFor();
+      assert.equal(await control("Cancel frame capture").evaluate(node=>
+        node===window.armedFrameButton && document.activeElement===node && document.hasFocus()),true);
       const captureMutations=await diagnostics.evaluate(async () => {
         const node=document.getElementById("frame-diagnostics");
         let changed=0;
@@ -659,6 +667,8 @@ const runAll = async () => {
         return changed;
       });
       assert.equal(captureMutations,0);
+      await diagnostics.keyboard.press("Shift+Tab");
+      assert.equal(await diagnostics.evaluate(() => document.activeElement!==window.armedFrameButton),true);
       await links.getByRole("link",{name:"Components",exact:true}).focus();
       await diagnostics.keyboard.press("Enter");
       await diagnostics.getByRole("heading",{name:"Explore components."}).waitFor();
@@ -689,8 +699,16 @@ const runAll = async () => {
       assert.equal(capture.startRoute,"checks");
       assert.equal(capture.endRoute,"checks");
       assert.equal(capture.full.intervalCount,capture.frameTimestampsMs.length-1);
+      assert.equal(capture.coverage.status,"complete");
+      assert.equal(capture.coverage.targetEndAtMs,capture.startedAtMs+8000);
+      assert.ok(capture.coverage.leadingGapMs<=250);
+      assert.equal(capture.coverage.trailingGapMs,0);
+      assert.equal(capture.coverage.lastFrameAtMs,capture.frameTimestampsMs.at(-1));
+      assert.ok(capture.coverage.lastFrameAtMs>=capture.coverage.targetEndAtMs);
       assert.equal(capture.active.status,"ok");
       assert.equal(capture.active.matchedRouteCount,3);
+      const firstAction=capture.events[0];
+      assert.deepEqual(firstAction,{id:1,kind:"keyboard",atMs:firstAction.atMs,route:"checks",focused:true,action:"focus-navigation"});
       assert.ok(capture.events.every(event=>event.focused));
       assert.ok(capture.events.some(event=>event.kind==="keyboard" && event.action==="activate"));
       const arrivals=capture.events.filter(event=>event.kind==="route-arrived");

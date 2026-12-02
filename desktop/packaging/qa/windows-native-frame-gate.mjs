@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {pathToFileURL} from "node:url";
-import {validateUiaFrameReceipt} from "./windows-native-uia-frames.mjs";
+import {validateUiaFrameReceipt,validateUiaFrameViewport} from "./windows-native-uia-frames.mjs";
 
 const ideal = 1000 / 60;
 
@@ -39,11 +39,9 @@ export function assessWindows(evidence) {
     raw = cdp.framesMs;
     source = "Windows WebView2 / active rAF scheduling (not physical presentation)";
   } else if (uia?.verified) {
-    const viewport=uia.viewport;
-    assert.ok(!evidence.debugger?.matchedTarget && viewport?.withinWorkArea && viewport.identity?.pid===first.identity.pid &&
-      viewport.clientWidth>=viewport.effectiveMinWidth && viewport.clientHeight>=viewport.effectiveMinHeight &&
-      viewport.effectiveMinWidth>0 && viewport.effectiveMinHeight>0,
-    "An owned visible UIA frame viewport must qualify independently of debugging.");
+    assert.ok(!evidence.debugger?.matchedTarget,
+      "An owned visible UIA frame viewport must qualify independently of debugging.");
+    validateUiaFrameViewport(uia.viewport,first.identity.pid);
     raw = validateUiaFrameReceipt(uia,first.identity.pid).framesMs;
     slot = Math.ceil(ideal);
     source = "Windows WebView2 / local opt-in frame timing and native UIA keyboard (rAF scheduling, not physical presentation)";

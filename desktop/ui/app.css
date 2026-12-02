@@ -85,6 +85,8 @@ svg.icon{display:block; flex:none; width:1.125em; height:1.125em}
 .summary h2,.section-title h2,.check h2,.guide-card h2{font-size:1.16rem; font-weight:720; letter-spacing:-.02em}
 .summary p{max-width:43ch; overflow-wrap:anywhere}
 .summary .actions{margin-top:auto}
+.summary-note{font-size:.78rem; line-height:1.45; margin:0; color:var(--muted)}
+.summary-note .eyebrow{display:block; margin:0 0 .18rem}
 .summary-head{display:flex; align-items:flex-start; justify-content:space-between; gap:.6rem}
 .icon-box{display:inline-grid; place-items:center; flex:none; width:2.2rem; height:2.2rem; border:1px solid #544057; border-radius:10px; background:#302336; color:var(--purple); font-size:1.1rem}
 .icon-box.gold{background:#322720; color:var(--gold); border-color:#5a4538}

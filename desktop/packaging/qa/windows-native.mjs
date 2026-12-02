@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {execFile,spawn,spawnSync} from "node:child_process";
 import {existsSync} from "node:fs";
-import {mkdir,readFile,writeFile} from "node:fs/promises";
+import {lstat,mkdir,readFile,realpath,writeFile} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {createInterface} from "node:readline";
@@ -9,7 +9,8 @@ import {fileURLToPath} from "node:url";
 import {promisify} from "node:util";
 import {setTimeout as sleep} from "node:timers/promises";
 import {measurePresentMon} from "./windows-native-presentmon.mjs";
-import {validateUiaFrameReceipt} from "./windows-native-uia-frames.mjs";
+import {validateUiaFrameReceipt,validateUiaFrameViewport} from "./windows-native-uia-frames.mjs";
+import {classifyOwnedProfile} from "./windows-native-profile.mjs";
 
 const [appPath,out,profile] = process.argv.slice(2);
 assert.equal(process.platform,"win32","Run Windows native QA on a real Windows runner.");
@@ -17,7 +18,9 @@ assert.ok(appPath && out && profile && path.isAbsolute(appPath) && path.isAbsolu
 assert.equal(path.basename(appPath),"rusty-stack-desktop.exe");
 assert.equal(existsSync(profile),false,"WebView2 QA needs a new private profile.");
 await mkdir(out,{recursive:true});
+const profileAllocatedAtMs = Date.now();
 await mkdir(profile,{recursive:false});
+const canonicalProfile = await realpath(profile);
 
 const manifest = JSON.parse(await readFile(new URL("../../../rusty-stack/src/core/fixtures/baseline_manifest.json",import.meta.url),"utf8"));
 const config = JSON.parse(await readFile(new URL("../../src-tauri/tauri.conf.json",import.meta.url),"utf8"));
@@ -279,17 +282,33 @@ async function optionalPresentMon() {
   }
 }
 
+async function attestOwnedProfile() {
+  const rows = await native.request({op:"webview-profile",pid:app.pid});
+  assert.ok(Array.isArray(rows) && rows.length===1,"Only a single owned WebView2 browser profile can be attested.");
+  const {dataDir,...identity}=rows[0];
+  const location=classifyOwnedProfile(profile,dataDir) ?? classifyOwnedProfile(canonicalProfile,dataDir);
+  assert.ok(location,"The owned WebView2 browser did not select the newly allocated profile.");
+  const claimed=location==="root" ? profile : path.join(profile,location);
+  const resolved=await realpath(claimed);
+  assert.equal(classifyOwnedProfile(canonicalProfile,resolved),location,
+    "The selected private profile resolves outside its approved location.");
+  // Stat only known, isolated metadata. Never read or persist profile content.
+  const localState=await lstat(path.join(resolved,"Local State"));
+  assert.ok(localState.isFile(),"The installed WebView2 profile did not create a regular Local State file.");
+  return {...identity,location,localStateBytes:localState.size,localStateBirthMs:localState.birthtimeMs,checkedAtMs:Date.now()};
+}
+
 async function optionalUiaFrames() {
-  const evidence = {verified:false,freshProfile:true,source:"read-only in-app frame timing and native keyboard UI Automation"};
+  const evidence = {verified:false,source:"read-only in-app frame timing and native keyboard UI Automation"};
   try {
-    const viewport = await native.request({op:"window",pid:app.pid,width:600,height:480});
-    assert.ok(viewport.withinWorkArea && viewport.identity?.pid===app.pid &&
-      viewport.clientWidth>=viewport.effectiveMinWidth && viewport.clientHeight>=viewport.effectiveMinHeight,
-    "Frame timing required the actual installed window wholly inside its monitor.");
+    const viewport = await native.request({op:"frame-window",pid:app.pid,minWidth:minimum.minWidth,minHeight:minimum.minHeight});
+    validateUiaFrameViewport(viewport,app.pid);
     evidence.viewport = viewport;
+    evidence.profileProof = {allocatedAtMs:profileAllocatedAtMs,before:await attestOwnedProfile()};
     const {captureJson,...observation} = await uiAutomation("Frames");
     evidence.observation = observation;
     evidence.capture = JSON.parse(captureJson);
+    evidence.profileProof.after = await attestOwnedProfile();
     const verified = validateUiaFrameReceipt(evidence,app.pid);
     evidence.active = {captureId:verified.captureId,elapsedMs:verified.elapsedMs,
       completedNavigationPairs:verified.completedNavigationPairs,intervalCount:verified.framesMs.length};

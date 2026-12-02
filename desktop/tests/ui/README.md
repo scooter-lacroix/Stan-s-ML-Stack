@@ -93,3 +93,52 @@ host (including 60 Hz and 200% system scale where available):
    behavior on native Linux, default WSL, and Flatpak host handoff. Review
    keyboard focus, screen reader, force-colors, resize and reduced motion
    from the installed app. Save screenshots showing the native result.
+
+## Local frame diagnostics
+
+From **Checks**, choose **Measure frame timing**, then **Start 8-second capture**.
+Keep the app visible and focused. Pause briefly before the first action, then
+switch views or edit the component filter; finish before the eight seconds
+end. Return to **Checks** for the result or to cancel. Each start replaces the
+previous capture in this window; closing/reloading the window removes it. No
+data is written to disk, sent, or copied to an OS clipboard by the app.
+
+**Show frame timing JSON** exposes a readonly multiline text field with the
+accessible name **Frame timing JSON**. The raw receipt can also be inspected
+through a standard accessibility value reader without developer tools. It
+contains no typed text, component choices, hardware identifiers, or wall-clock
+time. The ephemeral 24-hex capture ID identifies only this attempt.
+
+- Schema v1 timestamps use the current WebView's monotonic clock, not Unix time.
+  `frameTimestampsMs` preserves every actual callback timestamp. Duplicates or
+  decreasing timestamps are kept but do not produce metrics.
+- Completion requires a first frame no later than 250 ms after start and a
+  real frame at or across the 8-second target end. The recorder waits at most
+  250 ms beyond that end for the final callback and rechecks visibility and
+  focus when closing. `coverage` records the target end, first/last actual
+  timestamps, observed duration, and lead/trail gaps. The first-frame wait is
+  not proof of a rendered frame. A complete capture reports `full`; partial
+  exact intervals are preserved under `observed`, never substituted for
+  whole-capture timing. This acquisition margin is not a frame performance
+  budget.
+- `events` records trusted view requests, observed app route arrivals, trusted
+  component-filter edit counts, and coarse navigation-key categories only. A
+  route arrival references a matching trusted request or has a null request
+  ID. Window focus and main-landmark focus are separate evidence.
+- `active` reports the first-to-last genuine action window and raw frame indices
+  (inclusive). It includes the interval containing the first action and the
+  first frame strictly after the last action or its matched arrival. Missing
+  boundaries, mismatched routes, unfocused action records, or invalid clocks
+  produce a reason instead of silently shortening the sample.
+- The recorder has one active animation callback and one overall deadline,
+  neither scheduled unless capture is requested. It stops on cancel, page hide,
+  focus loss or exhaustion of 4,096 frames / 512 user-action records. Partial
+  receipts are marked with the reason and aren't full measurements.
+- This observes WebView scheduling only. It does not measure compositor display
+  presentation, display refresh rate, or GPU frame pacing.
+
+Run recorder boundary tests with `node --test desktop/tests/ui/frame-timing.test.mjs`.
+The regular UI smoke covers real keyboard events, route pairing, absence of
+typed text and native IPC, readonly disclosure, visibility cleanup, and
+typical/narrow results. Headless visibility coverage exercises the visibility
+observer with a fixture; it does not claim OS minimize/restore coverage.

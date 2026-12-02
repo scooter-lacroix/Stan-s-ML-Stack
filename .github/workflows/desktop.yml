@@ -195,6 +195,9 @@ jobs:
         run: env -u GITHUB_INSTALLER_TOKEN cargo build --locked --manifest-path rusty-stack/Cargo.toml --bin rusty-stack
       - name: Verify actual WebKit layout, keyboard, host CLI and idle metrics
         id: native-ui
+        env:
+          # Runs only after the unmodified product workloads, never feeds their gate.
+          RUSTY_QA_CSS_ABLATIONS: '1'
         run: |
           package=rusty-stack-desktop-linux-x86_64.AppImage
           bash desktop/packaging/native-ui.sh "dist/$package" native-ui-evidence rusty-stack/target/debug/rusty-stack

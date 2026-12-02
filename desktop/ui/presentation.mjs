@@ -85,7 +85,7 @@ function shortcut(route, symbol, tone, label, copy) {
 }
 export function overview(state) {
   const hasRuntime = state.runtime.available === true;
-  const guideText = state.guide.finished ? "Reopen the guide" : state.guide.skipped ? "Resume guided setup" : "Open guided setup";
+  const guideText = state.guide.finished ? "Reopen the guide" : state.guide.skipped || state.guide.step > 0 ? "Resume guided setup" : "Open guided setup";
   const catalogLine = state.catalog.length ? state.catalog.length + " entries in the bundled catalog" : "Software and tooling";
   const healthTone = hasRuntime ? "ok" : state.runtime.available === false ? "gold" : "neutral";
   return '<section class="hero" aria-labelledby="page-title"><img class="hero-art" src="./atelier.svg" width="602" height="420" alt="">'
@@ -95,9 +95,13 @@ export function overview(state) {
     + '<div class="dashboard"><section class="surface summary"><div class="summary-head">' + box("terminal","red") + badge(runtimeTitle(state), healthTone)
     + '</div><div><h2>Runtime connection</h2><p class="quiet">' + esc(state.runtime.detail) + '</p></div>'
     + '<div class="actions">' + refresh(state) + go("View checks","checks","ghost") + '</div></section>'
-    + '<section class="surface summary"><div class="summary-head">' + box("compass","gold") + badge(state.guide.finished ? "Guide complete" : "First-run guide", "gold")
-    + '</div><div><h2>' + esc(state.guide.finished ? "Next step" : "New to Rusty Stack?") + '</h2><p class="quiet">Learn what you need, where commands run, and how to recover when setup is interrupted.</p></div>'
-    + '<div class="actions">' + go(guideText,"guide","ghost","arrow") + '</div></section></div>'
+    + '<section class="surface summary"><div class="summary-head">' + box("compass","gold") + badge(state.guide.finished ? "Guide complete" : "Step " + (state.guide.step+1) + " of " + guideSteps.length, "gold")
+    + '</div><div><h2>' + (state.guide.finished ? "Verify what’s installed" : guideSteps[state.guide.step]) + '</h2><p class="quiet">'
+    + (state.guide.finished ? "Finishing the guide does not install the stack. Use the installation check to see what the CLI detects."
+      : state.guide.skipped || state.guide.step>0 ? "The guide will reopen at this step. You can still browse the catalog or run checks."
+      : "Start with the terminal for your machine. The guide explains the prerequisites before you install anything.")
+    + '</p></div><p class="summary-note"><span class="eyebrow">' + (state.guide.finished ? "FOLLOW-UP" : "GUIDED SETUP") + '</span> '
+    + (state.guide.finished ? "Verification does not install components." : "You can skip or return at any time.") + '</p></section></div>'
     + '<div class="section-title"><h2>At your fingertips</h2><span class="small-copy">Start with a read-only check or plan your next update.</span></div>'
     + '<div class="shortcuts">' + shortcut("components","layers","","Component library",catalogLine)
     + shortcut("checks","pulse","red","Workstation checks","Inspect updates, verification, and available benchmarks") + '</div>';

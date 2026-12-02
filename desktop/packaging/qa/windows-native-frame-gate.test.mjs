@@ -47,7 +47,11 @@ test("initial helper, undersized, or zero-client HWND cannot accidentally qualif
 
 function ownedUia() {
   const evidence=clean();
-  const viewport=structuredClone(evidence.cold.startupWindow.firstUsable.window);
+  // Mirrors the installed window RPC (not the startup verifier's snapshot).
+  const viewport={identity:{title:"Rusty Stack",pid:240,hwnd:"0x20216",windowClass:"Tauri Window"},
+    dpi:96,clientWidth:600,clientHeight:480,outerWidth:616,outerHeight:519,outerX:12,outerY:12,
+    workWidth:1024,workHeight:720,workX:0,workY:0,clientX:20,clientY:43,
+    effectiveMinWidth:600,effectiveMinHeight:480,withinWorkArea:true};
   const startedAtMs=12000, offset=12-startedAtMs;
   const events=[], navigation=[];
   let previous="checks";
@@ -60,21 +64,25 @@ function ownedUia() {
     const route=i%2===0 ? "components" : "overview";
     const heading=route==="components" ? "Explore components." : "Your ML workstation.";
     const tabPressedMs=160+i*168, pressedMs=tabPressedMs+18, observedMs=pressedMs+28;
-    navigation.push({fromRoute:previous,route,heading,tabPressedMs,pressedMs,observedMs,nativeKeys:["Tab","Enter"]});
+    navigation.push({fromRoute:previous,route,heading,tabPressesMs:[tabPressedMs],pressedMs,observedMs,
+      enterKey:"Enter",tabChord:"Shift+Tab"});
     record(tabPressedMs+3,"keyboard",previous,{action:"focus-navigation"});
     record(pressedMs+2,"keyboard",previous,{action:"activate"});
     const request=record(pressedMs+5,"route-request",previous,{targetRoute:route,controlFocused:true});
     record(pressedMs+13,"route-arrived",route,{fromRoute:previous,requestId:request.id,viewFocused:true});
     previous=route;
   }
-  evidence.uiaFrame={verified:true,freshProfile:true,viewport,observation:{
+  const profile = {parentPid:240,browserPid:241,browserStartTicks:"638600000000000999",ownerStartTicks:"638600000000000000",
+    location:"EBWebView",localStateBytes:1024,localStateBirthMs:1002};
+  evidence.uiaFrame={verified:true,viewport,profileProof:{allocatedAtMs:1000,before:{...profile,checkedAtMs:2000},
+    after:{...profile,checkedAtMs:10600}},observation:{
     windowPid:240,route:"Frames",foregroundVerified:true,reportReadMethod:"readonly-ui-automation",
-    arm:{pressedMs:1,observedMs:30},reopen:{pressedMs:8230,observedMs:8250},readAtMs:8290,navigation
+    arm:{pressedMs:1,observedMs:30},reopen:{pressedMs:8400,observedMs:8420},readAtMs:8460,navigation
   },capture:{
     schemaVersion:1,status:"completed",captureId:"1234567890abcdef01234567",
     requestedDurationMs:8000,startRoute:"checks",endRoute:"overview",startedAtMs,endedAtMs:startedAtMs+8000,
-    frameTimestampsMs:Array.from({length:500},(_,i)=>startedAtMs+16*i),
-    events,limits:{frames:4096,events:512},
+    frameTimestampsMs:Array.from({length:501},(_,i)=>startedAtMs+16*i),
+    events,limits:{frames:4096,events:512},coverage:{status:"complete"},
     full:{status:"bogus",p95Ms:5000},active:{status:"bogus",p99Ms:5000}
   }};
   evidence.debugger={unavailable:"private endpoint absent",matchedTarget:false};
@@ -94,6 +102,19 @@ test("validates an app-local readonly UIA capture with native keyboard proof, no
   assert.throws(()=>assessWindows(evidence),/independently of debugging/);
 });
 
+test("rejects raw HWND geometry without actual DPI-adjusted frame viewport minimums",()=>{
+  const evidence=ownedUia();
+  const {viewport}=evidence.uiaFrame;
+  viewport.effectiveMinWidth=viewport.effectiveMinHeight=0;
+  assert.throws(()=>assessWindows(evidence),/recomputed nonzero DPI/);
+  viewport.effectiveMinWidth=600;
+  viewport.effectiveMinHeight=481;
+  assert.throws(()=>assessWindows(evidence),/usable client/);
+  viewport.effectiveMinHeight=480;
+  viewport.dpi=0;
+  assert.throws(()=>assessWindows(evidence),/DPI/);
+});
+
 test("counts active post-arrival latency, but excludes slow idle tail",()=>{
   const evidence=ownedUia();
   const {capture}=evidence.uiaFrame;
@@ -107,9 +128,63 @@ test("counts active post-arrival latency, but excludes slow idle tail",()=>{
   assert.equal(result.aboveTwo,1);
 });
 
+test("an interval ending exactly at the first key is idle, but an interval crossing the key is active",()=>{
+  const evidence=ownedUia();
+  const {capture}=evidence.uiaFrame;
+  const first=capture.events[0].atMs;
+  const original=capture.frameTimestampsMs;
+  function endLongFrame(at) {
+    capture.frameTimestampsMs=[...original.filter(frame=>frame<first-55),first-55,at,
+      ...original.filter(frame=>frame>at)];
+    return assessWindows(evidence);
+  }
+  const exact=endLongFrame(first);
+  assert.equal(exact.passed,true,"an adjacent idle long interval is not active at exact first-key equality");
+  assert.equal(exact.aboveTwo,0);
+  const crossed=endLongFrame(first+1);
+  assert.equal(crossed.passed,false,"a real 56ms interval spanning the first key must still fail");
+  assert.equal(crossed.aboveTwo,1);
+});
+
+test("an interval starting exactly at the final route arrival remains active",()=>{
+  const evidence=ownedUia();
+  const {capture}=evidence.uiaFrame;
+  const last=capture.events.at(-1).atMs;
+  const original=capture.frameTimestampsMs;
+  capture.frameTimestampsMs=[...original.filter(frame=>frame<last),last,last+55,
+    ...original.filter(frame=>frame>last+55)];
+  const result=assessWindows(evidence);
+  assert.equal(result.passed,false);
+  assert.equal(result.aboveTwo,1);
+});
+
+test("requires actual leading and deadline-crossing frames instead of a claimed completion time",()=>{
+  const full=ownedUia();
+  const {capture}=full.uiaFrame;
+  const raw=capture.frameTimestampsMs;
+  const lastAction=capture.events.at(-1).atMs;
+  assert.equal(assessWindows(full).passed,true);
+  capture.frameTimestampsMs=raw.filter(at=>at<=lastAction+30);
+  assert.ok(capture.frameTimestampsMs.at(-1)>lastAction,"fixture retains the whole active range");
+  assert.throws(()=>assessWindows(full),/full eight-second acquisition/);
+  capture.frameTimestampsMs=raw.slice(0,-1);
+  assert.throws(()=>assessWindows(full),/full eight-second acquisition/,"a nominally finished but pre-deadline sample is incomplete");
+  capture.frameTimestampsMs=raw.filter(at=>at>capture.startedAtMs+250);
+  assert.throws(()=>assessWindows(full),/full eight-second acquisition/);
+  capture.frameTimestampsMs=[...raw.slice(0,-1),capture.startedAtMs+8251];
+  capture.endedAtMs=capture.startedAtMs+8251;
+  assert.throws(()=>assessWindows(full),/full eight-second acquisition/,"a frame after the watchdog is not a full sample");
+  capture.frameTimestampsMs=raw;
+  capture.endedAtMs=capture.startedAtMs+8300;
+  assert.throws(()=>assessWindows(full),/full eight-second acquisition/,"elapsed time alone does not prove recording happened");
+  capture.endedAtMs=capture.startedAtMs+8000;
+  capture.coverage.status="incomplete";
+  assert.throws(()=>assessWindows(full),/full eight-second acquisition/);
+});
+
 test("rejects replayable, unfocused, incomplete or synthetic app and native action timelines",()=>{
   for (const [edit,diagnostic] of [
-    [e=>e.uiaFrame.freshProfile=false,/fresh private profile/],
+    [e=>delete e.uiaFrame.profileProof,/fresh private profile/],
     [e=>e.uiaFrame.observation.windowPid=281,/owned foreground window/],
     [e=>e.uiaFrame.observation.foregroundVerified=false,/owned foreground window/],
     [e=>e.uiaFrame.observation.reportReadMethod="clipboard",/owned foreground window/],
@@ -121,12 +196,12 @@ test("rejects replayable, unfocused, incomplete or synthetic app and native acti
     [e=>e.uiaFrame.capture.events[7].viewFocused=false,/matched route transition/],
     [e=>e.uiaFrame.capture.events[10].kind="catalog-edit",/matched route transition/],
     [e=>e.uiaFrame.observation.navigation[11].heading="Fake Overview",/visible heading/],
-    [e=>e.uiaFrame.observation.navigation[7].nativeKeys=["Enter"],/keyboard route/],
+    [e=>e.uiaFrame.observation.navigation[7].tabPressesMs=[],/keyboard route/],
     [e=>e.uiaFrame.observation.navigation.pop(),/exactly eight trusted/],
     [e=>e.uiaFrame.capture.events.pop(),/exactly eight trusted/],
     [e=>e.uiaFrame.observation.reopen.pressedMs=1800,/natural completion/],
     [e=>e.uiaFrame.capture.frameTimestampsMs[1]=e.uiaFrame.capture.frameTimestampsMs[0],/malformed/],
-    [e=>e.uiaFrame.capture.frameTimestampsMs.splice(130),/did not cover it/]
+    [e=>e.uiaFrame.capture.frameTimestampsMs.splice(130),/full eight-second acquisition/]
   ]) {
     const candidate=ownedUia();
     edit(candidate);
@@ -137,6 +212,26 @@ test("rejects replayable, unfocused, incomplete or synthetic app and native acti
     candidate.uiaFrame.capture.status=status;
     assert.throws(()=>assessWindows(candidate),/stale, incomplete/);
   }
+});
+
+test("matches every real reverse Tab, not just the final focus and visible heading",()=>{
+  const evidence=ownedUia(), {capture,observation}=evidence.uiaFrame;
+  const first=observation.navigation[0];
+  const tab=capture.events[0];
+  first.tabPressesMs.push(first.tabPressesMs[0]+8);
+  capture.events.splice(1,0,{...tab,atMs:tab.atMs+8});
+  const requestIds=new Map();
+  for (const [i,event] of capture.events.entries()) {
+    if (event.kind==="route-request") requestIds.set(event.id,i+1);
+    if (event.kind==="route-arrived") event.requestId=requestIds.get(event.requestId);
+    event.id=i+1;
+  }
+  assert.equal(assessWindows(evidence).passed,true);
+  first.tabPressesMs.pop();
+  assert.throws(()=>assessWindows(evidence),/matched route transition/);
+  first.tabPressesMs.push(first.tabPressesMs[0]+8);
+  capture.events[1].kind="catalog-edit";
+  assert.throws(()=>assessWindows(evidence),/every trusted native reverse Tab/);
 });
 
 test("does not substitute a fast local UIA run for slow genuine ETW or CDP evidence",()=>{

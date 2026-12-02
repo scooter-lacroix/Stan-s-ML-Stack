@@ -47,6 +47,18 @@ public static class RustyQaKeys {
             throw new InvalidOperationException("The installed app lost native foreground focus.");
     }
 
+    public static void ReverseTab(IntPtr hwnd) {
+        AssertForeground(hwnd);
+        var shiftDown = new Input { type=1, value=new InputUnion { key=new KeyInput { vk=0x10 } } };
+        var shiftUp = new Input { type=1, value=new InputUnion { key=new KeyInput { vk=0x10, flags=2u } } };
+        var tabDown = new Input { type=1, value=new InputUnion { key=new KeyInput { vk=9 } } };
+        var tabUp = new Input { type=1, value=new InputUnion { key=new KeyInput { vk=9, flags=2u } } };
+        if (SendInput(4, new[] { shiftDown, tabDown, tabUp, shiftUp }, Marshal.SizeOf(typeof(Input))) == 4) return;
+        int error = Marshal.GetLastWin32Error();
+        if (GetForegroundWindow() == hwnd) SendInput(2, new[] { tabUp, shiftUp }, Marshal.SizeOf(typeof(Input)));
+        throw new Win32Exception(error, "Sending native reverse Tab input failed.");
+    }
+
     public static void Press(IntPtr hwnd, ushort vk) {
         // Never queue a key to a process whose window we did not launch.
         AssertForeground(hwnd);
@@ -152,7 +164,6 @@ if ($Route -eq 'Frames') {
     $checks = Wait-AppState { Find-AppControl 'Checks' } 'Checks navigation link'
     $overview = Wait-AppState { Find-AppControl 'Overview' } 'Overview navigation link'
     $catalog = Wait-AppState { Find-AppControl 'Components' } 'Components navigation link'
-    $brand = Wait-AppState { Find-AppControl 'Rusty Stack overview' } 'workstation brand link'
     Focus-AndPressEnter $checks 'Checks'
     $begin = Wait-AppState { Find-AppControl 'Measure frame timing' } 'optional frame timing control'
     Focus-AndPressEnter $begin 'Measure frame timing'
@@ -160,26 +171,52 @@ if ($Route -eq 'Frames') {
     $confirm.SetFocus()
     $null = Wait-WhileForeground { $confirm.Current.HasKeyboardFocus } 'keyboard focus on the capture confirmation'
 
+    $captureDurationMs = 8000
+    $edgeGraceMs = 250
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $armPressed = $watch.Elapsed.TotalMilliseconds
     [RustyQaKeys]::Press($window, 13)
     $null = Wait-WhileForeground { Find-AppControl 'Cancel frame capture' } 'live capture indicator'
     $armObserved = $watch.Elapsed.TotalMilliseconds
+    # Allow the normal recorder to establish its leading frame before real
+    # input. Only the later keyboard-to-arrival intervals enter the gate.
+    while ($watch.Elapsed.TotalMilliseconds -lt ($armObserved + $edgeGraceMs + 25)) {
+        [RustyQaKeys]::AssertForeground($window)
+        Start-Sleep -Milliseconds 32
+    }
+
+    $focusCondition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::HasKeyboardFocusProperty, $true)
+    function Read-OwnedFocus {
+        $node = $automation.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $focusCondition)
+        if ($null -ne $node) { return ($node.GetRuntimeId() -join ',') }
+    }
 
     $observations = [Collections.Generic.List[object]]::new()
     $from = 'checks'
+    $firstTabMs = $null
     for ($turn = 0; $turn -lt 16; $turn++) {
         $toCatalog = ($turn % 2) -eq 0
-        $origin = if ($toCatalog) { $overview } else { $brand }
         $targetLink = if ($toCatalog) { $catalog } else { $overview }
         $targetRoute = if ($toCatalog) { 'components' } else { 'overview' }
         $title = if ($toCatalog) { 'Explore components.' } else { 'Your ML workstation.' }
-        [RustyQaKeys]::AssertForeground($window)
-        $origin.SetFocus()
-        $null = Wait-WhileForeground { $origin.Current.HasKeyboardFocus } 'the preceding navigation link'
-        $tabPressed = $watch.Elapsed.TotalMilliseconds
-        [RustyQaKeys]::Press($window, 9)
-        $null = Wait-WhileForeground { $targetLink.Current.HasKeyboardFocus } "keyboard focus for $targetRoute"
+        # Use the application's own focus order during capture. Query the
+        # owned UIA subtree to witness each move before issuing another key.
+        $tabs = [Collections.Generic.List[double]]::new()
+        while ($tabs.Count -lt 12 -and -not $targetLink.Current.HasKeyboardFocus) {
+            $priorFocus = Wait-WhileForeground { Read-OwnedFocus } 'the current owned keyboard focus'
+            $at = $watch.Elapsed.TotalMilliseconds
+            [RustyQaKeys]::ReverseTab($window)
+            $tabs.Add($at)
+            if ($null -eq $firstTabMs) { $firstTabMs = $at }
+            $null = Wait-WhileForeground {
+                $focused = Read-OwnedFocus
+                if ($focused -and $focused -cne $priorFocus) { $focused }
+            } 'the next owned focus target reached by reverse Tab'
+        }
+        if ($tabs.Count -eq 0 -or -not $targetLink.Current.HasKeyboardFocus) {
+            throw "Native reverse Tab did not reach the expected $targetRoute link."
+        }
         $pressed = $watch.Elapsed.TotalMilliseconds
         [RustyQaKeys]::Press($window, 13)
         $heading = Wait-WhileForeground {
@@ -187,17 +224,26 @@ if ($Route -eq 'Frames') {
             if ($null -ne $node -and -not $node.Current.IsOffscreen) { $node }
         } "visible route heading '$title'"
         $observations.Add(@{
-            fromRoute=$from; route=$targetRoute; heading=$heading.Current.Name; nativeKeys=@('Tab','Enter')
-            tabPressedMs=$tabPressed; pressedMs=$pressed; observedMs=$watch.Elapsed.TotalMilliseconds
+            fromRoute=$from; route=$targetRoute; heading=$heading.Current.Name; enterKey='Enter'
+            tabChord='Shift+Tab'; tabPressesMs=$tabs.ToArray(); pressedMs=$pressed; observedMs=$watch.Elapsed.TotalMilliseconds
         })
         $from = $targetRoute
-        if ($watch.Elapsed.TotalMilliseconds -ge 7950) { throw 'Eight real navigation pairs did not complete inside the capture.' }
-        if ($turn -lt 15) { Start-Sleep -Milliseconds 145 }
+        if ($watch.Elapsed.TotalMilliseconds -ge ($captureDurationMs - 50)) { throw 'Eight real navigation pairs did not complete inside the capture.' }
+        # Preserve the minimum sustained span without adding fixed pauses
+        # when genuine input/route observation has already consumed the slot.
+        if ($turn -lt 15) {
+            $nextAt = $firstTabMs + 145 * ($turn + 1)
+            while ($watch.Elapsed.TotalMilliseconds -lt $nextAt) {
+                [RustyQaKeys]::AssertForeground($window)
+                Start-Sleep -Milliseconds 16
+            }
+        }
     }
 
     # A completed recorder is retained when leaving Checks. Stay foreground
-    # until the natural 8s timeout, then reopen its read-only UI for this run.
-    while ($watch.Elapsed.TotalMilliseconds -lt ($armObserved + 8150)) {
+    # until the natural 8s deadline plus its 250ms acquisition grace, then
+    # reopen the read-only UI without adding any events to the recording.
+    while ($watch.Elapsed.TotalMilliseconds -lt ($armObserved + $captureDurationMs + $edgeGraceMs + 100)) {
         [RustyQaKeys]::AssertForeground($window)
         Start-Sleep -Milliseconds 32
     }

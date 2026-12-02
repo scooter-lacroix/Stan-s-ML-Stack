@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {CAPTURE_DURATION_MS,createFrameRecorder} from "../../ui/frame-timing.mjs";
+import {CAPTURE_DURATION_MS,EDGE_ACQUISITION_MS,createFrameRecorder} from "../../ui/frame-timing.mjs";
 
 function fixture() {
   let now=0,route="checks",focused=true,hidden=false,seq=0,latestFrame,deadline,report;
@@ -13,7 +13,7 @@ function fixture() {
     },
     cancelFrame:id=>{assert.equal(id,"raf");latestFrame=undefined;},
     scheduleDeadline:(callback,ms)=>{
-      assert.equal(ms,CAPTURE_DURATION_MS);
+      assert.equal(ms,CAPTURE_DURATION_MS+EDGE_ACQUISITION_MS);
       assert.equal(deadline,undefined);
       deadline=callback;
       return "stop";
@@ -28,7 +28,7 @@ function fixture() {
     setFocus(value){focused=value;},
     setHidden(value){hidden=value;},
     frame(stamp){const callback=latestFrame;assert.ok(callback);latestFrame=undefined;callback(stamp);},
-    timeout(){const callback=deadline;assert.ok(callback);now=CAPTURE_DURATION_MS;callback();},
+    timeout(){const callback=deadline;assert.ok(callback);now=CAPTURE_DURATION_MS+EDGE_ACQUISITION_MS;callback();},
     pending:()=>({frame:!!latestFrame,deadline:!!deadline}),
     report:()=>report
   };
@@ -46,17 +46,20 @@ test("keeps exact raw frames and matches a genuine route/input timeline without 
   f.frame(35);f.frame(70);
   f.at(71);r.catalogEdit(true);
   f.frame(80);f.frame(100);
-  f.timeout();
+  f.at(8004);f.frame(8000);
   assert.deepEqual(f.pending(),{frame:false,deadline:false});
   const report=f.report();
   assert.equal(report.status,"completed");
   assert.equal(report.captureId,"000000000000000000000001");
   assert.equal(report.startedAtMs,0);
-  assert.equal(report.endedAtMs,8000);
+  assert.equal(report.endedAtMs,8004);
   assert.equal(report.startRoute,"checks");
   assert.equal(report.endRoute,"components");
-  assert.deepEqual(report.frameTimestampsMs,[10,20,35,70,80,100]);
-  assert.equal(report.full.intervalCount,5);
+  assert.deepEqual(report.frameTimestampsMs,[10,20,35,70,80,100,8000]);
+  assert.equal(report.full.intervalCount,6);
+  assert.equal(report.full.p95Ms,7900,"a real long idle/stall interval must remain visible");
+  assert.deepEqual(report.coverage,{status:"complete",targetEndAtMs:8000,firstFrameAtMs:10,lastFrameAtMs:8000,
+    leadingGapMs:10,trailingGapMs:0,observedDurationMs:7990});
   assert.deepEqual(report.events.map(event=>[event.id,event.kind,event.atMs,event.route,event.focused]),[
     [1,"keyboard",21,"checks",true],[2,"route-request",22,"checks",true],
     [3,"route-arrived",25,"components",true],[4,"catalog-edit",71,"components",true]
@@ -106,7 +109,7 @@ test("missing action boundary or an unpaired actual route cannot produce active 
   f.frame(10);
   f.at(12);r.keyboard("scroll-navigation");
   f.frame(20);
-  f.timeout();
+  f.at(8000);f.frame(8000);
   assert.equal(f.report().full.status,"ok");
   assert.equal(f.report().active.status,"uncovered-actions");
   assert.equal(f.report().active.p95Ms,null);
@@ -142,8 +145,8 @@ test("bounded trace stops explicitly rather than silently censoring input or fra
   assert.deepEqual(actions.pending(),{frame:false,deadline:false});
 });
 
-test("nonmonotonic or stalled frame timestamps are preserved but not summarized",()=>{
-  for (const timestamps of [[10,9],[10,10]]) {
+test("decreasing, stalled, or mixed duplicate timestamps are preserved but unavailable",()=>{
+  for (const timestamps of [[10,9],[10,10],[16,16,32]]) {
     const f=fixture();f.recorder.start();
     timestamps.forEach(stamp=>f.frame(stamp));f.timeout();
     assert.deepEqual(f.report().frameTimestampsMs,timestamps);
@@ -153,3 +156,48 @@ test("nonmonotonic or stalled frame timestamps are preserved but not summarized"
   }
 });
 
+
+test("two good-looking early intervals do not represent a stalled eight-second capture",()=>{
+  const f=fixture();f.recorder.start();
+  f.frame(16);f.frame(32);f.timeout();
+  const report=f.report();
+  assert.equal(report.status,"incomplete");
+  assert.equal(report.endedAtMs,8250);
+  assert.deepEqual(report.frameTimestampsMs,[16,32]);
+  assert.equal(report.full.status,"incomplete-coverage");
+  assert.equal(report.full.p95Ms,null);
+  assert.equal(report.observed.p95Ms,16);
+  assert.deepEqual(report.coverage,{status:"before-deadline",targetEndAtMs:8000,firstFrameAtMs:16,lastFrameAtMs:32,
+    leadingGapMs:16,trailingGapMs:7968,observedDurationMs:16});
+  assert.deepEqual(f.pending(),{frame:false,deadline:false});
+});
+
+test("late first or final callback explicitly reports which edge could not be acquired",()=>{
+  for (const [first,last,now,status] of [[251,8000,8001,"late-start"],[16,8260,8261,"late-close"],[16,8000,8260,"late-close"]]) {
+    const f=fixture();f.recorder.start();
+    f.frame(first);f.at(now);f.frame(last);
+    assert.equal(f.report().status,"incomplete");
+    assert.equal(f.report().coverage.status,status);
+    assert.deepEqual(f.report().frameTimestampsMs,[first,last]);
+    assert.equal(f.report().full.intervalCount,0);
+    assert.equal(f.report().observed.intervalCount,1);
+  }
+});
+
+test("last-callback and watchdog finalizers check focus and visibility before claiming full coverage",()=>{
+  for(const interruption of ["hidden","focus-lost"]){
+    for(const edge of ["frame","deadline"]){
+      const f=fixture();f.recorder.start();
+      f.frame(16);f.frame(32);
+      if(interruption==="hidden") f.setHidden(true);
+      else f.setFocus(false);
+      // Focus or visibility has changed but no DOM event has been delivered.
+      if(edge==="frame"){f.at(8001);f.frame(8000);}
+      else f.timeout();
+      assert.equal(f.report().status,interruption);
+      assert.equal(f.report().coverage.status,"interrupted");
+      assert.equal(f.report().full.p95Ms,null);
+      assert.deepEqual(f.pending(),{frame:false,deadline:false});
+    }
+  }
+});

@@ -68,16 +68,27 @@ changes app source, runtime sandbox or other applications.
 - **Local timing when CDP and ETW are unavailable:** use the same installed
   app’s normal **Checks → Measure frame timing → Start 8-second capture**
   controls. The stock UI Automation helper verifies the owned foreground
-  HWND, uses native Tab/Enter for eight alternating Components/Overview
-  pairs, and independently records the visible accessible heading and
-  monotonic timing of each transition. After natural completion, it opens
+  HWND and uses native Shift+Tab and Enter for eight alternating
+  Components/Overview pairs. It verifies every focus move through the
+  owned UI Automation tree, without resetting focus during the capture,
+  and independently records the visible heading and timing of each route.
+  The real frame viewport is measured with the same DPI-adjusted minimum
+  and monitor work-area calculation used for cold startup. After natural completion, it opens
   **Show frame timing JSON** and reads the readonly field through UI
   Automation's ValuePattern or readonly TextPattern. It never reads the
   clipboard or changes debugger, OS, user privileges, registry or sandbox
   settings. The product records only on explicit request, keeps the receipt
   local to the current window, and never captures typed text. The driver
-  uses one capture from its fresh profile, not an idle substitute or a
-  retry. The gate aligns every app event to the external keyboard witness,
+  uses one capture from its freshly created private profile, not an idle
+  substitute or a retry. Before and after, it verifies that the same owned
+  WebView2 browser selected exactly that profile (or its EBWebView child)
+  and created a fresh regular Local State file there. It checks only
+  file metadata, never loads profile contents, does not inspect other
+  profiles, and treats missing or unverifiable ownership as unverified.
+  The gate requires an actual leading rAF and one that reaches the
+  requested eight-second deadline inside the recorder's 250 ms completion
+  grace; elapsed time or the watchdog alone is not a full sample. It aligns
+  every app event to the external keyboard witness,
   rejects missing or unfocused activity, and recomputes the interval from
   raw timestamps before the first real key through the first frame after
   the final route arrival. It never uses the app's displayed percentiles
@@ -99,3 +110,5 @@ References: [Microsoft's WebView2 ephemeral debugger documentation](https://lear
 and [known hosted WebView2 restrictions](https://github.com/tauri-apps/wry/issues/1782).
 
 The readonly API is documented in Microsoft's [UI Automation ValuePattern](https://learn.microsoft.com/en-us/dotnet/api/system.windows.automation.valuepattern?view=windowsdesktop-10.0) and [TextPattern readonly attribute](https://learn.microsoft.com/en-us/dotnet/api/system.windows.automation.textpattern.isreadonlyattribute?view=windowsdesktop-10.0).
+
+See Microsoft's [WebView2 browser and user-data-folder process model](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model) for the ownership relationship checked by the Windows harness.
