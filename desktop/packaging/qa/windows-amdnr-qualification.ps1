@@ -10,7 +10,7 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $receipt=[ordered]@{
     schemaVersion=1; status='unverified'; phase='preflight'; step='preflight'; failureCode=$null; elapsedMs=$null; appSha256=$null
-    install=$null; warp=$null; image=$null; removal=$null
+    install=$null; warp=$null; image=$null; removal=$null; filePicker=$null
     physicalHardware='not-tested'; neuralInference='not-tested'; scratchCleaned=$false
 }
 $phase='preflight'
@@ -36,7 +36,7 @@ function Get-QualificationFailureCode([Exception] $Failure) {
         'invalid-path-contract', 'invalid-receipt', 'managed-install-not-witnessed',
         'native-catalog-unavailable', 'native-default-unavailable', 'native-file-dialog-did-not-accept',
         'native-file-dialog-not-owned', 'native-file-dialog-not-witnessed', 'native-filename-field-not-unique',
-        'native-filename-not-typed', 'native-interactive-windows-required', 'native-overview-unavailable',
+        'native-filename-field-unverified', 'native-filename-fixture-outside-scope', 'native-filename-scope-unbounded', 'native-filename-not-typed', 'native-interactive-windows-required', 'native-overview-unavailable',
         'native-pfm-not-saved', 'native-search-not-fresh-editable', 'native-search-unavailable',
         'native-target-not-selected', 'native-target-selector-unavailable', 'non-plain-path',
         'not-current-user-internal-nsis', 'operation-unlocked-before-verifying', 'output-collision-mutated-files',

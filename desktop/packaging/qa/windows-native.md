@@ -108,9 +108,10 @@ changes app source, runtime sandbox or other applications.
   two identical bounded reads of complete JSON with a capture ID and raw
   arrays. Hosted Windows truncated ValuePattern at 10,000 characters; a
   clipped response only corroborates the original prefix. If the full
-  readonly transport still fails and the same capture ID and prefix are known, the helper can open **Read report in
-  parts**, read only the named accessible metadata group and readonly
-  editor, and verify ordered parts, exact UTF-8 byte length and SHA-256. The
+  readonly transport still fails and the same capture ID and prefix are known,
+  the helper can open **Read report in parts**. It reads the two explicitly
+  named readonly editors (part metadata and JSON text) and verifies the capture
+  ID, part order, exact UTF-8 byte length and SHA-256. The
   driver recomputes that digest before scoring the unchanged raw report. It
   never paginates around contradictory, writable, or corrupt data, and never
   arms another capture. If an ordinary read already completed and has more

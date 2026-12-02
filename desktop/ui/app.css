@@ -146,6 +146,8 @@ svg.icon{display:block; flex:none; width:1.125em; height:1.125em}
 #frame-load-status:empty{margin:0}
 .frame-json{display:block; inline-size:100%; resize:vertical; font-family:ui-monospace,monospace}
 .output{color:#e9dbe6; border:1px solid #423547; background:#141017; border-radius:10px; padding:.76rem; max-height:min(28rem,60vh); overflow:auto; font-size:.78rem; white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4; margin:.7rem 0 0}
+.frame-part-metadata{margin-block:.35rem .65rem}
+@media(max-width:520px){.frame-part-metadata{min-block-size:14em}}
 .guide-layout{display:grid; grid-template-columns:minmax(9rem,.75fr) minmax(0,2fr); gap:.72rem; align-items:start}
 .guide-steps{list-style:none; padding:.4rem; margin:0}
 .step-link{display:grid; grid-template-columns:1.5rem minmax(0,1fr); align-items:center; width:100%; gap:.42rem; text-align:left; min-height:2.4rem; padding:.42rem; background:transparent; border:1px solid transparent; border-radius:8px; line-height:1.24; font-size:.79rem; color:var(--muted)}

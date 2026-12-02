@@ -217,19 +217,28 @@ export function createFrameDiagnostics(route) {
     } catch { /* The exact report remains available without a checksum. */ }
     if (disclosure?.id!==id) return;
     disclosure.parts.digest=message;
-    const status=disclosure.panel.querySelector("#frame-timing-part-digest");
-    if (status) status.textContent=message;
+    renderPartMetadata();
+  }
+  function renderPartMetadata(announcePosition=false) {
+    const {panel,parts}=disclosure;
+    const field=panel.querySelector("#frame-timing-part-metadata");
+    if (!field) return; // The user can switch back to the whole report during hashing.
+    const position="Part "+(parts.index+1)+" of "+(parts.offsets.length-1);
+    field.value=["Capture ID: "+result.captureId,"UTF-8 bytes: "+parts.bytes,position,parts.digest].join("\n");
+    const status=panel.querySelector("#frame-timing-part-position");
+    if (announcePosition) status.textContent=position;
+    else status.textContent=parts.digest.startsWith("SHA-256: ")?"Report SHA-256 ready.":parts.digest;
   }
   function selectPart(index,button) {
     const {panel,raw,parts}=disclosure;
     const count=parts.offsets.length-1;
     if (index < 0 || index >= count) return;
     parts.index=index;
-    const editor=panel.querySelector("textarea");
+    const editor=panel.querySelector("#frame-timing-part-editor textarea");
     editor.value=raw.slice(parts.offsets[index],parts.offsets[index+1]);
     editor.setSelectionRange(0,0);
     editor.scrollTop=0;
-    panel.querySelector("#frame-timing-part-position").textContent="Part "+(index+1)+" of "+count;
+    renderPartMetadata(true);
     panel.querySelector('[data-frame-action="part-prev"]').disabled=index===0;
     panel.querySelector('[data-frame-action="part-next"]').disabled=index===count-1;
     if (button?.disabled) editor.focus();
@@ -244,18 +253,17 @@ export function createFrameDiagnostics(route) {
     panel.innerHTML='<section aria-labelledby="frame-timing-parts-title">'
       +'<div class="actions"><h3 id="frame-timing-parts-title" tabindex="-1">Frame timing JSON parts</h3></div>'
       +'<p class="quiet">Join the parts in order without adding spaces or line breaks to recover the original JSON.</p>'
-      +'<div role="group" aria-label="Frame timing JSON part metadata">'
-      +'<p class="quiet" id="frame-timing-part-capture"></p><p class="quiet" id="frame-timing-part-bytes"></p>'
-      +'<p class="quiet" id="frame-timing-part-position" role="status"></p>'
-      +'<p class="quiet" role="status"><code id="frame-timing-part-digest"></code></p></div>'
+      +'<div id="frame-timing-part-details" role="group" aria-label="Frame timing JSON part details">'
+      +'<span class="announcer" id="frame-timing-part-position" role="status"></span></div>'
       +'<div id="frame-timing-part-editor"></div><div class="actions">'
       +actionButton("Previous report part","part-prev")+actionButton("Next report part","part-next")
       +actionButton("Read full JSON","whole")+'</div></section>';
-    panel.querySelector("#frame-timing-part-capture").textContent="Capture ID: "+result.captureId;
-    panel.querySelector("#frame-timing-part-bytes").textContent="UTF-8 bytes: "+disclosure.parts.bytes;
-    panel.querySelector("#frame-timing-part-digest").textContent=disclosure.parts.digest;
+    const metadata=jsonEditor("Frame timing JSON part metadata","");
+    metadata.id="frame-timing-part-metadata";
+    metadata.classList.add("frame-part-metadata");
+    metadata.rows=4;
+    panel.querySelector("#frame-timing-part-details").append(metadata);
     const editor=jsonEditor("Frame timing JSON part","");
-    editor.setAttribute("aria-describedby","frame-timing-part-position");
     panel.querySelector("#frame-timing-part-editor").append(editor);
     selectPart(disclosure.parts.index);
     panel.querySelector("#frame-timing-parts-title").focus();

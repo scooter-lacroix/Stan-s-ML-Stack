@@ -6,6 +6,7 @@ $tokens = $null
 $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Source,[ref]$tokens,[ref]$errors)
 if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+& (Join-Path $PSScriptRoot 'windows-native-uia-inventory.test.ps1')
 
 Add-Type -TypeDefinition @'
 using System;
@@ -23,7 +24,6 @@ namespace System.Windows.Automation {
         public static readonly ControlType Edit = new ControlType("ControlType.Edit");
         public static readonly ControlType Button = new ControlType("ControlType.Button");
         public static readonly ControlType Text = new ControlType("ControlType.Text");
-        public static readonly ControlType Group = new ControlType("ControlType.Group");
         public string ProgrammaticName { get; private set; }
         private ControlType(string name) { ProgrammaticName = name; }
     }
@@ -88,15 +88,6 @@ namespace System.Windows.Automation {
         public bool HasKeyboardFocus { get; set; }
         public bool IsOffscreen { get; set; }
         public TestDocument Document { get; set; }
-        public AutomationElement[] MetadataChildren { get; set; }
-        public AutomationElement[] FindAll(TreeScope scope, Condition requested) {
-            var property = requested as PropertyCondition;
-            if (ControlType != ControlType.Group || MetadataChildren == null || scope != TreeScope.Descendants ||
-                property == null || property.Property != ControlTypeProperty ||
-                !Object.ReferenceEquals(property.Value, ControlType.Text))
-                throw new InvalidOperationException("Unscoped part metadata lookup");
-            return MetadataChildren;
-        }
         public bool TryGetCurrentPattern(object pattern, out object value) {
             value = null;
             if (Document == null) return false;
@@ -350,7 +341,7 @@ if ((Read-ReadonlyAutomationText $editor).Length -ne 300000) { throw 'The exact 
 
 
 foreach ($pagedHelperName in @('Wait-WhileForeground','Reveal-OwnedNamedControl','Read-OwnedFramePartMetadata',
-    'Read-OwnedFramePartText','Assert-SameFramePartMetadata','Read-VerifiedFrameReportParts')) {
+    'Read-BoundedFrameField','Read-OwnedFramePartText','Assert-SameFramePartMetadata','Read-VerifiedFrameReportParts')) {
     $pagedHelper = @($ast.FindAll({
         param($item)
         $item -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $item.Name -ceq $pagedHelperName
@@ -379,15 +370,17 @@ while ($characters.MoveNext()) {
 $testParts.Add($partBuilder.ToString())
 $bytes = $encoding.GetBytes($expected)
 $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
-$partUi = @{index=0; captureId=$captureId; bytes=$bytes.Length; digest=$digest; tamperedPart=$null; inconsistentMetadata=$false}
+$partUi = @{index=0; captureId=$captureId; bytes=$bytes.Length; digest=$digest; tamperedPart=$null; inconsistentMetadata=$false; newline="`n"}
+$receipt=@{}
 $startParts = [System.Windows.Automation.AutomationElement]::new('Read report in parts',[System.Windows.Automation.ControlType]::Button)
 $nextPart = [System.Windows.Automation.AutomationElement]::new('Next report part',[System.Windows.Automation.ControlType]::Button)
-$metadataGroup = [System.Windows.Automation.AutomationElement]::new('Frame timing JSON part metadata',[System.Windows.Automation.ControlType]::Group)
+$metadataEditor = [System.Windows.Automation.AutomationElement]::new('Frame timing JSON part metadata',[System.Windows.Automation.ControlType]::Edit)
+$metadataEditor.Document = [System.Windows.Automation.TestDocument]::new()
 $pageEditor = [System.Windows.Automation.AutomationElement]::new('Frame timing JSON part',[System.Windows.Automation.ControlType]::Edit)
 $pageEditor.Document = [System.Windows.Automation.TestDocument]::new()
 $automation.Buttons[$startParts.Name] = $startParts
 $automation.Buttons[$nextPart.Name] = $nextPart
-$automation.Named[$metadataGroup.Name] = $metadataGroup
+$automation.Named[$metadataEditor.Name] = $metadataEditor
 $automation.Named[$pageEditor.Name] = $pageEditor
 $automation.Named['Frame timing JSON parts'] = [System.Windows.Automation.AutomationElement]::new('Frame timing JSON parts',[System.Windows.Automation.ControlType]::Text)
 
@@ -400,10 +393,12 @@ function Focus-AndPressEnter {
     elseif ($Label -ceq 'Next report part') { $partUi.index++ }
     else { throw 'Fixture received an unrelated action.' }
     $shownDigest = if ($partUi.inconsistentMetadata -and $partUi.index -gt 1) { '0' * 64 } else { $partUi.digest }
-    $metadataGroup.MetadataChildren = @(
+    $finalLine = if ($partUi.digestState) { $partUi.digestState } else { "SHA-256: $shownDigest" }
+    $metadataEditor.Document.Text = (@(
         "Capture ID: $($partUi.captureId)", "UTF-8 bytes: $($partUi.bytes)",
-        "Part $($partUi.index) of $($testParts.Count)", "SHA-256: $shownDigest"
-    ) | ForEach-Object { [System.Windows.Automation.AutomationElement]::new($_,[System.Windows.Automation.ControlType]::Text) }
+        "Part $($partUi.index) of $($testParts.Count)", $finalLine
+    ) -join $partUi.newline)
+    if ($partUi.extraLine) { $metadataEditor.Document.Text += $partUi.newline + $partUi.extraLine }
     $pageEditor.Document.Text = $testParts[$partUi.index-1]
     if ($partUi.index -eq $partUi.tamperedPart) { $pageEditor.Document.Text = $pageEditor.Document.Text.Replace('node-','code-') }
     $nextPart.IsEnabled = $partUi.index -lt $testParts.Count
@@ -417,6 +412,7 @@ if ($assembled.value -cne $expected -or $assembled.attestation.sha256 -cne $dige
 function Assert-PagedReceiptRejected {
     param([scriptblock]$Fault,[string]$ExpectedFailure)
     $partUi.captureId=$captureId; $partUi.bytes=$bytes.Length; $partUi.digest=$digest; $partUi.tamperedPart=$null; $partUi.inconsistentMetadata=$false
+    $partUi.digestState=$null; $partUi.extraLine=$null; $metadataEditor.Document.ValueReadOnly=$true
     & $Fault
     $failureMessage=$null
     try { $null = Read-VerifiedFrameReportParts @{captureId=$captureId;prefix=$expected.Substring(0,10000)} }
@@ -428,6 +424,20 @@ Assert-PagedReceiptRejected { $partUi.bytes++ } 'byte length'
 Assert-PagedReceiptRejected { $partUi.inconsistentMetadata=$true } 'changed identity'
 Assert-PagedReceiptRejected { $partUi.digest='0' * 64 } 'did not match the visible SHA-256'
 Assert-PagedReceiptRejected { $partUi.tamperedPart=$testParts.Count } 'SHA-256'
+Assert-PagedReceiptRejected { $partUi.extraLine='Capture ID: ' + $captureId } 'exact capture ID'
+Assert-PagedReceiptRejected { $metadataEditor.Document.ValueReadOnly=$false } 'not readonly'
+Assert-PagedReceiptRejected { $partUi.digestState='SHA-256 unavailable' } 'could not calculate'
+Assert-PagedReceiptRejected { $partUi.digestState='Computing SHA-256' + [char]0x2026 } 'complete report part metadata'
+if ($receipt.partMetadataState -cne 'digest-pending') { throw 'A pending digest was not distinguished from an unavailable metadata view.' }
+$partUi.digestState=$null
+$partUi.newline="`r`n"
+$metadataEditor.Document.SupportsValue=$false
+$testAlternate = Read-VerifiedFrameReportParts @{captureId=$captureId;prefix=$expected.Substring(0,10000)}
+if ($testAlternate.value -cne $expected -or $testAlternate.attestation.sha256 -cne $digest) {
+    throw 'A genuine completed CRLF TextPattern metadata transport changed the raw JSON or digest.'
+}
+$metadataEditor.Document.SupportsValue=$true
+$partUi.newline="`n"
 'Production verifies same-identity ordered readonly visible parts with strict UTF-8 bytes, raw JSON and SHA-256; corrupt parts stay rejected.'
 
 # Execute the production success tail after a stubbed ordinary acquisition.

@@ -354,74 +354,72 @@ if ($Route -eq 'Frames') {
             Start-Sleep -Milliseconds 32
         }
     }
+    function Read-BoundedFrameField {
+        param ([System.Windows.Automation.AutomationElement] $Field, [string] $ExactLabel,
+            [ValidateRange(1,4096)][int] $LengthLimit, [switch] $Reveal)
+        [RustyQaKeys]::AssertForeground($window)
+        if ($Field.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit -or
+            $Field.Current.Name -cne $ExactLabel) {
+            throw 'The requested frame field is not the exact owned readonly editor.'
+        }
+        if ($Reveal) { $null = Reveal-OwnedNamedControl $Field $ExactLabel }
+        $valuePattern = $null
+        if ($Field.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref] $valuePattern)) {
+            if (-not $valuePattern.Current.IsReadOnly) { throw 'The frame field was not readonly.' }
+            $value = $valuePattern.Current.Value
+            $repeated = $valuePattern.Current.Value
+            if (-not $valuePattern.Current.IsReadOnly) { throw 'The frame field was no longer readonly.' }
+        } else {
+            $textPattern = $null
+            if (-not $Field.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern,[ref] $textPattern)) {
+                throw 'The exact owned readonly frame field was inaccessible.'
+            }
+            $firstRange = Get-ReadonlyDocumentRange $textPattern $false
+            $secondRange = Get-ReadonlyDocumentRange $textPattern $false
+            $value = $firstRange.GetText($LengthLimit+1)
+            $repeated = $secondRange.GetText($LengthLimit+1)
+        }
+        [RustyQaKeys]::AssertForeground($window)
+        if ([string]::IsNullOrEmpty($value) -or $value.Length -gt $LengthLimit -or
+            -not [string]::Equals($value,$repeated,[StringComparison]::Ordinal)) {
+            throw 'The exact readonly frame field changed or exceeded its visible size bound.'
+        }
+        return $value
+    }
+
     function Read-OwnedFramePartMetadata {
         [RustyQaKeys]::AssertForeground($window)
-        $group = Find-AppControl 'Frame timing JSON part metadata'
-        if ($null -eq $group) { return $null }
-        if ($group.Current.ControlType -ne [System.Windows.Automation.ControlType]::Group) {
-            throw 'Frame part metadata did not expose its exact owned accessible group.'
+        $label = 'Frame timing JSON part metadata'
+        $field = Find-AppControl $label
+        if ($null -eq $field) { $receipt.partMetadataState='missing-readonly-editor'; return $null }
+        $receipt.partMetadataState='reading-readonly-editor'
+        $value = Read-BoundedFrameField $field $label 192
+        # Windows UIA may normalize textarea LF separators to CRLF. Do not
+        # normalize the JSON chunks, digest, whitespace or metadata fields.
+        $lines = $value -csplit '\r?\n'
+        $receipt.partMetadataState='invalid-field-format'
+        if ($lines.Count -ne 4 -or
+            $lines[0] -cnotmatch '^Capture ID: [0-9a-f]{24}$' -or
+            $lines[1] -cnotmatch '^UTF-8 bytes: [1-9][0-9]{0,6}$' -or
+            $lines[2] -cnotmatch '^Part ([1-9][0-9]{0,2}) of ([1-9][0-9]{0,2})$') {
+            throw 'The readonly part metadata did not expose the exact capture ID, UTF-8 byte length and part position.'
         }
-        $condition = [System.Windows.Automation.PropertyCondition]::new(
-            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Text)
-        $metadataText = $group.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
-        if ($metadataText.Count -gt 16) { throw 'The exact owned frame part metadata group exceeded its expected control bound.' }
-        $metadata = @{}
-        foreach ($item in $metadataText) {
-            $line = $item.Current.Name
-            $field = $null
-            $parsedValue = $null
-            if ($line -cmatch '^Capture ID: ([0-9a-f]{24})$') {
-                $field='captureId'; $parsedValue=$Matches[1]
-            } elseif ($line -cmatch '^UTF-8 bytes: ([1-9][0-9]{0,6})$') {
-                $field='bytes'; $parsedValue=[int]$Matches[1]
-            } elseif ($line -cmatch '^Part ([1-9][0-9]{0,2}) of ([1-9][0-9]{0,2})$') {
-                if ($metadata.ContainsKey('index') -or $metadata.ContainsKey('count')) { throw 'Frame part index metadata was not unique.' }
-                $metadata.index=[int]$Matches[1]; $metadata.count=[int]$Matches[2]
-            } elseif ($line -cmatch '^SHA-256: ([0-9a-f]{64})$') {
-                $field='sha256'; $parsedValue=$Matches[1]
-            } elseif ($line -ceq 'SHA-256 unavailable') {
-                throw 'The owned frame report could not calculate its visible SHA-256.'
-            }
-            if ($field) {
-                if ($metadata.ContainsKey($field)) { throw 'Frame part metadata contained duplicate known fields.' }
-                $metadata[$field]=$parsedValue
-            }
+        $index = [int]$Matches[1]
+        $count = [int]$Matches[2]
+        if ($lines[3] -ceq ('Computing SHA-256' + [char]0x2026)) { $receipt.partMetadataState='digest-pending'; return $null }
+        if ($lines[3] -ceq 'SHA-256 unavailable') {
+            $receipt.partMetadataState='digest-unavailable'
+            throw 'The owned frame report could not calculate its visible SHA-256.'
         }
-        [RustyQaKeys]::AssertForeground($window)
-        if ($metadata.Count -eq 5) { return $metadata }
-        return $null
+        if ($lines[3] -cnotmatch '^SHA-256: [0-9a-f]{64}$') { throw 'The readonly part metadata did not expose an exact SHA-256.' }
+        $receipt.partMetadataState='verified-format'
+        return @{captureId=$lines[0].Substring(12); bytes=[int]$lines[1].Substring(13);
+            index=$index; count=$count; sha256=$lines[3].Substring(9)}
     }
 
     function Read-OwnedFramePartText {
         param ([System.Windows.Automation.AutomationElement] $PartEditor)
-        [RustyQaKeys]::AssertForeground($window)
-        if ($PartEditor.Current.ControlType -ne [System.Windows.Automation.ControlType]::Edit -or
-            $PartEditor.Current.Name -cne 'Frame timing JSON part') {
-            throw 'The requested report part is not the exact owned readonly editor.'
-        }
-        $null = Reveal-OwnedNamedControl $PartEditor 'Frame timing JSON part'
-        $partValue = $null
-        if ($PartEditor.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref] $partValue)) {
-            if (-not $partValue.Current.IsReadOnly) { throw 'The frame report part was not readonly.' }
-            $value = $partValue.Current.Value
-            $repeated = $partValue.Current.Value
-            if (-not $partValue.Current.IsReadOnly) { throw 'The frame report part was no longer readonly.' }
-        } else {
-            $partText = $null
-            if (-not $PartEditor.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern,[ref] $partText)) {
-                throw 'The owned readonly frame report part was inaccessible.'
-            }
-            $firstPartRange = Get-ReadonlyDocumentRange $partText $false
-            $secondPartRange = Get-ReadonlyDocumentRange $partText $false
-            $value = $firstPartRange.GetText(4097)
-            $repeated = $secondPartRange.GetText(4097)
-        }
-        [RustyQaKeys]::AssertForeground($window)
-        if ([string]::IsNullOrEmpty($value) -or $value.Length -gt 4096 -or
-            -not [string]::Equals($value,$repeated,[StringComparison]::Ordinal)) {
-            throw 'The exact readonly frame report part changed or exceeded its visible size bound.'
-        }
-        return $value
+        Read-BoundedFrameField $PartEditor 'Frame timing JSON part' 4096 -Reveal
     }
 
     function Assert-SameFramePartMetadata {
@@ -546,7 +544,7 @@ if ($Route -eq 'Frames') {
                 attestation=$parts.attestation}
         } catch {
             return @{status='failed';measuredTransport=$measuredTransport;exercisedSeparately=$true
-                reason=[string]$_.Exception.Message}
+                reason=[string]$_.Exception.Message; metadataState=$CompletedReceipt.partMetadataState}
         }
     }
 
@@ -764,9 +762,26 @@ if ($Route -eq 'NativeDefault') {
     exit 0
 }
 
+function Read-ExpectedNativeRecipes {
+    param ([string] $Json)
+    # Windows PowerShell 5.1 writes a JSON array as one pipeline object.
+    # A typed assignment accepts that and the enumerating newer PowerShell.
+    [object[]] $recipes = ConvertFrom-Json -InputObject $Json
+    $required = @('rocm','mpi4py','amd-nr-launcher')
+    if ($recipes.Count -ne $required.Count) { throw 'Expected the three source-backed native Windows representative recipes.' }
+    for ($index = 0; $index -lt $required.Count; $index++) {
+        $recipe = $recipes[$index]
+        if ($recipe.id -cne $required[$index] -or [string]::IsNullOrWhiteSpace($recipe.name) -or
+            [string]::IsNullOrWhiteSpace($recipe.category) -or [string]::IsNullOrWhiteSpace($recipe.installLabel) -or
+            $recipe.source -cnotmatch '^https://[^\s]+$') {
+            throw "Invalid source-backed native Windows representative recipe at position $($index+1)."
+        }
+    }
+    return ,$recipes
+}
+
 if ($Route -eq 'NativeReadOnly') {
-    $expected = @(Get-Content -LiteralPath (Join-Path $PSScriptRoot 'windows-native-expected.json') -Raw | ConvertFrom-Json)
-    if ($expected.Count -ne 3) { throw 'Expected the three source-backed native Windows representative recipes.' }
+    $expected = Read-ExpectedNativeRecipes (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'windows-native-expected.json') -Raw -Encoding UTF8)
     $overview = Wait-AppState { Find-AppControl 'Overview' } 'Overview rail link'
     Focus-AndPressEnter $overview 'Overview'
     $null = Wait-AppState { Find-AppControl 'Your ML workstation.' } 'native Overview'

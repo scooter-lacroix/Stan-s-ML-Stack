@@ -24,7 +24,11 @@ export async function verifyReportParts(page,raw,audit) {
   const button=name=>page.getByRole("button",{name,exact:true});
   const whole=page.getByRole("textbox",{name:"Frame timing JSON",exact:true});
   const part=page.getByRole("textbox",{name:"Frame timing JSON part",exact:true});
-  const metadata=page.getByRole("group",{name:"Frame timing JSON part metadata",exact:true});
+  const details=page.getByRole("group",{name:"Frame timing JSON part details",exact:true});
+  const metadata=details.getByRole("textbox",{name:"Frame timing JSON part metadata",exact:true});
+  const waitForMetadata=lastLine=>page.waitForFunction(line=>
+    document.querySelector("#frame-timing-part-metadata")?.value.endsWith("\n"+line),lastLine);
+  const position=async ()=>(await metadata.inputValue()).split("\n")[2];
   const heading=page.getByRole("heading",{name:"Frame timing JSON parts",exact:true});
   const read=button("Read report in parts");
   const prev=button("Previous report part");
@@ -40,9 +44,14 @@ export async function verifyReportParts(page,raw,audit) {
     await page.keyboard.press("Enter");
     await heading.waitFor();
     assert.equal(await focused(heading),true);
-    await metadata.getByText("Capture ID: "+captured.captureId,{exact:true}).waitFor();
-    await metadata.getByText("UTF-8 bytes: "+Buffer.byteLength(raw),{exact:true}).waitFor();
-    await metadata.getByText(digest,{exact:true}).waitFor();
+    await waitForMetadata(digest);
+    const lines=(await metadata.inputValue()).split("\n");
+    assert.equal(lines.length,4);
+    assert.equal(lines[0],"Capture ID: "+captured.captureId);
+    assert.equal(lines[1],"UTF-8 bytes: "+Buffer.byteLength(raw));
+    assert.equal(await metadata.evaluate(node=>node.readOnly && !node.spellcheck),true);
+    assert.equal(await metadata.evaluate(node=>node.scrollHeight<=node.clientHeight+1),true,
+      "Show the complete checksum without scrolling its editor at 300 CSS px.");
     assert.equal(await whole.count(),0,"Only one report editor should be mounted.");
     const editor=await part.elementHandle();
     assert.equal(await editor.evaluate(node=>node.readOnly && !node.spellcheck),true);
@@ -51,16 +60,15 @@ export async function verifyReportParts(page,raw,audit) {
     }));
     assert.ok(size.content<=size.viewport,"Part metadata and controls must reflow: "+JSON.stringify(size));
     if (audit) await audit(page);
-    const status=metadata.getByText(/^Part \d+ of \d+$/);
-    assert.equal(await status.getAttribute("role"),"status");
-    const initial=await status.textContent();
+    assert.equal(await details.getByRole("status").count(),1);
+    const initial=await position();
     const count=Number(/^Part 1 of (\d+)$/.exec(initial)?.[1]);
     assert.ok(count>=2);
     assert.equal(await prev.isDisabled(),true);
     assert.equal(await next.isEnabled(),true);
     const chunks=[];
     for (let i=1;i<=count;i++) {
-      assert.equal(await status.textContent(),"Part "+i+" of "+count);
+      assert.equal(await position(),"Part "+i+" of "+count);
       const chunk=await part.inputValue();
       assert.ok(Buffer.byteLength(chunk)>0 && Buffer.byteLength(chunk)<=4096);
       chunks.push(chunk);
@@ -78,7 +86,7 @@ export async function verifyReportParts(page,raw,audit) {
     assert.equal(await part.inputValue(),chunks.at(-1));
     await prev.focus();
     await page.keyboard.press("Enter");
-    assert.equal(await status.textContent(),"Part "+(count-1)+" of "+count);
+    assert.equal(await position(),"Part "+(count-1)+" of "+count);
     assert.equal(await editor.evaluate(node=>node.isConnected),true,"Keep the one editor across parts.");
     await button("Read full JSON").focus();
     await page.keyboard.press("Enter");
@@ -86,14 +94,14 @@ export async function verifyReportParts(page,raw,audit) {
     assert.equal(await focused(whole),true);
     assert.equal(await part.count(),0);
     await read.click();
-    await metadata.getByText(digest,{exact:true}).waitFor();
+    await waitForMetadata(digest);
     assert.equal(await page.evaluate(()=>window.reportDigest.calls),1,"Do not recompute a report within the same disclosure.");
 
     await button("Hide frame timing JSON").click();
     await page.evaluate(()=>{window.reportDigest.mode="held";});
     await button("Show frame timing JSON").click();
     await read.click();
-    await metadata.getByText("Computing SHA-256…",{exact:true}).waitFor();
+    await waitForMetadata("Computing SHA-256…");
     const routes=page.getByRole("navigation");
     await routes.getByRole("link",{name:"Overview",exact:true}).click();
     await page.getByRole("heading",{name:"Your ML workstation.",exact:true}).waitFor();
@@ -103,12 +111,12 @@ export async function verifyReportParts(page,raw,audit) {
     await page.evaluate(()=>{window.reportDigest.mode="failed";});
     await button("Show frame timing JSON").click();
     await read.click();
-    await metadata.getByText("SHA-256 unavailable",{exact:true}).waitFor();
+    await waitForMetadata("SHA-256 unavailable");
     // Release the prior checksum only after the new editor is visible. It
     // must not overwrite the new receipt's known failure or steal focus.
     await page.evaluate(()=>window.reportDigest.finish());
     await page.waitForFunction(()=>window.reportDigest.settled===3);
-    assert.equal(await metadata.getByText("SHA-256 unavailable",{exact:true}).count(),1);
+    assert.ok((await metadata.inputValue()).endsWith("\nSHA-256 unavailable"));
     assert.equal(await focused(heading),true);
     assert.equal(await part.inputValue(),chunks[0]);
     await button("Read full JSON").click();

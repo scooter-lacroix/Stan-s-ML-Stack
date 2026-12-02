@@ -20,7 +20,7 @@ function Import-QualificationDefinitions([string] $File,[string[]] $Names) {
 $functions=Import-QualificationDefinitions 'windows-amdnr-qualification.ps1' @(
     'Get-QualificationFailureCode','Get-QualificationExpectedMixText')
 . ([scriptblock]::Create($functions -join [Environment]::NewLine))
-$functions=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Wait-QualificationState')
+$functions=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Wait-QualificationState','Resolve-QualificationFilenameRole','Get-QualificationFilenameLeaf')
 . ([scriptblock]::Create($functions -join [Environment]::NewLine))
 
 function Assert-QualificationCase([object] $Seen,[object] $Wanted) {
@@ -55,8 +55,29 @@ try {
     throw 'Expected the unobserved foreground to fail closed.'
 } catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'installed-foreground-unavailable' }
 
+# 1001 can occur on unrelated controls or on the right native edit under
+# the right combo. Only the owned relationship is significant.
+$address=@{id='1001';Writable=$true;FilenameCombo=$false;FilenameLabel=$false;ClassicEdit=$false}
+$search=@{id='1001';Writable=$true;FilenameCombo=$false;FilenameLabel=$false;ClassicEdit=$false}
+$filename=@{id='1001';Writable=$true;FilenameCombo=$true;FilenameLabel=$false;ClassicEdit=$false}
+$labelled=@{id='different';Writable=$true;FilenameCombo=$false;FilenameLabel=$true;ClassicEdit=$false}
+$classic=@{id='1152';Writable=$true;FilenameCombo=$false;FilenameLabel=$false;ClassicEdit=$true}
+$readonly=@{id='1152';Writable=$false;FilenameCombo=$false;FilenameLabel=$false;ClassicEdit=$true}
+Assert-QualificationCase (@(@($address,$search,$filename) | Where-Object id -CEQ '1001').Count) 3
+Assert-QualificationCase (Resolve-QualificationFilenameRole @($address,$search)).status 'not-proved'
+Assert-QualificationCase (Resolve-QualificationFilenameRole @($address,$search,$filename)).status 'filename-combo-edit'
+Assert-QualificationCase (Resolve-QualificationFilenameRole @($address,$labelled,$readonly)).status 'labeled-filename-edit'
+Assert-QualificationCase (Resolve-QualificationFilenameRole @($search,$classic)).status 'classic-filename-edit'
+Assert-QualificationCase (Resolve-QualificationFilenameRole @($classic,$labelled)).status 'ambiguous'
+Assert-QualificationCase (Resolve-QualificationFilenameRole @($search,$readonly)).status 'not-proved'
+Assert-QualificationCase (Get-QualificationFilenameLeaf 'Choose the reference PFM before denoising') 'baseline.pfm'
+Assert-QualificationCase (Get-QualificationFilenameLeaf 'Choose the already-denoised PFM') 'denoised.pfm'
+Assert-QualificationCase (Get-QualificationFilenameLeaf 'Save as a new RGB PFM (no overwrite)') 'exclusive-output.pfm'
+try { Get-QualificationFilenameLeaf 'Some unrelated dialog'; throw 'Unexpected filename scope success.' }
+catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'native-filename-fixture-outside-scope' }
+
 $helper=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'windows-amdnr-qualification-uia.ps1'))
 $native=[Regex]::Match($helper,"(?ms)^Add-Type -TypeDefinition @'\r?\n(?<code>.*?)\r?\n'@$")
 if (-not $native.Success) { throw 'Expected the actual scoped Win32 input helper.' }
 Add-Type -TypeDefinition $native.Groups['code'].Value -CompilerOptions '/langversion:5'
-Write-Output 'Internal AMDNR QA privacy, exact WARP receipt, scoped wait and C# 5 helper passed.'
+Write-Output 'Internal AMDNR QA privacy, exact WARP receipt, owned filename role/scope, scoped wait and C# 5 helper passed.'
