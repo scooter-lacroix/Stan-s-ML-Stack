@@ -646,6 +646,35 @@ jobs:
           path: ${{ runner.temp }}/windows-amdnr-stage-evidence.json
           if-no-files-found: error
           retention-days: 14
+      - name: Verify the independent temporal CLI on the same qualified Windows executable
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $temporal = Get-Content -LiteralPath target/amd-nr-internal/temporal-qa.json -Raw | ConvertFrom-Json
+          $spatial = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'windows-amdnr-stage-evidence.json') -Raw | ConvertFrom-Json
+          $cpu = @($temporal.tests | Where-Object { $_.backend -ceq 'cpu' })
+          $warp = @($temporal.tests | Where-Object { $_.backend -ceq 'warp' })
+          if ($temporal.schemaVersion -ne 1 -or $temporal.operation -cne 'temporal-only' -or
+              $temporal.status -cne 'verified' -or $temporal.architecture -cne 'x64' -or
+              $temporal.releasePublication -ne $false -or $temporal.sha256 -cne $spatial.stageSha256 -or
+              $temporal.tests.Count -ne 2 -or $cpu.Count -ne 1 -or $warp.Count -ne 1 -or
+              $cpu[0].temporalSamples -ne 12 -or $warp[0].temporalSamples -ne 12 -or
+              $cpu[0].wholeBandPixels -ne 132225 -or $warp[0].wholeBandPixels -ne 132225 -or
+              $cpu[0].vendorId -ne 0 -or $warp[0].vendorId -ne 5140 -or
+              $cpu[0].independentSequence -ne $true -or $warp[0].independentSequence -ne $true) {
+            throw 'Missing independent multi-frame temporal and native WARP qualification on the exact stage.'
+          }
+          [ordered]@{ schema = 1; stageSha256 = $temporal.sha256; cpuTemporalSamples = 12; warpTemporalSamples = 12;
+              cpuBandPixels = 132225; warpBandPixels = 132225; warpVendor = 5140;
+              independentSequence = $true; hardwareTested = $false; inference = $false } |
+              ConvertTo-Json | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'windows-amdnr-temporal-evidence.json') -Encoding utf8
+      # Retain the evidence only, never the executable or PFM fixtures.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusty-stack-amdnr-temporal-reference-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-amdnr-temporal-evidence.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Create a separate owner-qualified NSIS without sharing the payload
         working-directory: desktop
         shell: pwsh

@@ -34,6 +34,17 @@
       "shaderSha256": "c54ebc5b64f032ff81cfe9925fa547e95b5f54ca8522bddb25b84b979a034f32",
       "license": "GPL-3.0-or-later",
       "copyright": "Copyright (c) 2026 3zwr1 (AMDNR)"
+    },
+    {
+      "id": "noninterleaved-residual-temporal-static-relax-zero",
+      "source": "main/AMDNR-source/optiscaler/dlssnr/amd/TemporalStability.h",
+      "blob": "3379ce2633632a527300872e4648ca6c2eb6b95e",
+      "sourceSha256": "52d3053bc92c442cfdeba298e3a3a4cabc9917163fb2d0788627f7537b7dc706",
+      "sourceSection": "GPL TemporalStabilityShader only: shared bounds/depth-motion prologue and residualTemporal>0.5, interleaved==0, staticRelax=0",
+      "shaderSha256": "6c93e9d82c5c2b0054f4b0f7c8bbb103de4d4bd3983632139e68c5278d3d5151",
+      "license": "GPL-3.0-or-later",
+      "copyright": "Copyright (c) 2026 3zwr1 (AMDNR)",
+      "acknowledgement": "hhkbble, cube scaling for the common residual floor fit, as credited in the source shader"
     }
   ],
   "notices": {
@@ -52,6 +63,8 @@
     "launcher and game integration",
     "frame generation",
     "ray regeneration",
-    "screen or game capture"
+    "screen or game capture",
+    "temporal interleave, held-frame and edit-accumulation presets",
+    "staticRelax still-surface adaptation"
   ]
 }

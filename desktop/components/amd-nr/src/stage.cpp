@@ -3,6 +3,7 @@
 // Modified, independent offline processing port; see provenance.json and AMDNR_NOTICE.txt.
 #include "stage.hpp"
 #include "residual.hpp"
+#include "temporal.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -90,7 +91,21 @@ public:
                  ResolveWork work,ResolveControls controls) override {
         resolve_cpu(full,low_base,low_edited,output,work,controls);
     }
+    void set_temporal_history(Extent frame,std::vector<Pixel> previous) override {
+        validate_history(frame,previous);
+        history_extent_=previous.empty()?Extent{}:frame;
+        history_=std::move(previous);
+    }
+    void temporal(std::span<const Pixel> edited,std::span<const Pixel> base,
+                  std::span<const Pixel> geometry,std::span<Pixel> combined,
+                  TemporalBand work,TemporalControls controls) override {
+        validate_temporal(edited,base,geometry,combined,work,controls,history_extent_);
+        temporal_cpu(edited,base,geometry,history_,combined,work,controls);
+    }
     std::uint32_t vendor_id() const noexcept override { return 0; }
+private:
+    std::vector<Pixel> history_;
+    Extent history_extent_{};
 };
 
 void near(float actual, float expected) {

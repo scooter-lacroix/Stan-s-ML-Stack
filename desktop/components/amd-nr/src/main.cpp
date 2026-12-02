@@ -2,6 +2,7 @@
 #include "pfm.hpp"
 #include "residual.hpp"
 #include "stage.hpp"
+#include "temporal-file.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -38,11 +39,11 @@ Backend parse_backend(const Options& options) {
     throw std::invalid_argument("Backend must be cpu, warp, or hardware.");
 }
 
-float control(const Options& options, std::string_view name, float upper=1.0f) {
+float control(const Options& options, std::string_view name, float upper=1.0f, float lower=0.0f) {
     const auto value=ascii(require(options,name));
     float parsed=0;
     const auto [end,error]=std::from_chars(value.data(),value.data()+value.size(),parsed);
-    if (error!=std::errc{} || end!=value.data()+value.size() || !std::isfinite(parsed) || parsed<0 || parsed>upper) {
+    if (error!=std::errc{} || end!=value.data()+value.size() || !std::isfinite(parsed) || parsed<lower || parsed>upper) {
         throw std::invalid_argument("Processing controls must be finite and within the documented bounds.");
     }
     return parsed;
@@ -155,6 +156,27 @@ void process_residual(const Options& options, Backend backend, ResolveControls c
              <<",\"height\":"<<extent.height<<",\"pixels\":"<<extent.pixels()<<"}\n";
 }
 
+bool choice(const Options& options,std::string_view name,std::string_view yes,std::string_view no) {
+    const auto value=ascii(require(options,name));
+    if (value==yes) return true;
+    if (value==no) return false;
+    throw std::invalid_argument("Invalid choice for "+std::string(name)+".");
+}
+
+void process_temporal(const Options& options) {
+    const auto backend=parse_backend(options);
+    const TemporalControls p{control(options,"--alpha"),control(options,"--cap"),
+        control(options,"--jitter-x",4.0f,-4.0f),control(options,"--jitter-y",4.0f,-4.0f),
+        choice(options,"--depth","reversed","normal"),choice(options,"--reset","yes","no")};
+    const TemporalPaths paths{require(options,"--base"),require(options,"--edited"),require(options,"--geometry"),
+        require(options,"--history"),require(options,"--previous-geometry"),require(options,"--output-dir")};
+    const auto e=temporal_files(paths,backend,p);
+    std::cout<<"{\"schemaVersion\":1,\"status\":\"completed\",\"operation\":\"temporal\",\"backend\":\""
+             <<backend_name(backend)<<"\",\"dispatched\":true,\"historyEligible\":"
+             <<(needs_history(p)?"true":"false")<<",\"width\":"<<e.width
+             <<",\"height\":"<<e.height<<",\"pixels\":"<<e.pixels()<<"}\n";
+}
+
 template<class Char>
 int entry(int argc, Char** argv) {
     try {
@@ -166,16 +188,21 @@ int entry(int argc, Char** argv) {
                 "  transfer --backend BACKEND --input INPUT.pfm --output NEW.pfm --curve "
                 "srgb-decode|srgb-encode|gamma22-decode|gamma22-encode\n"
                 "  residual --backend BACKEND --base FULL.pfm --low-base BASE.pfm --low-edited EDITED.pfm --output NEW.pfm "
-                "--strength [0,1] --limit [0,1] --fade [0,0.5]\n";
+                "--strength [0,1] --limit [0,1] --fade [0,0.5]\n"
+                "  temporal-self-test --backend cpu|warp|hardware\n"
+                "  temporal --backend BACKEND --base BASE.pfm --edited EDITED.pfm --geometry GUIDE.pfm "
+                "--history HISTORY.pfm --previous-geometry PRIOR_GUIDE.pfm --output-dir NEW_DIR "
+                "--alpha [0,1] --cap [0,1] --jitter-x [-4,4] --jitter-y [-4,4] --depth normal|reversed --reset yes|no\n";
         } else if ((command=="version" || command=="--version") && argc==2) {
             std::cout<<"{\"schemaVersion\":1,\"component\":\"rusty-amd-nr-stage\",\"version\":\"0.1.0\","
                 "\"scope\":\"offline-ported-image-stages-not-inference\",\"upstreamRevision\":\""<<revision<<"\"}\n";
-        } else if (command=="probe" || command=="self-test") {
+        } else if (command=="probe" || command=="self-test" || command=="temporal-self-test") {
             const auto opts=read_options(argc,argv,4);
             const auto backend=parse_backend(opts);
             const auto stage=make_stage(backend);
             std::size_t cases=0;
             if (command=="self-test") cases=self_test(*stage);
+            if (command=="temporal-self-test") cases=self_test_temporal(*stage);
             std::cout<<"{\"schemaVersion\":1,\"operation\":\""<<command<<"\",\"backend\":\""<<backend_name(backend)
                 <<"\",\"available\":true,\"vendorId\":"<<stage->vendor_id()<<",\"verifiedSamples\":"<<cases<<"}\n";
         } else if (command=="mix") {
@@ -190,6 +217,8 @@ int entry(int argc, Char** argv) {
             const auto opts=read_options(argc,argv,18);
             const ResolveControls controls{control(opts,"--strength"),control(opts,"--limit"),control(opts,"--fade",0.5f)};
             process_residual(opts,parse_backend(opts),controls);
+        } else if (command=="temporal") {
+            process_temporal(read_options(argc,argv,28));
         } else {
             throw std::invalid_argument("Unknown command. See --help.");
         }

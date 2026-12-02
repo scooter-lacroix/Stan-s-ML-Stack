@@ -18,9 +18,15 @@ if (Test-Path -LiteralPath $root) {
 $null = New-Item -ItemType Directory -Path $root
 $payload = Join-Path $root 'payload'
 $evidence = Join-Path $root 'component-qa.json'
+$temporalEvidence = Join-Path $root 'temporal-qa.json'
 $stage = Join-Path $PSScriptRoot 'qa/amd-nr-stage-ci.ps1'
-& $stage -BuildDirectory (Join-Path $root 'build') -PayloadDirectory $payload -EvidencePath $evidence |
-    ForEach-Object { Write-Host $_ }
+$stageArguments = @{
+    BuildDirectory = Join-Path $root 'build'
+    PayloadDirectory = $payload
+    EvidencePath = $evidence
+    TemporalEvidencePath = $temporalEvidence
+}
+& $stage @stageArguments | ForEach-Object { Write-Host $_ }
 $observed = Get-Content -LiteralPath $evidence -Raw | ConvertFrom-Json
 if ($observed.schemaVersion -ne 1 -or $observed.status -cne 'verified' -or
     $observed.architecture -cne 'x64' -or $observed.releasePublication -ne $false) {
@@ -29,6 +35,14 @@ if ($observed.schemaVersion -ne 1 -or $observed.status -cne 'verified' -or
 $exe = Join-Path $payload 'rusty-amd-nr-stage.exe'
 $sha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($observed.sha256 -cne $sha) { throw 'The stage changed after native QA.' }
+$temporal = Get-Content -LiteralPath $temporalEvidence -Raw | ConvertFrom-Json
+if ($temporal.schemaVersion -ne 1 -or $temporal.operation -cne 'temporal-only' -or
+    $temporal.status -cne 'verified' -or $temporal.architecture -cne 'x64' -or
+    $temporal.releasePublication -ne $false -or $temporal.sha256 -cne $sha -or
+    $temporal.tests.Count -ne 2 -or $temporal.tests[0].backend -cne 'cpu' -or
+    $temporal.tests[1].backend -cne 'warp') {
+    throw 'The private payload must also pass the separate temporal sequence qualification.'
+}
 $proof = & $exe self-test --backend warp
 if ($LASTEXITCODE -ne 0) { throw 'The staged executable did not pass native WARP verification.' }
 $receipt = $proof | ConvertFrom-Json
@@ -42,7 +56,8 @@ if ($receipt.schemaVersion -ne 1 -or $receipt.operation -cne 'self-test' -or
 $componentFiles = @(
     'AMDNR_NOTICE.txt', 'CMakeLists.txt', 'COPYING', 'README.md', 'provenance.json',
     'src/direct3d.cpp', 'src/main.cpp', 'src/pfm.cpp', 'src/pfm.hpp',
-    'src/residual.cpp', 'src/residual.hpp', 'src/residual-hlsl.hpp', 'src/stage.cpp', 'src/stage.hpp'
+    'src/residual.cpp', 'src/residual.hpp', 'src/residual-hlsl.hpp', 'src/stage.cpp', 'src/stage.hpp',
+    'src/temporal-file.cpp', 'src/temporal-file.hpp', 'src/temporal-hlsl.hpp', 'src/temporal.cpp', 'src/temporal.hpp'
 )
 $component = Join-Path $desktop 'components/amd-nr'
 $actual = @(Get-ChildItem -LiteralPath $component -File -Recurse -Force | ForEach-Object {
@@ -52,7 +67,8 @@ if (Compare-Object -ReferenceObject $componentFiles -DifferenceObject $actual -C
     throw 'Corresponding source inventory changed. Review the staged sources instead of distributing an incomplete tree.'
 }
 $sourceFiles = @($componentFiles | ForEach-Object { "components/amd-nr/$_" }) + @(
-    'packaging/amd-nr-windows.ps1', 'packaging/qa/amd-nr-stage-ci.ps1', 'packaging/qa/amd-nr-stage.test.py'
+    'packaging/amd-nr-windows.ps1', 'packaging/qa/amd-nr-stage-ci.ps1', 'packaging/qa/amd-nr-stage.test.py',
+    'packaging/qa/amd-nr-temporal.test.py'
 )
 $lockPaths = @('AMDNR_NOTICE.txt', 'COPYING', 'README.md', 'provenance.json', 'rusty-amd-nr-stage.exe')
 foreach ($relative in $sourceFiles) {
@@ -75,6 +91,7 @@ $lock = Join-Path $root 'payload.lock'
     resourceDir = $payload
     lockFile = $lock
     verification = $evidence
+    temporalVerification = $temporalEvidence
     releasePublication = $false
     kind = 'owner-held internal only'
 } | ConvertTo-Json -Compress

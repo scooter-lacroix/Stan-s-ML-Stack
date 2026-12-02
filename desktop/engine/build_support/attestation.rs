@@ -33,9 +33,15 @@ const SOURCE: &[&str] = &[
     "components/amd-nr/src/residual-hlsl.hpp",
     "components/amd-nr/src/stage.cpp",
     "components/amd-nr/src/stage.hpp",
+    "components/amd-nr/src/temporal-file.cpp",
+    "components/amd-nr/src/temporal-file.hpp",
+    "components/amd-nr/src/temporal-hlsl.hpp",
+    "components/amd-nr/src/temporal.cpp",
+    "components/amd-nr/src/temporal.hpp",
     "packaging/amd-nr-windows.ps1",
     "packaging/qa/amd-nr-stage-ci.ps1",
     "packaging/qa/amd-nr-stage.test.py",
+    "packaging/qa/amd-nr-temporal.test.py",
 ];
 
 pub fn generate() -> io::Result<()> {
@@ -210,7 +216,7 @@ fn renderer_credits(bytes: &[u8]) -> io::Result<String> {
         .split_once(SECTION_6)
         .ok_or_else(|| invalid("private AMDNR notice lacks the exact end of section 5"))?;
     Ok(format!(
-        "{CREDIT}\n\nOriginal upstream credits, reproduced from the pinned AMDNR notice. This is a modified standalone port, not the original AMDNR release.\n\n{SECTION_5}{body}\n\nNo proprietary code or model weights are included, and no proprietary or trademark rights are granted by this port. The accompanying open-source license and notice still apply."
+        "{CREDIT}\n\nOriginal upstream credits, reproduced from the pinned AMDNR notice. This is a modified standalone port, not the original AMDNR release.\n\n{SECTION_5}{body}\n\nTemporal residual common-scalar fit: hhkbble (as credited in the original shader).\n\nNo proprietary code or model weights are included, and no proprietary or trademark rights are granted by this port. The accompanying open-source license and notice still apply."
     ))
 }
 
@@ -346,6 +352,7 @@ mod tests {
         assert_eq!(credits.matches(original).count(), 1);
         assert!(!credits.contains("6. Source code"));
         assert!(credits.contains("modified standalone port"));
+        assert!(credits.contains("hhkbble"));
         assert!(credits.contains("No proprietary code or model weights"));
         assert_eq!(
             renderer_credits(canonical.replace('\n', "\r\n").as_bytes()).unwrap(),

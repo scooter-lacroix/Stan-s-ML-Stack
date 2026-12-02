@@ -6,6 +6,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace rnr {
 
@@ -19,6 +20,8 @@ struct Extent {
 };
 struct ResolveWork;
 struct ResolveControls;
+struct TemporalBand;
+struct TemporalControls;
 
 enum class Backend { cpu, warp, hardware };
 enum class Operation : std::uint32_t { mix, srgb_decode, srgb_encode, gamma_decode, gamma_encode };
@@ -42,6 +45,10 @@ public:
     virtual void resolve(std::span<const Pixel> full, std::span<const Pixel> low_base,
                          std::span<const Pixel> low_edited, std::span<Pixel> output,
                          ResolveWork work, ResolveControls controls) = 0;
+    virtual void set_temporal_history(Extent frame,std::vector<Pixel> previous) = 0;
+    virtual void temporal(std::span<const Pixel> edited,std::span<const Pixel> base,
+                          std::span<const Pixel> geometry,std::span<Pixel> combined,
+                          TemporalBand work,TemporalControls controls) = 0;
     virtual std::uint32_t vendor_id() const noexcept = 0;
 };
 

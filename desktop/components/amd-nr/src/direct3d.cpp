@@ -4,6 +4,8 @@
 #include "stage.hpp"
 #include "residual.hpp"
 #include "residual-hlsl.hpp"
+#include "temporal.hpp"
+#include "temporal-hlsl.hpp"
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
@@ -108,6 +110,12 @@ struct GpuResolve {
     float strength,cap,fade,unused;
 };
 static_assert(sizeof(GpuResolve) == 48);
+struct GpuTemporal {
+    UINT width,height,first,geometry_first;
+    UINT count,inverted_depth,reset,padding;
+    float alpha,cap,jitter_x,jitter_y;
+};
+static_assert(sizeof(GpuTemporal) == 48);
 
 class Direct3dStage final : public Stage {
 public:
@@ -174,6 +182,49 @@ public:
         execute(residual_shader_.Get(),residual_parameters_.Get(),base_view_.Get(),edited_view_.Get(),output);
     }
 
+    void set_temporal_history(Extent frame,std::vector<Pixel> previous) override {
+        validate_history(frame,previous);
+        previous_view_.Reset();
+        history_extent_={};
+        if (previous.empty()) return;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width=frame.width;
+        desc.Height=frame.height;
+        desc.MipLevels=1;
+        desc.ArraySize=1;
+        desc.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+        desc.SampleDesc.Count=1;
+        desc.Usage=D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA initial{previous.data(),static_cast<UINT>(frame.width*sizeof(Pixel)),0};
+        ComPtr<ID3D11Texture2D> uploaded;
+        require(device_->CreateTexture2D(&desc,&initial,&uploaded),"Creating the one-frame GPU history");
+        require(device_->CreateShaderResourceView(uploaded.Get(),nullptr,&previous_view_),"Binding GPU history");
+        history_extent_=frame;
+    }
+
+    void temporal(std::span<const Pixel> edited,std::span<const Pixel> base,
+                  std::span<const Pixel> geometry,std::span<Pixel> combined,
+                  TemporalBand work,TemporalControls controls) override {
+        validate_temporal(edited,base,geometry,combined,work,controls,history_extent_);
+        if (!temporal_shader_) {
+            temporal_shader_=make_shader(temporal_hlsl,sizeof(temporal_hlsl)-1,"rusty-amd-nr-temporal");
+        }
+        const bool use=needs_history(controls);
+        prepare(std::max(combined.size(),geometry.size()),use,use);
+        const GpuTemporal params{work.frame.width,work.frame.height,work.first,work.geometry_first,
+            static_cast<UINT>(edited.size()),controls.inverted_depth?1u:0u,controls.reset?1u:0u,0,
+            controls.alpha,controls.cap,controls.jitter_x,controls.jitter_y};
+        set_constants(temporal_parameters_,params);
+        upload(src_.Get(),edited);
+        if (use) {
+            upload(base_.Get(),base);
+            upload(edited_.Get(),geometry);
+        }
+        execute(temporal_shader_.Get(),temporal_parameters_.Get(),use?base_view_.Get():nullptr,
+                use?edited_view_.Get():nullptr,combined,use?previous_view_.Get():nullptr,edited.size());
+    }
+
 private:
     ComPtr<ID3D11ComputeShader> make_shader(const char* source,std::size_t bytes,const char* label) {
         const SystemModule compiler(L"d3dcompiler_47.dll");
@@ -211,17 +262,18 @@ private:
     }
 
     void execute(ID3D11ComputeShader* stage,ID3D11Buffer* parameters,
-                 ID3D11ShaderResourceView* second,ID3D11ShaderResourceView* third,std::span<Pixel> output) {
-        ID3D11ShaderResourceView* inputs[]{src_view_.Get(),second,third};
+                 ID3D11ShaderResourceView* second,ID3D11ShaderResourceView* third,std::span<Pixel> output,
+                 ID3D11ShaderResourceView* fourth=nullptr,std::size_t work_items=0) {
+        ID3D11ShaderResourceView* inputs[]{src_view_.Get(),second,third,fourth};
         ID3D11UnorderedAccessView* outputs[]{output_view_.Get()};
         context_->CSSetShader(stage,nullptr,0);
         context_->CSSetConstantBuffers(0,1,&parameters);
-        context_->CSSetShaderResources(0,3,inputs);
+        context_->CSSetShaderResources(0,4,inputs);
         context_->CSSetUnorderedAccessViews(0,1,outputs,nullptr);
-        context_->Dispatch((static_cast<UINT>(output.size())+127)/128,1,1);
-        ID3D11ShaderResourceView* omitted_inputs[3]{};
+        context_->Dispatch((static_cast<UINT>(work_items?work_items:output.size())+127)/128,1,1);
+        ID3D11ShaderResourceView* omitted_inputs[4]{};
         ID3D11UnorderedAccessView* omitted_outputs[1]{};
-        context_->CSSetShaderResources(0,3,omitted_inputs);
+        context_->CSSetShaderResources(0,4,omitted_inputs);
         context_->CSSetUnorderedAccessViews(0,1,omitted_outputs,nullptr);
         const D3D11_BOX region{0,0,0,static_cast<UINT>(output.size_bytes()),1,1};
         context_->CopySubresourceRegion(staging_.Get(),0,0,0,0,result_.Get(),0,&region);
@@ -279,9 +331,10 @@ private:
     SystemModule runtime_;  // Destroy every D3D object before unloading it.
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
-    ComPtr<ID3D11ComputeShader> shader_, residual_shader_;
-    ComPtr<ID3D11Buffer> src_, base_, edited_, result_, staging_, parameters_, residual_parameters_;
-    ComPtr<ID3D11ShaderResourceView> src_view_, base_view_, edited_view_;
+    ComPtr<ID3D11ComputeShader> shader_, residual_shader_, temporal_shader_;
+    ComPtr<ID3D11Buffer> src_, base_, edited_, result_, staging_, parameters_, residual_parameters_, temporal_parameters_;
+    ComPtr<ID3D11ShaderResourceView> src_view_, base_view_, edited_view_, previous_view_;
+    Extent history_extent_{};
     ComPtr<ID3D11UnorderedAccessView> output_view_;
     std::size_t capacity_ = 0;
     std::uint32_t vendor_ = 0;

@@ -29,7 +29,14 @@ The internal overlay uses a separate app identity so testing won't overwrite a n
 4. Start each operation and use the actual OS open/save dialogs. For Mix choose the pre-denoise reference and independently already-denoised PFM with matching dimensions/alignment and primaries; for Transfer choose one RGB PFM and a signed SDR curve. Compare output with the reference fixtures. Starting with strength 1/1 copies denoised samples and must not claim a hardware dispatch. Confirm mouse and keyboard/ESC cancellation, Unicode/space-containing local filenames, malformed PFM rejection, no replaced files, and clean staging on cancel.
 5. Reinstall and check old generation evidence is not accepted for the new selection. Try a stale hardware receipt and an existing output name; both must fail without writing the target. UI and engine cancellation have to agree.
 
-The C++ runner can separately be checked by `packaging/qa/amd-nr-stage-ci.ps1` in the same private environment. Desktop unit tests exercise the type boundary, reported dimensions/dispatch, and no-overwrite move; cross-compilation alone does not run those native tests.
+The C++ runner can separately be checked by `packaging/qa/amd-nr-stage-ci.ps1`
+in the same private environment. Pass new build and payload directories
+and separate `-EvidencePath` and `-TemporalEvidencePath` files. The latter
+records the same executable hash, two 12-sample sequence receipts and two
+132,225-pixel PFM fixtures (CPU and native WARP). The earlier spatial JSON,
+282 samples per backend and three GUI actions are unchanged. Temporal is
+not exposed through the desktop; follow the two-frame example in the
+component README for the private standalone CLI. Desktop unit tests exercise the type boundary, reported dimensions/dispatch, and no-overwrite move; cross-compilation alone does not run those native tests.
 
 
 ### CI evidence is not a private binary distribution

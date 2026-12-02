@@ -9,8 +9,8 @@ runtime, extra driver, service, elevated permission, or network access.
 ## Modification notice and attribution
 
 **Modified 2026-12-02 by Rusty Stack.** This offline port rewrites the
-pinned post-denoise composition, signed SDR transfer and spatial residual
-resolve as standalone CPU/D3D11 routines for operator-selected PFM files.
+pinned post-denoise composition, signed SDR transfer, spatial residual
+resolve and narrowed residual-temporal stabilization as standalone CPU/D3D11 routines for operator-selected PFM files.
 It is not the original AMDNR program and does not reproduce its full
 released runtime, inference, frame generation, or game integration.
 
@@ -85,6 +85,17 @@ and does not claim the permissions granted to upstream.
   bound, single-scalar chroma-preserving cap, source-footprint confidence,
   optional border fade and final [0, 65,504] clamp. Full-resolution detail
   and compute-stage alpha are retained; there is no inference or capture.
+- [TemporalStability.h, TemporalStabilityShader residual path](https://github.com/3zwr1/AMD-NR---OptiScaler/blob/f1fbfac5846987aae5adbf41a980aea82006a11d/main/AMDNR-source/optiscaler/dlssnr/amd/TemporalStability.h):
+  stabilize a supplied edit, not the picture, across full-rate input
+  frames with `residualTemporal > 0.5`, `interleaved == 0` and
+  `staticRelax == 0`. Use 3×3 nearest-depth motion borrowing, bilinear
+  reprojected history with supplied pixel jitter, depth comparison,
+  impossible-motion rejection, a bounded correction versus this frame,
+  and a chroma-preserving common residual cap/floor. Credit to hhkbble
+  for the common cube-scaling floor fit, as the upstream shader notes.
+  This does not implement the interleaved, held-frame, adaptive
+  still-surface or edit-accumulation modes, motion estimation, depth
+  generation, proprietary inference or runtime capture.
 - These implementations are newly written CPU and D3D11 dispatch ports of
   the licensed math. They run on app-owned structured buffers. Offline
   I/O explicitly uses 32-bit floating-point PFM; it does not apply the
@@ -156,6 +167,64 @@ in [0,0.5]; zero disables fading. Zero strength still executes the original
 output clamp. The runner holds only output bands with bounded low-resolution
 halos, not all three complete images. It does not infer the edited image.
 
+## Independent temporal CLI lane
+
+```powershell
+# From the private CMake install directory. Supply only files you own.
+./rusty-amd-nr-stage.exe temporal-self-test --backend warp
+
+# Frame 0 starts a shot. The earlier history path arguments are not read.
+./rusty-amd-nr-stage.exe temporal --backend warp --base frame0-base.pfm --edited frame0-edited.pfm --geometry frame0-motion-depth.pfm --history unused.pfm --previous-geometry unused.pfm --output-dir result0 --alpha .5 --cap .25 --jitter-x 0 --jitter-y 0 --depth normal --reset yes
+
+# Frame 1 consumes the produced correction and frame 0's geometry, not its colour.
+./rusty-amd-nr-stage.exe temporal --backend warp --base frame1-base.pfm --edited frame1-edited.pfm --geometry frame1-motion-depth.pfm --history result0/history.pfm --previous-geometry frame0-motion-depth.pfm --output-dir result1 --alpha .5 --cap .25 --jitter-x 0 --jitter-y 0 --depth normal --reset no
+```
+
+Each command must return `status: "completed"`. Frame zero reports
+`historyEligible: false` and writes `result0/colour.pfm` (unchanged edited
+colour) plus an all-zero `result0/history.pfm`. Frame one should report
+`historyEligible: true` and writes the corrected colour and next signed
+history, with per-pixel use gated by geometry. The receipt does not claim
+every pixel used history. Re-running against either existing result directory
+must fail and leave both of its outputs intact.
+
+This is an advanced, owner-held standalone CLI. It does not appear in
+the normal desktop or in the private installer's spatial image dialogs.
+It is not a denoiser, sequence generator, or drop-in for in-game rendering.
+
+Process each frame in order using exactly aligned full-resolution RGB PFM
+planes. Supply a fresh edited frame each time. Current geometry R/G are
+signed motion offsets from the current pixel to its previous position in
+PFM file grid pixels; positive Y advances *file rows*, normally from
+bottom toward top. B is depth [0,1] or NaN; choose `normal` for near=small
+or `reversed` for near=large. Prior geometry contributes its depth only.
+Prior residuals are signed correction values, not earlier rendered
+colours. `--jitter-x/y` are relative grid offsets in [-4,4] pixels.
+`--alpha` is the allowed old-edit contribution; `--cap 0` disables the
+optional relative residual cap, not the upstream disagreement bound.
+With finite previous depth, invalid current depth rejects that history.
+Nonfinite previous depth alone permits history, as in this upstream
+branch; nonfinite previous RGB or impossible/nonfinite motion rejects
+it. No inferred motion, depth, edits or elapsed frames are used.
+
+Choose `--reset yes` on the initial frame, a shot cut, or any alignment
+or mode change; output is its edited frame and zero residual history.
+`--alpha 0` also copies the edited frame and resets residual history. In
+both cases the exact flag set is required but unused file paths are not
+opened. On the following frame pass the preceding `history.pfm` and its
+geometry as the two previous inputs. The output directory must be new:
+`colour.pfm` and `history.pfm` publish together without replacement on
+Windows or on Linux filesystems supporting `renameat2(RENAME_NOREPLACE)`.
+Input colors accept signed ±65,504 and prior residuals may reach ±131,008
+from valid opposite-signed inputs. The branch does not apply a final
+half-float clamp to these float32 results. Source bounds are preserved,
+not retrofitted into output. Keep the frame extent at most 16,384 pixels
+on either axis and 16,777,216 total so one packed random-access prior
+plane is at most 256 MiB. All current planes are processed in row bands
+with a one-row geometry halo. WARP/hardware uploads just one immutable
+prior texture per input frame and reports real device or shader failure;
+it does not fall back silently. There is no GUI integration in this lane.
+
 ## Verification
 
 `self-test` compares against independently calculated color vectors
@@ -166,3 +235,12 @@ opens and checks produced PFM files, batch crossing, Unicode paths,
 endianness/scale, invalid inputs and output overwrite protection. Run
 WARP on native Windows before passing the component acceptance gate;
 record an actual hardware run separately if such an adapter is available.
+
+The separate `temporal-self-test` checks analytical multiframe reset and
+recurrence, reprojection, and invalid HDR/depth/motion. It does not
+change the spatial 282-sample receipt. To test actual sequential PFM
+file I/O, reversed depth, NaNs, cap/floor, atomic output and halo across
+a second band, run
+`python desktop/packaging/qa/amd-nr-temporal.test.py PATH_TO_EXE --backend cpu`
+and repeat with `--backend warp` on a native Windows host. These are
+algorithm and format receipts, not live content, driver or display tests.
