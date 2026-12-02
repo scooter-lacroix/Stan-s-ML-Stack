@@ -66,7 +66,8 @@ jobs:
 
   flatpak:
     name: Linux x86_64 Flatpak build, install and launch
-    runs-on: ubuntu-22.04
+    # GNOME 49 uses appstreamcli compose. Jammy's Builder still calls the removed appstream-compose.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -95,7 +96,15 @@ jobs:
           bundle=dist/rusty-stack-desktop-linux-x86_64.flatpak
           (cd dist && sha256sum -c "${bundle##*/}.sha256")
           flatpak install --user --noninteractive --assumeyes --no-deps --bundle "$bundle"
-          flatpak info --user --show-permissions "$APP_ID"
+          permissions="$(flatpak info --user --show-permissions "$APP_ID")"
+          printf '%s\n' "$permissions"
+          if grep -Eq '^filesystems=[^[:space:]]|^shared=([^;]+;)*network;' <<< "$permissions"; then
+            echo 'The installed Flatpak unexpectedly has filesystem or network access.' >&2
+            exit 1
+          fi
+          bridge="$(dbus-run-session -- flatpak run --user --command=/usr/bin/flatpak-spawn \
+            "$APP_ID" --host /usr/bin/printf '%s' 'rusty-host-ready')"
+          [[ "$bridge" == rusty-host-ready ]]
           dbus-run-session -- xvfb-run -a bash desktop/packaging/expect-desktop-ready.sh \
             flatpak run --user "$APP_ID" --smoke-test
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

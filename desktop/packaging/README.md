@@ -1,0 +1,122 @@
+# Rusty Stack Desktop package workbench
+
+Desktop packages use the application ID
+`io.github.scooterlacroix.RustyStack`. Package builds are deliberately separate
+from the project's existing CLI release workflow and do not publish to GitHub
+Releases, a store, or Flathub.
+
+| Platform | Native file | Install/launch smoke |
+| --- | --- | --- |
+| Windows x64 | `rusty-stack-desktop-windows-x64-setup.exe` | Run the unsigned NSIS setup as the existing user into a new temporary path, then run its installed executable. |
+| Linux x86-64 | `rusty-stack-desktop-linux-x86_64.AppImage` | Extract the genuine bundle and run its generated `AppRun`, not the build-tree binary. |
+| Linux x86-64 | `rusty-stack-desktop-linux-x86_64.flatpak` | Install the exported native Flatpak into the disposable runner; verify permissions and the host bridge, then run the installed app with its declared runtime. |
+
+Every CI artifact contains the exact package and a SHA-256 sidecar. Packages
+are uploaded only after smoke succeeds. A bounded process must return **42**
+after startup and the first real frontend render send the bundled catalog
+count back through Tauri IPC. A missing bundle, timeout, signal, startup error,
+or exit 0 fails. Successful smoke does not imply GPU compatibility, driver
+installation, or hardware performance certification.
+
+## Reproduce builds
+
+Commands assume a clean checkout and the platform's native tools. The package
+version comes from `desktop/src-tauri/Cargo.toml`. GitHub Actions uses the
+locked npm CLI, locked Cargo graph, and Rust 1.100.1 on build hosts. The native
+Flatpak compiler comes from the pinned GNOME SDK's Rust extension (logged in
+the build). See [Tauri's Linux prerequisites](https://v2.tauri.app/start/prerequisites/)
+and [Tauri's installer settings](https://v2.tauri.app/distribute/windows-installer/).
+
+### Windows: per-user NSIS
+
+Use x64 Windows, Rust's `x86_64-pc-windows-msvc` toolchain with Microsoft's
+Desktop development with C++ tools, and Node 24. The installer uses WebView2.
+When the runtime is not already installed, the silent Microsoft bootstrapper
+needs a connection during setup. A download is not used for frontend assets.
+The unsigned installer can produce a Windows trust prompt and makes no
+Authenticode or SmartScreen claims.
+
+```powershell
+cd desktop
+npm ci --ignore-scripts --no-audit --no-fund
+npm run bundle:nsis
+cd ..
+$installer = Get-ChildItem desktop/target/release/bundle/nsis -Filter '*-setup.exe'
+./desktop/packaging/verify-nsis.ps1 -Installer $installer.FullName
+```
+
+Run the verification script on a disposable profile or VM: the genuine
+per-user installer registers shortcuts and uninstall information. WSL is not
+required to open the app; its CLI/ML operations use the default Linux WSL
+distribution after user setup.
+
+### Linux: AppImage
+
+Build on Ubuntu 22.04 to keep its glibc baseline, with WebKitGTK 4.1, GTK 3,
+the normal Tauri Linux dependencies, Rust and Node 24. CI also installs Xvfb,
+Xauth and a D-Bus session launcher. See [Tauri's AppImage guidance](https://v2.tauri.app/distribute/appimage/).
+The bundle intentionally does not add the GStreamer media framework; the UI has
+no media surfaces.
+
+```bash
+cd desktop
+npm ci --ignore-scripts --no-audit --no-fund
+APPIMAGE_EXTRACT_AND_RUN=1 npm run bundle:appimage
+cd ..
+bash desktop/packaging/verify-appimage.sh desktop/target/release/bundle/appimage/*.AppImage
+```
+
+After downloading a normal standalone artifact, restore its executable bit
+(`chmod +x rusty-stack-desktop-linux-x86_64.AppImage`) if needed. The temporary
+CI extraction does not require a FUSE mount.
+
+### Linux: native Flatpak
+
+The manifest declares GNOME Platform and SDK branch **49**, backed by
+Freedesktop SDK **25.08**. The Rust extension branch is **25.08**. The branches
+receive supported runtime updates; CI logs the resolved commits and Rust and
+WebKit toolchain versions. Use Flatpak Builder 1.4.2 or newer to support the
+SDK's modern `appstreamcli compose`; the Flatpak CI job uses Ubuntu 24.04.
+The package deliberately does not include or run an
+AppImage inside a Flatpak. Compile under the GNOME SDK against WebKitGTK 4.1
+and GTK 3, then export the native compiled executable from `/app/bin`.
+
+```bash
+flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+flatpak install --user flathub org.gnome.Platform//49 org.gnome.Sdk//49 \
+    org.freedesktop.Sdk.Extension.rust-stable//25.08
+bash desktop/packaging/build-flatpak.sh dist
+flatpak install --user --bundle dist/rusty-stack-desktop-linux-x86_64.flatpak
+flatpak run io.github.scooterlacroix.RustyStack
+```
+
+On a distributor host, `cargo vendor --locked` fetches the exact lockfile
+crates once and writes Cargo's registry replacement in a temporary source
+tree. Only runtime inputs from Git HEAD go in that tree, not host outputs,
+`node_modules`, Git credentials, or transient crates. For worktree-only
+development builds, append `--working-tree` before the output directory
+argument. The actual `flatpak-builder` invocation has downloads and updates
+disabled and no network in its build sandbox, and runs Cargo with both
+`--locked` and `--offline`. Runtime fetching before this build stage is
+independent of the offline package compilation.
+
+#### Runtime permissions and host seam
+
+* Wayland with X11 as fallback; shared IPC supports X11's local shared memory.
+* DRI allows WebKitGTK to make normal compositor use of the machine's graphics.
+* A single session bus name, `org.freedesktop.Flatpak`, permits the app's native,
+  static `flatpak-spawn --host` bridge; it is inherently a significant host
+  permission. The renderer has no general shell or spawn plugin, no
+  user-controlled command text, no local/remote server endpoints, and no
+  broad D-Bus capabilities. The bridge is not a guarantee of host isolation
+  if arbitrary code already runs in the app process.
+* No direct network socket access, home/host filesystem mounts, unrestricted
+  D-Bus, or direct hardware management. When the desktop asks the installed CLI
+  to perform authorized work, that CLI runs as the real Linux host user and uses
+  its normal terminal and privileges. The Flatpak itself does not install
+  drivers or the Rusty Stack CLI at launch. If the bridge is unavailable, the
+  app can show its bundled catalog and instructions; commands can be entered
+  manually in the user's host terminal.
+
+Reference: [Flatpak manifest and runtime permissions](https://docs.flatpak.org/en/latest/manifests.html)
+and [Tauri's native Flatpak packaging guide](https://v2.tauri.app/distribute/flatpak/).
