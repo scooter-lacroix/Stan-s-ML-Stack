@@ -6,6 +6,7 @@ use crate::component_status::{
     python_interpreters, python_search_paths, verification_commands, VerificationCommand,
 };
 use crate::config::InstallerConfig;
+use crate::installers::common::privilege::{trusted_sudo, trusted_system_path};
 use crate::state::{Category, Component};
 use anyhow::{bail, Context, Result};
 use chrono::Local;
@@ -567,12 +568,16 @@ pub fn run_installation_with_version(
 }
 
 fn validate_sudo(password: String) -> Result<()> {
-    let mut child = Command::new("sudo")
+    let mut child = Command::new(trusted_sudo().context("No trusted sudo executable available")?)
         .arg("-S")
         .arg("-v")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .env(
+            "PATH",
+            trusted_system_path().context("No trusted system PATH is available")?,
+        )
         .spawn()
         .context("Failed to spawn sudo")?;
 
@@ -593,12 +598,16 @@ fn validate_sudo(password: String) -> Result<()> {
 }
 
 fn can_sudo_non_interactive() -> bool {
-    Command::new("sudo")
+    let (Ok(sudo), Ok(path)) = (trusted_sudo(), trusted_system_path()) else {
+        return false;
+    };
+    Command::new(sudo)
         .arg("-n")
         .arg("true")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .env("PATH", path)
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -669,14 +678,19 @@ fn fix_libdrm_amdgpu_ids() {
     // through to the manual suggestion below. `.output()` already captures
     // stderr so nothing leaks to the terminal; `-n` makes the best-effort intent
     // explicit and guarantees the install never blocks on a password read.
-    let result = Command::new("sudo")
+    let (Ok(sudo), Ok(path)) = (trusted_sudo(), trusted_system_path()) else {
+        tracing::warn!("Cannot create libdrm symlink: no trusted sudo executable or PATH");
+        return;
+    };
+    let result = Command::new(&sudo)
         .args(["-n", "mkdir", "-p", "/opt/amdgpu/share/libdrm/"])
         .stdin(std::process::Stdio::null())
+        .env("PATH", &path)
         .output();
 
     if let Ok(out) = result {
         if out.status.success() {
-            let result2 = Command::new("sudo")
+            let result2 = Command::new(&sudo)
                 .args([
                     "-n",
                     "ln",
@@ -685,6 +699,7 @@ fn fix_libdrm_amdgpu_ids() {
                     "/opt/amdgpu/share/libdrm/amdgpu.ids",
                 ])
                 .stdin(std::process::Stdio::null())
+                .env("PATH", &path)
                 .output();
             if let Ok(out2) = result2 {
                 if out2.status.success() {
@@ -2637,14 +2652,21 @@ fn execute_native_command(
     // Build the std::process::Command, wrapping with sudo if needed.
     // Package commands may already include "sudo" as the program.
     let already_sudo = program == "sudo";
+    let carries_askpass = envs.iter().any(|(key, _)| key == "SUDO_ASKPASS");
+    let uses_sudo = sudo_pw.is_some() || already_sudo;
+    let sudo = if uses_sudo {
+        Some(trusted_sudo().context("No trusted sudo executable available")?)
+    } else {
+        None
+    };
     let mut command = if let Some(_pw) = sudo_pw {
         if already_sudo {
             // Command already has sudo — just inject password via stdin
-            let mut c = Command::new(&program);
+            let mut c = Command::new(sudo.as_ref().expect("sudo path resolved"));
             c.args(&args);
             c
         } else {
-            let mut c = Command::new("sudo");
+            let mut c = Command::new(sudo.as_ref().expect("sudo path resolved"));
             c.arg("-S").arg("-p").arg("").arg("--").arg(&program);
             c.args(&args);
             // Log that we're using sudo
@@ -2655,7 +2677,11 @@ fn execute_native_command(
             c
         }
     } else {
-        let mut c = Command::new(&program);
+        let mut c = if already_sudo {
+            Command::new(sudo.as_ref().expect("sudo path resolved"))
+        } else {
+            Command::new(&program)
+        };
         c.args(&args);
         c
     };
@@ -2672,11 +2698,20 @@ fn execute_native_command(
     // Because ~/.mlstack/global/bin precedes /opt/rocm/bin on the inherited
     // PATH, tools that resolve rocminfo via PATH — notably aiter's
     // chip_info._detect_native at JIT time — hit the broken shim and crash.
-    // Prepend /opt/rocm/bin(+hip/bin) once here so every native command is safe.
-    command.env(
-        "PATH",
-        safe_rocm_path(&std::env::var("PATH").unwrap_or_default()),
-    );
+    // Privileged and askpass-bearing commands instead use only validated system
+    // directories; ordinary commands retain their inherited tools and ROCm
+    // precedence.
+    if uses_sudo || carries_askpass {
+        command.env(
+            "PATH",
+            trusted_system_path().context("No trusted system PATH is available")?,
+        );
+    } else {
+        command.env(
+            "PATH",
+            safe_rocm_path(&std::env::var("PATH").unwrap_or_default()),
+        );
+    }
 
     // Set working directory if specified (e.g., for pip install -e .)
     if let Some(ref dir) = working_dir {
@@ -6389,8 +6424,17 @@ fn run_script(
     // Check if this specific component needs sudo
     let component_needs_sudo = component.needs_sudo && needs_sudo();
 
+    if component_needs_sudo {
+        // This PATH is explicitly preserved through sudo, so it must not carry
+        // user- or workload-controlled entries into the privileged script.
+        path = trusted_system_path()
+            .context("No trusted system PATH is available")?
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("Trusted system PATH is not valid UTF-8"))?;
+    }
+
     let mut command = if component_needs_sudo {
-        let mut cmd = Command::new("sudo");
+        let mut cmd = Command::new(trusted_sudo().context("No trusted sudo executable available")?);
         cmd.arg("-S")
             .arg("-p")
             .arg("")
