@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {scopeTarget,sameHost} from "../../ui/host-plan.mjs";
-import {parseCheckReport} from "../../ui/reports.mjs";
+import {parseCheckReport,parseCheckResult} from "../../ui/reports.mjs";
 import {observedCheck} from "../../ui/workbench.mjs";
 
 const row={label:"Example",installed:true}, parsed={kind:"verify",detected:1,missing:0,items:[row]};
@@ -39,4 +39,28 @@ test("preserve the exact resolved host identity, never guess/truncate it or cros
   for (const raw of [null,{kind:"linux"},{kind:"wsl2"},distro(" B"),distro("A\nB"),distro("é".repeat(513)),{...distro("A"),other:"B"}]) assert.equal(scopeTarget(raw,"wsl2"),null);
   assert.equal(scopeTarget(distro("A"),"linux"),null);
   assert.equal(sameHost(distro("A"),distro("a")),false);
+});
+
+test("structured results require the real CLI exit contract",()=>{
+  const verify=missing=>JSON.stringify({mode:"full",items:[{component_id:"rocm",label:"ROCm",installed:!missing}],
+    total:1,passed:missing?0:1,failed:missing?1:0,all_passed:!missing});
+  const scan=JSON.stringify({summary:{status:"scan_only",scan_only:true},apply:null,
+    plan:{summary:{total:0,safe:0,guarded:0,candidate:0,experimental:0,blocked:0},plan:[]}});
+  const benchmark=success=>JSON.stringify({name:"gpu-capability",success,execution_time_ms:0,results:{},errors:success?[]:["Unavailable"]});
+  const result=(kind,code,output,expected,extra={})=>parseCheckResult(kind,{ok:code===0,exitCode:code,output,...extra},expected);
+  assert.equal(result("verify",0,verify(false)).detected,1);
+  assert.equal(result("verify",1,verify(true)).missing,1);
+  assert.equal(result("scan",0,scan).total,0);
+  assert.equal(result("benchmark",0,benchmark(true),"gpu-capability").success,true);
+  assert.deepEqual(result("benchmark",1,benchmark(false),"gpu-capability").errors,["Unavailable"]);
+  for (const denied of [
+    result("verify",127,verify(false)),result("verify",0,verify(true)),result("verify",1,verify(false)),
+    result("verify",1,verify(true),undefined,{ok:null}),result("verify",0,verify(false),"enhanced"),
+    result("verify",0,verify(false),undefined,{outputTruncated:true}),
+    result("verify",1,verify(true),undefined,{cancelled:true}),
+    result("verify",1,verify(true),undefined,{error:{kind:"timeout"}}),
+    result("scan",1,scan), result("scan",0,scan,undefined,{ok:false}),
+    result("benchmark",0,benchmark(false),"gpu-capability"),result("benchmark",1,benchmark(true),"gpu-capability"),
+    result("benchmark",1,benchmark(false),"tensor-core"),result("benchmark",7,benchmark(false),"gpu-capability")
+  ]) assert.equal(denied,null);
 });

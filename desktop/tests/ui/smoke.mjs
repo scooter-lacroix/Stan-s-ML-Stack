@@ -8,6 +8,7 @@ import {desktopSampleHost, frameSample, sampleIdle} from "./perf.mjs";
 import {verifyFirstFrameActivation,verifyFrameLoader} from "./frame-loader.mjs";
 import {monitorReportDigest,verifyReportParts} from "./report-parts.mjs";
 import {verifyWslEvidence} from "./wsl-evidence.mjs";
+import {verifyHostCheckEvidence} from "./host-check-evidence.mjs";
 import {verifyRouteFocus} from "./route-focus.mjs";
 import {verifyStableRuntimeViews} from "./runtime-view.mjs";
 import {verifyTemporalAdapterRevocation,verifyTemporalStage} from "./temporal-controls.mjs";
@@ -962,6 +963,7 @@ const runAll = async () => {
       assert.deepEqual(await directInventory.evaluate(()=>window.fixtureCalls.filter(([k])=>k==="run_check").map(([,args])=>args.kind)),["verify","verify","verify"]);
     } finally { await directInventory.close(); }
     await verifyWslEvidence({newPage,origin});
+    await verifyHostCheckEvidence({newPage,origin});
     await verifyRouteFocus({newPage,origin});
     await verifyStableRuntimeViews(newPage,origin,catalog);
     await verifyFrameLoader(newPage,origin);

@@ -5,7 +5,7 @@ import {createPreferences,scopeFor} from "./preferences.mjs";
 import {createTerminalReview} from "./terminal-review.mjs";
 import {createLibrary,libraryFacts,libraryMarkup} from "./library-view.mjs";
 import {createChecksView} from "./checks-view.mjs";
-import {parseCheckReport} from "./reports.mjs";
+import {parseCheckResult} from "./reports.mjs";
 import {banner, canLaunch, canRunChecks, catalogBar, catalogNotice, checkList, esc, finalStep, guide, guideSteps, guidePlatformList, guideTerminalNote, icon, indexCatalog, overview, overviewActivity, overviewInventory, overviewCatalogLabel, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, windowsTargetPicker} from "./presentation.mjs";
 
 const view = document.getElementById("view");
@@ -84,7 +84,7 @@ const state = {
   query: "",
   category: "",
   guide: emptyGuide(),
-  hostBusy:false,hostCheckEvidence:null,evidenceRevision:0,
+  hostBusy:false,checkCancellationPending:false,hostCheckEvidence:null,evidenceRevision:0,
   workspaceInventory:null,workspaceActivity:null,observedTarget:null,
   probing: false,
   job: null,
@@ -130,7 +130,7 @@ function disposeCatalog() {
   catalogMount=null;
 }
 function canSwitchTarget() {
-  return !(state.hostBusy || state.job || state.handoff || state.launching || state.terminalReceipt || modal.open || windowsView?.blocksSwitch());
+  return !(state.hostBusy || state.job || state.checkCancellationPending || state.handoff || state.launching || state.terminalReceipt || modal.open || windowsView?.blocksSwitch());
 }
 function setGuideCheckpoint(scope,next) {
   if (!scope || scope!==activeScope() || !validGuide(next)) return false;
@@ -148,6 +148,7 @@ const preferences=createPreferences({
 });
 const operations=createOperations({
   invoke,createReceipt:()=>new window.__TAURI__.core.Channel(),announce,defaultsFor:scope=>preferences.defaultsFor(scope),
+  requestCancellation:requestCheckCancellation,
   beginObservation:()=>state.evidenceRevision,
   onObservation:(ticket,label,outcome,mode,structured)=>rememberObservation(ticket,label,outcome,mode,structured),
   reviewHost,receiptCurrent:(target,ticket)=>sameHost(state.observedTarget,target)&&(target?.kind!=="wsl2"||ticket===state.evidenceRevision),
@@ -333,7 +334,7 @@ function render() {
       const scope=activeScope();
       if (slot && scope) {
         operations.update({scope,targetLabel:scopeName(state),ready:!state.probing&&state.runtime.available===true,
-          terminal:state.capabilities.terminal===true,blocked:Boolean(state.job||state.handoff||state.launching||state.terminalReceipt),catalog:state.catalog});
+          terminal:state.capabilities.terminal===true,blocked:Boolean(state.job||state.checkCancellationPending||state.handoff||state.launching||state.terminalReceipt),catalog:state.catalog});
         operations.mount(slot);
       }
     }
@@ -626,14 +627,14 @@ async function runCheck(kind) {
   let result;
   try {
     const response = await invoke("run_check",{kind});
-    result = {target:response.target,ok:response.ok === true, output:String(response.output ?? ""), diagnostics:String(response.diagnostics ?? ""),
+    result = {target:response.target,ok:typeof response.ok==="boolean"?response.ok:null, output:String(response.output ?? ""), diagnostics:String(response.diagnostics ?? ""),
       outputTruncated:response.outputTruncated === true, diagnosticsTruncated:response.diagnosticsTruncated === true,
       exitCode:response.exitCode};
   } catch (err) {
     result = {target:err?.target,error:err,ok:false, cancelled:err?.kind === "canceled", output:"", diagnostics:displayError(err,"The CLI did not run successfully."), exitCode:null};
   }
   state.job = null;
-  const report=result.outputTruncated?null:parseCheckReport(kind,result.output);
+  const report=parseCheckResult(kind,result);
   const disposition=rememberObservation(job.evidence,checkList[kind].short,result,kind==="verify"?"core":null,report);
   if (disposition==="stale") {
     render();announce("The execution target was rechecked. The earlier check result was discarded.");return;
@@ -645,22 +646,31 @@ async function runCheck(kind) {
   announce(checkList[kind].short + (result.cancelled ? " cancelled." : state.result.report || state.result.ok ? " finished." : " failed."));
 }
 
+// The backend cancellation request targets the current workstation slot.
+// Until its reply settles, even a finished check cannot admit a successor.
+async function requestCheckCancellation() {
+  if (state.checkCancellationPending) return false;
+  state.checkCancellationPending=true;
+  try { return await invoke("cancel_check"); }
+  finally { state.checkCancellationPending=false; }
+}
+
 function cancelCheck() {
   const job = state.job;
   if (!job || job.cancelPending || job.cancelRequested) return;
   job.cancelPending = true;
   job.cancelError = "";
+  const reply=requestCheckCancellation();
   render();
-  void invoke("cancel_check").then(accepted => {
+  void reply.then(accepted => {
     job.cancelRequested = accepted === true;
     if (!job.cancelRequested) job.cancelError = "The check may already be finishing.";
   }, err => {
     job.cancelError = displayError(err,"The check could not be cancelled.");
   }).finally(() => {
     job.cancelPending = false;
-    if (state.job !== job) return;
     render();
-    if (job.cancelError) announce(job.cancelError);
+    if (state.job === job && job.cancelError) announce(job.cancelError);
   });
 }
 

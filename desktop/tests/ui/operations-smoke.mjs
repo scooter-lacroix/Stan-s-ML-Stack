@@ -114,8 +114,8 @@ try {
   await page.getByLabel("Benchmark",{exact:true}).selectOption("tensor-core");
   await button(page,"Run benchmark").click();
   await waitCall(page,"run_host_check",3);
-  await complete(page,{ok:true,exitCode:0,output:JSON.stringify({name:"tensor-core",success:false,execution_time_ms:12,errors:["Fixture host missing prerequisite."]})});
-  await text(page,"Check failed").waitFor();
+  await complete(page,{ok:false,exitCode:1,output:JSON.stringify({name:"tensor-core",success:false,execution_time_ms:12,errors:["Fixture host missing prerequisite."]})});
+  await text(page,"Benchmark did not complete").waitFor();
   await text(page,"Fixture host missing prerequisite.").waitFor();
 
   await page.getByLabel("Scan scope").selectOption("selected");

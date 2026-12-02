@@ -1,7 +1,7 @@
 import {esc} from "./text.mjs";
 import {advancedInstallMarkup,mountAdvancedInstall,manualInstallHelp} from "./advanced-install.mjs";
 import {targetsByScope,validatedPlan} from "./host-plan.mjs";
-import {parseCheckReport} from "./reports.mjs";
+import {parseCheckResult} from "./reports.mjs";
 
 const modes = Object.freeze({
   core: ["Core checks", "--full", "Inspect the core software detected by the CLI."],
@@ -200,16 +200,11 @@ function labelFor(request) {
   }
 }
 
-function parseStructured(request,output) {
-  if (request.kind==="verify") return parseCheckReport("verify",output,modes[request.mode][1].slice(2));
-  if (request.kind==="scanUpdates") return parseCheckReport("scan",output);
-  if (request.kind!=="benchmark") return null;
-  try {
-    const value=JSON.parse(output);
-    if (value?.name!==request.name || typeof value.success!=="boolean" || !Number.isSafeInteger(value.execution_time_ms)
-        || value.execution_time_ms<0 || !Array.isArray(value.errors) || !value.errors.every(error=>typeof error==="string")) return null;
-    return {kind:"benchmark",success:value.success,timeMs:value.execution_time_ms,errors:value.errors};
-  } catch { return null; }
+function parseStructured(request,outcome) {
+  if (request.kind==="verify") return parseCheckResult("verify",outcome,modes[request.mode][1].slice(2));
+  if (request.kind==="scanUpdates") return parseCheckResult("scan",outcome);
+  if (request.kind==="benchmark") return parseCheckResult("benchmark",outcome,request.name);
+  return null;
 }
 
 function resultsMarkup(data) {
@@ -232,8 +227,9 @@ const errorText = (error,fallback) => typeof error?.message==="string" && error.
   : typeof error==="string" && error ? error : fallback;
 const titleForResult = result => result.error?.kind==="canceled" ? "Cancelled"
   : result.error?.kind==="timeout" ? "Timed out"
-  : result.structured?.kind==="verify" && result.structured.missing>0 && result.exitCode===1 && !result.ok ? "Components not detected"
-  : result.ok && result.structured?.success!==false ? "Command finished" : "Check failed";
+  : result.structured?.kind==="verify" && result.structured.missing>0 ? "Components not detected"
+  : result.structured?.kind==="benchmark" && !result.structured.success ? "Benchmark did not complete"
+  : result.ok ? "Command finished" : "Check failed";
 const rawText = (value,limit) => typeof value==="string" ? value.slice(0,limit) : "";
 const outputLimit = 128*1024;
 
@@ -242,7 +238,7 @@ const outputLimit = 128*1024;
  * discovery and must consult blocksHostActions() before starting another host
  * or native operation. Unmounting a route never cancels an admitted check.
  */
-export function createOperations({invoke,createReceipt,announce=()=>{},onActivityChange=()=>{},beginObservation=()=>null,onObservation=()=>"observed",reviewHost=()=>{},receiptCurrent=()=>true,defaultsFor=()=>null}) {
+export function createOperations({invoke,createReceipt,announce=()=>{},onActivityChange=()=>{},requestCancellation=()=>invoke("cancel_check"),beginObservation=()=>null,onObservation=()=>"observed",reviewHost=()=>{},receiptCurrent=()=>true,defaultsFor=()=>null}) {
   let context=emptyContext, preferred=defaultsForChoices(), choices=defaultsForChoices(), entries=new Map();
   let mount=null, job=null, result=null, review=null, launch=null, receiptNote=null, pendingCancellation=null;
   const busy=()=>Boolean(job||review||launch||pendingCancellation);
@@ -412,13 +408,12 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
     let outcome;
     try {
       const raw=await invoke("run_host_check",{request});
-      if (typeof raw?.ok!=="boolean") throw new Error("The host returned an unexpected check response.");
-      const output=rawText(raw.output,outputLimit);
-      const diagnostics=rawText(raw.diagnostics,outputLimit);
-      const outputTruncated=raw.outputTruncated===true || (raw.output?.length??0)>output.length;
-      outcome={target:raw.target,ok:raw.ok,exitCode:raw.exitCode,output,diagnostics,outputTruncated,
-        diagnosticsTruncated:raw.diagnosticsTruncated===true || (raw.diagnostics?.length??0)>diagnostics.length,
-        structured:outputTruncated ? null : parseStructured(request,output)};
+      const output=rawText(raw?.output,outputLimit);
+      const diagnostics=rawText(raw?.diagnostics,outputLimit);
+      const outputTruncated=raw?.outputTruncated===true || (raw?.output?.length??0)>output.length;
+      outcome={target:raw?.target,ok:typeof raw?.ok==="boolean"?raw.ok:null,exitCode:raw?.exitCode,output,diagnostics,outputTruncated,
+        diagnosticsTruncated:raw?.diagnosticsTruncated===true || (raw?.diagnostics?.length??0)>diagnostics.length};
+      outcome.structured=parseStructured(request,outcome);
     } catch (error) {
       outcome={target:error?.target,error};
     }
@@ -439,18 +434,18 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
     active.cancelPending=true;
     pendingCancellation=active;
     active.cancelError="";
-    syncResult();
     try {
-      active.cancelAccepted=await invoke("cancel_check")===true;
+      const reply=requestCancellation();
+      activityChanged();
+      active.cancelAccepted=await reply===true;
       if (!active.cancelAccepted) active.cancelError="The check may already be finishing.";
     } catch (error) {
       active.cancelError=errorText(error,"Could not request cancellation.");
     } finally {
       active.cancelPending=false;
       pendingCancellation=null;
-      if (job!==active) { activityChanged(); return; }
-      syncResult();
-      if (active.cancelError) announce(active.cancelError);
+      activityChanged();
+      if (job===active && active.cancelError) announce(active.cancelError);
     }
   }
 

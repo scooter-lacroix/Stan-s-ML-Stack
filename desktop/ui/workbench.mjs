@@ -1,4 +1,5 @@
 import {esc} from "./text.mjs";
+import {isVerificationEvidence} from "./reports.mjs";
 
 export function chapter(index,section,title,description) {
   return '<header class="page-head"><p class="eyebrow"><span>'+esc(index)+'</span> / '+esc(section)+'</p><h1 id="page-title">'+esc(title)+'</h1><p>'+esc(description)+'</p></header>';
@@ -12,10 +13,7 @@ export function guideControls(steps, current, pickerId, pauseButton) {
 }
 // Only bounded observations cross between routes. Raw reports stay on Checks.
 export function observedCheck(label, outcome, mode, parsed) {
-  const verified=parsed?.kind==="verify" && parsed.items.length>0 && ["core","enhanced"].includes(mode)
-    && ((outcome.ok===true && outcome.exitCode===0 && parsed.missing===0)
-      || (outcome.ok===false && outcome.exitCode===1 && parsed.missing>0))
-    && !outcome.outputTruncated && !outcome.cancelled && !outcome.error;
+  const verified=isVerificationEvidence(outcome,parsed) && parsed.items.length>0 && ["core","enhanced"].includes(mode);
   return {activity:{label,detail:outcome.cancelled||outcome.error?.kind==="canceled"?"Cancelled."
     :outcome.error?.kind==="timeout"?"Timed out. Open System checks for the result."
     :verified?parsed.detected+" detected · "+parsed.missing+" not detected."

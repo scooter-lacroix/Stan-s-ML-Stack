@@ -72,11 +72,12 @@ export function canLaunch(state, action, {review=action==="install"}={}) {
   // terminal is unavailable. Actual launch still requires both.
   const available=action==="install" && review
     ? state.startup==="ready" && !state.probing : terminalAvailable(state,action);
-  return available && !state.hostBusy && !state.job && !state.launching && !state.terminalReceipt;
+  return available && !state.hostBusy && !state.job && !state.checkCancellationPending && !state.launching && !state.terminalReceipt;
 }
 
 function terminalWait(state) {
   if (state.job) return "Finish or cancel the current check before opening a terminal.";
+  if (state.checkCancellationPending) return "Wait for the cancellation request to finish before opening a terminal.";
   if (state.launching || state.terminalReceipt) return "Finish the active terminal launch before starting another.";
   return "";
 }
@@ -94,6 +95,7 @@ export function overviewActivity(state) {
   if (state.probing&&state.windowsTarget==="wsl2"&&state.platform==="windows") return checkingTarget;
   if ((state.job&&state.job.evidence!==state.evidenceRevision)||(state.hostCheckEvidence!=null&&state.hostCheckEvidence!==state.evidenceRevision)) return {label:"Earlier check finishing",detail:"Its results will not be applied to the newly checked target."};
   if (state.job) return {label:checkList[state.job.kind].short+" in progress",detail:state.job.cancelRequested?"Cancellation requested. Waiting for the host result.":"The host is checking this target. You can stop the check."};
+  if (state.checkCancellationPending) return {label:"Finishing a cancellation request",detail:"Wait for the host to acknowledge the request before starting another operation."};
   if (state.hostBusy) return {label:"Host operation in progress",detail:"Open System checks to follow the active operation."};
   return state.workspaceActivity??noActivity();
 }
@@ -204,7 +206,7 @@ export function operation(state) {
     + '</section>';
 }
 export function canRunChecks(state) {
-  return !state.hostBusy && !state.job && !state.handoff && !state.launching && !state.terminalReceipt && !state.probing && state.runtime.available === true;
+  return !state.hostBusy && !state.job && !state.checkCancellationPending && !state.handoff && !state.launching && !state.terminalReceipt && !state.probing && state.runtime.available === true;
 }
 
 export function checkStatus(state) {
