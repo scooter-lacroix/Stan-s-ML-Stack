@@ -2361,6 +2361,29 @@ fn selected_gpu_visibility(shared: &HashMap<String, String>) -> [(&'static str, 
     gpu_visibility_with(shared, |name| std::env::var(name).ok())
 }
 
+/// A relative HIP/CUDA position is never a physical ROCr selector.
+/// Use verified physical identities only when neither layer was configured.
+fn apply_script_gpu_visibility(
+    command: &mut Command,
+    mut masks: [(&'static str, Option<String>); 3],
+    detect_mask: impl FnOnce() -> String,
+) {
+    if masks.iter().all(|(_, value)| value.is_none()) {
+        let physical = detect_mask();
+        if !physical.is_empty() {
+            masks[1].1 = Some(hip_visible_devices_for(&physical));
+            masks[0].1 = Some(physical);
+        }
+    }
+    for (key, value) in masks {
+        if let Some(value) = value {
+            command.env(key, value);
+        } else {
+            command.env_remove(key);
+        }
+    }
+}
+
 fn run_verification_command(
     step: &VerificationCommand,
     sender: &Sender<InstallerEvent>,
@@ -7863,17 +7886,6 @@ fn run_script(
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| gpu_arch.clone());
-    let mut gpu_list = env_exports
-        .get("HIP_VISIBLE_DEVICES")
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            env_exports
-                .get("CUDA_VISIBLE_DEVICES")
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        })
-        .unwrap_or_else(detect_gpu_list);
     let hsa_override = env_exports
         .get("HSA_OVERRIDE_GFX_VERSION")
         .map(|v| v.trim().to_string())
@@ -7890,7 +7902,6 @@ fn run_script(
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| gpu_arch.clone());
-        gpu_list = prioritize_gpu_list_for_arch(&gpu_list, &gpu_archs);
         let _ = fs::create_dir_all(&aiter_jit_dir);
     }
 
@@ -7917,9 +7928,6 @@ fn run_script(
         .env("HIP_ROOT_DIR", &rocm_prefix)
         .env("ROCM_ROOT", &rocm_prefix)
         .env("HIPCC_BIN_DIR", PathBuf::from(&rocm_prefix).join("bin"))
-        .env("HIP_VISIBLE_DEVICES", &gpu_list)
-        .env("CUDA_VISIBLE_DEVICES", &gpu_list)
-        .env("ROCR_VISIBLE_DEVICES", &gpu_list)
         .env("MLSTACK_BATCH_MODE", if batch_mode { "1" } else { "0" })
         .env("MLSTACK_INSTALL_METHOD", install_method)
         .env("INSTALL_METHOD", install_method)
@@ -7931,6 +7939,14 @@ fn run_script(
             if component.id == "pytorch" { "0" } else { "1" },
         )
         .env("RUSTY_STACK", "true");
+
+    apply_script_gpu_visibility(&mut command, selected_gpu_visibility(&env_exports), || {
+        let mut devices = crate::gpu::detect_discrete_amd_gpus();
+        if component.id == "aiter" {
+            devices.sort_by_key(|gpu| gpu.gfx_arch.as_deref() != Some(gpu_archs.as_str()));
+        }
+        crate::gpu::runtime_device_mask(&devices).unwrap_or_default()
+    });
 
     if let Some(uid) = mlstack_target_uid.as_deref() {
         command.env("MLSTACK_TARGET_UID", uid);
@@ -8444,86 +8460,6 @@ pub(crate) fn detect_discrete_gpus() -> Vec<String> {
         .enumerate()
         .map(|(i, _)| i.to_string())
         .collect()
-}
-
-/// Builds a map of ROCm GPU ID -> gfx architecture (e.g., "1" -> "gfx1100").
-fn detect_gpu_arch_by_id() -> HashMap<String, String> {
-    let mut mapping: HashMap<String, String> = HashMap::new();
-
-    let rocminfo_path = crate::installers::common::utils::resolve_rocminfo_path();
-    let Ok(output) = Command::new(&rocminfo_path).output() else {
-        return mapping;
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut current_gpu_id: Option<String> = None;
-
-    for line in stdout.lines() {
-        let line = line.trim();
-        if line.contains("GPU ID:") {
-            if let Some(id_part) = line.split(':').nth(1) {
-                let id: String = id_part.chars().filter(|c| c.is_ascii_digit()).collect();
-                if !id.is_empty() {
-                    current_gpu_id = Some(id);
-                }
-            }
-            continue;
-        }
-
-        if !line.contains("Name:") || !line.contains("gfx") {
-            continue;
-        }
-
-        if let Some(id) = current_gpu_id.clone() {
-            for token in line.split_whitespace() {
-                let cleaned = token.trim_matches(|c: char| !c.is_alphanumeric());
-                if cleaned.starts_with("gfx") {
-                    mapping.entry(id).or_insert_with(|| cleaned.to_string());
-                    break;
-                }
-            }
-        }
-    }
-
-    mapping
-}
-
-/// Reorders a comma-separated GPU list so the first GPU matches the requested arch when possible.
-/// It preserves all original indices and only changes ordering.
-///
-/// R36: the ordering rule lives in ONE place —
-/// [`crate::installers::components::rccl::prioritize_visibility_for_arch`] — because
-/// the tokens are not always rocminfo `GPU ID:` digits. In UUID mode they are
-/// `GPU-<uuid>` identity tokens, which no ordinals-keyed map can resolve, so a
-/// local digit-only implementation silently returned the list untouched and
-/// AITER ran against a device of the wrong architecture. That helper maps a UUID
-/// token to the same device identity and returns the ORIGINAL tokens reordered.
-fn prioritize_gpu_list_for_arch(gpu_list: &str, target_arch: &str) -> String {
-    let target_arch = target_arch.trim();
-    if target_arch.is_empty() {
-        return gpu_list.to_string();
-    }
-
-    let tokens: Vec<String> = gpu_list
-        .split(',')
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .collect();
-    if tokens.len() < 2 {
-        return gpu_list.to_string();
-    }
-
-    // Ordinal tokens resolve through the rocminfo `GPU ID:` → gfx map; UUID
-    // tokens resolve through the detected GPUs. Both are passed so the helper can
-    // decide per token, and the original token text is what comes back.
-    let arch_by_id = detect_gpu_arch_by_id();
-    let gpus = crate::gpu::detect_discrete_amd_gpus();
-    let ordered = crate::installers::components::rccl::prioritize_visibility_for_arch(
-        &tokens,
-        target_arch,
-        &arch_by_id,
-        &gpus,
-    );
-    ordered.join(",")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9102,6 +9038,48 @@ mod tests {
             (key == "ROCR_VISIBLE_DEVICES").then(String::new));
         assert_eq!(explicit_clear[0].1.as_deref(), Some(""));
         assert_eq!(explicit_clear[1].1, None);
+    }
+
+    #[test]
+    fn script_visibility_keeps_rocr_physical_and_hip_relative() {
+        fn resolved(
+            exports: HashMap<String, String>,
+            process: impl Fn(&str) -> Option<String>,
+            detect: impl FnOnce() -> String,
+        ) -> [Option<String>; 3] {
+            let mut cmd = Command::new("sh");
+            apply_script_gpu_visibility(&mut cmd, gpu_visibility_with(&exports, process), detect);
+            GPU_VISIBILITY_KEYS.map(|key| {
+                cmd.get_envs()
+                    .find(|(name, _)| *name == key)
+                    .unwrap()
+                    .1
+                    .map(|value| value.to_string_lossy().into_owned())
+            })
+        }
+        let shared = HashMap::from([
+            ("ROCR_VISIBLE_DEVICES".into(), "1".into()),
+            ("HIP_VISIBLE_DEVICES".into(), "0".into()),
+            ("CUDA_VISIBLE_DEVICES".into(), "0".into()),
+        ]);
+        assert_eq!(
+            resolved(shared.clone(), |_| None, || panic!("configured mask")),
+            [Some("1".into()), Some("0".into()), None],
+        );
+        assert_eq!(
+            resolved(shared, |key| (key == "CUDA_VISIBLE_DEVICES").then(|| "2".into()), || {
+                panic!("explicit mask")
+            }),
+            [None, None, Some("2".into())],
+        );
+        assert_eq!(
+            resolved(HashMap::new(), |_| None, || "1,3".into()),
+            [Some("1,3".into()), Some("0,1".into()), None],
+        );
+        assert_eq!(
+            resolved(HashMap::new(), |_| None, String::new),
+            [None, None, None],
+        );
     }
 
     #[test]
@@ -10403,8 +10381,7 @@ mod tests {
             vec!["1".to_string(), "0".to_string()]
         );
 
-        // No match leaves the order untouched; so does a single token — and the
-        // wrapper's fast paths reproduce that without touching the map at all.
+        // A nonmatching architecture leaves the order untouched.
         assert_eq!(
             crate::installers::components::rccl::prioritize_visibility_for_arch(
                 &ordinals,
@@ -10414,8 +10391,6 @@ mod tests {
             ),
             ordinals
         );
-        assert_eq!(prioritize_gpu_list_for_arch("0", "gfx1201"), "0");
-        assert_eq!(prioritize_gpu_list_for_arch("0,1", "  "), "0,1");
     }
 
     // ── R46: the MIGraphX patch is embedded, not read from the source tree ──
