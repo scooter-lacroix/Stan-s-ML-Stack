@@ -2366,10 +2366,10 @@ pub(crate) fn selected_gpu_visibility(shared: &HashMap<String, String>) -> [(&'s
 fn apply_script_gpu_visibility(
     command: &mut Command,
     mut masks: [(&'static str, Option<String>); 3],
-    detect_mask: impl FnOnce() -> String,
-) {
+    detect_mask: impl FnOnce() -> Result<String>,
+) -> Result<()> {
     if masks.iter().all(|(_, value)| value.is_none()) {
-        let physical = detect_mask();
+        let physical = detect_mask().context("Cannot prepare verified ROCr visibility for the installer subprocess")?;
         if !physical.is_empty() {
             masks[1].1 = Some(hip_visible_devices_for(&physical));
             masks[0].1 = Some(physical);
@@ -2382,6 +2382,7 @@ fn apply_script_gpu_visibility(
             command.env_remove(key);
         }
     }
+    Ok(())
 }
 
 fn run_verification_command(
@@ -7945,8 +7946,8 @@ fn run_script(
         if component.id == "aiter" {
             devices.sort_by_key(|gpu| gpu.gfx_arch.as_deref() != Some(gpu_archs.as_str()));
         }
-        crate::gpu::runtime_device_mask(&devices).unwrap_or_default()
-    });
+        crate::gpu::runtime_device_mask(&devices)
+    })?;
 
     if let Some(uid) = mlstack_target_uid.as_deref() {
         command.env("MLSTACK_TARGET_UID", uid);
@@ -9045,10 +9046,10 @@ mod tests {
         fn resolved(
             exports: HashMap<String, String>,
             process: impl Fn(&str) -> Option<String>,
-            detect: impl FnOnce() -> String,
+            detect: impl FnOnce() -> Result<String>,
         ) -> [Option<String>; 3] {
             let mut cmd = Command::new("sh");
-            apply_script_gpu_visibility(&mut cmd, gpu_visibility_with(&exports, process), detect);
+            apply_script_gpu_visibility(&mut cmd, gpu_visibility_with(&exports, process), detect).unwrap();
             GPU_VISIBILITY_KEYS.map(|key| {
                 cmd.get_envs()
                     .find(|(name, _)| *name == key)
@@ -9073,13 +9074,42 @@ mod tests {
             [None, None, Some("2".into())],
         );
         assert_eq!(
-            resolved(HashMap::new(), |_| None, || "1,3".into()),
+            resolved(HashMap::new(), |_| None, || Ok("1,3".into())),
             [Some("1,3".into()), Some("0,1".into()), None],
         );
         assert_eq!(
-            resolved(HashMap::new(), |_| None, String::new),
+            resolved(HashMap::new(), |_| None, || Ok(String::new())),
             [None, None, None],
         );
+    }
+
+    #[test]
+    fn script_visibility_refuses_mixed_unresolved_physical_identities_before_spawn() {
+        let gpu = |slot: &str, uuid: Option<&str>, ordinal| crate::gpu::AmdGpu {
+            pci_slot: slot.into(),
+            pci_device_id: String::new(),
+            marketing_name: None,
+            gfx_arch: None,
+            vram_bytes: None,
+            is_integrated: false,
+            uuid: uuid.map(str::to_owned),
+            runtime_gpu_ordinal: ordinal,
+        };
+        let devices = [gpu("02:00.0", Some("GPU-af"), None), gpu("03:00.0", None, Some(2))];
+        let tmp = tempfile::tempdir().unwrap();
+        let started = tmp.path().join("started");
+        let result = (|| -> Result<()> {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg("touch \"$1\"").arg("_").arg(&started);
+            apply_script_gpu_visibility(&mut command, gpu_visibility_with(&HashMap::new(), |_| None),
+                || crate::gpu::runtime_device_mask(&devices))?;
+            command.status()?;
+            Ok(())
+        })();
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("verified ROCr visibility"));
+        assert!(error.contains("02:00.0") || error.contains("03:00.0"), "{error}");
+        assert!(!started.exists(), "unresolved identities must not start the child");
     }
 
     #[test]

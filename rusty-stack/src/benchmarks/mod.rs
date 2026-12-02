@@ -587,6 +587,34 @@ def _llama_cpp():
             "errors": ["no GGUF model found"],
         }, ["no GGUF model found"]
 
+    scope_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.realpath(bench))),
+        ".mlstack-verified-rocr-visible-devices",
+    )
+    if os.path.lexists(scope_path):
+        try:
+            if os.path.islink(scope_path) or not os.path.isfile(scope_path):
+                raise ValueError("invalid device scope file")
+            with open(scope_path, encoding="ascii") as stream:
+                contents = stream.read(4096)
+            if not contents.endswith("\n") or "\n" in contents[:-1]:
+                raise ValueError("invalid device scope record")
+            scope = contents[:-1]
+            tokens = scope.split(",")
+            if len({token.lower() for token in tokens}) != len(tokens) or not all(
+                token.startswith("GPU-") and token[4:] and
+                all(c in "0123456789abcdefABCDEF" for c in token[4:])
+                for token in tokens
+            ):
+                raise ValueError("invalid device scope UUIDs")
+            current_rocr = os.environ.get("ROCR_VISIBLE_DEVICES")
+            if current_rocr is not None and current_rocr != scope:
+                raise ValueError("requested ROCr mask differs from the installed device scope")
+            os.environ["ROCR_VISIBLE_DEVICES"] = scope
+        except (OSError, UnicodeError, ValueError) as err:
+            errors = [str(err)]
+            return False, {"name": "llama-cpp", "success": False, "metrics": {}, "errors": errors}, errors
+
     indices, gpu_names, gpu_vram, gpu_cus, gpu_arch = _gpu_info_from_env()
     if not indices:
         elapsed = int((time.perf_counter() - start) * 1000)
@@ -2860,8 +2888,8 @@ mod tests {
         let function = &tail[..end];
         let dir = env::temp_dir().join(format!("llama-partial-fail-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let bench = dir.join("llama-bench");
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let bench = dir.join("bin/llama-bench");
         fs::write(&bench, r##"#!/bin/sh
 if [ "$ROCR_VISIBLE_DEVICES" = "GPU-a" ]; then
   printf '[{"n_prompt":512,"n_gen":0,"avg_ts":1.25,"stddev_ts":0.1}]'
@@ -2896,6 +2924,15 @@ print("OUTCOME=" + json.dumps(result))
         assert_eq!(result["success"], false, "partial failure must not pass: {result}");
         assert!(result["errors"].as_array().unwrap().iter().any(|e| e.as_str().unwrap().contains("exited 7")));
         assert_eq!(result["metrics"]["prefill_512_tps_gpu0"], 1.25);
+        fs::write(dir.join(".mlstack-verified-rocr-visible-devices"), "GPU-a\n").unwrap();
+        let scoped = std::process::Command::new("python3")
+            .arg(&script_path)
+            .env("ROCR_VISIBLE_DEVICES", "GPU-a,GPU-b")
+            .output().expect("run scoped benchmark fixture");
+        let stdout = String::from_utf8_lossy(&scoped.stdout);
+        assert!(scoped.status.success(), "{scoped:?}");
+        assert!(stdout.contains("requested ROCr mask differs from the installed device scope"), "{stdout}");
+        assert!(!stdout.contains("exited 7"), "the wider mask must not run a child");
         let _ = fs::remove_dir_all(&dir);
     }
 

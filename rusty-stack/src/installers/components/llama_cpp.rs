@@ -54,6 +54,8 @@ const DEFAULT_BRANCH: &str = "main";
 const PUBLIC_RELEASE_DOWNLOADS: &str =
     "https://github.com/scooter-lacroix/Stan-s-ML-Stack/releases/download";
 
+const VERIFIED_VISIBILITY_FILENAME: &str = ".mlstack-verified-rocr-visible-devices";
+
 /// Reviewed Bonsai fork revision with the CPU build fix used for the binary release.
 /// Explicit repository and branch overrides remain untouched.
 const DEFAULT_SOURCE_REVISION: &str = "8317454b64456fd372b21f6218f435376578b49c";
@@ -445,6 +447,35 @@ impl LlamaCppInstaller {
         self.ensure_bin_dir_is_safe_to_write(&self.config.install_bin_dir(home))
     }
 
+    #[cfg(unix)]
+    fn record_verified_rocr_scope(&self, home: &str) -> Result<(), String> {
+        let shared = crate::installer::load_mlstack_env_exports(home);
+        let [(_, rocr), (_, hip), (_, cuda)] = crate::installer::selected_gpu_visibility(&shared);
+        let Some(rocr) = rocr.as_deref().or_else(|| shared.get("ROCR_VISIBLE_DEVICES").map(String::as_str)) else {
+            return Ok(());
+        };
+        if !is_canonical_uuid_mask(rocr) {
+            return Ok(());
+        }
+        let inventory = crate::gpu::detect_amd_gpus();
+        let (selected, error) = crate::gpu::select_discrete_gpus_for_visibility(
+            &inventory, Some(rocr), hip.as_deref(), cuda.as_deref(),
+        );
+        // Persist only a verified, unambiguous UUID base whose positions will
+        // retain their meaning. Narrowing a larger base requires preserving
+        // the original alias mapping, not freezing a reinterpreted ordinal.
+        if error.is_some() || crate::gpu::runtime_device_mask(&selected).ok().as_deref() != Some(rocr) {
+            return Ok(());
+        }
+        let path = self.config.install_prefix_path(home).join(VERIFIED_VISIBILITY_FILENAME);
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path)
+            .map_err(|err| format!("create launcher device scope {}: {err}", path.display()))?;
+        writeln!(file, "{rocr}")
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::File::open(self.config.install_prefix_path(home))?.sync_all())
+            .map_err(|err| format!("write launcher device scope {}: {err}", path.display()))
+    }
+
     fn ensure_bin_dir_is_safe_to_write(&self, bin_dir: &Path) -> Result<(), String> {
         let active = bin_dir.with_file_name(ACTIVE_GENERATION);
         match fs::symlink_metadata(&active) {
@@ -520,9 +551,10 @@ impl LlamaCppInstaller {
             format!("LLAMA_TOOL={}\n", shell_single_quote(tool))
         };
         let visibility_setup = llama_visibility_mask_shell("\"$HOME/.mlstack_env\"");
+        let device_scope = verified_rocr_scope_shell();
         let library_setup = llama_library_path_setup();
         format!(
-            "#!/bin/sh\n# rusty-stack Rusty Llama launcher: run llama-server with the stack env.\n{visibility_setup}LLAMA_HOME={home_expr}\n{resolve_active}{library_setup}{tool_select}exec \"$LLAMA_HOME/bin/$LLAMA_TOOL\" \"$@\"\n"
+            "#!/bin/sh\n# rusty-stack Rusty Llama launcher: run llama-server with the stack env.\n{visibility_setup}LLAMA_HOME={home_expr}\n{resolve_active}{device_scope}{library_setup}{tool_select}exec \"$LLAMA_HOME/bin/$LLAMA_TOOL\" \"$@\"\n"
         )
     }
 
@@ -575,6 +607,7 @@ impl LlamaCppInstaller {
                 ));
                 match candidate
                     .download_prebuilt_binary_in_home(&plan, home)
+                    .and_then(|_| candidate.record_verified_rocr_scope(home))
                     .and_then(|_| candidate.verify_generation_startup(home))
                 {
                     Ok(()) => false,
@@ -604,6 +637,7 @@ impl LlamaCppInstaller {
                 .map_err(|e| format!("create llama.cpp build tree: {e}"))?;
             candidate.config.build_dir = Some(utf8_path(&build.path().join("source"))?.into());
             candidate.run_source_install_inner(home, false)?;
+            candidate.record_verified_rocr_scope(home)?;
             candidate.verify_generation_startup(home)?;
         }
         let verification = verify_binary_from_bin(
@@ -2129,9 +2163,10 @@ fn verify_binary_linkage(home: &str, binary_path: &Path) -> Result<(), String> {
     // could validate a different provider than the executable will actually use.
     let env_file = Path::new(home).join(".mlstack_env");
     let env_setup = format!(
-        "{}\nLLAMA_HOME={}\nexport LLAMA_HOME\n{}",
+        "{}\nLLAMA_HOME={}\nexport LLAMA_HOME\n{}{}",
         llama_visibility_mask_shell(&shell_single_quote(&env_file.display().to_string())),
         shell_single_quote(&lib_dir.parent().unwrap_or(Path::new(".")).display().to_string()),
+        verified_rocr_scope_shell(),
         llama_library_path_setup(),
     );
 
@@ -2483,12 +2518,12 @@ fn run_rocm_tool_with_env(
     let library_setup = Path::new(program)
         .parent()
         .and_then(|p| p.parent())
-        .filter(|prefix| prefix.join("lib").is_dir())
         .map(|prefix| {
             format!(
-                "LLAMA_HOME={}\nexport LLAMA_HOME\n{}",
+                "LLAMA_HOME={}\nexport LLAMA_HOME\n{}{}",
                 shell_single_quote(&prefix.display().to_string()),
-                llama_library_path_setup()
+                verified_rocr_scope_shell(),
+                if prefix.join("lib").is_dir() { llama_library_path_setup() } else { "" },
             )
         })
         .unwrap_or_default();
@@ -2518,6 +2553,49 @@ fn run_rocm_tool_with_env(
 
 fn llama_visibility_mask_shell(quoted_env_file: &str) -> String {
     crate::gpu::source_gpu_environment_shell(quoted_env_file)
+}
+
+#[cfg(unix)]
+fn is_canonical_uuid_mask(mask: &str) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    mask.split(',').all(|token| {
+        token.strip_prefix("GPU-").is_some_and(|uuid| {
+            !uuid.is_empty() && uuid.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && seen.insert(uuid.to_ascii_lowercase())
+        })
+    })
+}
+
+/// Apply the UUID bound of the active generation, not the previous launcher.
+fn verified_rocr_scope_shell() -> String {
+    let script = r#"
+_scope_file="$LLAMA_HOME/REPLACE_VISIBILITY_FILENAME"
+if [ -e "$_scope_file" ] || [ -L "$_scope_file" ]; then
+    if [ -L "$_scope_file" ] || [ ! -f "$_scope_file" ] ||
+       ! IFS= read -r _scope < "$_scope_file"; then
+        echo "[llama-serve] cannot read the installed GPU scope" >&2; exit 125
+    fi
+    _scope_tail=$_scope
+    _scope_seen=,
+    while :; do
+        _scope_token=${_scope_tail%%,*}
+        case "$_scope_token" in GPU-?*) ;; *) exit 125 ;; esac
+        _scope_hex=${_scope_token#GPU-}
+        case "$_scope_hex" in *[!A-Fa-f0-9]*) exit 125 ;; esac
+        case "$_scope_seen" in *",$_scope_token,"*) exit 125 ;; esac
+        _scope_seen=$_scope_seen$_scope_token,
+        case "$_scope_tail" in *,*) _scope_tail=${_scope_tail#*,} ;; *) break ;; esac
+    done
+    if [ -n "$_had_rocr" ] && [ "$_saved_rocr" != "$_scope" ]; then
+        echo "[llama-serve] the requested ROCr mask differs from this generation's GPU scope" >&2; exit 125
+    fi
+    if [ -z "$_had_hip$_had_cuda" ] && [ "${ROCR_VISIBLE_DEVICES-}" != "$_scope" ]; then
+        unset HIP_VISIBLE_DEVICES CUDA_VISIBLE_DEVICES
+    fi
+    ROCR_VISIBLE_DEVICES=$_scope; export ROCR_VISIBLE_DEVICES
+fi
+"#;
+    script.replace("REPLACE_VISIBILITY_FILENAME", VERIFIED_VISIBILITY_FILENAME)
 }
 
 /// Add the active install's library directory exactly as the public launcher
@@ -3784,7 +3862,51 @@ printf '%s\n' "${ROCR_VISIBLE_DEVICES-UNSET}" "${HIP_VISIBLE_DEVICES-UNSET}" "${
             .status()
             .unwrap();
         assert!(status.success());
-        assert_eq!(fs::read_to_string(result).unwrap(), "\nGPU-abc\nUNSET\n");
+        assert_eq!(fs::read_to_string(&result).unwrap(), "\nGPU-abc\nUNSET\n");
+        fs::write(prefix.join(VERIFIED_VISIBILITY_FILENAME), "GPU-abc\n").unwrap();
+        let run_scoped = |rocr: Option<&str>| {
+            let mut cmd = std::process::Command::new(&launcher);
+            cmd.env_clear()
+                .env("HOME", home)
+                .env("MASK_RESULT", &result)
+                .env("HIP_VISIBLE_DEVICES", "0");
+            if let Some(rocr) = rocr { cmd.env("ROCR_VISIBLE_DEVICES", rocr); }
+            cmd.output().unwrap()
+        };
+        assert!(run_scoped(None).status.success());
+        assert_eq!(fs::read_to_string(&result).unwrap(), "GPU-abc\n0\nUNSET\n");
+        assert_eq!(run_scoped(Some("GPU-def")).status.code(), Some(125));
+
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_launcher_reads_the_device_scope_of_each_generation() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_str().unwrap();
+        let inst = LlamaCppInstaller::with_defaults();
+        let root = inst.config.install_prefix_path(home);
+        fs::create_dir_all(&root).unwrap();
+        let launcher = tmp.path().join("llama-serve");
+        fs::write(&launcher, inst.launcher_script()).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let generations = root.join(GENERATIONS_DIR);
+        fs::create_dir_all(&generations).unwrap();
+        let first = fake_generation(&generations, r#"printf '%s' "${ROCR_VISIBLE_DEVICES-}""#);
+        let second = fake_generation(&generations, r#"printf '%s' "${ROCR_VISIBLE_DEVICES-}""#);
+        fs::write(first.path().join(VERIFIED_VISIBILITY_FILENAME), "GPU-aaa\n").unwrap();
+        fs::write(second.path().join(VERIFIED_VISIBILITY_FILENAME), "GPU-bbb\n").unwrap();
+        let active = root.join(ACTIVE_GENERATION);
+        for (generation, expected) in [(first.path(), b"GPU-aaa"), (second.path(), b"GPU-bbb"), (first.path(), b"GPU-aaa")] {
+            if active.is_symlink() { fs::remove_file(&active).unwrap(); }
+            symlink(generation, &active).unwrap();
+            let output = std::process::Command::new(&launcher)
+                .env_clear().env("HOME", home).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, expected);
+        }
     }
 
     #[cfg(unix)]
