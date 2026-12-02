@@ -7,6 +7,12 @@ on:
       - 'desktop/**'
       - 'rusty-stack/src/core/fixtures/baseline_manifest.json'
   workflow_dispatch:
+    inputs:
+      profile_paint:
+        description: Run extra, non-gating native paint comparisons after acceptance measurements
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -43,6 +49,7 @@ jobs:
       - name: Test diagnostics, ELF provenance and Debian notice archives
         run: |
           node --test desktop/packaging/qa/*.test.mjs desktop/tests/ui/*.test.mjs
+          pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-native-uia.test.ps1
           python3 -B -m unittest discover -s desktop/packaging -p 'test_*.py'
       - name: Exercise Chromium UI interactions and axe accessibility
         run: |
@@ -197,7 +204,7 @@ jobs:
         id: native-ui
         env:
           # Runs only after the unmodified product workloads, never feeds their gate.
-          RUSTY_QA_CSS_ABLATIONS: '1'
+          RUSTY_QA_CSS_ABLATIONS: ${{ inputs.profile_paint && '1' || '0' }}
         run: |
           package=rusty-stack-desktop-linux-x86_64.AppImage
           bash desktop/packaging/native-ui.sh "dist/$package" native-ui-evidence rusty-stack/target/debug/rusty-stack

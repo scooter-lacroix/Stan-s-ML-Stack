@@ -160,14 +160,15 @@ function Find-AppControl {
 }
 
 function Wait-AppState {
-    param ([scriptblock] $Check, [string] $Label)
-    $timeout = [Diagnostics.Stopwatch]::StartNew()
-    while ($timeout.ElapsedMilliseconds -lt 7000) {
-        try { $result = & $Check } catch [System.Windows.Automation.ElementNotAvailableException] { $result = $null }
-        if ($result) { return $result }
+    param ([scriptblock] $AppStateProbe, [string] $AppStateDescription, [object[]] $AppStateArguments = @())
+    $stateTimer = [Diagnostics.Stopwatch]::StartNew()
+    while ($stateTimer.ElapsedMilliseconds -lt 7000) {
+        try { $stateMatch = & $AppStateProbe @AppStateArguments }
+        catch [System.Windows.Automation.ElementNotAvailableException] { $stateMatch = $null }
+        if ($stateMatch) { return $stateMatch }
         Start-Sleep -Milliseconds 120
     }
-    throw "Timed out waiting for the installed app's accessible $Label."
+    throw "Timed out waiting for the installed app's accessible $AppStateDescription."
 }
 
 function Assert-Focus {
@@ -175,32 +176,37 @@ function Assert-Focus {
     # UIAutomation FocusedElement may belong to another app. Read only the
     # focus property of a descendant already found within this app's HWND.
     $null = Wait-AppState {
-        $candidate = Find-AppControl $Name
+        param($expectedFocusName)
+        $candidate = Find-AppControl $expectedFocusName
         $null -ne $candidate -and $candidate.Current.HasKeyboardFocus
-    } "keyboard focus on '$Name'"
+    } "keyboard focus on '$Name'" -AppStateArguments @($Name)
 }
 
 if ($Route -eq 'Frames') {
     # Prove the input independently from the app recorder. No browser
     # debugging, clipboard interception, privilege/OS changes or JS injection.
     function Wait-WhileForeground {
-        param ([scriptblock] $Check, [string] $Label, [int] $TimeoutMs = 1400)
-        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        param ([scriptblock] $ForegroundProbe, [string] $ForegroundDescription, [object[]] $ForegroundArguments = @())
+        $foregroundTimer = [Diagnostics.Stopwatch]::StartNew()
         do {
             [RustyQaKeys]::AssertForeground($window)
-            try { $result = & $Check } catch [System.Windows.Automation.ElementNotAvailableException] { $result = $null }
+            try { $foregroundMatch = & $ForegroundProbe @ForegroundArguments }
+            catch [System.Windows.Automation.ElementNotAvailableException] { $foregroundMatch = $null }
             [RustyQaKeys]::AssertForeground($window)
-            if ($result) { return $result }
+            if ($foregroundMatch) { return $foregroundMatch }
             Start-Sleep -Milliseconds 32
-        } while ($deadline.ElapsedMilliseconds -lt $TimeoutMs)
-        throw "Timed out observing the installed app's $Label without leaving the owned HWND."
+        } while ($foregroundTimer.ElapsedMilliseconds -lt 1400)
+        throw "Timed out observing the installed app's $ForegroundDescription without leaving the owned HWND."
     }
 
     function Focus-AndPressEnter {
         param ([System.Windows.Automation.AutomationElement] $Control, [string] $Label)
         [RustyQaKeys]::AssertForeground($window)
         $Control.SetFocus()
-        $null = Wait-WhileForeground { $Control.Current.HasKeyboardFocus } "keyboard focus on '$Label'"
+        $null = Wait-WhileForeground {
+            param($expectedFocusControl)
+            $expectedFocusControl.Current.HasKeyboardFocus
+        } "keyboard focus on '$Label'" -ForegroundArguments @($Control)
         [RustyQaKeys]::Press($window, 13)
     }
 
@@ -227,15 +233,15 @@ if ($Route -eq 'Frames') {
     }
 
     function Find-RailLink {
-        param ([string] $Label)
+        param ([string] $ExactLinkName)
         $name = [System.Windows.Automation.PropertyCondition]::new(
-            [System.Windows.Automation.AutomationElement]::NameProperty,$Label)
+            [System.Windows.Automation.AutomationElement]::NameProperty,$ExactLinkName)
         $type = [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Hyperlink)
         $condition = [System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@($name,$type))
-        $links = $automation.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
-        if ($links.Count -gt 1) { throw "Accessible rail link '$Label' was not unique in the installed app." }
-        if ($links.Count -eq 1) { return $links[0] }
+        $linkMatches = $automation.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+        if ($linkMatches.Count -gt 1) { throw "Accessible rail link '$ExactLinkName' was not unique in the installed app." }
+        if ($linkMatches.Count -eq 1) { return $linkMatches[0] }
     }
 
     function Find-VerifiedRailPoint {
@@ -247,7 +253,10 @@ if ($Route -eq 'Frames') {
                 throw 'The real rail link is offscreen and exposes no standard UIA ScrollItemPattern.'
             }
             $pattern.ScrollIntoView() # No synthetic focus or invocation.
-            $null = Wait-WhileForeground { -not $Link.Current.IsOffscreen } 'the active rail link in view'
+            $null = Wait-WhileForeground {
+                param($expectedRailLink)
+                -not $expectedRailLink.Current.IsOffscreen
+            } 'the active rail link in view' -ForegroundArguments @($Link)
         }
         $bounds = $Link.Current.BoundingRectangle
         if ($bounds.IsEmpty -or $bounds.Width -le 1 -or $bounds.Height -le 1) {
@@ -286,12 +295,14 @@ if ($Route -eq 'Frames') {
         $known = @('Overview','Components','Checks','Guided setup','Cancel frame capture','Measure frame timing',
             'Start 8-second capture','Frame timing results','Show frame timing JSON','Frame timing JSON',
             'Your ML workstation.','Explore components.','Check your workstation.','Search components')
-        $name = $focused.Current.Name
-        return @{name=$(if ($name -cin $known) { $name }); controlType=$focused.Current.ControlType.ProgrammaticName}
+        $observedName = $focused.Current.Name
+        $safeName = $null
+        if ($observedName -cin $known) { $safeName = $observedName }
+        return @{name=$safeName; controlType=$focused.Current.ControlType.ProgrammaticName}
     }
 
-    $links = @{}
-    $labels = @{checks='Checks';overview='Overview';components='Components'}
+    $railLinks = @{}
+    $railLabels = @{checks='Checks';overview='Overview';components='Components'}
     $titles = @{checks='Check your workstation.';overview='Your ML workstation.';components='Explore components.'}
     $captureDurationMs = 8000
     $edgeGraceMs = 250
@@ -317,7 +328,7 @@ if ($Route -eq 'Frames') {
     function Read-FrameReceipt {
         [RustyQaKeys]::AssertForeground($window)
         $reopenPressed = $watch.Elapsed.TotalMilliseconds
-        if ($null -eq (Find-AppControl $titles.checks)) { Focus-AndPressEnter $links.checks 'Checks' }
+        if ($null -eq (Find-AppControl $titles.checks)) { Focus-AndPressEnter $railLinks.checks 'Checks' }
         $null = Wait-WhileForeground { Find-AppControl 'Frame timing results' } 'retained frame timing results'
         $reopenObserved = $watch.Elapsed.TotalMilliseconds
         $field = Find-AppControl 'Frame timing JSON'
@@ -336,16 +347,24 @@ if ($Route -eq 'Frames') {
 
     try {
         foreach ($key in @('checks','overview','components')) {
-            $label = $labels[$key]
-            $links[$key] = Wait-AppState { Find-RailLink $label } "navigation link '$label'"
+            $railName = $railLabels[$key]
+            # A separate probe argument avoids PowerShell dynamic scope
+            # binding the requested link to the polling description.
+            $railLinks[$key] = Wait-AppState {
+                param($requestedRailName)
+                Find-RailLink $requestedRailName
+            } "navigation link '$railName'" -AppStateArguments @($railName)
         }
         $stage = 'prepare-opt-in-diagnostics'
-        Focus-AndPressEnter $links.checks 'Checks'
+        Focus-AndPressEnter $railLinks.checks 'Checks'
         $begin = Wait-AppState { Find-AppControl 'Measure frame timing' } 'optional frame timing control'
         Focus-AndPressEnter $begin 'Measure frame timing'
         $confirm = Wait-AppState { Find-AppControl 'Start 8-second capture' } 'explicit frame timing confirmation'
         $confirm.SetFocus()
-        $null = Wait-WhileForeground { $confirm.Current.HasKeyboardFocus } 'capture confirmation focus'
+        $null = Wait-WhileForeground {
+            param($confirmationControl)
+            $confirmationControl.Current.HasKeyboardFocus
+        } 'capture confirmation focus' -ForegroundArguments @($confirm)
         $watch.Restart()
         $stage = 'arm-capture'
         $armPressed = $watch.Elapsed.TotalMilliseconds
@@ -362,8 +381,8 @@ if ($Route -eq 'Frames') {
         for ($turn = 0; $turn -lt 16; $turn++) {
             $to = if (($turn % 2) -eq 0) { 'components' } else { 'overview' }
             $inProgress = @{fromRoute=$from;route=$to}
-            $activeLink = $links[$from]
-            $targetLink = $links[$to]
+            $activeLink = $railLinks[$from]
+            $targetLink = $railLinks[$to]
             $oldTitle = $titles[$from]
             $title = $titles[$to]
 
@@ -374,8 +393,9 @@ if ($Route -eq 'Frames') {
             $stage = 'focus-current-rail-with-pointer'
             [RustyQaKeys]::ClickOwnedPoint($window,$point.x,$point.y)
             $same = Wait-WhileForeground {
-                if ($activeLink.Current.HasKeyboardFocus) { Find-AppControl $oldTitle }
-            } 'pointer focus on the unchanged route'
+                param($expectedPointerLink,$expectedExistingHeading)
+                if ($expectedPointerLink.Current.HasKeyboardFocus) { Find-AppControl $expectedExistingHeading }
+            } 'pointer focus on the unchanged route' -ForegroundArguments @($activeLink,$oldTitle)
             $pointer.link = $activeLink.Current.Name
             $pointer.heading = $same.Current.Name
             $pointer.observedMs = $watch.Elapsed.TotalMilliseconds
@@ -391,7 +411,10 @@ if ($Route -eq 'Frames') {
                 [RustyQaKeys]::ReverseTab($window)
             }
             $inProgress.tabPressedMs = $tabAt
-            $null = Wait-WhileForeground { $targetLink.Current.HasKeyboardFocus } "keyboard focus on '$to'"
+            $null = Wait-WhileForeground {
+                param($expectedTargetLink)
+                $expectedTargetLink.Current.HasKeyboardFocus
+            } "keyboard focus on '$to'" -ForegroundArguments @($targetLink)
             $inProgress.tabFocusedLink = $targetLink.Current.Name
             $inProgress.tabObservedMs = $watch.Elapsed.TotalMilliseconds
 
@@ -400,9 +423,10 @@ if ($Route -eq 'Frames') {
             $inProgress.pressedMs = $watch.Elapsed.TotalMilliseconds
             [RustyQaKeys]::Press($window,13)
             $heading = Wait-WhileForeground {
-                $node = Find-AppControl $title
+                param($expectedRouteHeading)
+                $node = Find-AppControl $expectedRouteHeading
                 if ($null -ne $node -and -not $node.Current.IsOffscreen) { $node }
-            } "visible route heading '$title'"
+            } "visible route heading '$title'" -ForegroundArguments @($title)
             $inProgress.heading = $heading.Current.Name
             $inProgress.observedMs = $watch.Elapsed.TotalMilliseconds
             $observations.Add($inProgress)
@@ -478,7 +502,7 @@ $destinations = @{
     'Guide' = @('Checks', 'Guided setup', 'Set up your stack.')
 }
 $origin, $destination, $title = $destinations[$Route]
-$before = Wait-AppState { Find-AppControl $origin } "navigation item '$origin'"
+$before = Wait-AppState { param($expectedOrigin) Find-AppControl $expectedOrigin } "navigation item '$origin'" -AppStateArguments @($origin)
 $before.SetFocus()
 Assert-Focus $origin
 $keys = @()
@@ -489,7 +513,7 @@ if ($origin -ne $destination) {
 }
 [RustyQaKeys]::Press($window, 13) # VK_RETURN
 $keys += 'Enter'
-$heading = Wait-AppState { Find-AppControl $title } "route heading '$title'"
+$heading = Wait-AppState { param($expectedHeading) Find-AppControl $expectedHeading } "route heading '$title'" -AppStateArguments @($title)
 if ($Route -eq 'Catalog') {
     $null = Wait-AppState { Find-AppControl 'Select ROCm for review' } 'live catalog component checkbox'
 }

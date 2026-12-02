@@ -256,8 +256,7 @@ async function optionalCssAblations() {
       topbarSheen:[".topbar{box-shadow:none!important}"],
       heroScrim:[".hero::before,.hero::after{background-image:none!important}"],
       heroClip:[".hero{border-radius:0!important}"],
-      originalCatalogBorder:[".component.surface{border-color:var(--line)!important;border-radius:var(--radius)!important;background:var(--panel)!important;border-image:none!important}"],
-      squareCatalogBorder:[".component.surface{border:1px solid var(--line)!important;border-radius:0!important;background:var(--panel)!important;border-image:none!important}"],
+      catalogCorners:[".component{border-radius:0!important}"],
       otherSurfaceCorners:[".surface:not(.component){border-radius:0!important}"],
       smallCorners:[".badge,.icon-box{border-radius:0!important}"]
     };

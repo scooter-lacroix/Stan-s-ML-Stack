@@ -22,8 +22,8 @@ const allowed = new Map([
   ["/","index.html"], ["/app.css","app.css"], ["/app.mjs","app.mjs"], ["/presentation.mjs","presentation.mjs"],
   ["/reports.mjs","reports.mjs"], ["/checks-view.mjs","checks-view.mjs"], ["/atelier.svg","atelier.svg"], ["/mark.svg","mark.svg"]
 ]);
-for (const name of ["frame-diagnostics.mjs","frame-timing.mjs","panel-corner.png"]) allowed.set("/"+name,name);
-const mime = new Map([[".html","text/html"], [".css","text/css"], [".mjs","text/javascript"], [".svg","image/svg+xml"], [".png","image/png"]]);
+for (const name of ["frame-diagnostics.mjs","frame-timing.mjs"]) allowed.set("/"+name,name);
+const mime = new Map([[".html","text/html"], [".css","text/css"], [".mjs","text/javascript"], [".svg","image/svg+xml"]]);
 const server = createServer(async (req,res) => {
   const file = allowed.get(new URL(req.url,"http://127.0.0.1").pathname);
   if (!file) { res.writeHead(404).end(); return; }
@@ -257,20 +257,6 @@ const runAll = async () => {
     await wide.getByRole("navigation").getByRole("link",{name:"Components"}).click();
     await wide.getByRole("heading",{name:"Explore components."}).waitFor();
     assert.equal(await wide.locator(".component").count(),catalog.length);
-    const cardPaint = wide.locator(".component").first();
-    const paint = await cardPaint.evaluate(async card => {
-      const source = new URL("./panel-corner.png",document.baseURI).href;
-      const css = getComputedStyle(card);
-      if (!css.borderImageSource.includes(source)) return null;
-      const image = new Image();
-      image.src = source;
-      await image.decode();
-      return [image.naturalWidth,image.naturalHeight,css.borderImageSlice];
-    });
-    assert.deepEqual(paint,[80,80,"36 fill"],"The actual local nine-slice must be available and decodable, not a transparent failed asset.");
-    await wide.emulateMedia({forcedColors:"active"});
-    assert.equal(await cardPaint.evaluate(card=>getComputedStyle(card).borderImageSource),"none","The system border must take over in forced colors.");
-    await wide.emulateMedia({forcedColors:"none"});
     await audit(wide,"full catalog at 1440");
     await wide.evaluate(() => {
       window.mountedCards = [...document.querySelectorAll("#catalog-list .component")];

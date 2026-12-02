@@ -274,9 +274,11 @@ This uses a software virtual display. Native WebKit frame intervals are
 scheduling observations, not proof of physical compositor presentation,
 GPU use, or sustained 60 fps on a low-end workstation.
 
-For optional stylesheet profiling, set `RUSTY_QA_CSS_ABLATIONS=1` on the local
-native-ui invocation. A new test session after the ordinary screenshots and
-matched controls repeats the fixed interaction workload on unmodified assets,
-then with decorative artwork painting suppressed, then with the earlier
-auto-fit/unstable-gutter behavior. These are independent temporary CSSOM
-overrides, not product settings or a replacement for the default comparison.
+For optional stylesheet profiling, enable `profile_paint` on a manual workflow
+run, or set `RUSTY_QA_CSS_ABLATIONS=1` on the local native-ui invocation.
+These extra sessions are off in normal PR runs. After the unmodified product
+and matched-control measurements, compare individual header paint, hero
+clipping/overlay, card contours and badge/icon contours in forward and
+reverse order, bracketing the experiment with unmodified references. Each is
+a temporary change in a disposable native test session, not an end-user
+preference or an input to the acceptance gate.

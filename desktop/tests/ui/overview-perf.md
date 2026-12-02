@@ -74,37 +74,20 @@ equivalence alone is not sufficient reason to add the CSS variant below.
    heading and thin chip traces. Do not replace a tested frame/visual
    regression with a higher threshold or by hiding a rendered element.
 
-## Static catalog card contour
+## Rejected static catalog card contour
 
-A later native diagnostic implicated the collection of soft card shapes rather
-than the hero art alone. The catalog's noninteractive outer card panel now
-uses one shared local 80×80 RGBA nine-slice. It still looks rounded: only the
-implementation of the 17 px radius / 1 px outline / flat fill changes. Its
-checkbox, text, semantic article, keyboard outline and responsive grid remain
-independent controls. Forced-color modes retain the normal system border.
+A 2,746-byte local prepainted nine-slice closely matched the rounded card
+contour in both Chromium and WebKit at 600, 1000 and 1600 CSS px, at DPR 1
+and 2 (peak edge difference 14/255; forced colors identical). In interleaved
+software WPE trials it improved navigation/filtering p95/p99 from 27/32 to
+21/26 ms, but three >34 ms intervals remained in both. The WPE fixture is
+not the shipping WebKitGTK, so we tested the actual package before accepting
+the additional asset and palette coupling.
 
-The PNG can be regenerated with Python/Pillow; the normal palette must match
-`--line` and `--panel`. No runtime image or layout generator is included.
-
-```python
-from PIL import Image, ImageDraw
-s = 16  # 2x master, 8x supersampling
-im = Image.new("RGBA", (40*s, 40*s))
-d = ImageDraw.Draw(im)
-d.rounded_rectangle((0, 0, 40*s-1, 40*s-1), radius=17*s, fill="#362f39")
-d.rounded_rectangle((s, s, 39*s-1, 39*s-1), radius=16*s, fill="#1a171d")
-im.resize((80, 80), Image.Resampling.LANCZOS).save("panel-corner.png", optimize=True)
-```
-
-The 2,746-byte checked image SHA-256 is
-`163a9ce82b9b48e7757d21ccbb3e1572a88a520c09cbec06f5e5cd5a45289a4d`.
-A previous CSS `image-set` variant left the panel transparent on WebKit DPR 2
-and was rejected. The single-file version preserved the layout, accessibility
-snapshot, focus and checkbox outlines in Chromium and WebKit at 600 / 1000 /
-1600 CSS pixels and DPR 1 / 2. Normal screenshot edge deltas reached 14/255
-per channel in Chromium and 10/255 in WebKit; forced-color renders matched.
-Eight reversed-order software WPE blocks (32 navigation/filter/clear cycles per
-variant) gave p95/p99 **27/32 → 21/26 ms**; intervals above 34 ms stayed at
-three. That motivates a genuine packaged comparison, not a native passthrough
-or a claim about physical display timing. The native diagnostics reapply the
-actual original CSS/disable the nine-slice after the unmodified product gate.
+The [Ubuntu 26 packaged run](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/46874777120)
+did not reproduce a clear gain: the diagnostic nine-slice references measured
+p95/p99 37/64 then 32/38 ms; restoring the original CSS in the same session
+gave 37/41 and 32/42 ms. The unmodified candidate itself measured 40/46 ms
+and failed the unchanged navigation gate. We removed the image, kept the
+original CSS borders and retained the findings rather than shipping extra
+code on the strength of a browser fixture.
