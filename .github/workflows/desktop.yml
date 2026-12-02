@@ -13,6 +13,11 @@ on:
         required: false
         type: boolean
         default: false
+      profile_dom:
+        description: Collect an optional matched WebDriver DOM timing receipt after native acceptance workloads
+        required: false
+        type: boolean
+        default: false
       profile_webkit:
         description: Investigate rendering with allowlisted WebKit marks in a private disposable namespace
         required: false
@@ -217,6 +222,12 @@ jobs:
         id: native-ui
         env:
           # Runs only after the unmodified product workloads, never feeds their gate.
+          RUSTY_QA_DOM_COST: >-
+            ${{ (inputs.profile_dom ||
+            (github.event_name == 'pull_request' && github.run_attempt == '1' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            contains(github.event.pull_request.body, format('Measure synchronous DOM work at {0}.', github.event.pull_request.head.sha))))
+            && '1' || '0' }}
           RUSTY_QA_CSS_ABLATIONS: ${{ inputs.profile_paint && '1' || '0' }}
         run: |
           package=rusty-stack-desktop-linux-x86_64.AppImage

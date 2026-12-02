@@ -470,6 +470,34 @@ try {
   const optionalCapture = await verifyOptionalCapture();
   await writeFile(path.join(out,"native-opt-in-capture.json"),JSON.stringify(optionalCapture,null,2)+"\n");
   console.log("Verified the optional recorder on the packaged asset protocol: explicit load, start, cancel, truthful readonly result.");
+  if (process.env.RUSTY_QA_DOM_COST==="1") {
+    // The ordinary frame, scroll and package reports are already complete.
+    // Never read this optional evidence to make an acceptance decision.
+    try {
+      const {runDomCostDiagnostic}=await import("./native-dom-cost.mjs");
+      let matchingViewport;
+      const report=await runDomCostDiagnostic({
+        open:openPackagedSession,close:closePackagedSession,catalogSize:manifest.components.length,
+        execute:execution,workload:()=>runNavigationTyping({navigate,element,api,xdo}),
+        prepare:async (mode,{win})=>{
+          const bounds=await resize(win,1600,960);
+          const viewport={width:bounds.width,height:bounds.height};
+          if (mode==="product") matchingViewport=viewport;
+          else {
+            assert.deepEqual(viewport,matchingViewport,"DOM diagnostic viewports must match");
+            await api("POST","/session/"+id+"/url",{url:"about:blank"});
+            assert.equal(await execution("return location.href;"),"about:blank");
+            await execution(installSimpleInteractivePage);
+          }
+          parkPointer();
+        }
+      });
+      await writeFile(path.join(out,"native-linux-dom-cost.json"),JSON.stringify(report,null,2)+"\n");
+      console.log("Optional native DOM-cost diagnostic: "+report.status+" (does not feed the frame gate).");
+    } catch {
+      console.warn("Optional native DOM-cost diagnostic could not produce evidence.");
+    }
+  }
   console.log("Verified real native AppImage, 9 screenshots, responsive layout, catalog search, keyboard focus, guide navigation, native workbench scrolling and genuine bench --list through the host.");
 } finally {
   if (id) await api("DELETE","/session/" + id,undefined,5000).catch(error => console.error(error.message));
