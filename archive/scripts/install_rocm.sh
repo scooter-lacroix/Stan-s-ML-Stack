@@ -1506,7 +1506,7 @@ install_rocm() {
         # Handle different package managers
         if [ "$package_manager" = "pacman" ]; then
             # =====================================================================
-            # ARCH LINUX - Use AUR packages or official tarballs
+            # ARCH LINUX - Use AUR packages
             # =====================================================================
             print_step "Detected Arch Linux - using AUR packages for ROCm installation"
             echo
@@ -1514,7 +1514,7 @@ install_rocm() {
             echo -e "${YELLOW}ROCm on Arch Linux is typically installed via AUR packages.${RESET}"
             echo
             echo "1) Install via AUR helper (yay/paru) - Recommended"
-            echo "2) Install official AMD tarball manually"
+            echo "2) Unavailable: archived AMD tarball path retired"
             echo "3) Skip ROCm installation (install manually later)"
             echo
 
@@ -1547,7 +1547,7 @@ install_rocm() {
                         echo "  sudo pacman -S --needed base-devel git"
                         echo "  git clone https://aur.archlinux.org/yay.git && cd yay && makepkg -si"
                         echo
-                        echo -e "${CYAN}Alternatively, choose option 2 to use official tarballs.${RESET}"
+                        echo -e "${CYAN}Choose option 3 and follow AMD's current installation guide instead.${RESET}"
                         return 1
                     fi
 
@@ -1799,62 +1799,14 @@ EOF" "Creating ROCm environment profile"
                     ;;
 
                 2)
-                    # Official tarball installation for Arch Linux
-                    print_warning "Official tarball installation is experimental on Arch Linux"
-                    print_step "Downloading ROCm ${ROCM_VERSION} tarball..."
-
-                    # Use the official AMD tarball download URL
-                    # Format: https://rocm.docs.amd.com/projects/install-on-linux/en/latest/install/native-install/install.html
-                    ROCM_TARBALL_DIR="/tmp/rocm-tarball-$$"
-                    mkdir -p "$ROCM_TARBALL_DIR"
-
-                    # Download URL for the Linux tarball
-                    ROCM_TARBALL_URL="https://download.amd.com/rocm/releases/${ROCM_VERSION}/rocm-rel-${ROCM_VERSION}.tar.gz"
-
-                    print_step "Downloading from: $ROCM_TARBALL_URL"
-                    if ! wget -q --show-progress "$ROCM_TARBALL_URL" -O "$ROCM_TARBALL_DIR/rocm.tar.gz"; then
-                        # Try alternative URL format
-                        ROCM_TARBALL_URL="https://repo.radeon.com/rocm/rocm-releases/${ROCM_VERSION}/rocm-rel-${ROCM_VERSION}.tar.gz"
-                        print_step "Trying alternative URL: $ROCM_TARBALL_URL"
-                        if ! wget -q --show-progress "$ROCM_TARBALL_URL" -O "$ROCM_TARBALL_DIR/rocm.tar.gz"; then
-                            print_error "Failed to download ROCm tarball"
-                            echo -e "${YELLOW}Please download manually from:${RESET}"
-                            echo "  https://rocm.docs.amd.com/en/latest/install/native_install/install.html"
-                            rm -rf "$ROCM_TARBALL_DIR"
-                            return 1
-                        fi
-                    fi
-
-                    print_success "Downloaded ROCm tarball"
-                    print_step "Extracting to /opt/rocm..."
-
-                    # Create /opt/rocm directory
-                    execute_command "sudo mkdir -p /opt/rocm" "Creating ROCm directory"
-
-                    # Extract the tarball
-                    execute_command "sudo tar -xzf '$ROCM_TARBALL_DIR/rocm.tar.gz' -C /opt/rocm --strip-components=1" "Extracting ROCm tarball"
-
-                    # Clean up
-                    rm -rf "$ROCM_TARBALL_DIR"
-
-                    # Set up environment
-                    print_step "Configuring ROCm environment..."
-                    execute_command "sudo tee /etc/profile.d/rocm.sh << 'EOF'
-# ROCm Environment (Arch Linux - Tarball)
-export ROCm_PATH=/opt/rocm
-export HIP_PATH=/opt/rocm/hip
-export HSA_PATH=/opt/rocm/hsa
-export PATH=\$PATH:/opt/rocm/bin:/opt/rocm/hip/bin
-export LD_LIBRARY_PATH=\$LD_LIBRARY_PATH:/opt/rocm/lib:/opt/rocm/lib64
-export AMDGPU_ASIC_ID_TABLE_PATH=/usr/share/libdrm/amdgpu.ids
-export AMDGPU_ASIC_ID_TABLE_PATHS=/usr/share/libdrm
-EOF" "Creating ROCm environment profile"
-
-                    execute_command "sudo chmod +x /etc/profile.d/rocm.sh" "Setting profile permissions"
-
-                    print_success "ROCm tarball installed successfully!"
-                    print_step "Please log out and log back in for environment changes to take effect."
-                    return 0
+                    # Preserve the historical option number for pre-seeded callers,
+                    # but fail closed: this archive has no repository-pinned digest
+                    # for authenticating the downloaded executable content.
+                    print_error "The archived AMD tarball installation path has been retired."
+                    print_step "No files were downloaded or installed."
+                    echo -e "${YELLOW}Use AMD's current installation guide for a supported manual installation:${RESET}"
+                    echo "  https://rocm.docs.amd.com/en/latest/install/install-methods.html"
+                    return 1
                     ;;
 
                 3)

@@ -12,7 +12,7 @@ Please use the unified `rusty` CLI instead:
 
 Build from source: cd rusty-stack && cargo build --release
 
-This script is maintained for backward compatibility only.
+This script is retained for historical reference; execution is disabled.
 
 Author: Stanley Chisango (Scooter Lacroix)
 Email: scooterlacroix@gmail.com
@@ -24,11 +24,29 @@ If this code saved you time, consider buying me a coffee! ☕
 "Code is like humor. When you have to explain it, it's bad!" - Cory House
 """
 
+import sys
+
+
+_ARCHIVED_INSTALLER_MESSAGE = (
+    "This archived Python installer is disabled because its sudo credential "
+    "handling is unsafe. Use the supported `rusty-stack` TUI or `rusty` CLI instead."
+)
+
+
+def _archived_installer_disabled() -> int:
+    """Fail closed before the legacy installer can request credentials."""
+    print(_ARCHIVED_INSTALLER_MESSAGE, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_archived_installer_disabled())
+
+
 # Debug mode - set to True to enable debug mode
 DEBUG_MODE = True
 
 import os
-import sys
 import time
 import subprocess
 import platform
@@ -1756,54 +1774,9 @@ class MLStackInstallerApp(App):
         log_message(f"Traceback: {traceback.format_exc()}", "ERROR")
 
 # Main function
-def main():
-    """Main function."""
-    # Create log file
-    with open(LOG_FILE, "w") as f:
-        f.write(f"ML Stack Installation Log - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-        f.write(f"System: {platform.system()} {platform.release()}\n")
-        f.write(f"Python: {platform.python_version()}\n")
-        f.write("-" * 80 + "\n\n")
-
-    if DEBUG_MODE:
-        log_message("DEBUG MODE ENABLED")
-        try:
-            # Test sudo password verification
-            log_message("Testing sudo password verification")
-            password = "test_password"  # This is just a test password
-            temp_script = os.path.join(SCRIPTS_DIR, "temp_sudo_verify.sh")
-            with open(temp_script, "w") as f:
-                f.write("""#!/bin/bash
-echo "This is a test script"
-exit 0
-""")
-            os.chmod(temp_script, 0o755)
-            return_code, stdout, stderr = run_command(f"bash {temp_script}")
-            log_message(f"Test script returned: {return_code}, stdout: {stdout}, stderr: {stderr}")
-            os.remove(temp_script)
-
-            # Test hardware detection
-            log_message("Testing hardware detection")
-            def update_progress(message):
-                log_message(f"Progress: {message}")
-            hardware_info = detect_hardware(update_progress)
-            log_message(f"Hardware detection result: {hardware_info}")
-
-            # Test dependency checking
-            log_message("Testing dependency checking")
-            dependencies = check_dependencies()
-            log_message(f"Dependency check result: {dependencies}")
-
-            log_message("All tests completed successfully")
-            log_message("Starting UI in debug mode")
-        except Exception as e:
-            log_message(f"Error in debug mode: {str(e)}", "ERROR")
-            import traceback
-            log_message(f"Traceback: {traceback.format_exc()}", "ERROR")
-
-    # Start the app
-    app = MLStackInstallerApp()
-    app.run()
+def main() -> int:
+    """Return a failure for the unsupported archived installer."""
+    return _archived_installer_disabled()
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

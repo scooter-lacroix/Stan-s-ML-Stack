@@ -727,9 +727,9 @@ fn test_rusty_update_scan_only() {
 
 If you need to revert to the legacy shell-based installation:
 
-### Option 1: Use the Archive
+### Option 1: Inspect the Archive
 
-All legacy scripts are preserved in the `archive/` directory:
+All legacy scripts are preserved in the `archive/` directory for source reference and migration troubleshooting:
 
 ```bash
 # Archived installer scripts
@@ -746,15 +746,7 @@ ls archive/scripts/install_ml_stack_ui.py
 ls archive/legacy-ml-stack/stans_ml_stack/
 ```
 
-To use archived scripts:
-
-```bash
-# Run an archived installer directly
-bash archive/scripts/install_rocm.sh
-
-# Run the archived verification
-bash archive/scripts/verify_installation.sh
-```
+Archived installers are not maintained installation or rollback entrypoints. Do not execute them directly; they may not enforce current package-authenticity and archive-safety requirements. Use the current Rusty Stack installer or a vendor-supported installation method instead.
 
 ### Option 2: Use an Older Git Commit
 

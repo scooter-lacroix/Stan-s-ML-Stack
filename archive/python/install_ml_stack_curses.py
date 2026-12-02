@@ -12,8 +12,27 @@ Please use the unified `rusty` CLI instead:
 
 Build from source: cd rusty-stack && cargo build --release
 
-This script is maintained for backward compatibility only.
+This script is retained for historical reference; execution is disabled.
 """
+
+import sys
+
+
+_ARCHIVED_INSTALLER_MESSAGE = (
+    "This archived Python installer is disabled because its sudo credential "
+    "handling is unsafe. Use the supported `rusty-stack` TUI or `rusty` CLI instead."
+)
+
+
+def _archived_installer_disabled() -> int:
+    """Fail closed before the legacy installer can request credentials."""
+    print(_ARCHIVED_INSTALLER_MESSAGE, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_archived_installer_disabled())
+
 
 import os
 import time
@@ -4847,23 +4866,8 @@ def display_benchmark_results(stdscr, log_win, benchmark_results):
     time.sleep(5)
 
 def cli_main() -> int:
-    """
-    Main entry point for the ML Stack installer.
-    This function is called when the script is run directly or through the ml-stack-install command.
-    """
-    try:
-        curses.wrapper(safe_main)
-        return 0
-    except KeyboardInterrupt:
-        print("Installation interrupted by user.")
-        return 1
-    except Exception as e:
-        print(f"Critical Error: {str(e)}")
-        import traceback
-        traceback.print_exc()
-        print("\nCheck the log file for more details.")
-        return 1
+    """Return a failure for the unsupported archived installer."""
+    return _archived_installer_disabled()
 
 if __name__ == "__main__":
-    import sys
     sys.exit(cli_main())
