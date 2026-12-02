@@ -191,6 +191,21 @@ function streamDisclosure(stream,label) {
   return '<details class="report-raw" data-report-stream="' + stream + '"><summary>' + label + '</summary></details>';
 }
 
+function resultGuidance(result, hasMissing) {
+  if (result.cancelled) return "The cancelled check did not apply any changes.";
+  if (hasMissing) return "The verification ran. Missing components can be normal before installation.";
+  if (result.report) return "Read the results below. This command did not install or update components.";
+  if (result.ok && result.kind === "benchmarks" && result.output) {
+    return "Expand Raw CLI output below to see the available benchmarks.";
+  }
+  const details = result.output && result.diagnostics ? "Raw CLI output and CLI diagnostics"
+    : result.output ? "Raw CLI output" : result.diagnostics ? "CLI diagnostics" : "";
+  if (result.ok) return details ? "Expand " + details + " below to review what the CLI returned."
+    : "The CLI completed without returning output.";
+  return (details ? "Expand " + details + " below for details." : "The CLI returned no output or diagnostics.")
+    + " Refresh the runtime or try again.";
+}
+
 export function operation(state) {
   const {job, result} = state;
   if (!job && !result) return "";
@@ -200,11 +215,7 @@ export function operation(state) {
   const hasMissing = result.report?.kind === "verify" && result.report.missing > 0;
   const outcome = result.cancelled ? "Cancelled" : hasMissing ? "Components not detected" : result.ok ? "Command finished" : "Check failed";
   return '<section class="surface operation" aria-labelledby="operation-title"><div class="operation-head"><h2 id="operation-title">' + esc(checkList[result.kind].short) + '</h2>' + badge(outcome,result.ok && !hasMissing ? "ok" : "gold") + '</div>'
-    + '<p class="quiet">' + (result.cancelled ? "The cancelled check did not apply any changes."
-      : hasMissing ? "The verification ran. Missing components can be normal before installation."
-      : result.report ? "Read the results below. This command did not install or update components."
-      : result.ok ? "The CLI completed. Review its output for individual component results."
-      : "Check the CLI output for the cause, then refresh the runtime or try again.")
+    + '<p class="quiet">' + resultGuidance(result,hasMissing)
     + (Number.isInteger(result.exitCode) ? " Exit code: " + result.exitCode + "." : "") + '</p>'
     + (result.outputTruncated ? '<p class="quiet">The CLI output exceeded the capture limit. Partial output is shown without a structured summary.</p>' : '')
     + (result.diagnosticsTruncated ? '<p class="quiet">The CLI diagnostics exceeded the capture limit. Partial diagnostics are shown.</p>' : '')
@@ -235,19 +246,19 @@ export const finalStep = guideSteps.length - 1;
 function platformInstructions(state) {
   if (!state.platform) return '<li>Rusty Stack could not detect the platform. On Windows, use the default WSL 2 distribution. On Linux, use the regular terminal outside any Flatpak sandbox.</li><li>Refresh the connection from Overview, or follow the CLI setup commands in your target terminal.</li>';
   if (state.platform === "windows") return '<li>Rusty Stack runs its ML tools in Linux. On Windows that means the default distribution in <strong>Windows Subsystem for Linux (WSL 2)</strong>. The Windows app itself does not install a Linux distribution.</li>'
-    + '<li>In Windows PowerShell, try <code>wsl --list --verbose</code>. Confirm the default distribution is marked with <code>*</code> and its version is <code>2</code>.</li>'
-    + '<li>If no distribution is installed, check Microsoft’s “Install WSL” instructions at <code>learn.microsoft.com/windows/wsl/install</code>. On supported Windows versions, <code>wsl --install</code> is the standard start; restart if prompted, open your Linux distribution, and finish creating its Linux user.</li>'
+    + '<li>Open <strong>Start</strong>, search for <strong>PowerShell</strong>, and open it normally. Type <code>wsl --list --verbose</code> and press Enter. Confirm the default distribution is marked with <code>*</code> and its version is <code>2</code>.</li>'
+    + '<li>If none is installed, enter <code>learn.microsoft.com/windows/wsl/install</code> in your browser. On supported Windows versions, setup uses <code>wsl --install</code> in an administrator PowerShell. It installs Linux; get permission first on a managed PC. Restart if prompted, then open the Linux distribution from Start and create its Linux user.</li>'
     + '<li>For the rest of the steps use that distribution’s terminal, not PowerShell. Retest here after installing or changing distributions.</li>';
   if (state.sandbox === "flatpak") return '<li>The Flatpak is the desktop interface. Cargo, the Rusty Stack CLI and your ML tools belong on the <strong>Linux host</strong>, outside the app sandbox.</li>'
-    + '<li>Use the regular terminal from your desktop. If Flatpak policy blocks handoff, you can still type the commands shown here into that terminal. Do not loosen the sandbox just to make the app connect.</li>';
-  return '<li>Use a regular <strong>Linux terminal</strong> in the same user account as the desktop app.</li><li>Checking or installing software in a different account or environment can return a different result. Use your normal account, not a root shell.</li>';
+    + '<li>From your desktop’s applications menu, search for <strong>Terminal</strong> and open it normally. If Flatpak policy blocks handoff, you can still type the commands shown here into that terminal. Do not loosen the sandbox just to make the app connect.</li>';
+  return '<li>Open your desktop’s applications menu, search for <strong>Terminal</strong>, and open it in the same user account as Rusty Stack.</li><li>Checking or installing software in a different account or environment can return a different result. Use your normal account, not a root shell.</li>';
 }
 function guideBody(state, step) {
   switch (step) {
-    case 0: return '<p class="quiet">Start by finding the terminal that will actually run your ML tools. The app itself does not install system drivers, Rust, or WSL.</p><ul>'
-      + platformInstructions(state) + '<li>Have an internet connection and disk space for downloads. Drivers and GPU workloads can need additional prerequisites and space.</li></ul>';
-    case 1: return '<p class="quiet">The Rusty Stack CLI is the tool that inspects and installs the ML stack. Cargo, Rust’s package manager, is used to install the CLI when it is missing.</p>'
-      + '<ul><li>In the target terminal, run <code>cargo --version</code>. If Cargo is missing, follow the Rust project’s install instructions at <code>rust-lang.org/install</code> inside that environment, then reopen the terminal.</li>'
+    case 0: return '<p class="quiet">A terminal is a window where you type a command and press Enter to run it. First, open the one that will run your ML tools. The app does not install drivers, Rust, or WSL on launch.</p><ul>'
+      + platformInstructions(state) + '<li>Try <code>pwd</code> in the Linux terminal. It prints the current folder without changing anything. You will need an internet connection and free disk space for the downloads later, not for this test.</li></ul>';
+    case 1: return '<p class="quiet">CLI means command-line interface: the Rusty Stack tool you can run by name in the terminal. It inspects and installs your ML tools. Cargo, Rust’s package manager, installs the CLI when it is missing.</p>'
+      + '<ul><li>In the target terminal, run <code>cargo --version</code>. If Cargo is missing, enter <code>rust-lang.org/tools/install/</code> in your browser and follow the Linux or WSL instructions inside that same environment. Reopen its terminal and try the version check again.</li>'
       + '<li>Use <code>cargo install rusty-stack --locked</code>, or open the terminal below. It can take several minutes. Leave the terminal open until Cargo finishes.</li>'
       + '<li>If Cargo says it cannot find a compiler or other system dependencies, read its error before retrying. Once installed, try <code>rusty-stack --version</code> in the same terminal, then refresh the connection here.</li></ul>'
       + banner(runtimeTitle(state),state.runtime.detail,launch(state,"setup","Set up the CLI","primary") + refresh(state))

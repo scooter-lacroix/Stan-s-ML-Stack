@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {pathToFileURL} from "node:url";
+import {analyzeScrollTrace} from "./scroll-trace.mjs";
 
 const slot = Math.ceil(1_000 / 60); // WebKit returns millisecond-quantized rAF timestamps.
 function activeTrace(sample, label) {
@@ -25,22 +26,48 @@ function activeTrace(sample, label) {
   return {count:raw.count,p50,p95,p99,max,overTwoSlots:raw.above34Ms};
 }
 
+function displayScroll(evidence) {
+  const {fullWorkload,movements,trustedWheels,motionSpanMs} = analyzeScrollTrace(evidence);
+  return {count:fullWorkload.count,...fullWorkload.percentilesMs,overTwoSlots:fullWorkload.above34Ms,
+    aboveOne60HzInterval:fullWorkload.aboveOne60HzInterval,aboveTwo60HzIntervals:fullWorkload.aboveTwo60HzIntervals,
+    trustedWheels,movements,motionSpanMs};
+}
+
+const passesFrameBudget = sample => sample.p95 <= slot && sample.p99 <= slot && sample.overTwoSlots === 0;
+
 export function assess(evidence) {
   const app = activeTrace(evidence?.pureFrameInteraction,"product");
   const control = activeTrace(evidence?.controls?.simpleInteractive,"matched minimal WebView");
-  const passes = app.p95 <= slot && app.p99 <= slot && app.overTwoSlots === 0;
-  return {passes,app,control,slot};
+  assert.ok(!evidence?.scrollErrors?.product,"product: actual X11 wheel observation failed: " + evidence?.scrollErrors?.product);
+  const scroll = displayScroll(evidence?.scrollInteraction);
+  let scrollControl = null;
+  let scrollControlError = evidence?.scrollErrors?.simpleControl ?? null;
+  if (!scrollControlError && evidence?.controls?.simpleScroll) {
+    try { scrollControl = displayScroll(evidence.controls.simpleScroll); }
+    catch (error) { scrollControlError = error.message; }
+  }
+  const navigationPasses = passesFrameBudget(app);
+  const scrollPasses = passesFrameBudget(scroll);
+  return {passes:navigationPasses && scrollPasses,navigationPasses,scrollPasses,app,control,scroll,scrollControl,scrollControlError,slot};
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const result = assess(JSON.parse(await readFile(process.argv[2],"utf8")));
   const format = trace => trace.count + " active frames; p50/p95/p99/max " +
     [trace.p50,trace.p95,trace.p99,trace.max].join("/") + " ms; " + trace.overTwoSlots + " >34 ms";
-  console.log("Installed AppImage, software WebKit: " + format(result.app));
-  console.log("Matched minimal WebView (diagnostic only): " + format(result.control));
-  console.log("Target: active p95 and p99 <= " + result.slot + " ms, no interval >34 ms. Physical presentation is unverified.");
+  const scrollFormat = trace => format(trace) + "; " + trace.trustedWheels + " trusted wheel events / " +
+    trace.movements.downPx + " px down and " + trace.movements.upPx + " px up; crossings >1/>2 ideal periods " +
+    trace.aboveOne60HzInterval + "/" + trace.aboveTwo60HzIntervals;
+  console.log("Installed AppImage navigation/typing, software WebKit: " + format(result.app));
+  console.log("Matched minimal WebView navigation (diagnostic only): " + format(result.control));
+  console.log("Installed AppImage actual X11 wheel, software WebKit: " + scrollFormat(result.scroll));
+  if (result.scrollControl) console.log("Matched equally-scrollable WebView (diagnostic only): " + scrollFormat(result.scrollControl));
+  else if (result.scrollControlError) console.warn("Matched scroll control unavailable (diagnostic only): " + result.scrollControlError);
+  console.log("Target for both active product workloads: p95 and p99 <= " + result.slot +
+    " ms and no interval >34 ms. Ideal-period crossing counts use coarse rAF timestamps; physical presentation is unverified.");
   if (!result.passes) {
-    console.error("Release blocked: the measured app interaction did not sustain the 60-Hz frame budget.");
+    console.error("Release blocked: 60-Hz budget missed by " +
+      [result.navigationPasses ? null : "navigation/typing",result.scrollPasses ? null : "actual wheel scrolling"].filter(Boolean).join(" and ") + ".");
     process.exitCode = 1;
   }
 }

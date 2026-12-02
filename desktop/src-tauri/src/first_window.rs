@@ -1,7 +1,8 @@
 use rusty_stack_desktop_engine::window_bounds::fit_axis;
 use tauri::{LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
-/// Fit *before* first show, once only. User and compositor own all later moves.
+/// Fit the actual decorated Win32 frame *before* first show, once only.
+/// Both outer and client metrics are available on the created, hidden HWND.
 pub fn fit(window: &WebviewWindow) -> tauri::Result<()> {
     let monitor = match window.current_monitor()? {
         Some(monitor) => Some(monitor),
@@ -13,7 +14,7 @@ pub fn fit(window: &WebviewWindow) -> tauri::Result<()> {
     let area = monitor.work_area();
     let inner = window.inner_size()?;
     let outer = window.outer_size()?;
-    // System-managed placement (e.g. Wayland) is not grounds to skip sizing.
+    // A failed position query should not prevent fitting the client area.
     let position = window.outer_position().ok();
     let config = window
         .config()

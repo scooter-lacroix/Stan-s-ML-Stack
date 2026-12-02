@@ -24,9 +24,14 @@ changes app source, runtime sandbox or other applications.
   Catalog and Guided Setup at both sizes; verify the canonical live catalog,
   no horizontal layout overflow, and WebView focus/Tab/Enter navigation.
   The report separately says whether each window fits the virtual work
-  area. The very first visible window must be fully inside its current monitor
-  work area, including on monitors whose coordinates start below zero. The
-  exact screen rectangles are recorded before the test can change window size.
+  area. Enumerate only the launched PID and accept only the exact visible
+  `Rusty Stack` title; record other owned helper HWNDs separately. Record
+  stable subsequent observations and early zero/below-minimum clients, but
+  only count a nonzero client meeting its DPI-adjusted feasible minimum
+  as usable. Any observed positive titled client outside its work area
+  immediately fails, before stabilization or QA-side resizing. HWND sampling
+  is not an optical presentation trace or assurance about sub-sampling
+  intervals.
 - **Cold and idle:** process-tree snapshots provide sampled working-set and
   private-commit bytes, not unique RSS/PSS. Matched-identity cumulative CPU
   deltas over five seconds express percent of one core; appeared/exited
@@ -56,9 +61,13 @@ changes app source, runtime sandbox or other applications.
   Win32. Windows PowerShell's stock UI Automation checks accessible nav focus,
   headings, and the live ROCm catalog control; actual Win32 Tab/Enter input is
   sent only while the owned window is foreground. Retain proof for each
-  route/size. DOM overflow and frame observation are still unverified without
-  CDP, and the independent QA job stays failed. Do not downgrade or reconfigure
-  the Runtime for a pass.
+  route/size. With a valid first HWND, six native captures, verified native
+  keys/routes at both sizes and actual idle counters, the functional step
+  can pass independently of CDP. Real view or DOM failures are not treated
+  as unavailable debugging. The Windows frame gate runs separately after
+  upload and fails unless active ETW or WebView2 scheduling data meet the
+  60 Hz budget; a functional pass cannot turn missing frame evidence green. An attributable ETW presentation uses the 16.667 ms target at sub-millisecond precision; a WebView rAF scheduling trace uses the millisecond reporting allowance (17 ms). Both report actual 16.67/33.33 ms crossing counts.
+  Do not downgrade or reconfigure the Runtime for a pass.
 
 References: [Microsoft's WebView2 ephemeral debugger documentation](https://learn.microsoft.com/en-us/microsoft-edge/web-platform/devtools-mcp-server),
 [Win32 window geometry](https://learn.microsoft.com/en-us/windows/win32/winmsg/windows),

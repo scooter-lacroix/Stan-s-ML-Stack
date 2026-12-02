@@ -49,8 +49,15 @@ export function frameStats(frames) {
   if (!frames.length) return null;
   const sorted = frames.map(frame => frame.delta).sort((a,b) => a-b);
   const q = p => sorted[Math.ceil(p * sorted.length) - 1];
+  let aboveOne60HzInterval=0, aboveTwo60HzIntervals=0, above20Ms=0, above34Ms=0;
+  for (const ms of sorted) {
+    if (ms > 1000/60) aboveOne60HzInterval++;
+    if (ms > 2000/60) aboveTwo60HzIntervals++;
+    if (ms > 20) above20Ms++;
+    if (ms > 34) above34Ms++;
+  }
   return {count:sorted.length, percentilesMs:{p50:q(.5),p95:q(.95),p99:q(.99),max:sorted.at(-1)},
-    above20Ms:sorted.filter(n => n > 20).length,above34Ms:sorted.filter(n => n > 34).length};
+    aboveOne60HzInterval,aboveTwo60HzIntervals,above20Ms,above34Ms};
 }
 
 export function associateTrace(t) {

@@ -13,4 +13,5 @@ pub use host::{check, open_terminal, probe, Action, Capabilities, Check, Host, P
 pub use process::{Report, RunError};
 pub use terminal::{Terminal, TerminalReceipt};
 
+#[cfg(any(windows, test))]
 pub mod window_bounds;

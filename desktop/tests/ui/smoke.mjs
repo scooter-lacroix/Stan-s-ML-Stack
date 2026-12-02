@@ -40,7 +40,10 @@ const runAll = async () => {
     if (outputPath) await mkdir(outputPath,{recursive:true});
     const screenshot = async (page,name) => {
       if (!outputPath) return;
-      await page.evaluate(() => window.scrollTo(0,0));
+      await page.evaluate(() => {
+        if (matchMedia("(min-width: 791px)").matches) document.querySelector(".workbench-scroll").scrollTop = 0;
+        else window.scrollTo(0,0);
+      });
       await page.screenshot({path:path.join(outputPath,name + ".png"),fullPage:true,animations:"disabled"});
     };
 
@@ -94,6 +97,7 @@ const runAll = async () => {
               return detected;
             }
             case "run_check": {
+              if (config.spawnError) throw {kind:"host",message:config.spawnError};
               if (config.largeStreams) {
                 largeRuns++;
                 const text = (prefix,character) => prefix + character.repeat(128 * 1024 - prefix.length);
@@ -144,6 +148,93 @@ const runAll = async () => {
       assert.ok(dimensions.scroll <= dimensions.client, route + " overflows horizontally: " + JSON.stringify(dimensions));
     }
 
+    // Test actual key/wheel scrolling with both layouts, at the breakpoint
+    // and at 2× scale. Physical scale is not an assertion of browser zoom.
+    const scrollPage = await newPage({viewport:{width:791,height:610},deviceScaleFactor:2});
+    try {
+      const jump = async (route,title) => {
+        await scrollPage.getByRole("navigation").getByRole("link",{name:route,exact:true}).click();
+        await scrollPage.getByRole("heading",{name:title,exact:true}).waitFor();
+      };
+      const position = () => scrollPage.evaluate(() => ({
+        workbench:document.querySelector(".workbench-scroll").scrollTop,
+        root:window.scrollY
+      }));
+      await scrollPage.goto(origin + "/#components");
+      await scrollPage.getByRole("button",{name:"CLI detected"}).waitFor();
+      const chrome = await scrollPage.evaluate(() => {
+        const panel = document.querySelector(".workbench-scroll");
+        const root = document.scrollingElement;
+        return {dpr:devicePixelRatio, staticRail:getComputedStyle(document.querySelector(".rail")).position,
+          staticBar:getComputedStyle(document.querySelector(".topbar")).position,
+          noHorizontalOverflow:panel.scrollWidth<=panel.clientWidth,
+          rootOverflow:getComputedStyle(root).overflowY, rootScrollRange:root.scrollHeight-root.clientHeight,
+          workbenchMax:panel.scrollHeight-panel.clientHeight};
+      });
+      assert.equal(chrome.dpr,2);
+      assert.equal(chrome.staticRail,"static");
+      assert.equal(chrome.staticBar,"static");
+      assert.equal(chrome.noHorizontalOverflow,true);
+      assert.equal(chrome.rootOverflow,"hidden");
+      assert.equal(chrome.rootScrollRange,0);
+      assert.ok(chrome.workbenchMax>200);
+      await scrollPage.locator("#view").focus();
+      await scrollPage.mouse.move(470,520);
+      await scrollPage.mouse.wheel(0,140);
+      await scrollPage.waitForFunction(() => document.querySelector(".workbench-scroll").scrollTop>0);
+      assert.equal((await position()).root,0);
+      await scrollPage.keyboard.press("End");
+      await scrollPage.waitForFunction(max => Math.abs(document.querySelector(".workbench-scroll").scrollTop-max)<=2,chrome.workbenchMax);
+      await scrollPage.mouse.wheel(0,180);
+      await scrollPage.evaluate(() => new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done))));
+      assert.equal((await position()).root,0);
+
+      await jump("Overview","Your ML workstation.");
+      await jump("Components","Explore components.");
+      assert.deepEqual(await position(),{workbench:0,root:0});
+      await scrollPage.mouse.move(470,520);
+      await scrollPage.mouse.wheel(0,480);
+      await jump("Overview","Your ML workstation.");
+      await jump("Components","Explore components.");
+      assert.deepEqual(await position(),{workbench:0,root:0});
+      await scrollPage.keyboard.press("Tab");
+      assert.equal(await scrollPage.evaluate(() => document.activeElement.id),"catalog-search");
+      await scrollPage.keyboard.press("Shift+Tab");
+      assert.equal(await scrollPage.evaluate(() => document.activeElement.id),"connection");
+      await scrollPage.getByRole("searchbox",{name:"Search components"}).fill("core");
+      const lastMatch = scrollPage.getByRole("checkbox",{name:"Select llama.cpp for review",exact:true});
+      await scrollPage.getByRole("searchbox",{name:"Search components"}).focus();
+      for (let n=0; n<catalog.length+3; n++) {
+        if (await scrollPage.evaluate(() => document.activeElement.dataset.component==="llama-cpp")) break;
+        await scrollPage.keyboard.press("Tab");
+      }
+      assert.equal(await lastMatch.evaluate(input => {
+        const box=input.getBoundingClientRect();
+        return document.activeElement===input && box.top>=0 && box.bottom<=innerHeight && getComputedStyle(input).outlineWidth==="2px";
+      }),true);
+      const beforeSelection=await position();
+      await scrollPage.keyboard.press("Space");
+      assert.equal(await lastMatch.isChecked(),true);
+      assert.deepEqual(await position(),beforeSelection);
+      await scrollPage.locator(".skip-link").focus();
+      await scrollPage.keyboard.press("Enter");
+      assert.equal(await scrollPage.evaluate(() => document.activeElement.id),"view");
+      assert.deepEqual(await position(),{workbench:0,root:0});
+
+      await scrollPage.setViewportSize({width:395,height:610});
+      await noOverflow(scrollPage,"narrow 395 CSS px at 2×");
+      assert.equal(await scrollPage.locator(".workbench-scroll").evaluate(panel=>getComputedStyle(panel).overflowY),"visible");
+      await scrollPage.mouse.move(310,510);
+      await scrollPage.mouse.wheel(0,160);
+      await scrollPage.waitForFunction(() => window.scrollY>0);
+      assert.equal((await position()).workbench,0);
+      await scrollPage.setViewportSize({width:2400,height:1200});
+      await noOverflow(scrollPage,"ultrawide catalog");
+      assert.equal(await scrollPage.locator(".workbench-scroll").evaluate(panel=>getComputedStyle(panel).overflowY),"auto");
+      assert.equal((await position()).root,0);
+      await audit(scrollPage,"fixed workbench catalog at 2400 px");
+    } finally { await scrollPage.close(); }
+
     const wide = await newPage({viewport:{width:1440,height:900}},{launchFails:1,deferTerminalReceipt:true});
     let baselineIdle, appIdle;
     if (process.env.FRAME_SAMPLE) baselineIdle = await sampleIdle(browser,wide,2500);
@@ -174,6 +265,20 @@ const runAll = async () => {
         && cards.every((card,index) => card === window.mountedCards[index]);
     });
     const componentSearch = wide.getByRole("searchbox",{name:"Search components"});
+    const placeholderContrast = await componentSearch.evaluate(input => {
+      const luminance = rgb => {
+        const channels = rgb.match(/^rgb\((\d+), (\d+), (\d+)\)$/)?.slice(1).map(value => Number(value) / 255);
+        if (!channels) throw Error("Expected an opaque sRGB color: " + rgb);
+        return channels.map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4)
+          .reduce((sum,value,index) => sum + value * [.2126,.7152,.0722][index],0);
+      };
+      const placeholder = getComputedStyle(input,"::placeholder");
+      const a = luminance(placeholder.color);
+      const b = luminance(getComputedStyle(input).backgroundColor);
+      return {ratio:(Math.max(a,b) + .05) / (Math.min(a,b) + .05),opacity:placeholder.opacity};
+    });
+    assert.equal(placeholderContrast.opacity,"1");
+    assert.ok(placeholderContrast.ratio >= 4.5,"Normal-palette search hint must meet 4.5:1");
     const updatesReview = wide.getByRole("button",{name:"Review updates"});
     const tritonAlternative = wide.getByRole("checkbox",{name:"Select FlashAttention (Triton) for review",exact:true});
     const ckAlternative = wide.getByRole("checkbox",{name:"Select FlashAttention (CK) for review",exact:true});
@@ -326,10 +431,27 @@ const runAll = async () => {
     await wide.getByRole("region",{name:"CLI diagnostics"}).getByText("Fixture manifest warning.").waitFor();
     await wide.getByRole("button",{name:"Run benchmark list"}).click();
     await wide.getByText("Command finished",{exact:true}).waitFor();
+    await wide.getByText("Expand Raw CLI output below to see the available benchmarks. Exit code: 0.",{exact:true}).waitFor();
     assert.equal(await wide.getByText(/gpu-capability/).count(),0);
     await wide.getByText("Raw CLI output",{exact:true}).click();
     await wide.getByText(/gpu-capability/).waitFor();
     await screenshot(wide,"checks-output-1440");
+
+    const spawnError = "Could not start the host command: fixture process missing.";
+    const failedSpawn = await newPage({viewport:{width:900,height:680}},{spawnError,smoke:false});
+    await failedSpawn.goto(origin + "/#checks");
+    await failedSpawn.getByRole("button",{name:"Run installation verification"}).click();
+    await failedSpawn.getByText("Check failed",{exact:true}).waitFor();
+    await failedSpawn.getByText("Expand CLI diagnostics below for details. Refresh the runtime or try again.",{exact:true}).waitFor();
+    assert.equal(await failedSpawn.getByText("Raw CLI output",{exact:true}).count(),0);
+    const failureDiagnostic = failedSpawn.getByRole("region",{name:"CLI diagnostics"});
+    assert.equal(await failureDiagnostic.count(),0);
+    await failedSpawn.getByText("CLI diagnostics",{exact:true}).focus();
+    await failedSpawn.keyboard.press("Enter");
+    await failureDiagnostic.waitFor();
+    assert.equal(await failureDiagnostic.textContent(),spawnError);
+    await failedSpawn.close();
+
     const raced = await newPage({viewport:{width:900,height:680}},{completeBeforeCancel:true,smoke:false});
     await raced.goto(origin + "/#checks");
     await raced.getByRole("button",{name:"Run update scan"}).click();
@@ -417,8 +539,11 @@ const runAll = async () => {
     await windows.goto(origin + "/#guide");
     await windows.getByText("Windows / WSL").waitFor();
     await windows.getByText("wsl --list --verbose",{exact:true}).waitFor();
+    await windows.getByText("pwd",{exact:true}).waitFor();
+    await windows.getByText("PowerShell",{exact:true}).waitFor();
     await windows.getByRole("button",{name:"Continue"}).click();
     await windows.getByRole("heading",{name:"Connect the Rusty Stack CLI"}).waitFor();
+    await windows.getByText("rust-lang.org/tools/install/",{exact:true}).waitFor();
     await windows.getByRole("button",{name:"Set up the CLI"}).click();
     await windows.getByText("cargo install rusty-stack --locked",{exact:true}).last().waitFor();
     await windows.getByRole("button",{name:"Open terminal"}).click();
@@ -473,6 +598,20 @@ const runAll = async () => {
     await narrow.emulateMedia({forcedColors:"active"});
     await screenshot(narrow,"guide-300-forced-colors");
     await audit(narrow,"guide at 300 CSS px, forced colors");
+    await narrow.getByRole("navigation").getByRole("link",{name:"Components",exact:true}).click();
+    const forcedSearch = narrow.getByRole("searchbox",{name:"Search components"});
+    for (const colorScheme of ["dark","light"]) {
+      await narrow.emulateMedia({forcedColors:"active",colorScheme});
+      const colors = await forcedSearch.evaluate(input => ({
+        placeholder:getComputedStyle(input,"::placeholder").color,
+        canvasText:getComputedStyle(document.documentElement).color,
+        adjust:getComputedStyle(input).forcedColorAdjust,
+        active:matchMedia("(forced-colors: active)").matches
+      }));
+      assert.equal(colors.active,true);
+      assert.equal(colors.adjust,"auto","Search must not opt out of system forced colors");
+      assert.equal(colors.placeholder,colors.canvasText,"Search hint must use the system text color");
+    }
 
     const retried = await newPage({}, {startFails:1});
     await retried.goto(origin + "/#checks");

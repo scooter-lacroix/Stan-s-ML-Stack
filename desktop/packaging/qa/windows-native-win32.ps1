@@ -10,7 +10,8 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-
+using System.Text;
+using System.Threading;
 
 public static class RustyQaWin32 {
     [StructLayout(LayoutKind.Sequential)]
@@ -32,10 +33,41 @@ public static class RustyQaWin32 {
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst=260)] public string executable;
     }
 
+    public class WindowTag {
+        public uint pid;
+        public string hwnd, title, windowClass;
+    }
+
     public class WindowSample {
+        public WindowTag identity;
         public int dpi, clientWidth, clientHeight, outerX, outerY, outerWidth, outerHeight;
         public int workX, workY, workWidth, workHeight, clientX, clientY;
+        public int effectiveMinWidth, effectiveMinHeight;
         public bool withinWorkArea;
+
+        public bool SameGeometry(WindowSample other) {
+            return other != null && identity.hwnd == other.identity.hwnd && dpi == other.dpi &&
+                clientWidth == other.clientWidth && clientHeight == other.clientHeight &&
+                outerX == other.outerX && outerY == other.outerY &&
+                outerWidth == other.outerWidth && outerHeight == other.outerHeight &&
+                workX == other.workX && workY == other.workY &&
+                workWidth == other.workWidth && workHeight == other.workHeight;
+        }
+    }
+
+    public class StartupObservation {
+        public double elapsedMs;
+        public string state;
+        public WindowSample window;
+    }
+
+    public class StartupReport {
+        public int polls, visibleUntitledOrHelperPolls;
+        public bool verified;
+        public string failure;
+        public StartupObservation firstUsable, stable;
+        public List<StartupObservation> observations = new List<StartupObservation>();
+        public List<WindowTag> nonProductWindows = new List<WindowTag>();
     }
 
     public class ProcessSample {
@@ -62,6 +94,15 @@ public static class RustyQaWin32 {
     static extern bool GetWindowRect(IntPtr hwnd, out Rect area);
     [DllImport("user32.dll", SetLastError=true)]
     static extern bool GetClientRect(IntPtr hwnd, out Rect area);
+    delegate bool EnumCallback(IntPtr hwnd, IntPtr data);
+    [DllImport("user32.dll", SetLastError=true)]
+    static extern bool EnumWindows(EnumCallback callback, IntPtr data);
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint owner);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    static extern int GetWindowTextW(IntPtr hwnd, StringBuilder text, int maximum);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    static extern int GetClassNameW(IntPtr hwnd, StringBuilder name, int maximum);
     [DllImport("user32.dll")]
     static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")]
@@ -82,65 +123,183 @@ public static class RustyQaWin32 {
     [DllImport("user32.dll", SetLastError=true)]
     static extern bool ClientToScreen(IntPtr hwnd, ref Point coordinates);
 
+    static List<(IntPtr handle, WindowTag tag)> VisibleOwnedWindows(int pid) {
+        var windows = new List<(IntPtr, WindowTag)>();
+        if (!EnumWindows((hwnd, data) => {
+            GetWindowThreadProcessId(hwnd, out uint owner);
+            if (owner != (uint)pid || !IsWindowVisible(hwnd)) return true;
+            var title = new StringBuilder(256);
+            var windowClass = new StringBuilder(256);
+            GetWindowTextW(hwnd, title, title.Capacity);
+            GetClassNameW(hwnd, windowClass, windowClass.Capacity);
+            windows.Add((hwnd, new WindowTag {
+                pid=owner, hwnd="0x" + hwnd.ToInt64().ToString("X"), title=title.ToString(),
+                windowClass=windowClass.ToString()
+            }));
+            return true;
+        }, IntPtr.Zero))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return windows;
+    }
+
+    static bool IsProduct(WindowTag tag) { return tag.title == "Rusty Stack"; }
+
     public static WindowSample Window(int pid, int cssWidth, int cssHeight, bool forScreenshot = false) {
-        using (var owner = Process.GetProcessById(pid)) {
-            IntPtr hwnd = owner.MainWindowHandle;
-            if (hwnd == IntPtr.Zero || !IsWindowVisible(hwnd))
-                throw new InvalidOperationException("The installed app has no visible native window.");
-            IntPtr restore = SetThreadDpiAwarenessContext(new IntPtr(-4));
-            if (restore == IntPtr.Zero)
-                throw new InvalidOperationException("Could not inspect real physical window dimensions in a DPI-aware thread.");
-            try {
-                Rect outer, client;
-                var info = new MonitorInfo { size = (uint)Marshal.SizeOf<MonitorInfo>() };
-                if (!GetWindowRect(hwnd, out outer) || !GetClientRect(hwnd, out client) ||
-                    !GetMonitorInfoW(MonitorFromWindow(hwnd, 2), ref info))
+        var candidates = VisibleOwnedWindows(pid).FindAll(window => IsProduct(window.tag));
+        if (candidates.Count != 1)
+            throw new InvalidOperationException("The installed app must have exactly one visible owned Rusty Stack HWND.");
+        var candidate = candidates[0];
+        return ReadWindow(candidate.handle, candidate.tag, cssWidth, cssHeight, forScreenshot);
+    }
+
+    static WindowSample ReadWindow(IntPtr hwnd, WindowTag tag, int cssWidth, int cssHeight, bool forScreenshot) {
+        GetWindowThreadProcessId(hwnd, out uint owner);
+        if (owner != tag.pid || !IsWindowVisible(hwnd))
+            throw new InvalidOperationException("The owned native Rusty Stack HWND is no longer visible.");
+        IntPtr restore = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        if (restore == IntPtr.Zero)
+            throw new InvalidOperationException("Could not inspect real physical window dimensions in a DPI-aware thread.");
+        try {
+            Rect outer, client;
+            var info = new MonitorInfo { size = (uint)Marshal.SizeOf<MonitorInfo>() };
+            if (!GetWindowRect(hwnd, out outer) || !GetClientRect(hwnd, out client) ||
+                !GetMonitorInfoW(MonitorFromWindow(hwnd, 2), ref info))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            int dpi = (int)GetDpiForWindow(hwnd);
+            if (dpi <= 0) throw new InvalidOperationException("No native window DPI reported.");
+            if (cssWidth > 0 && cssHeight > 0) {
+                int chromeWidth = (outer.right - outer.left) - client.right;
+                int chromeHeight = (outer.bottom - outer.top) - client.bottom;
+                int width = (int)Math.Round(cssWidth * dpi / 96.0) + chromeWidth;
+                int height = (int)Math.Round(cssHeight * dpi / 96.0) + chromeHeight;
+                // Do not change system display settings or focus another app.
+                if (!SetWindowPos(hwnd, IntPtr.Zero, info.work.left + 12, info.work.top + 12,
+                                  width, height, 0x14))
                     throw new Win32Exception(Marshal.GetLastWin32Error());
-                int dpi = (int)GetDpiForWindow(hwnd);
-                if (dpi <= 0) throw new InvalidOperationException("No native window DPI reported.");
-                if (cssWidth > 0 && cssHeight > 0) {
-                    int chromeWidth = (outer.right - outer.left) - client.right;
-                    int chromeHeight = (outer.bottom - outer.top) - client.bottom;
-                    int width = (int)Math.Round(cssWidth * dpi / 96.0) + chromeWidth;
-                    int height = (int)Math.Round(cssHeight * dpi / 96.0) + chromeHeight;
-                    // Do not change system display settings or focus another app.
-                    if (!SetWindowPos(hwnd, IntPtr.Zero, info.work.left + 12, info.work.top + 12,
-                                      width, height, 0x14))
-                        throw new Win32Exception(Marshal.GetLastWin32Error());
-                    if (!GetWindowRect(hwnd, out outer) || !GetClientRect(hwnd, out client))
-                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (!GetWindowRect(hwnd, out outer) || !GetClientRect(hwnd, out client))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+            var origin = new Point();
+            if (!ClientToScreen(hwnd, ref origin))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            bool withinWorkArea = outer.left >= info.work.left && outer.top >= info.work.top &&
+                outer.right <= info.work.right && outer.bottom <= info.work.bottom;
+            if (forScreenshot) {
+                if (client.right <= 0 || client.bottom <= 0)
+                    throw new InvalidOperationException("Native screenshot requires a usable app client.");
+                // Safe screen fallback: only capture the owned foreground
+                // client, entirely within its display with no obscured corners.
+                if (!withinWorkArea)
+                    throw new InvalidOperationException("Native screenshot requires a fully visible app window.");
+                if (GetForegroundWindow() != hwnd) SetForegroundWindow(hwnd);
+                if (GetForegroundWindow() != hwnd)
+                    throw new InvalidOperationException("Windows did not grant foreground focus to the owned native app.");
+                foreach (int x in new [] { 1, client.right / 2, client.right - 2 })
+                    foreach (int y in new [] { 1, client.bottom / 2, client.bottom - 2 }) {
+                        var point = new Point { x = origin.x + x, y = origin.y + y };
+                        IntPtr target = WindowFromPoint(point);
+                        if (target != hwnd && GetAncestor(target, 2) != hwnd)
+                            throw new InvalidOperationException("The app is obscured; no screen pixels were copied.");
+                    }
+            }
+            return new WindowSample {
+                identity = tag, dpi = dpi, clientWidth = client.right, clientHeight = client.bottom,
+                outerWidth = outer.right - outer.left, outerHeight = outer.bottom - outer.top,
+                outerX = outer.left, outerY = outer.top,
+                workX = info.work.left, workY = info.work.top,
+                workWidth = info.work.right - info.work.left, workHeight = info.work.bottom - info.work.top,
+                withinWorkArea = withinWorkArea, clientX = origin.x, clientY = origin.y
+            };
+        } finally { SetThreadDpiAwarenessContext(restore); }
+    }
+
+    static string GeometryState(WindowSample sample, double minWidth, double minHeight) {
+        if (sample.clientWidth <= 0 || sample.clientHeight <= 0) return "zero-client";
+        // An actual positive client already overhanging is a failure even if
+        // it changes moments later; stabilization never masks early overflow.
+        if (!sample.withinWorkArea) return "outside-work-area";
+        int chromeW = sample.outerWidth - sample.clientWidth;
+        int chromeH = sample.outerHeight - sample.clientHeight;
+        int availableW = sample.workWidth - chromeW, availableH = sample.workHeight - chromeH;
+        if (chromeW < 0 || chromeH < 0 || availableW <= 0 || availableH <= 0 ||
+            sample.clientWidth > availableW || sample.clientHeight > availableH)
+            return "inconsistent-physical-geometry";
+        sample.effectiveMinWidth = Math.Min(availableW, (int)Math.Round(minWidth*sample.dpi/96.0,MidpointRounding.AwayFromZero));
+        sample.effectiveMinHeight = Math.Min(availableH, (int)Math.Round(minHeight*sample.dpi/96.0,MidpointRounding.AwayFromZero));
+        if (sample.clientWidth < sample.effectiveMinWidth || sample.clientHeight < sample.effectiveMinHeight)
+            return "below-effective-minimum";
+        return "usable";
+    }
+
+    public static StartupReport StartupWindow(int pid, double minWidth, double minHeight) {
+        if (minWidth <= 0 || minHeight <= 0) throw new ArgumentException("Expected the configured minimum window dimensions.");
+        var clock = Stopwatch.StartNew();
+        var report = new StartupReport();
+        var helpersSeen = new HashSet<string>();
+        StartupObservation prior = null;
+        StartupObservation stableSince = null;
+        int consecutive = 0;
+        while (clock.ElapsedMilliseconds < 10000) {
+            report.polls++;
+            var all = VisibleOwnedWindows(pid);
+            var candidates = all.FindAll(window => IsProduct(window.tag));
+            if (all.Count > candidates.Count) report.visibleUntitledOrHelperPolls++;
+            foreach (var window in all) {
+                if (!IsProduct(window.tag) && helpersSeen.Add(window.tag.hwnd))
+                    report.nonProductWindows.Add(window.tag);
+            }
+            if (candidates.Count > 1) {
+                report.failure = "More than one visible owned HWND has the exact product title.";
+                return report;
+            }
+            if (candidates.Count == 1) {
+                var candidate = candidates[0];
+                WindowSample geometry;
+                try {
+                    geometry = ReadWindow(candidate.handle,candidate.tag,0,0,false);
+                } catch (Win32Exception) {
+                    // The HWND may have changed while being sampled. A
+                    // different valid window must still prove usable bounds.
+                    geometry = null;
+                } catch (InvalidOperationException) {
+                    geometry = null;
                 }
-                var origin = new Point();
-                if (!ClientToScreen(hwnd, ref origin))
-                    throw new Win32Exception(Marshal.GetLastWin32Error());
-                bool withinWorkArea = outer.left >= info.work.left && outer.top >= info.work.top &&
-                    outer.right <= info.work.right && outer.bottom <= info.work.bottom;
-                if (forScreenshot) {
-                    // Safe screen fallback: only capture the owned foreground
-                    // client, entirely within its display with no obscured corners.
-                    if (!withinWorkArea)
-                        throw new InvalidOperationException("Native screenshot requires a fully visible app window.");
-                    if (GetForegroundWindow() != hwnd) SetForegroundWindow(hwnd);
-                    if (GetForegroundWindow() != hwnd)
-                        throw new InvalidOperationException("Windows did not grant foreground focus to the owned native app.");
-                    foreach (int x in new [] { 1, client.right / 2, client.right - 2 })
-                        foreach (int y in new [] { 1, client.bottom / 2, client.bottom - 2 }) {
-                            var point = new Point { x = origin.x + x, y = origin.y + y };
-                            IntPtr target = WindowFromPoint(point);
-                            if (target != hwnd && GetAncestor(target, 2) != hwnd)
-                                throw new InvalidOperationException("The app is obscured; no screen pixels were copied.");
+                if (geometry != null) {
+                    string state = GeometryState(geometry,minWidth,minHeight);
+                    var observation = new StartupObservation {
+                        elapsedMs=clock.Elapsed.TotalMilliseconds,state=state,window=geometry
+                    };
+                    if (prior == null || state != prior.state || !geometry.SameGeometry(prior.window))
+                        report.observations.Add(observation);
+                    prior = observation;
+                    if (state == "outside-work-area" || state == "inconsistent-physical-geometry") {
+                        report.failure = "The first observed positive client or its decorated frame exceeded native bounds.";
+                        return report;
+                    }
+                    if (state == "usable") {
+                        if (report.firstUsable == null) report.firstUsable = observation;
+                        if (stableSince == null || !geometry.SameGeometry(stableSince.window)) {
+                            stableSince = observation;
+                            consecutive = 1;
+                        } else {
+                            consecutive++;
                         }
+                        if (consecutive >= 3 && observation.elapsedMs-stableSince.elapsedMs >= 30) {
+                            report.stable=observation;
+                            report.verified=true;
+                            return report;
+                        }
+                        Thread.Sleep(10);
+                        continue;
+                    }
                 }
-                return new WindowSample {
-                    dpi = dpi, clientWidth = client.right, clientHeight = client.bottom,
-                    outerWidth = outer.right - outer.left, outerHeight = outer.bottom - outer.top,
-                    outerX = outer.left, outerY = outer.top,
-                    workX = info.work.left, workY = info.work.top,
-                    workWidth = info.work.right - info.work.left, workHeight = info.work.bottom - info.work.top,
-                    withinWorkArea = withinWorkArea, clientX = origin.x, clientY = origin.y
-                };
-            } finally { SetThreadDpiAwarenessContext(restore); }
+            }
+            stableSince = null;
+            consecutive = 0;
+            Thread.Sleep(10);
         }
+        report.failure = "No stable visible titled app client met its effective native minimum.";
+        return report;
     }
 
     public static ProcessSample[] ProcessTree(uint owner) {
@@ -189,6 +348,9 @@ while ($null -ne ($line = [Console]::ReadLine())) {
     try {
         $request = $line | ConvertFrom-Json
         switch ($request.op) {
+            'startup-window' {
+                $sample = [RustyQaWin32]::StartupWindow([int]$request.pid, [double]$request.minWidth, [double]$request.minHeight)
+            }
             'window' {
                 $sample = [RustyQaWin32]::Window([int]$request.pid, [int]($request.width ?? 0), [int]($request.height ?? 0))
             }
@@ -225,8 +387,8 @@ while ($null -ne ($line = [Console]::ReadLine())) {
             }
             default { throw "Unknown Windows QA control: $($request.op)" }
         }
-        [Console]::WriteLine((@{ id = $request.id; result = $sample } | ConvertTo-Json -Compress -Depth 5))
+        [Console]::WriteLine((@{ id = $request.id; result = $sample } | ConvertTo-Json -Compress -Depth 8))
     } catch {
-        [Console]::WriteLine((@{ id = $request.id; error = [string]$_.Exception.Message } | ConvertTo-Json -Compress -Depth 5))
+        [Console]::WriteLine((@{ id = $request.id; error = [string]$_.Exception.Message } | ConvertTo-Json -Compress -Depth 8))
     }
 }

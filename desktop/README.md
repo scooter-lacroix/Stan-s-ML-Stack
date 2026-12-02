@@ -3,13 +3,15 @@ A local Tauri 2 workbench for discovering the stack, checking an installation, a
 
 ## Try the desktop preview
 
-Download the artifact for your platform from a **successful [desktop CI run](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/workflows/desktop.yml)** for the revision you want. GitHub may ask you to sign in. Unzip the downloaded artifact; it contains one package and its SHA-256 sidecar. These preview builds are not a published or signed release.
+In the [desktop CI run](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/workflows/desktop.yml) for the revision you want, select the artifact for your platform. Packages are uploaded only when their own install/launch check succeeds. A separate red frame-budget gate means the build is a testable preview, not release-ready. GitHub may ask you to sign in. Unzip the downloaded artifact; it contains one package and its SHA-256 sidecar. These preview builds are not a published or signed release.
 
 - **Windows x64:** compare the value from `Get-FileHash .\rusty-stack-desktop-windows-x64-setup.exe -Algorithm SHA256` with the sidecar. Run the per-user installer if you trust its source. WebView2 is used for the interface. You can browse without WSL; ML operations use your default WSL 2 Linux distribution.
 - **Linux x86_64, AppImage:** in the extracted directory, run `sha256sum -c rusty-stack-desktop-linux-x86_64.AppImage.sha256`, then `chmod +x rusty-stack-desktop-linux-x86_64.AppImage` and `./rusty-stack-desktop-linux-x86_64.AppImage`.
 - **Linux x86_64, Flatpak:** verify `sha256sum -c rusty-stack-desktop-linux-x86_64.flatpak.sha256`. With Flatpak and the Flathub runtime source configured, install using `flatpak install --user ./rusty-stack-desktop-linux-x86_64.flatpak`, then open Rusty Stack from the applications menu. The package requests access to the host Flatpak service expressly to launch host-side tools; this is a significant trust decision, not a read-only sandbox guarantee.
 
 Open **Guided setup** if this is your first install. It explains where Cargo and Rusty Stack run, offers a read-only first check, and shows the exact command before a terminal opens. You can skip it, resume later, or use the component library without installing anything. No app account is required. For builds, artifact contents, permission rationale, and release-signing limitations, see [Packaging](packaging/README.md). For browser QA, see [UI checks](tests/ui/README.md).
+
+Official prerequisite guides: [Install WSL (Microsoft)](https://learn.microsoft.com/windows/wsl/install) · [Install Rust and Cargo (Rust project)](https://rust-lang.org/tools/install/). When using WSL, install Cargo in the Linux distribution that Rusty Stack will use.
 
 ## Product and implementation contract
 1. **Start without an account, network, or installed CLI.** Render the local version and bundled canonical component manifest immediately. No simulated machine status, hardware exclusion list, remote fonts, telemetry, polling or repo checkout at runtime. Resolve host capabilities asynchronously on launch or intentional refresh. Do not label an unavailable tool as unsupported hardware.

@@ -40,7 +40,7 @@ jobs:
           cargo test --locked -p rusty-stack-desktop-engine
           cargo clippy --locked -p rusty-stack-desktop-engine --all-targets -- -D warnings
       - name: Test diagnostic evidence scoring
-        run: node --test desktop/packaging/qa/frame-budget.test.mjs desktop/packaging/qa/windows-native-presentmon.test.mjs
+        run: node --test desktop/packaging/qa/*.test.mjs
       - name: Exercise Chromium UI interactions and axe accessibility
         run: |
           qa="$RUNNER_TEMP/rusty-desktop-browser-tools"
@@ -141,7 +141,7 @@ jobs:
 
   flatpak:
     name: Linux x86_64 Flatpak build, install and launch
-    # GNOME 49 uses appstreamcli compose. Jammy's Builder still calls the removed appstream-compose.
+    # The current GNOME SDK uses appstreamcli compose. Jammy's Builder still calls the removed appstream-compose.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -154,12 +154,12 @@ jobs:
           sudo apt-get install --yes --no-install-recommends flatpak flatpak-builder appstream desktop-file-utils xvfb xauth dbus-daemon
           flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
           flatpak install --user --noninteractive --assumeyes flathub \
-            org.gnome.Platform//49 org.gnome.Sdk//49 org.freedesktop.Sdk.Extension.rust-stable//25.08
+            org.gnome.Platform//51 org.gnome.Sdk//51 org.freedesktop.Sdk.Extension.rust-stable//26.08
           flatpak --version
           flatpak-builder --version
-          flatpak info --user --show-commit org.gnome.Platform//49
-          flatpak info --user --show-commit org.gnome.Sdk//49
-          flatpak info --user --show-commit org.freedesktop.Sdk.Extension.rust-stable//25.08
+          flatpak info --user --show-commit org.gnome.Platform//51
+          flatpak info --user --show-commit org.gnome.Sdk//51
+          flatpak info --user --show-commit org.freedesktop.Sdk.Extension.rust-stable//26.08
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Build native Flatpak using vendored, offline crates
         run: |
@@ -287,3 +287,6 @@ jobs:
           path: windows-native-evidence/
           if-no-files-found: warn
           retention-days: 14
+      - name: Release gate | measured Windows presentation
+        if: always() && steps.native-windows-ui.conclusion != 'skipped'
+        run: node desktop/packaging/qa/windows-native-frame-gate.mjs windows-native-evidence/native-windows-report.json

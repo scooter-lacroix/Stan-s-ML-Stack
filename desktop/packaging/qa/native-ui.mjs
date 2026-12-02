@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
-import {execFileSync,spawn} from "node:child_process";
+import {execFile,execFileSync,spawn} from "node:child_process";
 import {openSync,closeSync} from "node:fs";
 import {readFile,writeFile} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {performance} from "node:perf_hooks";
+import {promisify} from "node:util";
 import {setTimeout as sleep} from "node:timers/promises";
 import {findAppPid,sampleProcessTree} from "./process-tree.mjs";
 import {measureIdle,summarizeIdle} from "./render-idle.mjs";
 import {associateTrace,cleanupRecorder,finishWorkload,installSimpleInteractivePage,startRecorder,takeRecorder} from "./phase-trace.mjs";
+import {analyzeScrollTrace,cleanupScrollRecorder,endScrollWork,inspectScrollViewport,makeSimpleScrollDocument,
+  startScrollRecorder,takeScrollRecorder,wheelNotches} from "./scroll-trace.mjs";
 
 const [appRun,out] = process.argv.slice(2);
 assert.ok(appRun && out,"Usage: native-ui.mjs ABSOLUTE_APPRUN ABSOLUTE_OUTPUT_DIRECTORY");
@@ -55,10 +58,20 @@ async function navigate(route,heading) {
   await until(async () => await readTitle() === heading,heading);
   assert.equal(await execution("return document.activeElement.id;"),"view","Navigation must move focus to main");
 }
-const dimensions = () => execution("return {width:innerWidth,height:innerHeight,contents:document.documentElement.scrollWidth};");
+const dimensions = () => execution(`
+  const pane=document.querySelector(".workbench-scroll");
+  const nested=!!pane && ["auto","scroll"].includes(getComputedStyle(pane).overflowY);
+  const scroll=nested ? pane : document.scrollingElement;
+  return {width:innerWidth,height:innerHeight,contents:document.documentElement.scrollWidth,
+    scrollContainer:nested ? "workbench" : "document", scrollWidth:scroll.scrollWidth, clientWidth:scroll.clientWidth};
+`);
+function assertFits(d,route) {
+  assert.ok(d.contents <= d.width,route + " overflows the native window");
+  assert.ok(d.scrollWidth <= d.clientWidth,route + " overflows the actual scroll container");
+}
 
 async function screenshot(name) {
-  await execution("window.scrollTo(0,0);");
+  await execution("document.querySelector('.workbench-scroll')?.scrollTo(0,0); window.scrollTo(0,0);");
   // Wait for a real native WebView render after scrolling, especially for sticky navigation.
   await api("POST","/session/" + id + "/execute/async",
     {script:"const done = arguments[0]; requestAnimationFrame(() => requestAnimationFrame(done));",args:[]});
@@ -68,6 +81,8 @@ async function screenshot(name) {
 }
 
 const xdo = (...args) => execFileSync("xdotool",args,{timeout:5000,encoding:"utf8"}).trim();
+const execNative = promisify(execFile);
+const wheel = button => execNative("xdotool",["click",String(button)],{timeout:3000});
 const parkPointer = () => xdo("mousemove","1900","1060");
 async function openPackagedSession() {
   const connected = await api("POST","/session",{
@@ -124,6 +139,82 @@ async function blankAndSimpleControl() {
   return {blank,simple,simpleInteractive};
 }
 
+async function sampleNativeScroll(win) {
+  const before = await execution(inspectScrollViewport);
+  assert.ok(before?.point && before.maximum > 0 && before.rootY === 0,
+    "The wide catalog must offer actual scroll distance from a live card");
+  xdo("mousemove","--window",win,String(before.point.x),String(before.point.y));
+  // A single WebKit/GTK wheel step need not cross a card boundary at every
+  // DPI/scroll setting. Witness with two real notches before the timed trial.
+  await wheel(5);
+  await sleep(80);
+  await wheel(5);
+  const advanced = await until(async () => {
+    const viewport = await execution(inspectScrollViewport);
+    return viewport.top > before.top && viewport.visible.join("\0") !== before.visible.join("\0") ? viewport : null;
+  },"native wheel to expose a different set of cards");
+  // This witness is functional evidence, not part of the timing workload.
+  await sleep(220);
+  await wheel(4);
+  await sleep(80);
+  await wheel(4);
+  const restored = await until(async () => {
+    const viewport = await execution(inspectScrollViewport);
+    return viewport.top === before.top && viewport.visible.join("\0") === before.visible.join("\0") ? viewport : null;
+  },"native wheel to return to the original cards");
+  await sleep(220);
+  await execution(startScrollRecorder);
+  try {
+    await sleep(40); // record preceding rAF before the first physical wheel event
+    for (let i=0;i<wheelNotches;i++) {
+      await wheel(i%2===0 ? 5 : 4);
+      await sleep(150);
+    }
+    await sleep(220); // let the final scroll movement reach the observed viewport
+    await execution(endScrollWork);
+    const trace = await api("POST","/session/" + id + "/execute/async",{script:takeScrollRecorder,args:[]});
+    return {kind:"trusted-x11-wheel",cadenceDelayMs:150,witness:{before,advanced,restored},trace};
+  } finally {
+    await execution(cleanupScrollRecorder);
+  }
+}
+
+async function nativeScrollScenario() {
+  // Fresh installed sessions after all navigation, blur, minimal-navigation,
+  // and optional style experiments. The product appearance is untouched.
+  const width=1200, height=640;
+  async function observe(prepare) {
+    let receipt;
+    try {
+      const session = await openPackagedSession();
+      await resize(session.win,width,height);
+      await prepare();
+      receipt = await sampleNativeScroll(session.win);
+      return {receipt,metrics:analyzeScrollTrace(receipt),error:null};
+    } catch (error) {
+      // Preserve navigation evidence and any raw wheel observations for a red gate.
+      return {receipt:receipt ?? null,metrics:null,error:error.message};
+    } finally {
+      await closePackagedSession();
+    }
+  }
+  const production = await observe(() => navigate("components","Explore components."));
+  const reference = production.receipt?.witness.before;
+  if (!reference) return {production,simple:null};
+  const simple = await observe(async () => {
+    await api("POST","/session/" + id + "/url",{url:"about:blank"});
+    assert.equal(await execution("return location.href;"),"about:blank");
+    await execution("window.__rustyQaScrollGeometry=" + JSON.stringify(reference) + ";");
+    await execution(makeSimpleScrollDocument);
+    const actual = await execution(inspectScrollViewport);
+    for (const key of ["width","height","clientWidth","clientHeight","maximum"]) {
+      assert.equal(actual[key],reference[key],
+        "Simple scroll control must match the available physical viewport and travel (" + key + ")");
+    }
+  });
+  return {production,simple};
+}
+
 async function optionalCssAblations() {
   if (process.env.RUSTY_QA_CSS_ABLATIONS !== "1") return null;
   const {pid,win} = await openPackagedSession();
@@ -134,7 +225,7 @@ async function optionalCssAblations() {
   // acceptance evidence. No screenshots of these unshipped appearances.
   for (const [name,rules] of Object.entries({
     muteArtworkPaint:[".hero-art{visibility:hidden!important}"],
-    oldCatalogReflow:["html{scrollbar-gutter:auto!important}",
+    oldCatalogReflow:["html,.workbench-scroll{scrollbar-gutter:auto!important}",
       ".catalog-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,19rem),1fr))!important}"]
   })) {
     const stylesheet = "Array.from(document.styleSheets).find(s=>s.href?.endsWith('/app.css'))";
@@ -224,14 +315,15 @@ try {
   const viewports = [];
   for (const [name,width,height] of [["min",600,480],["medium",1000,700],["wide",1600,960]]) {
     const viewport = await resize(win,width,height);
-    assert.ok(viewport.contents <= viewport.width,"Overview overflows on native " + name);
+    assertFits(viewport,"Overview at native " + name);
+    assert.equal(viewport.scrollContainer,width >= 791 ? "workbench" : "document");
     viewports.push({name,requested:{width,height},actual:viewport});
     await screenshot(name + "-overview");
 
     await navigate("components","Explore components.");
     assert.equal(await execution("return document.querySelectorAll('.component').length;"),manifest.components.length);
     let d = await dimensions();
-    assert.ok(d.contents <= d.width,"Catalog overflows on native " + name);
+    assertFits(d,"Catalog at native " + name);
     await screenshot(name + "-catalog");
     await click("#catalog-search");
     const field = await element("#catalog-search");
@@ -240,14 +332,28 @@ try {
     xdo("key","ctrl+a","BackSpace");
     await until(async () => await execution("return document.querySelectorAll('#catalog-list .component:not([hidden])').length;") === manifest.components.length,"native keyboard clearing of the catalog filter");
 
+    if (name === "medium") {
+      // A real wheel gesture tests nested scrolling independently of the
+      // unchanged frame-budget workload used for matched comparisons.
+      const viewport = await execution(inspectScrollViewport);
+      assert.ok(viewport.point,"Medium catalog must offer a real card under the native wheel");
+      xdo("mousemove","--window",win,String(viewport.point.x),String(viewport.point.y));
+      xdo("click","--repeat","3","5");
+      await until(() => execution("const p=document.querySelector('.workbench-scroll'); return p.scrollTop>0 && window.scrollY===0;"),
+        "wheel scroll confined to the workbench");
+    }
     await navigate("overview","Your ML workstation.");
+    if (name === "medium") {
+      assert.equal(await execution("return document.querySelector('.workbench-scroll').scrollTop;"),0,
+        "Native route navigation must reset its workbench scroll after wheel input");
+    }
     xdo("key","Tab");
     await until(async () => await execution("return document.activeElement?.hash;") === "#guide","native Tab focus on the guide link");
     xdo("key","Return");
     await until(async () => await readTitle() === "Set up your stack.","keyboard opening of the guide");
     assert.equal(await execution("return document.activeElement.id;"),"view");
     d = await dimensions();
-    assert.ok(d.contents <= d.width,"Guide overflows on native " + name);
+    assertFits(d,"Guide at native " + name);
     await screenshot(name + "-guide");
     await navigate("overview","Your ML workstation.");
   }
@@ -273,19 +379,24 @@ try {
   visualComparisons.liveBackdrop = liveBackdrop;
   parkPointer();
   visualComparisons.defaultRestored = await measureIdle(pid,execution);
-  await execution("for(const el of document.querySelectorAll('.topbar,.rail'))el.style.setProperty('position','static','important');");
-  visualComparisons.withoutSticky = await measureIdle(pid,execution);
+  if (await execution("return [...document.querySelectorAll('.topbar,.rail')].some(el=>getComputedStyle(el).position==='sticky');")) {
+    await execution("for(const el of document.querySelectorAll('.topbar,.rail'))el.style.setProperty('position','static','important');");
+    visualComparisons.withoutSticky = await measureIdle(pid,execution);
+  }
   const webkitUserAgent = await execution("return navigator.userAgent;");
   await closePackagedSession();
   const controls = await blankAndSimpleControl();
   const cssAblations = await optionalCssAblations();
+  const scroll = await nativeScrollScenario();
   const evidence = {
     mode:"Extracted release AppImage, real WebKitGTK under a software Xvfb display",
     limitations:"WebKit rAF timestamps measure browser scheduling, not physical compositor presentation. RSS includes shared mappings; PSS can be unavailable. No hardware GPU, display refresh, or low-end host claim.",
     host:{os:os.release(),arch:os.arch(),cpu:os.cpus()[0]?.model,logicalCpus:os.availableParallelism(),
       webkitUserAgent, display:process.env.DISPLAY},
     viewports,idle,interaction,pureFrameInteraction,beforeSnapshots,afterPrimaryInteraction,visualComparisons,
-    liveBackdropInteraction,pureLiveBackdropInteraction,controls,cssAblations,hostOperation:{arguments:["bench","--list"],audit:hostAudit.trim()}
+    liveBackdropInteraction,pureLiveBackdropInteraction,controls:{...controls,simpleScroll:scroll.simple?.receipt ?? null},
+    scrollInteraction:scroll.production.receipt,
+    scrollErrors:{product:scroll.production.error,simpleControl:scroll.simple?.error ?? null},cssAblations,hostOperation:{arguments:["bench","--list"],audit:hostAudit.trim()}
   };
   await writeFile(path.join(out,"native-linux-ui.json"),JSON.stringify(evidence,null,2) + "\n");
   console.log("Native UI metrics (software virtual display): " + JSON.stringify({
@@ -308,9 +419,16 @@ try {
     idleMs:idle.elapsedMs, idleCpuPercentOfOneCore:idle.cpuPercentOfOneCore, idleRssKiB:idle.after.totalRssKiB,
     idlePssKiB:idle.after.totalPssKiB, maxObservedRssKiB:interaction.maxObservedRssKiB, maxObservedPssKiB:interaction.maxObservedPssKiB
   }));
+  const scrollViewport = scroll.production.receipt?.witness.before;
+  console.log("Actual X11 wheel timing (software virtual display): " + JSON.stringify({
+    product:scroll.production.metrics, simpleControl:scroll.simple?.metrics ?? null, errors:evidence.scrollErrors,
+    geometry:scrollViewport ? {width:scrollViewport.width,height:scrollViewport.height,
+      viewport:scrollViewport.clientHeight,scrollRange:scrollViewport.maximum} : null,
+    note:"rAF timestamps are quantized to milliseconds here; exact 1000/60 and 2000/60 crossings are descriptive, not physical presentation."
+  }));
   if (cssAblations) console.log("Optional test-only CSS controls: " + JSON.stringify(
     Object.fromEntries(Object.entries(cssAblations).map(([name,trace])=>[name,trace.phaseTrace]))));
-  console.log("Verified real native AppImage, 9 screenshots, responsive layout, catalog search, keyboard focus, guide navigation and genuine bench --list through the host.");
+  console.log("Verified real native AppImage, 9 screenshots, responsive layout, catalog search, keyboard focus, guide navigation, native workbench scrolling and genuine bench --list through the host.");
 } finally {
   if (id) await api("DELETE","/session/" + id,undefined,5000).catch(error => console.error(error.message));
   driver.kill("SIGTERM");

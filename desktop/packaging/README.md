@@ -72,8 +72,8 @@ CI extraction does not require a FUSE mount.
 
 ### Linux: native Flatpak
 
-The manifest declares GNOME Platform and SDK branch **49**, backed by
-Freedesktop SDK **25.08**. The Rust extension branch is **25.08**. The branches
+The manifest declares GNOME Platform and SDK branch **51**, backed by
+Freedesktop SDK **26.08**. The Rust extension branch is **26.08**. GNOME 49 is past its [upstream support window](https://release.gnome.org/calendar/); do not pin a new preview to an end-of-life runtime. The branches
 receive supported runtime updates; CI logs the resolved commits and Rust and
 WebKit toolchain versions. Use Flatpak Builder 1.4.2 or newer to support the
 SDK's modern `appstreamcli compose`; the Flatpak CI job uses Ubuntu 24.04.
@@ -83,8 +83,8 @@ and GTK 3, then export the native compiled executable from `/app/bin`.
 
 ```bash
 flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-flatpak install --user flathub org.gnome.Platform//49 org.gnome.Sdk//49 \
-    org.freedesktop.Sdk.Extension.rust-stable//25.08
+flatpak install --user flathub org.gnome.Platform//51 org.gnome.Sdk//51 \
+    org.freedesktop.Sdk.Extension.rust-stable//26.08
 bash desktop/packaging/build-flatpak.sh dist
 flatpak install --user --bundle dist/rusty-stack-desktop-linux-x86_64.flatpak
 flatpak run io.github.scooterlacroix.RustyStack
@@ -148,7 +148,9 @@ installer runs.
 
 The native job tests the 600, 1000 and 1600 px window widths, checks catalog
 results from the live backend, sends physical-equivalent X11 keyboard events
-to reach the guide, and captures Overview, Catalog and Guided Setup at each
+to reach the guide, checks that desktop wheel scrolling stays inside the
+workbench and resets on navigation while the compact viewport scrolls the
+document, and captures Overview, Catalog and Guided Setup at each
 width. WebKit's screenshot captures the actual content, not the window chrome.
 The separate QA artifact contains the nine PNGs, process/timing JSON, and
 driver/extraction logs. CPU uses Linux process ticks over a five-second idle
@@ -177,7 +179,21 @@ counts those adjacent to native clicks, hash changes, and catalog input.
 An equivalent sequence is executed against a minimal same-size WebKit
 control document. Event adjacency is not proof of compositor paint causation.
 A separate non-sticky diagnostic is observational only. No hardware or WebKit
-acceleration switches are used.'
+acceleration switches are used.
+
+After the unchanged navigation and blur traces, a fresh installed session
+measures 32 alternating X11 wheel notches over a real catalog card in a
+1200 × 640 window. The probe first confirms different catalog cards become visible
+and the original card set returns on reverse input; the timed trace requires
+trusted events, corresponding workbench motion in both directions, a fixed
+document, and unchanged keyboard focus. Only rAF intervals overlapping
+the actual wheel-to-movement windows count. The same binary also runs an
+equally scrollable simple page for diagnostic comparison. Its numbers never
+decide readiness; a missing product witness fails the release gate. Both the
+product's navigation/typing and active wheel workloads must have p95 and p99
+at most 17 ms and no interval over 34 ms, allowing integer-millisecond WebKit
+precision. Counts above one and two exact theoretical 60 Hz intervals are
+reported as additional coarse diagnostics.
 
 This uses a software virtual display. Native WebKit frame intervals are
 scheduling observations, not proof of physical compositor presentation,

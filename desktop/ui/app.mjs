@@ -3,6 +3,8 @@ import {parseCheckReport} from "./reports.mjs";
 import {banner, canLaunch, canRunChecks, catalogCards, catalogNotice, checkList, components, esc, finalStep, guide, icon, indexCatalog, overview, routes, runtimeTitle, scopeName, terminalActions} from "./presentation.mjs";
 
 const view = document.getElementById("view");
+const workbenchScroll = document.querySelector(".workbench-scroll");
+const fixedChrome = window.matchMedia("(min-width: 791px)");
 const modal = document.getElementById("confirmation");
 const announcement = document.getElementById("announcement");
 const storeKey = "rusty-stack.guide.v1";
@@ -145,8 +147,11 @@ window.addEventListener("hashchange", () => {
   const next = routeFromLocation();
   if (next === state.view) return;
   state.view = next;
+  const desktop = fixedChrome.matches;
+  // Reset the old content before replacing it, not during the new layout.
+  if (desktop) workbenchScroll.scrollTop = 0;
   render();
-  window.scrollTo(0,0);
+  if (!desktop) window.scrollTo(0,0);
   view.focus({preventScroll:true});
 });
 
@@ -461,7 +466,10 @@ document.addEventListener("click", event => {
   if (!control || control.disabled) return;
   if (control.matches(".skip-link")) {
     event.preventDefault();
-    view.focus();
+    if (fixedChrome.matches) {
+      workbenchScroll.scrollTop = 0;
+      view.focus({preventScroll:true});
+    } else view.focus();
     return;
   }
   const {go, action, check, terminal, step, dialog} = control.dataset;

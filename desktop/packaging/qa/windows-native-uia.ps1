@@ -60,7 +60,9 @@ if ($owner.ProcessName -ne 'rusty-stack-desktop') {
     throw "PID $AppPid is not the isolated installed application."
 }
 $window = $owner.MainWindowHandle
-if ($window -eq [IntPtr]::Zero) { throw 'The installed application has no native HWND.' }
+if ($window -eq [IntPtr]::Zero -or $owner.MainWindowTitle -cne 'Rusty Stack') {
+    throw 'The installed application has no visible Rusty Stack HWND with its exact product title.'
+}
 [RustyQaKeys]::RequireForeground($window)
 $automation = [System.Windows.Automation.AutomationElement]::FromHandle($window)
 if ($null -eq $automation -or $automation.Current.ProcessId -ne $AppPid) {

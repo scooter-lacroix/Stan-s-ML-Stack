@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#[cfg(windows)]
 mod first_window;
 use rusty_stack_desktop_engine as engine;
 use serde::Serialize;
@@ -154,6 +155,9 @@ fn main() {
             let window = app.get_webview_window("main").ok_or_else(|| {
                 std::io::Error::other("configured main workbench window was not created")
             })?;
+            // On GTK the pre-map cached outer size is not a frame extent.
+            // Linux uses the native builder’s work-area hint and compositor placement.
+            #[cfg(windows)]
             if let Err(err) = first_window::fit(&window) {
                 // Don't strand the user in an invisible process if the window
                 // manager cannot supply or apply pre-show geometry.

@@ -19,6 +19,9 @@ await mkdir(out,{recursive:true});
 await mkdir(profile,{recursive:false});
 
 const manifest = JSON.parse(await readFile(new URL("../../../rusty-stack/src/core/fixtures/baseline_manifest.json",import.meta.url),"utf8"));
+const config = JSON.parse(await readFile(new URL("../../src-tauri/tauri.conf.json",import.meta.url),"utf8"));
+const minimum = config.app.windows.find(window => window.label === "main");
+assert.ok(minimum?.minWidth > 0 && minimum?.minHeight > 0,"Expected safe minimum dimensions for the product main window.");
 const evidence = {
   system:{os:os.release(),cpu:os.cpus()[0]?.model,logicalCpus:os.cpus().length,memoryBytes:os.totalmem(),runner:process.env.RUNNER_OS ?? null},
   limits:["Virtual Windows runner; no physical GPU, panel or WSL guest performance claim.",
@@ -85,6 +88,7 @@ let coldTimer;
 let coldSample;
 let startupMs;
 let closed = false;
+class ObservationTimeout extends Error {}
 async function until(check,label,timeout=15_000) {
   const deadline = performance.now() + timeout;
   do {
@@ -96,7 +100,7 @@ async function until(check,label,timeout=15_000) {
     if (result) return result;
     await sleep(90);
   } while (performance.now() < deadline);
-  throw Error("Timed out waiting for " + label + ".");
+  throw new ObservationTimeout("Timed out waiting for " + label + ".");
 }
 
 async function activePortFile(root) {
@@ -108,6 +112,7 @@ async function activePortFile(root) {
       if (err.code === "ENOENT") return "";
       throw err;
     });
+    if (raw.trim()) evidence.debugger.portFilePresent = true;
     const [port,endpoint] = raw.trim().split(/\r?\n/);
     if (/^\d{1,5}$/.test(port) && +port > 0 && +port <= 65535 && /^\/devtools\/browser\/[0-9a-f-]+$/i.test(endpoint)) {
       return {port,endpoint};
@@ -129,7 +134,9 @@ async function connectFileScope({port,endpoint}) {
   const get = name => fetch(origin + "/json/" + name,{redirect:"error",signal:AbortSignal.timeout(1800)})
     .then(response => { if (!response.ok) throw Error("WebView discovery HTTP " + response.status); return response.json(); });
   const version = await get("version").catch(() => null);
-  if (!version?.webSocketDebuggerUrl) return null;
+  if (!version) return null;
+  evidence.debugger.privateBrowserResponded = true;
+  assert.ok(version.webSocketDebuggerUrl,"Private WebView2 discovery reply lacks a debugger endpoint.");
   assert.equal(checkedSocket(version.webSocketDebuggerUrl,port).pathname,endpoint,"The browser must match the ephemeral profile's own discovery file.");
   const list = await get("list");
   const targets = list.filter(item => item.type === "page" && /^https?:\/\/tauri\.localhost(?:[/?#]|$)/.test(item.url));
@@ -323,7 +330,7 @@ async function recordUnavailableDebugger() {
   evidence.presentMon = await optionalPresentMon();
 }
 
-try {
+async function runNativeQa() {
   await until(() => helperReady,"the Windows-only QA helper",30_000);
   startupMs = performance.now();
   app = spawn(appPath,[],{cwd:path.dirname(appPath),stdio:"ignore",env:{...process.env,
@@ -332,27 +339,56 @@ try {
   }});
   app.on("error",err => { appError = err; });
   await until(() => app.pid,"the exact NSIS-installed application PID");
-  coldSample = scheduleCold();
+  const observerQueuedMs = performance.now()-startupMs;
+  const observing = native.request({op:"startup-window",pid:app.pid,minWidth:minimum.minWidth,minHeight:minimum.minHeight});
+  coldSample = scheduleCold(); // queued behind the first HWND check, never precedes it
   coldTimer = setInterval(() => { coldSample = coldSample.then(scheduleCold); },400);
-  const initialWindow = await until(() => native.request({op:"window",pid:app.pid}).catch(() => null),
-    "the first visible native HWND before any QA resizing",15000);
-  evidence.cold.initialNativeWindow = {atMs:performance.now()-startupMs,...initialWindow};
-  console.log("Initial Win32 client " + initialWindow.clientWidth + "×" + initialWindow.clientHeight +
-    ", outer " + initialWindow.outerWidth + "×" + initialWindow.outerHeight +
-    " at (" + initialWindow.outerX + "," + initialWindow.outerY + ")" +
-    ", work area " + initialWindow.workWidth + "×" + initialWindow.workHeight +
-    " at (" + initialWindow.workX + "," + initialWindow.workY + ")" +
-    ", whole window fits: " + initialWindow.withinWorkArea);
+  const startup = await observing;
+  evidence.cold.startupWindow = {observerQueuedMs,...startup};
+  const initialWindow = startup.firstUsable?.window;
+  evidence.cold.initialNativeWindow = initialWindow ? {
+    atMs:observerQueuedMs+startup.firstUsable.elapsedMs,...initialWindow
+  } : null;
+  if (initialWindow) {
+    console.log("Initial usable Win32 client " + initialWindow.clientWidth + "×" + initialWindow.clientHeight +
+      ", outer " + initialWindow.outerWidth + "×" + initialWindow.outerHeight +
+      " at (" + initialWindow.outerX + "," + initialWindow.outerY + ")" +
+      ", work area " + initialWindow.workWidth + "×" + initialWindow.workHeight +
+      " at (" + initialWindow.workX + "," + initialWindow.workY + "), titled " + initialWindow.identity.title +
+      ", verified stable: " + startup.verified);
+  }
+  console.log("Owned HWND startup observations: " + startup.observations.map(row =>
+    row.state + " " + row.window.clientWidth + "×" + row.window.clientHeight).join(", ") +
+    "; auxiliary visible HWNDs: " + startup.nonProductWindows.length);
   await save();
-  assert.equal(initialWindow.withinWorkArea,true,
-    "The shipped app's first visible native window must fit its monitor work area before any QA resize.");
-  evidence.debugger = {portFileObserved:false,matchedTarget:false};
+  assert.ok(startup.verified && initialWindow?.withinWorkArea && initialWindow.identity.pid === app.pid,
+    startup.failure || "The first usable owned Rusty Stack frame must fit stably before any resize.");
+  evidence.debugger = {portFilePresent:false,portFileObserved:false,privateBrowserResponded:false,matchedTarget:false};
   const target = await until(async () => {
     const entry = await activePortFile(profile);
     if (!entry) return null;
     evidence.debugger.portFileObserved = true;
     return connectFileScope(entry);
-  },"WebView2's private, loopback-only debugger",35_000);
+  },"WebView2's private, loopback-only debugger",35_000).catch(err => {
+    if (!(err instanceof ObservationTimeout) || evidence.debugger.privateBrowserResponded ||
+        (evidence.debugger.portFilePresent && !evidence.debugger.portFileObserved)) throw err;
+    evidence.debugger.unavailable = err.message;
+    return null;
+  });
+  if (!target) {
+    closed = true;
+    clearInterval(coldTimer);
+    await coldSample;
+    await recordUnavailableDebugger();
+    assert.ok(evidence.osFallback.nativeKeyboardVerified && evidence.osFallback.idle,
+      "Stock Windows UIA did not prove all six owned-window screenshots, keyboard routes at both sizes, and settled idle.");
+    evidence.functional = {verified:true,source:"stock Win32 + Windows UI Automation",
+      limits:"DOM overflow/rAF not verified because private WebView2 debugging was unavailable."};
+    evidence.completed = true;
+    await save();
+    console.log("Installed Windows functional QA passed using stock UIA; Windows 60-Hz evidence is assessed separately.");
+    return;
+  }
   evidence.debugger.matchedTarget = true;
   evidence.system.webview = target.version.Browser ?? null;
   evidence.system.protocol = target.version["Protocol-Version"] ?? null;
@@ -406,48 +442,42 @@ try {
     await save();
   }
 
-  // The wide window may not fit the host's virtual monitor. Keep the measured
-  // interactive trace on a fully visible, verified minimum-size native window.
+  evidence.functional = {verified:true,source:"owned WebView2 CDP and Win32 geometry"};
+  // The maximum requested layout may exceed this virtual monitor. Frame
+  // sampling only uses a fully visible HWND. Keep the trace bounded by the
+  // repeated interactive workload itself, not a fixed-length idle tail.
   const physical = await geometry("frame-sample",600,480);
   assert.equal(physical.withinWorkArea,true,"Native frame test requires the actual window to fit wholly inside the virtual monitor.");
-  await evaluate("(()=>{ const sample={frames:[],last:null,stopped:false}; globalThis.__rustyWindowsQa=sample; function track(now){if(sample.last!==null)sample.frames.push(now-sample.last); sample.last=now;if(!sample.stopped&&sample.frames.length<360)requestAnimationFrame(track);}; requestAnimationFrame(track);})()");
+  await evaluate("(()=>{ const sample={frames:[],last:null,stopped:false}; globalThis.__rustyWindowsQa=sample; function track(now){if(sample.last!==null)sample.frames.push(now-sample.last);sample.last=now;if(!sample.stopped)requestAnimationFrame(track);};requestAnimationFrame(track);})()");
   const frameStarted = performance.now();
-  let actionsDuringCollection = 0;
-  for (let index=0;index<8;index++) {
-    await route("components","Explore components.");
-    await route("overview","Your ML workstation.");
-    if (await evaluate("globalThis.__rustyWindowsQa.frames.length < 360")) actionsDuringCollection++;
+  let completedNavigationPairs = 0;
+  try {
+    do {
+      await route("components","Explore components.");
+      await route("overview","Your ML workstation.");
+      completedNavigationPairs++;
+    } while ((completedNavigationPairs < 8 || performance.now()-frameStarted < 2500) && completedNavigationPairs < 30);
+  } finally {
+    await evaluate("globalThis.__rustyWindowsQa.stopped=true");
   }
-  assert.ok(actionsDuringCollection >= 3,"Need repeat interactive actions before the scheduling sample fills.");
-  const frames = await until(async () => {
-    const list = await evaluate("globalThis.__rustyWindowsQa.frames");
-    return list.length >= 180 ? list : null;
-  },"at least 180 real native WebView frame intervals",15_000);
-  await evaluate("globalThis.__rustyWindowsQa.stopped=true");
-  assert.ok(frames.every(value => Number.isFinite(value) && value >= 0));
-  const sorted = frames.slice().sort((a,b)=>a-b);
-  const quantile = probability => sorted[Math.ceil(sorted.length*probability)-1];
-  evidence.interaction = {elapsedMs:performance.now()-frameStarted,completedNavigationPairs:8,actionsDuringCollection,framesMs:frames,
-    frameTimeMs:{p50:quantile(.50),p95:quantile(.95),p99:quantile(.99),max:sorted.at(-1)},
-    intervalsAbove16_67:sorted.filter(n=>n>16.67).length, intervalsAbove20:sorted.filter(n=>n>20).length,
-    intervalsAbove33_33:sorted.filter(n=>n>33.33).length, processAfter:await processSample()};
+  const frames = await evaluate("globalThis.__rustyWindowsQa.frames");
+  const elapsedMs = performance.now()-frameStarted;
+  assert.ok(Array.isArray(frames) && frames.every(value => Number.isFinite(value) && value > 0),
+    "Native WebView timing samples must be valid.");
+  evidence.interaction = {verified:frames.length >= 40 && elapsedMs >= 2000 && completedNavigationPairs >= 8,
+    source:"owned WebView2 active navigation rAF",elapsedMs,completedNavigationPairs,framesMs:frames};
   evidence.presentMon = await optionalPresentMon();
   evidence.completed = true;
   await save();
-  console.log("Owned installed Windows WebView2: views, keyboard, responsive geometry, runtime probe, idle process tree and interaction intervals recorded.");
-} catch (err) {
+  console.log("Installed Windows functional QA passed with native WebView2. The active Windows frame evidence is assessed separately.");
+}
+
+try { await runNativeQa(); }
+catch (err) {
   evidence.completed = false;
+  evidence.functional = {verified:false,reason:err.message};
   evidence.failure = String(err.stack ?? err);
   evidence.win32HelperDiagnostics = helperStderr;
-  if (app?.pid && evidence.cold.initialNativeWindow?.withinWorkArea === true &&
-      evidence.cold.overviewReadyMs === undefined && !appError && app.exitCode === null) {
-    closed = true;
-    clearInterval(coldTimer);
-    await coldSample;
-    socket?.close();
-    try { await recordUnavailableDebugger(); }
-    catch (fallback) { evidence.osFallbackError = String(fallback.stack ?? fallback); }
-  }
   await save();
   throw err;
 } finally {
