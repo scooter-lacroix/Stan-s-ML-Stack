@@ -64,7 +64,7 @@ const blocked=page=>page.evaluate(()=>window.shellBusy());
 const request={kind:"verify",mode:"enhanced"};
 const report=(mode,label)=>({
   ok:false,exitCode:1,diagnostics:"<bad>literal</bad>",
-  output:JSON.stringify({mode,items:[{label,installed:false}],passed:0,failed:1,total:1,all_passed:false})
+  output:JSON.stringify({mode,items:[{component_id:"fixture-tool",label,installed:false}],passed:0,failed:1,total:1,all_passed:false})
 });
 const plan=(disposition,target=disposition==="terminal"?{kind:"linux"}:null)=>({disposition,target,commands:["rusty-stack <literal>"],effects:["Effect <b>literal</b>."],cautions:["Review before running."]});
 const installPlan=(disposition,name,target)=>({...plan(disposition,target),

@@ -242,7 +242,7 @@ const outputLimit = 128*1024;
  * discovery and must consult blocksHostActions() before starting another host
  * or native operation. Unmounting a route never cancels an admitted check.
  */
-export function createOperations({invoke,createReceipt,announce=()=>{},onActivityChange=()=>{},onObservation=()=>{},defaultsFor=()=>null}) {
+export function createOperations({invoke,createReceipt,announce=()=>{},onActivityChange=()=>{},beginObservation=()=>null,onObservation=()=>"observed",reviewHost=()=>{},receiptCurrent=()=>true,defaultsFor=()=>null}) {
   let context=emptyContext, preferred=defaultsForChoices(), choices=defaultsForChoices(), entries=new Map();
   let mount=null, job=null, result=null, review=null, launch=null, receiptNote=null, pendingCancellation=null;
   const busy=()=>Boolean(job||review||launch||pendingCancellation);
@@ -402,7 +402,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       announce("The previous selection changed. Choose compatible components and try again.");
       return;
     }
-    const active={request,cancelPending:false,cancelAccepted:false,cancelError:""};
+    const active={request,evidence:beginObservation(),cancelPending:false,cancelAccepted:false,cancelError:""};
     job=active;
     result=null;
     receiptNote=null;
@@ -416,16 +416,19 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       const output=rawText(raw.output,outputLimit);
       const diagnostics=rawText(raw.diagnostics,outputLimit);
       const outputTruncated=raw.outputTruncated===true || (raw.output?.length??0)>output.length;
-      outcome={ok:raw.ok,exitCode:raw.exitCode,output,diagnostics,outputTruncated,
+      outcome={target:raw.target,ok:raw.ok,exitCode:raw.exitCode,output,diagnostics,outputTruncated,
         diagnosticsTruncated:raw.diagnosticsTruncated===true || (raw.diagnostics?.length??0)>diagnostics.length,
         structured:outputTruncated ? null : parseStructured(request,output)};
     } catch (error) {
-      outcome={error};
+      outcome={target:error?.target,error};
     }
     if (job!==active) return;
     job=null;
-    result={request,...outcome};
-    onObservation(labelFor(request),outcome,request.kind==="verify"?request.mode:null,outcome.structured);
+    const disposition=onObservation(active.evidence,labelFor(request),outcome,request.kind==="verify"?request.mode:null,outcome.structured);
+    if (disposition==="stale") {
+      result=null;activityChanged();announce("The execution target was rechecked. The earlier check result was discarded.");return;
+    }
+    result=disposition==="unknown"?{request,error:{kind:"host",message:"The execution target could not be identified. Refresh the connection."}}:{request,...outcome};
     activityChanged();
     announce(labelFor(request)+": "+titleForResult(result).toLowerCase()+".");
   }
@@ -469,7 +472,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
     const reviewedTarget=plan?.target?.kind==="wsl2" ? "WSL 2 distribution "+plan.target.distribution : context.targetLabel;
     nodes.launchButton.hidden=!handoff||!terminalAllowed();
     nodeText(nodes.planIntro,plan?.disposition==="manualOnly"
-      ? "Manual only in "+context.targetLabel+". Rusty Stack Desktop will not run these commands."
+      ? (context.scope==="wsl2"?"Manual WSL guidance. Select and verify the distribution yourself.":"Manual only in "+context.targetLabel+".")+" Rusty Stack Desktop will not run these commands."
       : plan ? (terminalAllowed() ? "Review this plan for "+reviewedTarget+". Opening a terminal does not verify the outcome."
         : "Terminal handoff is unavailable. You can inspect the plan and run the command yourself in "+reviewedTarget+".")
         : "Preparing an operation plan for "+context.targetLabel+"…");
@@ -478,7 +481,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
 
   async function preview(request,origin) {
     if (context.blocked||busy()||!mount) return;
-    const active={request,origin,plan:null};
+    const active={request,origin,plan:null,evidence:beginObservation()};
     const {nodes}=mount;
     review=active;
     nodeText(nodes.planTitle,actionTitles[request.kind]);
@@ -490,6 +493,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
     try {
       const plan=validatedPlan(request,await invoke("preview_host_action",{request}),context.scope);
       if (review!==active||!mount) return;
+      reviewHost(plan.target,active.evidence);
       active.plan=plan;
       showPlan(plan);
     } catch (error) {
@@ -518,18 +522,19 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
     // A successful *launcher* receipt is not evidence that the installer ran.
     const detail=typeof outcome?.detail==="string" ? outcome.detail
       : outcome?.detail===null ? "" : "The terminal launcher returned no recognizable outcome. Verify the result separately.";
-    receiptNote=detail
+    receiptNote=!receiptCurrent(active.target,active.evidence)?null:detail
       ? {text:detail,error:true}
       : {text:"Terminal handoff reported no launcher error. Follow the prompts in your terminal, then run verification here."};
     launch=null;
     activityChanged();
-    if (detail) announce("The terminal launcher reported a problem.");
+    if (detail&&receiptNote) announce("The terminal launcher reported a problem.");
   }
 
   async function openTerminal() {
     if (!review||review.plan?.disposition!=="terminal"||!terminalAllowed()||launch||!mount) return;
-    const active={accepted:false,early:null};
     const {request,plan:{target}}=review;
+    try {reviewHost(target,review.evidence);} catch(error) {review.plan=null;showPlan(null);dialogError(errorText(error,"Refresh the connection and review again."));return;}
+    const active={accepted:false,early:null,target,evidence:beginObservation()};
     const {nodes}=mount;
     launch=active;
     receiptNote=null;
@@ -544,7 +549,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       await invoke("open_host_terminal",{request,confirmed:true,target,receipt});
       active.accepted=true;
       if (request.kind==="install" && request.options) mount?.advanced.reset();
-      receiptNote={text:"Terminal launch requested. Follow the prompts if a window opens. The result has not been verified."};
+      receiptNote=receiptCurrent(target,active.evidence)?{text:"Terminal launch requested. Follow the prompts if a window opens. The result has not been verified."}:null;
       closeReview();
       announce("Terminal launch requested.");
       if (active.early) settleLaunch(active,active.early.outcome);
@@ -694,6 +699,8 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       if (mount&&review?.plan&&changedTerminal&&!launch) showPlan(review.plan);
       sync();
     },
+    runningEvidence:()=>job?.evidence??null,
+    clearHostEvidence(){result=null;receiptNote=null;},
     unmount,
     blocksHostActions:busy
   };

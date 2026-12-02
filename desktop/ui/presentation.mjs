@@ -49,7 +49,7 @@ export function windowsTargetPicker(selected,disabled=false) {
 }
 
 export function scopeName(state) {
-  if (state.platform === "windows") return state.windowsTarget==="wsl2" ? "Default WSL distribution" : "This Windows PC";
+  if (state.platform === "windows") return state.windowsTarget==="wsl2" ? (state.observedTarget?.kind==="wsl2" ? "WSL 2 / "+state.observedTarget.distribution : "Default WSL distribution") : "This Windows PC";
   if (state.sandbox === "flatpak") return "Linux host";
   return state.platform === "linux" ? "This Linux machine" : "Workstation";
 }
@@ -88,7 +88,11 @@ const launch = (state, action, label, kind = "primary", blocked = false) => butt
 
 export const overviewCatalogLabel = state => state.catalog.length ? state.catalog.length+" catalog entries" : "Awaiting catalog";
 export const runtimeBadgeClass = state => "status-tone "+(state.runtime.available===true?"ok":state.runtime.available===false?"gold":"neutral");
+const checkingTarget=Object.freeze({label:"Checking execution target…",detail:"Previous results stay hidden until the current Windows Subsystem for Linux distribution is identified."});
+export const overviewInventory=state=>state.probing&&state.windowsTarget==="wsl2"&&state.platform==="windows"?checkingTarget:state.workspaceInventory;
 export function overviewActivity(state) {
+  if (state.probing&&state.windowsTarget==="wsl2"&&state.platform==="windows") return checkingTarget;
+  if ((state.job&&state.job.evidence!==state.evidenceRevision)||(state.hostCheckEvidence!=null&&state.hostCheckEvidence!==state.evidenceRevision)) return {label:"Earlier check finishing",detail:"Its results will not be applied to the newly checked target."};
   if (state.job) return {label:checkList[state.job.kind].short+" in progress",detail:state.job.cancelRequested?"Cancellation requested. Waiting for the host result.":"The host is checking this target. You can stop the check."};
   if (state.hostBusy) return {label:"Host operation in progress",detail:"Open System checks to follow the active operation."};
   return state.workspaceActivity??noActivity();
@@ -97,7 +101,7 @@ export function overview(state, targetMarkup="") {
   const guideLabel=state.guide.finished?"Reopen the guide":state.guide.skipped||state.guide.step?"Resume guided setup":"Open guided setup";
   return controlRoom({target:scopeName(state),runtime:runtimeTitle(state),detail:state.runtime.detail,tone:runtimeBadgeClass(state),
     source:"Bundled manifest",count:overviewCatalogLabel(state),guideLabel,guideStep:state.guide.step+1,guideTotal:guideSteps.length,
-    guideTitle:guideSteps[state.guide.step],guideFinished:state.guide.finished,showWelcome:!state.guide.finished&&!state.guide.skipped&&!state.guide.step,inventory:state.workspaceInventory??undefined,activity:overviewActivity(state),
+    guideTitle:guideSteps[state.guide.step],guideFinished:state.guide.finished,showWelcome:!state.guide.finished&&!state.guide.skipped&&!state.guide.step,inventory:overviewInventory(state)??undefined,activity:overviewActivity(state),
     primaryMarkup:button("Check installed components","check","verify","primary","shield",!canRunChecks(state))
       +'<button type="button" class="button ghost" data-action="cancel" id="overview-cancel-check"'+(state.job?'':' hidden')+(state.job?.cancelPending||state.job?.cancelRequested?' disabled':'')+'>Cancel check</button>',
     browseMarkup:go("Browse components","components","ghost","arrow"),refreshMarkup:refresh(state),targetMarkup});

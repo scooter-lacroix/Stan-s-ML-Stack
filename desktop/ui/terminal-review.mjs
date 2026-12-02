@@ -7,7 +7,7 @@ import {validatedPlan} from "./host-plan.mjs";
 import {manualInstallHelp} from "./advanced-install.mjs";
 const titles={setup:"Set up the CLI in a terminal",install:"Start the stack installer",update:"Review updates in a terminal"};
 const errorText=(err,fallback)=>typeof err==="string" && err.trim()?err:typeof err?.message==="string"&&err.message.trim()?err.message:fallback;
-export function createTerminalReview({state,view,modal,invoke,announce,render,canLaunch,scopeName,scope,focusIdentity,refocus,channel,installTarget}) {
+export function createTerminalReview({state,view,modal,invoke,announce,render,canLaunch,scopeName,scope,reviewHost=()=>{},receiptCurrent=()=>true,focusIdentity,refocus,channel,installTarget}) {
   function close() { if (state.handoff && !state.launching && modal.open) modal.close(); }
   function fail(err) {
     const node=modal.querySelector("#terminal-error");
@@ -18,7 +18,7 @@ export function createTerminalReview({state,view,modal,invoke,announce,render,ca
   async function open(action,components,origin) {
     if (!Object.hasOwn(titles,action) || !canLaunch(state,action) || state.handoff || modal.open) return;
     const request=action==="setup"?{kind:action}:action==="install"?{kind:action,target:installTarget()}:{kind:action,components};
-    const ticket={request,action,scope:scope(),origin,route:state.view,focus:focusIdentity(origin),plan:null};
+    const ticket={request,action,evidence:state.evidenceRevision,scope:scope(),origin,route:state.view,focus:focusIdentity(origin),plan:null};
     state.handoff=ticket;
     modal.innerHTML='<div class="terminal-review"><p class="instrument-label">Terminal handoff</p><h2 id="dialog-title">'+esc(titles[action])
       +'</h2><p id="dialog-body">Review the destination and command before opening your terminal. Opening a window does not confirm that the work finished.</p>'
@@ -30,11 +30,12 @@ export function createTerminalReview({state,view,modal,invoke,announce,render,ca
     try {
       const data=validatedPlan(request,await invoke("preview_host_action",{request}),ticket.scope);
       if (!active(ticket)) return;
+      reviewHost(data.target,ticket.evidence);
       ticket.plan=data;
       const manual=data.disposition==="manualOnly";
       const launch=modal.querySelector('[data-dialog="launch"]');
       const allowTerminal=!manual && canLaunch(state,action,{review:false});
-      const dest=data.target?.kind==="wsl2"?"WSL 2 / "+data.target.distribution:scopeName(state);
+      const dest=data.target?.kind==="wsl2"?"WSL 2 / "+data.target.distribution:manual&&ticket.scope==="wsl2"?"Choose and verify the WSL distribution in your own terminal":scopeName(state);
       if (!allowTerminal) {
         modal.querySelector("#dialog-body").textContent=manual ? "Desktop will not start this installation. Review the manual command and its destination."
           : "Terminal handoff is unavailable. Review the command and run it yourself in the selected environment.";
@@ -51,16 +52,17 @@ export function createTerminalReview({state,view,modal,invoke,announce,render,ca
     const ticket=state.handoff;
     if (ticket?.plan?.disposition!=="terminal" || !active(ticket) || !canLaunch(state,ticket.action,{review:false})) return;
     const launch=modal.querySelector('[data-dialog="launch"]'),cancel=modal.querySelector('[data-dialog="close"]');
+    try {reviewHost(ticket.plan.target,ticket.evidence);} catch(error) {ticket.plan=null;launch.hidden=launch.disabled=true;fail(error);return;}
     state.launching=true;launch.disabled=cancel.disabled=true;launch.textContent="Requesting terminal…";
     modal.querySelector("#terminal-error").hidden=true;
     try {
-      const receipt=channel();
+      const receipt=channel(),evidence=state.evidenceRevision;
       let accepted=false,early=false,earlyOutcome;
       const settle=outcome=>{
         if (state.terminalReceipt!==receipt) return;
         if (!accepted) {early=true;earlyOutcome=outcome;return;}
         state.terminalReceipt=null;
-        if (outcome?.detail) {
+        if (outcome?.detail && receiptCurrent(ticket.plan.target,evidence)) {
           state.notice={title:"Terminal launcher reported a problem",detail:outcome.detail,error:true};
           announce(state.notice.title+".");
         }
@@ -71,7 +73,7 @@ export function createTerminalReview({state,view,modal,invoke,announce,render,ca
       receipt.onmessage=settle;state.terminalReceipt=receipt;
       await invoke("open_host_terminal",{request:ticket.request,confirmed:true,target:ticket.plan.target,receipt});
       state.launching=false;accepted=true;
-      state.notice={title:"Terminal launch requested",detail:"Follow the prompts in the terminal if a window opens. Use System checks afterward to verify the result."};
+      if (receiptCurrent(ticket.plan.target,evidence)) state.notice={title:"Terminal launch requested",detail:"Follow the prompts in the terminal if a window opens. Use System checks afterward to verify the result."};
       modal.close();
       if (!earlyOutcome?.detail) announce("Terminal launch requested.");
       if (early) settle(earlyOutcome); else render();

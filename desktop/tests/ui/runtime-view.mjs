@@ -11,8 +11,8 @@ async function runtimePage(newPage,catalog,platform) {
     window.completeProbe=(success=true)=>{
       const pending=probe;
       probe=null;
-      if (success) pending.resolve({runtime:{available:true,detail:"Fixture probe ready."},capabilities:{terminal:true,cargo:true}});
-      else pending.reject("Fixture <runtime> unavailable.");
+      if (success) pending.resolve({target:platform==="windows"?{kind:"wsl2",distribution:"Runtime fixture"}:{kind:"linux"},runtime:{available:true,detail:"Fixture probe ready."},capabilities:{terminal:true,cargo:true}});
+      else pending.reject({kind:"host",target:platform==="windows"?{kind:"wsl2",distribution:"Runtime fixture"}:{kind:"linux"},message:"Fixture <runtime> unavailable."});
     };
     window.__TAURI__={core:{invoke(command) {
       if (command==="startup") return new Promise(resolve=>{startup=resolve;});

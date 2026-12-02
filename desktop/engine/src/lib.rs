@@ -13,7 +13,7 @@ mod wsl;
 pub use catalog::{catalog, checked_selection, Component};
 pub use host::{
     check, check_host, open_host_terminal, preview_host_action, probe, Capabilities, Check, Host,
-    Probe, Runtime,
+    HostCheckError, HostCheckReport, Probe, Runtime,
 };
 pub use install_options::InstallOptions;
 pub use process::{Report, RunError};

@@ -7,9 +7,14 @@ use super::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{future::Future, path::Path, process::Stdio, time::Duration};
 use tokio::{process::Command, sync::watch};
 const HOST: &str = include_str!("host.sh");
+const PROBE_LIMIT: Duration = Duration::from_secs(8);
+const CHECK_LIMIT: Duration = Duration::from_secs(180);
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Host {
@@ -55,11 +60,6 @@ impl Host {
             }
         }
     }
-    async fn command(self, visible: bool) -> Result<Command, String> {
-        let current = self.action_target().await?;
-        Self::bound_command(&current, visible)
-    }
-
     fn bound_command(target: &HostActionTarget, visible: bool) -> Result<Command, String> {
         let mut cmd = match target {
             HostActionTarget::Linux {} => {
@@ -87,14 +87,7 @@ impl Host {
                     c.creation_flags(if visible { 0x10 } else { 0x08000000 });
                     let mut c = Command::from(c);
                     c.env("WSL_UTF8", "1");
-                    c.args([
-                        "--distribution",
-                        distribution,
-                        "--cd",
-                        "/",
-                        "--exec",
-                        "/bin/sh",
-                    ]);
+                    c.args(wsl_guest_arguments(distribution));
                     c
                 }
                 #[cfg(not(windows))]
@@ -107,6 +100,18 @@ impl Host {
         cmd.args(["-c", HOST, "rusty-stack-desktop"]);
         Ok(cmd)
     }
+}
+
+#[cfg(any(windows, all(test, target_os = "linux")))]
+fn wsl_guest_arguments(distribution: &str) -> [&str; 6] {
+    [
+        "--distribution",
+        distribution,
+        "--cd",
+        "/",
+        "--exec",
+        "/bin/sh",
+    ]
 }
 
 #[cfg(windows)]
@@ -140,12 +145,14 @@ pub struct Capabilities {
 }
 #[derive(Debug, Serialize)]
 pub struct Probe {
+    pub target: Option<HostActionTarget>,
     pub runtime: Runtime,
     pub capabilities: Capabilities,
 }
 impl Probe {
-    fn missing(reason: String) -> Self {
+    fn missing(target: Option<HostActionTarget>, reason: String) -> Self {
         Self {
+            target,
             runtime: Runtime {
                 available: Some(false),
                 detail: reason,
@@ -155,16 +162,51 @@ impl Probe {
     }
 }
 pub async fn probe(host: Host) -> Probe {
-    let mut cmd = match host.command(false).await {
-        Ok(c) => c,
-        Err(e) => return Probe::missing(e),
+    probe_using(
+        host,
+        host.action_target(),
+        |target| Host::bound_command(target, false),
+        PROBE_LIMIT,
+    )
+    .await
+}
+
+async fn probe_using(
+    host: Host,
+    resolve: impl Future<Output = Result<HostActionTarget, String>>,
+    bind: impl FnOnce(&HostActionTarget) -> Result<Command, String>,
+    deadline: Duration,
+) -> Probe {
+    let target = match resolve.await {
+        Ok(target) => target,
+        Err(error) => return Probe::missing(None, error),
+    };
+    let mut cmd = match bind(&target) {
+        Ok(command) => command,
+        Err(error) => {
+            return Probe::missing(Some(target), format!("{} {error}", probe_hint(host)));
+        }
     };
     cmd.args(["probe", host.platform()]);
     let (_tx, rx) = watch::channel(false);
-    let result = match process::run(cmd, Duration::from_secs(8), rx).await {
-        Ok(r) if r.ok => r.output,
-        Ok(r) => return Probe::missing(format!("{} {}", probe_hint(host), r.diagnostics.trim())),
-        Err(e) => return Probe::missing(format!("{} {e}", probe_hint(host))),
+    let result = match process::run(cmd, deadline, rx).await {
+        Ok(r) if r.ok && !r.output_truncated => r.output,
+        Ok(r) if !r.ok => {
+            return Probe::missing(
+                Some(target),
+                format!("{} {}", probe_hint(host), r.diagnostics.trim()),
+            );
+        }
+        Ok(_) => {
+            return Probe::missing(
+                Some(target),
+                format!(
+                    "The runtime probe output was too large. {}",
+                    probe_hint(host)
+                ),
+            );
+        }
+        Err(e) => return Probe::missing(Some(target), format!("{} {e}", probe_hint(host))),
     };
     let mut words = result.split_whitespace();
     let (
@@ -181,22 +223,26 @@ pub async fn probe(host: Host) -> Probe {
         words.next(),
     )
     else {
-        return Probe::missing(format!(
-            "The runtime probe returned an unexpected response. {}",
-            probe_hint(host)
-        ));
+        return Probe::missing(
+            Some(target),
+            format!(
+                "The runtime probe returned an unexpected response. {}",
+                probe_hint(host)
+            ),
+        );
     };
     let available = cli == "yes";
     Probe {
+        target: Some(target),
         runtime: Runtime {
             available: Some(available),
             detail: match (available, host) {
                 (true, Host::Windows) => {
-                    "Rusty Stack is available in your default WSL 2 distribution."
+                    "Rusty Stack is available in the checked WSL 2 distribution."
                 }
                 (true, _) => "Rusty Stack is available on your Linux host.",
                 (false, Host::Windows) => {
-                    "No Rusty Stack CLI found in the default WSL 2 distribution. Open Guided setup."
+                    "No Rusty Stack CLI found in the checked WSL 2 distribution. Open Guided setup."
                 }
                 (false, _) => "No Rusty Stack CLI found on the Linux host. Open Guided setup.",
             }
@@ -227,11 +273,47 @@ pub enum Check {
     Verify,
     Benchmarks,
 }
+/// The process output belongs to the dispatch target captured before launch,
+/// not to the runtime probe or whatever happens to be the WSL default now.
+#[derive(Debug, Serialize)]
+pub struct HostCheckReport {
+    pub target: HostActionTarget,
+    #[serde(flatten)]
+    pub report: Report,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HostCheckError {
+    pub target: Option<HostActionTarget>,
+    #[serde(flatten)]
+    pub error: process::RunError,
+}
+
+impl std::fmt::Display for HostCheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+impl std::error::Error for HostCheckError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<process::RunError> for HostCheckError {
+    fn from(error: process::RunError) -> Self {
+        Self {
+            target: None,
+            error,
+        }
+    }
+}
+
 pub async fn check(
     host: Host,
     kind: Check,
     cancel: watch::Receiver<bool>,
-) -> Result<Report, process::RunError> {
+) -> Result<HostCheckReport, HostCheckError> {
     let verb = match kind {
         Check::Scan => "scan",
         Check::Verify => "verify",
@@ -244,24 +326,58 @@ pub async fn check_host(
     host: Host,
     request: HostCheckRequest,
     cancel: watch::Receiver<bool>,
-) -> Result<Report, process::RunError> {
-    run_host_check(host, &request.arguments()?, cancel).await
+) -> Result<HostCheckReport, HostCheckError> {
+    run_host_check(
+        host,
+        &request.arguments().map_err(process::RunError::from)?,
+        cancel,
+    )
+    .await
 }
 
 async fn run_host_check(
     host: Host,
     arguments: &[&str],
+    cancel: watch::Receiver<bool>,
+) -> Result<HostCheckReport, HostCheckError> {
+    check_using(
+        host.action_target(),
+        |target| Host::bound_command(target, false),
+        arguments,
+        cancel,
+        CHECK_LIMIT,
+    )
+    .await
+}
+
+async fn check_using(
+    resolve: impl Future<Output = Result<HostActionTarget, String>>,
+    bind: impl FnOnce(&HostActionTarget) -> Result<Command, String>,
+    arguments: &[&str],
     mut cancel: watch::Receiver<bool>,
-) -> Result<Report, process::RunError> {
-    let mut c = tokio::select! {
+    deadline: Duration,
+) -> Result<HostCheckReport, HostCheckError> {
+    let target = tokio::select! {
         biased;
         Ok(_) = cancel.wait_for(|flag| *flag) => {
-            return Err(process::RunError::Canceled("Check canceled before starting the host operation.".into()));
+            return Err(process::RunError::Canceled("Check canceled before starting the host operation.".into()).into());
         }
-        result = host.command(false) => result?,
+        result = resolve => result.map_err(process::RunError::from)?,
     };
-    c.args(arguments);
-    process::run(c, Duration::from_secs(180), cancel).await
+    let result = match bind(&target) {
+        Ok(mut command) => {
+            command.args(arguments);
+            process::run(command, deadline, cancel).await
+        }
+        Err(error) => Err(error.into()),
+    };
+    match result {
+        Ok(report) => Ok(HostCheckReport { target, report }),
+        Err(error) => Err(HostCheckError {
+            target: Some(target),
+            error,
+        }),
+    }
 }
 
 async fn verify_install_contracts(

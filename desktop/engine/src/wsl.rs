@@ -29,7 +29,7 @@ fn decode_listing(raw: &[u8]) -> Result<String, String> {
     }
 }
 
-fn default_wsl2(raw: &[u8]) -> Result<String, String> {
+pub(super) fn default_wsl2(raw: &[u8]) -> Result<String, String> {
     let text = decode_listing(raw)?;
     let mut marked = text
         .lines()
@@ -49,7 +49,13 @@ fn default_wsl2(raw: &[u8]) -> Result<String, String> {
         .ok_or_else(malformed)?;
     let (name, state) = columns.trim_end().rsplit_once("  ").ok_or_else(malformed)?;
     let name = name.trim();
-    if name.is_empty() || name.chars().any(char::is_control) || state.trim().is_empty() {
+    // The selected name becomes an IPC identity and a single argv element.
+    // Refuse an unreasonable listing without truncating or changing its name.
+    if name.is_empty()
+        || name.len() > 1024
+        || name.chars().any(char::is_control)
+        || state.trim().is_empty()
+    {
         return Err(malformed());
     }
     match version {
@@ -123,6 +129,17 @@ mod tests {
             default_wsl2(&[&[0xff, 0xfe][..], &encoded].concat()).unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn rejects_oversize_and_non_displayable_distro_identity_without_truncation() {
+        for name in ["🦀".repeat(257), "Ubuntu\u{7f}work".into()] {
+            let listing = format!("* {name}    Running         2");
+            assert_eq!(default_wsl2(listing.as_bytes()), Err(UNEXPECTED.into()));
+        }
+        let exact_limit = "🦀".repeat(256);
+        let listing = format!("* {exact_limit}    Running         2");
+        assert_eq!(default_wsl2(listing.as_bytes()).unwrap(), exact_limit);
     }
 
     #[test]

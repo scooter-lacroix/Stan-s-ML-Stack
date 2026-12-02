@@ -47,7 +47,7 @@ async function open(width,height,extra={}) {
         capabilities:{terminal:false,cargo:false}
       };
       if (command==="ui_ready") return null;
-      if (command==="probe_runtime") return {runtime:{available:true,detail:"CLI available in the fixture."},capabilities:{terminal:true,cargo:true}};
+      if (command==="probe_runtime") return {target:{kind:"wsl2",distribution:"Guide fixture"},runtime:{available:true,detail:"CLI available in the fixture."},capabilities:{terminal:true,cargo:true}};
       if (command==="windows_native_discover") return new Promise(resolve=>{
         window.finishGuideDiscovery=()=>resolve({components:[{id:sdk.id,status:"notInstalled",detail:"No fixture version found."}]});
       });

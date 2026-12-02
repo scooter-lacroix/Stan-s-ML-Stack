@@ -7,6 +7,7 @@ import {createRequire} from "node:module";
 import {desktopSampleHost, frameSample, sampleIdle} from "./perf.mjs";
 import {verifyFirstFrameActivation,verifyFrameLoader} from "./frame-loader.mjs";
 import {monitorReportDigest,verifyReportParts} from "./report-parts.mjs";
+import {verifyWslEvidence} from "./wsl-evidence.mjs";
 import {verifyRouteFocus} from "./route-focus.mjs";
 import {verifyStableRuntimeViews} from "./runtime-view.mjs";
 import {verifyTemporalAdapterRevocation,verifyTemporalStage} from "./temporal-controls.mjs";
@@ -198,7 +199,7 @@ const runAll = async () => {
               }
               if (args.kind === "verify") {
                 if (++verifyRuns === 1) return {ok:false,exitCode:1,output:"Fixture stdout <script>not markup</script>",diagnostics:"Fixture diagnostic <b>not markup</b>"};
-                const output = JSON.stringify({mode:"full",items:[{label:"ROCm",installed:true},{label:"PyTorch",installed:false}],passed:1,failed:1,total:2,all_passed:false});
+                const output = JSON.stringify({mode:"full",items:[{component_id:"rocm",label:"ROCm",installed:true},{component_id:"pytorch",label:"PyTorch",installed:false}],passed:1,failed:1,total:2,all_passed:false});
                 return {ok:false,exitCode:1,outputTruncated:verifyRuns === 3, diagnosticsTruncated:verifyRuns === 2,output};
               }
               return {ok:true,exitCode:0,output:"gpu-capability\nmemory-bandwidth"};
@@ -235,6 +236,15 @@ const runAll = async () => {
             default: throw Error("Unknown IPC " + command);
           }
         }}};
+        // Real engine contracts identify the exact fixed host, including failed dispatch.
+        const invoke=window.__TAURI__.core.invoke;
+        window.__TAURI__.core.invoke=async (command,args)=>{
+          if (!["probe_runtime","run_check","run_host_check"].includes(command)) return invoke(command,args);
+          const target=config.platform==="windows"?{kind:"wsl2",distribution:"Fixture WSL distro"}:
+            config.sandbox==="flatpak"?{kind:"flatpakHost"}:{kind:"linux"};
+          try {return {...await invoke(command,args),target};}
+          catch(e){throw {...(typeof e==="object"?e:{kind:"host",message:String(e)}),target};}
+        };
       },{catalog,config:bridge});
       return page;
     };
@@ -951,6 +961,7 @@ const runAll = async () => {
       await directInventory.getByText(/This is the last check, not a live inventory/).waitFor();
       assert.deepEqual(await directInventory.evaluate(()=>window.fixtureCalls.filter(([k])=>k==="run_check").map(([,args])=>args.kind)),["verify","verify","verify"]);
     } finally { await directInventory.close(); }
+    await verifyWslEvidence({newPage,origin});
     await verifyRouteFocus({newPage,origin});
     await verifyStableRuntimeViews(newPage,origin,catalog);
     await verifyFrameLoader(newPage,origin);

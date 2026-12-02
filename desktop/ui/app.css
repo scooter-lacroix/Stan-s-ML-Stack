@@ -222,3 +222,5 @@ dialog h2{font-size:1.55rem;line-height:1.13;letter-spacing:-.04em}
 .inventory-meter{max-width:28rem;margin-block:.62rem .4rem;line-height:.55}.inventory-meter meter{width:100%;height:.62rem;accent-color:var(--okay);border:0}
 .inventory-details{max-width:28rem;font-size:.83rem}.inventory-details summary{width:fit-content;padding:.4rem 0;cursor:pointer;color:var(--ink);font-weight:600}.inventory-details summary span{margin-left:.25rem;color:var(--subtle);font:500 .72rem/1.2 ui-monospace,monospace}
 .inventory-details ul{list-style:none;margin:0;padding:0}.inventory-details li{display:flex;justify-content:space-between;gap:.6rem;padding:.3rem 0;border-block-start:1px solid var(--line)}.inventory-details li strong{color:var(--muted);font-weight:500}
+
+.target-stamp{min-inline-size:0}.target-stamp strong,[data-host-target]{overflow-wrap:anywhere}

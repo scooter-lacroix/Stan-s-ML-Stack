@@ -53,7 +53,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let (_keep, cancel) = tokio::sync::watch::channel(false);
         let t = Instant::now();
-        let report = rusty_stack_desktop_engine::check(host, Check::Benchmarks, cancel).await?;
+        let checked = rusty_stack_desktop_engine::check(host, Check::Benchmarks, cancel).await?;
+        if p.target.as_ref() != Some(&checked.target) {
+            return Err(
+                "The CLI target changed between probe and check. Retry the measurement.".into(),
+            );
+        }
+        let report = checked.report;
         println!(
             "Real CLI bench --list: {:?}, status {:?}, {} stdout bytes, {} stderr bytes",
             t.elapsed(),

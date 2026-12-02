@@ -1,3 +1,4 @@
+import {scopeTarget,sameHost} from "./host-plan.mjs";
 import {observedCheck,noInventory,inventoryEvidence} from "./workbench.mjs";
 import {createOperations} from "./operations-view.mjs";
 import {createPreferences,scopeFor} from "./preferences.mjs";
@@ -5,7 +6,7 @@ import {createTerminalReview} from "./terminal-review.mjs";
 import {createLibrary,libraryFacts,libraryMarkup} from "./library-view.mjs";
 import {createChecksView} from "./checks-view.mjs";
 import {parseCheckReport} from "./reports.mjs";
-import {banner, canLaunch, canRunChecks, catalogBar, catalogNotice, checkList, esc, finalStep, guide, guideSteps, guidePlatformList, guideTerminalNote, icon, indexCatalog, overview, overviewActivity, overviewCatalogLabel, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, windowsTargetPicker} from "./presentation.mjs";
+import {banner, canLaunch, canRunChecks, catalogBar, catalogNotice, checkList, esc, finalStep, guide, guideSteps, guidePlatformList, guideTerminalNote, icon, indexCatalog, overview, overviewActivity, overviewInventory, overviewCatalogLabel, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, windowsTargetPicker} from "./presentation.mjs";
 
 const view = document.getElementById("view");
 const workbenchScroll = document.querySelector(".workbench-scroll");
@@ -83,8 +84,8 @@ const state = {
   query: "",
   category: "",
   guide: emptyGuide(),
-  hostBusy:false,
-  workspaceInventory:null,workspaceActivity:null,
+  hostBusy:false,hostCheckEvidence:null,evidenceRevision:0,
+  workspaceInventory:null,workspaceActivity:null,observedTarget:null,
   probing: false,
   job: null,
   result: null,
@@ -147,11 +148,13 @@ const preferences=createPreferences({
 });
 const operations=createOperations({
   invoke,createReceipt:()=>new window.__TAURI__.core.Channel(),announce,defaultsFor:scope=>preferences.defaultsFor(scope),
-  onObservation:(label,outcome,mode,structured)=>rememberObservation(label,outcome,mode,structured),
-  onActivityChange:()=>{state.hostBusy=operations.blocksHostActions();render();}
+  beginObservation:()=>state.evidenceRevision,
+  onObservation:(ticket,label,outcome,mode,structured)=>rememberObservation(ticket,label,outcome,mode,structured),
+  reviewHost,receiptCurrent:(target,ticket)=>sameHost(state.observedTarget,target)&&(target?.kind!=="wsl2"||ticket===state.evidenceRevision),
+  onActivityChange:()=>{state.hostBusy=operations.blocksHostActions();state.hostCheckEvidence=operations.runningEvidence();render();}
 });
 const terminalReview=createTerminalReview({state,view,modal,invoke,announce,render,canLaunch,scopeName,
-  scope:activeScope,focusIdentity,refocus,channel:()=>new window.__TAURI__.core.Channel(),
+  reviewHost,receiptCurrent:(target,ticket)=>sameHost(state.observedTarget,target)&&(target?.kind!=="wsl2"||ticket===state.evidenceRevision),scope:activeScope,focusIdentity,refocus,channel:()=>new window.__TAURI__.core.Channel(),
   installTarget:()=>preferences.defaultsFor(activeScope()).installTarget});
 for (const type of ["change","input","submit","keydown","click"]) view.addEventListener(type,event=>{
   if (state.view==="preferences" && event.isTrusted) preferences.handle(event);
@@ -218,7 +221,7 @@ function syncOverview() {
   if (renderedRoute !== "overview") {
     // Guide progress changes only while that route is open.
     view.innerHTML = overview(state,state.platform==="windows"?targetPicker():"");
-    renderedInventory=state.workspaceInventory;
+    renderedInventory=overviewInventory(state);
     return;
   }
   const target=scopeName(state);
@@ -232,10 +235,10 @@ function syncOverview() {
   writeText(view.querySelector("#session-guide-position"),finished?"Guide complete":(step+1)+" of "+guideSteps.length+" steps");
   const welcome=view.querySelector(".orientation");
   if (welcome.hidden!==Boolean(finished||skipped||step)) welcome.hidden=Boolean(finished||skipped||step);
-  const inventory=state.workspaceInventory??noInventory(),activity=overviewActivity(state);
-  if (state.workspaceInventory!==renderedInventory) {
+  const visibleInventory=overviewInventory(state),inventory=visibleInventory??noInventory(),activity=overviewActivity(state);
+  if (visibleInventory!==renderedInventory) {
     const panel=view.querySelector("#overview-inventory-items"),wasOpen=panel.querySelector("details")?.open;
-    renderedInventory=state.workspaceInventory;
+    renderedInventory=overviewInventory(state);
     panel.innerHTML=inventoryEvidence(renderedInventory);
     if (wasOpen&&panel.querySelector("details")) panel.querySelector("details").open=true;
   }
@@ -378,9 +381,41 @@ function displayError(err, fallback) {
   return text.trim() || fallback;
 }
 
+function adoptHost(raw) {
+  const target=scopeTarget(raw,activeScope()),changed=!sameHost(state.observedTarget,target);
+  if (changed||!target) {
+    state.workspaceInventory=null;state.workspaceActivity=null;state.result=null;state.notice=null;
+    operations.clearHostEvidence();
+  }
+  state.observedTarget=target;
+  return {target,changed};
+}
+function reviewHost(target,ticket) {
+  if (activeScope()!=="wsl2") return;
+  if (state.probing||ticket!==state.evidenceRevision) throw new Error("The execution target was rechecked. Close this review, refresh the connection and review again.");
+  if (target && !sameHost(state.observedTarget,target)) {
+    adoptHost(target);++state.evidenceRevision;
+    unknownConnection("The default WSL distribution changed. Refresh the connection for the new target.");
+    render();throw new Error("The default WSL distribution changed to "+target.distribution+". Nothing was launched. Close this review, refresh the connection and review again.");
+  }
+}
+function unknownConnection(detail) {
+  state.runtime={available:null,detail};
+  state.capabilities={terminal:false,cargo:false};
+}
 function useProbe(result) {
-  state.runtime = result.runtime;
-  state.capabilities = result.capabilities;
+  const {target}=adoptHost(result?.target);
+  if (!target) {
+    state.runtime={available:false,detail:result?.runtime?.available===false?result.runtime.detail:"The current execution target could not be identified. Refresh the connection before relying on results."};
+    state.capabilities={terminal:false,cargo:false};
+    return;
+  }
+  if (typeof result.runtime?.available!=="boolean"||typeof result.runtime.detail!=="string"||
+      typeof result.capabilities?.terminal!=="boolean"||typeof result.capabilities.cargo!=="boolean") {
+    unknownConnection("The host returned an incomplete availability check. Refresh the connection.");return;
+  }
+  state.runtime=result.runtime;
+  state.capabilities=result.capabilities;
 }
 
 async function connect() {
@@ -435,6 +470,10 @@ async function refresh() {
   }
   const origin = {route:state.view, focus:focusIdentity()};
   const request=++legacyProbeRevision;
+  if (activeScope()==="wsl2") {
+    // A new resolution supersedes in-flight checks even across A → B → A. Fixed Linux hosts need no such barrier.
+    ++state.evidenceRevision;state.result=null;operations.clearHostEvidence();
+  }
   state.probing = true;
   state.runtime = {available:null,detail:"Looking for Cargo, a supported terminal and Rusty Stack in the target environment."};
   render();
@@ -444,6 +483,7 @@ async function refresh() {
     useProbe(found);
   } catch (err) {
     if (request!==legacyProbeRevision) return;
+    adoptHost(err?.target);
     state.runtime = {available:false,detail:displayError(err,"Runtime detection failed. Try refreshing.")};
     state.capabilities = {terminal:false,cargo:false};
   } finally {
@@ -558,15 +598,27 @@ function filterCatalog(feedback=false) {
   renderSelection();
 }
 
-function rememberObservation(label,outcome,mode,structured) {
+function rememberObservation(ticket,label,outcome,mode,structured) {
+  if (ticket!==state.evidenceRevision) return "stale";
+  const {target,changed}=adoptHost(outcome.target);
+  if (!target) {
+    unknownConnection("The check could not identify its execution target. Refresh the connection.");
+    state.workspaceActivity={label:"Execution target not identified",detail:"No installation status was recorded. Refresh the connection before trying again."};
+    return "unknown";
+  }
+  if (changed) {
+    ++state.evidenceRevision;
+    unknownConnection("The execution target changed. Refresh the connection to check tools for this target.");
+  }
   const record=observedCheck(label,outcome,mode,structured);
   state.workspaceActivity=record.activity;
   if (record.inventory) state.workspaceInventory=record.inventory;
+  return "observed";
 }
 
 async function runCheck(kind) {
   if (!Object.hasOwn(checkList,kind) || !canRunChecks(state)) return;
-  const job = {kind,route:state.view,focus:focusIdentity(),cancelPending:false,cancelRequested:false,cancelError:""};
+  const job = {kind,evidence:state.evidenceRevision,route:state.view,focus:focusIdentity(),cancelPending:false,cancelRequested:false,cancelError:""};
   state.job = job;
   state.result = null;
   render();
@@ -574,18 +626,23 @@ async function runCheck(kind) {
   let result;
   try {
     const response = await invoke("run_check",{kind});
-    result = {ok:response.ok === true, output:String(response.output ?? ""), diagnostics:String(response.diagnostics ?? ""),
+    result = {target:response.target,ok:response.ok === true, output:String(response.output ?? ""), diagnostics:String(response.diagnostics ?? ""),
       outputTruncated:response.outputTruncated === true, diagnosticsTruncated:response.diagnosticsTruncated === true,
       exitCode:response.exitCode};
   } catch (err) {
-    result = {ok:false, cancelled:err?.kind === "canceled", output:"", diagnostics:displayError(err,"The CLI did not run successfully."), exitCode:null};
+    result = {target:err?.target,error:err,ok:false, cancelled:err?.kind === "canceled", output:"", diagnostics:displayError(err,"The CLI did not run successfully."), exitCode:null};
   }
   state.job = null;
-  state.result = {kind,...result,report:result.outputTruncated ? null : parseCheckReport(kind,result.output)};
-  rememberObservation(checkList[kind].short,result,kind==="verify"?"core":null,state.result.report);
+  const report=result.outputTruncated?null:parseCheckReport(kind,result.output);
+  const disposition=rememberObservation(job.evidence,checkList[kind].short,result,kind==="verify"?"core":null,report);
+  if (disposition==="stale") {
+    render();announce("The execution target was rechecked. The earlier check result was discarded.");return;
+  }
+  state.result=disposition==="observed"?{kind,...result,report}
+    :{kind,ok:false,report:null,output:"",diagnostics:"The execution target could not be identified. Refresh the connection.",exitCode:null};
   render();
   if (state.view === job.route && document.activeElement === view) refocus(job.focus);
-  announce(checkList[kind].short + (result.cancelled ? " cancelled." : state.result.report || result.ok ? " finished." : " failed."));
+  announce(checkList[kind].short + (result.cancelled ? " cancelled." : state.result.report || state.result.ok ? " finished." : " failed."));
 }
 
 function cancelCheck() {
@@ -620,7 +677,7 @@ function selectWindowsTarget(next,control) {
   operations.update({scope:activeScope(),targetLabel:scopeName(state),ready:false,terminal:false,blocked:false,catalog:[]});
   if (!nativeSelected()) state.guide=readGuide(activeScope());
   try { localStorage.setItem(windowsTargetKey,next); } catch { /* This session still has a valid target. */ }
-  legacyProbeRevision++;
+  legacyProbeRevision++;state.evidenceRevision++;state.observedTarget=null;
   state.probing=false;
   state.result=null;
   // Terminal outcomes belong to the host that produced them, not the new target.

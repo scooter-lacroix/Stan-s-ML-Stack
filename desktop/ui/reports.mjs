@@ -2,6 +2,12 @@ function validCounter(value) {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
+function recordId(seen,id) {
+  if (typeof id!=="string" || !id || id.trim()!==id || seen.has(id)) return false;
+  seen.add(id);
+  return true;
+}
+
 const classifications = ["safe", "guarded", "candidate", "experimental", "blocked"];
 
 function verifyReport(value,expectedMode) {
@@ -10,8 +16,9 @@ function verifyReport(value,expectedMode) {
       || value.passed + value.failed !== value.total || value.items.length !== value.total) return null;
   let detected = 0;
   const items = [];
+  const seen=new Set();
   for (const item of value.items) {
-    if (!item || typeof item.label !== "string" || typeof item.installed !== "boolean") return null;
+    if (!item || !recordId(seen,item.component_id) || typeof item.label !== "string" || !item.label.trim() || typeof item.installed !== "boolean") return null;
     if (item.installed) detected++;
     items.push({label:item.label, installed:item.installed});
   }
@@ -25,8 +32,9 @@ function scanReport(value) {
   if (!Array.isArray(plan?.plan) || plan.summary?.total !== plan.plan.length) return null;
   const items = [];
   const counts = Object.fromEntries(classifications.map(label => [label,0]));
+  const seen=new Set();
   for (const item of plan.plan) {
-    if (!item || typeof item.component_id !== "string" || !Object.hasOwn(counts,item.classification)
+    if (!item || !recordId(seen,item.component_id) || !Object.hasOwn(counts,item.classification)
         || typeof item.current_version !== "string" || typeof item.proposed_version !== "string"
         || typeof item.rationale !== "string" || typeof item.visible !== "boolean") return null;
     counts[item.classification]++;

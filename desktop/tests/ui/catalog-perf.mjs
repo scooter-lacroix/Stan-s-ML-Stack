@@ -49,7 +49,7 @@ try {
       window.__TAURI__ = {core:{invoke: async command => {
         switch (command) {
           case "startup": return {platform:"linux",sandbox:"native",version:"0.4.1",catalog,runtime:{available:null,detail:"Not checked"},capabilities:{}};
-          case "probe_runtime": return {runtime:{available:true,detail:"Rusty Stack CLI detected."},capabilities:{terminal:true,cargo:true}};
+          case "probe_runtime": return {target:{kind:"linux"},runtime:{available:true,detail:"Rusty Stack CLI detected."},capabilities:{terminal:true,cargo:true}};
           case "ui_ready": return null;
           default: throw new Error("Unexpected fixture command: " + command);
         }

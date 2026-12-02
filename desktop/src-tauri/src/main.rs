@@ -75,6 +75,7 @@ struct Startup {
     catalog: &'static [engine::Component],
     #[serde(rename = "smokeRequired")]
     smoke_required: bool,
+    target: Option<engine::HostActionTarget>,
     runtime: engine::Runtime,
     capabilities: engine::Capabilities,
 }
@@ -93,6 +94,7 @@ fn startup(state: State<'_, Workbench>) -> Result<Startup, String> {
         version: env!("CARGO_PKG_VERSION"),
         catalog,
         smoke_required: state.smoke,
+        target: None,
         runtime: engine::Runtime {
             available: None,
             detail: "Not checked yet.".into(),
@@ -102,11 +104,13 @@ fn startup(state: State<'_, Workbench>) -> Result<Startup, String> {
 }
 
 #[tauri::command]
-async fn probe_runtime(state: State<'_, Workbench>) -> Result<engine::Probe, String> {
+async fn probe_runtime(
+    state: State<'_, Workbench>,
+) -> Result<engine::Probe, engine::HostCheckError> {
     let _job = state
         .probe
         .try_acquire()
-        .map_err(|_| "A runtime check is already in progress.")?;
+        .map_err(|_| engine::RunError::from("A runtime check is already in progress."))?;
     Ok(engine::probe(state.host).await)
 }
 
@@ -114,7 +118,7 @@ async fn probe_runtime(state: State<'_, Workbench>) -> Result<engine::Probe, Str
 async fn run_check(
     kind: engine::Check,
     state: State<'_, Workbench>,
-) -> Result<engine::Report, engine::RunError> {
+) -> Result<engine::HostCheckReport, engine::HostCheckError> {
     let (rx, _running) = state.begin_check()?;
     engine::check(state.host, kind, rx).await
 }
@@ -123,7 +127,7 @@ async fn run_check(
 async fn run_host_check(
     request: engine::HostCheckRequest,
     state: State<'_, Workbench>,
-) -> Result<engine::Report, engine::RunError> {
+) -> Result<engine::HostCheckReport, engine::HostCheckError> {
     let (rx, _running) = state.begin_check()?;
     engine::check_host(state.host, request, rx).await
 }
