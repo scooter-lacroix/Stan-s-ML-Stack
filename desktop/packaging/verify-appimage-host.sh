@@ -27,6 +27,8 @@ stage="$(mktemp -d)"
 trap 'rm -rf -- "$stage"' EXIT
 cd "$stage"
 "$bundle" --appimage-extract > "$output/extraction.log"
+python3 -B "$script_dir/appimage_linkage.py" "$stage/squashfs-root" "$output/loader-linkage.json" \
+    2>&1 | tee "$output/loader-linkage.log"
 mkdir -m700 "$stage/home" "$stage/runtime"
 export HOME="$stage/home" XDG_RUNTIME_DIR="$stage/runtime"
 export XDG_CONFIG_HOME="$stage/config" XDG_CACHE_HOME="$stage/cache" XDG_DATA_HOME="$stage/data"
@@ -36,6 +38,11 @@ export XDG_CONFIG_HOME="$stage/config" XDG_CACHE_HOME="$stage/cache" XDG_DATA_HO
 dbus-run-session -- xvfb-run -a env APPIMAGE_EXTRACT_AND_RUN=1 \
     bash "$script_dir/expect-desktop-ready.sh" "$bundle" --smoke-test \
     2>&1 | tee "$output/standalone-smoke.log"
+# Extra exact-package diagnostic: resolve normally lazy native bindings as
+# well. This doesn't replace default startup or feed performance QA.
+dbus-run-session -- xvfb-run -a env APPIMAGE_EXTRACT_AND_RUN=1 LD_BIND_NOW=1 \
+    bash "$script_dir/expect-desktop-ready.sh" "$bundle" --smoke-test \
+    2>&1 | tee "$output/standalone-eager-linkage.log"
 dbus-run-session -- xvfb-run -a python3 -B "$script_dir/appimage_live.py" \
     "$bundle" "$stage/squashfs-root" "$abi" "$output/runtime-map.json" \
     2>&1 | tee "$output/runtime-map.log"

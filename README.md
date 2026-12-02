@@ -14,7 +14,7 @@ This stack is designed to work with AMD's ROCm platform, providing CUDA compatib
 
 For a detailed guide to help you get started from the ground up, head over to [Beginners Guide](docs/guides/beginners_guide.md) and you'll find all the resources you need!
 
-Prefer a desktop app? [Rusty Stack Desktop](desktop/README.md) provides a guided setup, searchable component library, and installation checks. Windows and Linux preview packages are built in CI; the CLI remains the installer.
+Prefer a desktop app? [Rusty Stack Desktop](desktop/README.md) provides a guided setup, searchable component library, and installation checks. Windows and Linux packages are being tested in CI, not published; the CLI remains the installer.
 
 ### Key Features
 

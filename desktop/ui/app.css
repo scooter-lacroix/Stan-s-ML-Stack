@@ -140,6 +140,8 @@ svg.icon{display:block; flex:none; width:1.125em; height:1.125em}
 .operation progress:not([value]){-webkit-appearance:none; appearance:none; border-radius:1rem; background:linear-gradient(90deg,var(--red) 0 20%,#43303d 20% 100%)}
 .operation progress:not([value])::-webkit-progress-bar{background:none}
 .operation .quiet{margin-top:.48rem}
+#frame-diagnostics .actions{margin-top:.8rem}
+.frame-json{display:block; inline-size:100%; resize:vertical; font-family:ui-monospace,monospace}
 .output{color:#e9dbe6; border:1px solid #423547; background:#141017; border-radius:10px; padding:.76rem; max-height:min(28rem,60vh); overflow:auto; font-size:.78rem; white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4; margin:.7rem 0 0}
 .guide-layout{display:grid; grid-template-columns:minmax(9rem,.75fr) minmax(0,2fr); gap:.72rem; align-items:start}
 .guide-steps{list-style:none; padding:.4rem; margin:0}

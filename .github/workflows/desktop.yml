@@ -26,12 +26,13 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+          package-manager-cache: false
       - name: Check workspace formatting and lint and test the desktop engine
         working-directory: desktop
         run: |
@@ -41,7 +42,7 @@ jobs:
           cargo clippy --locked -p rusty-stack-desktop-engine --all-targets -- -D warnings
       - name: Test diagnostics, ELF provenance and Debian notice archives
         run: |
-          node --test desktop/packaging/qa/*.test.mjs
+          node --test desktop/packaging/qa/*.test.mjs desktop/tests/ui/*.test.mjs
           python3 -B -m unittest discover -s desktop/packaging -p 'test_*.py'
       - name: Exercise Chromium UI interactions and axe accessibility
         run: |
@@ -71,12 +72,13 @@ jobs:
         run: |
           apt-get -o APT::Update::Error-Mode=any update
           apt-get install --yes --no-install-recommends ca-certificates git
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+          package-manager-cache: false
       - name: Install authenticated security WebKitGTK and pinned Rust tools
         run: |
           bash desktop/packaging/appimage-debian.sh dist/debian-security-webkit.txt
@@ -112,7 +114,7 @@ jobs:
           python3 -B desktop/packaging/third_party_notices.py "$bundle" "$stage/squashfs-root" \
             dist/appimage-abi.json "dist/$notices"
           (cd dist && sha256sum "$package" > "$package.sha256" && sha256sum "$notices" > "$notices.sha256")
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: appimage-package
         with:
           name: internal-stage-appimage-trixie-${{ github.run_attempt }}
@@ -133,22 +135,24 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.appimage.outputs.artifact-id }}
           merge-multiple: true
+          digest-mismatch: error
           path: dist
       - name: Install only host compositor and runtime prerequisites
         run: |
           sudo apt-get -o APT::Update::Error-Mode=any update
           sudo apt-get install --yes --no-install-recommends xvfb xauth dbus-daemon bubblewrap xdg-dbus-proxy \
-            libgl1-mesa-dri libgl1 libegl1 libgbm1 fonts-dejavu-core gsettings-desktop-schemas
+            binutils libgl1-mesa-dri libgl1 libegl1 libgbm1 fonts-dejavu-core gsettings-desktop-schemas
       - name: Launch the standalone artifact and identify its actual mapped engine
         id: linux-engine
         run: |
@@ -156,7 +160,7 @@ jobs:
           (cd dist && sha256sum -c "$package.sha256" rusty-stack-desktop-linux-x86_64.third-party.tar.gz.sha256)
           chmod +x "dist/$package"
           bash desktop/packaging/verify-appimage-host.sh "dist/$package" dist/appimage-abi.json linux-engine-evidence
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.linux-engine.conclusion != 'skipped'
         with:
           name: rusty-stack-desktop-trixie-engine-launch-${{ github.run_attempt }}
@@ -164,7 +168,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Upload the smoke-verified AppImage, checksum and provenance
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rusty-stack-desktop-appimage-${{ github.run_attempt }}
           path: |
@@ -194,7 +198,7 @@ jobs:
         run: |
           package=rusty-stack-desktop-linux-x86_64.AppImage
           bash desktop/packaging/native-ui.sh "dist/$package" native-ui-evidence rusty-stack/target/debug/rusty-stack
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.native-ui.conclusion != 'skipped'
         with:
           name: rusty-stack-desktop-native-linux-qa-${{ github.run_attempt }}
@@ -210,25 +214,26 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.appimage.outputs.artifact-id }}
           merge-multiple: true
+          digest-mismatch: error
           path: dist
       - name: Verify the same standalone AppImage without a host WebKit driver
         id: noble-smoke
         run: |
           sudo apt-get -o APT::Update::Error-Mode=any update
           sudo apt-get install --yes --no-install-recommends xvfb xauth dbus-daemon bubblewrap xdg-dbus-proxy \
-            libgl1-mesa-dri libgl1 libegl1 libgbm1 fonts-dejavu-core gsettings-desktop-schemas
+            binutils libgl1-mesa-dri libgl1 libegl1 libgbm1 fonts-dejavu-core gsettings-desktop-schemas
           package=rusty-stack-desktop-linux-x86_64.AppImage
           (cd dist && sha256sum -c "$package.sha256")
           chmod +x "dist/$package"
           bash desktop/packaging/verify-appimage-host.sh "dist/$package" dist/appimage-abi.json noble-compat-evidence
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.noble-smoke.conclusion != 'skipped'
         with:
           name: rusty-stack-desktop-appimage-ubuntu24-compat-${{ github.run_attempt }}
@@ -244,7 +249,7 @@ jobs:
     outputs:
       artifact-id: ${{ steps.flatpak-package.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Flatpak tools and pinned runtime branch
@@ -281,7 +286,7 @@ jobs:
           [[ "$bridge" == rusty-host-ready ]]
           dbus-run-session -- xvfb-run -a bash desktop/packaging/expect-desktop-ready.sh \
             flatpak run --user "$APP_ID" --smoke-test
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: flatpak-package
         with:
           name: rusty-stack-desktop-flatpak-${{ github.run_attempt }}
@@ -296,13 +301,14 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.flatpak.outputs.artifact-id }}
           merge-multiple: true
+          digest-mismatch: error
           path: dist
       - name: Install a current Flathub runtime and launch the real bundle on the older host
         id: jammy-smoke
@@ -311,7 +317,7 @@ jobs:
           sudo apt-get install --yes --no-install-recommends flatpak xvfb xauth dbus-daemon
           bash desktop/packaging/verify-flatpak-host.sh "$APP_ID" jammy-compat-evidence \
             dist/rusty-stack-desktop-linux-x86_64.flatpak
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.jammy-smoke.conclusion != 'skipped'
         with:
           name: rusty-stack-desktop-flatpak-ubuntu22-compat-${{ github.run_attempt }}
@@ -326,12 +332,13 @@ jobs:
     outputs:
       artifact-id: ${{ steps.nsis-package.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+          package-manager-cache: false
       - name: Install native Windows Rust toolchain
         shell: pwsh
         run: |
@@ -357,7 +364,7 @@ jobs:
           & ./desktop/packaging/verify-nsis.ps1 -Installer $bundle
           $sha = (Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
           "$sha  $artifact" | Set-Content -LiteralPath "$bundle.sha256" -Encoding ascii
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: nsis-package
         with:
           name: rusty-stack-desktop-nsis-${{ github.run_attempt }}
@@ -372,16 +379,18 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.nsis.outputs.artifact-id }}
           merge-multiple: true
+          digest-mismatch: error
           path: dist
       - name: Verify package SHA and inspect the real installed WebView2 UI
         id: native-windows-ui
@@ -409,13 +418,13 @@ jobs:
             Write-Warning "Optional native frame instrumentation unavailable: $($_.Exception.Message)"
           }
           & ./desktop/packaging/verify-nsis.ps1 -Installer $bundle -NativeQaOutput windows-native-evidence
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.native-windows-ui.conclusion != 'skipped'
         with:
           name: rusty-stack-desktop-native-windows-qa-${{ github.run_attempt }}
           path: windows-native-evidence/
           if-no-files-found: warn
           retention-days: 14
-      - name: Release gate | measured Windows presentation
+      - name: Release gate | measured Windows frames during active interaction
         if: always() && steps.native-windows-ui.conclusion != 'skipped'
         run: node desktop/packaging/qa/windows-native-frame-gate.mjs windows-native-evidence/native-windows-report.json

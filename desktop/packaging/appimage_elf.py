@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import subprocess
 
+from appimage_linkage import GPG_PROVIDER, GLES_FRONTEND, bundled_gpg_symbols
+
 ENGINE_LAYERS = {
     "libwebkit2gtk-4.1.so.0": "libwebkit2gtk-4.1-0",
     "libjavascriptcoregtk-4.1.so.0": "libjavascriptcoregtk-4.1-0",
@@ -15,6 +17,10 @@ ENGINE_LAYERS = {
     "WebKitGPUProcess": "libwebkit2gtk-4.1-0",
     "WebKitNetworkProcess": "libwebkit2gtk-4.1-0",
     "libwebkit2gtkinjectedbundle.so": "libwebkit2gtk-4.1-0",
+}
+RUNTIME_LAYERS = {
+    GPG_PROVIDER: "libgpg-error0",
+    GLES_FRONTEND: "libgles2",
 }
 MAPPED_LIBRARIES = {"libwebkit2gtk-4.1.so.0", "libjavascriptcoregtk-4.1.so.0"}
 SECTION = re.compile(r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+[a-f0-9]+\s+([a-f0-9]+)\s+([a-f0-9]+)")
@@ -154,6 +160,31 @@ def number_floor(records, prefix):
             "files": sorted({file for version, file in matches if highest == version})}
 
 
+def package_file_identity(name, package):
+    package_version = run("dpkg-query", "-W", "-f=${Version}", package)
+    candidates = [Path(line) for line in run("dpkg-query", "-L", package).splitlines()
+                  if Path(line).name == name]
+    if len(candidates) != 1:
+        raise ValueError(f"Unexpected file inventory in Debian {package}: {name}")
+    path = candidates[0].resolve(strict=True)
+    return package_version, path
+
+
+def verify_runtime_archive_file(package, file):
+    # This checks the same individual payload bytes against apt/dpkg's
+    # authenticated installed archive metadata; other slim-base files are
+    # irrelevant to these explicit provider copies.
+    entries = [line.split(maxsplit=1) for line in run(
+        "dpkg-query", "--control-show", package, "md5sums").splitlines()]
+    expected = [digest for digest, path in entries if path == str(file).lstrip("/")]
+    if len(expected) != 1:
+        raise ValueError(f"Missing authenticated Debian payload record: {file}")
+    with file.open("rb") as stream:
+        actual = hashlib.file_digest(stream, lambda: hashlib.md5(usedforsecurity=False)).hexdigest()
+    if expected[0] != actual:
+        raise ValueError(f"Installed runtime file differs from the authenticated Debian package: {file}")
+
+
 def vendor_inputs(receipt):
     text = receipt.read_text()
     versions = re.findall(r"^verified_debian_security_webkit=(\S+)$", text, re.MULTILINE)
@@ -161,14 +192,13 @@ def vendor_inputs(receipt):
         raise ValueError("Missing unambiguous authenticated Debian WebKit provenance")
     version = versions[0]
     files = {}
-    for name, pkg in ENGINE_LAYERS.items():
-        if run("dpkg-query", "-W", "-f=${Version}", pkg) != version:
+    for name, pkg in (ENGINE_LAYERS | RUNTIME_LAYERS).items():
+        installed_version, path = package_file_identity(name, pkg)
+        if name in ENGINE_LAYERS and installed_version != version:
             raise ValueError(f"{pkg} changed after security-suite installation")
-        candidates = [Path(line) for line in run("dpkg-query", "-L", pkg).splitlines()
-                      if Path(line).name == name]
-        if len(candidates) != 1:
-            raise ValueError(f"Unexpected file inventory in Debian {pkg}: {name}")
-        files[name] = candidates[0].resolve(strict=True)
+        if name in RUNTIME_LAYERS:
+            verify_runtime_archive_file(pkg, path)
+        files[name] = (pkg, installed_version, path)
     return version, files
 
 
@@ -210,13 +240,20 @@ def audit(bundle, root, vendor_receipt):
         raise ValueError(f"Missing patched Debian files in AppImage: {sorted(inputs.keys() - copies.keys())}")
     layer = {}
     for name, (file, label) in copies.items():
-        layer[name] = {"file": label, **secure_vendor_copy(file, read_elf(file), inputs[name])}
+        package, installed_version, vendor_file = inputs[name]
+        layer[name] = {
+            "file": label, "debian_package": package, "debian_package_version": installed_version,
+            **secure_vendor_copy(file, read_elf(file), vendor_file),
+        }
     marked = [(obj["gnu_x86_isa_needed"], obj["file"]) for obj in records
               if obj["gnu_x86_isa_needed"] is not None]
     return {
         "schema": 1, "appimage_sha256": sha256(bundle),
         "source_security_suite": "Debian trixie-security",
-        "engine_package_version": version, "engine": layer,
+        "engine_package_version": version,
+        "engine": {name: layer[name] for name in ENGINE_LAYERS},
+        "runtime_support": {name: layer[name] for name in RUNTIME_LAYERS},
+        "runtime_gpg_symbol_bindings": bundled_gpg_symbols(root),
         "elf_count": len(records), "symlinks": aliases,
         "minimum_named_glibc_symbol": number_floor(records, "GLIBC_"),
         "minimum_named_glibcxx_symbol": number_floor(records, "GLIBCXX_"),

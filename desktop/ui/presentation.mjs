@@ -237,7 +237,7 @@ export function checks(state) {
   return heading("RUNTIME & ACTIVITY","Check your workstation.","These checks inspect the CLI’s target environment without installing or updating components.")
     + '<div id="check-runtime"></div><div class="check-grid">' + Object.entries(checkList).map(([key,item]) => '<section class="surface check">' + box(item.icon,item.tone)
       + '<h2>' + item.title + '</h2><p class="quiet">' + item.description + '</p>' + button("Run " + item.short.toLowerCase(),"check",key,"secondary","arrow",!canRunChecks(state)) + '</section>').join("") + '</div>'
-    + '<div id="operation"></div>';
+    + '<div id="operation"></div><section id="frame-diagnostics" class="surface operation" aria-labelledby="frame-diagnostics-title"></section>';
 }
 
 const guideSteps = ["Choose where your tools run","Connect the Rusty Stack CLI","Check before you change","Install the stack"];

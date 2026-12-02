@@ -1,4 +1,5 @@
 import {createChecksView} from "./checks-view.mjs";
+import {createFrameDiagnostics} from "./frame-diagnostics.mjs";
 import {parseCheckReport} from "./reports.mjs";
 import {banner, canLaunch, canRunChecks, catalogCards, catalogNotice, checkList, components, esc, finalStep, guide, icon, indexCatalog, overview, routes, runtimeTitle, scopeName, terminalActions} from "./presentation.mjs";
 
@@ -73,7 +74,8 @@ function refocus(saved) {
 
 const views = {overview,guide};
 let catalogMount = null;
-const checksView = createChecksView(view);
+const frameDiagnostics = createFrameDiagnostics(() => state.view);
+const checksView = createChecksView(view,frameDiagnostics);
 const rail = {
   links:new Map(Array.from(document.querySelectorAll("[data-route]"),link => [link.dataset.route,link])),
   platform:document.getElementById("platform"),
@@ -146,6 +148,7 @@ function navigate(target) {
 window.addEventListener("hashchange", () => {
   const next = routeFromLocation();
   if (next === state.view) return;
+  const from = state.view;
   state.view = next;
   const desktop = fixedChrome.matches;
   // Reset the old content before replacing it, not during the new layout.
@@ -153,6 +156,7 @@ window.addEventListener("hashchange", () => {
   render();
   if (!desktop) window.scrollTo(0,0);
   view.focus({preventScroll:true});
+  frameDiagnostics.routeArrived(from,next,document.activeElement===view);
 });
 
 function displayError(err, fallback) {

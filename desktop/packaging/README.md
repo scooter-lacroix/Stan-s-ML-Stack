@@ -89,6 +89,18 @@ copied engine, including the GPU helper from the same Debian package that
 Tauri 2.13 does not include automatically. The audit accepts the known Tauri
 GTK read-only AppDir path relocation and dynamic-linker metadata relocation,
 not changed executable code.
+
+Two intentional runtime companions also carry Debian package and exact
+payload identities. The matching `libgpg-error.so.0` provider stays with
+bundled libgcrypt so an older host with the same SONAME cannot supply a
+library lacking newer versioned symbols. The small vendor-neutral
+`libGLESv2.so.2` frontend supports WebKit's dynamic load without packaging
+a Mesa or NVIDIA driver, EGL implementation or GLVND dispatch core. The
+system's GLVND dispatcher remains the provider. Native hosts check real
+loader graphs, every mandatory versioned libgcrypt/GPG symbol and the GLES
+frontend's required host GLVND exports. Both ordinary startup and a
+separate eager-linkage startup have to complete; the second test doesn't
+feed any UI performance measurements.
 The VM checks both the standalone native renderer-to-Rust handshake and
 the running app's mapped library paths/content, not just the builder's
 `pkg-config` output.

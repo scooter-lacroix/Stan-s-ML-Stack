@@ -37,7 +37,7 @@ mkdir -p -- "$(dirname -- "$output")"
     apt-get -o 'Dpkg::Options::=--path-include=*' install --yes --no-install-recommends \
         build-essential binutils libxdo-dev librsvg2-dev \
         ca-certificates curl file patchelf pkg-config python3 \
-        glib-networking gsettings-desktop-schemas libgtk-3-bin librsvg2-common \
+        glib-networking gsettings-desktop-schemas libgtk-3-bin librsvg2-common libgpg-error0 libgles2 \
         "${packages[@]/%/\/trixie-security}"
     for pkg in "${packages[@]}"; do
         installed="$(dpkg-query -W -f='${Version}' "$pkg")"

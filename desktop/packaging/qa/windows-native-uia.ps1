@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory=$true)][int] $AppPid,
-    [Parameter(Mandatory=$true)][ValidateSet('Overview', 'Catalog', 'Guide', 'Scroll')][string] $Route
+    [Parameter(Mandatory=$true)][ValidateSet('Overview', 'Catalog', 'Guide', 'Scroll', 'Frames')][string] $Route
 )
 # Windows PowerShell 5.1 ships the native .NET Framework UI Automation client.
 # Every accessibility query starts at the owned installed app's HWND.
@@ -42,10 +42,14 @@ public static class RustyQaKeys {
             throw new InvalidOperationException("Windows did not grant foreground focus to the installed app.");
     }
 
+    public static void AssertForeground(IntPtr hwnd) {
+        if (!IsWindowVisible(hwnd) || GetForegroundWindow() != hwnd)
+            throw new InvalidOperationException("The installed app lost native foreground focus.");
+    }
+
     public static void Press(IntPtr hwnd, ushort vk) {
         // Never queue a key to a process whose window we did not launch.
-        if (GetForegroundWindow() != hwnd)
-            throw new InvalidOperationException("The installed app lost native foreground focus.");
+        AssertForeground(hwnd);
         uint extended = vk >= 33 && vk <= 40 ? 1u : 0u; // KEYEVENTF_EXTENDEDKEY for navigation keys.
         var down = new Input { type=1, value=new InputUnion { key=new KeyInput { vk=vk, flags=extended } } };
         var up = new Input { type=1, value=new InputUnion { key=new KeyInput { vk=vk, flags=extended | 2u } } };
@@ -95,6 +99,126 @@ function Assert-Focus {
         $candidate = Find-AppControl $Name
         $null -ne $candidate -and $candidate.Current.HasKeyboardFocus
     } "keyboard focus on '$Name'"
+}
+
+if ($Route -eq 'Frames') {
+    # Prove the input independently from the app recorder. No browser
+    # debugging, clipboard interception, privilege/OS changes or JS injection.
+    function Wait-WhileForeground {
+        param ([scriptblock] $Check, [string] $Label, [int] $TimeoutMs = 1400)
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            [RustyQaKeys]::AssertForeground($window)
+            try { $result = & $Check } catch [System.Windows.Automation.ElementNotAvailableException] { $result = $null }
+            [RustyQaKeys]::AssertForeground($window)
+            if ($result) { return $result }
+            Start-Sleep -Milliseconds 32
+        } while ($deadline.ElapsedMilliseconds -lt $TimeoutMs)
+        throw "Timed out observing the installed app's $Label without leaving the owned HWND."
+    }
+
+    function Focus-AndPressEnter {
+        param ([System.Windows.Automation.AutomationElement] $Control, [string] $Label)
+        [RustyQaKeys]::AssertForeground($window)
+        $Control.SetFocus()
+        $null = Wait-WhileForeground { $Control.Current.HasKeyboardFocus } "keyboard focus on '$Label'"
+        [RustyQaKeys]::Press($window, 13)
+    }
+
+    function Read-ReadonlyAutomationText {
+        param ([System.Windows.Automation.AutomationElement] $Control)
+        # A modern readonly textarea exposes ValuePattern. Some WebView2
+        # versions expose TextPattern instead; require its readonly attribute.
+        $pattern = $null
+        if ($Control.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref] $pattern)) {
+            if (-not $pattern.Current.IsReadOnly) { throw 'Frame timing receipt was not exposed as readonly.' }
+            $value = [string] $pattern.Current.Value
+        } elseif ($Control.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref] $pattern)) {
+            $range = $pattern.DocumentRange
+            $readOnly = $range.GetAttributeValue([System.Windows.Automation.TextPattern]::IsReadOnlyAttribute)
+            if ($readOnly -isnot [bool] -or -not $readOnly) { throw 'Frame timing text lacked a readonly UI Automation attribute.' }
+            $value = $range.GetText(300001)
+        } else {
+            throw 'The installed WebView does not expose accessible frame timing JSON.'
+        }
+        if ([string]::IsNullOrWhiteSpace($value) -or $value.Length -gt 300000) {
+            throw 'The accessible frame timing receipt was empty or exceeded its size bound.'
+        }
+        return $value
+    }
+
+    # Cache static navigation controls before recording. Verify dynamic headings
+    # separately inside the owned UI tree after every actual route transition.
+    $checks = Wait-AppState { Find-AppControl 'Checks' } 'Checks navigation link'
+    $overview = Wait-AppState { Find-AppControl 'Overview' } 'Overview navigation link'
+    $catalog = Wait-AppState { Find-AppControl 'Components' } 'Components navigation link'
+    $brand = Wait-AppState { Find-AppControl 'Rusty Stack overview' } 'workstation brand link'
+    Focus-AndPressEnter $checks 'Checks'
+    $begin = Wait-AppState { Find-AppControl 'Measure frame timing' } 'optional frame timing control'
+    Focus-AndPressEnter $begin 'Measure frame timing'
+    $confirm = Wait-AppState { Find-AppControl 'Start 8-second capture' } 'explicit frame timing confirmation'
+    $confirm.SetFocus()
+    $null = Wait-WhileForeground { $confirm.Current.HasKeyboardFocus } 'keyboard focus on the capture confirmation'
+
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $armPressed = $watch.Elapsed.TotalMilliseconds
+    [RustyQaKeys]::Press($window, 13)
+    $null = Wait-WhileForeground { Find-AppControl 'Cancel frame capture' } 'live capture indicator'
+    $armObserved = $watch.Elapsed.TotalMilliseconds
+
+    $observations = [Collections.Generic.List[object]]::new()
+    $from = 'checks'
+    for ($turn = 0; $turn -lt 16; $turn++) {
+        $toCatalog = ($turn % 2) -eq 0
+        $origin = if ($toCatalog) { $overview } else { $brand }
+        $targetLink = if ($toCatalog) { $catalog } else { $overview }
+        $targetRoute = if ($toCatalog) { 'components' } else { 'overview' }
+        $title = if ($toCatalog) { 'Explore components.' } else { 'Your ML workstation.' }
+        [RustyQaKeys]::AssertForeground($window)
+        $origin.SetFocus()
+        $null = Wait-WhileForeground { $origin.Current.HasKeyboardFocus } 'the preceding navigation link'
+        $tabPressed = $watch.Elapsed.TotalMilliseconds
+        [RustyQaKeys]::Press($window, 9)
+        $null = Wait-WhileForeground { $targetLink.Current.HasKeyboardFocus } "keyboard focus for $targetRoute"
+        $pressed = $watch.Elapsed.TotalMilliseconds
+        [RustyQaKeys]::Press($window, 13)
+        $heading = Wait-WhileForeground {
+            $node = Find-AppControl $title
+            if ($null -ne $node -and -not $node.Current.IsOffscreen) { $node }
+        } "visible route heading '$title'"
+        $observations.Add(@{
+            fromRoute=$from; route=$targetRoute; heading=$heading.Current.Name; nativeKeys=@('Tab','Enter')
+            tabPressedMs=$tabPressed; pressedMs=$pressed; observedMs=$watch.Elapsed.TotalMilliseconds
+        })
+        $from = $targetRoute
+        if ($watch.Elapsed.TotalMilliseconds -ge 7950) { throw 'Eight real navigation pairs did not complete inside the capture.' }
+        if ($turn -lt 15) { Start-Sleep -Milliseconds 145 }
+    }
+
+    # A completed recorder is retained when leaving Checks. Stay foreground
+    # until the natural 8s timeout, then reopen its read-only UI for this run.
+    while ($watch.Elapsed.TotalMilliseconds -lt ($armObserved + 8150)) {
+        [RustyQaKeys]::AssertForeground($window)
+        Start-Sleep -Milliseconds 32
+    }
+    $reopenPressed = $watch.Elapsed.TotalMilliseconds
+    Focus-AndPressEnter $checks 'Checks'
+    $null = Wait-WhileForeground { Find-AppControl 'Frame timing results' } 'retained frame timing results'
+    $reopenObserved = $watch.Elapsed.TotalMilliseconds
+    $reveal = Wait-WhileForeground { Find-AppControl 'Show frame timing JSON' } 'frame timing receipt disclosure'
+    Focus-AndPressEnter $reveal 'Show frame timing JSON'
+    $field = Wait-WhileForeground { Find-AppControl 'Frame timing JSON' } 'readonly frame timing JSON'
+    [RustyQaKeys]::AssertForeground($window)
+    $value = Read-ReadonlyAutomationText $field
+    [RustyQaKeys]::AssertForeground($window)
+    Write-Output (@{
+        route=$Route; windowPid=$AppPid; foregroundVerified=$true; reportReadMethod='readonly-ui-automation'
+        arm=@{pressedMs=$armPressed; observedMs=$armObserved}
+        reopen=@{pressedMs=$reopenPressed; observedMs=$reopenObserved}
+        readAtMs=$watch.Elapsed.TotalMilliseconds
+        navigation=$observations.ToArray(); captureJson=$value
+    } | ConvertTo-Json -Compress -Depth 7)
+    exit 0
 }
 
 if ($Route -eq 'Scroll') {

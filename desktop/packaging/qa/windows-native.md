@@ -64,11 +64,38 @@ changes app source, runtime sandbox or other applications.
   route/size. With a valid first HWND, six native captures, verified native
   keys/routes at both sizes and actual idle counters, the functional step
   can pass independently of CDP. Real view or DOM failures are not treated
-  as unavailable debugging. The Windows frame gate runs separately after
-  upload and fails unless active ETW or WebView2 scheduling data meet the
-  60 Hz budget; a functional pass cannot turn missing frame evidence green. An attributable ETW presentation uses the 16.667 ms target at sub-millisecond precision; a WebView rAF scheduling trace uses the millisecond reporting allowance (17 ms). Both report actual 16.67/33.33 ms crossing counts.
-  Do not downgrade or reconfigure the Runtime for a pass.
+  as unavailable debugging.
+- **Local timing when CDP and ETW are unavailable:** use the same installed
+  app’s normal **Checks → Measure frame timing → Start 8-second capture**
+  controls. The stock UI Automation helper verifies the owned foreground
+  HWND, uses native Tab/Enter for eight alternating Components/Overview
+  pairs, and independently records the visible accessible heading and
+  monotonic timing of each transition. After natural completion, it opens
+  **Show frame timing JSON** and reads the readonly field through UI
+  Automation's ValuePattern or readonly TextPattern. It never reads the
+  clipboard or changes debugger, OS, user privileges, registry or sandbox
+  settings. The product records only on explicit request, keeps the receipt
+  local to the current window, and never captures typed text. The driver
+  uses one capture from its fresh profile, not an idle substitute or a
+  retry. The gate aligns every app event to the external keyboard witness,
+  rejects missing or unfocused activity, and recomputes the interval from
+  raw timestamps before the first real key through the first frame after
+  the final route arrival. It never uses the app's displayed percentiles
+  as an authority. The downloadable report contains both independent
+  timelines for audit. UIA observation and rAF timings do not prove
+  physical presentation even on a physical host.
+- **Release bar:** the Windows frame gate runs separately after uploading
+  evidence. An attributable ETW trace takes precedence and uses 16.667 ms
+  to sub-millisecond precision. Otherwise an eligible WebView rAF trace
+  uses a 17 ms millisecond-reporting allowance. Both require p95 and p99
+  within the respective slot and no interval over two slots; missed or
+  unavailable timing remains red. Automated functionality, a working
+  debugger, or a faster alternative witness does not waive a slow
+  attributable measurement. Do not downgrade or reconfigure the Runtime
+  for a pass.
 
 References: [Microsoft's WebView2 ephemeral debugger documentation](https://learn.microsoft.com/en-us/microsoft-edge/web-platform/devtools-mcp-server),
 [Win32 window geometry](https://learn.microsoft.com/en-us/windows/win32/winmsg/windows),
 and [known hosted WebView2 restrictions](https://github.com/tauri-apps/wry/issues/1782).
+
+The readonly API is documented in Microsoft's [UI Automation ValuePattern](https://learn.microsoft.com/en-us/dotnet/api/system.windows.automation.valuepattern?view=windowsdesktop-10.0) and [TextPattern readonly attribute](https://learn.microsoft.com/en-us/dotnet/api/system.windows.automation.textpattern.isreadonlyattribute?view=windowsdesktop-10.0).

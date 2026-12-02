@@ -9,6 +9,7 @@ import {fileURLToPath} from "node:url";
 import {promisify} from "node:util";
 import {setTimeout as sleep} from "node:timers/promises";
 import {measurePresentMon} from "./windows-native-presentmon.mjs";
+import {validateUiaFrameReceipt} from "./windows-native-uia-frames.mjs";
 
 const [appPath,out,profile] = process.argv.slice(2);
 assert.equal(process.platform,"win32","Run Windows native QA on a real Windows runner.");
@@ -243,13 +244,16 @@ async function uiAutomation(route) {
   const file = fileURLToPath(new URL("./windows-native-uia.ps1",import.meta.url));
   const {stdout,stderr} = await runChild("powershell.exe",[
     "-NoLogo","-NoProfile","-NonInteractive","-File",file,"-AppPid",String(app.pid),"-Route",route
-  ],{windowsHide:true,timeout:25000,maxBuffer:32768});
+  ],{windowsHide:true,timeout:route === "Frames" ? 38000 : 25000,maxBuffer:route === "Frames" ? 512000 : 32768});
   assert.equal(stderr.trim(),"","Unexpected native keyboard helper diagnostics.");
   const description = JSON.parse(stdout.replace(/^\uFEFF/,"").trim());
   assert.equal(description.route,route);
   if (route === "Scroll") {
     assert.equal(description.observedMovement,true);
     assert.ok(description.presses >= 20,"The trace must contain real repeated keyboard scrolling.");
+  } else if (route === "Frames") {
+    assert.ok(typeof description.captureJson === "string" && description.captureJson.length <= 300000,
+      "The local frame timing report must come from the bounded accessible readonly control.");
   } else {
     assert.deepEqual(description.nativeKeys,route === "Overview" ? ["Enter"] : ["Tab","Enter"]);
   }
@@ -275,6 +279,30 @@ async function optionalPresentMon() {
   }
 }
 
+async function optionalUiaFrames() {
+  const evidence = {verified:false,freshProfile:true,source:"read-only in-app frame timing and native keyboard UI Automation"};
+  try {
+    const viewport = await native.request({op:"window",pid:app.pid,width:600,height:480});
+    assert.ok(viewport.withinWorkArea && viewport.identity?.pid===app.pid &&
+      viewport.clientWidth>=viewport.effectiveMinWidth && viewport.clientHeight>=viewport.effectiveMinHeight,
+    "Frame timing required the actual installed window wholly inside its monitor.");
+    evidence.viewport = viewport;
+    const {captureJson,...observation} = await uiAutomation("Frames");
+    evidence.observation = observation;
+    evidence.capture = JSON.parse(captureJson);
+    const verified = validateUiaFrameReceipt(evidence,app.pid);
+    evidence.active = {captureId:verified.captureId,elapsedMs:verified.elapsedMs,
+      completedNavigationPairs:verified.completedNavigationPairs,intervalCount:verified.framesMs.length};
+    evidence.verified = true;
+    console.log("Validated the local eight-second frame timing report via readonly UIA, with " +
+      verified.completedNavigationPairs + " native keyboard navigation pairs and " + verified.framesMs.length + " active rAF intervals.");
+  } catch (error) {
+    evidence.reason = String(error.stderr || error.message).trim().slice(0,2000);
+    console.log("Windows UIA frame timing is unverified: " + evidence.reason);
+  }
+  return evidence;
+}
+
 async function captureOwnedClient(filename) {
   const file = path.join(out,filename);
   await native.request({op:"screen",pid:app.pid,path:file});
@@ -287,7 +315,7 @@ async function recordUnavailableDebugger() {
   // Windows may disallow app debugging. Preserve evidence that can genuinely
   // be gathered from the OS without changing system policy or the package.
   evidence.osFallback = {viewports:[],lesson:
-    "Stock native HWND/Win32 and UI Automation evidence only. DOM overflow, WebView frame scheduling and physical composition remain unverified."};
+    "Stock native HWND/Win32 and UI Automation for functional verification; frame metrics have separate evidence. DOM overflow and physical composition remain unverified."};
   const nativeWindow = await until(
     () => native.request({op:"window",pid:app.pid}).catch(() => null),
     "the installed app's visible HWND");
@@ -328,6 +356,9 @@ async function recordUnavailableDebugger() {
   await sleep(8500);
   evidence.osFallback.idle = await settledIdle();
   evidence.presentMon = await optionalPresentMon();
+  if (evidence.osFallback.nativeKeyboardVerified && !evidence.presentMon.verified) {
+    evidence.uiaFrame = await optionalUiaFrames();
+  }
 }
 
 async function runNativeQa() {
@@ -383,7 +414,7 @@ async function runNativeQa() {
     assert.ok(evidence.osFallback.nativeKeyboardVerified && evidence.osFallback.idle,
       "Stock Windows UIA did not prove all six owned-window screenshots, keyboard routes at both sizes, and settled idle.");
     evidence.functional = {verified:true,source:"stock Win32 + Windows UI Automation",
-      limits:"DOM overflow/rAF not verified because private WebView2 debugging was unavailable."};
+      limits:"Private WebView2 debugging was unavailable; stock UIA does not certify DOM overflow or physical presentation."};
     evidence.completed = true;
     await save();
     console.log("Installed Windows functional QA passed using stock UIA; Windows 60-Hz evidence is assessed separately.");

@@ -11,7 +11,7 @@ import re
 import tarfile
 from urllib.parse import quote
 
-from appimage_elf import ENGINE_LAYERS, run, sha256
+from appimage_elf import ENGINE_LAYERS, RUNTIME_LAYERS, run, sha256
 
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
 DOCS = Path("usr/share/doc")
@@ -102,8 +102,11 @@ def collect(appimage, appdir, abi, packages, builder_root, list_files):
     appimage_sha = sha256(appimage)
     if abi.get("schema") != 1 or abi.get("appimage_sha256") != appimage_sha:
         raise ValueError("ABI receipt does not identify this AppImage")
-    if abi.get("source_security_suite") != "Debian trixie-security" or set(abi["engine"]) != set(ENGINE_LAYERS):
+    if (abi.get("source_security_suite") != "Debian trixie-security" or
+            set(abi.get("engine", {})) != set(ENGINE_LAYERS)):
         raise ValueError("ABI receipt is missing the maintained Debian engine inventory")
+    if set(abi.get("runtime_support", {})) != set(RUNTIME_LAYERS):
+        raise ValueError("ABI receipt is missing the authenticated Debian runtime support inventory")
 
     docs = {p.parent.name: p for p in (appdir / DOCS).glob("*/copyright")}
     if any(not PACKAGE.fullmatch(name) for name in docs):
@@ -112,17 +115,23 @@ def collect(appimage, appdir, abi, packages, builder_root, list_files):
     elf_files = {obj["file"] for obj in abi["objects"]}
     owners = {}
     covered = set()
-    for soname, record in abi["engine"].items():
-        package = ENGINE_LAYERS[soname]
-        if packages[package]["binary_version"] != abi["engine_package_version"]:
-            raise ValueError(f"The installed engine changed after ABI audit: {package}")
-        file = record["file"]
-        payload = contained_file(appdir / file, appdir)
-        resolved = payload.relative_to(appdir).as_posix()
-        if resolved not in elf_files or sha256(payload) != record["payload_sha256"]:
-            raise ValueError(f"Engine payload does not match the ABI inventory: {file}")
-        owners[file] = package
-        covered.add(resolved)
+    for field, expected, label in (("engine", ENGINE_LAYERS, "Engine"),
+                                   ("runtime_support", RUNTIME_LAYERS, "Runtime support")):
+        for soname, record in abi[field].items():
+            package = expected[soname]
+            if record.get("debian_package") != package:
+                raise ValueError(f"{label} package does not match the ABI inventory: {soname}")
+            version = record.get("debian_package_version")
+            if (not version or packages.get(package, {}).get("binary_version") != version or
+                    (field == "engine" and version != abi["engine_package_version"])):
+                raise ValueError(f"The installed {label.lower()} changed after ABI audit: {package}")
+            file = record["file"]
+            payload = contained_file(appdir / file, appdir)
+            resolved = payload.relative_to(appdir).as_posix()
+            if resolved in covered or resolved not in elf_files or sha256(payload) != record["payload_sha256"]:
+                raise ValueError(f"{label} payload does not match the ABI inventory: {file}")
+            owners[file] = package
+            covered.add(resolved)
     candidates = (docs.keys() | CORE_PACKAGES) & packages.keys()
     remaining = remaining_elf_owners(appdir, elf_files - covered, candidates, packages, list_files)
     owners.update(remaining)

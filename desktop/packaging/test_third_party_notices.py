@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from third_party_notices import (COMMON, DOCS, ENGINE_LAYERS, collect, installed_packages,
+from third_party_notices import (COMMON, DOCS, ENGINE_LAYERS, RUNTIME_LAYERS, collect, installed_packages,
                                  remaining_elf_owners, sha256, write_archive)
 
 
@@ -33,18 +33,15 @@ class NoticesTest(unittest.TestCase):
             "source_security_suite": "Debian trixie-security",
             "engine_package_version": "2.54.3-1~deb13u1",
             "engine": {},
+            "runtime_support": {},
             "objects": [{"file": name} for name in ("$AppImage launcher", self.gtk_app,
                                                    "usr/lib/unattributed.so")],
         }
         self.packages = {}
         for filename, package in ENGINE_LAYERS.items():
-            canonical = "usr/lib/vendor/" + filename
-            app_path = "usr/lib/" + filename
-            file = self.write("bundle/" + canonical, b"attested by separate ABI tool")
-            (self.appdir / app_path).symlink_to(file.relative_to(self.appdir / "usr/lib"))
-            self.abi["engine"][filename] = {"file": app_path, "payload_sha256": sha256(file)}
-            self.abi["objects"].append({"file": canonical})
-            self.package(package, "webkit2gtk", self.abi["engine_package_version"])
+            self.attest("engine", filename, package, "webkit2gtk", self.abi["engine_package_version"])
+        self.attest("runtime_support", "libgpg-error.so.0", "libgpg-error0", "libgpg-error", "1.51-4")
+        self.attest("runtime_support", "libGLESv2.so.2", "libgles2", "libglvnd", "1.7.0-1+b2", "1.7.0-1")
         self.package("libgtk-3-0t64", "gtk+3.0", "1:3.24.49-3+b2", "1:3.24.49-3")
         self.notice = self.write("bundle/usr/share/doc/libgtk-3-0t64/copyright",
                                  b"same-build vendor notice, libgtk-3-0t64")
@@ -54,6 +51,18 @@ class NoticesTest(unittest.TestCase):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(data)
         return file
+
+    def attest(self, field, filename, package, source, version, source_version=None):
+        canonical = "usr/lib/vendor/" + filename
+        app_path = "usr/lib/" + filename
+        file = self.write("bundle/" + canonical, filename.encode("ascii"))
+        (self.appdir / app_path).symlink_to(file.relative_to(self.appdir / "usr/lib"))
+        self.abi[field][filename] = {
+            "file": app_path, "payload_sha256": sha256(file),
+            "debian_package": package, "debian_package_version": version,
+        }
+        self.abi["objects"].append({"file": canonical})
+        self.package(package, source, version, source_version)
 
     def package(self, name, source, binary_version, source_version=None):
         self.packages[name] = {
@@ -102,6 +111,35 @@ class NoticesTest(unittest.TestCase):
         engine = next(item for item in manifest["packages"] if item["package"] == "libwebkit2gtk-4.1-0")
         self.assertIn("usr/lib/WebKitGPUProcess", engine["known_elf_payload_paths"])
         self.assertIn(engine["copyright_file"], files)
+
+    def test_includes_each_authenticated_runtime_notice_without_bundler_docs(self):
+        files = self.collect()
+        manifest = json.loads(files["manifest.json"])
+        packages = {item["package"]: item for item in manifest["packages"]}
+        for soname, package in RUNTIME_LAYERS.items():
+            row = packages[package]
+            self.assertFalse((self.appdir / row["copyright_file"]).exists())
+            self.assertEqual(files[row["copyright_file"]], (self.builder / row["copyright_file"]).read_bytes())
+            self.assertEqual(row["known_elf_payload_paths"], ["usr/lib/" + soname])
+        self.assertEqual(packages["libgles2"]["source_package"], "libglvnd")
+        self.assertEqual(packages["libgles2"]["source_version"], "1.7.0-1")
+
+    def test_rejects_runtime_inventory_package_version_and_payload_mismatches(self):
+        record = self.abi["runtime_support"].pop("libgpg-error.so.0")
+        with self.assertRaisesRegex(ValueError, "missing the authenticated Debian runtime support inventory"):
+            self.collect()
+        self.abi["runtime_support"]["libgpg-error.so.0"] = record
+        record["debian_package"] = "libgles2"
+        with self.assertRaisesRegex(ValueError, "Runtime support package does not match"):
+            self.collect()
+        record["debian_package"] = "libgpg-error0"
+        self.packages["libgpg-error0"]["binary_version"] = "changed"
+        with self.assertRaisesRegex(ValueError, "installed runtime support changed"):
+            self.collect()
+        self.packages["libgpg-error0"]["binary_version"] = record["debian_package_version"]
+        (self.appdir / record["file"]).write_bytes(b"unexpected runtime bytes")
+        with self.assertRaisesRegex(ValueError, "Runtime support payload does not match"):
+            self.collect()
 
     def test_same_basename_without_matching_build_id_is_not_attributed(self):
         files = self.collect(id_for_file=lambda path: "wrong-id" if path == self.gtk_vendor else "right-id")

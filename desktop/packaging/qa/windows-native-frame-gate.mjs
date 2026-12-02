@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {pathToFileURL} from "node:url";
+import {validateUiaFrameReceipt} from "./windows-native-uia-frames.mjs";
 
 const ideal = 1000 / 60;
 
@@ -17,6 +18,7 @@ export function assessWindows(evidence) {
 
   const etw = evidence.presentMon;
   const cdp = evidence.interaction;
+  const uia = evidence.uiaFrame;
   let raw, source, slot;
   if (etw?.verified) {
     const motion = etw.motion;
@@ -36,10 +38,20 @@ export function assessWindows(evidence) {
     slot = Math.ceil(ideal);
     raw = cdp.framesMs;
     source = "Windows WebView2 / active rAF scheduling (not physical presentation)";
+  } else if (uia?.verified) {
+    const viewport=uia.viewport;
+    assert.ok(!evidence.debugger?.matchedTarget && viewport?.withinWorkArea && viewport.identity?.pid===first.identity.pid &&
+      viewport.clientWidth>=viewport.effectiveMinWidth && viewport.clientHeight>=viewport.effectiveMinHeight &&
+      viewport.effectiveMinWidth>0 && viewport.effectiveMinHeight>0,
+    "An owned visible UIA frame viewport must qualify independently of debugging.");
+    raw = validateUiaFrameReceipt(uia,first.identity.pid).framesMs;
+    slot = Math.ceil(ideal);
+    source = "Windows WebView2 / local opt-in frame timing and native UIA keyboard (rAF scheduling, not physical presentation)";
   } else {
     return {passed:false,measured:false,reason:"Windows 60-Hz evidence is unverified. PresentMon: " +
       (etw?.reason ?? "no attributable active trace") + ". WebView2: " +
-      (evidence.debugger?.unavailable ?? "no complete active navigation trace")};
+      (evidence.debugger?.unavailable ?? "no complete active navigation trace") + ". Local UIA frame timing: " +
+      (uia?.reason ?? "no complete owned readonly capture")};
   }
 
   assert.ok(Array.isArray(raw) && raw.length >= 40 && raw.every(value => Number.isFinite(value) && value > 0),

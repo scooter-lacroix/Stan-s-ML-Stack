@@ -21,6 +21,7 @@ const allowed = new Map([
   ["/","index.html"], ["/app.css","app.css"], ["/app.mjs","app.mjs"], ["/presentation.mjs","presentation.mjs"],
   ["/reports.mjs","reports.mjs"], ["/checks-view.mjs","checks-view.mjs"], ["/atelier.svg","atelier.svg"], ["/mark.svg","mark.svg"]
 ]);
+for (const name of ["frame-diagnostics.mjs","frame-timing.mjs"]) allowed.set("/"+name,name);
 const mime = new Map([[".html","text/html"], [".css","text/css"], [".mjs","text/javascript"], [".svg","image/svg+xml"]]);
 const server = createServer(async (req,res) => {
   const file = allowed.get(new URL(req.url,"http://127.0.0.1").pathname);
@@ -635,6 +636,102 @@ const runAll = async () => {
     await early.getByRole("alert").getByText("Launcher fixture failed before acknowledgement.",{exact:true}).waitFor();
     assert.equal(await early.getByRole("button",{name:"Open stack installer"}).isDisabled(),false);
     assert.equal(await early.getByText("Terminal launch requested",{exact:true}).count(),0);
+
+    const diagnostics = await newPage({viewport:{width:1180,height:790},reducedMotion:"reduce"});
+    try {
+      const control = name=>diagnostics.getByRole("button",{name,exact:true});
+      const latest = () => diagnostics.getByRole("textbox",{name:"Frame timing JSON",exact:true});
+      const links = diagnostics.getByRole("navigation");
+      await diagnostics.goto(origin + "/#checks");
+      await control("Measure frame timing").waitFor();
+      assert.equal(await latest().count(),0);
+      await control("Measure frame timing").click();
+      await diagnostics.getByText(/never the text you type/).waitFor();
+      await control("Start 8-second capture").click();
+      await control("Cancel frame capture").waitFor();
+      const captureMutations=await diagnostics.evaluate(async () => {
+        const node=document.getElementById("frame-diagnostics");
+        let changed=0;
+        const observer=new MutationObserver(records=>{changed+=records.length;});
+        observer.observe(node,{subtree:true,childList:true,characterData:true,attributes:true});
+        await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+        observer.disconnect();
+        return changed;
+      });
+      assert.equal(captureMutations,0);
+      await links.getByRole("link",{name:"Components",exact:true}).focus();
+      await diagnostics.keyboard.press("Enter");
+      await diagnostics.getByRole("heading",{name:"Explore components."}).waitFor();
+      const field=diagnostics.getByRole("searchbox",{name:"Search components"});
+      await field.focus();
+      const privateFixture="do-not-record-this-input";
+      await field.dispatchEvent("input");
+      await diagnostics.keyboard.type(privateFixture);
+      await diagnostics.keyboard.press("Control+a");
+      await diagnostics.keyboard.press("Backspace");
+      await links.getByRole("link",{name:"Overview",exact:true}).click();
+      await diagnostics.getByRole("heading",{name:"Your ML workstation."}).waitFor();
+      assert.equal(await diagnostics.getByRole("heading",{name:"Frame timing results"}).count(),0);
+      await links.getByRole("link",{name:"Checks",exact:true}).click();
+      await diagnostics.getByRole("heading",{name:"Frame timing results",exact:true}).waitFor({timeout:11000});
+      await diagnostics.getByText("Capture complete.",{exact:true}).waitFor();
+      assert.equal(await latest().count(),0);
+      await control("Show frame timing JSON").focus();
+      await diagnostics.keyboard.press("Enter");
+      assert.equal(await latest().evaluate(node=>node instanceof HTMLTextAreaElement && node.readOnly),true);
+      const raw=await latest().inputValue();
+      assert.ok(!raw.includes(privateFixture));
+      const capture=JSON.parse(raw);
+      assert.equal(capture.schemaVersion,1);
+      assert.match(capture.captureId,/^[a-f0-9]{24}$/);
+      assert.equal(capture.status,"completed");
+      assert.equal(capture.requestedDurationMs,8000);
+      assert.equal(capture.startRoute,"checks");
+      assert.equal(capture.endRoute,"checks");
+      assert.equal(capture.full.intervalCount,capture.frameTimestampsMs.length-1);
+      assert.equal(capture.active.status,"ok");
+      assert.equal(capture.active.matchedRouteCount,3);
+      assert.ok(capture.events.every(event=>event.focused));
+      assert.ok(capture.events.some(event=>event.kind==="keyboard" && event.action==="activate"));
+      const arrivals=capture.events.filter(event=>event.kind==="route-arrived");
+      assert.deepEqual(arrivals.map(event=>event.route),["components","overview","checks"]);
+      for(const event of arrivals){
+        assert.equal(event.viewFocused,true);
+        assert.equal(capture.events[event.requestId-1].targetRoute,event.route);
+      }
+      assert.equal(capture.events.filter(event=>event.kind==="catalog-edit").length,privateFixture.length+1);
+      assert.ok(capture.frameTimestampsMs[capture.active.firstFrameIndex]<=capture.active.fromMs);
+      assert.ok(capture.frameTimestampsMs[capture.active.lastFrameIndex]>capture.active.toMs);
+      assert.equal(await diagnostics.evaluate(() => window.fixtureCalls.some(([name]) => /frame|diagnostic/.test(name))),false);
+      if(outputPath) await diagnostics.locator("#frame-diagnostics").screenshot({path:path.join(outputPath,"frame-diagnostics-1180.png")});
+      await diagnostics.setViewportSize({width:600,height:480});
+      await noOverflow(diagnostics,"frame diagnostics at 600");
+      await audit(diagnostics,"local frame results at 600");
+      if(outputPath) await diagnostics.locator("#frame-diagnostics").screenshot({path:path.join(outputPath,"frame-diagnostics-600.png")});
+      await control("Hide frame timing JSON").click();
+      assert.equal(await latest().count(),0);
+      await control("Measure frame timing").click();
+      await control("Start 8-second capture").click();
+      await control("Cancel frame capture").click();
+      await diagnostics.getByText(/Capture canceled/).waitFor();
+      await control("Show frame timing JSON").click();
+      const canceled=JSON.parse(await latest().inputValue());
+      assert.equal(canceled.status,"cancelled");
+      assert.notEqual(canceled.captureId,capture.captureId);
+
+      await control("Measure frame timing").click();
+      await control("Start 8-second capture").click();
+      // This headless browser does not blur one page when another is opened.
+      // Exercise the adapter with an explicit visibility lifecycle fixture.
+      await diagnostics.evaluate(() => {
+        Object.defineProperty(document,"hidden",{configurable:true,value:true});
+        try {document.dispatchEvent(new Event("visibilitychange"));}
+        finally {delete document.hidden;}
+      });
+      await diagnostics.getByText(/Capture stopped when the window became hidden/).waitFor();
+      await control("Show frame timing JSON").click();
+      assert.equal(JSON.parse(await latest().inputValue()).status,"hidden");
+    } finally { await diagnostics.close(); }
 
     const disconnected = await newPage({},null);
     await disconnected.goto(origin + "/#components");

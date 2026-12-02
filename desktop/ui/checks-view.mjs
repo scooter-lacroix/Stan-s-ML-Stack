@@ -2,7 +2,7 @@ import {canRunChecks,checks,checkStatus,operation} from "./presentation.mjs";
 
 const streams = {output:"CLI output", diagnostics:"CLI diagnostics"};
 
-export function createChecksView(view) {
+export function createChecksView(view,frameDiagnostics) {
   let mount = null;
   view.addEventListener("toggle",event => {
     const disclosure = event.target;
@@ -40,6 +40,7 @@ export function createChecksView(view) {
           job:null,
           result:null
         };
+        frameDiagnostics.mount(view.querySelector("#frame-diagnostics"));
       }
       const status = checkStatus(state);
       if (mount.statusMarkup !== status) {
@@ -62,6 +63,9 @@ export function createChecksView(view) {
         mount.result = state.result;
       }
     },
-    reset() { mount = null; }
+    reset() {
+      if (mount) frameDiagnostics.unmount();
+      mount = null;
+    }
   };
 }
