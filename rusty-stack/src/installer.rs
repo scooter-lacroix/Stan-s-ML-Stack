@@ -2048,6 +2048,26 @@ fn passwd_homes_with_mlstack() -> Vec<String> {
     homes
 }
 
+/// Keep filtered requirements private until the pip subprocess exits.
+fn private_requirements_file(contents: &str) -> Result<(tempfile::NamedTempFile, tempfile::TempDir)> {
+    let mut staging = tempfile::Builder::new();
+    staging.prefix("rusty-stack-requirements-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staging.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let directory = staging.tempdir().context("Failed to create private requirements directory")?;
+    let mut file = tempfile::Builder::new()
+        .prefix("rusty-stack-requirements-")
+        .suffix(".txt")
+        .tempfile_in(directory.path())
+        .context("Failed to create private requirements file")?;
+    file.write_all(contents.as_bytes())
+        .context("Failed to write private requirements file")?;
+    Ok((file, directory))
+}
+
 /// Pin `name` to `==version` in pip args when an update plan supplies a
 /// target version. Overrides any existing specifier on the package's
 /// requirement token (`name==x`, `name>=x`, `name[extra]==x`) so the planned
@@ -4957,16 +4977,8 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 if filtered.is_empty() {
                     continue;
                 }
-                let tmp_dir = std::env::temp_dir().join("rusty-stack-megatron");
-                let _ = std::fs::create_dir_all(&tmp_dir);
-                let filtered_path = tmp_dir.join("requirements_filtered.txt");
-                std::fs::write(&filtered_path, &filtered).with_context(|| {
-                    format!(
-                        "Failed to write filtered Megatron requirements to {:?}",
-                        filtered_path
-                    )
-                })?;
-                let filtered_path_str = filtered_path.to_string_lossy().to_string();
+                let (requirements, _staging_dir) = private_requirements_file(&filtered)?;
+                let filtered_path_str = requirements.path().to_string_lossy();
                 let filtered_cmd = inst.build_requirements_install_command(&filtered_path_str);
                 execute_native_command(
                     &NativeCommand::from_shell_cmd(
@@ -4978,7 +4990,6 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                     sender,
                     &component.name,
                 )?;
-                let _ = std::fs::remove_file(&filtered_path);
                 break;
             }
         }
@@ -5301,16 +5312,8 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                     }
                 };
                 if !filtered.is_empty() {
-                    let tmp_dir = std::env::temp_dir().join("rusty-stack-comfyui");
-                    let _ = std::fs::create_dir_all(&tmp_dir);
-                    let filtered_path = tmp_dir.join("requirements_filtered.txt");
-                    std::fs::write(&filtered_path, &filtered).with_context(|| {
-                        format!(
-                            "Failed to write filtered requirements to {:?}",
-                            filtered_path
-                        )
-                    })?;
-                    let filtered_path_str = filtered_path.to_string_lossy().to_string();
+                    let (requirements, _staging_dir) = private_requirements_file(&filtered)?;
+                    let filtered_path_str = requirements.path().to_string_lossy();
                     let _ = sender.send(InstallerEvent::Log(
                         format!(
                             "[native] Installing filtered requirements (CUDA deps excluded) from {}",
@@ -5325,7 +5328,6 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                         sender,
                         &component.name,
                     )?;
-                    let _ = std::fs::remove_file(&filtered_path);
                 } else {
                     let _ = sender.send(InstallerEvent::Log(
                         "[native] [WARN] All ComfyUI requirements were filtered out, nothing to install".to_string(),
@@ -5431,16 +5433,8 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 };
                 if !filtered.is_empty() {
                     // Write filtered requirements to a temp file
-                    let tmp_dir = std::env::temp_dir().join("rusty-stack-textgen");
-                    let _ = std::fs::create_dir_all(&tmp_dir);
-                    let filtered_path = tmp_dir.join("requirements_filtered.txt");
-                    std::fs::write(&filtered_path, &filtered).with_context(|| {
-                        format!(
-                            "Failed to write filtered requirements to {:?}",
-                            filtered_path
-                        )
-                    })?;
-                    let filtered_path_str = filtered_path.to_string_lossy().to_string();
+                    let (requirements, _staging_dir) = private_requirements_file(&filtered)?;
+                    let filtered_path_str = requirements.path().to_string_lossy();
                     let _ = sender.send(InstallerEvent::Log(
                         format!(
                             "[native] Installing filtered requirements (CUDA deps excluded) from {}",
@@ -5455,7 +5449,6 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                         sender,
                         &component.name,
                     )?;
-                    let _ = std::fs::remove_file(&filtered_path);
                 } else {
                     let _ = sender.send(InstallerEvent::Log(
                         "[native] [WARN] All requirements were filtered out, nothing to install"
@@ -6008,8 +6001,8 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
         "fastvideo" => {
             use crate::installers::components::fastvideo::{
                 detect_discrete_gpu_archs_from_sysfs, fastvideo_build_warning, post_checkout_plan,
-                resolve_gpu_archs, resolve_install_user, select_visible_gpu_archs, FastVideoConfig,
-                FastVideoInstallStep, FastVideoInstaller,
+                resolve_gpu_archs, select_visible_gpu_archs, FastVideoConfig, FastVideoInstallStep,
+                FastVideoInstaller,
             };
             let detected_archs =
                 detect_discrete_gpu_archs_from_sysfs(PathBuf::from("/sys/class/drm").as_path());
@@ -6037,36 +6030,13 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(resolve_python_bin);
-            let inst = FastVideoInstaller::new(FastVideoConfig {
+            let inst = FastVideoInstaller::try_new(FastVideoConfig {
                 gpu_archs: gpu_archs.clone(),
                 python_bin: python_bin.clone(),
-            });
-            let build_dir = PathBuf::from("/tmp/FastVideo_ROCm_build");
+            })
+            .context("create private FastVideo build directory")?;
 
-            // Always start from a fresh directory. Reusing a failed build could
-            // execute stale sitecustomize/build files or contaminate the wheel.
-            let initial_cleanup = inst.cleanup();
-            execute_native_command(
-                &NativeCommand::from_shell_cmd(
-                    &initial_cleanup.program,
-                    &initial_cleanup.args,
-                    &initial_cleanup.env,
-                ),
-                sudo_pw,
-                sender,
-                &component.name,
-            )?;
-
-            // mkdir -p build dir
-            let mkdir_cmd = inst.mkdir_build_dir();
-            execute_native_command(
-                &NativeCommand::from_shell_cmd(&mkdir_cmd.program, &mkdir_cmd.args, &mkdir_cmd.env),
-                sudo_pw,
-                sender,
-                &component.name,
-            )?;
-
-            // Clone only into the freshly emptied directory.
+            // Clone into the atomically created, mode-0700 directory without sudo.
             let clone_cmd = inst.git_clone();
             execute_native_command(
                 &NativeCommand::from_shell_cmd_with_dir(
@@ -6075,29 +6045,24 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                     &clone_cmd.env,
                     clone_cmd.working_dir,
                 ),
-                sudo_pw,
+                None,
                 sender,
                 &component.name,
             )?;
 
-            // git checkout branch
+            // Check out the immutable pin in the same private directory.
             let checkout_cmd = inst.git_checkout();
             execute_native_command(
                 &NativeCommand::from_shell_cmd_with_dir(
                     &checkout_cmd.program,
                     &checkout_cmd.args,
                     &checkout_cmd.env,
-                    Some(build_dir.clone()),
+                    checkout_cmd.working_dir,
                 ),
-                sudo_pw,
+                None,
                 sender,
                 &component.name,
             )?;
-
-            let sudo_user = std::env::var("SUDO_USER").ok();
-            let user = std::env::var("USER").ok();
-            let run_user = resolve_install_user(sudo_user.as_deref(), user.as_deref())
-                .context("FastVideo install user unavailable from SUDO_USER or USER")?;
 
             for step in post_checkout_plan() {
                 let step_sudo = if step.requires_sudo() { sudo_pw } else { None };
@@ -6119,10 +6084,6 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 }
 
                 let command = match step {
-                    FastVideoInstallStep::Chown => {
-                        let cmd = inst.chown_build_dir(&run_user);
-                        NativeCommand::from_shell_cmd(&cmd.program, &cmd.args, &cmd.env)
-                    }
                     FastVideoInstallStep::ManagedDependenciesPreflight => {
                         let cmd = inst.managed_dependencies_preflight();
                         NativeCommand::from_shell_cmd(&cmd.program, &cmd.args, &cmd.env)
@@ -6177,18 +6138,7 @@ fn run_native_installer(component: &Component, ctx: &NativeInstallerContext) -> 
                 &component.name,
             )?;
 
-            // cleanup
-            let cleanup_cmd = inst.cleanup();
-            execute_native_command(
-                &NativeCommand::from_shell_cmd(
-                    &cleanup_cmd.program,
-                    &cleanup_cmd.args,
-                    &cleanup_cmd.env,
-                ),
-                sudo_pw,
-                sender,
-                &component.name,
-            )?;
+            // The TempDir guard removes the private source tree on every exit path.
         }
         // ── llama-cpp ──────────────────────────────────────────────────
         "llama-cpp" => {
