@@ -98,6 +98,7 @@ jobs:
           node desktop/tests/ui/preferences-smoke.mjs
           node desktop/tests/ui/advanced-install-smoke.mjs
           node desktop/tests/ui/windows-guide-layout.mjs
+          python3 -B desktop/packaging/qa/models_installed.test.py
           node desktop/tests/ui/model-catalog.mjs
           EXPECT_PAGING=1 node desktop/tests/ui/models-entrypoint.mjs "$GITHUB_WORKSPACE" "$RUNNER_TEMP/models-entrypoint"
 
@@ -475,7 +476,7 @@ jobs:
         env:
           QA_PACKAGE: ${{ matrix.package }}
         run: |
-          native_args=()
+          native_args=(--qualify-models)
           case "$QA_PACKAGE" in
             appimage)
               name=rusty-stack-desktop-linux-x86_64.AppImage
@@ -610,6 +611,8 @@ jobs:
         shell: pwsh
         run: |
           if (Test-Path Env:RUSTY_AMD_NR_INTERNAL_DIR) { throw 'Ordinary QA must not contain a private component opt-in.' }
+          cargo test --locked -p rusty-stack-desktop-engine --lib classify_legacy_inherited_temp_fixture_without_identifiers -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Private profile classification failed.' }
           cargo test --locked -p rusty-stack-desktop-engine
           if ($LASTEXITCODE -ne 0) { throw 'Native Windows engine tests failed.' }
           cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -698,6 +701,8 @@ jobs:
           path: dist
       - name: Verify package SHA and inspect the real installed WebView2 UI
         id: native-windows-ui
+        env:
+          RUSTY_QA_MODEL_LIBRARY: '1'
         shell: pwsh
         run: |
           $artifact = 'rusty-stack-desktop-windows-x64-setup.exe'

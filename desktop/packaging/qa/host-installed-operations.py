@@ -24,6 +24,8 @@ MANUAL_COMMAND = f"rusty-stack install --env {ENV_NAME}"
 ADVANCED_COMMAND = (f"{MANUAL_COMMAND} --reviewed-target --onnx-method migraphx --onnx-version 1.27.1 "
                     "--vllm-version-lag 0 --vllm-min-age-days 30")
 DISPLAY_SIZE = (1600, 1000)
+XDO_TOOL = "/usr/bin/xdotool"
+X_ID = re.compile(r"[1-9][0-9]{0,9}")
 OPERATIONS = (
     ("core", "Check depth", 0, "Run verification", "Core checks"),
     ("enhanced", "Check depth", 1, "Run verification", "Enhanced runtime checks"),
@@ -176,12 +178,18 @@ class NativeWindow:
         self.owner = wait_for(self.find_owned_process, "exact-native-process")
         self.ticks = confinement.generation(self.owner)
         status = confinement.fields(confinement.bounded(self.owner / "status"))
-        self.pid_domain = set(status["NSpid"].split())
+        self.pid_domain = tuple(dict.fromkeys(status["NSpid"].split()))
+        require(self.pid_domain and self.pid_domain[0] == self.owner.name
+                and len(self.pid_domain) <= 32 and all(X_ID.fullmatch(pid) for pid in self.pid_domain),
+                "owned-native-pid-namespace")
         checkpoint("owned-x-window")
         self.id = wait_for(self.find_window, "owned-visible-window")
         checkpoint("owned-x-geometry")
+        self.assert_window_owner()
         self.x("windowmove", self.id, "16", "16")
+        self.assert_window_owner()
         self.x("windowsize", self.id, *map(str, DISPLAY_SIZE))
+        self.assert_window_owner()
         self.x("windowfocus", self.id)
         wait_for(self.geometry, "workbench-viewport")
         checkpoint("owned-x-focus")
@@ -191,11 +199,20 @@ class NativeWindow:
 
     def x(self, *args):
         try:
-            returned = run(["/usr/bin/xdotool", *args], timeout=4)
-        except (OSError, subprocess.SubprocessError):
-            raise Unverified("private-x-command") from None
-        require(len(returned) <= 4096, "private-x-output-bound")
-        return returned
+            result = subprocess.run([XDO_TOOL, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=4, check=False)
+        except subprocess.TimeoutExpired:
+            raise Unverified("private-x-command-timeout") from None
+        except OSError:
+            raise Unverified("private-x-command-unavailable") from None
+        require(len(result.stdout) <= 4096 and len(result.stderr) <= 4096, "private-x-output-bound")
+        # xdotool search returns 1 with completely empty output for no
+        # matches. A dead display and other command errors emit diagnostics;
+        # no racy per-XID request is eligible for polling.
+        if args[0] == "search" and result.returncode == 1 and not (result.stdout or result.stderr):
+            return ""
+        require(result.returncode == 0, "private-x-" + ("search" if args[0] == "search" else "command") + "-failed")
+        return result.stdout.decode("ascii").strip()
 
     def find_owned_process(self):
         require(self.process.poll() is None, "native-app-exited")
@@ -204,17 +221,31 @@ class NativeWindow:
         require(len(matches) <= 1, "ambiguous-native-process")
         return matches[0] if matches else None
 
-    def find_window(self):
+    def assert_process(self):
         try:
-            windows = run(["/usr/bin/xdotool", "search", "--onlyvisible", "--name", "^Rusty Stack$"]).splitlines()
-        except subprocess.CalledProcessError as error:
-            if error.returncode == 1:
-                return None
-            raise
-        require(len(windows) <= 2 and all(re.fullmatch(r"[1-9]\d{0,9}", win) for win in windows), "unexpected-private-window")
-        candidates = [win for win in windows if self.x("getwindowpid", win) in self.pid_domain]
-        require(len(candidates) <= 1, "ambiguous-owned-x-window")
-        return candidates[0] if candidates else None
+            current = (self.process.poll() is None and self.confinement.generation(self.owner) == self.ticks
+                       and self.confinement.stable_executable(self.owner, self.app_inode))
+        except (self.confinement.Unverified, OSError):
+            current = False
+        require(current, "owned-native-process-identity")
+
+    def find_window(self):
+        self.assert_process()
+        candidates = set()
+        # Query title, visibility and the verified process's PID together on
+        # this private display. A mapped window whose PID property is not yet
+        # ready, or has just disappeared, is not an owned match.
+        for pid in self.pid_domain:
+            windows = self.x("search", "--all", "--onlyvisible", "--limit", "2",
+                             "--pid", pid, "--name", "^Rusty Stack$").splitlines()
+            require(len(windows) <= 2 and all(X_ID.fullmatch(win) for win in windows), "unexpected-private-window")
+            candidates.update(windows)
+            require(len(candidates) <= 1, "ambiguous-owned-x-window")
+        return next(iter(candidates), None)
+
+    def assert_window_owner(self):
+        self.assert_process()
+        require(self.x("getwindowpid", self.id) in self.pid_domain, "owned-window-pid-changed")
 
     def geometry(self):
         lines = self.x("getwindowgeometry", "--shell", self.id).splitlines()
@@ -250,7 +281,10 @@ class NativeWindow:
             if text:
                 count = text.get_character_count()
                 if 0 < count <= 180:
-                    label = text.get_text(0, count)
+                    # GI returns an Accessible wrapper for the interface.
+                    # Accessible.get_text() is a legacy no-argument getter;
+                    # explicitly dispatch the range read to Atspi.Text.
+                    label = self.atspi.Text.get_text(text, 0, count) or ""
         return " ".join(label.split()) if len(label) <= 180 else ""
 
     def find_control(self, text, roles):
@@ -273,9 +307,8 @@ class NativeWindow:
         return wait_for(lambda: self.find_control(text, roles), "expected-owned-control", timeout)
 
     def assert_target(self):
-        require(self.confinement.generation(self.owner) == self.ticks
-                and self.confinement.stable_executable(self.owner, self.app_inode)
-                and self.x("getwindowpid", self.id) in self.pid_domain and self.focused(), "owned-window-input-boundary")
+        self.assert_window_owner()
+        require(self.focused(), "owned-window-input-boundary")
 
     def click(self, text, *roles):
         node = self.control(text, *roles)
@@ -341,13 +374,19 @@ def operate(win, stage, companion_mode, checkpoint):
     win.control("System checks", roles.HEADING)
     results = {}
     for operation, picker, index, launch, heading in OPERATIONS:
-        checkpoint("host-check-" + operation)
+        step = "host-check-" + operation
+        checkpoint(step + "-picker")
         win.select(picker, index)
+        checkpoint(step + "-invoke")
         win.click(launch, roles.PUSH_BUTTON)
+        checkpoint(step + "-receipt")
         result = wait_for(lambda: read_receipt(stage, operation), "genuine-companion-unverified", 95)
+        checkpoint(step + "-visible-result")
         win.control(heading, roles.HEADING)
-        summary = ("Command finished" if result["success"] else "Check failed") if operation == "benchmark" else (
-            "Components not detected" if result["missing"] else "Command finished")
+        if operation == "benchmark":
+            summary = "Command finished" if result["success"] else "Benchmark did not complete"
+        else:
+            summary = "Components not detected" if result["missing"] else "Command finished"
         win.control(summary, *text_roles)
         if operation == "benchmark":
             win.control(f"CLI-reported duration: {result['durationMs']} ms.", *text_roles)
@@ -481,6 +520,11 @@ def probe(options, workspace):
         checkpoint("native-app-launch")
         with confinement.ordinary_process(command, env) as process:
             window = NativeWindow(Atspi, confinement, process, owned_app, checkpoint)
+            if options.qualify_models:
+                from models_installed import operate as qualify_models
+                report["modelLibrary"] = qualify_models(
+                    window, workspace, stage, options.package, env, checkpoint, require, wait_for,
+                )
             report.update(operate(window, stage, options.mode, checkpoint))
         checkpoint("complete")
         report.update(status="verified", inputMethod="private-native-x11-xtest",
@@ -537,6 +581,8 @@ def main():
     parser.add_argument("--mode", choices=("same-sha", "combined"), default="same-sha")
     parser.add_argument("--companion-source", help="required only for locally owner-approved combined qualification")
     parser.add_argument("--flatpak-data-home", type=Path, help="private 0700 XDG deployment for the exact Flatpak")
+    parser.add_argument("--qualify-models", action="store_true",
+                        help="also check the installed Models UI and prove its real private store scope")
     parser.add_argument("--private-workspace", type=Path, help=argparse.SUPPRESS)
     options = parser.parse_args()
     if (not sys.platform.startswith("linux") or os.geteuid() == 0
@@ -580,6 +626,8 @@ def main():
                 str(options.output), "--package-source", options.package_source, "--mode", options.mode]
         if not same:
             args.extend(("--companion-source", options.companion_source))
+        if options.qualify_models:
+            args.append("--qualify-models")
         args.extend(("--private-workspace", str(workspace)))
         try:
             with subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

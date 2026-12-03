@@ -18,7 +18,7 @@ function Import-QualificationDefinitions([string] $File,[string[]] $Names) {
     }
 }
 $functions=Import-QualificationDefinitions 'windows-amdnr-qualification.ps1' @(
-    'Get-QualificationFailureCode','Get-QualificationExactTextPattern','Assert-QualificationSelection',
+    'Get-QualificationFailureCode','Get-QualificationExactTextPattern','Get-QualificationWarpFailure','Assert-QualificationSelection',
     'Read-QualificationReceipt','Assert-QualificationPlain','Get-QualificationHash')
 . ([scriptblock]::Create($functions -join [Environment]::NewLine))
 $functions=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Wait-QualificationState','Resolve-QualificationFilenameRole',
@@ -138,4 +138,26 @@ Assert-QualificationCase ([RustyAmdNrQaNative]::IsFilenameDialogItem([IntPtr]::Z
 Assert-QualificationCase ([RustyAmdNrQaNative]::IsFilenameComboEdit([IntPtr]::Zero,[IntPtr]::Zero,0)) $false
 $nativeClosure=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Set-QualificationFilename')
 Assert-QualificationCase ($nativeClosure -cmatch '\[RustyAmdNrQaNative\]::HasClosed\(\$oldOwnedDialog\)') $true
+
+# Exercise only the bounded diagnostic formatter; these synthetic captions
+# never stand in for an installed WARP result.
+$warpRecipe='AMDNR image stages'
+$category=Get-QualificationWarpFailure ($warpRecipe+': The graphics stage did not return the exact requested backend proof.') $warpRecipe
+Assert-QualificationCase $category.category 'stage-backend-proof-invalid'
+Assert-QualificationCase ($null -eq $category.win32) $true
+$launchFailure=$warpRecipe+': Could not start the exact Windows executable in its job: '+$needle+' (os error 5)'
+$category=Get-QualificationWarpFailure $launchFailure $warpRecipe
+Assert-QualificationCase $category.category 'stage-launch-failed'
+Assert-QualificationCase $category.win32 5
+Assert-QualificationCase (($category | ConvertTo-Json -Compress).Contains($needle)) $false
+foreach ($unexpected in @(
+    $launchFailure.Replace($warpRecipe,'Other component')
+    $launchFailure.Replace('(os error 5)','(os error 65536)')
+    ($launchFailure+[char]10)
+    ($warpRecipe+': The graphics stage did not return the exact requested backend proof. '+$needle)
+    ($warpRecipe+': Microsoft WARP software Direct3D passed 282 checked samples (vendor 1414).')
+)) {
+    Assert-QualificationCase ($null -eq (Get-QualificationWarpFailure $unexpected $warpRecipe)) $true
+}
+Assert-QualificationCase (Get-QualificationFailureCode ([Exception]::new('warp-verification-returned-failure'))) 'warp-verification-returned-failure'
 Write-Output 'Internal AMDNR QA privacy, exact WARP receipt, owned filename role/scope, scoped wait and public picker closure helper passed.'

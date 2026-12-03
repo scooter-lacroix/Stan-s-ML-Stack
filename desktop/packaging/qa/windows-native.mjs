@@ -249,7 +249,7 @@ async function uiAutomation(route) {
   const file = fileURLToPath(new URL("./windows-native-uia.ps1",import.meta.url));
   const {stdout,stderr} = await runChild("powershell.exe",[
     "-NoLogo","-NoProfile","-NonInteractive","-File",file,"-AppPid",String(app.pid),"-Route",route
-  ],{windowsHide:true,timeout:route === "Frames" ? 38000 : route==="NativeReadOnly" ? 42000 : 25000,maxBuffer:route === "Frames" ? 2_000_000 : 32768});
+  ],{windowsHide:true,timeout:route === "Frames" ? 38000 : ["NativeReadOnly","ModelsOnly"].includes(route) ? 42000 : 25000,maxBuffer:route === "Frames" ? 2_000_000 : 32768});
   assert.equal(stderr.trim(),"","Unexpected native keyboard helper diagnostics.");
   const description = JSON.parse(stdout.replace(/^\uFEFF/,"").trim());
   assert.equal(description.route,route);
@@ -261,6 +261,8 @@ async function uiAutomation(route) {
       (description.captureJson===null || (typeof description.captureJson==="string" && description.captureJson.length<=300000)) &&
       (description.failure || typeof description.captureJson==="string"),
     "The local frame timing report must come from the bounded accessible readonly control.");
+  } else if (route === "ModelsOnly") {
+    assert.equal(description.schema,1);
   } else if (route === "CompactGuide") {
     assert.equal(description.schema,1);
   } else if (route === "NativeDefault") {
@@ -476,6 +478,43 @@ async function verifyNativeProductAfterTiming() {
   }
 }
 
+async function recordModelsAfterTiming() {
+  if (process.env.RUSTY_QA_MODEL_LIBRARY!=="1") return;
+  const fallback={schema:1,route:"ModelsOnly",status:"blocked",stage:"owned-uia-transport",
+    modelDownload:false,selectedWslTested:false,inference:false};
+  try {
+    const receipt=await uiAutomation("ModelsOnly");
+    const fixedStages=["hosted-private-account","native-known-folder","disposable-known-folder-challenge",
+      "installed-inference-menu","initial-empty-native","real-private-store-error","real-private-empty-retry",
+      "native-marketplace-no-search","complete"];
+    assert.ok(fixedStages.includes(receipt.stage) && ["blocked","verified"].includes(receipt.status));
+    // Project only the known bounded fields, never arbitrary UI or paths.
+    evidence.modelLibrary={...fallback,stage:receipt.stage};
+    if(receipt.status==="verified"){
+      assert.ok(receipt.stage==="complete" && receipt.menu==="owned-native-input" &&
+        receipt.storageScope==="known-folder-windows-local-app-data" &&
+        receipt.initialEmptyBeforeMarker===true && ["app-directory","model-directory"].includes(receipt.challengeLeaf) &&
+        receipt.expectedStoreReadRefused===true && receipt.recoveredEmptyCount===0 &&
+        receipt.storeCreatedOnRead===false && receipt.marketplace==="form-present-no-search-submitted" &&
+        receipt.modelDownload===false && receipt.selectedWslTested===false && receipt.inference===false);
+      evidence.modelLibrary={...fallback,status:"verified",stage:"complete",menu:"owned-native-input",
+        storageScope:"known-folder-windows-local-app-data",initialEmptyBeforeMarker:true,challengeLeaf:receipt.challengeLeaf,expectedStoreReadRefused:true,
+        recoveredEmptyCount:0,storeCreatedOnRead:false,marketplace:"form-present-no-search-submitted"};
+      try {
+        evidence.modelLibrary.screenshot=await captureOwnedClient("native-model-library.png");
+      } catch {
+        evidence.modelLibrary.screenshot=null;
+      }
+    }
+  } catch {
+    evidence.modelLibrary=fallback;
+  }
+  if(evidence.modelLibrary.status!=="verified") {
+    console.error("Installed Windows model library QA blocked: "+evidence.modelLibrary.stage);
+    process.exitCode=1;
+  }
+}
+
 async function recordCompactGuideAfterTiming() {
   let before,after,report,layout;
   try {
@@ -555,6 +594,7 @@ async function runNativeQa() {
     evidence.functional = {verified:true,source:"stock Win32 + Windows UI Automation",
       limits:"Private WebView2 debugging was unavailable; stock UIA does not certify DOM overflow or physical presentation."};
     await verifyNativeProductAfterTiming();
+    await recordModelsAfterTiming();
     await recordCompactGuideAfterTiming();
     evidence.completed = true;
     await save();
@@ -665,6 +705,7 @@ async function runNativeQa() {
     source:"owned WebView2 active navigation rAF",elapsedMs,completedNavigationPairs,framesMs:frames};
   evidence.presentMon = await optionalPresentMon();
   await verifyNativeProductAfterTiming();
+  await recordModelsAfterTiming();
   await recordCompactGuideAfterTiming();
   evidence.completed = true;
   await save();

@@ -10,7 +10,7 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $receipt=[ordered]@{
     schemaVersion=1; status='unverified'; phase='preflight'; step='preflight'; failureCode=$null; elapsedMs=$null; appSha256=$null
-    library=$null; install=$null; warp=$null; image=$null; temporal=$null; removal=$null; filePicker=$null
+    library=$null; install=$null; warp=$null; warpObservation=$null; image=$null; temporal=$null; removal=$null; filePicker=$null
     physicalHardware='not-tested'; neuralInference='not-tested'; scratchCleaned=$false
 }
 $phase='preflight'
@@ -50,7 +50,7 @@ function Get-QualificationFailureCode([Exception] $Failure) {
         'uia-key-not-delivered', 'uia-lost-foreground', 'uia-no-readable-value',
         'uia-not-owned', 'uia-reveal-not-witnessed', 'uia-wrong-control', 'unexpected-legacy-catalog',
         'unfiltered-rocm-card-unavailable', 'verified-stage-not-usable', 'warp-sample-receipt-invalid',
-        'warp-verification-not-passed', 'wrong-product',
+        'warp-verification-not-passed', 'warp-verification-returned-failure', 'wrong-product',
         'library-inspector-not-witnessed', 'temporal-select-missing', 'temporal-select-not-witnessed',
         'temporal-number-not-witnessed', 'temporal-defaults-not-witnessed', 'temporal-mode-plan-not-witnessed',
         'temporal-picker-scope', 'temporal-output-not-new', 'temporal-pair-not-saved',
@@ -79,6 +79,68 @@ function Get-QualificationFailureCode([Exception] $Failure) {
 function Get-QualificationExactTextPattern([string] $Expected) {
     if ([string]::IsNullOrWhiteSpace($Expected)) { throw 'qualification-contract-invalid' }
     return '\A'+[Regex]::Escape($Expected)+'\z'
+}
+
+function Get-QualificationWarpFailure([string] $Line,[string] $Recipe) {
+    $prefix=$Recipe+': '
+    if ($Line.Length -gt 608 -or -not $Line.StartsWith($prefix,[StringComparison]::Ordinal)) { return $null }
+    $detail=$Line.Substring($prefix.Length)
+    $category=switch -CaseSensitive -Exact ($detail) {
+        'Wait for the current workstation operation to finish.' {'app-operation-busy'}
+        'This component has another active operation; wait for it before retrying.' {'component-operation-busy'}
+        'The Windows runtime did not confirm the selected generation. Check this PC before trying again.' {'generation-not-confirmed'}
+        'The reviewed component generation has changed. Refresh and retry.' {'generation-changed'}
+        'A graphics resource does not match this desktop build''s embedded receipt.' {'asset-receipt-mismatch'}
+        'A bundled graphics resource has the wrong size.' {'asset-size-mismatch'}
+        'The installed graphics stage did not complete; no output was published.' {'stage-did-not-complete'}
+        'The graphics stage result did not match its fixed interface.' {'stage-result-invalid'}
+        'The graphics stage did not return the exact requested backend proof.' {'stage-backend-proof-invalid'}
+        'The graphics stage did not supply bounded completion evidence.' {'stage-evidence-unbounded'}
+        'Windows executable timed out after 35000 ms.' {'stage-timeout'}
+        'Windows executable canceled.' {'stage-canceled'}
+        'Windows executable canceled before it ran.' {'stage-canceled'}
+        'Windows executable canceled before launch.' {'stage-canceled'}
+    }
+    if ($category) { return @{category=$category; win32=$null} }
+    $start=[Regex]::Match($detail,'\ACould not start the exact Windows executable in its job: [^\r\n]{1,180} \(os error ([0-9]{1,5})\)\z')
+    if ($start.Success) {
+        $code=[int]$start.Groups[1].Value
+        if ($code -le 65535) { return @{category='stage-launch-failed'; win32=$code} }
+    }
+    return $null
+}
+
+function Read-QualificationWarpObservation {
+    param([System.Collections.IDictionary] $Observation,[string] $Recipe)
+    # No root-wide UI dump. Retain only exact fixed UI predicates and a
+    # reviewed error category/code from the scoped native-operation report.
+    if ($app.HasExited -or -not [RustyAmdNrQaNative]::Owned($window,$app.Id)) {
+        $Observation.readback='owned-window-unavailable'; return
+    }
+    $labels=$qualificationContract.report
+    $Observation.namedScope=[bool](Find-QualificationNamed $automation $labels.scope)
+    $Observation.passTitleInApp=[bool](Find-QualificationNamed $automation $labels.verified)
+    $Observation.warpBadgeInApp=[bool](Find-QualificationNamed $automation $labels.warpOnlyBadge)
+    $Observation.hardwareBadgeInApp=[bool](Find-QualificationNamed $automation $labels.hardwareBadge)
+    $Observation.verifyTitleStillEnabled=$false
+    $card=Find-QualificationInspector $Recipe "Verify $Recipe"
+    $verify=Find-QualificationNamed $card "Verify $Recipe" ([System.Windows.Automation.ControlType]::Button)
+    if ($null -ne $verify) { $Observation.verifyTitleStillEnabled=$verify.Current.IsEnabled }
+    $failed=Find-QualificationScope $labels.scope $labels.verifyFailed
+    $Observation.scopedFailure=$null -ne $failed
+    if ($null -ne $failed) {
+        $Observation.failure=@{category='other-scoped-failure';win32=$null}
+        $textOnly=[System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Text)
+        $lines=$failed.FindAll([System.Windows.Automation.TreeScope]::Descendants,$textOnly)
+        if ($lines.Count -le 32) {
+            foreach ($line in $lines) {
+                $known=Get-QualificationWarpFailure $line.Current.Name $Recipe
+                if ($null -ne $known) { $Observation.failure=$known; break }
+            }
+        }
+    }
+    $Observation.readback='observed'
 }
 
 function Assert-QualificationSelection([string] $Pointer,[string] $Generation,[string] $Hash) {
@@ -322,22 +384,47 @@ try {
     if (Find-QualificationNamed $card 'Use native graphics stage') { throw 'operation-unlocked-before-verifying' }
     $phase='warp-verification'
     $step='activate-exact-warp-verification'
-    Enter-QualificationControl (Find-QualificationNamed $card "Verify $name") "Verify $name"
-    $step='verify-software-renderer-sample-count'
-    $report=Wait-QualificationState {
-        Find-QualificationScope $qualificationContract.report.scope $qualificationContract.report.verified
-    } 'warp-verification-not-passed' 70
-    if (-not (Confirm-QualificationExactText $report $qualificationContract.report.warpProof)) {
-        throw 'warp-sample-receipt-invalid'
+    $receipt.warpObservation=[ordered]@{backend='warp'; keySubmitted=$false; progressObserved=$false;
+        namedScope=$false; passTitleInApp=$false; scopedPass=$false; exactSoftwareProof=$false; scopedFailure=$false;
+        warpBadgeInApp=$false; hardwareBadgeInApp=$false; verifyTitleStillEnabled=$false;
+        readback='not-attempted'; failure=$null}
+    try {
+        Enter-QualificationControl (Find-QualificationNamed $card "Verify $name") "Verify $name"
+        $receipt.warpObservation.keySubmitted=$true
+        $step='await-exact-verification-result'
+        $labels=$qualificationContract.report
+        $report=Wait-QualificationState {
+            $passed=Find-QualificationScope $labels.scope $labels.verified
+            if ($null -ne $passed) { return $passed }
+            if (-not $receipt.warpObservation.progressObserved) {
+                $receipt.warpObservation.progressObserved=[bool](Find-QualificationNamed $automation $labels.verifying)
+            }
+        } 'warp-verification-not-passed' 70
+        $receipt.warpObservation.scopedPass=$true
+        $step='verify-software-renderer-sample-count'
+        $receipt.warpObservation.exactSoftwareProof=Confirm-QualificationExactText $report $labels.warpProof
+        if (-not $receipt.warpObservation.exactSoftwareProof) { throw 'warp-sample-receipt-invalid' }
+        $step='verify-software-only-activated-generation'
+        Assert-QualificationSelection $cursor $selected.generation $selectedHash
+        $verifiedCard=Find-QualificationInspector $name $qualificationContract.image.use
+        if ($null -eq $verifiedCard -or
+            $null -eq (Find-QualificationNamed $verifiedCard $qualificationContract.report.warpOnlyBadge) -or
+            $null -ne (Find-QualificationNamed $verifiedCard $qualificationContract.report.hardwareBadge)) {
+            throw 'warp-sample-receipt-invalid'
+        }
+    } catch {
+        $original=$_
+        try { Read-QualificationWarpObservation $receipt.warpObservation $name }
+        catch { $receipt.warpObservation.readback='uia-unavailable' }
+        if ($receipt.warpObservation.scopedFailure -and
+            (Get-QualificationFailureCode $original.Exception) -ceq 'warp-verification-not-passed') {
+            throw 'warp-verification-returned-failure'
+        }
+        throw $original
     }
-    Assert-QualificationSelection $cursor $selected.generation $selectedHash
-    $verifiedCard=Find-QualificationInspector $name $qualificationContract.image.use
-    if ($null -eq $verifiedCard -or
-        $null -eq (Find-QualificationNamed $verifiedCard $qualificationContract.report.warpOnlyBadge) -or
-        $null -ne (Find-QualificationNamed $verifiedCard $qualificationContract.report.hardwareBadge)) {
-        throw 'warp-sample-receipt-invalid'
-    }
+
     $receipt.warp=@{backend='warp';samples=282;vendorId=5140;physicalHardwareClaimed=$false;generationMatched=$true}
+    $receipt.warpObservation=$null # a qualified receipt needs no failure diagnostic
 
     $phase='synthetic-pfm'
     $step='create-synthetic-pfm-inputs'

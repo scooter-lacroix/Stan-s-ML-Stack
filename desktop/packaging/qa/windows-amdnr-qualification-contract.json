@@ -22,6 +22,8 @@
   "report": {
     "scope": "Last native operation",
     "verified": "Verification passed",
+    "verifyFailed": "Verification did not pass",
+    "verifying": "Native operation",
     "warpOnlyBadge": "WARP (software) verified",
     "hardwareBadge": "Direct3D GPU verified",
     "warpProof": "Microsoft WARP software Direct3D passed 282 checked samples (vendor 1414). This is not a neural-inference test.",

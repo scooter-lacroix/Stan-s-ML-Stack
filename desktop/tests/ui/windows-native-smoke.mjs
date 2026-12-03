@@ -405,7 +405,8 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     assert.equal(await remove.evaluate(node=>node===document.activeElement),true);
     assert.deepEqual(await calls(page,"windows_native_apply"),[]);
 
-    await verify.click();
+    await verify.focus();
+    await page.keyboard.press("Enter");
     await use.waitFor();
     await exact(report,proof.verified);
     await exact(report,proof.warpProof);
