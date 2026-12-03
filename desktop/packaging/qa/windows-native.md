@@ -83,18 +83,17 @@ changes app source, runtime sandbox or other applications.
   and max, plus interval counts above 16.67, 20 and 33.33 ms. These are
   scheduling intervals, not physical presentation or certification on actual
   GPU/display hardware. The test does not run WSL component installation.
-- **Optional real ETW presentation:** set `RUSTY_QA_PRESENTMON` to the absolute
-  path of the official portable `PresentMon-2.6.0-x64.exe` from the
-  [Intel release](https://github.com/GameTechDev/PresentMon/releases/tag/v2.6.0).
-  The driver verifies its pinned SHA-256 before executing. No package install,
-  service, driver, elevation, group change, global setting, input telemetry or
-  raw ETL file. It scopes a unique short ETW session to one already-owned
-  WebView2 GPU child (or a single renderer if no GPU process is present), then
-  distinguishes one evidenced swapchain of a visible native window during
-  a real catalog keyboard-scroll QPC interval. Output is displayed-interval
-  counts and percentiles from virtual DWM only. Incomplete/sparse data,
-  absent motion, ambiguous swapchains, target churn and insufficient ETW
-  privilege all say unverified. The default runner token is never changed.
+- **Catalog scroll is a separate functional check.** After frame sampling,
+  the stock UIA helper enters the owned installed Catalog, sends real scroll
+  keys while its HWND is foreground, and witnesses movement using a named
+  control's accessible geometry. The receipt contains a bounded observation
+  or a fixed reason why it could not be verified. It does not affect frame
+  timing or imply an OS presentation rate.
+- **Presentation not measured:** ordinary qualification does not download or
+  run a collector. The earlier tool uses [shared Windows graphics providers](https://github.com/GameTechDev/PresentMon/blob/v2.6.0/PresentData/PresentMonTraceSession.cpp#L816-L869), and its [real-time startup](https://github.com/GameTechDev/PresentMon/blob/v2.6.0/PresentMon/MainThread.cpp#L235-L255) may enable an already assigned privilege in the collector’s own token. Filtering its output by app PID does not make collection app-only. OS/compositor presentation, physical display scanout and
+  physical GPU behavior remain unmeasured; the existing Windows timing gate
+  checks WebView2 scheduling only. The offline reader can still assess
+  previously captured receipts against their original evidence thresholds.
 - **Incomplete CDP probe:** if WebView2 debugging is refused, capture
   foreground-verified, window-only screenshots and idle/geometry with native
   Win32. Windows PowerShell's stock UI Automation checks accessible nav focus,

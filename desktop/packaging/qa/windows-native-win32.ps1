@@ -499,20 +499,6 @@ while ($null -ne ($line = [Console]::ReadLine())) {
                     }
                 )
             }
-            'webview-roles' {
-                # Only inspect command-line flags of separately verified descendants.
-                # Output a role and identity, never the command line itself.
-                $sample = @(
-                    foreach ($entry in [RustyQaWin32]::ProcessTree([uint32]$request.pid)) {
-                        if ($entry.name -ne 'msedgewebview2') { continue }
-                        $info = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId = ' + $entry.pid) -Property ProcessId, ParentProcessId, CommandLine
-                        if ($null -ne $info -and $info.ParentProcessId -eq $entry.parent -and
-                            $info.CommandLine -match '(?:^|[\s"])--type=(gpu-process|renderer)(?:[\s"]|$)') {
-                            @{ pid=$entry.pid; startTicks=$entry.startTicks; role=$Matches[1] }
-                        }
-                    }
-                )
-            }
             'screen' {
                 Add-Type -AssemblyName System.Drawing.Common
                 $ownedPrint = $request.strictForeground -eq $true

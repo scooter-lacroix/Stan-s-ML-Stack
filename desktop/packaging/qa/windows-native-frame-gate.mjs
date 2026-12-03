@@ -16,7 +16,10 @@ export function assessWindows(evidence) {
     first.effectiveMinWidth > 0 && first.effectiveMinHeight > 0,
   "Installed Windows functional/usable first-window QA must pass before measuring frame readiness.");
 
-  const etw = evidence.presentMon;
+  // Existing reports remain assessable offline. Current runs do not collect
+  // presentation data, so a historical or mixed-in record cannot certify one.
+  const presentationDeclared = Object.hasOwn(evidence,"presentation");
+  const etw = presentationDeclared ? undefined : evidence.presentMon;
   const cdp = evidence.interaction;
   const uia = evidence.uiaFrame;
   let raw, source, slot;
@@ -46,8 +49,10 @@ export function assessWindows(evidence) {
     slot = Math.ceil(ideal);
     source = "Windows WebView2 / local opt-in frame timing and native UIA pointer focus + keyboard (rAF scheduling, not physical presentation)";
   } else {
-    return {passed:false,measured:false,reason:"Windows 60-Hz evidence is unverified. PresentMon: " +
-      (etw?.reason ?? "no attributable active trace") + ". WebView2: " +
+    const presentation = presentationDeclared ? "OS/compositor presentation was not measured"
+      : "PresentMon: " + (etw?.reason ?? "no attributable active trace");
+    const label = presentationDeclared ? "Windows 60-Hz scheduling evidence" : "Windows 60-Hz evidence";
+    return {passed:false,measured:false,reason:label + " is unverified. " + presentation + ". WebView2: " +
       (evidence.debugger?.unavailable ?? "no complete active navigation trace") + ". Local UIA frame timing: " +
       (uia?.reason ?? "no complete owned readonly capture")};
   }

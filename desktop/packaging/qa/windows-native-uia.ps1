@@ -983,14 +983,18 @@ if ($Route -ceq 'CompactGuide') {
 
 if ($Route -eq 'Scroll') {
     # Exercise real scrolling at approximately held-key autorepeat cadence.
-    # UIA coordinates prove movement, while QPC limits PresentMon analysis to
-    # the active input interval. No idle gap is treated as a dropped frame.
+    # UIA coordinates prove functional movement; these are not frame samples.
+    [RustyQaKeys]::AssertForeground($window)
     $search = Wait-AppState { Find-OwnedCatalogSearch } 'unique owned catalog search Edit'
-    $initial = $search.Current.BoundingRectangle.Top
+    $baseline = $search.Current
+    if ($baseline.IsOffscreen -or $baseline.BoundingRectangle.IsEmpty -or
+        $baseline.BoundingRectangle.Width -le 1 -or $baseline.BoundingRectangle.Height -le 1) {
+        throw 'Owned catalog search was not visible before native scrolling.'
+    }
+    $initial = $baseline.BoundingRectangle.Top
     $moved = $false
     $presses = 0
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    $qpcStartMs = [Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency
     while ($clock.ElapsedMilliseconds -lt 4500) {
         $key = if (([Math]::Floor($presses / 20) % 2) -eq 0) { 40 } else { 38 }
         [RustyQaKeys]::Press($window, $key) # VK_DOWN, then VK_UP
@@ -1003,9 +1007,12 @@ if ($Route -eq 'Scroll') {
             }
         }
     }
-    $qpcEndMs = [Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency
+    $clock.Stop()
+    [RustyQaKeys]::AssertForeground($window)
     if (-not $moved) { throw 'Owned catalog did not show a native scroll offset, so no frame sample is certified.' }
-    Write-Output (@{ route=$Route; presses=$presses; qpcStartMs=$qpcStartMs; qpcEndMs=$qpcEndMs; observedMovement=$true } | ConvertTo-Json -Compress)
+    Write-Output (@{ route=$Route; presses=$presses; elapsedMs=$clock.ElapsedMilliseconds; observedMovement=$true;
+        foregroundVerified=$true; windowPid=$automation.Current.ProcessId;
+        hwnd=('0x{0:x}' -f $window.ToInt64()) } | ConvertTo-Json -Compress)
     exit 0
 }
 

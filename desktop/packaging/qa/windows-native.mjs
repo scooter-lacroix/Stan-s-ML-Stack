@@ -9,7 +9,7 @@ import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
 import {promisify} from "node:util";
 import {setTimeout as sleep} from "node:timers/promises";
-import {measurePresentMon} from "./windows-native-presentmon.mjs";
+import {observeCatalogScroll} from "./windows-native-catalog-scroll.mjs";
 import {validateUiaFrameReceipt,validateUiaFrameViewport} from "./windows-native-uia-frames.mjs";
 import {classifyOwnedProfile} from "./windows-native-profile.mjs";
 import {compactGuideEvidence,isCompactGuideClient} from "./windows-native-compact-guide.mjs";
@@ -37,7 +37,8 @@ const evidence = {
     "Frame timestamps are native WebView requestAnimationFrame scheduling intervals, not hardware presentation.",
     "Cold launch and idle measurements include the disposable WebView2 debug configuration; cold time includes reading readiness via CDP."],
   cold:{samples:[]},
-  viewports:[]
+  viewports:[],
+  presentation:{osCompositor:"not-measured",physicalDisplay:"not-measured",physicalGpu:"not-measured"}
 };
 const save = () => writeFile(path.join(out,"native-windows-report.json"),JSON.stringify(evidence,null,2) + "\n");
 
@@ -253,10 +254,7 @@ async function uiAutomation(route) {
   assert.equal(stderr.trim(),"","Unexpected native keyboard helper diagnostics.");
   const description = JSON.parse(stdout.replace(/^\uFEFF/,"").trim());
   assert.equal(description.route,route);
-  if (route === "Scroll") {
-    assert.equal(description.observedMovement,true);
-    assert.ok(description.presses >= 20,"The trace must contain real repeated keyboard scrolling.");
-  } else if (route === "Frames") {
+  if (route === "Frames") {
     assert.ok(description.inputMode==="owned-pointer-focus-and-keyboard" &&
       (description.captureJson===null || (typeof description.captureJson==="string" && description.captureJson.length<=300000)) &&
       (description.failure || typeof description.captureJson==="string"),
@@ -269,29 +267,19 @@ async function uiAutomation(route) {
     validateNativeDefault(description);
   } else if (route === "NativeReadOnly") {
     validateNativeReadOnly(description);
-  } else {
+  } else if (route !== "Scroll") {
     assert.deepEqual(description.nativeKeys,route === "Overview" ? ["Enter"] : ["Tab","Enter"]);
   }
   return description;
 }
 
-async function optionalPresentMon() {
-  try {
-    return await measurePresentMon({
-      exe:process.env.RUSTY_QA_PRESENTMON,
-      privateDir:profile,
-      roles:()=>native.request({op:"webview-roles",pid:app.pid}),
-      prepare:async()=>{
-        const hwnd = await native.request({op:"window",pid:app.pid});
-        assert.equal(hwnd.withinWorkArea,true,"Presentation sampling requires the owned window to fit on screen.");
-        await uiAutomation("Catalog");
-      },
-      runMotion:()=>uiAutomation("Scroll")
-    });
-  } catch (err) {
-    return {verified:false,reason:"Official PresentMon diagnostic could not be run against an owned viewport.",
-      details:String(err.stderr || err.message).slice(0,1600)};
-  }
+async function recordCatalogScroll() {
+  const pid = app.pid;
+  evidence.catalogScroll = await observeCatalogScroll({
+    pid,
+    inspectWindow:()=>native.request({op:"window",pid}),
+    uiAutomation
+  });
 }
 
 async function attestOwnedProfile() {
@@ -443,10 +431,8 @@ async function recordUnavailableDebugger() {
   // can still measure idle after allowing its startup probe to settle.
   await sleep(8500);
   evidence.osFallback.idle = await settledIdle();
-  evidence.presentMon = await optionalPresentMon();
-  if (evidence.osFallback.nativeKeyboardVerified && !evidence.presentMon.verified) {
-    evidence.uiaFrame = await optionalUiaFrames();
-  }
+  if (evidence.osFallback.nativeKeyboardVerified) evidence.uiaFrame = await optionalUiaFrames();
+  await recordCatalogScroll();
 }
 
 async function verifyNativeProductAfterTiming() {
@@ -688,7 +674,7 @@ async function runNativeQa() {
     "Native WebView timing samples must be valid.");
   evidence.interaction = {verified:frames.length >= 40 && elapsedMs >= 2000 && completedNavigationPairs >= 8,
     source:"owned WebView2 active navigation rAF",elapsedMs,completedNavigationPairs,framesMs:frames};
-  evidence.presentMon = await optionalPresentMon();
+  await recordCatalogScroll();
   await verifyNativeProductAfterTiming();
   await recordModelsAfterTiming();
   await recordCompactGuideAfterTiming();

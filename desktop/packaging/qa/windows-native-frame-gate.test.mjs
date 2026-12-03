@@ -266,3 +266,25 @@ test("does not substitute a fast local UIA run for slow genuine ETW or CDP evide
   assert.match(assessWindows(evidence).source,/active rAF scheduling/);
   assert.equal(assessWindows(evidence).passed,false);
 });
+
+test("current receipt does not pass from owned Catalog scroll or from a mixed-in historical trace",()=>{
+  const evidence={...clean(),catalogScroll:{verified:true,observedMovement:true,presses:57,elapsedMs:4501},
+    presentation:{osCompositor:"not-measured",physicalDisplay:"not-measured",physicalGpu:"not-measured"},
+    presentMon:{verified:true,motion:{observedMovement:true,presses:58,qpcStartMs:200,qpcEndMs:4770},
+      target:{pid:351,role:"gpu-process"},swapchain:"0x00AB54",observedInteractiveSpanMs:2960,
+      displayedIntervalsMs:fast()}};
+  const unverified=assessWindows(evidence);
+  assert.equal(unverified.passed,false);
+  assert.equal(unverified.measured,false);
+  assert.match(unverified.reason,/OS\/compositor presentation was not measured/);
+
+  evidence.debugger={matchedTarget:true};
+  evidence.interaction={...cdp(),framesMs:Array(100).fill(17.01)};
+  const slow=assessWindows(evidence);
+  assert.equal(slow.passed,false);
+  assert.equal(slow.slot,17);
+  assert.match(slow.source,/active rAF scheduling/);
+  evidence.interaction.framesMs=fast();
+  evidence.catalogScroll={verified:false,reason:"catalog-scroll-unavailable"};
+  assert.equal(assessWindows(evidence).passed,true,"separate functional scroll does not change measured scheduling");
+});
