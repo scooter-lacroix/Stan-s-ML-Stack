@@ -1,7 +1,7 @@
 import {esc} from "./text.mjs";
-import {chapter,guideControls,controlRoom,noActivity} from "./workbench.mjs";
+import {chapter,guideControls,controlRoom,noActivity,firstAnswerLink} from "./workbench.mjs";
 export {esc};
-export const routes = ["overview", "components", "checks", "guide", "preferences", "models", "marketplace", "services", "playground", "tuning"];
+export const routes = ["overview", "components", "checks", "guide", "first-answer", "preferences", "models", "marketplace", "services", "playground", "tuning"];
 
 const paths = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.3"/><rect x="14" y="3" width="7" height="7" rx="1.3"/><rect x="3" y="14" width="7" height="7" rx="1.3"/><rect x="14" y="14" width="7" height="7" rx="1.3"/>',
@@ -298,5 +298,7 @@ export function guide(state) {
     + guideBody(state,step) + '<div class="actions">'
     + (step ? button("Back","step",String(step - 1),"ghost","back") : "")
     + (step < finalStep ? button("Continue","step",String(step + 1),"primary","arrow") : button("Finish guide","action","finish","primary"))
-    + button("Skip for now","action","skip","ghost") + '</div></section></div>';
+    + button("Skip for now","action","skip","ghost") + '</div>'
+    + (step===finalStep ? '<p class="first-answer-next">Optional next lesson · '+firstAnswerLink+'</p>' : '')
+    + '</section></div>';
 }

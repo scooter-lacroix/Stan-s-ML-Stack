@@ -1,4 +1,4 @@
-import {chapter} from "./workbench.mjs";
+import {chapter,firstAnswerPrompt} from "./workbench.mjs";
 import {decodePromptFormat,promptFormatLabel} from "./inference-prompt-format.mjs";
 
 const INPUT_BUDGET=1024*1024;
@@ -9,7 +9,6 @@ const CHUNKS_PER_SEGMENT=256;
 const DELIVERY_GRACE_MS=4000;
 const SERVICE_ID=/^[a-f0-9]{32}$/;
 const REQUEST_ID=/^chat-[a-f0-9]{32}$/;
-const EXAMPLE="Explain how the CPU and GPU share work during local language-model inference. Use one example.";
 const ELIGIBLE_PHASES=["starting","ready","stopping","stopped","failed"];
 
 export function utf8Length(value) {
@@ -503,7 +502,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     on(nodes.cancel,"click",event=>{if(event.isTrusted) void cancel(job);});
     on(nodes.example,"click",event=>{
       if (!event.isTrusted||!connected()||job||draft) return;
-      draft=EXAMPLE;nodes.prompt.value=EXAMPLE;statePaint();nodes.prompt.focus();
+      draft=firstAnswerPrompt;nodes.prompt.value=firstAnswerPrompt;statePaint();nodes.prompt.focus();
     });
     on(nodes.clear,"click",event=>{
       if (event.isTrusted&&!job&&(transcript.length||draft)) nodes.dialog.showModal();

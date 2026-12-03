@@ -256,6 +256,31 @@ impl ModelStore {
     }
 
     /// Read metadata for exactly one owned handle; no paging or weight bytes.
+    /// Resolve the exact stable variant against a fresh owned local receipt.
+    /// No directory sweep, remote API call, or reading model weight bytes.
+    pub async fn owned_variant_metadata(
+        &self,
+        request: OwnedVariantIdentity,
+    ) -> Result<OwnedModel> {
+        if !hub::repo_ok(&request.repo) || !wire::hex(&request.revision, 40) {
+            return Err(err(
+                "modelIdentity",
+                "The preset does not identify an exact model revision.",
+            ));
+        }
+        let model = self.owned_metadata(request.variant_id.handle()).await?;
+        if model.repo != request.repo
+            || model.revision != request.revision
+            || model.variant.id != request.variant_id
+        {
+            return Err(err(
+                "modelIdentity",
+                "This preset no longer matches an owned model revision and variant.",
+            ));
+        }
+        Ok(model)
+    }
+
     pub async fn owned_metadata(&self, handle: ModelHandle) -> Result<OwnedModel> {
         let inner = self.inner.clone();
         run_blocking(move || inner.storage.owned_metadata(&handle)).await

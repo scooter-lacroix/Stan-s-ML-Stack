@@ -1,6 +1,9 @@
 import {esc} from "./text.mjs";
 import {isVerificationEvidence} from "./reports.mjs";
 
+export const firstAnswerPrompt="Explain how the CPU and GPU share work during local language-model inference. Use one example.";
+export const firstAnswerLink='<a href="#first-answer" class="first-answer-link">First-answer walkthrough</a>';
+
 export function chapter(index,section,title,description) {
   return '<header class="page-head"><p class="eyebrow"><span>'+esc(index)+'</span> / '+esc(section)+'</p><h1 id="page-title">'+esc(title)+'</h1><p>'+esc(description)+'</p></header>';
 }

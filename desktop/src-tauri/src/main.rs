@@ -372,6 +372,7 @@ fn main() {
             inference_commands::inference_runtime_verify,
             inference_commands::inference_runtime_cancel,
             inference_commands::inference_model_lookup,
+            inference_commands::inference_preset_model_lookup,
             inference_commands::inference_service_status,
             inference_commands::inference_service_watch,
             inference_commands::inference_service_review,

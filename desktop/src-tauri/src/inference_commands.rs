@@ -213,6 +213,30 @@ pub(crate) async fn inference_model_lookup(
 }
 
 #[tauri::command]
+pub(crate) async fn inference_preset_model_lookup(
+    request: rusty_stack_desktop_engine::model_store::OwnedVariantIdentity,
+    app: AppHandle,
+    workbench: State<'_, Workbench>,
+    models: State<'_, Models>,
+    inference: State<'_, InferenceCommands>,
+) -> Result<rusty_stack_desktop_engine::model_store::OwnedModel, String> {
+    owned_work::require_native(workbench.host, service::Backend::RustyLlama)?;
+    inference
+        .hub
+        .ticket()?
+        .until_closed(async {
+            models
+                .store(&app)
+                .await
+                .map_err(|e| e.message.to_owned())?
+                .owned_variant_metadata(request)
+                .await
+                .map_err(|e| e.message.to_owned())
+        })
+        .await
+}
+
+#[tauri::command]
 pub(crate) fn inference_service_status(
     inference: State<'_, InferenceCommands>,
 ) -> Option<Snapshot> {

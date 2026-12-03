@@ -1,9 +1,11 @@
 // Production entry point with only a typed IPC fixture. No external network,
 // native process, GPU, or model bytes. Snapshot pass is optional and separate.
 import assert from "node:assert/strict";
+import {testSavedPresets} from "./inference-presets-cases.mjs";
 import {createHash} from "node:crypto";
 import {mkdir,readdir,readFile,writeFile} from "node:fs/promises";
 import {createRequire} from "node:module";
+import {release} from "node:os";
 import {join,resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -60,8 +62,8 @@ const example=Object.freeze({
   ]
 });
 
-async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,staleLookup=false,tuneReady=false,workedExample=false,textSize=100}={}) {
-  const page=await browser.newPage({viewport:{width,height},deviceScaleFactor:dpr,forcedColors:forced,colorScheme,reducedMotion:"reduce"});
+async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,staleLookup=false,tuneReady=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,storageState}={}) {
+  const page=await browser.newPage({viewport:{width,height},deviceScaleFactor:dpr,forcedColors:forced,colorScheme,reducedMotion:"reduce",storageState});
   const observed={page,requests:[],external:[],errors:[],route,system,width,height,dpr,forced,colorScheme,workedExample,textSize};
   page.on("pageerror",error=>observed.errors.push(error.message));
   page.setDefaultTimeout(7000);
@@ -71,11 +73,12 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     if(!item){observed.external.push(url.origin+url.pathname);return request.abort();}
     observed.requests.push(url.pathname);
     // Text enlargement stress keeps the ordinary CSS/resource/CSP path.
-    const body=url.pathname==="/app.css"&&textSize!==100?Buffer.concat([item.body,Buffer.from(
-      "\n:root{font-size:"+textSize+"%}")]):item.body;
+    const overrides=(textSize!==100?":root{font-size:"+textSize+"%}":"")
+      +(wideFont?':root{font-family:"DejaVu Sans",system-ui,sans-serif}':"");
+    const body=url.pathname==="/app.css"&&overrides?Buffer.concat([item.body,Buffer.from("\n"+overrides)]):item.body;
     return request.fulfill({...item,body,headers:{"Content-Security-Policy":csp}});
   });
-  await page.addInitScript(({catalog,system,serviceID,ready,staleLookup,tuneReady,example})=>{
+  await page.addInitScript(({catalog,system,serviceID,ready,staleLookup,tuneReady,example,presetFixture})=>{
     const api=window.inferenceQa={calls:[],csp:[],stream:null,start:null,run:null,watch:null,reviewOrdinal:0};
     window.addEventListener("securitypolicyviolation",event=>api.csp.push([event.effectiveDirective,event.blockedURI]));
     const windows=system==="windows"||system==="wsl2", flatpak=system==="flatpak";
@@ -90,14 +93,14 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     if(example) {
       const row=models.at(-1);
       Object.assign(row,{handle:example.handle,repo:example.repo,revision:example.revision});
-      row.variant={...row.variant,bytes:example.weights,files:[
+      row.variant={...row.variant,id:"variant-"+example.handle.slice(5),bytes:example.weights,files:[
         {name:"local-4b-instruct-Q4_K_M.gguf",bytes:example.weights,sha256:example.handle.slice(5)}]};
     }
     const activeModel=models.at(-1);
     const artifact={backend:"rustyLlama",state:"available",detail:"Exact owner runtime verified.",
-      provenance:{version:example?"Owner fork · example receipt":"Pinned owner fixture",revision:"8".repeat(40),verification:"pinnedArtifact"},
+      provenance:{version:example?"Owner fork · example receipt":"Pinned owner fixture",revision:"8".repeat(40),artifactSha256:"9".repeat(64),verification:"pinnedArtifact"},
       options:[{key:"contextSize",label:"Context size",min:1,max:1048576,defaultValue:null},
-        ...(example?[{key:"cpuThreads",label:"CPU threads",min:1,max:64,defaultValue:null}]:[])]};
+        ...((example||presetFixture)?[{key:"cpuThreads",label:"CPU threads",min:1,max:64,defaultValue:null}]:[])]};
     const other={backend:"vllm",state:"unverified",detail:"No qualified managed vLLM runtime or model bundle.",provenance:null,options:[]};
     const service=(phase,revision,modelId=activeModel.handle,logs=[])=>({id:serviceID,phase,revision,modelId,
       detail:"",backend:"rustyLlama",purpose:"interactive",promptFormat:{format:"chatMl",provenance:"matchedModelMetadata"},logs,logsTruncated:false});
@@ -147,7 +150,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       api.calls.push([name,summary(name,args)]);
       switch(name){
         case "startup":return {platform:windows?"windows":"linux",sandbox:flatpak?"flatpak":"native",version:"0.1.0",catalog,
-          runtime:{available:null,detail:"Not checked yet"},capabilities:{},windowsNative:null,smokeRequired:true};
+          runtime:{available:null,detail:"Not checked yet"},capabilities:{},windowsNative:windows?{schema:1,components:[]}:null,smokeRequired:true};
         case "probe_runtime":return {target:scope,runtime:{available:true,detail:"Fixture host detected."},capabilities:{cargo:true,terminal:true}};
         case "ui_ready":if(args.componentCount===catalog.length)return null;break;
         case "model_list_owned":{
@@ -167,7 +170,33 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           if(row)return row;
           break;
         }
-        case "inference_service_inventory":return {nativeLocalSupported:true,backends:[artifact,other]};
+        case "inference_preset_model_lookup":{
+          const {revision,repo,variantId}=args.request??{};
+          const row=models.find(item=>item.repo===repo&&item.revision===revision&&item.variant.id===variantId);
+          if(api.presetMissing||!row)throw Error("Fixture owned variant no longer present");
+          return row;
+        }
+        case "inference_service_inventory":
+          return {nativeLocalSupported:true,backends:[presetFixture?
+            {...artifact,state:"detected",detail:"Managed files present. Their contents have not been checked.",provenance:null}:
+            artifact,other]};
+        case "inference_runtime_verify":{
+          if(!presetFixture||typeof args.events?.onmessage!=="function")break;
+          const id=(api.presetFileOrdinal=(api.presetFileOrdinal??0)+1).toString(16).padStart(32,"0");
+          if(api.presetRuntimeUnavailable)throw Error("The test runtime files are no longer available.");
+          const verified={...artifact,provenance:{...artifact.provenance,
+            revision:api.presetRuntimeRevision??artifact.provenance.revision,
+            artifactSha256:api.presetRuntimeDigest??artifact.provenance.artifactSha256},
+            options:artifact.options.map(option=>option.key==="cpuThreads"&&api.presetOptionMax?{...option,max:api.presetOptionMax}:option)};
+          if(api.holdPresetCheck)return new Promise(resolve=>{
+            api.presetFilePending={id,sendId:()=>args.events.onmessage({id}),finish:()=>{api.presetFilePending=null;resolve(verified);}};
+          });
+          args.events.onmessage({id});
+          return verified;
+        }
+        case "inference_runtime_cancel":
+          if(!presetFixture||args.id!==api.presetFilePending?.id)break;
+          return true;
         case "inference_service_status":return current;
         case "inference_service_watch":
           if(api.watch||typeof args.events?.onmessage!=="function")break;
@@ -175,7 +204,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         case "inference_service_review":
           if(!models.some(item=>item.handle===args.request.modelId))break;
           api.reviewId=(++api.reviewOrdinal).toString(16).padStart(32,"0");
-          return {reviewId:api.reviewId,effectiveSettings:args.request.settings,memory:{
+          return {reviewId:api.reviewId,effectiveSettings:presetFixture?{cpuThreads:8,...args.request.settings}:args.request.settings,memory:{
             modelFileBytes:3489660928,hostAvailableBytes:19864223744,cgroupHeadroomBytes:null,cgroupState:"noVisibleLimit",requiresAcknowledgement:false}};
         case "inference_service_start":
           if(!api.watch||args.consent?.confirmed!==true||args.consent.reviewId!==api.reviewId||args.consent.memoryAcknowledged!==false||
@@ -234,7 +263,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       }
       throw Error("Missing or malformed fixture IPC: "+name);
     }}};
-  },{catalog,system,serviceID,ready,staleLookup,tuneReady,example:workedExample?example:null});
+  },{catalog,system,serviceID,ready,staleLookup,tuneReady,example:workedExample?example:null,presetFixture});
   if(process.env.AXE_CORE)await page.addInitScript({path:process.env.AXE_CORE});
   await page.goto(origin+"/#"+route);
   try {await page.waitForFunction(()=>window.inferenceQa.calls.some(([key])=>key==="ui_ready"));}
@@ -284,6 +313,46 @@ async function layout(page,label){
     assert.deepEqual(violations,[],label);
   }
 }
+async function compactServiceGeometry(page,system) {
+  const nodes=Object.freeze({
+    chrome:".chrome",nav:".navigation",scope:".chrome-scope",inference:"#inference-nav > summary",
+    chromeLabel:'.navigation [data-route="overview"]',
+    title:".page-head h1",intro:".page-head p:not(.eyebrow)",target:".inference-service-target",
+    targetState:"#inference-service-target-state",launch:".inference-service-launch",
+    launchIntro:"#inference-launch-intro",inventory:"#inference-inventory-status",form:"#inference-launch-form",runtime:"#inference-backend"
+  });
+  const layout=await page.evaluate(async selectors=>{
+    await document.fonts.ready;
+    const round=value=>Math.round(value*100)/100;
+    const boxes=Object.fromEntries(Object.entries(selectors).map(([name,selector])=>{
+      const node=document.querySelector(selector),rect=node?.getBoundingClientRect();
+      if(!node)return [name,null];
+      const font=getComputedStyle(node);
+      return [name,{top:round(rect.top),bottom:round(rect.bottom),width:round(rect.width),height:round(rect.height),
+        font:font.fontFamily,size:font.fontSize,line:font.lineHeight}];
+    }));
+    return {width:innerWidth,viewport:innerHeight,scale:visualViewport?.scale??1,devicePixelRatio,
+      scrollY:round(scrollY),scrollX:round(scrollX),runtime:boxes.runtime,boxes};
+  },nodes);
+  const actualFonts={};
+  if(engine==="chromium") {
+    let cdp;
+    try {
+      cdp=await page.context().newCDPSession(page);
+      await cdp.send("DOM.enable");await cdp.send("CSS.enable");
+      const {root}=await cdp.send("DOM.getDocument",{depth:0});
+      for(const key of ["chromeLabel","inference","title","intro","targetState","launchIntro","inventory"]) {
+        const {nodeId}=await cdp.send("DOM.querySelector",{nodeId:root.nodeId,selector:nodes[key]});
+        if(!nodeId)continue;
+        const {fonts}=await cdp.send("CSS.getPlatformFontsForNode",{nodeId});
+        actualFonts[key]=fonts.slice(0,4).map(font=>({family:font.familyName.slice(0,80),glyphs:font.glyphCount}));
+      }
+    } catch { /* Chromium debug protocol is optional diagnostic evidence only. */ }
+    finally {if(cdp)await cdp.detach().catch(()=>{});}
+  }
+  return {...layout,browser:result.version,platform:{os:process.platform,version:release(),arch:process.arch,target:system},actualFonts};
+}
+
 async function test(label,options,run){
   const state=await open(options),{page}=state;
   try{await run(state);}
@@ -318,6 +387,7 @@ async function reviewStartsAtHeading(dialog) {
   }),true,"The launch title receives visible, non-committing focus.");
 }
 try{
+  await testSavedPresets({test,open,role,text,model,calls,layout,snap,origin,selectedID,verifiedName});
   for(const width of [1440,600]) {
     const label="worked-example-"+width;
     await test(label,{route:"services",width,height:width===1440?900:480,workedExample:true},async ({page})=>{
@@ -441,6 +511,8 @@ try{
     await snap(page,"worked-example-forced-review");
     await page.keyboard.press("Tab");
     assert.equal(await dialog.locator("#inference-launch-provenance summary").evaluate(node=>node===document.activeElement),true);
+    await page.keyboard.press("Tab");
+    assert.equal(await text(dialog,"Save these launch choices as a preset").evaluate(node=>node===document.activeElement),true);
     await page.keyboard.press("Tab");
     assert.equal(await role(dialog,"Cancel").evaluate(node=>node===document.activeElement),true);
     await page.keyboard.press("Escape");
@@ -729,17 +801,209 @@ try{
     await page.keyboard.press("Enter");
     await expectCalls(page,"inference_chat_begin",1);
   });
-  await test("first-run-services-600",{route:"services",width:600,height:480},async ({page})=>{
-    await role(page,"Refresh inventory").waitFor();
-    await page.getByText("Choose a runtime to see compatible owned models.").waitFor();
-    const runtime=await role(page,"1. Runtime","combobox").evaluate(node=>{
-      const bounds=node.getBoundingClientRect();
-      return {top:Math.round(bounds.top),bottom:Math.round(bounds.bottom),viewport:innerHeight};
-    });
-    result.geometry.firstRunRuntime=runtime;
-    assert.ok(runtime.bottom<=runtime.viewport,"At 600×480 the first selectable native runtime fits without clipping.");
-    await snap(page,"first-run-services-600");
+  await test("first-answer-route-load-is-scoped",{route:"guide",width:600},async ({page,requests})=>{
+    assert.equal(requests.includes("/first-answer.mjs"),false,"Reading the stack guide does not load optional lessons.");
+    const link=role(page,"First-answer walkthrough","link");
+    const open=async()=>{
+      await page.getByRole("combobox",{name:/^Guide step [1-4] of 4$/}).press("End");
+      await link.press("Enter");
+    };
+    let release;
+    const hold=new Promise(resolve=>{release=resolve;});
+    await page.route("**/first-answer.mjs",async request=>{await hold;await request.fallback();});
+    await open();
+    await text(page,"Opening the optional walkthrough…").waitFor();
+    await role(page,"Workspace","link").press("Enter");
+    await head(page,"Control room").waitFor();
+    const loaded=page.waitForResponse(response=>response.url().endsWith("/first-answer.mjs"));
+    release();await loaded;await settle(page);
+    assert.equal(await head(page,"Control room").count(),1,"A late guide module cannot repaint the route just opened.");
+    await role(page,"Guided setup","link").press("Enter");
+    await link.press("Enter");
+    await role(page,"Check available runtimes","link").waitFor();
+    assert.equal(requests.filter(path=>path==="/first-answer.mjs").length,1);
   });
+  await test("first-answer-unavailable-resource",{route:"guide",width:600},async ({page})=>{
+    await page.route("**/first-answer.mjs",request=>request.abort());
+    await page.getByRole("combobox",{name:/^Guide step [1-4] of 4$/}).press("End");
+    await role(page,"First-answer walkthrough","link").press("Enter");
+    await head(page,"Your first local answer").waitFor();
+    await text(page,"The first-answer guide could not open. Reopen Rusty Stack to try again.").waitFor();
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"view");
+    assert.deepEqual((await calls(page)).filter(([name])=>name.startsWith("inference_")),[]);
+    await role(page,"Guided setup","link").press("Enter");
+    await head(page,"Guided setup").waitFor();
+    await page.locator("#host-guide-step").getByText("Install the stack", {exact:true}).waitFor({state:"attached"});
+    assert.equal(await page.locator("#host-guide-step").inputValue(),"3","The original guide remains usable and at the same step.");
+  });
+  for(const [width,textSize] of [[1440,100],[600,100],[300,100],[300,200]]) {
+    const label="first-answer-path-"+width+(textSize>100?"-enlarged":"");
+    await test(label,{route:"guide",width,height:width===1440?900:480,dpr:width===300?2:1,
+      forced:width===300?"active":"none",workedExample:true,textSize},async ({page})=>{
+      const link=(name)=>role(page,name,"link");
+      const walkthrough=()=>link("First-answer walkthrough");
+      const picker=page.getByRole("combobox",{name:/^Guide step [1-4] of 4$/});
+      const appOperations=async()=> (await calls(page)).filter(([name])=>/^(inference_|model_|open_host_terminal)/.test(name));
+      const currentStep=()=>page.locator("#guide-step-title");
+      await currentStep().waitFor();
+      assert.equal(await walkthrough().count(),0,"The first stack lesson is unchanged.");
+      if(width===1440)await page.locator('.step-link[data-step="3"]').press("Enter");
+      else await picker.press("End");
+      await link("First-answer walkthrough").waitFor();
+      assert.equal(await currentStep().textContent(),"Install the stack");
+      const before=await page.evaluate(()=>localStorage.getItem("rusty-stack.guide.v2.linux"));
+      assert.ok(before&&JSON.parse(before).step===3,"The four-step guide remains independent.");
+      await walkthrough().press("Enter");
+      await head(page,"Your first local answer").waitFor();
+      const first=link("Check available runtimes");
+      await first.waitFor();
+      const start=await page.evaluate(()=>{
+        const control=document.querySelector('.first-answer-lesson a'), title=document.querySelector(".first-answer-lesson h2");
+        const bounds=control.getBoundingClientRect(), name=title.getBoundingClientRect();
+        return {viewport:innerHeight,buttonTop:bounds.top,buttonBottom:bounds.bottom,labelBottom:name.bottom,
+          focus:document.activeElement.id,main:document.querySelector("main").getAttribute("aria-label")};
+      });
+      result.geometry[label]=start;
+      assert.equal(start.focus,"view");
+      assert.equal(start.main,"Your first local answer");
+      assert.equal(await link("Guided setup").getAttribute("aria-current"),"location");
+      assert.deepEqual(await appOperations(),[]);
+      assert.equal(await page.getByRole("list",{name:"First answer steps"}).getByRole("listitem").count(),4);
+      await page.keyboard.press("Tab");
+      assert.equal(await first.evaluate(node=>{
+        const bounds=node.getBoundingClientRect();
+        return node===document.activeElement&&bounds.top>=0&&bounds.bottom<=innerHeight;
+      }),true,"Keyboard focus brings the whole primary action into view, including at enlarged text.");
+      if(width===600)assert.ok(start.buttonTop>=0&&start.buttonBottom<=480,"First real instruction and action fit the desktop minimum.");
+      await layout(page,label);
+      await snap(page,label);
+      const recovery=text(page,"If the runtime is missing");
+      await recovery.press("Enter");
+      const visibleCta=page.locator(".first-answer-steps details[open]").getByRole("link",{name:"Component library"});
+      await visibleCta.waitFor();
+      const indicator=await recovery.evaluate(node=>{
+        const style=getComputedStyle(node,"::before");
+        return [document.activeElement===node,node.parentElement.open,node.getBoundingClientRect().height,
+          style.content,style.borderInlineEndStyle,style.borderInlineEndColor===getComputedStyle(node).color];
+      });
+      assert.equal(indicator[0],true);
+      assert.equal(indicator[1],true);
+      assert.ok(indicator[2]>=24);
+      assert.ok(indicator[3]==='""'&&indicator[4]==="solid"&&indicator[5], "The native disclosure has a monochrome, glyph-free marker.");
+      await layout(page,label+" recovery");
+      await snap(page,label+"-recovery");
+      await recovery.press("Enter");
+      await link("Back to the stack guide").press("Enter");
+      await head(page,"Guided setup").waitFor();
+      assert.equal(await currentStep().textContent(),"Install the stack");
+      assert.equal(await page.evaluate(()=>localStorage.getItem("rusty-stack.guide.v2.linux")),before);
+      assert.deepEqual(await appOperations(),[]);
+      if(width!==600)return;
+
+      // No model fetch or service activation on entry. Exercise the actual
+      // destinations, not test-side navigate() or implicit setup.
+      await walkthrough().press("Enter");
+      await first.press("Enter");
+      await head(page,"Inference services").waitFor();
+      await role(page,"Refresh inventory").waitFor();
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      await walkthrough().press("Enter");
+      await link("Browse model marketplace").press("Enter");
+      await head(page,"Model marketplace").waitFor();
+      assert.deepEqual(await calls(page,"model_search"),[]);
+      await link("Open model library").press("Enter");
+      await head(page,"Model library").waitFor();
+      await role(page,"Next page").press("Enter");
+      const row=page.locator("[data-model-owned]").filter({hasText:example.repo});
+      await role(row,"Verify files").press("Enter");
+      await role(row,"Choose for Services").press("Enter");
+      const review=role(page,"Review service launch");
+      await review.waitFor();
+      await page.waitForFunction(handle=>document.querySelector("#inference-launch-model")?.value===handle,example.handle);
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      await review.press("Enter");
+      const dialog=role(page,"Review service launch","dialog");
+      await dialog.waitFor();
+      await role(dialog,"Start local service").press("Enter");
+      await expectCalls(page,"inference_service_start",1);
+      await fire(page,"resolveLaunch");
+      await text(page,"Ready for requests").waitFor();
+      await link("Open Playground").press("Enter");
+      await head(page,"Playground").waitFor();
+      assert.equal(await prompt(page).inputValue(),"","Opening Playground does not fill or send the sample.");
+      await role(page,"Use example prompt").press("Enter");
+      assert.match(await prompt(page).inputValue(),/^Explain how the CPU and GPU share work/);
+      assert.deepEqual(await calls(page,"inference_chat_begin"),[]);
+      await task(page).press("Enter");
+      await expectCalls(page,"inference_chat_stream",1);
+      await fire(page,"chat","start");
+      await fire(page,"chat","delta","The CPU prepares the prompt; the GPU can accelerate model layers.");
+      await fire(page,"chat","done",undefined,"stop");
+      await text(page,"The CPU prepares the prompt; the GPU can accelerate model layers.").waitFor();
+      await snap(page,label+"-mock-reply");
+    });
+  }
+  for(const [system,reason] of [
+    ["windows",/This Windows build does not start managed inference services/],
+    ["wsl2",/This Windows app does not start managed inference in WSL 2/],
+    ["flatpak",/This Flatpak does not start inference services here or on the Linux host/]
+  ]) {
+    await test("first-answer-blocked-"+system,{system,route:"services",width:600,height:480},async ({page})=>{
+      await page.getByText(reason).waitFor();
+      await role(page,"First-answer walkthrough","link").press("Enter");
+      await head(page,"Your first local answer").waitFor();
+      await page.getByText(reason).waitFor();
+      assert.equal(await role(page,"Open Playground","link").count(),0);
+      assert.equal(await role(page,"Go to service launch","link").count(),0);
+      await layout(page,"first answer "+system);
+      await snap(page,"first-answer-blocked-"+system);
+      assert.equal((await calls(page)).filter(([name])=>name.startsWith("inference_")).length,0);
+      await role(page,"Back to the stack guide","link").press("Enter");
+      await head(page,"Guided setup").waitFor();
+      if(system==="windows"){
+        await page.getByRole("combobox",{name:/^Guide step [1-4] of 4$/}).press("End");
+        await page.getByRole("heading",{name:"Verify and discover software",exact:true}).waitFor();
+        await role(page,"First-answer walkthrough","link").press("Enter");
+        await page.getByText(reason).waitFor();
+        assert.equal((await calls(page)).filter(([name])=>name.startsWith("windows_native_")).length,0);
+      }
+    });
+  }
+  for(const [suffix,viewport,wideFont,textSize] of [
+    ["600",[600,480],false,100],["600-wide-system-font",[600,480],true,100],
+    ["300-enlarged",[300,480],true,200],["1440",[1440,900],true,100]
+  ]){
+    const [width,height]=viewport,label="first-run-services-"+suffix;
+    await test(label,{route:"overview",width,height,wideFont,textSize,dpr:width===300?2:1,forced:width===300?"active":"none"},
+      async ({page,system})=>{
+      await choose(page,"services");
+      await role(page,"Refresh inventory").waitFor();
+      await page.getByText("Choose a runtime to see compatible owned models.").waitFor();
+      assert.equal(await page.evaluate(()=>document.activeElement.id),"view","Opening Services returns to its actual main landmark.");
+      const compact=await compactServiceGeometry(page,system);
+      result.geometry[label+"-entry"]=compact;
+      if(wideFont&&compact.actualFonts.title?.length)
+        assert.ok(compact.actualFonts.title.some(font=>font.family==="DejaVu Sans"),"Expected the actual installed wide font, not a silent substitution.");
+      if(width===600){
+        const fit=compact.runtime.top>=0&&compact.runtime.bottom<=compact.viewport;
+        if(!fit)console.error("Compact Services extent: "+JSON.stringify(compact));
+        assert.ok(fit,"At 600×480 the first selectable native runtime fits without clipping.");
+      }
+      const control=role(page,"1. Runtime","combobox");
+      for(let tabs=0;tabs<6&&await page.evaluate(()=>document.activeElement.id)!=="inference-backend";tabs++)
+        await page.keyboard.press("Tab");
+      assert.equal(await control.evaluate(node=>{
+        const box=node.getBoundingClientRect();
+        return node===document.activeElement&&box.top>=0&&box.bottom<=innerHeight&&!node.disabled;
+      }),true,"Genuine keyboard navigation brings the complete interactive runtime selector into view.");
+      assert.equal(await control.inputValue(),"rustyLlama");
+      assert.equal(await control.locator("option:checked").textContent(),"Rusty Llama");
+      await text(page,"Selected verified build: Rusty llama.cpp.").waitFor();
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      await layout(page,label);
+      await snap(page,label);
+    });
+  }
   await test("first-run-windows-600",{system:"windows",route:"services",width:600,height:480},async ({page})=>{
     await page.getByText(/This Windows build does not start managed inference services/).waitFor();
     await page.getByRole("heading",{name:"Your model library",exact:true}).waitFor();

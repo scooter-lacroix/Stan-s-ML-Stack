@@ -467,3 +467,54 @@ pub(crate) fn verified_fd_fixture(root: &std::path::Path, shards: usize) -> Veri
     .unwrap();
     storage.resolve(&handle).unwrap()
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn saved_model_identity_requires_the_exact_owned_variant_and_revision_offline() {
+    let home = tempfile::tempdir().unwrap();
+    let verified = verified_fd_fixture(home.path(), 1);
+    let store = ModelStore::new(&home.path().join("verified-fd-models")).unwrap();
+    let model = verified.receipt();
+    let make = |repo: String, revision: String, variant_id: VariantId| OwnedVariantIdentity {
+        repo,
+        revision,
+        variant_id,
+    };
+    let fresh = store
+        .owned_variant_metadata(make(
+            model.repo.clone(),
+            model.revision.clone(),
+            model.variant.id.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(fresh.handle, model.handle);
+    assert_eq!(fresh.integrity, Integrity::NotChecked);
+    for invalid in [
+        make(
+            "unsloth/not-owned".into(),
+            model.revision.clone(),
+            model.variant.id.clone(),
+        ),
+        make(
+            "../test".into(),
+            model.revision.clone(),
+            model.variant.id.clone(),
+        ),
+        make(model.repo.clone(), "f".repeat(40), model.variant.id.clone()),
+        make(
+            model.repo.clone(),
+            model.revision.clone(),
+            VariantId::from_digest(&"b".repeat(64)),
+        ),
+    ] {
+        assert!(store.owned_variant_metadata(invalid).await.is_err());
+    }
+    assert!(
+        store.inner.hub.get().is_none(),
+        "exact model lookup must not initialize the network"
+    );
+    assert!(serde_json::from_value::<OwnedVariantIdentity>(serde_json::json!({
+        "repo": model.repo, "revision": model.revision, "variantId": model.variant.id, "handle": model.handle,
+    })).is_err(), "a stale launch handle is not an input to saved identity lookup");
+}

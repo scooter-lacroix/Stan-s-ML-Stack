@@ -38,7 +38,8 @@
   border-block-start:2px solid var(--line);
   padding-block-start:.9rem;
 }
-.inference-service-launch>h2,.inference-service-live>h2 {font-size:clamp(1.17rem,2vw,1.42rem);line-height:1.23}
+.inference-service-heading{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:.35rem .8rem}
+.inference-service-heading h2,.inference-service-live>h2 {font-size:clamp(1.17rem,2vw,1.42rem);line-height:1.23}
 .inference-service-launch>p,.inference-service-live>p {margin-block-start:.4rem;overflow-wrap:anywhere}
 .inference-service-live {
   background:var(--rail);
@@ -118,11 +119,17 @@
 @media (max-width:700px) {
   .inference-services-grid {grid-template-columns:minmax(0,1fr)}
 }
+/* A native-width font may wrap the toolbar at 600px. Preserve its wrap and
+   tighten short-window spacing without reducing text or control sizes. */
 @media (max-height:560px) {
-  .inference-services {row-gap:.65rem}
-  .inference-service-target {padding-block:.55rem}
+  .page-head:has(+ .inference-services) {margin-block-end:.65rem}
+  .inference-services {row-gap:.58rem}
+  .inference-service-target {padding-block:.45rem}
+  .inference-service-launch {padding-block-start:.7rem}
+  #inference-launch-form {margin-block-start:.58rem}
 }
 @media (max-width:410px) {
+  .inference-service-field select {padding-inline:.32rem}
   .inference-service-options,.inference-service-receipt>div {grid-template-columns:minmax(0,1fr)}
   .inference-service-receipt>div {gap:.15rem}
 }
@@ -131,4 +138,17 @@
   .inference-service-field :is(select,input) {background:Field;color:FieldText;border-color:FieldText}
   .inference-service-field input::placeholder {color:FieldText}
   .inference-service-field :is(select,input):disabled,.inference-service-live .button[aria-disabled=true] {color:GrayText}
+}
+
+/* Explicit local choices live below the launch form, not in its action row. */
+.inference-presets { border-block-start:1px solid var(--line); padding-block-start:.7rem; margin-block-start:.9rem; }
+.inference-presets p { margin-block:.45rem; overflow-wrap:anywhere; }
+.inference-preset-fields { display:grid; grid-template-columns:minmax(0,1fr); gap:.4rem; min-inline-size:0; }
+.inference-preset-fields :is(input,select) { min-inline-size:0; max-inline-size:100%; }
+.inference-preset-fields .actions, .inference-preset-delete-review .actions { flex-wrap:wrap; }
+.inference-preset-save .inference-preset-fields { grid-template-columns:minmax(0,1fr) auto; align-items:end; }
+.inference-preset-save .inference-preset-fields label { grid-column:1/-1; }
+.inference-preset-delete-review { padding-block:.35rem; }
+@media (max-width:650px) {
+  .inference-preset-save .inference-preset-fields { grid-template-columns:minmax(0,1fr); }
 }

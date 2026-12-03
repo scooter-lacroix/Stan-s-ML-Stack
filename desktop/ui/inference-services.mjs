@@ -1,7 +1,9 @@
-import {chapter} from "./workbench.mjs";
+import {chapter,firstAnswerLink} from "./workbench.mjs";
 import {esc} from "./text.mjs";
 import {promptFormatFields,requestedPromptFormat,reviewPromptFormat,confirmedPromptFormat,
   decodePromptFormat,promptFormatLabel} from "./inference-prompt-format.mjs";
+import {createPresetStorage,makePreset,presetCapacity,presetNameValid,presetsSection,presetSaveFields,
+  restoredPreset} from "./inference-presets.mjs";
 
 const backendLabels=Object.freeze({rustyLlama:"Rusty llama.cpp",vllm:"vLLM"});
 const backendStates=Object.freeze({detected:"Files found, not checked",available:"Verified on this target",missing:"Not found",unverified:"Not verified",unsupported:"Unavailable on this target"});
@@ -150,7 +152,8 @@ function decodeModels(candidate) {
     const quantization=text(model.variant.quantization,70)?model.variant.quantization:"";
     const format=quantization?"GGUF "+quantization:"GGUF";
     const variant=text(model.variant.label,180)&&model.variant.label.trim()?model.variant.label:format;
-    models.push({id:model.handle,label:model.repo,revision:model.revision,format,variant,verified:model.integrity==="verified"});
+    const variantId=typeof model.variant.id==="string"&&/^variant-[0-9a-f]{64}$/.test(model.variant.id)?model.variant.id:null;
+    models.push({id:model.handle,label:model.repo,revision:model.revision,format,variant,variantId,verified:model.integrity==="verified"});
   }
   return models;
 }
@@ -159,12 +162,12 @@ function sameModels(before,after) {
   return before===after||before.length===after.length&&before.every((item,index)=>{
     const next=after[index];
     return item.id===next.id&&item.label===next.label&&item.revision===next.revision&&item.format===next.format&&
-      item.variant===next.variant&&item.verified===next.verified;
+      item.variant===next.variant&&item.variantId===next.variantId&&item.verified===next.verified;
   });
 }
 
 const base=()=>chapter("06","Local inference","Inference services",
-  "Choose a model you already have, start its local runtime, and check that it is ready before sending prompts.")+
+  "Run a model you already have. Wait for Ready before sending prompts.")+
   `<div class="inference-services">
   <section class="inference-service-target" aria-labelledby="inference-service-target-title">
     <div><p class="eyebrow">Execution target</p><h2 id="inference-service-target-title"></h2></div>
@@ -172,8 +175,8 @@ const base=()=>chapter("06","Local inference","Inference services",
   </section>
   <div class="inference-services-grid">
     <section class="inference-service-launch" aria-labelledby="inference-launch-title">
-      <h2 id="inference-launch-title">Start a local service</h2>
-      <p class="quiet" id="inference-launch-intro">A service loads a model into memory so this desktop can send it requests. Nothing starts until you review and confirm.</p>
+      <header class="inference-service-heading"><h2 id="inference-launch-title">Start a local service</h2>${firstAnswerLink}</header>
+      <p class="quiet" id="inference-launch-intro">A service keeps the model in memory. Review and confirm before it starts.</p>
       <p class="inference-service-message" role="status" id="inference-inventory-status"></p>
       <p class="inference-service-message" role="status" id="inference-model-handoff"></p>
       <form id="inference-launch-form">
@@ -199,6 +202,7 @@ const base=()=>chapter("06","Local inference","Inference services",
         <p role="alert" id="inference-launch-error"></p>
         <div class="actions"><button type="submit" class="button primary" id="inference-launch-review">Review service launch</button></div>
       </form>
+      ${presetsSection}
       <nav class="inference-service-help" aria-label="Prepare local inference">
         <a href="#models">Open model library</a><a href="#components" id="inference-runtime-components">Find runtime components</a>
       </nav>
@@ -255,6 +259,7 @@ const base=()=>chapter("06","Local inference","Inference services",
       <input id="inference-memory-ack" type="checkbox">
       I understand this launch may run short of memory.
     </label>
+    ${presetSaveFields}
     <div class="actions"><button type="button" class="button ghost" id="inference-review-cancel">Cancel</button>
     <button type="button" class="button primary" id="inference-review-start">Start local service</button></div>
   </dialog>
@@ -262,7 +267,7 @@ const base=()=>chapter("06","Local inference","Inference services",
 
 // No request is issued by constructing the factory. One read on route entry,
 // plus user refreshes and backend channel events; no polling or URL fetch.
-export function createInferenceServices({invoke,announce=()=>{},createChannel,onBusyChange=()=>{}}) {
+export function createInferenceServices({invoke,announce=()=>{},createChannel,onBusyChange=()=>{},presetStorage=createPresetStorage()}) {
   let context={scope:null,targetLabel:"",enabled:false,unavailableReason:"",models:EMPTY_MODELS,blocked:false};
   let scopeVersion=0;
   let root=null, nodes=null, listeners=null, inventory=null, inventoryPending=null, inventoryError="";
@@ -278,6 +283,8 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   const subscribers=new Set();
   const safeDraft=new Map();
   let promptModel="";
+  let presetData={records:[],error:""},presetChoice="",presetList=null,presetLoad=null,presetDelete=null,presetMessage="";
+  const presetsAvailable=()=>context.scope==="linux"&&context.enabled&&nativeSupported===true;
   const notice=()=>{
     const publicSnapshot=currentService();
     for (const listener of subscribers) listener(publicSnapshot);
@@ -426,6 +433,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   function cancelRuntime(check) {
     if(!check)return;
     check.cancelling=true;
+    check.discard=true;
     if(check===runtimeCheck) {
       runtimeNote="Cancel requested. Waiting for the file check to finish.";
       paintSelection();
@@ -447,7 +455,11 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   async function verifyRuntime() {
     if(!nodes||nodes.runtimeAction.getAttribute("aria-disabled")==="true")return;
     if(runtimeCheck) {cancelRuntime(runtimeCheck);return;}
-    const check={id:null,cancelling:false,cancelSent:false};
+    await readVerifiedRuntime("inventory-card");
+  }
+  async function readVerifiedRuntime(kind) {
+    if(runtimeCheck)return {error:"A runtime file check is already in progress."};
+    const check={kind,id:null,cancelling:false,cancelSent:false,discard:false};
     runtimeCheck=check;
     runtimeNote="Checking the exact installed files…";
     paintSelection();
@@ -456,21 +468,26 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       events.onmessage=value=>{
         if(check.id||!serviceKey(value?.id))return;
         check.id=value.id;
-        if(check.cancelling)cancelRuntime(check);
+        if(check.discard)cancelRuntime(check);
       };
       const raw=await invoke("inference_runtime_verify",{events});
-      if(runtimeCheck!==check)return;
+      if(runtimeCheck!==check)return {};
       const [verified]=decodeServiceInventory({backends:[raw]})??[];
       if(!check.id||verified?.backend!=="rustyLlama"||verified.state!=="available"||
           verified.provenance?.verification!=="pinnedArtifact"||!verified.provenance.artifactSha256) {
         runtimeNote="The runtime did not return a verified file receipt.";
-      } else if(check.cancelling) {
-        runtimeNote="The files matched before cancellation took effect. No service was started.";
-      } else {
-        runtimeNote=verified.detail;
+        return {error:runtimeNote};
       }
+      if(check.discard){
+        runtimeNote="The files matched before cancellation took effect. No service was started.";
+        return {error:"The runtime file check was canceled. No preset was changed."};
+      }
+      runtimeNote=verified.detail;
+      return {verified};
     } catch(error) {
-      if(runtimeCheck===check)runtimeNote=displayError(error,"Runtime file verification could not finish.");
+      if(runtimeCheck!==check)return {};
+      runtimeNote=displayError(error,"Runtime file verification could not finish.");
+      return {error:runtimeNote};
     } finally {
       if(runtimeCheck===check){runtimeCheck=null;paintSelection();}
     }
@@ -592,9 +609,171 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       control.value=safeDraft.get(chosen.backend+":"+control.dataset.inferenceOption)??"";
     }
   }
+  function paintPresets() {
+    if(!nodes)return;
+    nodes.presets.hidden=!presetsAvailable();
+    if(nodes.presets.hidden)return;
+    if(presetData.records!==presetList){
+      presetList=presetData.records;
+      selectOptions(nodes.presetChoice,presetList,item=>item.name,item=>item.name,"Choose a preset",presetChoice,false);
+      presetChoice=nodes.presetChoice.value;
+    }
+    setText(nodes.presetCapacity,presetData.error||presetList.length+" of "+presetCapacity+" presets saved on this device.");
+    const unseen=!!presetData.error||!presetList.length;
+    nodes.presetChoice.disabled=unseen||!!presetLoad||!!presetDelete;
+    nodes.presetLoad.disabled=presetLoad?presetLoad.cancelled:unseen||!presetChoice||!!presetDelete||!!review||!!runtimeCheck||
+      !!inventoryPending||!!modelsPending||!!lookupPending||blocksHostActions()||context.blocked;
+    setText(nodes.presetLoad,presetLoad?(presetLoad.cancelled?"Cancel requested…":"Cancel preset load"):"Load preset");
+    nodes.presetDelete.disabled=unseen||!presetChoice||!!presetLoad||!!presetDelete;
+    nodes.presetDeleteReview.hidden=!presetDelete;
+    if(presetDelete)setText(nodes.presetDeleteCopy,"Delete “"+presetDelete.name+"” from this device? The model and runtime stay installed.");
+    setText(nodes.presetMessage,presetLoad&&!presetLoad.cancelled?"Checking the exact saved runtime, model and settings…":presetMessage);
+  }
+
+  function paintPresetSave() {
+    if(!nodes)return;
+    nodes.presetSave.hidden=!presetsAvailable()||!review?.evidence||review.presetBackend?.backend!=="rustyLlama"||
+      !review.selected.variantId;
+    if(nodes.presetSave.hidden)return;
+    const saving=review.presetSaving;
+    nodes.presetName.disabled=!!saving;
+    nodes.presetSaveButton.disabled=saving?runtimeCheck?.cancelling===true:
+      !!runtimeCheck||!!presetData.error||presetData.records.length>=presetCapacity;
+    setText(nodes.presetSaveButton,saving?(runtimeCheck?.cancelling?"Cancel requested…":"Cancel preset file check"):"Save preset");
+    if(!nodes.presetSave.hidden)setText(nodes.presetSaveStatus,review.presetMessage||
+      presetData.error||presetData.records.length+" of "+presetCapacity+" presets saved. "+
+      (presetData.records.length>=presetCapacity?"Remove a preset before saving another.":"Use 1–40 letters, numbers, spaces, periods, underscores or hyphens."));
+  }
+
+  async function savePreset() {
+    if(nodes?.presetSave.hidden||nodes?.presetSaveButton.disabled||!review?.evidence)return;
+    const pending=review;
+    if(pending.presetSaving){
+      if(runtimeCheck?.kind==="preset-save")cancelRuntime(runtimeCheck);
+      return;
+    }
+    const name=nodes.presetName.value.trim();
+    if(!presetNameValid(name)){
+      pending.presetMessage="Enter a name that starts with a letter or number.";
+      paintPresetSave();
+      nodes.presetName.focus();
+      return;
+    }
+    pending.presetSaving=true;
+    pending.presetMessage="Checking the exact runtime files before saving…";
+    reviewReadiness();
+    try {
+      const {verified,error}=await readVerifiedRuntime("preset-save");
+      if(review!==pending||!nodes)return;
+      if(!verified){pending.presetMessage=error||"The runtime was not verified. No preset was saved.";return;}
+      if(context.blocked||blocksHostActions()){
+        pending.presetMessage="Another operation became active. No preset was saved.";
+        return;
+      }
+      // Preserve only the ordinary review's explicitly requested settings.
+      const entry=makePreset(name,verified,pending.selected,pending.request.settings);
+      const checked=entry&&restoredPreset(entry,context.scope,[verified],pending.selected);
+      if(!checked||checked.error){
+        pending.presetMessage=checked?.error||"These choices do not identify a valid local launch preset.";
+        return;
+      }
+      const writeError=presetStorage.save(entry);
+      presetData=presetStorage.read();
+      if(!writeError){
+        presetChoice=name;
+        presetMessage="Saved “"+name+"” on this device. Nothing was started.";
+        nodes.presetName.value="";
+      }
+      pending.presetMessage=writeError||presetMessage;
+    } finally {
+      if(review===pending&&nodes){
+        pending.presetSaving=false;
+        reviewReadiness();
+        paintPresetSave();
+        paintPresets();
+      }
+    }
+  }
+
+  function confirmPresetDeletion() {
+    if(!presetDelete||!presetsAvailable())return;
+    const deleting=presetDelete;
+    presetDelete=null;
+    const error=presetStorage.remove(deleting);
+    presetData=presetStorage.read();
+    if(!error)presetChoice="";
+    presetMessage=error||"Deleted “"+deleting.name+"”. The model and runtime were not changed.";
+    paintPresets();
+    (nodes.presetChoice.disabled?nodes.presets.querySelector("summary"):nodes.presetChoice).focus();
+  }
+
+  async function loadPreset() {
+    if(nodes?.presetLoad.disabled||!presetsAvailable())return;
+    if(presetLoad){
+      presetLoad.cancelled=true;
+      presetMessage="Preset load canceled. No settings were changed.";
+      if(runtimeCheck?.kind==="preset-load")cancelRuntime(runtimeCheck);
+      paintPresets();
+      return;
+    }
+    presetData=presetStorage.read();
+    const preset=presetData.records.find(item=>item.name===presetChoice);
+    if(!preset){
+      presetMessage=presetData.error||"That preset is no longer saved.";
+      paintPresets();
+      return;
+    }
+    const attempt={scope:scopeVersion,nodes};
+    presetLoad=attempt;
+    paintSelection();
+    const valid=()=>presetLoad===attempt&&!attempt.cancelled&&nodes===attempt.nodes&&scopeVersion===attempt.scope&&presetsAvailable();
+    try {
+      const {verified,error}=await readVerifiedRuntime("preset-load");
+      if(!valid())return;
+      if(!verified){
+        presetMessage=error||"The runtime was not verified. The preset was not loaded.";
+        return;
+      }
+      const receipt=await invoke("inference_preset_model_lookup",{request:preset.model}).catch(()=>null);
+      if(!valid())return;
+      if(context.blocked||blocksHostActions()){
+        presetMessage="Another operation became active. The preset was not loaded.";
+        return;
+      }
+      const restored=restoredPreset(preset,context.scope,[verified],decodeModels([receipt])?.[0]);
+      if(restored.error){presetMessage=restored.error;return;}
+      if(!inventory?.some(row=>row.backend===verified.backend&&canReviewRuntime(row))){
+        presetMessage="The managed runtime is no longer listed on this target. The preset was not loaded.";
+        return;
+      }
+      // Fresh numeric capabilities may differ from the passive inventory.
+      // Never promote a discovered row or cache a verification receipt.
+      inventory=inventory.map(row=>row.backend===verified.backend?{...row,options:verified.options}:row);
+      desiredBackend=restored.backend.backend;
+      desiredModel=restored.model.id;
+      pin=restored.model;
+      modelIntent=null;
+      handoffNote="";
+      requiresModelChoice=false;
+      for(const key of Object.keys(settingsHelp))safeDraft.delete(restored.backend.backend+":"+key);
+      for(const [key,value] of Object.entries(restored.settings))safeDraft.set(restored.backend.backend+":"+key,String(value));
+      selectionKey="";settingsKey="";paintedModels=null;
+      nodes.promptFormat.value="";
+      presetMessage="Loaded “"+preset.name+"” into the form. Choose a prompt format and review before starting.";
+    } catch(error) {
+      if(valid())presetMessage=displayError(error,"Could not check this preset. No settings were loaded.");
+    } finally {
+      if(presetLoad===attempt){
+        presetLoad=null;
+        paintSelection();
+        if(nodes===attempt.nodes&&document.activeElement===document.body&&!nodes.presetLoad.disabled)nodes.presetLoad.focus();
+      }
+    }
+  }
+
   function paintSelection() {
     if (!nodes) return;
-    const enabled=context.enabled&&nativeSupported!==false, locked=blocksHostActions()||!enabled||context.blocked||!!runtimeCheck;
+    const enabled=context.enabled&&nativeSupported!==false, locked=blocksHostActions()||!enabled||context.blocked||!!runtimeCheck||!!presetLoad;
     nodes.target.textContent=context.targetLabel||"No execution target selected";
     nodes.targetState.textContent=enabled?"Services use only this selected target.":
       context.unavailableReason||(nativeSupported===false?"This native package does not have a qualified managed inference runner.":"Local service control is not available on this target.");
@@ -608,7 +787,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         inventory.some(canReviewRuntime)?"Choose a runtime to see compatible owned models.":"No verified runtimes were found on this target.");
     nodes.form.hidden=!enabled;
     nodes.backendPanel.hidden=!context.enabled;
-    nodes.refresh.disabled=!enabled||!!inventoryPending||!!modelsPending||!!runtimeCheck;
+    nodes.refresh.disabled=!enabled||!!inventoryPending||!!modelsPending||!!runtimeCheck||!!presetLoad;
     const backends=inventory?.filter(canReviewRuntime)??[];
     nodes.runtimeCheck.hidden=!enabled||!backends.some(item=>item.backend==="rustyLlama");
     nodes.runtimeAction.setAttribute("aria-disabled",String(runtimeCheck?runtimeCheck.cancelling:locked||!!inventoryPending));
@@ -617,10 +796,13 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const nextSelection=JSON.stringify(backends.map(item=>item.backend));
     if (nextSelection!==selectionKey) {
       selectionKey=nextSelection;
-      selectOptions(nodes.backend,backends,item=>item.backend,item=>backendLabels[item.backend],"Choose a runtime",desiredBackend);
+      selectOptions(nodes.backend,backends,item=>item.backend,
+        item=>item.backend==="rustyLlama"?"Rusty Llama":backendLabels[item.backend],"Select",desiredBackend);
     }
     desiredBackend=nodes.backend.value;
     const chosen=backend(), compatible=compatibleModels(selectedModels(),chosen);
+    setText(nodes.backendHelp,chosen?.state==="detected"?"Managed files found. Desktop checks them before launch.":
+      chosen?"Selected verified build: "+backendLabels[chosen.backend]+".":"Choose a managed runtime on the selected target.");
     if (compatible!==paintedModels) {
       paintedModels=compatible;
       selectOptions(nodes.model,compatible,item=>item.id,modelUI,"Choose a model",desiredModel,!modelIntent&&!requiresModelChoice);
@@ -644,6 +826,8 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     optionsPaint(chosen);
     for (const control of nodes.options.querySelectorAll("[data-inference-option]")) control.disabled=locked;
     nodes.review.disabled=locked||!!inventoryPending||!watchRegistered||!statusKnown||!!statusError||!!modelsPending||!chosen||!nodes.model.value||!!modelsError||!!modelIntent;
+    paintPresets();
+    paintPresetSave();
     if (inventory!==rowsKey) {
       rowsKey=inventory;
       nodes.backendList.innerHTML=(inventory??[]).map(row=>'<li><div><strong>'+esc(backendLabels[row.backend])+
@@ -709,8 +893,11 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     paintReviewFacts([["File format",selected.format],["Pinned revision",selected.revision],
       ["Local receipt",selected.id],["Integrity","All local bytes are checked again before launch"]],nodes.reviewProvenance);
     nodes.error.textContent="";
-    const pending={context:scopeVersion,inventory,request:{backend:chosen.backend,modelId:selected.id,settings,promptFormat},selected};
+    const pending={context:scopeVersion,inventory,request:{backend:chosen.backend,modelId:selected.id,settings,promptFormat},selected,presetBackend:chosen};
     review=pending;
+    nodes.presetSave.open=false;
+    nodes.presetName.value="";
+    paintPresetSave();
     nodes.formatAck.checked=false;
     nodes.formatAcknowledgement.hidden=promptFormat.kind!=="explicitBuiltIn";
     nodes.memoryAck.checked=false;
@@ -726,6 +913,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       const evidence=decodeLaunchReview(payload,chosen.options);
       if(!evidence)throw new Error("The runtime returned an unexpected launch review. Nothing was started.");
       pending.evidence=evidence;
+      paintPresetSave();
       for(const option of chosen.options) {
         const value=evidence.settings[option.key];
         if(value===undefined)continue;
@@ -752,14 +940,17 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     scope.innerHTML=facts.map(([name,value])=>'<div><dt>'+esc(name)+'</dt><dd>'+esc(value)+'</dd></div>').join("");
   }
   function reviewReadiness() {
-    nodes.reviewStart.disabled=!review?.evidence||
+    nodes.reviewStart.disabled=!review?.evidence||!!review.presetSaving||
       (!nodes.formatAcknowledgement.hidden&&!nodes.formatAck.checked)||
       (review.evidence.requiresAcknowledgement&&!nodes.memoryAck.checked);
   }
   function closeReview(restore=true) {
     if (!review) return;
+    const saving=review.presetSaving&&runtimeCheck?.kind==="preset-save";
     review=null;
+    if(saving)cancelRuntime(runtimeCheck);
     if (nodes?.dialog.open) nodes.dialog.close();
+    paintPresets();
     if (restore&&nodes) {
       const target=[nodes.review,nodes.model,nodes.refresh].find(node=>!node.disabled&&!node.closest("[hidden]"));
       (target??nodes.serviceTitle).focus();
@@ -821,6 +1012,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const oldModels=context.models, oldError=modelsError, wasLoaded=modelsLoaded;
     if (changed) {
       ++scopeVersion;
+      presetLoad=null;presetDelete=null;presetMessage="";
       closeReview(false);
       abandonRuntime();
       inventory=null;inventoryPending=null;statusRead=null;snapshot=null;launch=null;stopping=false;
@@ -870,8 +1062,13 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const get=id=>root.querySelector("#inference-"+id);
     nodes={
       target:get("service-target-title"),targetState:get("service-target-state"),inventoryStatus:get("inventory-status"),
-      launchTitle:get("launch-title"),launchIntro:get("launch-intro"),runtimeComponents:get("runtime-components"),form:get("launch-form"),backend:get("backend"),model:get("launch-model"),modelHelp:get("model-help"),handoffNote:get("model-handoff"),pages:get("model-pages"),prevPage:get("prev-models"),
+      launchTitle:get("launch-title"),launchIntro:get("launch-intro"),runtimeComponents:get("runtime-components"),form:get("launch-form"),backend:get("backend"),backendHelp:get("backend-help"),model:get("launch-model"),modelHelp:get("model-help"),handoffNote:get("model-handoff"),pages:get("model-pages"),prevPage:get("prev-models"),
       nextPage:get("next-models"),pageSummary:get("model-page-summary"),
+      presets:get("presets"),presetChoice:get("preset-choice"),presetCapacity:get("preset-capacity"),
+      presetLoad:get("preset-load"),presetDelete:get("preset-delete"),presetDeleteReview:get("preset-delete-review"),
+      presetDeleteCopy:get("preset-delete-copy"),presetDeleteCancel:get("preset-delete-cancel"),
+      presetDeleteConfirm:get("preset-delete-confirm"),presetMessage:get("preset-message"),
+      presetSave:get("preset-save"),presetName:get("preset-name"),presetSaveButton:get("preset-save-button"),presetSaveStatus:get("preset-save-status"),
       settings:get("service-settings"),options:get("service-options"),error:get("launch-error"),review:get("launch-review"),
       serviceTitle:get("service-state-title"),serviceStatus:get("service-status"),identity:get("service-identity"),
       serviceRuntime:get("service-runtime"),serviceFormat:get("service-format"),serviceModel:get("service-model"),serviceError:get("service-error"),
@@ -884,8 +1081,29 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       memoryAck:get("memory-ack"),memoryAcknowledgement:get("memory-acknowledgement"),memoryAdvisory:get("memory-advisory")
     };
     selectionKey="";settingsKey="";rowsKey="";paintedModels=null;logReceipt=null;
+    presetData=presetStorage.read();
+    presetList=null;
     listeners=new AbortController();
     const on=(element,event,handler)=>element.addEventListener(event,handler,{signal:listeners.signal});
+    on(nodes.presetChoice,"change",event=>{
+      if(!event.isTrusted)return;
+      presetChoice=nodes.presetChoice.value;presetMessage="";paintPresets();
+    });
+    on(nodes.presetLoad,"click",event=>{if(event.isTrusted)void loadPreset();});
+    on(nodes.presetDelete,"click",event=>{
+      if(!event.isTrusted||nodes.presetDelete.disabled)return;
+      presetDelete=presetList.find(item=>item.name===presetChoice)??null;
+      paintPresets();if(presetDelete)nodes.presetDeleteCancel.focus();
+    });
+    on(nodes.presetDeleteCancel,"click",event=>{
+      if(!event.isTrusted||!presetDelete)return;
+      presetDelete=null;paintPresets();nodes.presetDelete.focus();
+    });
+    on(nodes.presetDeleteConfirm,"click",event=>{if(event.isTrusted)confirmPresetDeletion();});
+    on(nodes.presetSaveButton,"click",event=>{if(event.isTrusted)void savePreset();});
+    on(nodes.presetName,"keydown",event=>{
+      if(event.isTrusted&&event.key==="Enter"){event.preventDefault();void savePreset();}
+    });
     on(nodes.form,"submit",event=>{event.preventDefault();if (event.isTrusted) void reviewLaunch();});
     on(nodes.backend,"change",event=>{if (event.isTrusted) paint();});
     on(nodes.model,"change",event=>{
@@ -924,6 +1142,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   function unmount() {
     closeReview(false);
     abandonRuntime();
+    presetLoad=null;presetDelete=null;
     listeners?.abort();
     listeners=null;
     root=null;nodes=null;

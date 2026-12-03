@@ -1,6 +1,6 @@
 import {createModelRoutes} from "./model-routes.mjs";
 import {scopeTarget,sameHost} from "./host-plan.mjs";
-import {observedCheck,noInventory,inventoryEvidence} from "./workbench.mjs";
+import {chapter,observedCheck,noInventory,inventoryEvidence} from "./workbench.mjs";
 import {createOperations} from "./operations-view.mjs";
 import {createPreferences,scopeFor} from "./preferences.mjs";
 import {createTerminalReview} from "./terminal-review.mjs";
@@ -15,7 +15,7 @@ const fixedChrome = window.matchMedia("(min-width: 791px)");
 const modal = document.getElementById("confirmation");
 const announcement = document.getElementById("announcement");
 const routeTitles = Object.freeze({
-  overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup",preferences:"Preferences",models:"Model library",
+  overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup","first-answer":"Your first local answer",preferences:"Preferences",models:"Model library",
   marketplace:"Model marketplace",services:"Inference services",playground:"Playground",tuning:"Benchmark & Tune"
 });
 const oldGuideKey = "rusty-stack.guide.v1";
@@ -165,7 +165,7 @@ function refocus(saved) {
 }
 
 let renderedRoute = null;
-let guideStep, guideScope;
+let guideStep, guideScope, firstAnswerScope, firstAnswerGuide, firstAnswerLoad;
 let catalogMount = null;
 function disposeCatalog() {
   catalogMount?.library.dispose();
@@ -220,8 +220,8 @@ function writeText(node,text) {
 
 function syncRail() {
   if (rail.active !== state.view) {
-    rail.links.get(rail.active)?.removeAttribute("aria-current");
-    rail.links.get(state.view)?.setAttribute("aria-current","page");
+    rail.links.get(rail.active==="first-answer"?"guide":rail.active)?.removeAttribute("aria-current");
+    rail.links.get(state.view==="first-answer"?"guide":state.view)?.setAttribute("aria-current",state.view==="first-answer"?"location":"page");
     const inferenceCurrent=modelRoutes.includes(state.view);
     inferenceNav.toggleAttribute("data-current",inferenceCurrent);
     const disclosure=inferenceNav.querySelector("summary");
@@ -351,6 +351,39 @@ function syncGuide() {
   writeText(note,text);
 }
 
+function syncFirstAnswer() {
+  if(!firstAnswerGuide) {
+    if(renderedRoute!=="first-answer") {
+      view.innerHTML=chapter("04","Field guide / optional",routeTitles["first-answer"],"")
+        +'<p id="first-answer-loading" role="status"></p>';
+      writeText(view.querySelector("#first-answer-loading"),firstAnswerLoad==="failed"
+        ?"The first-answer guide could not open. Reopen Rusty Stack to try again."
+        :"Opening the optional walkthrough…");
+    }
+    firstAnswerLoad??=import("./first-answer.mjs").then(module=>{
+      firstAnswerGuide=module.firstAnswerGuide;
+      if(state.view==="first-answer") {
+        // The loading placeholder has no target scope. Always paint the
+        // first loaded lessons, using the CURRENT target at resolution.
+        firstAnswerScope=null;
+        render();
+      }
+    },()=>{
+      firstAnswerLoad="failed";
+      const loading=view.querySelector("#first-answer-loading");
+      if(state.view==="first-answer"&&loading) writeText(loading,
+        "The first-answer guide could not open. Reopen Rusty Stack to try again.");
+    });
+    return;
+  }
+  const context=inferenceContext();
+  const scope=context.scope??context.unavailableReason;
+  if(renderedRoute!=="first-answer"||firstAnswerScope!==scope) {
+    view.innerHTML=firstAnswerGuide(context);
+    firstAnswerScope=scope;
+  }
+}
+
 function render() {
   const active = document.activeElement;
   const saved = focusIdentity(active);
@@ -363,6 +396,10 @@ function render() {
     disposeCatalog();
     windowsView?.leaveRoute();
     modelRoutes.show(state.view,state.platform,state.sandbox,inferenceContext());
+  } else if (state.view==="first-answer") {
+    disposeCatalog();
+    windowsView?.leaveRoute();
+    syncFirstAnswer();
   } else if (state.view==="preferences") {
     disposeCatalog();
     windowsView?.leaveRoute();

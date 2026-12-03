@@ -1,4 +1,4 @@
-import {chapter,controlRoom,guideControls} from "./workbench.mjs";
+import {chapter,controlRoom,guideControls,firstAnswerLink} from "./workbench.mjs";
 // Loaded only by the Windows workbench. Recipe IDs are backend verbs, not
 // commands, paths or URLs; the Windows engine revalidates every operation.
 import {banner,esc,frameDiagnosticsPanel} from "./presentation.mjs";
@@ -430,7 +430,9 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       +'<div id="native-operation"></div><div class="actions">'
       +(guide.step?action("Back","step","ghost",String(guide.step-1)):"")
       +(guide.step<steps.length-1?action("Continue","step","primary",String(guide.step+1)):action("Finish guide","finish","primary"))
-      +action("Skip for now","skip")+'</div></section></div>';
+      +action("Skip for now","skip")+'</div>'
+      +(guide.step===steps.length-1?'<p class="first-answer-next">Optional next lesson · '+firstAnswerLink+'</p>':'')
+      +'</section></div>';
   }
   function mount(route) {
     if (route==="components") {

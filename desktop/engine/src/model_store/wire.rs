@@ -258,6 +258,16 @@ pub struct OwnedModel {
     pub storage_scope: StorageScope,
 }
 
+/// Immutable model identity for restoring a local draft. It doesn't carry a
+/// prior handle or authorize any fetch, verification claim, or launch.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OwnedVariantIdentity {
+    pub repo: String,
+    pub revision: String,
+    pub variant_id: VariantId,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OwnedModelsRequest {
