@@ -371,7 +371,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       : result.output || result.diagnostics ? "Open the available CLI output below for details." : "The CLI returned no text.";
     section.innerHTML=`<div class="host-op-result-head">
       <div><p class="host-op-index" aria-hidden="true">Latest result</p><h2 id="host-op-result-title" tabindex="-1">${esc(labelFor(result.request))}</h2></div>
-      <span class="host-op-pill">${titleForResult(result)}</span></div>
+      <p class="host-op-pill">${titleForResult(result)}</p></div>
       <p><code>${esc(commandFor(result.request))}</code></p>
       <p class="host-op-note">${esc(outputMessage)}${Number.isInteger(result.exitCode) ? " Exit code: "+result.exitCode+"." : ""}</p>
       ${result.diagnosticsTruncated ? '<p class="host-op-note">CLI diagnostics exceeded the capture limit and are partial.</p>' : ""}

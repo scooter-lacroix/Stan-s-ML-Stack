@@ -58,6 +58,10 @@ const url="http://127.0.0.1:"+server.address().port;
 const browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN||undefined,args:["--disable-dev-shm-usage"]});
 const button=(page,name)=>page.getByRole("button",{name,exact:true});
 const text=(page,value)=>page.getByText(value,{exact:true});
+// The settled result must expose its exact status as a paragraph in the
+// named result region, not only as visually present generic inline text.
+const outcome=(page,title,value)=>page.getByRole("region",{name:title,exact:true})
+  .getByRole("paragraph").filter({hasText:value}).and(page.getByText(value,{exact:true}));
 const waitCall=(page,command,count)=>page.waitForFunction(([command,count])=>window.calls.filter(([name])=>name===command).length===count,[command,count]);
 const complete=(page,value,error=false)=>page.evaluate(([value,error])=>window.complete(value,error),[value,error]);
 const blocked=page=>page.evaluate(()=>window.shellBusy());
@@ -95,7 +99,7 @@ try {
   await text(page,"rusty-stack verify --enhanced --json").first().waitFor();
   await complete(page,report("enhanced","PyTorch <sample>"));
   await text(page,"PyTorch <sample>").waitFor();
-  await text(page,"Components not detected").waitFor();
+  await outcome(page,"Enhanced runtime checks","Components not detected").waitFor();
   assert.equal(await blocked(page),false);
   assert.equal(await page.locator("pre").count(),0);
   await text(page,"CLI diagnostics").click();
@@ -109,13 +113,13 @@ try {
   await button(page,"Run this check again").click();
   await waitCall(page,"run_host_check",2);
   await complete(page,report("build","Mismatched mode"));
-  await text(page,"Check failed").waitFor();
+  await outcome(page,"Enhanced runtime checks","Check failed").waitFor();
   assert.equal(await text(page,"Mismatched mode").count(),0,"Do not parse a report for a different session request.");
   await page.getByLabel("Benchmark",{exact:true}).selectOption("tensor-core");
   await button(page,"Run benchmark").click();
   await waitCall(page,"run_host_check",3);
   await complete(page,{ok:false,exitCode:1,output:JSON.stringify({name:"tensor-core",success:false,execution_time_ms:12,errors:["Fixture host missing prerequisite."]})});
-  await text(page,"Benchmark did not complete").waitFor();
+  await outcome(page,"Tensor operation throughput","Benchmark did not complete").waitFor();
   await text(page,"Fixture host missing prerequisite.").waitFor();
 
   await page.getByLabel("Scan scope").selectOption("selected");
