@@ -138,18 +138,24 @@ impl Storage {
         for entry in fs::read_dir(owned).map_err(|_| storage_err())? {
             let entry = entry.map_err(|_| storage_err())?;
             let name = entry.file_name();
-            let Some(handle) = name.to_str().and_then(|s| ModelHandle::parse(s).ok()) else {
+            let Some(name) = name.to_str() else {
                 continue;
             };
-            if cursor.is_some_and(|prior| &handle <= prior) {
+            // ModelHandle's ordering is its exact string. Before owning it,
+            // reject names that cannot fit the exclusive cursor/page window.
+            if cursor.is_some_and(|prior| name <= prior.as_str())
+                || (candidates.len() == OWNED_PAGE_SIZE + 1
+                    && candidates.peek().is_some_and(|last| name >= last.as_str()))
+            {
                 continue;
             }
+            let Ok(handle) = ModelHandle::parse(name) else {
+                continue;
+            };
             if candidates.len() < OWNED_PAGE_SIZE + 1 {
                 candidates.push(handle);
             } else if let Some(mut greatest) = candidates.peek_mut() {
-                if handle < *greatest {
-                    *greatest = handle;
-                }
+                *greatest = handle;
             }
         }
         let mut handles = candidates.into_sorted_vec();
@@ -836,6 +842,18 @@ mod pagination_tests {
             .collect::<Vec<_>>();
         for handle in handles.iter().rev() {
             owned_dir(&storage.owned(handle)).unwrap();
+        }
+        // Malformed UTF-8, a likely heap contender with a non-hex suffix,
+        // and a rejected name near the opposite lexical bound never enter a page.
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let namespace = storage.root.join("owned");
+        let malformed = [
+            OsString::from_vec(b"gguf-\xff".to_vec()),
+            OsString::from(format!("gguf-{}g", "0".repeat(63))),
+            OsString::from(format!("gguf-{}G", "f".repeat(63))),
+        ];
+        for name in malformed {
+            owned_dir(&namespace.join(name)).unwrap();
         }
         let mut actual = Vec::new();
         let mut after = None;
