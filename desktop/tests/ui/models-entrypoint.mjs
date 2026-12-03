@@ -241,7 +241,14 @@ async function keyboardChooser(page,target) {
   assert.equal(await summary.evaluate(node=>node.parentElement.open),true);
   const menu=page.getByRole("group",{name:"Inference destinations",exact:true});
   await menu.waitFor();
-  assert.equal(await menu.getByRole("link").count(),2,"Only actual model routes are exposed in this slice.");
+  const destinations=await menu.getByRole("link").evaluateAll(links=>links.map(link=>[
+    link.dataset.route,link.getAttribute("href"),link.querySelector("strong")?.textContent,
+  ]));
+  assert.deepEqual(destinations,[
+    ["models","#models","Model library"],["marketplace","#marketplace","Model marketplace"],
+    ["services","#services","Inference services"],["playground","#playground","Playground"],
+    ["tuning","#tuning","Benchmark & Tune"],
+  ],"The chooser exposes exactly the five real destinations in keyboard order.");
   await page.keyboard.press("Tab");
   assert.equal(await page.evaluate(()=>document.activeElement.dataset.route),"models");
   if(target==="marketplace"){
@@ -399,9 +406,17 @@ try {
     assert.deepEqual(await calls(page,"model_download"),[["model_download",{request:{reviewId:"review-"+"e".repeat(64),confirmed:true}}]]);
     await page.evaluate(()=>window.modelQa.finish());
     await page.getByRole("link",{name:"Open model library",exact:true}).click();
-    await heading(page,repo).waitFor();
-    assert.equal(await page.locator('[data-model-action="choose"]').count(),0,"No Services handoff in the Models-only desktop slice.");
-    await role(page,"Verify files").press("Enter");
+    // The same repository heading exists in Marketplace. Wait for the exact
+    // owned row, not a previous route's heading during the hash transition.
+    await h1(page,"Model library").waitFor();
+    const saved=page.locator('[data-model-owned="'+owned.handle+'"]');
+    await heading(saved,repo).waitFor();
+    const handoff=role(saved,"Choose for Services");
+    await handoff.waitFor();
+    assert.equal(await handoff.getAttribute("data-model-id"),owned.handle);
+    assert.equal(await handoff.isEnabled(),true);
+    assert.deepEqual(await calls(page,"inference_service_start"),[],"Download does not start a service.");
+    await role(saved,"Verify files").press("Enter");
     await page.waitForFunction(()=>window.modelQa.calls.some(([id])=>id==="model_verify"));
     assert.deepEqual(await calls(page,"model_verify"),[["model_verify",{handle:owned.handle}]]);
     await fit(page,"typed-market-flow-owned");
