@@ -1,5 +1,6 @@
 # QA only. Direct native accessibility patterns on one owned item dialog.
-# No filename/address text, global keys, clipboard, app IPC or debugger.
+# A verified synthetic input may be assigned to the stock filename edit via
+# UIA ValuePattern. No keys, address editor, clipboard, app IPC or debugger.
 function Resolve-QualificationShellMatch {
     param([object[]] $Candidates,[string[]] $Names,[string[]] $Roles)
     $exact=@($Candidates | Where-Object {
@@ -40,7 +41,7 @@ function Find-QualificationShellControl {
         $state=$node.Current
         @{
             Node=$node; Name=$state.Name; Role=$state.ControlType.ProgrammaticName
-            Enabled=$state.IsEnabled
+            Enabled=($state.IsEnabled -and -not $state.IsOffscreen)
             Owned=($state.ProcessId -eq $app.Id -and (Test-QualificationWithinDialog $node $Root $walker))
         }
     })
@@ -50,8 +51,100 @@ function Find-QualificationShellControl {
     return $null
 }
 
-function Find-QualificationShellView($Dialog) {
-    return Find-QualificationShellControl $Dialog $Dialog.Scope @('Items View','Folder View') @('ControlType.List','ControlType.DataGrid')
+function Find-QualificationShellFolderMarker($Dialog,[string] $Leaf) {
+    $names=Get-QualificationFileLeafNames $Leaf
+    # Do not require the system's pane name to be English or depend on This PC.
+    # The unpredictable fixture leaf itself and native list ancestry identify it.
+    $marker=Find-QualificationShellControl $Dialog $Dialog.Scope $names @('ControlType.ListItem','ControlType.DataItem')
+    if ($null -eq $marker) { return $null }
+    $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
+    $peer=$walker.GetParent($marker)
+    for ($depth=0; $depth -lt 12 -and $null -ne $peer -and -not $peer.Equals($Dialog.Scope); $depth++) {
+        $state=$peer.Current
+        if ($state.ProcessId -eq $app.Id -and -not $state.IsOffscreen -and
+            $state.ControlType.ProgrammaticName -cin @('ControlType.List','ControlType.DataGrid')) { return $marker }
+        $peer=$walker.GetParent($peer)
+    }
+    return $null
+}
+
+function Resolve-QualificationShellFilename {
+    param([object[]] $Candidates)
+    $exact=@($Candidates | Where-Object { $_.AutomationId -ceq '1148' })
+    $edits=@($exact | Where-Object { $_.Role -ceq 'ControlType.Edit' })
+    $eligible=@($edits | Where-Object {
+        $_.Owned -and $_.Enabled -and $_.OnScreen -and -not $_.Password
+    })
+    $writable=@($eligible | Where-Object { $_.Writable })
+    $outline=@{idMatches=$exact.Count; editRoleMatches=$edits.Count; ownedVisibleEdits=$eligible.Count;
+        writableMatches=$writable.Count}
+    # An equally plausible read-only edit must not resolve an ambiguous ID.
+    $candidate=if ($edits.Count -eq 1 -and $writable.Count -eq 1) {$writable[0]} else {$null}
+    return @{candidate=$candidate; outline=$outline; ambiguous=($edits.Count -gt 1)}
+}
+
+function Find-QualificationShellFilename($Dialog) {
+    Assert-QualificationShellDialog $Dialog
+    # Microsoft's WinApp UIA guide documents AutomationId 1148 for the file
+    # item dialog's filename text field; require its actual Edit role and an
+    # editable ValuePattern in THIS dialog, never just a unique generic Edit.
+    $id=[System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::AutomationIdProperty,'1148')
+    $nodes=$Dialog.Scope.FindAll([System.Windows.Automation.TreeScope]::Descendants,$id)
+    if ($nodes.Count -gt 16) { throw 'native-shell-scope-unbounded' }
+    $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
+    $observations=@(foreach ($node in $nodes) {
+        $state=$node.Current
+        $owned=$state.ProcessId -eq $app.Id -and (Test-QualificationWithinDialog $node $Dialog.Scope $walker)
+        $value=$null
+        $writable=$owned -and $state.AutomationId -ceq '1148' -and
+            $state.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and
+            $state.IsEnabled -and -not $state.IsOffscreen -and -not $state.IsPassword -and
+            $node.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$value) -and
+            -not $value.Current.IsReadOnly
+        @{
+            AutomationId=$state.AutomationId; Role=$state.ControlType.ProgrammaticName; Owned=$owned
+            Enabled=$state.IsEnabled; OnScreen=(-not $state.IsOffscreen); Password=$state.IsPassword
+            Writable=$writable; Value=$value
+        }
+    })
+    $resolved=Resolve-QualificationShellFilename $observations
+    $script:receipt.filePicker.filenameProvider=$resolved.outline
+    Assert-QualificationShellDialog $Dialog
+    if ($resolved.ambiguous) { throw 'native-filename-field-not-unique' }
+    if ($null -ne $resolved.candidate) { return $resolved.candidate.Value }
+    return $null
+}
+
+function Read-QualificationShellEditOutline($Dialog) {
+    Assert-QualificationShellDialog $Dialog
+    $edit=[System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Edit)
+    $nodes=$Dialog.Scope.FindAll([System.Windows.Automation.TreeScope]::Descendants,$edit)
+    $counts=@{bounded=($nodes.Count -le 32); editRoles=[Math]::Min($nodes.Count,32);
+        ownedVisible=0; documentedId=0; classicId=0; genericId=0; emptyId=0; otherId=0}
+    if (-not $counts.bounded) { return $counts }
+    $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
+    foreach ($node in $nodes) {
+        $state=$node.Current
+        if ($state.ProcessId -ne $app.Id -or $state.IsOffscreen -or $state.IsPassword -or
+            -not (Test-QualificationWithinDialog $node $Dialog.Scope $walker)) { continue }
+        $counts.ownedVisible++
+        switch -CaseSensitive -Exact ($state.AutomationId) {
+            '1148' { $counts.documentedId++ }
+            '1152' { $counts.classicId++ }
+            '1001' { $counts.genericId++ }
+            ''     { $counts.emptyId++ }
+            default { $counts.otherId++ }
+        }
+    }
+    Assert-QualificationShellDialog $Dialog
+    return $counts
+}
+
+function Test-QualificationShellSaveDefault([string] $Value,[string] $ExpectedLeaf,[string] $ExpectedPath) {
+    return $Value -ceq $ExpectedLeaf -or $Value -ceq $ExpectedPath
 }
 
 function Invoke-QualificationShellControl {
@@ -79,89 +172,53 @@ function Get-QualificationShellFixturePath {
     return [IO.Path]::GetFileName($Path)
 }
 
-function Enter-QualificationScratchInShell {
-    param($Dialog,[string] $Folder)
-    $itemRoles=@('ControlType.ListItem','ControlType.DataItem')
-    # Follow only this verified local path's components through the OS item
-    # view. No ambient address navigation or hidden-file setting is changed.
-    $drive=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($Folder))
-    if ($drive.DriveType -ne [IO.DriveType]::Fixed) { throw 'native-shell-fixture-invalid' }
-    $driveTag=$drive.Name.TrimEnd('\')
-    $driveLabels=@($driveTag,"Local Disk ($driveTag)")
-    if (-not [string]::IsNullOrWhiteSpace($drive.VolumeLabel)) { $driveLabels+=($drive.VolumeLabel+" ($driveTag)") }
-    $relative=$Folder.Substring($drive.Name.Length).Split('\')
-    if ($relative.Count -lt 1 -or $relative.Count -gt 8) { throw 'native-shell-fixture-invalid' }
-    $ancestor=$drive.Name
-    foreach ($segment in $relative) {
-        if ($segment -cnotmatch '\A[A-Za-z0-9._ -]{1,90}\z' -or $segment -cin @('.','..')) {
-            throw 'native-shell-fixture-invalid'
-        }
-        $ancestor=Join-Path $ancestor $segment
-        Assert-QualificationPlain $ancestor $true
-        if ((Get-Item -LiteralPath $ancestor -Force).Attributes -band [IO.FileAttributes]::Hidden) {
-            throw 'native-shell-fixture-invalid'
-        }
+function Get-QualificationShellFixtureHash([string] $Path) {
+    $null=Get-QualificationShellFixturePath $Path $scratch
+    $folder=$scratch
+    for ($depth=0; $null -ne $folder; $depth++) {
+        if ($depth -ge 12) { throw 'native-shell-fixture-invalid' }
+        Assert-QualificationPlain $folder $true
+        $folder=[IO.Path]::GetDirectoryName($folder)
     }
-    if ($ancestor -cne $Folder) { throw 'native-shell-fixture-invalid' }
+    Assert-QualificationPlain $Path $false
+    # Every known synthetic 2x2 RGB PFM is short. Bound reads even if the
+    # fixture has been unexpectedly replaced.
+    $length=(Get-Item -LiteralPath $Path -Force).Length
+    if ($length -lt 48 -or $length -gt 128) { throw 'native-shell-fixture-invalid' }
+    return Get-QualificationHash $Path
+}
 
-    $script:receipt.filePicker.navigation='this-pc'
-    $nav=Find-QualificationShellControl $Dialog $Dialog.Scope @('This PC') @('ControlType.TreeItem')
-    if ($null -eq $nav -or $nav.Current.IsOffscreen) { throw 'native-shell-navigation-unavailable' }
-    $treeSelection=$null
-    if ($nav.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$treeSelection)) {
-        # The exact native Navigation Tree's This PC can expose Select but
-        # no Invoke. Confirm selection before looking in the owned item pane.
-        Assert-QualificationShellDialog $Dialog
-        $treeSelection.Select()
-        if (-not $treeSelection.Current.IsSelected) { throw 'native-shell-navigation-unavailable' }
-    } else {
-        Invoke-QualificationShellControl $Dialog $nav
-    }
-    $script:receipt.filePicker.navigation='fixed-drive'
-    $root=Wait-QualificationState {
-        param($owned,$labels,$roles)
-        Find-QualificationShellControl $owned (Find-QualificationShellView $owned) $labels $roles
-    } 'native-shell-navigation-unavailable' 5 -QualificationProbeArgs @($Dialog,$driveLabels,$itemRoles)
-    Invoke-QualificationShellControl $Dialog $root
-    $script:receipt.filePicker.navigation='fixture-directory'
-    foreach ($segment in $relative) {
-        $folderItem=Wait-QualificationState {
-            param($owned,$part,$roles)
-            Find-QualificationShellControl $owned (Find-QualificationShellView $owned) @($part) $roles
-        } 'native-shell-navigation-unavailable' 5 -QualificationProbeArgs @($Dialog,$segment,$itemRoles)
-        Invoke-QualificationShellControl $Dialog $folderItem
-        $script:receipt.filePicker.traversed++
-    }
+function Assert-QualificationShellFixture {
+    param([string] $Path,[string] $ExpectedHash)
+    if ($ExpectedHash -cnotmatch '\A[a-f0-9]{64}\z' -or
+        (Get-QualificationShellFixtureHash $Path) -cne $ExpectedHash) { throw 'native-shell-fixture-invalid' }
 }
 
 function Use-QualificationShellPicker {
-    param([string] $Title,[string] $Path,[string] $Marker,[object] $PickerContract,[string] $CollisionSource='')
+    param([string] $Title,[string] $Path,[string] $Marker,[object] $PickerContract,
+        [string] $FixtureHash='', [string] $MarkerHash='', [switch] $SeedCollision)
     if ($Title -cnotin @($PickerContract.reference,$PickerContract.denoised,$PickerContract.output)) {
         throw 'native-shell-fixture-invalid'
     }
     $leaf=Get-QualificationShellFixturePath $Path $scratch
     $markerLeaf=Get-QualificationShellFixturePath $Marker $scratch
-    Assert-QualificationPlain $scratch $true
-    Assert-QualificationPlain $Marker $false
     $save=$Title -ceq $PickerContract.output
-    if ($leaf -ceq $markerLeaf -or ($save -and $leaf -cne $PickerContract.outputLeaf)) {
-        throw 'native-shell-fixture-invalid'
-    }
-    if ($save) {
-        if (Test-Path -LiteralPath $Path) { throw 'fixture-output-not-new' }
-        if ($CollisionSource) {
-            $collisionLeaf=Get-QualificationShellFixturePath $CollisionSource $scratch
-            if ($collisionLeaf -cne 'computed-original.pfm') { throw 'native-shell-fixture-invalid' }
-            Assert-QualificationPlain $CollisionSource $false
-        }
-    } else {
-        if ($CollisionSource) { throw 'native-shell-fixture-invalid' }
-        Assert-QualificationPlain $Path $false
-    }
     $script:receipt.filePicker=[ordered]@{
-        state='owned-shell-pending'; navigation='not-started'; traversed=0; folderWitness=$false; selectedItem=$false
-        namedActionInvoked=$false; collisionSeeded=$false; typed=$false; closed=$false
+        state='owned-dialog-pending'; filenameProvider=$null; editOutline=$null; fixtureAdmitted=$false
+        folderWitness=$false; filenameValueSet=$false; filenameReadBack=$false; saveDefaultMatched=$false
+        namedActionInvoked=$false; collisionSeeded=$false; collisionSentinelVerified=$false; typed=$false; closed=$false
     }
+    if ($markerLeaf -cne "witness-$scenario.pfm") { throw 'native-shell-fixture-invalid' }
+    Assert-QualificationShellFixture $Marker $MarkerHash
+    if ($save) {
+        if ($leaf -cne $PickerContract.outputLeaf) { throw 'native-shell-fixture-invalid' }
+        if (Test-Path -LiteralPath $Path) { throw 'fixture-output-not-new' }
+    } else {
+        $expectedLeaf=if ($Title -ceq $PickerContract.reference) {"reference-$scenario.pfm"} else {"denoised-$scenario.pfm"}
+        if ($leaf -cne $expectedLeaf -or $SeedCollision) { throw 'native-shell-fixture-invalid' }
+        Assert-QualificationShellFixture $Path $FixtureHash
+    }
+    $script:receipt.filePicker.fixtureAdmitted=$true
     $handle=Wait-QualificationState {
         param($wanted)
         $found=[RustyAmdNrQaNative]::Dialog($window,$app.Id,$wanted)
@@ -172,55 +229,66 @@ function Use-QualificationShellPicker {
         throw 'native-file-dialog-not-owned'
     }
     $dialog=@{Scope=$scope;Handle=$handle;Title=$Title}
-    $roles=@('ControlType.ListItem','ControlType.DataItem')
-    if (-not $save) { Enter-QualificationScratchInShell $dialog $scratch }
-    # The unguessable fixture marker and output bytes attest the selected
-    # folder. Save must already be there: never relocate a default in QA.
-    $names=Get-QualificationFileLeafNames $markerLeaf
-    $null=Wait-QualificationState {
-        param($owned,$markerNames,$itemRoles)
-        Find-QualificationShellControl $owned (Find-QualificationShellView $owned) $markerNames $itemRoles
-    } 'native-shell-folder-unverified' 5 -QualificationProbeArgs @($dialog,$names,$roles)
-    $script:receipt.filePicker.folderWitness=$true
-    $script:receipt.filePicker.navigation='fixture-witnessed'
-    if (-not $save) {
-        $names=Get-QualificationFileLeafNames $leaf
-        $item=Wait-QualificationState {
-            param($owned,$fileNames,$itemRoles)
-            Find-QualificationShellControl $owned (Find-QualificationShellView $owned) $fileNames $itemRoles
-        } 'native-shell-item-unverified' 5 -QualificationProbeArgs @($dialog,$names,$roles)
-        $selection=$null
-        if ($item.Current.IsOffscreen -or -not $item.TryGetCurrentPattern(
-            [System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$selection)) {
-            throw 'native-shell-item-unverified'
+    try {
+        $value=Wait-QualificationState {
+            param($owned)
+            Find-QualificationShellFilename $owned
+        } 'native-filename-field-unverified' 5 -QualificationProbeArgs @($dialog)
+    } catch {
+        if ($_.Exception.Message -cin @('native-filename-field-unverified','native-filename-field-not-unique')) {
+            # The diagnostic is read-only and best effort. Keep the original
+            # fail-closed verdict if the provider vanishes before the outline.
+            try { $script:receipt.filePicker.editOutline=Read-QualificationShellEditOutline $dialog } catch {}
         }
-        $container=$selection.Current.SelectionContainer
-        $view=Find-QualificationShellView $dialog
-        $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
-        if ($null -eq $container -or $null -eq $view -or $container.Current.ProcessId -ne $app.Id -or
-            -not (Test-QualificationWithinDialog $container $view $walker)) {
-            throw 'native-shell-item-unverified'
-        }
-        Assert-QualificationShellDialog $dialog
-        $selection.Select()
-        Assert-QualificationShellDialog $dialog
-        if (-not $selection.Current.IsSelected) { throw 'native-shell-item-unverified' }
-        $script:receipt.filePicker.selectedItem=$true
+        throw
     }
+    if ($save) {
+        if (-not (Test-QualificationShellSaveDefault $value.Current.Value $leaf $Path)) {
+            throw 'native-shell-save-default-unverified'
+        }
+        $script:receipt.filePicker.saveDefaultMatched=$true
+        # For Save, prove the actual dialog already shows the private expected
+        # folder. Reading the filename alone does not attest its directory.
+        $null=Wait-QualificationState {
+            param($owned,$markerName)
+            Find-QualificationShellFolderMarker $owned $markerName
+        } 'native-shell-folder-unverified' 5 -QualificationProbeArgs @($dialog,$markerLeaf)
+        $script:receipt.filePicker.folderWitness=$true
+    } else {
+        Assert-QualificationShellFixture $Path $FixtureHash
+        Assert-QualificationShellDialog $dialog
+        $value.SetValue($Path)
+        $script:receipt.filePicker.filenameValueSet=$true
+        Assert-QualificationShellDialog $dialog
+        if ($value.Current.Value -cne $Path) { throw 'native-shell-filename-readback-unverified' }
+        $script:receipt.filePicker.filenameReadBack=$true
+    }
+
     $label=if ($save) {$PickerContract.saveButton} else {$PickerContract.openButton}
     $action=Wait-QualificationState {
         param($owned,$label)
         Find-QualificationShellControl $owned $owned.Scope @($label) @('ControlType.Button')
     } 'native-shell-action-unverified' 5 -QualificationProbeArgs @($dialog,$label)
-    if (-not $save -and (-not $selection.Current.IsSelected -or $item.Current.IsOffscreen)) {
-        throw 'native-shell-item-unverified'
-    }
-    if ($save -and $CollisionSource) {
-        Assert-QualificationShellDialog $dialog
-        Assert-QualificationPlain $scratch $true
-        # Seed a genuine late collision in our fixture. Copy is no-replace.
-        [IO.File]::Copy($CollisionSource,$Path,$false)
-        $script:receipt.filePicker.collisionSeeded=$true
+    $value=Find-QualificationShellFilename $dialog
+    if ($null -eq $value) { throw 'native-filename-field-unverified' }
+    if ($save) {
+        if (-not (Test-QualificationShellSaveDefault $value.Current.Value $leaf $Path)) {
+            throw 'native-shell-save-default-unverified'
+        }
+        if ($null -eq (Find-QualificationShellFolderMarker $dialog $markerLeaf)) { throw 'native-shell-folder-unverified' }
+        if ($SeedCollision) {
+            Assert-QualificationShellFixture $Marker $MarkerHash
+            Assert-QualificationShellDialog $dialog
+            # The owned marker is a different valid PFM, never the output
+            # from the earlier run. Use no-replace while this modal is open.
+            [IO.File]::Copy($Marker,$Path,$false)
+            $script:receipt.filePicker.collisionSeeded=$true
+            Assert-QualificationShellFixture $Path $MarkerHash
+            $script:receipt.filePicker.collisionSentinelVerified=$true
+        }
+    } else {
+        Assert-QualificationShellFixture $Path $FixtureHash
+        if ($value.Current.Value -cne $Path) { throw 'native-shell-filename-readback-unverified' }
     }
     Invoke-QualificationShellControl $dialog $action
     $script:receipt.filePicker.namedActionInvoked=$true
@@ -229,5 +297,5 @@ function Use-QualificationShellPicker {
         [RustyAmdNrQaNative]::HasClosed($ownedHandle)
     } 'native-file-dialog-did-not-accept' 12 -QualificationProbeArgs @($handle)
     $script:receipt.filePicker.closed=$true
-    $script:receipt.filePicker.state=if ($save) {'owned-shell-save-accepted'} else {'owned-shell-pfm-selected'}
+    $script:receipt.filePicker.state=if ($save) {'owned-shell-save-accepted'} else {'owned-filename-value-and-open'}
 }

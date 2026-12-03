@@ -19,7 +19,7 @@ function Import-QualificationDefinitions([string] $File,[string[]] $Names) {
 }
 $functions=Import-QualificationDefinitions 'windows-amdnr-qualification.ps1' @(
     'Get-QualificationFailureCode','Get-QualificationExactTextPattern','Get-QualificationWarpFailure','Assert-QualificationSelection',
-    'Read-QualificationReceipt','Assert-QualificationPlain','Get-QualificationHash')
+    'Read-QualificationReceipt','Assert-QualificationPlain','Get-QualificationHash','Assert-QualificationCollisionOutcome')
 . ([scriptblock]::Create($functions -join [Environment]::NewLine))
 $functions=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Wait-QualificationState','Resolve-QualificationFilenameRole',
     'Get-QualificationFilenameLeaf','Test-QualificationFilenameName','New-QualificationFilenameOutline',
@@ -166,11 +166,11 @@ Assert-QualificationCase ([RustyAmdNrQaNative]::IsFilenameComboEdit([IntPtr]::Ze
 $nativeClosure=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Set-QualificationFilename')
 Assert-QualificationCase ($nativeClosure -cmatch '\[RustyAmdNrQaNative\]::HasClosed\(\$oldOwnedDialog\)') $true
 
-# Exercise the actual no-edit spatial selector policy; do not simulate an
-# installed Shell provider or assume it exposes a particular role.
-$selection=Import-QualificationDefinitions 'windows-amdnr-shell-picker.ps1' @(
-    'Resolve-QualificationShellMatch','Get-QualificationFileLeafNames','Use-QualificationShellPicker',
-    'Enter-QualificationScratchInShell','Invoke-QualificationShellControl','Get-QualificationShellFixturePath')
+# Exercise the actual documented-ID spatial selector policy; do not simulate
+# a Windows provider exposing a suitable writable Edit at runtime.
+$selectors=@('Resolve-QualificationShellMatch','Get-QualificationFileLeafNames',
+    'Resolve-QualificationShellFilename','Test-QualificationShellSaveDefault','Get-QualificationShellFixturePath')
+$selection=Import-QualificationDefinitions 'windows-amdnr-shell-picker.ps1' $selectors
 . ([scriptblock]::Create($selection -join [Environment]::NewLine))
 $opened='reference-4bb44cf2c67444efb939e274aaec258f.pfm'
 $names=Get-QualificationFileLeafNames $opened
@@ -193,10 +193,110 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     try { Get-QualificationShellFixturePath ('D:\elsewhere\'+$opened) 'D:\qa'; throw 'Accepted outside folder.' }
     catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'native-shell-fixture-invalid' }
 }
-$probeCode=$selection -join [Environment]::NewLine
-Assert-QualificationCase ($probeCode -cmatch '(SendInput|::Press\(|::Type\(|ValuePattern|SetValue\(|FilenameAccessKey|SendKeys|Clipboard)') $false
-Assert-QualificationCase ($probeCode -cmatch '\$selection\.Select\(\)' -and
+$field=@{AutomationId='1148';Role='ControlType.Edit';Owned=$true;Enabled=$true;OnScreen=$true;
+    Password=$false;Writable=$true;Value='do not serialize provider values'}
+$selector=(Resolve-QualificationShellFilename @($field))
+Assert-QualificationCase ($selector.candidate -eq $field -and $selector.outline.writableMatches -eq 1) $true
+foreach ($flag in @('Owned','Enabled','OnScreen','Writable','Password')) {
+    $rejected=$field.Clone()
+    $rejected[$flag]=-not $rejected[$flag]
+    Assert-QualificationCase ($null -eq (Resolve-QualificationShellFilename @($rejected)).candidate) $true
+}
+foreach ($unrelatedId in @('1001','1152','', 'pane address 1148')) {
+    $unrelated=$field.Clone()
+    $unrelated.AutomationId=$unrelatedId
+    Assert-QualificationCase ($null -eq (Resolve-QualificationShellFilename @($unrelated)).candidate) $true
+}
+$badRole=$field.Clone();$badRole.Role='ControlType.ComboBox'
+$resolved=Resolve-QualificationShellFilename @($badRole)
+Assert-QualificationCase ($null -eq $resolved.candidate -and
+    $resolved.outline.idMatches -eq 1 -and $resolved.outline.editRoleMatches -eq 0) $true
+$readOnly=$field.Clone();$readOnly.Writable=$false
+$duplicated=Resolve-QualificationShellFilename @($field,$readOnly)
+Assert-QualificationCase ($duplicated.ambiguous -and $null -eq $duplicated.candidate) $true
+Assert-QualificationCase (@($selector.outline.Values | Where-Object {$_ -isnot [int]}).Count -eq 0) $true
+$expectedLeaf='rusty-mix-output.pfm'
+$expectedPath='D:\qa\'+$expectedLeaf
+Assert-QualificationCase (Test-QualificationShellSaveDefault $expectedLeaf $expectedLeaf $expectedPath) $true
+Assert-QualificationCase (Test-QualificationShellSaveDefault $expectedPath $expectedLeaf $expectedPath) $true
+foreach ($wrongSave in @('', 'D:\elsewhere\rusty-mix-output.pfm', 'computed-original.pfm')) {
+    Assert-QualificationCase (Test-QualificationShellSaveDefault $wrongSave $expectedLeaf $expectedPath) $false
+}
+
+$probeCode=(Import-QualificationDefinitions 'windows-amdnr-shell-picker.ps1' @(
+    'Use-QualificationShellPicker','Find-QualificationShellFilename','Read-QualificationShellEditOutline',
+    'Invoke-QualificationShellControl','Find-QualificationShellFolderMarker')) -join [Environment]::NewLine
+Assert-QualificationCase ($probeCode -cmatch '(SendInput|::Press\(|::Type\(|FilenameAccessKey|SendKeys|Clipboard)') $false
+Assert-QualificationCase ([regex]::Matches($probeCode,'\.SetValue\(').Count) 1
+Assert-QualificationCase ($probeCode -cmatch '\$value\.SetValue\(\$Path\)' -and
     $probeCode -cmatch '\$invoke\.Invoke\(\)' -and $probeCode -cmatch '::HasClosed\(\$ownedHandle\)') $true
+# Make sure the only mutation is in the Open branch, not the Save receipt.
+$pickerTokens=$null; $pickerErrors=$null
+$pickerAst=[System.Management.Automation.Language.Parser]::ParseInput($probeCode,[ref]$pickerTokens,[ref]$pickerErrors)
+Assert-QualificationCase (@($pickerErrors).Count) 0
+$setter=$pickerAst.Find({param($node)
+    $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+    $node.Member.Value -ceq 'SetValue'
+},$true)
+$branch=$setter
+$guard=$setter.Parent
+for ($depth=0; $depth -lt 8 -and $null -ne $guard -and
+    $guard -isnot [System.Management.Automation.Language.IfStatementAst]; $depth++) {
+    $branch=$guard
+    $guard=$guard.Parent
+}
+Assert-QualificationCase ($guard -is [System.Management.Automation.Language.IfStatementAst] -and
+    $guard.ElseClause -eq $branch -and $guard.Clauses[0].Item1.Extent.Text -ceq '$save') $true
+Assert-QualificationCase ($null -eq $pickerAst.Find({param($node)
+    $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+    $node.Value -ceq 'This PC'
+},$true)) $true
+
+# Exercise the real hash oracle with valid and different on-disk PFMs.
+# A reported refusal is not enough if a replacement actually occurred.
+. (Join-Path $PSScriptRoot 'windows-amdnr-qualification-fixture.ps1')
+$fixture=Join-Path ([IO.Path]::GetTempPath()) ('rusty-pfm-collision-test-'+[Guid]::NewGuid().ToString('N'))
+$null=[IO.Directory]::CreateDirectory($fixture)
+try {
+    $target=Join-Path $fixture 'saved.pfm'
+    $sentinel=Join-Path $fixture 'marker.pfm'
+    $backup=Join-Path $fixture 'computed.pfm'
+    Write-QualificationPfm $sentinel @(@(.1,.2,.3),@(.2,.2,.2),@(.3,.4,.5),@(.5,.6,.7))
+    Write-QualificationPfm $backup @(@(.3,.2,.1),@(.1,.2,.3),@(.4,.4,.4),@(.5,.6,.8))
+    $computedHash=Get-QualificationHash $backup
+    $sentinelHash=Get-QualificationHash $sentinel
+    Assert-QualificationCase ($computedHash -cne $sentinelHash) $true
+    [IO.File]::Copy($sentinel,$target,$false)
+    $facts=@{RefusalObserved=$true; SeedVerified=$true; ExpectedComputedHash=$computedHash;
+        ExpectedSentinelHash=$sentinelHash; DestinationHash=(Get-QualificationHash $target);
+        SentinelSourceHash=(Get-QualificationHash $sentinel); BackupHash=(Get-QualificationHash $backup)}
+    Assert-QualificationCollisionOutcome @facts
+
+    # Simulate the precise regression: rerunning the same inputs wrote the
+    # byte-for-byte original computed result rather than preserving the seed.
+    [IO.File]::Copy($backup,$target,$true)
+    $overwritten=$facts.Clone()
+    $overwritten.DestinationHash=Get-QualificationHash $target
+    Assert-QualificationCase ($overwritten.DestinationHash -ceq $computedHash) $true
+    try { Assert-QualificationCollisionOutcome @overwritten; throw 'Detected refusal text but missed an actual replacement.' }
+    catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'output-collision-mutated-files' }
+
+    $identical=$facts.Clone(); $identical.ExpectedSentinelHash=$computedHash; $identical.DestinationHash=$computedHash
+    try { Assert-QualificationCollisionOutcome @identical; throw 'Accepted an indistinguishable sentinel.' }
+    catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'output-collision-fixture-not-distinct' }
+    foreach ($flag in @('RefusalObserved','SeedVerified')) {
+        $unobserved=$facts.Clone(); $unobserved[$flag]=$false
+        try { Assert-QualificationCollisionOutcome @unobserved; throw 'Accepted unobserved evidence.' }
+        catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'output-collision-not-refused' }
+    }
+    foreach ($key in @('SentinelSourceHash','BackupHash')) {
+        $modified=$facts.Clone()
+        $modified[$key]=if ($key -ceq 'BackupHash') {$sentinelHash} else {$computedHash}
+        try { Assert-QualificationCollisionOutcome @modified; throw 'Accepted a changed source or backup.' }
+        catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'output-collision-mutated-files' }
+    }
+} finally { [IO.Directory]::Delete($fixture,$true) }
+Assert-QualificationCase ($probeCode -cmatch '\[IO\.File\]::Copy\(\$Marker,\$Path,\$false\)') $true
 
 # Exercise only the bounded diagnostic formatter; these synthetic captions
 # never stand in for an installed WARP result.
@@ -219,4 +319,4 @@ foreach ($unexpected in @(
     Assert-QualificationCase ($null -eq (Get-QualificationWarpFailure $unexpected $warpRecipe)) $true
 }
 Assert-QualificationCase (Get-QualificationFailureCode ([Exception]::new('warp-verification-returned-failure'))) 'warp-verification-returned-failure'
-Write-Output 'Internal AMDNR QA privacy, exact WARP receipt, owned filename role/scope, scoped wait and public picker closure helper passed.'
+Write-Output 'Internal AMDNR QA privacy, exact WARP receipt, owned filename role/scope, scoped wait, picker closure and distinct-byte no-overwrite oracle passed.'

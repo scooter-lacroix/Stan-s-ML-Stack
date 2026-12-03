@@ -43,6 +43,31 @@ On same-repository changes the separate Windows proof runner builds the spatial 
 
 ## Native spatial file qualification
 
-The spatial file lane selects real synthetic PFM items by UI Automation in the stock Common Item dialog owned by the installed app. It follows only the verified disposable fixture directory and an unpredictable adjacent marker, proves the selected item in that shell view, and invokes the exact named Open button. It does not type into any native filename or address editor. Saving starts in the folder of the user's primary input and may offer a fresh operation-specific name; the user can still navigate and choose a different name. QA accepts that default via the named Save button only after observing the fixture folder. It checks actual output bytes and numeric samples, unchanged inputs, and a late no-overwrite collision. All names and paths remain in disposable process state; the receipt stores only booleans, classes of action, counts, and digests.
+The spatial lane uses ordinary Windows Common Item dialogs owned by the
+installed app. It admits only the two exact synthetic PFM inputs in the
+disposable fixture directory, verifies their SHA-256, and writes the path
+through UI Automation's writable ValuePattern only if the documented
+filename Edit (AutomationId 1148) is unique in that owned dialog. The test
+reads that exact value back before using the named Open button. It never
+uses the address bar, arbitrary Edit controls, shell-tree traversal,
+clipboard, or keyboard injection in the file picker.
 
-Windows accessibility providers vary. If the owned tree, shell item, selection, folder marker, or named button is not independently observed, the spatial GUI lane remains unverified; it does not fall back to unknown fields or keyboard input. The temporal GUI lane retains its separate known-editor qualification and numerical output checks. No result here implies physical GPU or neural model inference.
+Spatial Open prompts identify the PFM filename. Additional inputs initially
+open beside the last file the user selected; browsing remains unrestricted.
+Save opens beside the primary input and can suggest a fresh operation-specific
+name. Qualification reads that default without changing it and requires the
+unique fixture marker in the dialog's file list before invoking the named Save
+button. It checks actual output pixels and unchanged inputs. On a separate
+repeat the late collision is seeded with a valid PFM whose bytes differ from
+the computed image. The test verifies that seed before invoking Save, and
+requires both the refusal in the UI and unchanged digests for the occupied
+destination, sentinel source, and separately kept computed image. A repeat
+that writes the same computed result is therefore still a failure. The
+published receipt contains only bounded
+role/ID buckets, booleans, states, and digests, never raw provider values or paths.
+
+Windows accessibility providers vary. If the exact owned Edit, confined value,
+folder marker, or named action is not independently observed, the spatial GUI
+lane remains unverified. The separate temporal lane and its PFM checks are
+unchanged. Neither this test nor WARP is proof of physical AMD GPU execution,
+game integration or neural inference.

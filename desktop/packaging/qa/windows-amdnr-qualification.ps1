@@ -38,11 +38,11 @@ function Get-QualificationFailureCode([Exception] $Failure) {
         'native-file-dialog-not-owned', 'native-file-dialog-not-witnessed', 'native-filename-field-not-unique',
         'native-filename-field-unverified', 'native-filename-fixture-outside-scope', 'native-filename-scope-unbounded', 'native-filename-not-typed', 'native-interactive-windows-required', 'native-overview-unavailable',
         'native-shell-control-ambiguous', 'native-shell-scope-unbounded', 'native-shell-action-unverified',
-        'native-shell-fixture-invalid', 'native-shell-navigation-unavailable', 'native-shell-folder-unverified',
-        'native-shell-item-unverified', 'native-pfm-not-saved', 'native-search-not-fresh-editable','native-search-not-unique', 'native-search-unavailable',
+        'native-shell-fixture-invalid', 'native-shell-folder-unverified',
+        'native-shell-save-default-unverified', 'native-shell-filename-readback-unverified', 'native-pfm-not-saved', 'native-search-not-fresh-editable','native-search-not-unique', 'native-search-unavailable',
         'native-target-not-selected', 'native-target-selector-unavailable', 'non-plain-path',
         'not-current-user-internal-nsis', 'operation-unlocked-before-verifying', 'output-collision-mutated-files',
-        'output-collision-not-refused', 'oversized-receipt', 'owned-app-still-running',
+        'output-collision-not-refused', 'output-collision-fixture-not-distinct', 'oversized-receipt', 'owned-app-still-running',
         'owned-launch-unavailable', 'pfm-fixture-channels', 'pfm-fixture-platform',
         'pfm-output-header', 'pfm-output-sample', 'pfm-output-shape',
         'receipt-selection-mismatch', 'recipe-filter-not-typed', 'recovered-asset-mismatch',
@@ -176,6 +176,15 @@ function Assert-QualificationImageScope {
 function Get-QualificationHash([string] $Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
+function Assert-QualificationCollisionOutcome {
+    param([bool] $RefusalObserved,[bool] $SeedVerified,[string] $ExpectedComputedHash,
+        [string] $ExpectedSentinelHash,[string] $DestinationHash,[string] $SentinelSourceHash,[string] $BackupHash)
+    if (-not $RefusalObserved -or -not $SeedVerified) { throw 'output-collision-not-refused' }
+    if ($ExpectedComputedHash -ceq $ExpectedSentinelHash) { throw 'output-collision-fixture-not-distinct' }
+    if ($DestinationHash -cne $ExpectedSentinelHash -or $SentinelSourceHash -cne $ExpectedSentinelHash -or
+        $BackupHash -cne $ExpectedComputedHash) { throw 'output-collision-mutated-files' }
+}
+
 function Assert-QualificationPlain([string] $Path,[bool] $Directory) {
     $item=Get-Item -LiteralPath $Path -Force
     if ($item.PSIsContainer -ne $Directory -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -451,7 +460,7 @@ try {
     if (Test-Path -LiteralPath $output) { throw 'fixture-output-not-new' }
 
     $spatialPickers=[Collections.Generic.List[object]]::new()
-    function Use-QualificationImage([string] $CollisionSource='') {
+    function Use-QualificationImage([switch] $SeedCollision) {
         $spec=$qualificationContract.image
         $script:step='open-verified-file-only-stage'
         Assert-QualificationSelection $cursor $selected.generation $selectedHash
@@ -478,13 +487,16 @@ try {
         Assert-QualificationSelection $cursor $selected.generation $selectedHash
         Enter-QualificationControl (Find-QualificationNamed $imageDialog $spec.approve) $spec.approve
         $script:step='pick-owned-reference-file'
-        Use-QualificationShellPicker $qualificationContract.picker.reference $first $marker $qualificationContract.picker
+        Use-QualificationShellPicker $qualificationContract.picker.reference $first $marker $qualificationContract.picker `
+            -FixtureHash $firstHash -MarkerHash $markerHash
         $spatialPickers.Add($receipt.filePicker)
         $script:step='pick-owned-denoised-file'
-        Use-QualificationShellPicker $qualificationContract.picker.denoised $second $marker $qualificationContract.picker
+        Use-QualificationShellPicker $qualificationContract.picker.denoised $second $marker $qualificationContract.picker `
+            -FixtureHash $secondHash -MarkerHash $markerHash
         $spatialPickers.Add($receipt.filePicker)
         $script:step='pick-owned-output-file'
-        Use-QualificationShellPicker $qualificationContract.picker.output $output $marker $qualificationContract.picker $CollisionSource
+        Use-QualificationShellPicker $qualificationContract.picker.output $output $marker $qualificationContract.picker `
+            -MarkerHash $markerHash -SeedCollision:$SeedCollision
         $spatialPickers.Add($receipt.filePicker)
         $script:step='resume-owned-app-after-file-picker'
         $null=Wait-QualificationState {
@@ -506,31 +518,41 @@ try {
         $image.sha256 -in @($firstHash,$secondHash)) { throw 'image-input-or-output-integrity' }
 
     $phase='exclusive-output'
-    # Begin with an absent preset; the genuine Save dialog receives the
-    # later collision precisely while open, before its named Save action.
+    # Begin with an absent name. Keep the verified compute result as a
+    # separate backup and use the different PFM marker as the late collision.
+    if ($image.sha256 -ceq $markerHash) { throw 'output-collision-fixture-not-distinct' }
+    Assert-QualificationShellFixture $marker $markerHash
     [IO.File]::Move($output,$backup)
-    Use-QualificationImage $backup
+    Assert-QualificationShellFixture $backup $image.sha256
+    Use-QualificationImage -SeedCollision
     $step='verify-existing-output-was-refused'
     $collision=Wait-QualificationState {
         Find-QualificationScope $qualificationContract.report.scope $qualificationContract.report.imageFailed
     } 'output-collision-not-refused' 90
     $collisionProved=(Confirm-QualificationExactText $collision ($name+': '+$qualificationContract.report.collisionBeforeWrite)) -or
         (Confirm-QualificationExactText $collision ($name+': '+$qualificationContract.report.collisionAtPublish))
-    if (-not $collisionProved -or
-        $image.sha256 -cne (Get-QualificationHash $output) -or $image.sha256 -cne (Get-QualificationHash $backup) -or
-        $markerHash -cne (Get-QualificationHash $marker) -or -not $receipt.filePicker.collisionSeeded -or
-        $firstHash -cne (Get-QualificationHash $first) -or $secondHash -cne (Get-QualificationHash $second)) {
-        throw 'output-collision-mutated-files'
-    }
+    Assert-QualificationCollisionOutcome -RefusalObserved $collisionProved `
+        -SeedVerified ($receipt.filePicker.collisionSeeded -and $receipt.filePicker.collisionSentinelVerified) `
+        -ExpectedComputedHash $image.sha256 -ExpectedSentinelHash $markerHash `
+        -DestinationHash (Get-QualificationShellFixtureHash $output) `
+        -SentinelSourceHash (Get-QualificationShellFixtureHash $marker) `
+        -BackupHash (Get-QualificationShellFixtureHash $backup)
+    if ($firstHash -cne (Get-QualificationShellFixtureHash $first) -or
+        $secondHash -cne (Get-QualificationShellFixtureHash $second)) { throw 'output-collision-mutated-files' }
     if ($spatialPickers.Count -ne 6 -or
-        @($spatialPickers | Where-Object { -not $_.folderWitness -or -not $_.namedActionInvoked -or -not $_.closed -or $_.typed }).Count -ne 0 -or
-        @($spatialPickers | Where-Object { $_.selectedItem -and $_.state -ceq 'owned-shell-pfm-selected' }).Count -ne 4 -or
-        @($spatialPickers | Where-Object { $_.state -ceq 'owned-shell-save-accepted' }).Count -ne 2) {
+        @($spatialPickers | Where-Object { -not $_.fixtureAdmitted -or -not $_.namedActionInvoked -or -not $_.closed -or $_.typed }).Count -ne 0 -or
+        @($spatialPickers | Where-Object {
+            $_.state -ceq 'owned-filename-value-and-open' -and $_.filenameValueSet -and $_.filenameReadBack
+        }).Count -ne 4 -or
+        @($spatialPickers | Where-Object {
+            $_.state -ceq 'owned-shell-save-accepted' -and $_.saveDefaultMatched -and $_.folderWitness -and -not $_.filenameValueSet
+        }).Count -ne 2) {
         throw 'native-shell-action-unverified'
     }
     $image.backend='warp'; $image.inputFilesUnchanged=$true; $image.overwriteRejected=$true
-    $image.nativeDialogs=$spatialPickers.Count; $image.nativeSelection='owned-shell-selection-and-invoke'
-    $image.noFilenameInput=$true
+    $image.nativeDialogs=$spatialPickers.Count; $image.nativeSelection='exact-native-filename-value-and-named-invoke'
+    $image.noShellKeystrokes=$true; $image.nativeSaveDefaultVerified=$true
+    $image.collisionSentinelSha256=$markerHash
     $receipt.image=$image
 
     $phase='synthetic-temporal-pfm'
