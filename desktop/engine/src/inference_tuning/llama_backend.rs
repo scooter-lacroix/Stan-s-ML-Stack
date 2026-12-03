@@ -1,0 +1,276 @@
+//! Bench-only transport adapter. Not a discovery path. Model/runtime/device
+//! attestation and one-process ownership are supplied by the trusted launcher.
+use super::{
+    llama_protocol, AdapterFuture, Backend, Inventory, Pattern, Profile, Sample, Target,
+    TuningBackend, TuningSweep, TuningWorker, Unavailable, Workload,
+};
+use crate::inference_http::{HttpError, JsonEndpoint, OwnedHttpGrant, OwnedTransport, SseEndpoint};
+use std::sync::Arc;
+use tokio::{sync::watch, time::Instant};
+
+pub trait OwnedLlamaLease: Send {
+    fn grant(&self) -> &OwnedHttpGrant;
+    // The underlying guard must still reap if this future is dropped.
+    fn stop(self: Box<Self>) -> AdapterFuture<'static, ()>;
+}
+
+pub trait OwnedLlamaAuthority: Send + Sync {
+    fn inventory(&self) -> AdapterFuture<'_, Inventory>;
+    fn prepare<'a>(
+        &'a self,
+        target: &'a Target,
+        cancel: watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> AdapterFuture<'a, Box<dyn OwnedLlamaSweep + 'a>>;
+}
+
+pub trait OwnedLlamaSweep: Send + Sync {
+    fn reserve<'a>(
+        &'a self,
+        profile: &'a Profile,
+        cancel: watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> AdapterFuture<'a, Box<dyn OwnedLlamaLease>>;
+}
+
+pub struct LlamaBenchmark(pub Arc<dyn OwnedLlamaAuthority>);
+
+impl TuningBackend for LlamaBenchmark {
+    fn inventory(&self) -> AdapterFuture<'_, Inventory> {
+        self.0.inventory()
+    }
+
+    fn prepare<'a>(
+        &'a self,
+        target: &'a Target,
+        cancel: watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> AdapterFuture<'a, Box<dyn TuningSweep + 'a>> {
+        Box::pin(async move {
+            if target.backend != Backend::LlamaCpp {
+                return Err(Unavailable::UnsupportedBackend);
+            }
+            let sweep = self.0.prepare(target, cancel, deadline).await?;
+            Ok(Box::new(LlamaSweep(sweep)) as Box<dyn TuningSweep>)
+        })
+    }
+}
+
+struct LlamaSweep<'a>(Box<dyn OwnedLlamaSweep + 'a>);
+
+impl TuningSweep for LlamaSweep<'_> {
+    fn start<'a>(
+        &'a self,
+        profile: &'a Profile,
+        cancel: watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> AdapterFuture<'a, Box<dyn TuningWorker>> {
+        Box::pin(async move {
+            let lease = self.0.reserve(profile, cancel, deadline).await?;
+            Ok(Box::new(Worker {
+                lease,
+                cached: None,
+            }) as Box<dyn TuningWorker>)
+        })
+    }
+}
+
+struct Worker {
+    lease: Box<dyn OwnedLlamaLease>,
+    // Immutable per workload in this case; cache only tokenizer output, not
+    // inference KV state. Never retain model completion content.
+    cached: Option<(Pattern, u32, Vec<u32>)>,
+}
+
+fn classify(error: HttpError) -> Unavailable {
+    match error {
+        HttpError::Protocol | HttpError::Incomplete | HttpError::Limit => {
+            Unavailable::InvalidEvidence
+        }
+        HttpError::Canceled => Unavailable::Cancelled,
+        HttpError::Stopped | HttpError::WrongService => Unavailable::IdentityChanged,
+        HttpError::Timeout => Unavailable::Deadline,
+        _ => Unavailable::WorkerUnavailable,
+    }
+}
+
+impl TuningWorker for Worker {
+    fn measure(
+        &mut self,
+        workload: Workload,
+        mut cancel: watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> AdapterFuture<'_, Sample> {
+        Box::pin(async move {
+            let mut transport = OwnedTransport::connect(self.lease.grant(), &mut cancel, deadline)
+                .await
+                .map_err(classify)?;
+            if !self.cached.as_ref().is_some_and(|(pattern, length, _)| {
+                *pattern == workload.pattern && *length == workload.prompt_tokens
+            }) {
+                let value = transport
+                    .post_json(
+                        JsonEndpoint::Tokenize,
+                        llama_protocol::tokenize_request(workload),
+                        128 * 1024,
+                        &mut cancel,
+                        deadline,
+                    )
+                    .await
+                    .map_err(classify)?;
+                let prompt = llama_protocol::prompt(&value, workload.prompt_tokens)?;
+                self.cached = Some((workload.pattern, workload.prompt_tokens, prompt));
+            }
+            let prompt = &self.cached.as_ref().ok_or(Unavailable::InvalidEvidence)?.2;
+            let body = llama_protocol::completion_request(prompt, workload);
+            let mut completion = llama_protocol::Completion::start(Instant::now());
+            let _end = transport
+                .post_sse(
+                    SseEndpoint::Completion,
+                    body,
+                    &mut cancel,
+                    deadline,
+                    |data, at| {
+                        completion
+                            .observe(data, at)
+                            .map_err(|_| HttpError::Protocol)
+                    },
+                )
+                .await
+                .map_err(classify)?;
+            completion.finish()
+        })
+    }
+
+    fn process_peak_rss(&mut self) -> AdapterFuture<'_, Option<u64>> {
+        let grant = self.lease.grant().clone();
+        Box::pin(async move { Ok(grant.process_peak_rss().await) })
+    }
+
+    fn stop(self: Box<Self>) -> AdapterFuture<'static, ()> {
+        self.lease.stop()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::Ipv4Addr, time::Duration};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    struct Lease(OwnedHttpGrant);
+    impl OwnedLlamaLease for Lease {
+        fn grant(&self) -> &OwnedHttpGrant {
+            &self.0
+        }
+        fn stop(self: Box<Self>) -> AdapterFuture<'static, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_owned_loopback_delivery_reaches_tuning_measurement_without_hardware_claim() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let service = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            stream.set_nodelay(true).unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            for expected in ["GET /v1/models", "POST /tokenize", "POST /completion"] {
+                line.clear();
+                stream.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(expected), "{line:?}");
+                let mut content_length = 0;
+                let mut authorized = false;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        content_length = length.trim().parse::<usize>().unwrap();
+                    }
+                    authorized |= line.trim_end() == "authorization: Bearer fixture-local";
+                }
+                assert!(authorized && content_length < 128 * 1024);
+                let mut request_body = vec![0; content_length];
+                stream.read_exact(&mut request_body).await.unwrap();
+                let (body, content_type) = if expected == "GET /v1/models" {
+                    (r#"{"data":[{"id":"local-fixture"}]}"#, "application/json")
+                } else if expected == "POST /tokenize" {
+                    let input: serde_json::Value = serde_json::from_slice(&request_body).unwrap();
+                    assert_eq!(input["parse_special"], false);
+                    (r#"{"tokens":[104,123,536,2]}"#, "application/json")
+                } else {
+                    let input: serde_json::Value = serde_json::from_slice(&request_body).unwrap();
+                    assert_eq!(input["prompt"].as_array().unwrap().len(), 128);
+                    assert_eq!(input["n_predict"], 64);
+                    assert_eq!(input["cache_prompt"], false);
+                    (concat!(
+                        "data: {\"stop\":false,\"content\":\"one\",\"tokens\":[42]}\n\n",
+                        "data: {\"stop\":true,\"tokens_evaluated\":128,\"tokens_predicted\":64,",
+                        "\"timings\":{\"prompt_n\":128,\"prompt_ms\":0.5,\"predicted_n\":63,\"predicted_ms\":1.2}}\n\n"
+                    ),"text/event-stream")
+                };
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\r\n",
+                    body.len()
+                );
+                stream.get_mut().write_all(header.as_bytes()).await.unwrap();
+                if expected == "POST /completion" {
+                    let split = body.find("\n\n").unwrap() + 2;
+                    tokio::time::sleep(Duration::from_millis(4)).await;
+                    stream
+                        .get_mut()
+                        .write_all(&body.as_bytes()[..split])
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(4)).await;
+                    stream
+                        .get_mut()
+                        .write_all(&body.as_bytes()[split..])
+                        .await
+                        .unwrap();
+                } else {
+                    stream.get_mut().write_all(body.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let (_stop_worker, liveness) = watch::channel(false);
+        let (_stop_measurement, cancel) = watch::channel(false);
+        let grant = OwnedHttpGrant::new(
+            port,
+            "local-fixture".into(),
+            "fixture-local".into(),
+            liveness,
+        )
+        .unwrap();
+        let mut worker = Worker {
+            lease: Box::new(Lease(grant)),
+            cached: None,
+        };
+        let workload = Workload::default();
+        let check = worker
+            .measure(workload, cancel, Instant::now() + Duration::from_secs(4))
+            .await
+            .unwrap()
+            .checked(workload)
+            .unwrap();
+        service.await.unwrap();
+        assert!(
+            check.first_token_ms.unwrap() > 0.0 && check.first_token_ms == check.first_output_ms
+        );
+        // Delivery may legitimately coalesce two flushed frames; never
+        // invent a token-by-token timing that the client did not see.
+        assert!(check.elapsed_ms >= check.first_token_ms.unwrap());
+        assert_eq!(check.generated_tokens, 64);
+        assert!(check.prefill_tokens_per_second.is_some());
+        assert_eq!(worker.process_peak_rss().await.unwrap(), None);
+    }
+}

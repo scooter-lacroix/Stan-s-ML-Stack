@@ -1,8 +1,11 @@
 //! Public Hugging Face model metadata and opt-in app-owned model data.
 //! No renderer-provided filesystem paths, network endpoints, tokens, or code.
+pub(crate) mod chat_metadata;
 mod download;
 mod gguf;
 mod hub;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod launch_view;
 mod storage;
 #[cfg(windows)]
 mod win_storage;
@@ -279,6 +282,11 @@ impl ModelStore {
         self.inner.storage.resolve_cancelable(handle, canceled)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn check_sweep_current(&self, model: &VerifiedModel) -> Result<()> {
+        self.inner.storage.check_sweep_current(model)
+    }
+
     pub fn recommend(
         &self,
         request: RecommendRequest,
@@ -395,3 +403,6 @@ mod tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod transport_qa;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use tests::verified_fd_fixture;

@@ -2617,7 +2617,12 @@ dependencies = [
 name = "rusty-stack-desktop-engine"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "flate2",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "rustls",
  "serde",

@@ -1,0 +1,477 @@
+//! Typed, opt-in inference benchmarking. No user service, path, executable,
+//! address or prompt can be supplied by the renderer. Worker adapters are Rust
+//! only and must use the same trusted native launch/cleanup authority as serving.
+mod contract;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod host_scope;
+pub mod llama_backend;
+pub mod llama_protocol;
+mod manager;
+mod metrics;
+mod runner;
+pub use contract::*;
+pub use manager::{InteractivePlan, ManagerAuthority};
+pub use metrics::*;
+use serde::Serialize;
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+use tokio::{sync::watch, time::Instant};
+
+pub type AdapterFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Unavailable>> + Send + 'a>>;
+
+/// The adapter must exclusively reserve a new benchmarking worker (no attach,
+/// no reuse of active chat processes) and re-attest target+profile at launch.
+/// Dropping either the start future or worker must stop/reap only its owned process.
+pub trait TuningBackend: Send + Sync {
+    fn inventory(&self) -> AdapterFuture<'_, Inventory>;
+    fn prepare<'a>(
+        &'a self,
+        target: &'a Target,
+        cancel: watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> AdapterFuture<'a, Box<dyn TuningSweep + 'a>>;
+}
+
+/// An ephemeral prepared authority held only by one benchmark run. Each
+/// case still obtains a new isolated process, socket, and stop-on-drop lease.
+pub trait TuningSweep: Send + Sync {
+    fn start<'a>(
+        &'a self,
+        profile: &'a Profile,
+        cancel: watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> AdapterFuture<'a, Box<dyn TuningWorker>>;
+}
+
+pub trait TuningWorker: Send {
+    /// Must run the exact tokenized prompt family with no remote requests or
+    /// prompt-cache carryover. Metrics must come from actual observations.
+    fn measure(
+        &mut self,
+        workload: Workload,
+        cancel: watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> AdapterFuture<'_, Sample>;
+    /// A single kernel observation before stopping one successfully measured case.
+    /// No per-token monitor or background task. No data is not equivalent to zero.
+    fn process_peak_rss(&mut self) -> AdapterFuture<'_, Option<u64>>;
+    fn stop(self: Box<Self>) -> AdapterFuture<'static, ()>;
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CasePlan {
+    pub kind: CaseKind,
+    pub profile: Profile,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Plan {
+    pub id: String,
+    pub target: Target,
+    pub workload: Workload,
+    pub cases: Vec<CasePlan>,
+    pub maximum_seconds: u64,
+    pub warmups_per_case: u8,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Stage {
+    Starting,
+    WarmingUp,
+    Measuring,
+    Stopping,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    pub run_id: String,
+    pub case_index: usize,
+    pub case_count: usize,
+    pub stage: Stage,
+    pub recorded_samples: usize,
+    pub samples_per_case: u8,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProfileAction {
+    Apply,
+    Revert,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfilePlan {
+    pub id: String,
+    pub target: Target,
+    pub action: ProfileAction,
+    pub before: Option<Profile>,
+    pub after: Option<Profile>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileState {
+    pub target_id: String,
+    pub fingerprint: Fingerprint,
+    pub active: Option<Profile>,
+    pub can_revert: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Workspace {
+    #[serde(flatten)]
+    pub inventory: Inventory,
+    pub profiles: Vec<ProfileState>,
+}
+
+#[derive(Clone)]
+struct Applied {
+    target: Target,
+    active: Profile,
+    previous: Option<Profile>,
+    can_revert: bool,
+}
+
+impl Applied {
+    fn receipt(&self) -> ProfileState {
+        ProfileState {
+            target_id: self.target.id.clone(),
+            fingerprint: self.target.fingerprint.clone(),
+            active: Some(self.active.clone()),
+            can_revert: self.can_revert,
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    sequence: u64,
+    pending_review: Option<u64>,
+    run_plan: Option<Plan>,
+    profile_plan: Option<ProfilePlan>,
+    active: Option<(String, watch::Sender<bool>)>,
+    recent: Option<RunReport>,
+    applied: Option<Applied>,
+}
+
+impl State {
+    fn applied_for(&self, target: &Target) -> Option<&Applied> {
+        self.applied
+            .as_ref()
+            .filter(|entry| &entry.target == target)
+    }
+
+    fn reserve_review(&mut self) -> Result<u64, String> {
+        // Starting either review invalidates both old kinds, even when
+        // this request is later rejected or dropped before its lookup ends.
+        self.pending_review = None;
+        self.run_plan = None;
+        self.profile_plan = None;
+        if self.active.is_some() {
+            return Err("Finish or cancel the active benchmark.".into());
+        }
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or("The session has exhausted its benchmark plans; restart Desktop.")?;
+        self.pending_review = Some(self.sequence);
+        Ok(self.sequence)
+    }
+
+    fn finish_review(&mut self, reservation: u64) -> Result<String, String> {
+        if self.pending_review != Some(reservation) {
+            return Err("A newer benchmark or profile review replaced this request.".into());
+        }
+        self.pending_review = None;
+        Ok(format!("tuning-{reservation}"))
+    }
+}
+
+struct ActiveRun<'a> {
+    owner: &'a InferenceTuning,
+    id: String,
+}
+impl Drop for ActiveRun<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.owner.state.lock() {
+            if state.active.as_ref().is_some_and(|(id, _)| id == &self.id) {
+                if let Some((_, cancel)) = state.active.take() {
+                    cancel.send_replace(true);
+                }
+            }
+        }
+    }
+}
+
+pub struct InferenceTuning {
+    backend: Arc<dyn TuningBackend>,
+    state: Mutex<State>,
+}
+
+impl InferenceTuning {
+    pub fn new(backend: Arc<dyn TuningBackend>) -> Self {
+        Self {
+            backend,
+            state: Mutex::default(),
+        }
+    }
+
+    fn state(&self) -> Result<MutexGuard<'_, State>, String> {
+        self.state
+            .lock()
+            .map_err(|_| "The benchmark session is unavailable.".into())
+    }
+
+    pub async fn inventory(&self) -> Inventory {
+        tokio::time::timeout(Duration::from_secs(8), self.backend.inventory())
+            .await
+            .unwrap_or(Err(Unavailable::Deadline))
+            .unwrap_or_else(Inventory::unavailable)
+            .validated()
+    }
+
+    pub async fn workspace(&self) -> Workspace {
+        let inventory = self.inventory().await;
+        let profiles = self
+            .state()
+            .ok()
+            .and_then(|state| {
+                let entry = state.applied.as_ref()?;
+                inventory
+                    .targets
+                    .contains(&entry.target)
+                    .then(|| entry.receipt())
+            })
+            .into_iter()
+            .collect();
+        Workspace {
+            inventory,
+            profiles,
+        }
+    }
+
+    async fn lookup(&self, id: &str) -> Result<Target, String> {
+        if !valid_id(id) {
+            return Err("The requested benchmark target is unknown.".into());
+        }
+        let current = self.inventory().await;
+        if let Some(reason) = current.unavailable {
+            return Err(reason.to_string());
+        }
+        current
+            .targets
+            .into_iter()
+            .find(|target| target.id == id)
+            .ok_or_else(|| Unavailable::IdentityChanged.to_string())
+    }
+
+    pub async fn preview(&self, request: RunRequest) -> Result<Plan, String> {
+        let reservation = self.state()?.reserve_review()?;
+        let target = self.lookup(&request.target_id).await?;
+        let cases = runner::lay_out(&request, &target)?;
+        let mut state = self.state()?;
+        let plan = Plan {
+            id: state.finish_review(reservation)?,
+            target,
+            workload: request.workload,
+            cases,
+            maximum_seconds: RUN_SECONDS,
+            warmups_per_case: 1,
+        };
+        state.run_plan = Some(plan.clone());
+        Ok(plan)
+    }
+
+    pub async fn run(
+        &self,
+        id: &str,
+        confirmed: bool,
+        progress: &(dyn Fn(Progress) + Send + Sync),
+    ) -> Result<RunReport, String> {
+        if !confirmed || !valid_id(id) {
+            return Err("Review and confirm an actual benchmark plan first.".into());
+        }
+        let (plan, cancel, _active) = {
+            let mut state = self.state()?;
+            if state.active.is_some() {
+                return Err("Finish or cancel the active benchmark.".into());
+            }
+            if !state.run_plan.as_ref().is_some_and(|plan| plan.id == id) {
+                return Err(
+                    "The benchmark plan expired. Review the current settings again.".into(),
+                );
+            }
+            let plan = state.run_plan.take().ok_or("The benchmark plan expired.")?;
+            let (signal, cancel) = watch::channel(false);
+            state.active = Some((id.to_owned(), signal));
+            state.recent = None;
+            let active = ActiveRun {
+                owner: self,
+                id: id.to_owned(),
+            };
+            (plan, cancel, active)
+        };
+        if self.lookup(&plan.target.id).await? != plan.target {
+            return Err(Unavailable::IdentityChanged.to_string());
+        }
+        let report = runner::run(&*self.backend, plan, &cancel, progress).await;
+        self.state()?.recent = Some(report.clone());
+        Ok(report)
+    }
+
+    pub fn cancel(&self, id: &str) -> bool {
+        self.state()
+            .ok()
+            .and_then(|state| {
+                state
+                    .active
+                    .as_ref()
+                    .filter(|(active, _)| active == id)
+                    .map(|(_, signal)| !signal.send_replace(true))
+            })
+            .unwrap_or(false)
+    }
+
+    pub async fn profile_preview(&self, request: ProfileRequest) -> Result<ProfilePlan, String> {
+        let (reservation, target_id) = {
+            let mut state = self.state()?;
+            let reservation = state.reserve_review()?;
+            let target_id = match &request {
+                ProfileRequest::UseCandidate { run_id, .. } => state
+                    .recent
+                    .as_ref()
+                    .filter(|run| &run.id == run_id)
+                    .map(|run| run.target.id.clone())
+                    .ok_or("Only the latest measured run can change the profile.")?,
+                ProfileRequest::Revert { target_id } => target_id.clone(),
+            };
+            (reservation, target_id)
+        };
+        let current = self.lookup(&target_id).await?;
+        let mut state = self.state()?;
+        let id = state.finish_review(reservation)?;
+        let applied = state.applied_for(&current);
+        let before = applied.map(|entry| entry.active.clone());
+        let (action, after) = match request {
+            ProfileRequest::UseCandidate { run_id, case_index } => {
+                let measured=state.recent.as_ref().filter(|run|run.target==current && run.id==run_id && !run.cancelled)
+                    .and_then(|run|run.cases.get(case_index))
+                    .filter(|entry|entry.kind==CaseKind::Candidate && entry.comparable)
+                    .ok_or("Only a complete, comparable measurement on this exact target can be applied.")?;
+                if before.as_ref() == Some(&measured.profile) {
+                    return Err(
+                        "This measured profile is already active for future app-owned launches."
+                            .into(),
+                    );
+                }
+                (ProfileAction::Apply, Some(measured.profile.clone()))
+            }
+            ProfileRequest::Revert { .. } => {
+                let prior = applied
+                    .filter(|entry| entry.can_revert)
+                    .ok_or("No current profile can be reverted for this target.")?;
+                (ProfileAction::Revert, prior.previous.clone())
+            }
+        };
+        let plan = ProfilePlan {
+            id,
+            target: current,
+            action,
+            before,
+            after,
+        };
+        state.profile_plan = Some(plan.clone());
+        Ok(plan)
+    }
+
+    pub async fn profile_apply(&self, id: &str, confirmed: bool) -> Result<ProfileState, String> {
+        if !confirmed || !valid_id(id) {
+            return Err("Review and confirm the profile change first.".into());
+        }
+        let selection = {
+            let state = self.state()?;
+            state
+                .profile_plan
+                .as_ref()
+                .filter(|plan| plan.id == id)
+                .map(|plan| plan.target.clone())
+                .ok_or("The profile review expired. Prepare a new review.")?
+        };
+        if self.lookup(&selection.id).await? != selection {
+            return Err(Unavailable::IdentityChanged.to_string());
+        }
+        let mut state = self.state()?;
+        if state.active.is_some()
+            || !state
+                .profile_plan
+                .as_ref()
+                .is_some_and(|plan| plan.id == id)
+        {
+            return Err("The profile review expired. Prepare a new review.".into());
+        }
+        let ProfilePlan {
+            target,
+            action,
+            before,
+            after,
+            ..
+        } = state
+            .profile_plan
+            .take()
+            .ok_or("The profile review expired.")?;
+        let can_revert = matches!(action, ProfileAction::Apply);
+        // Only one exact stopped generation can authorize a next launch.
+        // Replacing it cannot preserve a previous profile from another target.
+        state.applied = after.clone().map(|active| Applied {
+            target,
+            active,
+            previous: if can_revert { before } else { None },
+            can_revert,
+        });
+        Ok(ProfileState {
+            target_id: selection.id,
+            fingerprint: selection.fingerprint,
+            active: after,
+            can_revert,
+        })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn has_applied_profile(&self, id: &str) -> bool {
+        self.state().is_ok_and(|state| {
+            state
+                .applied
+                .as_ref()
+                .is_some_and(|entry| entry.target.id == id)
+        })
+    }
+
+    /// Call only from the verified app-owned foreground launch path, after
+    /// re-attesting exact Target. Never use an old frontend selection here.
+    pub fn profile_for(&self, target: &Target) -> Option<ProfileState> {
+        self.state().ok()?.applied_for(target).map(Applied::receipt)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut hex, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    hex
+}
+
+#[cfg(test)]
+mod tests;

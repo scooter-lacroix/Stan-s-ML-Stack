@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
-use std::{fmt, path::Path};
+use std::fmt;
+#[cfg(test)]
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -286,12 +288,28 @@ pub struct DownloadProgress {
 }
 
 pub struct VerifiedModel {
-    pub(crate) model: OwnedModel,
-    pub(crate) entrypoint: std::path::PathBuf,
-    pub(crate) _files: Vec<std::fs::File>,
+    pub(super) model: OwnedModel,
+    #[cfg(test)]
+    pub(super) entrypoint: std::path::PathBuf,
+    pub(super) _files: Vec<VerifiedShard>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) chat_metadata: super::chat_metadata::ChatMetadata,
+}
+
+/// Retains the actual read-only verified inode, not a path to reopen. On
+/// Windows the handle also retains the existing deny-write/deny-delete lease.
+pub(super) struct VerifiedShard {
+    pub(super) _file: std::fs::File,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) stamp: super::launch_view::ShardStamp,
 }
 impl VerifiedModel {
-    pub fn entrypoint(&self) -> &Path {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn chat_metadata(&self) -> super::chat_metadata::ChatMetadata {
+        self.chat_metadata
+    }
+    #[cfg(test)]
+    pub(super) fn entrypoint(&self) -> &Path {
         &self.entrypoint
     }
     pub fn receipt(&self) -> &OwnedModel {

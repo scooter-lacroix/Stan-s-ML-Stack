@@ -4,6 +4,10 @@ mod catalog;
 mod host;
 #[cfg(unix)]
 mod host_env;
+pub mod inference_chat;
+pub mod inference_http;
+pub mod inference_service;
+pub mod inference_tuning;
 mod install_options;
 pub mod model_store;
 mod process;

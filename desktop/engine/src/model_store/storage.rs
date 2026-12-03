@@ -1,4 +1,5 @@
 use super::{
+    chat_metadata::ChatMetadata,
     hub::{artifact_leaf, artifact_ok, downloadable_license, lower_hex, repo_ok, variant_id},
     wire::*,
 };
@@ -192,6 +193,20 @@ impl Storage {
         }
         Ok(model)
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn check_sweep_current(&self, verified: &VerifiedModel) -> Result<()> {
+        let handle = &verified.receipt().handle;
+        let current = self.read_owned(handle)?;
+        let old = verified.receipt();
+        if current.variant != old.variant
+            || current.repo != old.repo
+            || current.revision != old.revision
+            || current.license != old.license
+        {
+            return Err(storage_err());
+        }
+        verified.check_sweep_shards(&self.owned(handle))
+    }
     pub(crate) fn resolve(&self, handle: &ModelHandle) -> Result<VerifiedModel> {
         self.resolve_cancelable(handle, || false)
     }
@@ -205,8 +220,11 @@ impl Storage {
         }
         let mut model = self.read_owned(handle)?;
         let dir = self.owned(handle);
+        #[cfg(test)]
         let entrypoint = dir.join(artifact_leaf(&model.variant.files[0].name));
         let shard_count = model.variant.files.len();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let mut chat_metadata = ChatMetadata::default();
         let files = model
             .variant
             .files
@@ -214,14 +232,37 @@ impl Storage {
             .enumerate()
             .map(|(index, f)| {
                 let file = regular_open(&dir.join(artifact_leaf(&f.name)), false, false)?;
-                verify_file(file, f, index, shard_count, &canceled)
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                let stamp = super::launch_view::ShardStamp::read(&file)?;
+                let observe_chat = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+                let (file, _chat) =
+                    verify_file_impl(file, f, index, shard_count, &canceled, observe_chat)?;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    chat_metadata = if index == 0 {
+                        _chat
+                    } else {
+                        chat_metadata.corroborate(_chat)
+                    };
+                }
+
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                stamp.check(&file)?;
+                Ok(VerifiedShard {
+                    _file: file,
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    stamp,
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         model.integrity = Integrity::Verified;
         Ok(VerifiedModel {
             model,
+            #[cfg(test)]
             entrypoint,
             _files: files,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            chat_metadata,
         })
     }
     pub(crate) fn publish(&self, stage: &Path, model: &OwnedModel) -> Result<()> {
@@ -300,12 +341,42 @@ fn read_receipt(path: &Path) -> Result<OwnedModel> {
     serde_json::from_reader(file.take(MAX_RECEIPT)).map_err(|_| storage_err())
 }
 pub(crate) fn verify_file(
-    mut file: File,
+    file: File,
     planned: &ModelFile,
     index: usize,
     shard_count: usize,
     canceled: impl Fn() -> bool,
 ) -> Result<File> {
+    verify_file_impl(file, planned, index, shard_count, canceled, false).map(|(file, _)| file)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn verify_file_impl(
+    file: File,
+    planned: &ModelFile,
+    index: usize,
+    shard_count: usize,
+    canceled: impl Fn() -> bool,
+    observe_chat: bool,
+) -> Result<(File, ChatMetadata)> {
+    let metadata = verify_open_file(&file, planned, index, shard_count, canceled, observe_chat)?;
+    Ok((file, metadata))
+}
+
+/// Re-attests bytes on the original descriptor, never a pathname. Callers
+/// own the verification phase and check exact inode metadata around the read.
+pub(super) fn verify_open_file(
+    mut file: &File,
+    planned: &ModelFile,
+    index: usize,
+    shard_count: usize,
+    canceled: impl Fn() -> bool,
+    observe_chat: bool,
+) -> Result<ChatMetadata> {
     if canceled() {
         return Err(super::download::canceled());
     }
@@ -316,27 +387,47 @@ pub(crate) fn verify_file(
         ));
     }
     file.rewind().map_err(|_| storage_err())?;
-    struct Interruptible<'a, R, F>(&'a mut R, &'a F);
-    impl<R: Read, F: Fn() -> bool> Read for Interruptible<'_, R, F> {
-        fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
-            if (self.1)() {
-                Err(std::io::Error::other(
+    // BufReader may look ahead beyond the GGUF header. Hash all underlying
+    // bytes fetched by it, including lookahead, then continue the remaining
+    // range from the same open file offset. No second time-of-read or rewind
+    // can attach a different template to the subsequently verified hash.
+    struct VerifiedRead<'a, R, F> {
+        source: &'a mut R,
+        canceled: &'a F,
+        hash: &'a mut Sha256,
+        left: &'a mut u64,
+    }
+    impl<R: Read, F: Fn() -> bool> Read for VerifiedRead<'_, R, F> {
+        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            if (self.canceled)() {
+                return Err(std::io::Error::other(
                     "Managed model verification was stopped.",
-                ))
-            } else {
-                self.0.read(data)
+                ));
             }
+            let cap = (*self.left).min(bytes.len() as u64) as usize;
+            let count = self.source.read(&mut bytes[..cap])?;
+            *self.left -= count as u64;
+            self.hash.update(&bytes[..count]);
+            Ok(count)
         }
     }
-    let identity =
-        super::gguf::verify_identity(Interruptible(&mut file, &canceled), index, shard_count);
+    let mut hash = Sha256::new();
+    let mut remaining = planned.bytes;
+    let identity = super::gguf::verify_identity(
+        VerifiedRead {
+            source: &mut file,
+            canceled: &canceled,
+            hash: &mut hash,
+            left: &mut remaining,
+        },
+        index,
+        shard_count,
+        observe_chat,
+    );
     if canceled() {
         return Err(super::download::canceled());
     }
-    identity?;
-    file.rewind().map_err(|_| storage_err())?;
-    let mut hash = Sha256::new();
-    let mut remaining = planned.bytes;
+    let metadata = identity?;
     let mut scratch = vec![0u8; 128 * 1024];
     while remaining > 0 {
         if canceled() {
@@ -357,7 +448,9 @@ pub(crate) fn verify_file(
         ));
     }
     file.rewind().map_err(|_| storage_err())?;
-    Ok(file)
+    #[cfg(test)]
+    HASHED.set(HASHED.get() + 1);
+    Ok(metadata)
 }
 
 pub(crate) fn storage_err() -> ModelError {

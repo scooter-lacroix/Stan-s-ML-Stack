@@ -441,3 +441,29 @@ fn absent_and_wrong_type_app_roots_are_distinct_without_writing() {
     assert!(storage.list(None).unwrap().items.is_empty());
     assert!(!app.exists());
 }
+
+// Data-only fixtures shared with native launch ownership tests.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn verified_fd_fixture(root: &std::path::Path, shards: usize) -> VerifiedModel {
+    let data: Vec<_> = (0..shards)
+        .map(|index| {
+            let mut bytes = g(b"llama", index, shards);
+            bytes.push(index as u8);
+            bytes
+        })
+        .collect();
+    let storage = Storage::new(&root.join("verified-fd-models")).unwrap();
+    let review = plan(&data);
+    let handle = review.variant.id.handle();
+    let source = Fixture {
+        bytes: data,
+        requests: RefCell::default(),
+        tag: TAG,
+        override_byte: false,
+    };
+    download::execute(&storage, &source, review, &AtomicBool::new(false), &|_| {
+        true
+    })
+    .unwrap();
+    storage.resolve(&handle).unwrap()
+}
