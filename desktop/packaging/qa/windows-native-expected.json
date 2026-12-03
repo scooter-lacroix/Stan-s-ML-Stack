@@ -18,6 +18,7 @@
     "name": "AMD NR Launcher",
     "category": "Gaming",
     "installLabel": "Install original launcher",
+    "installUnavailable": "Launcher 0.3.5.129 is no longer offered in the pinned publisher release. Rusty Stack does not install an unreviewed replacement.",
     "source": "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/tag/Alpha0.3.5.8.30"
   }
 ]

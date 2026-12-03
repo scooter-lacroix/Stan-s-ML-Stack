@@ -54,7 +54,7 @@ use windows_sys::Win32::{
 
 mod attachment;
 use attachment::lease_installed_executable;
-pub(crate) use attachment::{attachment_allows_load, check_attachment, save_attachment_for_shell};
+pub(crate) use attachment::{attachment_allows_load, check_attachment};
 #[cfg(test)]
 use attachment::{attachment_source, has_internet_zone, require_internet_mark};
 

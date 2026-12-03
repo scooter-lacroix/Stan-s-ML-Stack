@@ -80,9 +80,14 @@ function recipesFrom(source) {
     if (!isId(raw?.id) || recipes.has(raw.id)) continue;
     const name=text(raw.name,100), category=text(raw.category,48);
     if (!name || !category) continue;
+    // An omitted state is the original approved schema-1 offer. A malformed
+    // explicit state is not permission to present an Install action.
+    const offer=raw.installAvailability;
+    const installUnavailable=offer===undefined ? "" :
+      (offer?.state==="unavailable" && text(offer.reason)) || "This build has no reviewed download for this recipe.";
     recipes.set(raw.id,{id:raw.id,name,category,search:(name+" "+category+" "+raw.id).toLowerCase(),version:text(raw.version,80),
       summary:text(raw.summary),source:text(raw.source,400),bytes:fileBytes(raw.downloadBytes),
-      installLabel:text(raw.installLabel,100),verification:text(raw.verification,400),scope:text(raw.scope,400),
+      installUnavailable,installLabel:text(raw.installLabel,100),verification:text(raw.verification,400),scope:text(raw.scope,400),
       imageKinds:raw.id===graphicsId ? approvedImageKinds(raw.imageKinds) : [],
       credits:raw.id===graphicsId && typeof raw.credits==="string" && /\S/u.test(raw.credits) ? raw.credits : ""});
   }
@@ -130,7 +135,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (loadState==="ready") return {title:"Native discovery complete",detail:"Detected components are not necessarily verified. Run an individual verification where available.",tone:"ok"};
     return {title:"Ready to check this PC",detail:"This looks only at Windows (this PC). WSL packages do not count as Windows installations.",tone:"neutral"};
   }
-  const mayInstall = recipe => available && Boolean(recipe?.installLabel && recipe.source && recipe.scope);
+  const mayInstall = recipe => available && Boolean(recipe?.installLabel && !recipe.installUnavailable && recipe.source && recipe.scope);
   const checking = () => loadState==="loading" || Boolean(job);
   function managed(recipe) {
     if (loadState!=="ready") return null;
@@ -274,9 +279,12 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     nativeLibrary.filter(query,nativeCategory,emptyMessage);
   }
   function libraryItems() {
-    return [...recipes.values()].map(recipe=>({id:recipe.id,title:recipe.name,label:recipe.category,
-      category:recipe.category,search:recipe.search,version:recipe.version,
-      status:proofsFor(recipe).map(proof=>proof.label).join(" · "),native:true}));
+    return [...recipes.values()].map(recipe=>{
+      const labels=proofsFor(recipe).map(proof=>proof.label);
+      if (recipe.installUnavailable) labels.push("Install unavailable");
+      return {id:recipe.id,title:recipe.name,label:recipe.category,category:recipe.category,
+        search:recipe.search,version:recipe.version,status:labels.join(" · "),native:true};
+    });
   }
   function nativeRecipeDetails(item) {
     const recipe=recipes.get(item.id);
@@ -291,7 +299,8 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       +libraryFacts([["Component ID",recipe.id],["Category",recipe.category],["Recipe version",recipe.version||"Not reported"],
         ["Observation",verifiedResult?.detail || finding?.detail || "Check this PC to discover installed components."],
         [loadState==="ready"?"Observed location":"Last known location",observed],["Managed generation",selected?.generation],
-        ["Publisher source",recipe.source],["Download size",bytesLabel(recipe.bytes)],
+        ["Publisher source",recipe.source],["Fresh install",recipe.installUnavailable],
+        ["Download size",recipe.installUnavailable?"":bytesLabel(recipe.bytes)],
         ["Per-user scope",recipe.scope],["Verification",recipe.verification]])
       +recipeActions(recipe)+graphicsNote(recipe)+(recipe.credits?stageCreditsMarkup():'');
   }

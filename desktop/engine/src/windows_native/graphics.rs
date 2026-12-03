@@ -58,6 +58,7 @@ const AMD_NR: ComponentRecipe = ComponentRecipe {
     image_kinds: Some(&["mix", "transfer", "residual", "temporal"]),
     credits: AMD_NR_RENDERER_CREDITS,
     install_label: "Install bundled image stages",
+    install_availability: super::InstallAvailability::Available,
     verification: "WARP software Direct3D self-test and an independent physical-adapter self-test when selected.",
     scope: "Internal owner-held build only. RGB PFM files only. No game access, neural inference, models, upscaling or frame generation.",
 };

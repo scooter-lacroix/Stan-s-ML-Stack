@@ -103,6 +103,7 @@ jobs:
           node desktop/tests/ui/preferences-smoke.mjs
           node desktop/tests/ui/advanced-install-smoke.mjs
           node desktop/tests/ui/windows-guide-layout.mjs
+          node desktop/tests/ui/amd-nr-launcher-availability.mjs
           python3 -B desktop/packaging/qa/models_installed.test.py
           python3 -B desktop/packaging/qa/marketplace_installed.test.py
           python3 -B desktop/packaging/qa/inference_installed.test.py

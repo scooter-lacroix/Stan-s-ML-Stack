@@ -6,8 +6,11 @@ const defaultView = () => ({route:"NativeDefault",target:"Windows (this PC)",sel
   status:"Ready to check this PC",readOnly:true,nativeKeys:[]});
 const reviews = () => ({route:"NativeReadOnly",target:"Windows (this PC)",selectionMethod:"ValuePattern",
   discovery:"Native discovery complete",typedFilter:"rocm",clearedFilter:true,legacyManifestPresent:false,
-  installExecuted:false,optionalWslExercised:false,reviews:requiredNativeRecipes.map(({id,name,category,source})=>({
-    id,name,category,source,status:"Not installed",review:"opened",cancel:"Escape",confirmed:false
+  installExecuted:false,optionalWslExercised:false,reviews:requiredNativeRecipes.map(({id,name,category,source,installUnavailable})=>({
+    id,name,category,source,status:"Not installed",confirmed:false,
+    ...(installUnavailable
+      ? {review:"unavailable",reason:installUnavailable,installControlPresent:false,closeControlObserved:true}
+      : {review:"opened",cancel:"Escape"})
   }))});
 const snapshots = () => {
   const sample={rootPresent:false,componentsPresent:false,userPath:{present:false},
@@ -22,13 +25,15 @@ test("installed native default requires an actual selector observation and no us
   assert.throws(()=>validateNativeDefault({...defaultView(),nativeKeys:["Enter"]}));
 });
 
-test("native read-only qualification needs actual typing and exact canceled sources across all three categories",()=>{
+test("native read-only qualification distinguishes canceled consent from the unavailable exact Gaming install",()=>{
   validateNativeReadOnly(reviews());
   for (const edit of [
     x=>{x.legacyManifestPresent=true;},x=>{x.typedFilter="";},x=>{x.clearedFilter=false;},
     x=>{x.installExecuted=true;},x=>{x.optionalWslExercised=true;},
     x=>{x.reviews[0].source="https://example.invalid/";},x=>{x.reviews.pop();},
-    x=>{x.reviews[1].confirmed=true;},x=>{x.reviews[2].status="Verified";}
+    x=>{x.reviews[1].confirmed=true;},x=>{x.reviews[2].status="Verified";},
+    x=>{x.reviews[2].review="opened";},x=>{x.reviews[2].installControlPresent=true;},
+    x=>{x.reviews[2].reason="generic";},x=>{x.reviews[2].closeControlObserved=false;}
   ]) {
     const candidate=reviews(); edit(candidate);
     assert.throws(()=>validateNativeReadOnly(candidate));

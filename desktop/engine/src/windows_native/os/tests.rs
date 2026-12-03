@@ -375,7 +375,6 @@ fn requires_real_ads_without_rewriting_mark() {
     assert!(blocked.contains("requires standard Windows Shell handling"));
     assert_eq!(fs::read(&ads).unwrap(), before);
     assert!(check_attachment(&exe, "http://unsafe.example/test.exe").is_err());
-    assert!(save_attachment_for_shell(&exe, "http://unsafe.example/test.exe").is_err());
     assert!(attachment_allows_load(&exe, "https://example.com/test.exe").is_err());
     assert_eq!(fs::read(&ads).unwrap(), before);
     assert_eq!(fs::read(&exe).unwrap(), b"inert fixture");

@@ -26,6 +26,28 @@ pub(crate) use installer::download;
 #[cfg(windows)]
 pub(crate) use os::run_owned;
 
+/// An unavailable offer is still a registered recipe for checking or removing
+/// its existing managed generation. Availability is independent of local state.
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum InstallAvailability {
+    Available,
+    Unavailable { reason: &'static str },
+}
+impl InstallAvailability {
+    fn is_available(&self) -> bool {
+        matches!(self, Self::Available)
+    }
+
+    #[cfg(any(windows, test))]
+    fn admit(&self, operation: Operation) -> Result<(), &'static str> {
+        match (self, operation) {
+            (Self::Unavailable { reason }, Operation::Install) => Err(reason),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComponentRecipe {
@@ -37,6 +59,8 @@ pub struct ComponentRecipe {
     pub source: &'static str,
     pub download_bytes: u64,
     pub install_label: &'static str,
+    #[serde(skip_serializing_if = "InstallAvailability::is_available")]
+    pub install_availability: InstallAvailability,
     pub verification: &'static str,
     pub scope: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -146,5 +170,27 @@ pub async fn apply(
     {
         let _ = (id, operation, generation, backend, cancel, progress);
         Err("This operation requires a native Windows desktop installation.".into())
+    }
+}
+
+#[cfg(test)]
+mod availability_tests {
+    use super::*;
+
+    #[test]
+    fn blocked_offer_refuses_only_install() {
+        let offer = InstallAvailability::Unavailable {
+            reason: "Pinned release unavailable.",
+        };
+        assert_eq!(
+            offer.admit(Operation::Install),
+            Err("Pinned release unavailable.")
+        );
+        assert_eq!(offer.admit(Operation::Verify), Ok(()));
+        assert_eq!(offer.admit(Operation::Remove), Ok(()));
+        assert_eq!(
+            InstallAvailability::Available.admit(Operation::Install),
+            Ok(())
+        );
     }
 }

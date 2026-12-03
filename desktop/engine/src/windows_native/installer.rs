@@ -1,6 +1,6 @@
 use super::{
-    archive, os, paths, store, ComponentRecipe, Context, Discovery, InstallProgress, Observer,
-    Operation, Outcome, Status,
+    archive, os, paths, store, ComponentRecipe, Context, Discovery, InstallAvailability,
+    InstallProgress, Observer, Operation, Outcome, Status,
 };
 use crate::windows_python;
 use sha2::{Digest, Sha256};
@@ -25,7 +25,7 @@ pub(super) const HIP_KPACK_SHA: &str =
     "453b5d4344996b3629eb431d7f89276344dd34a5b94224de61be60d256227e9a";
 const ROCM_EXPANDED: u64 = 16_333_916_110;
 const ROCM_COUNT: usize = 17_177;
-const LAUNCHER_URL: &str = "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.8.30/AMDNR-Launcher-0.3.5.129.exe";
+const LAUNCHER_UNAVAILABLE: &str = "Launcher 0.3.5.129 is no longer offered in the pinned publisher release. Rusty Stack does not install an unreviewed replacement.";
 const LAUNCHER_SHA: &str = "0819e172e0de0b7f6e90a19f00388cb7cb7efc16c57db4c6b6b62e2494710ccd";
 const LAUNCHER_NAME: &str = "AMDNR-Launcher-0.3.5.129.exe";
 const CRITICAL: &[(&str, &str)] = &[
@@ -52,6 +52,7 @@ const BASE: &[ComponentRecipe] = &[
         source: "https://rocm.docs.amd.com/en/docs-10.2.0/install/rocm.html",
         download_bytes: 5_617_984_006,
         install_label: "Install ROCm SDK",
+        install_availability: InstallAvailability::Available,
         verification: "Checks the pinned Windows runtime, release file and HIP diagnostic. Device verification is separate and requires an AMD driver and GPU.",
         scope: "Downloads approximately 5.62 GB; unpacked SDK 16.33 GB. Installs under your user’s Local AppData. Shell activation is optional and temporary. No machine PATH, security settings, existing SDK or driver is changed.",
     },
@@ -62,10 +63,11 @@ const BASE: &[ComponentRecipe] = &[
         name: "AMD NR Launcher",
         version: "0.3.5.129",
         category: "Gaming",
-        summary: "Install the original 3zwr1 Windows launcher directly from its publisher. Not the neural runtime or the Rusty Stack graphics port.",
+        summary: "The standalone 3zwr1 Windows launcher, separate from the neural runtime and the Rusty Stack graphics port.",
         source: "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/tag/Alpha0.3.5.8.30",
         download_bytes: 78_790_064,
-        install_label: "Install original launcher",
+        install_label: "",
+        install_availability: InstallAvailability::Unavailable { reason: LAUNCHER_UNAVAILABLE },
         verification: "Checks the installed executable against its published release SHA-256 without launching it or connecting to a game.",
         scope: "Per-user standalone launcher only. No game scan, changes to a game, model download, automatic launch or security-policy change.",
     },
@@ -189,7 +191,6 @@ pub(crate) async fn download(
     use tokio::io::{AsyncWriteExt, BufWriter};
     let allowed = [
         "https://stable.repo.amd.com/rocm/",
-        "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/",
         "https://files.pythonhosted.org/packages/",
     ];
     if bytes == 0
@@ -416,6 +417,7 @@ pub(super) async fn apply(
     if backend.is_some() && (id != "amd-nr-stage" || !matches!(op, Operation::Verify)) {
         return Err("A graphics backend is not part of this operation.".into());
     }
+    r.install_availability.admit(op)?;
     if matches!(op, Operation::Install) && generation.is_some() {
         return Err("A new installation cannot target an arbitrary generation.".into());
     }
@@ -527,30 +529,26 @@ pub(super) async fn apply(
         } else {
             windows_python::install(id, &ctx).await?
         }
-    } else {
-        let rocm = id == "rocm";
-        let url = if rocm { ROCM_URL } else { LAUNCHER_URL };
-        let sha = if rocm { ROCM_SHA } else { LAUNCHER_SHA };
-        let temp = if rocm {
-            stage.work.join("sdk.tar.gz")
-        } else {
-            stage.payload.join(LAUNCHER_NAME)
-        };
-        download(url, r.download_bytes, sha, &temp, &cancel, &*observer).await?;
+    } else if id == "rocm" {
+        let temp = stage.work.join("sdk.tar.gz");
+        download(
+            ROCM_URL,
+            r.download_bytes,
+            ROCM_SHA,
+            &temp,
+            &cancel,
+            &*observer,
+        )
+        .await?;
         let payload = stage.payload.clone();
         let c = cancel.clone();
         let prog = observer.clone();
         pulse("Checking Windows attachment policy", 0, None, &*observer);
         blocking(move || {
-            if !rocm {
-                os::save_attachment_for_shell(&temp, url)?;
-                pulse("Rechecking the approved bytes", 0, None, &*prog);
-                return hash_file(&temp, sha, &c);
-            }
-            os::check_attachment(&temp, url)?;
+            os::check_attachment(&temp, ROCM_URL)?;
             let mut source = archive::lease_tar(&temp, r.download_bytes)?;
             pulse("Rechecking the approved bytes", 0, None, &*prog);
-            hash_stream(&mut source, sha, &c)?;
+            hash_stream(&mut source, ROCM_SHA, &c)?;
             source
                 .rewind()
                 .map_err(|e| format!("Could not rewind the verified SDK archive: {e}"))?;
@@ -576,6 +574,8 @@ pub(super) async fn apply(
             activation(&payload)
         })
         .await?;
+    } else {
+        return Err("This native Windows recipe does not have an installer.".into());
     }
     if *cancel.borrow() {
         return Ok(canceled_before_publication());
@@ -594,7 +594,6 @@ pub(super) async fn apply(
     let detail=match id{
         "amd-nr-stage"=>"The independent local AMD NR graphics-stage port is installed with source and license notices. Verify it before processing your own images. It includes no neural model or game runtime.",
         "rocm"=>"The native AMD 10.2.0 SDK is installed. To configure an existing Command Prompt, CALL activate.cmd in the displayed folder; in PowerShell, dot-source Activate-RustyRocm.ps1 when your existing policy permits it. Only that shell changes. Use Verify to check your device; no driver, machine PATH or security settings were changed.",
-        "amd-nr-launcher"=>"The original 3zwr1 launcher is installed in the displayed folder, not running. This does not install a game runtime or models. Windows keeps its normal protections when you choose to open the launcher yourself.",
         _=>"Installed into a private component environment in the displayed folder. Existing Python environments and system settings were not changed.",
     };
     Ok(Outcome {
@@ -609,4 +608,77 @@ pub(super) async fn apply(
             .and_then(|s| s.to_str())
             .map(str::to_owned),
     })
+}
+
+#[cfg(test)]
+mod offer_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_stale_launcher_before_install_dispatch_but_keeps_maintenance() {
+        let recipe = recipes()
+            .find(|recipe| recipe.id == "amd-nr-launcher")
+            .unwrap();
+        assert_eq!(recipe.version, "0.3.5.129");
+        let offer = serde_json::to_value(recipe).unwrap();
+        assert_eq!(
+            offer["installAvailability"],
+            serde_json::json!({
+                "state": "unavailable", "reason": LAUNCHER_UNAVAILABLE,
+            })
+        );
+
+        let (_lease, cancel) = watch::channel(false);
+        let progress = Arc::new(|_| panic!("No progress or side effects are expected"));
+        let error = apply(
+            "amd-nr-launcher",
+            Operation::Install,
+            None,
+            None,
+            cancel.clone(),
+            progress.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, LAUNCHER_UNAVAILABLE);
+
+        for action in [Operation::Verify, Operation::Remove] {
+            let error = apply(
+                "amd-nr-launcher",
+                action,
+                None,
+                None,
+                cancel.clone(),
+                progress.clone(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error,
+                "Check this PC and review the exact managed generation first."
+            );
+        }
+
+        // This normal install still reaches its existing install-specific
+        // validation. Invalid generation lets the test stop before disk/HTTPS.
+        let published = recipes().find(|recipe| recipe.id == "rocm").unwrap();
+        assert!(serde_json::to_value(published)
+            .unwrap()
+            .get("installAvailability")
+            .is_none());
+        let error = apply(
+            "rocm",
+            Operation::Install,
+            Some("unreviewed"),
+            None,
+            cancel,
+            progress,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "A new installation cannot target an arbitrary generation."
+        );
+    }
 }

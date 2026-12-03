@@ -44,10 +44,12 @@ changes app source, runtime sandbox or other applications.
   WSL checkboxes. After the independent frame workload, physically invoke
   **Check this PC**, require completion, type and clear **rocm** using the
   owned search field, and verify it actually filters the unrelated cards.
-  Open the exact Foundation (**AMD ROCm SDK**), Core (**mpi4py (Microsoft
-  MPI)**) and Gaming (**AMD NR Launcher**) install reviews, check each
-  pinned publisher source and displayed scope, and send Escape without
-  approving an install. A fresh account's exact managed component store
+  Open the exact Foundation (**AMD ROCm SDK**) and Core (**mpi4py (Microsoft
+  MPI)**) install reviews, check each pinned publisher source and displayed
+  scope, and send Escape without approving an install. Inspect the Gaming
+  (**AMD NR Launcher**) recipe: verify its exact publisher source and the
+  version-specific reason the pinned file is unavailable, with no install
+  action. A fresh account's exact managed component store
   must remain absent; read-only pre/post fingerprints of the user and
   machine PATH must agree. Only those known directory presence bits and
   registry fingerprints are collected, not directory contents, actual

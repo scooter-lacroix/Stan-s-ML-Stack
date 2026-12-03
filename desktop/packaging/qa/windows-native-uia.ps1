@@ -858,7 +858,8 @@ function Read-ExpectedNativeRecipes {
         $recipe = $recipes[$index]
         if ($recipe.id -cne $required[$index] -or [string]::IsNullOrWhiteSpace($recipe.name) -or
             [string]::IsNullOrWhiteSpace($recipe.category) -or [string]::IsNullOrWhiteSpace($recipe.installLabel) -or
-            $recipe.source -cnotmatch '^https://[^\s]+$') {
+            $recipe.source -cnotmatch '^https://[^\s]+$' -or
+            (($recipe.id -ceq 'amd-nr-launcher') -ne (-not [string]::IsNullOrWhiteSpace($recipe.installUnavailable)))) {
             throw "Invalid source-backed native Windows representative recipe at position $($index+1)."
         }
     }
@@ -936,7 +937,8 @@ if ($Route -eq 'NativeReadOnly') {
         Focus-AndPressEnter $row $recipe.name
         $details = Wait-WhileForeground {
             param($nativeRecipe)
-            Find-ExactNamedScope $nativeRecipe.name $nativeRecipe.installLabel
+            $marker = if ($nativeRecipe.installUnavailable) { 'Fresh install' } else { $nativeRecipe.installLabel }
+            Find-ExactNamedScope $nativeRecipe.name $marker
         } "the selected $($recipe.category) recipe inspector" -ForegroundArguments @($recipe)
         $status='Not installed'
         foreach ($requiredDetail in @($recipe.category,$status,$recipe.source,$recipe.id)) {
@@ -945,6 +947,27 @@ if ($Route -eq 'NativeReadOnly') {
             }
         }
         $install = Find-ExactDescendant $details $recipe.installLabel
+        if ($recipe.installUnavailable) {
+            $buttonType = [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Button)
+            $detailButtons = $details.FindAll([System.Windows.Automation.TreeScope]::Descendants,$buttonType)
+            $closeCount = 0
+            $verifyName = 'Verify ' + $recipe.name
+            foreach ($detailButton in $detailButtons) {
+                $detailState = $detailButton.Current
+                if ($detailState.Name -ceq 'Close details' -and $detailState.IsEnabled) { $closeCount++ }
+                elseif ($detailState.Name -cne $verifyName -or $detailState.IsEnabled) {
+                    throw 'The unavailable launcher inspector exposed an unexpected action for a fresh profile.'
+                }
+            }
+            if ($closeCount -ne 1) { throw 'The exact launcher inspector did not expose its owned close action.' }
+            if ($null -ne $install -or $null -eq (Find-ExactDescendant $details $recipe.installUnavailable)) {
+                throw 'The AMD NR Launcher must show why its pinned release cannot be installed and offer no install action.'
+            }
+            $reviews.Add(@{id=$recipe.id;name=$recipe.name;category=$recipe.category;source=$recipe.source
+                status=$status;review='unavailable';reason=$recipe.installUnavailable;installControlPresent=$false;confirmed=$false;closeControlObserved=$true})
+            continue
+        }
         if ($install.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button) { throw 'The exact native review control was not a button.' }
         $null = Reveal-OwnedNamedControl $install $recipe.installLabel
         Focus-AndPressEnter $install $recipe.installLabel

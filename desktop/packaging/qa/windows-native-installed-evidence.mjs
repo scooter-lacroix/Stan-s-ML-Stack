@@ -26,8 +26,11 @@ export function validateNativeReadOnly(observed) {
   assert.equal(observed.optionalWslExercised,false);
   assert.deepEqual(observed.reviews,requiredNativeRecipes.map(recipe=>({
     id:recipe.id,name:recipe.name,category:recipe.category,source:recipe.source,
-    status:"Not installed",review:"opened",cancel:"Escape",confirmed:false
-  })), "The actual Foundation, Core and Gaming consent views must show the exact source and be canceled.");
+    status:"Not installed",confirmed:false,
+    ...(recipe.installUnavailable
+      ? {review:"unavailable",reason:recipe.installUnavailable,installControlPresent:false,closeControlObserved:true}
+      : {review:"opened",cancel:"Escape"})
+  })), "Exact native recipes must show their source, cancel available reviews, and expose no install action for the stale Gaming pin.");
 }
 
 export function validateNativeStoreSnapshots(snapshots) {

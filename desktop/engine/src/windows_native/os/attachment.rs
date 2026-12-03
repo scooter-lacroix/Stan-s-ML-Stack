@@ -1,9 +1,7 @@
 //! Windows Attachment Services and Internet-origin evidence for managed files.
 //! Permission to save is not permission to run code or bypass Windows execution policy.
 
-use super::{
-    check_program, exact_file_path, extension_matches, require_nonredirected_directory, wide,
-};
+use super::{exact_file_path, extension_matches, require_nonredirected_directory, wide};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
@@ -191,11 +189,16 @@ fn attachment_policy(attachment: &IAttachmentExecute) -> Result<bool, String> {
     }
 }
 
-fn save_attachment(
-    path: &Path,
-    https_source: &str,
-    allow_shell_prompt: bool,
-) -> Result<(), String> {
+/// Save and assess a pinned archive or EXE. A required prompt is a stop, not
+/// approval. Windows Save may modify/quarantine data; always reverify bytes.
+pub(crate) fn check_attachment(path: &Path, https_source: &str) -> Result<(), String> {
+    let tar = extension_matches(path, "gz")
+        && path
+            .file_stem()
+            .is_some_and(|stem| extension_matches(Path::new(stem), "tar"));
+    if !tar && !extension_matches(path, "whl") && !extension_matches(path, "exe") {
+        return Err("Unsupported downloaded attachment type.".into());
+    }
     with_attachment(path, https_source, |attachment| {
         // SAFETY: valid apartment-local interface. Normal Windows security
         // scanners may act on this file; the caller revalidates bytes afterward.
@@ -207,32 +210,12 @@ fn save_attachment(
             ));
         }
         require_internet_mark(path)?;
-        if attachment_policy(attachment)? || allow_shell_prompt {
+        if attachment_policy(attachment)? {
             Ok(())
         } else {
             Err("Windows requires its own approval prompt for this downloaded file; Rusty Stack did not open it.".into())
         }
     })
-}
-
-/// Save and assess a pinned archive or EXE. A required prompt is a stop, not
-/// approval. Windows Save may modify/quarantine data; always reverify bytes.
-pub(crate) fn check_attachment(path: &Path, https_source: &str) -> Result<(), String> {
-    let tar = extension_matches(path, "gz")
-        && path
-            .file_stem()
-            .is_some_and(|stem| extension_matches(Path::new(stem), "tar"));
-    if !tar && !extension_matches(path, "whl") && !extension_matches(path, "exe") {
-        return Err("Unsupported downloaded attachment type.".into());
-    }
-    save_attachment(path, https_source, false)
-}
-
-/// Save only. When a prompt is required, standard Windows Shell handling
-/// remains the user's later decision. This does not execute anything.
-pub(crate) fn save_attachment_for_shell(path: &Path, https_source: &str) -> Result<(), String> {
-    check_program(path)?;
-    save_attachment(path, https_source, true)
 }
 
 /// Nonmutating positive attachment-policy check for an already managed marked

@@ -20,7 +20,12 @@ function Assert-Inventory {
         ($results.category -join ',') -cne 'Foundation,Core,Gaming') {
         throw 'The production inventory loader did not yield the exact three source-backed rows.'
     }
-    foreach ($bad in @('[]',$fixture.Replace('"mpi4py"','"rocm"'),$fixture.Replace('https://pypi.org/','http://pypi.org/'))) {
+    if ($results[0].installUnavailable -or $results[1].installUnavailable -or
+        $results[2].installUnavailable -cnotmatch '^Launcher 0\.3\.5\.129 ') {
+        throw 'Only the exact stale launcher may replace the consent proof.'
+    }
+    foreach ($bad in @('[]',$fixture.Replace('"mpi4py"','"rocm"'),
+        $fixture.Replace('https://pypi.org/','http://pypi.org/'),$fixture.Replace('"installUnavailable"','"missing"'))) {
         $rejected = $false
         try { $null = Read-ExpectedNativeRecipes $bad } catch { $rejected = $true }
         if (-not $rejected) { throw 'Malformed, duplicated or incomplete inventory was accepted.' }
