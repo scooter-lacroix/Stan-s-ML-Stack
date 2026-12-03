@@ -105,6 +105,32 @@ pub(super) fn discover_checked(
     let generation_id = directory_id(&generation)?;
     check()?;
     let gpu_environment = gpu_environment(&root, &generation, uid, std::env::var_os)?;
+    let files = verify_files(&generation, uid, generation_id, check)?;
+    Ok(Artifact {
+        files: Arc::new(files),
+        generation,
+        gpu_environment,
+    })
+}
+
+/// Read and validate the pinned file set, not the environment for a launch.
+pub(super) fn verify_pinned_files(
+    home: &Path,
+    check: &impl Fn() -> Result<(), ServiceError>,
+) -> Result<(), ServiceError> {
+    check()?;
+    let (_, generation, uid) = installation(home)?;
+    check()?;
+    let generation_id = directory_id(&generation)?;
+    verify_files(&generation, uid, generation_id, check).map(drop)
+}
+
+fn verify_files(
+    generation: &Path,
+    uid: u32,
+    generation_id: (u64, u64),
+    check: &impl Fn() -> Result<(), ServiceError>,
+) -> Result<RuntimeFiles, ServiceError> {
     let bin = generation.join("bin");
     let libraries = generation.join("lib");
     for dir in [&bin, &libraries] {
@@ -122,14 +148,10 @@ pub(super) fn discover_checked(
         })
         .collect::<Result<Vec<_>, _>>()?;
     check()?;
-    Ok(Artifact {
-        files: Arc::new(RuntimeFiles {
-            executable,
-            libraries: files,
-            generation_id,
-        }),
-        generation,
-        gpu_environment,
+    Ok(RuntimeFiles {
+        executable,
+        libraries: files,
+        generation_id,
     })
 }
 
@@ -492,13 +514,10 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    #[test]
-    fn exact_layout_is_only_a_zero_byte_hint_and_known_bytes_must_still_be_verified() {
+    fn sparse_runtime_layout(home: &Path) -> (PathBuf, PathBuf, u64) {
         use std::os::unix::fs::PermissionsExt;
 
-        let home = tempfile::tempdir().unwrap();
-        assert!(matches!(hint(home.path()), Err(ServiceError::Missing(_))));
-        let generation = home.path().join(".mlstack/components/llama-cpp");
+        let generation = home.join(".mlstack/components/llama-cpp");
         let bin = generation.join("bin");
         let libraries = generation.join("lib");
         fs::create_dir_all(&bin).unwrap();
@@ -517,6 +536,14 @@ mod tests {
         for &(name, target) in fork_payload::LIBRARY_LINKS {
             symlink(target, libraries.join(name)).unwrap();
         }
+        (server, libraries, len)
+    }
+
+    #[test]
+    fn exact_layout_is_only_a_zero_byte_hint_and_known_bytes_must_still_be_verified() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(matches!(hint(home.path()), Err(ServiceError::Missing(_))));
+        let (server, libraries, len) = sparse_runtime_layout(home.path());
         let before = BYTES_READ.get();
         for _ in 0..8 {
             hint(home.path()).unwrap();
@@ -537,6 +564,37 @@ mod tests {
         assert!(
             hint(home.path()).is_err(),
             "shape detection refuses symlinked server names"
+        );
+    }
+
+    #[test]
+    fn integrity_check_reads_exact_files_even_when_gpu_scope_disallows_launch() {
+        let home = tempfile::tempdir().unwrap();
+        let (_, _, len) = sparse_runtime_layout(home.path());
+        let (root, generation, uid) = installation(home.path()).unwrap();
+        let before = BYTES_READ.get();
+        let gpu_error = gpu_environment(&root, &generation, uid, |key| {
+            (key == VISIBILITY[0]).then(OsString::new)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(gpu_error.contains("All explicit GPU visibility masks are empty"));
+        assert_eq!(BYTES_READ.get(), before);
+
+        // Native launch rejects the missing required scope independently of
+        // ambient process settings; the byte check identifies the bad file.
+        fs::write(root.join(GPU_SCOPE_REQUIRED), []).unwrap();
+        assert!(discover_checked(home.path(), &|| Ok(())).is_err());
+        assert_eq!(
+            BYTES_READ.get(),
+            before,
+            "launch scope is still checked first"
+        );
+        assert!(verify_pinned_files(home.path(), &|| Ok(())).is_err());
+        assert_eq!(
+            BYTES_READ.get(),
+            before + len as usize,
+            "explicit verification must read and reject the wrong server digest, not a launch policy"
         );
     }
 

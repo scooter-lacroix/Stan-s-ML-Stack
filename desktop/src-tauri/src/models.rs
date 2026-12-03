@@ -1,5 +1,6 @@
 //! Only the bundled local workbench can use these typed operations. The
 //! renderer cannot choose a filesystem path, arbitrary URL or credential.
+use crate::inference_commands::{FileCheckStarted, InferenceCommands};
 use rusty_stack_desktop_engine::model_store as store;
 use tauri::{ipc::Channel, AppHandle, Manager, State};
 use tokio::sync::OnceCell;
@@ -97,8 +98,19 @@ pub(crate) async fn model_list_owned(
 #[tauri::command]
 pub(crate) async fn model_verify(
     handle: store::ModelHandle,
+    events: Channel<FileCheckStarted>,
     app: AppHandle,
     models: State<'_, Models>,
+    inference: State<'_, InferenceCommands>,
 ) -> Result<store::OwnedModel> {
-    models.store(&app).await?.verify(handle).await
+    let ticket = inference.model_check_ticket()?;
+    let store = models.store(&app).await?;
+    inference
+        .verify_model_files(store, ticket, handle, events)
+        .await
+}
+
+#[tauri::command]
+pub(crate) fn model_cancel_verify(id: String, inference: State<'_, InferenceCommands>) -> bool {
+    inference.cancel_model_file_check(&id)
 }

@@ -34,7 +34,7 @@ if(!bootOnly) {
   assert.equal(acl.local,true);
   assert.equal(acl.remote,undefined);
   const permissions=new Set(acl.permissions);
-  const names=["search","inspect","recommend","review-download","download","cancel-download","list-owned","verify"];
+  const names=["search","inspect","recommend","review-download","download","cancel-download","list-owned","verify","cancel-verify"];
   assert.deepEqual([...permissions].sort(),names.map(name=>"allow-model-"+name).sort());
 }
 
@@ -111,7 +111,7 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
     const target={kind:sandbox==="flatpak"?"flatpakHost":"linux"};
     const runtime={available:true,detail:"Discovered the fixture CLI on the selected target."};
     window.__TAURI__={core:{Channel:class{},invoke:async(name,args)=>{
-      qa.calls.push([name,name==="model_download"?{request:args.request}:args??null]);
+      qa.calls.push([name,name==="model_download"?{request:args.request}:name==="model_verify"?{handle:args.handle}:args??null]);
       switch (name) {
         case "startup": return {platform,sandbox,version:"0.1.0",catalog,runtime:{available:null,detail:"Not checked yet"},capabilities:{},smokeRequired:true};
         case "probe_runtime":return {runtime,target,capabilities:{cargo:true,terminal:true}};
@@ -150,7 +150,10 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
           return {items:qa.wrongPage?[...items].reverse():items,nextCursor:remaining.length>24?items.at(-1).handle:null};
         }
         case "model_verify":
-          if(qa.rows.some(row=>row.handle===args.handle))return {...qa.rows.find(row=>row.handle===args.handle),integrity:"verified"};
+          if(qa.rows.some(row=>row.handle===args.handle)&&typeof args.events?.onmessage==="function") {
+            args.events.onmessage({id:"3".repeat(32)});
+            return {...qa.rows.find(row=>row.handle===args.handle),integrity:"verified"};
+          }
           break;
       }
       throw Error("Unexpected or malformed fixture IPC: "+name);

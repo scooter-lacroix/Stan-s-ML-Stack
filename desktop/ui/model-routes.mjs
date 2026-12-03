@@ -73,6 +73,9 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
     active=null;mounted=null;note=null;
   }
   function show(route,os,box,settings) {
+    if(models(active)&&(os!==platform||box!==sandbox||settings?.scope!==context?.scope||settings?.targetLabel!==context?.targetLabel)) {
+      catalog?.cancelVerification();
+    }
     platform=os;sandbox=box;context=settings;
     if(route===active){if(mounted===route)mount(route);return;}
     leave();active=route;

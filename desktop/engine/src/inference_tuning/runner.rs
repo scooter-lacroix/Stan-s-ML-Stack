@@ -18,6 +18,49 @@ async fn bounded<T>(
     }
 }
 
+async fn interrupt_at(deadline: Instant, mut cancel: watch::Receiver<bool>) -> Unavailable {
+    tokio::select! {
+        biased;
+        _ = cancel.wait_for(|flag| *flag) => Unavailable::Cancelled,
+        _ = tokio::time::sleep_until(deadline) => Unavailable::Deadline,
+    }
+}
+
+async fn owned_phase<T, F>(
+    work: impl Future<Output = Result<T, Unavailable>>,
+    interruption: impl Future<Output = Unavailable>,
+    stopping: impl FnOnce(),
+    settle_late: impl FnOnce(Result<T, Unavailable>) -> F,
+) -> Result<T, Unavailable>
+where
+    F: Future<Output = Result<(), Unavailable>>,
+{
+    tokio::pin!(work);
+    let reason = tokio::select! {
+        biased;
+        reason = interruption => reason,
+        result = &mut work => return result,
+    };
+    stopping();
+    // A deadline/cancel stops admitting measurements, not kernel reads or
+    // an already-born process. No successful late authority escapes here.
+    settle_late(work.await).await?;
+    Err(reason)
+}
+
+async fn settle_late_worker(
+    result: Result<Box<dyn super::TuningWorker>, Unavailable>,
+) -> Result<(), Unavailable> {
+    match result {
+        Ok(worker) => worker
+            .drain_after_interrupt()
+            .await
+            .map_err(|_| Unavailable::WorkerUnavailable),
+        Err(Unavailable::WorkerUnavailable) => Err(Unavailable::WorkerUnavailable),
+        Err(_) => Ok(()),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RunWindow<'a> {
     deadline: Instant,
@@ -56,10 +99,11 @@ async fn case(
     }
     let deadline = window.limit(START_SECONDS);
     let mut worker_peak_rss_bytes = None;
-    let result = match bounded(
-        deadline,
-        window.cancel,
+    let result = match owned_phase(
         sweep.start(profile, window.cancel.clone(), deadline),
+        interrupt_at(deadline, window.cancel.clone()),
+        || window.emit(&plan.id, index, plan, Stage::Stopping, 0),
+        settle_late_worker,
     )
     .await
     {
@@ -157,27 +201,16 @@ pub(crate) async fn run(
     let mut cases = Vec::with_capacity(plan.cases.len());
     window.emit(&plan.id, 0, &plan, Stage::Starting, 0);
     let deadline = window.limit(START_SECONDS);
-    // Never drop an in-progress hash preparation on cancellation or
-    // deadline. These stop the measurement, not an owned kernel read. The
-    // backend must join its verifier before this run can release admission.
-    let prepared = {
-        let mut preparation = backend.prepare(&plan.target, memory, cancel.clone(), deadline);
-        let mut signal = cancel.clone();
-        let outcome = tokio::select! {
-            biased;
-            _ = signal.wait_for(|flag| *flag) => Err(Unavailable::Cancelled),
-            _ = tokio::time::sleep_until(deadline) => Err(Unavailable::Deadline),
-            result = &mut preparation => Ok(result),
-        };
-        match outcome {
-            Ok(result) => result,
-            Err(reason) => {
-                window.emit(&plan.id, 0, &plan, Stage::Stopping, 0);
-                drop(preparation.await);
-                Err(reason)
-            }
-        }
-    };
+    let prepared = owned_phase(
+        backend.prepare(&plan.target, memory, cancel.clone(), deadline),
+        interrupt_at(deadline, cancel.clone()),
+        || window.emit(&plan.id, 0, &plan, Stage::Stopping, 0),
+        |late| async {
+            drop(late);
+            Ok(())
+        },
+    )
+    .await;
     let mut skip = prepared.as_ref().err().copied();
     for (index, planned) in plan.cases.iter().enumerate() {
         if *cancel.borrow() {
@@ -261,4 +294,109 @@ pub(crate) fn lay_out(
         });
     }
     Ok(cases)
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use crate::inference_tuning::{AdapterFuture, Sample, TuningWorker, Workload};
+    use std::{
+        pin::Pin,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    use tokio::sync::oneshot;
+
+    struct LateWorker {
+        stopping: oneshot::Sender<()>,
+        cleaned: oneshot::Receiver<Result<(), Unavailable>>,
+    }
+
+    impl TuningWorker for LateWorker {
+        fn measure(
+            &mut self,
+            _: Workload,
+            _: watch::Receiver<bool>,
+            _: Instant,
+        ) -> AdapterFuture<'_, Sample> {
+            panic!("An interrupted start returned a measurable worker")
+        }
+
+        fn process_peak_rss(&mut self) -> AdapterFuture<'_, Option<u64>> {
+            panic!("An interrupted start returned retained metrics")
+        }
+
+        fn stop(self: Box<Self>) -> AdapterFuture<'static, ()> {
+            panic!("Late cleanup must use the explicit interruption drain")
+        }
+
+        fn drain_after_interrupt(self: Box<Self>) -> AdapterFuture<'static, ()> {
+            Box::pin(async move {
+                self.stopping.send(()).unwrap();
+                self.cleaned.await.unwrap()
+            })
+        }
+    }
+
+    async fn must_be_pending<T>(mut work: Pin<&mut impl Future<Output = T>>) {
+        std::future::poll_fn(|cx| {
+            assert!(work.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn canceled_and_deadline_trial_starts_drain_metadata_and_any_late_child() {
+        for reason in [Unavailable::Cancelled, Unavailable::Deadline] {
+            for cleaned in [Ok(()), Err(Unavailable::WorkerUnavailable)] {
+                let stopping = AtomicBool::new(false);
+                let (interrupt, interrupted) = oneshot::channel();
+                let (admitted, ready) = oneshot::channel();
+                let (child_stopping, observe_stop) = oneshot::channel();
+                let (finish_stop, child_cleaned) = oneshot::channel();
+                let phase = owned_phase(
+                    async { ready.await.unwrap() },
+                    async { interrupted.await.unwrap() },
+                    || {
+                        assert!(!stopping.swap(true, Ordering::AcqRel));
+                    },
+                    settle_late_worker,
+                );
+                tokio::pin!(phase);
+                must_be_pending(phase.as_mut()).await;
+                interrupt.send(reason).unwrap();
+                must_be_pending(phase.as_mut()).await;
+                assert!(stopping.load(Ordering::Acquire));
+                // Only release the fake startup's metadata gate after proving
+                // the outer owning future is still pending after interruption.
+                assert!(admitted
+                    .send(Ok(Box::new(LateWorker {
+                        stopping: child_stopping,
+                        cleaned: child_cleaned,
+                    })))
+                    .is_ok());
+                must_be_pending(phase.as_mut()).await;
+                observe_stop.await.unwrap();
+                // No deadline or elapsed wait stands in for exact cleanup.
+                finish_stop.send(cleaned).unwrap();
+                let error = phase.await.err().expect("late worker cannot be measured");
+                assert_eq!(error, cleaned.err().unwrap_or(reason));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_trial_that_never_became_ready_is_not_re_admitted() {
+        let (finished, startup) = oneshot::channel();
+        let phase = owned_phase(
+            async { startup.await.unwrap() },
+            async { Unavailable::Cancelled },
+            || {},
+            settle_late_worker,
+        );
+        tokio::pin!(phase);
+        must_be_pending(phase.as_mut()).await;
+        assert!(finished.send(Err(Unavailable::Cancelled)).is_ok());
+        assert_eq!(phase.await.err(), Some(Unavailable::Cancelled));
+    }
 }

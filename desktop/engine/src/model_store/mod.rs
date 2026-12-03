@@ -7,6 +7,7 @@ mod hub;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod launch_view;
 mod storage;
+mod verification;
 #[cfg(windows)]
 mod win_storage;
 mod wire;
@@ -19,10 +20,13 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 pub use wire::*;
 
 const REVIEW_VALID: Duration = Duration::from_secs(10 * 60);
 const CACHE_ENTRIES: usize = 8;
+const MODEL_VERIFY_BASE: Duration = Duration::from_secs(90);
+const MODEL_VERIFY_BUDGET_BPS: u64 = 16 * 1024 * 1024;
 
 #[derive(Default)]
 struct Session {
@@ -35,6 +39,7 @@ struct Inner {
     hub: OnceLock<hub::Hub>,
     session: Mutex<Session>,
     metadata_active: AtomicBool,
+    hash_slot: Arc<Semaphore>,
 }
 impl Inner {
     fn hub(&self) -> &hub::Hub {
@@ -66,6 +71,7 @@ impl ModelStore {
                 hub: OnceLock::new(),
                 session: Mutex::default(),
                 metadata_active: AtomicBool::new(false),
+                hash_slot: Arc::new(Semaphore::new(1)),
             }),
         })
     }
@@ -287,14 +293,52 @@ impl ModelStore {
     }
 
     pub async fn verify(&self, handle: ModelHandle) -> Result<OwnedModel> {
+        let (_keep, stop) = watch::channel(false);
+        self.verify_cancelable(handle, stop).await
+    }
+
+    /// An explicit local library verification. It never starts a process,
+    /// persists a trust bit, or contacts the model's publisher.
+    pub async fn verify_cancelable(
+        &self,
+        handle: ModelHandle,
+        stop: watch::Receiver<bool>,
+    ) -> Result<OwnedModel> {
+        if *stop.borrow() || stop.has_changed().is_err() {
+            return Err(verification::canceled());
+        }
+        let permit = self.hash_permit()?;
+        // Metadata-only: an authorized large model must not inherit the
+        // interactive startup budget. This allows slow local storage and
+        // is not a promised read speed. The exact handle still gets a full
+        // SHA check with the same pinning as a launch.
+        let declared_bytes = self.owned_metadata(handle.clone()).await?.variant.bytes;
         let inner = self.inner.clone();
-        run_blocking(move || Ok(inner.storage.resolve(&handle)?.receipt().clone())).await
+        verification::run(
+            stop,
+            tokio::time::Instant::now() + model_verify_budget(declared_bytes),
+            permit,
+            move |canceled| {
+                Ok(inner
+                    .storage
+                    .resolve_cancelable(&handle, canceled)?
+                    .receipt()
+                    .clone())
+            },
+        )
+        .await
+    }
+
+    fn hash_permit(&self) -> Result<OwnedSemaphorePermit> {
+        self.inner.hash_slot.clone().try_acquire_owned().map_err(|_| {
+            err("busy", "The owned model files are already being checked. Try again after the check finishes.")
+        })
     }
 
     /// Runtime-side only: call at launch, not in the UI renderer. Retain the
     /// returned lease while the trusted runtime may read the immutable files.
     pub fn resolve_for_runtime(&self, handle: &ModelHandle) -> Result<VerifiedModel> {
-        self.inner.storage.resolve(handle)
+        self.resolve_for_runtime_cancelable(handle, || false)
     }
 
     /// Cancellable variant for bounded offline tuning/preflight. The caller
@@ -304,6 +348,7 @@ impl ModelStore {
         handle: &ModelHandle,
         canceled: impl Fn() -> bool,
     ) -> Result<VerifiedModel> {
+        let _permit = self.hash_permit()?;
         self.inner.storage.resolve_cancelable(handle, canceled)
     }
 
@@ -406,6 +451,10 @@ fn available_ram() -> Option<u64> {
         (unsafe { GlobalMemoryStatusEx(&mut stats) } != 0).then_some(stats.ullAvailPhys)
     }
 }
+fn model_verify_budget(bytes: u64) -> Duration {
+    MODEL_VERIFY_BASE + Duration::from_secs(bytes.div_ceil(MODEL_VERIFY_BUDGET_BPS))
+}
+
 fn stale() -> ModelError {
     err(
         "reviewRequired",

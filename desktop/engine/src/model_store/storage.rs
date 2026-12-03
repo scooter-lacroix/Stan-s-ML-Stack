@@ -175,6 +175,14 @@ impl Storage {
         Ok(model)
     }
     fn read_owned(&self, handle: &ModelHandle) -> Result<OwnedModel> {
+        self.read_owned_checked(handle, &|| false)
+    }
+    fn read_owned_checked(
+        &self,
+        handle: &ModelHandle,
+        check: &impl Fn() -> bool,
+    ) -> Result<OwnedModel> {
+        local_check(check)?;
         validate_dir_chain(&self.root)?;
         check_app_data(self.app_data()?)?;
         private_dir(&self.root)?;
@@ -182,11 +190,13 @@ impl Storage {
         let dir = self.owned(handle);
         private_dir(&dir)?;
         let model = read_receipt(&dir)?;
+        local_check(check)?;
         if &model.handle != handle {
             return Err(storage_err());
         }
         validate_receipt(&model)?;
         for file in &model.variant.files {
+            local_check(check)?;
             if plain_size(&dir.join(artifact_leaf(&file.name)))? != Some(file.bytes) {
                 return Err(storage_err());
             }
@@ -215,10 +225,7 @@ impl Storage {
         handle: &ModelHandle,
         canceled: impl Fn() -> bool,
     ) -> Result<VerifiedModel> {
-        if canceled() {
-            return Err(super::download::canceled());
-        }
-        let mut model = self.read_owned(handle)?;
+        let mut model = self.read_owned_checked(handle, &canceled)?;
         let dir = self.owned(handle);
         #[cfg(test)]
         let entrypoint = dir.join(artifact_leaf(&model.variant.files[0].name));
@@ -231,12 +238,21 @@ impl Storage {
             .iter()
             .enumerate()
             .map(|(index, f)| {
+                local_check(&canceled)?;
                 let file = regular_open(&dir.join(artifact_leaf(&f.name)), false, false)?;
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 let stamp = super::launch_view::ShardStamp::initial(&file)?;
                 let observe_chat = cfg!(all(target_os = "linux", target_arch = "x86_64"));
                 let (file, _chat) =
-                    verify_file_impl(file, f, index, shard_count, &canceled, observe_chat)?;
+                    verify_file_impl(file, f, index, shard_count, &canceled, observe_chat)
+                        .map_err(|error| {
+                            if error.code == "cancelled" {
+                                super::verification::canceled()
+                            } else {
+                                error
+                            }
+                        })?;
+                local_check(&canceled)?;
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
                     chat_metadata = if index == 0 {
@@ -255,6 +271,7 @@ impl Storage {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        local_check(&canceled)?;
         model.integrity = Integrity::Verified;
         Ok(VerifiedModel {
             model,
@@ -353,6 +370,7 @@ pub(crate) fn verify_file(
 #[cfg(test)]
 thread_local! {
     pub(super) static HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn verify_file_impl(
@@ -406,6 +424,13 @@ pub(super) fn verify_open_file(
             }
             let cap = (*self.left).min(bytes.len() as u64) as usize;
             let count = self.source.read(&mut bytes[..cap])?;
+            #[cfg(test)]
+            READ_BYTES.set(READ_BYTES.get() + count);
+            if (self.canceled)() {
+                return Err(std::io::Error::other(
+                    "Managed model verification was stopped.",
+                ));
+            }
             *self.left -= count as u64;
             self.hash.update(&bytes[..count]);
             Ok(count)
@@ -436,8 +461,16 @@ pub(super) fn verify_open_file(
         let chunk = remaining.min(scratch.len() as u64) as usize;
         file.read_exact(&mut scratch[..chunk])
             .map_err(|_| storage_err())?;
+        #[cfg(test)]
+        READ_BYTES.set(READ_BYTES.get() + chunk);
+        if canceled() {
+            return Err(super::download::canceled());
+        }
         hash.update(&scratch[..chunk]);
         remaining -= chunk as u64;
+    }
+    if canceled() {
+        return Err(super::download::canceled());
     }
     if file.read(&mut scratch[..1]).map_err(|_| storage_err())? != 0
         || lower_hex(&hash.finalize()) != planned.sha256
@@ -448,9 +481,20 @@ pub(super) fn verify_open_file(
         ));
     }
     file.rewind().map_err(|_| storage_err())?;
+    if canceled() {
+        return Err(super::download::canceled());
+    }
     #[cfg(test)]
     HASHED.set(HASHED.get() + 1);
     Ok(metadata)
+}
+
+fn local_check(canceled: &impl Fn() -> bool) -> Result<()> {
+    if canceled() {
+        Err(super::verification::canceled())
+    } else {
+        Ok(())
+    }
 }
 
 pub(crate) fn storage_err() -> ModelError {

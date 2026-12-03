@@ -324,7 +324,7 @@ pub(super) async fn verify_runtime(
         Instant::now() + Duration::from_secs(90),
         verification,
         |_| {},
-        move |check| artifact::discover_checked(&home, &|| check.checkpoint()).map(drop),
+        move |check| artifact::verify_pinned_files(&home, &|| check.checkpoint()),
     )
     .await
 }

@@ -368,6 +368,7 @@ fn main() {
             models::model_cancel_download,
             models::model_list_owned,
             models::model_verify,
+            models::model_cancel_verify,
             inference_commands::inference_service_inventory,
             inference_commands::inference_runtime_verify,
             inference_commands::inference_runtime_cancel,

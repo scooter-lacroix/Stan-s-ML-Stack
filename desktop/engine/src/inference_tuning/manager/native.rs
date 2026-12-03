@@ -5,7 +5,7 @@ use crate::{
         SweepInputs, TuningWorker,
     },
     inference_tuning::{host_scope, llama_backend::OwnedLlamaLease, Profile, Target},
-    model_store::{Format, ModelHandle},
+    model_store::{Format, ModelError, ModelHandle},
 };
 use std::{
     sync::{
@@ -111,6 +111,15 @@ impl Native {
     }
 
     async fn eligible(&self, services: &Arc<InferenceServices>) -> Result<Eligible, Unavailable> {
+        self.eligible_checked(services, || Ok(())).await
+    }
+
+    async fn eligible_checked(
+        &self,
+        services: &Arc<InferenceServices>,
+        checkpoint: impl Fn() -> Result<(), Unavailable>,
+    ) -> Result<Eligible, Unavailable> {
+        checkpoint()?;
         let _permit = self
             .checking
             .try_acquire()
@@ -129,6 +138,7 @@ impl Native {
             host_scope::current(),
             self.models.owned_metadata(handle.clone())
         );
+        checkpoint()?;
         let scope = scope?;
         let metadata = metadata.map_err(|_| Unavailable::IdentityChanged)?;
         if metadata.variant.format != Format::Gguf
@@ -138,6 +148,7 @@ impl Native {
             return Err(Unavailable::IdentityChanged);
         }
         let managed_gpu_scope = current_gpu_scope(services).await?;
+        checkpoint()?;
         if scope.hardware != witness.hardware
             || managed_gpu_scope != fp.gpu_scope_sha256
             || self.baseline(services)?.evidence != witness.evidence
@@ -172,13 +183,16 @@ impl Native {
         deadline: Instant,
     ) -> Result<Box<dyn OwnedLlamaSweep + 'a>, Unavailable> {
         let mut stop = cancel.clone();
-        let current = tokio::select! {
-            biased;
-            _ = stop.wait_for(|flag| *flag) => return Err(Unavailable::Cancelled),
-            result = tokio::time::timeout_at(deadline, self.eligible(services)) => {
-                result.map_err(|_| Unavailable::Deadline)??
+        let checkpoint = || preparation_checkpoint(&cancel, deadline);
+        let current = drain_preflight(self.eligible_checked(services, checkpoint), async {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|flag| *flag) => Unavailable::Cancelled,
+                _ = tokio::time::sleep_until(deadline) => Unavailable::Deadline,
             }
-        };
+        })
+        .await?;
+        checkpoint()?;
         if requested != &current.target {
             return Err(Unavailable::IdentityChanged);
         }
@@ -200,7 +214,7 @@ impl Native {
             };
             let guard = import
                 .resolve_for_runtime_cancelable(&id, interrupted)
-                .map_err(|_| Unavailable::IdentityChanged)?;
+                .map_err(prepare_model_error)?;
             if guard.receipt().variant.bytes != bytes {
                 return Err(Unavailable::IdentityChanged);
             }
@@ -294,7 +308,11 @@ impl OwnedLlamaSweep for Sweep<'_> {
             // Re-attest stopped identity before a fresh child. The sweep's
             // owned inputs retain the model whose verified bytes matched
             // the reviewed target; there is no separate RAM eligibility gate.
-            let current = self.owner.eligible(self.services).await?;
+            let checkpoint = || preparation_checkpoint(&cancel, deadline);
+            let current = self
+                .owner
+                .eligible_checked(self.services, checkpoint)
+                .await?;
             if current.target != self.reviewed.target || current.evidence != self.reviewed.evidence
             {
                 return Err(Unavailable::IdentityChanged);
@@ -304,17 +322,14 @@ impl OwnedLlamaSweep for Sweep<'_> {
                 current.evidence.fingerprint.settings,
                 profile,
             )?;
-            if *cancel.borrow() {
-                return Err(Unavailable::Cancelled);
-            }
+            checkpoint()?;
             // A read after preflight/earlier cases cannot rely on old headroom.
             // This is one observation per launch, never background polling.
+            let observed_memory = MemoryReview::observe(current.target.model_file_bytes).await;
+            checkpoint()?;
             self.memory
-                .accept_current(MemoryReview::observe(current.target.model_file_bytes).await)
+                .accept_current(observed_memory)
                 .map_err(|_| Unavailable::MemoryReviewChanged)?;
-            if *cancel.borrow() {
-                return Err(Unavailable::Cancelled);
-            }
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .ok_or(Unavailable::Deadline)?;
@@ -331,28 +346,72 @@ impl OwnedLlamaSweep for Sweep<'_> {
                     &self.inputs,
                 )
                 .map_err(service_error)?;
-            let connection = worker
+            let granted = worker
                 .wait_ready(cancel.clone(), remaining)
                 .await
-                .map_err(|e| {
-                    if Instant::now() >= deadline {
-                        Unavailable::Deadline
-                    } else {
-                        service_error(e)
+                .map_err(service_error)
+                .and_then(|connection| {
+                    checkpoint()?;
+                    if connection.backend() != RuntimeBackend::RustyLlama
+                        || connection.fingerprint() != &(ServiceFingerprint { settings, ..fp })
+                    {
+                        return Err(Unavailable::IdentityChanged);
                     }
-                })?;
-            if *cancel.borrow() {
-                return Err(Unavailable::Cancelled);
-            }
-            if connection.backend() != RuntimeBackend::RustyLlama
-                || connection.fingerprint() != &(ServiceFingerprint { settings, ..fp })
-            {
-                return Err(Unavailable::IdentityChanged);
-            }
-            let grant = connection.owned_http_grant().map_err(service_error)?;
+                    connection.owned_http_grant().map_err(service_error)
+                });
+            let grant = match granted {
+                Ok(grant) => grant,
+                Err(error) => {
+                    // wait_ready may have already requested Stop; this waits
+                    // for the same identity and cannot target a replacement.
+                    worker
+                        .drain_after_interrupt()
+                        .await
+                        .map_err(|_| Unavailable::WorkerUnavailable)?;
+                    return Err(checkpoint().err().unwrap_or(error));
+                }
+            };
             Ok(Box::new(Lease { worker, grant }) as Box<dyn OwnedLlamaLease>)
         })
     }
+}
+
+fn prepare_model_error(error: ModelError) -> Unavailable {
+    match error.code {
+        "busy" | "worker" => Unavailable::WorkerUnavailable,
+        "cancelled" | "verifyCancelled" => Unavailable::Cancelled,
+        _ => Unavailable::IdentityChanged,
+    }
+}
+
+fn preparation_checkpoint(
+    cancel: &watch::Receiver<bool>,
+    deadline: Instant,
+) -> Result<(), Unavailable> {
+    if *cancel.borrow() || cancel.has_changed().is_err() {
+        return Err(Unavailable::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(Unavailable::Deadline);
+    }
+    Ok(())
+}
+
+async fn drain_preflight<T>(
+    work: impl std::future::Future<Output = Result<T, Unavailable>>,
+    interruption: impl std::future::Future<Output = Unavailable>,
+) -> Result<T, Unavailable> {
+    tokio::pin!(work);
+    let reason = tokio::select! {
+        biased;
+        reason = interruption => reason,
+        result = &mut work => return result,
+    };
+    // Dropping eligible() detaches any submitted blocking metadata/host read
+    // and prematurely releases its checking permit. Drain those reads; the
+    // checkpoints prevent enqueueing a later phase once interrupted.
+    let _ = work.await;
+    Err(reason)
 }
 
 struct VerificationStop {
@@ -397,6 +456,99 @@ async fn finish_verification<T>(
 #[cfg(test)]
 mod verification_tests {
     use super::*;
+
+    #[test]
+    fn shared_store_busy_and_cancelled_are_not_reported_as_changed_bytes() {
+        for (code, expected) in [
+            ("busy", Unavailable::WorkerUnavailable),
+            ("worker", Unavailable::WorkerUnavailable),
+            ("cancelled", Unavailable::Cancelled),
+            ("verifyCancelled", Unavailable::Cancelled),
+            ("integrity", Unavailable::IdentityChanged),
+        ] {
+            let error = ModelError {
+                code,
+                message: "not used to classify",
+            };
+            assert_eq!(prepare_model_error(error), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_preflight_holds_checking_slot_until_started_read_is_drained() {
+        for reason in [Unavailable::Cancelled, Unavailable::Deadline] {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            use std::io::Write;
+            file.write_all(b"metadata fixture").unwrap();
+            let path = file.path().to_path_buf();
+            let checking = Semaphore::new(1);
+            let file_released = AtomicBool::new(false);
+            let (entered, running) = tokio::sync::oneshot::channel();
+            let (stop, interrupted) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            let preflight = async {
+                let _permit = checking.try_acquire().unwrap();
+                let contents = tokio::task::spawn_blocking(move || {
+                    let file = std::fs::File::open(path).unwrap();
+                    entered.send(()).unwrap();
+                    held.recv().unwrap();
+                    assert_eq!(file.metadata().unwrap().len(), 16);
+                    drop(file);
+                    17
+                })
+                .await
+                .unwrap();
+                file_released.store(true, Ordering::Release);
+                Ok(contents)
+            };
+            let preparing = drain_preflight(preflight, async { interrupted.await.unwrap() });
+            tokio::pin!(preparing);
+            // Poll once to submit the read, then only again after the actual
+            // file has been opened and the controlled stop/deadline arrives.
+            std::future::poll_fn(|cx| {
+                use std::future::Future;
+                assert!(preparing.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            running.await.unwrap();
+            stop.send(reason).unwrap();
+            std::future::poll_fn(|cx| {
+                use std::future::Future;
+                assert!(preparing.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert!(checking.try_acquire().is_err());
+            assert!(!file_released.load(Ordering::Acquire));
+            release.send(()).unwrap();
+            assert_eq!(preparing.await, Err(reason));
+            assert!(file_released.load(Ordering::Acquire));
+            assert!(checking.try_acquire().is_ok());
+        }
+    }
+
+    #[test]
+    fn preflight_checkpoints_refuse_later_work_after_stop_or_deadline() {
+        let (control, cancellation) = watch::channel(false);
+        let future = Instant::now() + std::time::Duration::from_secs(10);
+        assert_eq!(preparation_checkpoint(&cancellation, future), Ok(()));
+        assert_eq!(
+            preparation_checkpoint(&cancellation, Instant::now()),
+            Err(Unavailable::Deadline)
+        );
+        control.send_replace(true);
+        assert_eq!(
+            preparation_checkpoint(&cancellation, future),
+            Err(Unavailable::Cancelled)
+        );
+        let (closed, cancellation) = watch::channel(false);
+        drop(closed);
+        assert_eq!(
+            preparation_checkpoint(&cancellation, future),
+            Err(Unavailable::Cancelled)
+        );
+    }
 
     #[tokio::test]
     async fn interruption_waits_for_actual_blocking_verification_release() {
@@ -454,6 +606,15 @@ impl OwnedLlamaLease for Lease {
                 .stop_and_wait(Duration::from_secs(7))
                 .await
                 .map(drop)
+                .map_err(service_error)
+        })
+    }
+
+    fn drain_after_interrupt(mut self: Box<Self>) -> AdapterFuture<'static, ()> {
+        Box::pin(async move {
+            self.worker
+                .drain_after_interrupt()
+                .await
                 .map_err(service_error)
         })
     }

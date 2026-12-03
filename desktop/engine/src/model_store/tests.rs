@@ -152,13 +152,13 @@ fn synthetic_split_is_not_listed_until_all_shards_are_rehashed_and_published() {
         Integrity::NotChecked
     );
     let canceled = storage.resolve_cancelable(&handle, || true);
-    assert!(matches!(canceled,Err(error) if error.code=="cancelled"));
+    assert!(matches!(canceled,Err(error) if error.code=="verifyCancelled"));
     let reads = std::cell::Cell::new(0);
     let interrupted = storage.resolve_cancelable(&handle, || {
         reads.set(reads.get() + 1);
         reads.get() >= 3
     });
-    assert!(matches!(interrupted,Err(error) if error.code=="cancelled"));
+    assert!(matches!(interrupted,Err(error) if error.code=="verifyCancelled"));
     let resolved = storage.resolve(&handle).unwrap();
     assert_eq!(
         resolved.entrypoint().file_name().unwrap(),
@@ -517,4 +517,149 @@ async fn saved_model_identity_requires_the_exact_owned_variant_and_revision_offl
     assert!(serde_json::from_value::<OwnedVariantIdentity>(serde_json::json!({
         "repo": model.repo, "revision": model.revision, "variantId": model.variant.id, "handle": model.handle,
     })).is_err(), "a stale launch handle is not an input to saved identity lookup");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn owned_model_reads_share_one_slot_and_join_real_interrupted_hashes() {
+    use std::sync::mpsc as thread_channel;
+    use tokio::{sync::oneshot, time};
+
+    let home = tempfile::tempdir().unwrap();
+    let store = ModelStore::new(home.path()).unwrap();
+    let mut data = g(b"llama", 0, 1);
+    data.resize(512 * 1024, 0x45);
+    let plan = plan(std::slice::from_ref(&data));
+    let handle = plan.variant.id.handle();
+    let source = Fixture {
+        bytes: vec![data],
+        requests: RefCell::default(),
+        tag: TAG,
+        override_byte: false,
+    };
+    download::execute(
+        &store.inner.storage,
+        &source,
+        plan,
+        &AtomicBool::new(false),
+        &|_| true,
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .owned_metadata(handle.clone())
+            .await
+            .unwrap()
+            .integrity,
+        Integrity::NotChecked
+    );
+
+    for force_deadline in [false, true] {
+        let owned = store.clone();
+        let found = handle.clone();
+        let permit = store.hash_permit().unwrap();
+        let (working, at_read) = oneshot::channel();
+        let (release_read, hold) = thread_channel::channel();
+        let (report_bytes, read_bytes) = oneshot::channel();
+        let (cancel, stop) = watch::channel(false);
+        let deadline = time::Instant::now()
+            + if force_deadline {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(30)
+            };
+        let mut task = tokio::spawn(async move {
+            verification::run(stop, deadline, permit, move |interrupted| {
+                let initial = storage::READ_BYTES.get();
+                let ready = RefCell::new(Some(working));
+                let result = owned.inner.storage.resolve_cancelable(&found, || {
+                    if storage::READ_BYTES.get() - initial >= 64 * 1024 {
+                        if let Some(ready) = ready.borrow_mut().take() {
+                            let _ = ready.send(());
+                            let _ = hold.recv();
+                        }
+                    }
+                    interrupted()
+                });
+                let _ = report_bytes.send(storage::READ_BYTES.get() - initial);
+                result.map(drop)
+            })
+            .await
+        });
+
+        time::timeout(Duration::from_secs(5), at_read)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.verify(handle.clone()).await.unwrap_err().code, "busy");
+        assert!(matches!(
+            store.resolve_for_runtime_cancelable(&handle, || false),
+            Err(error) if error.code == "busy"
+        ));
+        assert_eq!(
+            store
+                .owned_metadata(handle.clone())
+                .await
+                .unwrap()
+                .integrity,
+            Integrity::NotChecked
+        );
+        if force_deadline {
+            time::sleep_until(deadline).await;
+        } else {
+            cancel.send_replace(true);
+        }
+        // Give the already-triggered stop/deadline branch a chance to run
+        // while holding the exact read gate. An abandoned join would finish.
+        assert!(
+            time::timeout(Duration::from_millis(150), &mut task)
+                .await
+                .is_err(),
+            "no terminal receipt while the real reader owns its slot"
+        );
+        assert_eq!(store.verify(handle.clone()).await.unwrap_err().code, "busy");
+        release_read.send(()).unwrap();
+        let result = time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.unwrap_err().code,
+            if force_deadline {
+                "verifyDeadline"
+            } else {
+                "verifyCancelled"
+            }
+        );
+        let read = read_bytes.await.unwrap();
+        assert!(
+            (64 * 1024..512 * 1024).contains(&read),
+            "an interrupted model read must not finish every chunk"
+        );
+        assert!(
+            store.hash_permit().is_ok(),
+            "cleanup released the actual read slot"
+        );
+    }
+    assert_eq!(
+        store.verify(handle.clone()).await.unwrap().integrity,
+        Integrity::Verified
+    );
+    assert_eq!(
+        store.owned_metadata(handle).await.unwrap().integrity,
+        Integrity::NotChecked
+    );
+    assert!(
+        store.inner.hub.get().is_none(),
+        "owned integrity checks are offline"
+    );
+}
+
+#[test]
+fn model_verify_budget_scales_with_local_bytes_not_interactive_workload() {
+    assert_eq!(model_verify_budget(1), Duration::from_secs(91));
+    assert_eq!(
+        model_verify_budget(512 * 1024 * 1024 * 1024),
+        Duration::from_secs(32_858)
+    );
 }

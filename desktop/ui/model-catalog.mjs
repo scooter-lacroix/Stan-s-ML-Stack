@@ -10,6 +10,8 @@ const storageNames=Object.freeze({appLocalData:"This app’s Windows Local AppDa
 const phases = Object.freeze({downloading:"Downloading files",verifying:"Checking file integrity",complete:"Finalizing local record"});
 const failures = Object.freeze({
   cancelled:"Download canceled. Review the same files again to check whether a saved partial can resume.",
+  verifyCancelled:"File check canceled. No new verification was recorded.",
+  verifyDeadline:"The file check reached its time limit. No new verification was recorded.",
   integrity:"A file did not match its reviewed digest. It cannot be used. Review the pinned source and try again.",
   format:"A file is not the reviewed GGUF format. It cannot be used here.",
   offlineSandbox:"This offline Flatpak does not connect to Hugging Face. Use the native Linux package for online discovery and downloads.",
@@ -41,6 +43,7 @@ const legacyOwnedLimit = 512;
 const repoPattern = /^[a-zA-Z0-9][\w.-]{0,95}\/[a-zA-Z0-9][\w.-]{0,95}$/u;
 const revisionPattern = /^[a-f0-9]{40}$/u;
 const shaPattern = /^[a-f0-9]{64}$/u;
+const verifyIdPattern = /^[a-f0-9]{32}$/u;
 const handlePattern = /^gguf-[a-f0-9]{64}$/u;
 const reviewPattern = /^review-[a-f0-9]{64}$/u;
 const variantPattern = /^variant-[a-f0-9]{64}$/u;
@@ -317,10 +320,16 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       const proof=proofs.get(handle);
       const status=row.querySelector("[data-model-integrity]");
       const checking=verification?.handle===handle;
-      const message=checking?"Checking every stored file…":proof?.status==="verified"?"Files verified this session."
+      const message=checking?(verification.cancelError
+        ||(verification.cancelling?"Cancel requested. Waiting for the file check to finish.":"Checking every stored file…"))
+        :proof?.status==="verified"?"Files verified this session."
         :proof?.status==="error"?proof.message:"Files not checked this session.";
       if (status.textContent!==message) status.textContent=message;
-      row.querySelector('[data-model-action="verify"]').setAttribute("aria-disabled",String(transferBusy()));
+      const button=row.querySelector('[data-model-action="verify"],[data-model-action="cancel-verify"]');
+      button.dataset.modelAction=checking?"cancel-verify":"verify";
+      const label=checking?(verification.cancelling?"Cancel requested…":"Cancel file check"):"Verify files";
+      if(button.textContent!==label)button.textContent=label;
+      button.setAttribute("aria-disabled",String(checking?verification.cancelling:transferBusy()));
       const choose=row.querySelector('[data-model-action="choose"]');
       if (choose) {
         choose.hidden=proof?.status!=="verified";
@@ -603,19 +612,52 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       if (operation===job) {job.cancelPending=false;renderProgress(job);}
     }
   }
+  function cancelVerification(run=verification,abandon=false) {
+    if(!run)return;
+    run.abandoned||=abandon;
+    run.cancelling=true;run.cancelError="";
+    if(verification===run)renderProofs();
+    if(!run.id||run.cancelSent)return;
+    run.cancelSent=true;
+    void safeCall("model_cancel_verify",{id:run.id}).catch(()=>{
+      if(verification!==run||run.abandoned)return;
+      run.cancelling=false;run.cancelSent=false;
+      run.cancelError="The cancellation request could not be confirmed. Try Cancel again.";
+      renderProofs();
+    });
+  }
+  function leaveVerifiedView() {
+    cancelVerification(verification,true);
+  }
   async function verifyFiles(handle) {
     const item=table.find(model=>model.handle===handle);
     if (!item||store!=="ready"||transferBusy()) return;
-    const run={handle};
+    const run={handle,id:null,cancelling:false,cancelSent:false,cancelError:"",abandoned:false};
     verification=run;
+    proofs.delete(handle);
     renderProofs();renderTransfer();
     try {
-      const checked=owned(await safeCall("model_verify",{handle}));
-      requireFacts(checked.handle===handle&&checked.repo===item.repo&&checked.revision===item.revision
+      const events=channel();
+      events.onmessage=value=>{
+        if(run.id||typeof value?.id!=="string"||!verifyIdPattern.test(value.id))return;
+        run.id=value.id;
+        if(run.cancelling)cancelVerification(run,run.abandoned);
+      };
+      const raw=await safeCall("model_verify",{handle,events});
+      if(run.abandoned)return;
+      const checked=owned(raw);
+      requireFacts(run.id&&checked.handle===handle&&checked.repo===item.repo&&checked.revision===item.revision
         &&checked.license===item.license&&checked.integrity==="verified"&&sameAsset(checked.variant,item.variant));
-      proofs.set(handle,{status:"verified",variant:item.variant});
-      announce("Stored model files verified.");
+      if(run.cancelling) {
+        const message="The file check finished before cancellation. Verify again to use its result.";
+        proofs.set(handle,{status:"error",variant:item.variant,message});
+        announce(message);
+      } else {
+        proofs.set(handle,{status:"verified",variant:item.variant});
+        announce("Stored model files verified.");
+      }
     } catch (error) {
+      if(run.abandoned)return;
       const message=failure(error,"Stored files could not be verified. Inspect the pinned source before downloading again.");
       proofs.set(handle,{status:"error",variant:item.variant,message});
       announce(message);
@@ -635,7 +677,10 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     const button=event.target instanceof Element&&event.target.closest("[data-model-action]");
     if (!button||button.getAttribute("aria-disabled")==="true") return;
     const action=button.dataset.modelAction,id=button.dataset.modelId;
-    if (tabs.has(action)) {tab=action;renderLibrary();if(tab==="installed"&&store==="idle") void readLibrary();return;}
+    if (tabs.has(action)) {
+      if(action!==tab&&tab==="installed")leaveVerifiedView();
+      tab=action;renderLibrary();if(tab==="installed"&&store==="idle") void readLibrary();return;
+    }
     switch (action) {
       case "inspect":void seeModel(id);break;
       case "back": {
@@ -660,6 +705,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
         break;
       }
       case "verify":void verifyFiles(id);break;
+      case "cancel-verify":if(verification?.handle===id)cancelVerification();break;
       case "choose":localLaunch(id);break;
       case "review": {
         const variant=currentAsset();
@@ -700,6 +746,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
   function unmount() {
     if (!mounted) return;
     const prior=mounted;
+    leaveVerifiedView();
     closeApproval();
     mounted=null;
     prior.events.abort();
@@ -730,6 +777,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       if (operation) renderProgress(operation);
     },
     unmount,
+    cancelVerification:leaveVerifiedView,
     busy:transferBusy
   };
 }

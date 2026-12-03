@@ -1,13 +1,16 @@
 //! Local-window commands only. The renderer describes a typed workload, not
 //! a native process, filesystem path, URL, credential, or host/WSL target.
+mod file_checks;
 mod lifecycle;
 mod owned_work;
-mod runtime_check;
-use self::lifecycle::{launch_intent, Activity, Exit, Hub, LaunchReview, ReviewKind, ViewTicket};
+use self::file_checks::{CheckFailure, Kind};
+use self::lifecycle::{launch_intent, Activity, Exit, Hub, LaunchReview, ReviewKind};
+pub(crate) use self::{file_checks::Started as FileCheckStarted, lifecycle::ViewTicket};
 use crate::{models::Models, Workbench};
 use rusty_stack_desktop_engine::{
     inference_chat as chat, inference_service as service, inference_tuning as tuning,
-    model_store::ModelStore, Host,
+    model_store::{ModelError, ModelHandle, ModelStore, OwnedModel},
+    Host,
 };
 use serde::{Serialize, Serializer};
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -65,7 +68,7 @@ pub(crate) struct InferenceCommands {
     binding: OnceCell<Arc<Binding>>,
     hub: Arc<Hub>,
     chats: chat::Chats,
-    runtime_checks: runtime_check::RuntimeChecks,
+    file_checks: file_checks::FileChecks,
 }
 
 struct Binding {
@@ -111,6 +114,33 @@ impl InferenceCommands {
             .await
     }
 
+    pub(crate) fn model_check_ticket(&self) -> Result<ViewTicket, ModelError> {
+        self.hub
+            .ticket()
+            .map_err(|_| model_check_error(CheckFailure::Closed))
+    }
+
+    pub(crate) async fn verify_model_files(
+        &self,
+        store: &ModelStore,
+        ticket: ViewTicket,
+        handle: ModelHandle,
+        events: Channel<FileCheckStarted>,
+    ) -> Result<OwnedModel, ModelError> {
+        self.file_checks
+            .run(Kind::Model, ticket, events, |stop| {
+                store.verify_cancelable(handle, stop)
+            })
+            .await
+            .map_err(model_check_error)
+    }
+
+    pub(crate) fn cancel_model_file_check(&self, id: &str) -> bool {
+        self.hub
+            .ticket()
+            .is_ok_and(|ticket| self.file_checks.cancel(Kind::Model, &ticket, id))
+    }
+
     pub(crate) fn replace_renderer(&self, open: bool) {
         if let Some(chat) = self.hub.replace_view(open) {
             self.chats.cancel(&chat);
@@ -146,6 +176,19 @@ impl InferenceCommands {
     }
 }
 
+fn model_check_error(error: CheckFailure<ModelError>) -> ModelError {
+    let (code, message) = match error {
+        CheckFailure::Busy => ("busy", "An explicit file check is already running."),
+        CheckFailure::Closed => (
+            "verifyCancelled",
+            "The view closed; the local model file check was canceled.",
+        ),
+        CheckFailure::Start => ("worker", "Could not start the owned model file check."),
+        CheckFailure::Work(error) => return error,
+    };
+    ModelError { code, message }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ServiceInventory {
@@ -174,7 +217,7 @@ pub(crate) async fn inference_service_inventory(
 
 #[tauri::command]
 pub(crate) async fn inference_runtime_verify(
-    events: Channel<runtime_check::Started>,
+    events: Channel<FileCheckStarted>,
     app: AppHandle,
     workbench: State<'_, Workbench>,
     inference: State<'_, InferenceCommands>,
@@ -182,9 +225,17 @@ pub(crate) async fn inference_runtime_verify(
     let ticket = inference.hub.ticket()?;
     let services = inference.services(&app, workbench.host).await?;
     inference
-        .runtime_checks
-        .verify(services, ticket, events)
+        .file_checks
+        .run(Kind::Runtime, ticket, events, |stop| {
+            services.verify_runtime(stop)
+        })
         .await
+        .map_err(|error| match error {
+            CheckFailure::Busy => "An explicit file check is already running.".into(),
+            CheckFailure::Closed => "The view closed; the runtime file check was canceled.".into(),
+            CheckFailure::Start => "Could not start the owned runtime file check.".into(),
+            CheckFailure::Work(error) => error.to_string(),
+        })
 }
 
 #[tauri::command]
@@ -193,7 +244,7 @@ pub(crate) fn inference_runtime_cancel(
     inference: State<'_, InferenceCommands>,
 ) -> Result<bool, String> {
     let ticket = inference.hub.ticket()?;
-    Ok(inference.runtime_checks.cancel(&ticket, &id))
+    Ok(inference.file_checks.cancel(Kind::Runtime, &ticket, &id))
 }
 
 #[tauri::command]

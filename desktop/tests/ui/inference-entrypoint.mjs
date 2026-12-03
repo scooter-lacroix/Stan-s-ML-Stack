@@ -145,7 +145,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       api.run=null;
     };
     const summary=(name,args)=>name==="inference_service_watch"?{channel:typeof args.events?.onmessage==="function"}:
-      name==="inference_chat_stream"?{requestId:args.requestId}:name==="inference_tuning_run"?{planId:args.planId,confirmed:args.confirmed,memoryAcknowledged:args.memoryAcknowledged}:args??null;
+      name==="model_verify"?{handle:args.handle}:name==="inference_chat_stream"?{requestId:args.requestId}:name==="inference_tuning_run"?{planId:args.planId,confirmed:args.confirmed,memoryAcknowledged:args.memoryAcknowledged}:args??null;
     window.__TAURI__={core:{Channel:class{},async invoke(name,args){
       api.calls.push([name,summary(name,args)]);
       switch(name){
@@ -161,7 +161,10 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         }
         case "model_verify":{
           const row=models.find(item=>item.handle===args.handle);
-          if(row)return {...row,integrity:"verified"};
+          if(row&&typeof args.events?.onmessage==="function") {
+            args.events.onmessage({id:"3".repeat(32)});
+            return {...row,integrity:"verified"};
+          }
           break;
         }
         case "inference_model_lookup":{

@@ -13,6 +13,7 @@
     "allow-model-download",
     "allow-model-cancel-download",
     "allow-model-list-owned",
-    "allow-model-verify"
+    "allow-model-verify",
+    "allow-model-cancel-verify"
   ]
 }

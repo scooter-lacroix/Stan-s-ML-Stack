@@ -1,17 +1,34 @@
-//! One explicit read-only runtime check, bound to the caller's current view.
+//! One explicit managed file check, bound to the caller's current view.
 //! Its control channel has no filesystem, runtime, or model authority.
 use super::{service, Channel, ViewTicket};
 use serde::Serialize;
-use std::sync::{Mutex, MutexGuard};
+use std::{
+    future::Future,
+    sync::{Mutex, MutexGuard},
+};
 use tokio::sync::watch;
 
 #[derive(Default)]
-pub(super) struct RuntimeChecks {
+pub(super) struct FileChecks {
     active: Mutex<Option<Active>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Runtime,
+    Model,
+}
+
+pub(super) enum CheckFailure<E> {
+    Busy,
+    Closed,
+    Start,
+    Work(E),
 }
 
 struct Active {
     id: String,
+    kind: Kind,
     view: watch::Receiver<bool>,
     stop: watch::Sender<bool>,
 }
@@ -22,39 +39,44 @@ pub(crate) struct Started {
 }
 
 struct Lease<'a> {
-    owner: &'a RuntimeChecks,
+    owner: &'a FileChecks,
     id: String,
 }
 
-impl RuntimeChecks {
+impl FileChecks {
     fn lock(&self) -> MutexGuard<'_, Option<Active>> {
         self.active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn reserve(&self, ticket: &ViewTicket) -> Result<(Lease<'_>, watch::Receiver<bool>), String> {
+    fn reserve<E>(
+        &self,
+        kind: Kind,
+        ticket: &ViewTicket,
+    ) -> Result<(Lease<'_>, watch::Receiver<bool>), CheckFailure<E>> {
         let mut active = self.lock();
-        ticket.ensure_open()?;
+        ticket.ensure_open().map_err(|_| CheckFailure::Closed)?;
         if active.is_some() {
-            return Err("A Rusty Llama file check is already in progress.".into());
+            return Err(CheckFailure::Busy);
         }
-        let id = service::InferenceServices::new_review_id().map_err(|err| err.to_string())?;
+        let id = service::InferenceServices::new_review_id().map_err(|_| CheckFailure::Start)?;
         let (stop, watch) = watch::channel(false);
         *active = Some(Active {
             id: id.clone(),
+            kind,
             view: ticket.closed.clone(),
             stop,
         });
         Ok((Lease { owner: self, id }, watch))
     }
 
-    pub(super) fn cancel(&self, ticket: &ViewTicket, id: &str) -> bool {
+    pub(super) fn cancel(&self, kind: Kind, ticket: &ViewTicket, id: &str) -> bool {
         if ticket.ensure_open().is_err() {
             return false;
         }
         self.lock().as_ref().is_some_and(|active| {
-            if active.id != id || !active.view.same_channel(&ticket.closed) {
+            if active.kind != kind || active.id != id || !active.view.same_channel(&ticket.closed) {
                 return false;
             }
             active.stop.send_replace(true);
@@ -62,28 +84,29 @@ impl RuntimeChecks {
         })
     }
 
-    pub(super) async fn verify(
+    pub(super) async fn run<T, E, F: Future<Output = Result<T, E>>>(
         &self,
-        services: &service::InferenceServices,
+        kind: Kind,
         mut ticket: ViewTicket,
         events: Channel<Started>,
-    ) -> Result<service::BackendInfo, String> {
-        let (lease, stop) = self.reserve(&ticket)?;
+        work: impl FnOnce(watch::Receiver<bool>) -> F,
+    ) -> Result<T, CheckFailure<E>> {
+        let (lease, stop) = self.reserve(kind, &ticket)?;
         events
             .send(Started {
                 id: lease.id.clone(),
             })
-            .map_err(|_| "The runtime file check view closed. No file check started.".to_owned())?;
-        let work = services.verify_runtime(stop);
+            .map_err(|_| CheckFailure::Closed)?;
+        let work = work(stop);
         tokio::pin!(work);
         tokio::select! {
             biased;
             _ = ticket.closed() => {
                 lease.interrupt();
                 let _ = work.await;
-                Err("The view closed; the runtime file check was canceled.".into())
+                Err(CheckFailure::Closed)
             }
-            result = &mut work => result.map_err(|error| error.to_string()),
+            result = &mut work => result.map_err(CheckFailure::Work),
         }
     }
 }
@@ -113,28 +136,29 @@ mod tests {
 
     #[test]
     fn only_the_original_view_and_exact_active_id_can_cancel() {
-        let checks = RuntimeChecks::default();
+        let checks = FileChecks::default();
         let (lifetime, closed) = watch::channel(false);
         let original = ViewTicket { closed };
         let other = ViewTicket {
             closed: watch::channel(false).1,
         };
-        let (lease, cancel) = checks.reserve(&original).unwrap();
-        assert!(checks.reserve(&original).is_err());
-        assert!(!checks.cancel(&other, &lease.id));
-        assert!(!checks.cancel(&original, &"00".repeat(16)));
+        let (lease, cancel) = checks.reserve::<()>(Kind::Model, &original).ok().unwrap();
+        assert!(checks.reserve::<()>(Kind::Runtime, &original).is_err());
+        assert!(!checks.cancel(Kind::Runtime, &original, &lease.id));
+        assert!(!checks.cancel(Kind::Model, &other, &lease.id));
+        assert!(!checks.cancel(Kind::Model, &original, &"00".repeat(16)));
         assert!(!*cancel.borrow());
-        assert!(checks.cancel(&original, &lease.id));
+        assert!(checks.cancel(Kind::Model, &original, &lease.id));
         assert!(*cancel.borrow());
-        assert!(checks.reserve(&original).is_err());
+        assert!(checks.reserve::<()>(Kind::Model, &original).is_err());
         drop(lease);
-        let (pending, canceled) = checks.reserve(&original).unwrap();
+        let (pending, canceled) = checks.reserve::<()>(Kind::Runtime, &original).ok().unwrap();
         drop(pending);
         assert!(
             *canceled.borrow(),
             "abandonment closes the owned stop signal"
         );
         lifetime.send_replace(true);
-        assert!(checks.reserve(&original).is_err());
+        assert!(checks.reserve::<()>(Kind::Model, &original).is_err());
     }
 }

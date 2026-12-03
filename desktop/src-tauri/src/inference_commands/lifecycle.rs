@@ -9,7 +9,7 @@ use tauri::ipc::Channel;
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 #[derive(Clone)]
-pub(super) struct ViewTicket {
+pub(crate) struct ViewTicket {
     pub(super) closed: watch::Receiver<bool>,
 }
 

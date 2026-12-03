@@ -725,6 +725,35 @@ impl TuningWorker {
         self.shared.request_stop(&self.id, Purpose::Tuning)
     }
 
+    /// Drain an interrupted launch by its own receipt rather than a new
+    /// timeout. A natural exit need not be Stopped to have reaped safely.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) async fn drain_after_interrupt(&mut self) -> Result<(), ServiceError> {
+        if let Err(error) = self.stop() {
+            // A replaced slot is only admissible after confirmed cleanup.
+            // Never redirect Stop to the new slot or trust a stale live view.
+            if !self.snapshots.borrow().phase.is_terminal() {
+                return Err(error);
+            }
+        }
+        let terminal = self
+            .snapshots
+            .wait_for(|snapshot| snapshot.phase.is_terminal())
+            .await
+            .map_err(|_| stale_service())?;
+        drop(terminal);
+        let slot = self.shared.lock();
+        if slot.as_ref().is_some_and(|slot| {
+            let same = slot.snapshots.borrow().id == self.id;
+            same && slot.busy()
+        }) {
+            return Err(ServiceError::Failed(
+                "The isolated worker's cleanup could not be confirmed.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn stop_and_wait(&mut self, deadline: Duration) -> Result<Snapshot, ServiceError> {
         self.stop()?;
         let finished =
@@ -864,6 +893,64 @@ mod tests {
             service.status().is_none(),
             "inventory and file checks never admit a service"
         );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn trial_drain_requires_terminal_cleanup_and_does_not_target_replacements() {
+        for uncertain in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let service = InferenceServices::new(Host::Linux, home.path().into());
+            let prompt = PromptFormatProof::explicit_fixture(BuiltInPromptFormat::ChatMl);
+            let reserve = || {
+                service.admit(
+                    Backend::RustyLlama,
+                    "fixture".into(),
+                    Purpose::Tuning,
+                    None,
+                    prompt,
+                )
+            };
+            let Initial { started, stop } = reserve().unwrap();
+            let mut worker = TuningWorker {
+                shared: service.shared.clone(),
+                id: started.initial.id.clone(),
+                snapshots: started.updates,
+            };
+            let outcome = {
+                let drain = worker.drain_after_interrupt();
+                tokio::pin!(drain);
+                std::future::poll_fn(|cx| {
+                    use std::future::Future;
+                    assert!(drain.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                assert!(*stop.borrow());
+                assert_eq!(service.status().unwrap().phase, Phase::Stopping);
+                assert!(matches!(reserve(), Err(ServiceError::Busy(_))));
+                // Simulate the native runner publishing its exact terminal
+                // cleanup disposition. A dead child need not report Stopped.
+                {
+                    let mut state = service.shared.lock();
+                    let slot = state.as_mut().unwrap();
+                    slot.cleanup_uncertain = uncertain;
+                    slot.snapshots
+                        .send_modify(|snapshot| snapshot.phase = Phase::Failed);
+                }
+                drain.await
+            };
+            assert_eq!(outcome.is_err(), uncertain);
+            if uncertain {
+                assert!(matches!(reserve(), Err(ServiceError::Busy(_))));
+            } else {
+                let replacement = reserve().unwrap();
+                assert_ne!(replacement.started.initial.id, worker.id);
+                worker.drain_after_interrupt().await.unwrap();
+                assert!(!*replacement.stop.borrow());
+                assert_eq!(service.status().unwrap().phase, Phase::Starting);
+            }
+        }
     }
 
     #[tokio::test]

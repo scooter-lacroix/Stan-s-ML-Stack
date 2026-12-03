@@ -15,6 +15,9 @@ pub trait OwnedLlamaLease: Send {
     fn grant(&self) -> &OwnedHttpGrant;
     // The underlying guard must still reap if this future is dropped.
     fn stop(self: Box<Self>) -> AdapterFuture<'static, ()>;
+    fn drain_after_interrupt(self: Box<Self>) -> AdapterFuture<'static, ()> {
+        self.stop()
+    }
 }
 
 pub trait OwnedLlamaAuthority: Send + Sync {
@@ -154,6 +157,10 @@ impl TuningWorker for Worker {
 
     fn stop(self: Box<Self>) -> AdapterFuture<'static, ()> {
         self.lease.stop()
+    }
+
+    fn drain_after_interrupt(self: Box<Self>) -> AdapterFuture<'static, ()> {
+        self.lease.drain_after_interrupt()
     }
 }
 

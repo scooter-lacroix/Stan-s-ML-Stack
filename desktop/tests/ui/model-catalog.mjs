@@ -37,6 +37,8 @@ import {createModelCatalog} from "/model-catalog.mjs";
 const view=document.getElementById("view"),announcer=document.getElementById("announcement");
 window.calls=[]; window.launches=[];window.reviewMode="normal";window.resumeBytes=0;window.localRows=[]; window.pageMode=false; window.badPage=false;
 let review=0,transfer,verifyPending;
+const verifyId="3".repeat(32);
+window.deliverVerifyId=()=>verifyPending.events.onmessage({id:verifyId});
 window.completeDownload=(status)=>{
   const current=transfer; transfer=null;
   if (!current) throw Error("No test download");
@@ -46,7 +48,8 @@ window.completeDownload=(status)=>{
 window.completeVerify=(valid)=>{
   const current=verifyPending; verifyPending=null;
   if (!current) throw Error("No test verification");
-  if (valid) current.resolve(window.data.saved); else current.reject({code:"integrity"});
+  if (valid===true)current.resolve(window.data.saved);
+  else current.reject({code:valid==="cancel"?"verifyCancelled":"integrity"});
 };
 window.emitTransfer=(value)=>transfer?.progress.onmessage({reviewId:transfer.reviewId,...value});
 const app=createModelCatalog({
@@ -54,7 +57,7 @@ const app=createModelCatalog({
   launchModel:({handle})=>window.launches.push(handle),
   announce:message=>{announcer.textContent=message;},
   invoke(name,args){
-    window.calls.push([name,name==="model_download"?{request:args.request}:args??null]);
+    window.calls.push([name,name==="model_download"?{request:args.request}:name==="model_verify"?{handle:args.handle}:args??null]);
     const d=window.data;
     switch(name) {
       case "model_search": return {items:d.searchItems,truncated:false};
@@ -84,7 +87,13 @@ const app=createModelCatalog({
         const items=rows.slice(0,24);
         return {items:window.badPage?[...items].reverse():items,nextCursor:rows.length>24?items.at(-1).handle:null};
       }
-      case "model_verify":return new Promise((resolve,reject)=>{verifyPending={resolve,reject};});
+      case "model_verify":
+        if(typeof args.events?.onmessage!=="function")break;
+        return new Promise((resolve,reject)=>{
+          verifyPending={resolve,reject,events:args.events};
+          if(!window.delayVerifyId)window.deliverVerifyId();
+        });
+      case "model_cancel_verify":return args.id===verifyId;
     }
     throw Error("Unexpected command");
   }
@@ -278,6 +287,32 @@ try {
   assert.deepEqual((await calls(narrow)).at(-1),["model_verify",{handle}]);
   await narrow.evaluate(()=>window.completeVerify(true));
   await text(narrow,"Files verified this session.").waitFor();
+
+  await button(narrow,"Verify files").press("Enter");
+  const cancel=button(narrow,"Cancel file check");
+  await cancel.waitFor();
+  assert.equal(await cancel.evaluate(node=>node===document.activeElement),true);
+  assert.equal(await button(narrow,"Choose for Services").count(),0);
+  await cancel.press("Enter");
+  await expectCall(narrow,"model_cancel_verify",1);
+  assert.deepEqual((await calls(narrow)).at(-1),["model_cancel_verify",{id:"3".repeat(32)}]);
+  await text(narrow,"Cancel requested. Waiting for the file check to finish.").waitFor();
+  await narrow.evaluate(()=>window.completeVerify("cancel"));
+  await text(narrow,"File check canceled. No new verification was recorded.").first().waitFor();
+  assert.equal(await button(narrow,"Choose for Services").count(),0);
+
+  await narrow.evaluate(()=>window.delayVerifyId=true);
+  await button(narrow,"Verify files").press("Enter");
+  await expectCall(narrow,"model_verify",4);
+  await narrow.evaluate(()=>location.hash="#marketplace");
+  await heading(narrow,"Model marketplace").waitFor();
+  assert.equal((await calls(narrow)).filter(([name])=>name==="model_cancel_verify").length,1);
+  await narrow.evaluate(()=>window.deliverVerifyId());
+  await expectCall(narrow,"model_cancel_verify",2);
+  await narrow.evaluate(()=>window.completeVerify(true));
+  await narrow.evaluate(()=>location.hash="#models");
+  await text(narrow,"Files not checked this session.").waitFor();
+  assert.equal(await button(narrow,"Choose for Services").count(),0);
   await audit(narrow);
   if(output) await narrow.screenshot({path:join(output,engine+"-model-library-300.png"),fullPage:true});
   await narrow.close();

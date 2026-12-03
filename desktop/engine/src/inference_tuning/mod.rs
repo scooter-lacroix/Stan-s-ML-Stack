@@ -26,7 +26,8 @@ pub type AdapterFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Unavailabl
 
 /// The adapter must exclusively reserve a new benchmarking worker (no attach,
 /// no reuse of active chat processes) and re-attest target+profile at launch.
-/// Dropping either the start future or worker must stop/reap only its owned process.
+/// Dropping the start future or worker requests stop of its exact process;
+/// ordinary interruption drains owned work instead of relying on Drop.
 pub trait TuningBackend: Send + Sync {
     fn inventory(&self) -> AdapterFuture<'_, Inventory>;
 
@@ -50,6 +51,9 @@ pub trait TuningBackend: Send + Sync {
 /// An ephemeral prepared authority held only by one benchmark run. Each
 /// case still obtains a new isolated process, socket, and stop-on-drop lease.
 pub trait TuningSweep: Send + Sync {
+    /// On stop/deadline, drain any owned reads and stage any born child for
+    /// cleanup. The caller awaits startup even after it stops admission and
+    /// explicitly drains any worker returned late.
     fn start<'a>(
         &'a self,
         profile: &'a Profile,
@@ -71,6 +75,11 @@ pub trait TuningWorker: Send {
     /// No per-token monitor or background task. No data is not equivalent to zero.
     fn process_peak_rss(&mut self) -> AdapterFuture<'_, Option<u64>>;
     fn stop(self: Box<Self>) -> AdapterFuture<'static, ()>;
+    /// Completion here means exact cleanup was observed; it does not turn a
+    /// canceled or failed startup into a valid measured sample.
+    fn drain_after_interrupt(self: Box<Self>) -> AdapterFuture<'static, ()> {
+        self.stop()
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
