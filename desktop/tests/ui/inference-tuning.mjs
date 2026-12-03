@@ -52,14 +52,15 @@ async function open(width,empty,resourceState="healthy") {
     const fixture=window.tuningFixture={
       empty,calls:[], pending:()=>active!==null,
       changeIdentity(){target.fingerprint={...target.fingerprint,environmentSha256:"e".repeat(64)};},
-      finish({cancelled}){
+      finish({cancelled,shortened=false}){
         if(!active)throw new Error("No isolated test run");
         const finished=active;active=null;
         const samples=Array.from({length:finished.plan.workload.repeats},()=>({promptTokens:finished.plan.workload.promptTokens,generatedTokens:finished.plan.workload.generateTokens}));
         finished.end({...finished.plan,cancelled,cases:finished.plan.cases.map((entry,index)=>({
           ...entry,status:cancelled?"cancelled":"completed",reason:cancelled?"cancelled":null,
           workerPeakRssBytes:cancelled||index===2?null:(index===0?85:80)*1048576,
-          samples:cancelled?[]:samples,comparable:!cancelled,
+          samples:cancelled?[]:shortened&&index===1?samples.map((sample,i)=>i===0
+            ?{...sample,generatedTokens:sample.generatedTokens-1}:sample):samples,comparable:!cancelled,
           summary:cancelled?{}:{firstTokenMs:{count:samples.length,median:4,min:3,max:5},
             requestTokensPerSecond:{count:samples.length,median:100+index*10,min:90,max:120}}
         }))});
@@ -149,8 +150,13 @@ try {
       await page.getByRole("heading",{name:"Candidate · Completed",exact:true}).waitFor();
       const proofs=page.locator("#tuning-results");
       await accessible(page,"completed results "+width);
-      assert.equal(await proofs.getByText("Not available",{exact:true}).count(),12);
-      assert.equal(await proofs.getByText("Not measured",{exact:true}).count(),4);
+      const details=proofs.locator(".tuning-case");
+      assert.equal(await details.getByText("Not available",{exact:true}).count(),12);
+      assert.equal(await details.getByText("Not measured",{exact:true}).count(),4);
+      const summary=proofs.getByRole("list",{name:"Benchmark case comparison"});
+      assert.equal(await summary.getByRole("listitem").count(),3);
+      await summary.getByText("Observed speed ranges overlap; no speed difference is established.",{exact:true}).waitFor();
+      assert.equal(await proofs.getByText(/Median end-to-end output \+/).count(),0);
       await proofs.getByText("Worker peak RSS -5 MiB",{exact:true}).waitFor();
       await proofs.getByText(/85 MiB.*Worker RSS/).first().waitFor();
       await proofs.getByText("Exact model, runtime, hardware and environment fingerprints",{exact:true}).click();
@@ -165,6 +171,11 @@ try {
       await action("Review profile revert").click();
       await action("Revert for future launch").click();
       await action("Review profile revert").waitFor({state:"detached"});
+      await action("Review benchmark").click();
+      await action("Start reviewed benchmark").click();
+      await page.evaluate(()=>window.tuningFixture.finish({cancelled:false,shortened:true}));
+      await summary.getByText("Incomplete or mismatched samples; do not compare this case.",{exact:true}).waitFor();
+      assert.equal(await action("Review this measured profile").count(),0,"Shortened samples cannot promote even with a stale comparable bit.");
       await page.evaluate(()=>window.tuningFixture.changeIdentity());
       await action("Refresh eligible models").click();
       await proofs.getByText(/no longer matches this report/).waitFor();
@@ -176,6 +187,9 @@ try {
       assert.equal(await action("Review benchmark").isDisabled(),true);
       await page.evaluate(()=>window.tuningFixture.finish({cancelled:true}));
       await page.getByRole("heading",{name:"Canceled benchmark",exact:true}).waitFor();
+      const canceled=page.getByRole("list",{name:"Benchmark case comparison"});
+      assert.ok(await canceled.getByText(/Incomplete or mismatched samples/).count()>0);
+      assert.equal(await action("Review this measured profile").count(),0);
       assert.equal(await action("Review benchmark").isDisabled(),false);
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth===document.documentElement.clientWidth),true);
       assert.deepEqual(errors,[]);

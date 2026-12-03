@@ -60,9 +60,9 @@ const example=Object.freeze({
   ]
 });
 
-async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,staleLookup=false,tuneReady=false,workedExample=false}={}) {
+async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,staleLookup=false,tuneReady=false,workedExample=false,textSize=100}={}) {
   const page=await browser.newPage({viewport:{width,height},deviceScaleFactor:dpr,forcedColors:forced,colorScheme,reducedMotion:"reduce"});
-  const observed={page,requests:[],external:[],errors:[],route,system,width,height,dpr,forced,colorScheme,workedExample};
+  const observed={page,requests:[],external:[],errors:[],route,system,width,height,dpr,forced,colorScheme,workedExample,textSize};
   page.on("pageerror",error=>observed.errors.push(error.message));
   page.setDefaultTimeout(7000);
   await page.route("**/*",request=>{
@@ -70,7 +70,10 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     const item=url.origin===origin?assets.get(url.pathname):null;
     if(!item){observed.external.push(url.origin+url.pathname);return request.abort();}
     observed.requests.push(url.pathname);
-    return request.fulfill({...item,headers:{"Content-Security-Policy":csp}});
+    // Text enlargement stress keeps the ordinary CSS/resource/CSP path.
+    const body=url.pathname==="/app.css"&&textSize!==100?Buffer.concat([item.body,Buffer.from(
+      "\n:root{font-size:"+textSize+"%}")]):item.body;
+    return request.fulfill({...item,body,headers:{"Content-Security-Policy":csp}});
   });
   await page.addInitScript(({catalog,system,serviceID,ready,staleLookup,tuneReady,example})=>{
     const api=window.inferenceQa={calls:[],csp:[],stream:null,start:null,run:null,watch:null,reviewOrdinal:0};
@@ -259,7 +262,10 @@ async function choose(page,route){
 async function layout(page,label){
   const sizes=await page.evaluate(()=>{
     const root=document.documentElement,pane=document.querySelector(".workbench-scroll");
-    return [root.scrollWidth-root.clientWidth,pane.scrollWidth-pane.clientWidth,document.getAnimations().filter(animation=>animation.playState==="running").length];
+    const composer=document.querySelector(".inference-chat-composer"),footer=document.querySelector(".desk-footer");
+    const overlap=composer&&footer?Math.max(0,composer.getBoundingClientRect().bottom-footer.getBoundingClientRect().top):0;
+    return [root.scrollWidth-root.clientWidth,pane.scrollWidth-pane.clientWidth,
+      document.getAnimations().filter(animation=>animation.playState==="running").length,overlap];
   });
   if(sizes[0]>1||sizes[1]>1) {
     result.geometry[label]=await page.evaluate(()=>{
@@ -272,7 +278,7 @@ async function layout(page,label){
       }).filter(row=>row.right>viewport+1||row.scrollWidth-row.clientWidth>1).slice(0,36);
     });
   }
-  assert.ok(sizes[0]<=1&&sizes[1]<=1&&sizes[2]===0,label+": "+JSON.stringify(sizes));
+  assert.ok(sizes[0]<=1&&sizes[1]<=1&&sizes[2]===0&&sizes[3]<=1,label+": "+JSON.stringify(sizes));
   if(process.env.AXE_CORE) {
     const violations=await page.evaluate(async()=>(await axe.run()).violations.map(row=>[row.id,row.nodes.map(node=>node.target)]));
     assert.deepEqual(violations,[],label);
@@ -393,6 +399,15 @@ try{
       await cases.nth(1).getByRole("heading",{name:"Candidate · Completed"}).waitFor();
       await cases.first().getByText("1,476 ms to 1,524 ms · 3 samples",{exact:true}).waitFor();
       await cases.nth(1).getByText("Worker peak RSS -168 MiB",{exact:true}).waitFor();
+      const summary=role(page,"Benchmark case comparison","list");
+      assert.equal(await summary.getByRole("listitem").count(),3);
+      await text(summary,"4,652 MiB").waitFor();
+      await summary.getByText(/^41\.99 tok\/s to 43\.36 tok\/s/).waitFor();
+      await snap(page,label+"-tuning-tradeoffs");
+      assert.equal(await text(summary,"Not measured").count(),3);
+      assert.equal(await summary.evaluate(node=>Boolean(node.compareDocumentPosition(
+        document.querySelector(".tuning-case"))&Node.DOCUMENT_POSITION_FOLLOWING)),true);
+
       await cases.nth(1).getByText(/4,652 MiB.*Worker RSS/).waitFor();
       await cases.nth(1).getByText("Not measured",{exact:true}).waitFor();
       const candidate=role(cases.nth(1),"Review this measured profile");
@@ -571,6 +586,97 @@ try{
     assert.equal((await calls(page,"inference_service_watch")).length,1);
   });
 
+  for(const [width,height,dpr,forced] of [[1440,900,1,"none"],[600,480,1,"none"],[600,370,1,"none"],[300,480,2,"active"]]){
+    const label="chat-history-dock-"+width+"x"+height;
+    await test(label,{route:"playground",width,height,dpr,forced,ready:true},async ({page})=>{
+      await page.getByText(/Inference-Fixture-25.*Ready for prompts/).waitFor();
+      const feed=role(page,"Conversation history","log");
+      const jump=role(page,"Jump to latest");
+      assert.equal(await feed.getAttribute("aria-live"),"off","Tokens are not a screen-reader live-region firehose.");
+      const box=()=>feed.evaluate(node=>({top:node.scrollTop,max:node.scrollHeight-node.clientHeight,height:node.clientHeight}));
+      const words=Array.from({length:12},(_,index)=>"Line "+(index+1)+" explains how the Vulkan command queue handles a local workload.").join("\n");
+      for(let index=1;index<=3;index++){
+        await prompt(page).fill("Compare device memory and system memory, part "+index+".");
+        await task(page).press("Enter");
+        await expectCalls(page,"inference_chat_stream",index);
+        await fire(page,"chat","start");await fire(page,"chat","delta",words+"\nReply marker "+index+".");
+        await fire(page,"chat","done",null,"stop");
+        await text(page,"Response finished.").waitFor();
+        await settle(page);
+      }
+      const latest=await box();
+      assert.ok(latest.max>40&&Math.abs(latest.top-latest.max)<=1,"Fresh long replies follow the tail.");
+      await feed.focus();
+      await page.keyboard.press("Home");
+      await page.waitForFunction(()=>document.querySelector("#inference-chat-feed").scrollTop===0);
+      assert.equal(await jump.isEnabled(),true);
+      await choose(page,"services");await text(page,"Ready for requests").waitFor();
+      await choose(page,"playground");await text(page,"Response finished.").waitFor();
+      assert.equal((await box()).top,0,"Reopening preserves an older reading position.");
+      await prompt(page).fill("One more detail.");
+      await task(page).press("Enter");await expectCalls(page,"inference_chat_stream",4);
+      await fire(page,"chat","start");
+      await fire(page,"chat","delta",words+"\n");await settle(page);
+      assert.equal((await box()).top,0,"Streaming does not move a reader at the start of history.");
+      await fire(page,"chat","delta","Tail receipt after scrolling back.");
+      await fire(page,"chat","done",null,"stop");await text(page,"Response finished.").waitFor();await settle(page);
+      assert.equal((await box()).top,0);
+      await jump.press("Enter");
+      assert.equal(await feed.evaluate(node=>document.activeElement===node),true);
+      assert.equal((await box()).top,(await box()).max,"Explicit jump takes focus and scrolls only the history.");
+      await prompt(page).fill("Follow-up question.");
+      await task(page).focus();
+      assert.equal(await task(page).getAttribute("aria-disabled"),"false");
+      await settle(page);
+      const visible=await page.evaluate(()=>{
+        const viewport=innerHeight, pane=document.querySelector(".workbench-scroll"), root=document.documentElement;
+        const feed=document.querySelector("#inference-chat-feed").getBoundingClientRect();
+        const send=document.querySelector("#inference-chat-send").getBoundingClientRect();
+        const prompt=document.querySelector("#inference-chat-prompt").getBoundingClientRect();
+        return {replySpace:Math.round(Math.min(viewport,feed.bottom)-Math.max(0,feed.top)),
+          feedBottom:Math.round(feed.bottom),promptTop:Math.round(prompt.top),sendBottom:Math.round(send.bottom),
+          viewport,overflow:Math.max(root.scrollWidth-root.clientWidth,pane.scrollWidth-pane.clientWidth)};
+      });
+      result.geometry[label]=visible;
+      assert.ok(visible.replySpace>=50&&visible.sendBottom<=visible.viewport+1&&visible.promptTop>visible.feedBottom&&visible.overflow<=1,
+        "Latest reply, editor and Send fit together: "+JSON.stringify(visible));
+      await layout(page,label);
+      await snap(page,label);
+    });
+  }
+
+  await test("enlarged-text-chat-controls",{route:"playground",width:600,height:760,textSize:200,forced:"active",ready:true},async ({page})=>{
+    await page.getByText(/Inference-Fixture-25.*Ready for prompts/).waitFor();
+    await prompt(page).fill("Large text keeps this composer usable.");
+    await page.keyboard.press("Tab");
+    assert.equal(await task(page).evaluate(node=>document.activeElement===node),true);
+    await layout(page,"200% text chat controls");
+    await snap(page,"enlarged-text-chat-controls");
+    await page.keyboard.press("Enter");await expectCalls(page,"inference_chat_stream",1);
+    await fire(page,"chat","start");await fire(page,"chat","delta","Short local fixture response.");
+    await fire(page,"chat","done",null,"stop");await text(page,"Response finished.").waitFor();
+  });
+  await test("forced-compact-benchmark-summary",{route:"tuning",width:300,height:480,dpr:2,forced:"active",tuneReady:true,workedExample:true},async ({page})=>{
+    const picker=role(page,"Verified model","combobox");
+    await picker.press("Home");
+    assert.equal(await picker.inputValue(),"owned-inference-benchmark");
+    assert.equal(await picker.evaluate(node=>document.activeElement===node&&node.matches(":focus-visible")),true);
+    await layout(page,"300 CSS forced Benchmark picker");
+    const type=role(page,"Test type","combobox");
+    await type.press("End");
+    await page.getByRole("checkbox",{name:"4",exact:true}).check();
+    await role(page,"Review benchmark").press("Enter");
+    await role(page,"Start reviewed benchmark").press("Enter");
+    await expectCalls(page,"inference_tuning_run",1);
+    await fire(page,"measure");
+    const summary=role(page,"Benchmark case comparison","list");
+    await text(summary,"4,652 MiB").waitFor();
+    assert.equal(await summary.getByRole("listitem").count(),3);
+    assert.equal(await summary.evaluate(node=>getComputedStyle(node).gridTemplateColumns.split(" ").length),1);
+    await layout(page,"300 CSS forced Benchmark summary");
+    await snap(page,"forced-compact-benchmark-summary");
+  });
+
   await test("direct-playground-and-return",{route:"playground",width:300,height:480,dpr:2,forced:"active",colorScheme:"light",ready:true},async ({page,requests})=>{
     await head(page,"Playground").waitFor();
     await page.getByText(/Inference-Fixture-25.*Ready for prompts/).waitFor();
@@ -603,6 +709,7 @@ try{
     await prompt(page).fill("Can I reach Send while typing?");
     await prompt(page).focus();
     await page.setViewportSize({width:300,height:280});
+    await settle(page);
     await prompt(page).scrollIntoViewIfNeeded();
     await settle(page);
     const geometry=await page.evaluate(()=>{

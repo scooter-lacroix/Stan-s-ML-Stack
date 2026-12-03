@@ -26,12 +26,30 @@
 .inference-chat-target h2 {font-size:1.03rem;overflow-wrap:anywhere}
 .inference-chat-target p {margin-block-start:.23rem}
 .inference-chat-workspace {
+  display:flex;
+  flex-direction:column;
   min-inline-size:0;
   border-block-start:2px solid var(--line);
   padding-block-start:.85rem;
 }
 .inference-chat-workspace h2 {font-size:clamp(1.17rem,2vw,1.46rem)}
 .inference-chat-workspace>p {margin-block-start:.45rem;overflow-wrap:anywhere}
+/* History has its own sizing boundary. More text cannot shove the
+   adjacent composer out of the conversation. */
+.inference-chat-workspace>header .actions {margin:0}
+#inference-chat-feed {
+  flex:none;
+  contain:size;
+  block-size:clamp(5rem,calc(100dvh - 46.5rem),20rem);
+  min-inline-size:0;
+  margin-block:.65rem .45rem;
+  padding:.24rem .3rem;
+  overflow:auto;
+  scrollbar-gutter:stable;
+  overscroll-behavior:contain;
+}
+#inference-chat-feed:focus-visible {outline-offset:-2px}
+.inference-chat-composer {flex:none;min-inline-size:0;border-block-start:1px solid var(--line);padding-block-start:.5rem}
 #inference-chat-empty {
   padding:.75rem;
   color:var(--muted);
@@ -41,7 +59,7 @@
 #inference-chat-transcript {
   display:grid;
   gap:.62rem;
-  margin:.8rem 0 .9rem;
+  margin:0;
   padding:0;
   list-style:none;
 }
@@ -77,7 +95,7 @@
   background:var(--panel);
   padding:.44rem .58rem;
 }
-#inference-chat-form textarea {resize:vertical;min-block-size:4.8rem;max-block-size:25rem}
+#inference-chat-form textarea {resize:vertical;min-block-size:3.5rem;max-block-size:min(10rem,40dvh)}
 #inference-chat-form input {min-block-size:2.45rem}
 #inference-chat-form .button[aria-disabled=true] {
   color:var(--subtle);background:transparent;border-color:#716766;cursor:not-allowed;

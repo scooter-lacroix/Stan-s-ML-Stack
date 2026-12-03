@@ -4,6 +4,8 @@
 .tuning-fields :is(label,select,input),.tuning-sweep :is(label,select){display:block;min-inline-size:0;max-inline-size:100%}
 .tuning-fields :is(select,input),.tuning-sweep select{inline-size:100%;min-block-size:2.55rem;margin-block-start:.35rem}
 .tuning-fields :is(select,input),.tuning-sweep :is(select,fieldset){border:1px solid currentColor;border-radius:.35rem;padding:.35rem .5rem}
+/* Keep WebKit’s native selected-label paint inside the real model picker. */
+#tuning-target{contain:paint}
 .tuning-sweep{display:flex;align-items:flex-start;gap:.75rem;flex-wrap:wrap}
 .tuning-sweep fieldset{min-inline-size:0}
 .tuning-sweep fieldset label{display:inline-flex;gap:.35rem;align-items:center;margin-inline-end:.65rem}
@@ -17,3 +19,22 @@
 .tuning-panel>h2[tabindex],#tuning-error {scroll-margin-block-start:.85rem}
 .tuning-panel>.actions {margin-block:.65rem}
 .tuning-panel>.actions+h3 {border-block-start:1px solid var(--line);padding-block-start:.7rem}
+
+.tuning-tradeoffs {margin-block:.8rem 1rem}
+.tuning-tradeoffs>p {margin-block:.25rem .6rem}
+.tuning-tradeoffs>ul {
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));gap:.65rem;
+  list-style:none;margin:0;padding:0;
+}
+.tuning-tradeoffs li {min-inline-size:0;border:1px solid var(--line);border-block-start:2px solid var(--purple);padding:.65rem .75rem;overflow-wrap:anywhere}
+.tuning-tradeoffs li:first-child {border-block-start-color:var(--subtle)}
+.tuning-tradeoffs li h4 {margin:0;font-size:1rem}
+.tuning-tradeoffs dl {display:grid;gap:.38rem;margin:.55rem 0 0}
+.tuning-tradeoffs dl>div {display:flex;gap:.12rem .55rem;flex-wrap:wrap;justify-content:space-between;border-block-start:1px solid var(--line);padding-block-start:.32rem}
+.tuning-tradeoffs dt {color:var(--muted)}
+.tuning-tradeoffs dd {margin:0;font-weight:600}
+.tuning-tradeoffs dd small {display:block;color:var(--muted);font-weight:400}
+.tuning-tradeoff-note {margin-block-start:.55rem}
+@media (forced-colors:active) {
+  .tuning-tradeoffs li,.tuning-tradeoffs li:first-child {border-color:CanvasText}
+}

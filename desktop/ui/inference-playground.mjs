@@ -50,14 +50,18 @@ const markup=()=>chapter("07","Local inference","Playground",
     </section>
     <section class="inference-chat-workspace" aria-labelledby="inference-chat-title">
       <header><div><p class="eyebrow">This window only</p><h2 id="inference-chat-title">Local conversation</h2></div>
-        <button class="button ghost" type="button" id="inference-chat-clear">Clear conversation</button></header>
+        <div class="actions"><button class="button ghost" type="button" id="inference-chat-jump" hidden>Jump to latest</button>
+        <button class="button ghost" type="button" id="inference-chat-clear">Clear conversation</button></div></header>
       <p class="quiet">Prompts and replies are not saved by Desktop. A different service or model starts a new conversation.</p>
-      <p id="inference-chat-empty">No messages yet. Try a short question to check your local setup.</p>
-      <ol aria-label="Conversation messages" id="inference-chat-transcript" hidden></ol>
+      <div id="inference-chat-feed" role="log" aria-label="Conversation history" aria-live="off" tabindex="0">
+        <p id="inference-chat-empty">No messages yet. Try a short question to check your local setup.</p>
+        <ol aria-label="Conversation messages" id="inference-chat-transcript" hidden></ol>
+      </div>
+      <div class="inference-chat-composer">
       <p id="inference-chat-status" role="status"></p><p id="inference-chat-error" role="alert"></p>
       <form id="inference-chat-form">
         <label for="inference-chat-prompt">Prompt</label>
-        <textarea rows="3" id="inference-chat-prompt" maxlength="1048576" aria-describedby="inference-chat-prompt-help"></textarea>
+        <textarea rows="2" id="inference-chat-prompt" maxlength="1048576" aria-describedby="inference-chat-prompt-help"></textarea>
         <div class="actions"><button class="button primary" type="submit" id="inference-chat-send">Send prompt</button>
           <button class="button ghost" type="button" id="inference-chat-cancel" hidden>Cancel response</button>
           <button class="button ghost" type="button" id="inference-chat-example">Use example prompt</button></div>
@@ -74,6 +78,7 @@ const markup=()=>chapter("07","Local inference","Playground",
           </div>
         </details>
       </form>
+      </div>
     </section>
     <dialog id="inference-chat-clear-dialog" aria-labelledby="inference-chat-clear-title" aria-describedby="inference-chat-clear-text">
       <h2 id="inference-chat-clear-title">Clear this conversation?</h2>
@@ -89,7 +94,58 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
   let context={scope:null,targetLabel:"",enabled:false,unavailableReason:""};
   let service=null, job=null, releasing=0, status="", error="", draft="", settings={max:"",temperature:""};
   let transcript=[], history=[], historyBytes=0, transcriptBytes=0;
-  let root=null, nodes=null, events=null, paintTimer=0, disposeService=null;
+  let root=null, nodes=null, events=null, paintTimer=0, tailFrame=0, composerFrame=0, savedTop=null, disposeService=null;
+
+  const nearTail=feed=>feed.scrollHeight-feed.clientHeight-feed.scrollTop<=24;
+  function selectionIn(feed) {
+    const selection=document.getSelection();
+    return Boolean(selection&&!selection.isCollapsed&&
+      (feed.contains(selection.anchorNode)||feed.contains(selection.focusNode)));
+  }
+  function syncJump() {
+    if (!nodes||nodes.jump.hidden)return;
+    const disabled=nearTail(nodes.feed);
+    if(nodes.jump.disabled!==disabled)nodes.jump.disabled=disabled;
+  }
+  // Decide before changing the history, and do at most one scroll after that
+  // change has laid out. If the reader moves or selects text, leave it alone.
+  function appendWhileFollowing(write) {
+    const feed=nodes?.feed,top=feed?.scrollTop;
+    const near=feed&&!tailFrame&&nearTail(feed);
+    const follow=near&&!selectionIn(feed);
+    write();
+    if(near)tailFrame=requestAnimationFrame(()=>{
+      tailFrame=0;
+      if (nodes?.feed!==feed)return;
+      if (follow&&Math.abs(feed.scrollTop-top)<=1&&!selectionIn(feed))feed.scrollTop=feed.scrollHeight;
+      syncJump();
+    });
+  }
+  function stopFollowing() {
+    if (!tailFrame)return;
+    cancelAnimationFrame(tailFrame);tailFrame=0;
+  }
+
+  // Input focus or a resized visual viewport can leave Send just beyond a
+  // virtual keyboard. Keep the controls and a strip of history in view where
+  // they fit, without changing the history's own scroll or watching scroll events.
+  function queueComposerReveal() {
+    if(!nodes||composerFrame||![nodes.prompt,nodes.send,nodes.cancel].includes(document.activeElement))return;
+    composerFrame=requestAnimationFrame(()=>{
+      composerFrame=0;
+      if(!nodes||![nodes.prompt,nodes.send,nodes.cancel].includes(document.activeElement))return;
+      const pane=root.closest(".workbench-scroll"), internal=pane&&["auto","scroll"].includes(getComputedStyle(pane).overflowY);
+      const frame=internal?pane.getBoundingClientRect():null;
+      const viewport=window.visualViewport, start=viewport?.offsetTop??0,end=start+(viewport?.height??innerHeight);
+      const top=Math.max(start,frame?.top??start)+4,bottom=Math.min(end,frame?.bottom??end)-4;
+      const feed=nodes.feed.getBoundingClientRect(), control=document.activeElement.getBoundingClientRect();
+      const first=Math.max(feed.top,feed.bottom-64);
+      const last=Math.max(control.bottom,nodes.send.getBoundingClientRect().bottom);
+      if(last-first>bottom-top)return; // Normal page scroll is the accessible fallback.
+      const movement=last>bottom?last-bottom:first<top?first-top:0;
+      if (Math.abs(movement)>1)(internal?pane:window).scrollBy({top:movement,behavior:"instant"});
+    });
+  }
 
   function connected() {return context.enabled&&service?.usable===true;}
   function transcriptFull() {
@@ -128,6 +184,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     nodes.clear.disabled=!!job||(!transcript.length&&!draft);
     nodes.transcript.hidden=!transcript.length;
     nodes.empty.hidden=!!transcript.length;
+    nodes.jump.hidden=!transcript.length;
   }
   function showItem(record) {
     const row=document.createElement("li");
@@ -156,6 +213,8 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
       job.painted=job.chunks.length;
     }
     statePaint();
+    nodes.feed.scrollTop=savedTop??nodes.feed.scrollHeight;
+    syncJump();
   }
   function flush() {
     if (paintTimer) {cancelAnimationFrame(paintTimer);paintTimer=0;}
@@ -163,7 +222,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     const out=nodes.itemNodes.get(job.reply)?.output;
     if (!out) return;
     const delta=job.chunks.slice(job.painted).join("");
-    out.appendData(delta);
+    appendWhileFollowing(()=>out.appendData(delta));
     job.painted=job.chunks.length;
     if (job.painted>=CHUNKS_PER_SEGMENT) collapseChunks(job);
   }
@@ -198,6 +257,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
   }
   function clearMemory() {
     if (paintTimer) {cancelAnimationFrame(paintTimer);paintTimer=0;}
+    stopFollowing();savedTop=null;
     transcript=[];history=[];historyBytes=0;transcriptBytes=0;draft="";settings={max:"",temperature:""};
     status="";error="";
     if (nodes) {
@@ -242,7 +302,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     if (nodes) {
       if (nodes.prompt.value!==draft) nodes.prompt.value=draft;
       const row=nodes.itemNodes.get(reply);
-      if (row) setText(row.result,reply.note);
+      if (row&&row.result.textContent!==reply.note)appendWhileFollowing(()=>{row.result.textContent=reply.note;});
     }
     current.chunks=[];current.segments=[];
     statePaint();
@@ -353,10 +413,12 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     job=current;
     transcript.push(user,reply);
     transcriptBytes+=promptBytes;
-    showItem(user);showItem(reply);
-    draft="";nodes.prompt.value="";
-    error="";status="Reserving a local request…";
-    statePaint();
+    appendWhileFollowing(()=>{
+      showItem(user);showItem(reply);
+      draft="";nodes.prompt.value="";
+      error="";status="Reserving a local request…";
+      statePaint();
+    });
 
     const request={serviceId:service.id,messages:[...history,{role:"user",content}],settings:params};
     let begin;
@@ -419,12 +481,21 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     root=element;
     root.innerHTML=markup();
     const get=id=>root.querySelector("#inference-chat-"+id);
-    nodes={target:get("service-title"),routeStatus:get("route-status"),template:get("template"),transcript:get("transcript"),status:get("status"),
+    nodes={feed:get("feed"),jump:get("jump"),target:get("service-title"),routeStatus:get("route-status"),template:get("template"),transcript:get("transcript"),status:get("status"),
       error:get("error"),prompt:get("prompt"),promptHelp:get("prompt-help"),max:get("max"),temperature:get("temperature"),form:get("form"),
       send:get("send"),cancel:get("cancel"),clear:get("clear"),empty:get("empty"),example:get("example"),
       dialog:get("clear-dialog"),keep:get("keep"),confirm:get("confirm-clear"),services:get("service-link"),itemNodes:new Map()};
     events=new AbortController();
     const on=(node,event,listener)=>node.addEventListener(event,listener,{signal:events.signal});
+    nodes.feed.addEventListener("scroll",syncJump,{passive:true,signal:events.signal});
+    for(const control of [nodes.prompt,nodes.send,nodes.cancel])on(control,"focus",queueComposerReveal);
+    (window.visualViewport??window).addEventListener("resize",queueComposerReveal,{passive:true,signal:events.signal});
+    on(nodes.jump,"click",event=>{
+      if(!event.isTrusted)return;
+      nodes.feed.focus({preventScroll:true});
+      nodes.feed.scrollTop=nodes.feed.scrollHeight;
+      syncJump();
+    });
     on(nodes.prompt,"input",event=>{if(event.isTrusted){draft=nodes.prompt.value;statePaint();}});
     on(nodes.max,"input",event=>{if(event.isTrusted) settings.max=nodes.max.value;});
     on(nodes.temperature,"input",event=>{if(event.isTrusted) settings.temperature=nodes.temperature.value;});
@@ -453,6 +524,9 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     if(context.enabled) void refreshStatus();
   }
   function unmount() {
+    if (nodes)savedTop=nearTail(nodes.feed)?null:nodes.feed.scrollTop;
+    stopFollowing();
+    if (composerFrame){cancelAnimationFrame(composerFrame);composerFrame=0;}
     if (paintTimer) {cancelAnimationFrame(paintTimer);paintTimer=0;}
     closeDialog(false);
     events?.abort();

@@ -115,17 +115,54 @@ function evidenceSamples(entry) {
     +entry.samples.map(sample=>'<li>'+esc(String(sample.promptTokens))+' prompt tokens · '+esc(String(sample.generatedTokens))+' output tokens</li>').join("")+'</ol></details>';
 }
 
-function comparison(entry,baseline) {
-  if (!entry.comparable||!baseline?.comparable) return "";
-  const parts=[];
-  const before=baseline.summary?.requestTokensPerSecond,after=entry.summary?.requestTokensPerSecond;
-  if(Number.isFinite(before?.median)&&before.median>0&&Number.isFinite(after?.median)&&
-      before.count===baseline.samples.length&&after.count===entry.samples.length){
-    const delta=100*(after.median-before.median)/before.median;
+function completeCase(entry,workload) {
+  return entry?.status==="completed"&&entry.comparable&&entry.samples.length===workload.repeats&&
+    entry.samples.every(sample=>sample.promptTokens===workload.promptTokens&&sample.generatedTokens===workload.generateTokens);
+}
+
+function caseEvidence(report) {
+  const readings=report.cases.map(entry=>{
+    const complete=!report.cancelled&&completeCase(entry,report.workload);
+    const rate=entry.summary?.requestTokensPerSecond;
+    const usable=complete&&rate?.count===entry.samples.length&&
+      [rate.min,rate.median,rate.max].every(value=>Number.isFinite(value)&&value>0)&&rate.min<=rate.median&&rate.median<=rate.max;
+    return {entry,complete,rate:usable?rate:null,warning:""};
+  });
+  const baseline=readings[0]?.rate,repeat=readings.find(item=>item.entry.kind==="baselineRepeat")?.rate;
+  const overlaps=(a,b)=>a.min<=b.max&&b.min<=a.max;
+  for(const reading of readings){
+    const {entry,complete,rate}=reading;
+    if(!complete)reading.warning="Incomplete or mismatched samples; do not compare this case.";
+    else if(entry.kind==="candidate")reading.warning=!rate||!baseline||!repeat?"Not enough comparable speed samples.":
+      !overlaps(baseline,repeat)?"The starting and repeat baseline ranges do not overlap.":
+        overlaps(rate,baseline)||overlaps(rate,repeat)?"Observed speed ranges overlap; no speed difference is established.":"";
+  }
+  return readings;
+}
+
+function tradeoffs(readings) {
+  const rows=readings.map(({entry,complete,rate,warning})=>
+    '<li><h4>'+esc(cases[entry.kind]??"Case")+'</h4><p>'+esc(settings(entry.profile))+'</p><dl>'
+    +'<div><dt>Median output rate</dt><dd>'+(complete?(rate?valueOf(rate.median,"tok/s"):"Not available"):"Not comparable")+'</dd></div>'
+    +'<div><dt>Observed output range</dt><dd>'+(rate?valueOf(rate.min,"tok/s")+" to "+
+      valueOf(rate.max,"tok/s")+' <small>'+rate.count+' samples</small>':"No comparable range")+'</dd></div>'
+    +'<div><dt>Worker peak RSS</dt><dd>'+(peakRss(entry)?valueOf(entry.workerPeakRssBytes,"MiB"):"Not measured")+'</dd></div>'
+    +'<div><dt>Attributed VRAM</dt><dd>Not measured</dd></div></dl>'
+    +(warning?'<p class="quiet tuning-tradeoff-note">'+warning+'</p>':"")+'</li>').join("");
+  return '<section class="tuning-tradeoffs" aria-labelledby="tuning-tradeoffs-title"><h3 id="tuning-tradeoffs-title">Measured tradeoffs</h3>'
+    +'<p class="quiet">Compare sampled speed and worker RAM for each case. No profile is chosen for you.</p>'
+    +'<ul aria-label="Benchmark case comparison">'+rows+'</ul></section>';
+}
+
+function comparison(reading,baseline) {
+  if (!reading.complete||!baseline?.complete) return "";
+  const {entry,rate,warning}=reading, parts=[];
+  if(entry.kind==="candidate"&&baseline.rate&&rate&&!warning){
+    const delta=100*(rate.median-baseline.rate.median)/baseline.rate.median;
     parts.push('<li>Median end-to-end output '+(delta>=0?"+":"")+number(delta)+'%</li>');
   }
-  if(peakRss(entry)&&peakRss(baseline)){
-    const delta=entry.workerPeakRssBytes-baseline.workerPeakRssBytes;
+  if(peakRss(entry)&&peakRss(baseline.entry)){
+    const delta=entry.workerPeakRssBytes-baseline.entry.workerPeakRssBytes;
     parts.push('<li>Worker peak RSS '+(delta>=0?"+":"")+valueOf(delta,"MiB")+'</li>');
   }
   return parts.length?'<p class="quiet">Change from the starting baseline. Compare the sample ranges and final baseline before deciding.</p><ul>'+parts.join("")+'</ul>':"";
@@ -257,20 +294,21 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     node.hidden=!report;
     if(!report){node.replaceChildren();return;}
     const usable=Boolean(current&&current.id===report.target.id&&same(current.fingerprint,report.target.fingerprint));
-    const runs=report.cases;
+    const readings=caseEvidence(report);
     node.innerHTML='<h2 tabindex="-1" id="tuning-results-title">'+(report.cancelled?"Canceled benchmark":"Benchmark results")
       +'</h2><p>'+esc(report.target.model)+" · "+esc(report.target.runtime)+" · "+esc(report.target.device)+'</p>'
+      +tradeoffs(readings)
       +'<details><summary>Exact model, runtime, hardware and environment fingerprints</summary><dl class="tuning-fingerprint">'
       +fingerprints.map(key=>'<div><dt>'+fingerprintLabels[key]+'</dt><dd><code>'+esc(report.target.fingerprint[key])+'</code></dd></div>').join("")+'</dl>'
       +'<p class="quiet">The model receipt identifies the source revision and file manifest. The runtime checks each model file separately; this digest is not a weight-file hash.</p></details>'
       +'<p class="quiet">Median and observed range, not a guarantee. Rates based on backend timings are shown only when present. Request timings exclude model load and warmup. Worker peak RAM includes both.</p>'
       +(usable?"":'<p class="quiet">The currently selected model or runtime no longer matches this report. Profiles cannot be applied.</p>')
-      +runs.map((entry,index)=>'<article class="tuning-case"><h3>'+esc(cases[entry.kind]??"Case")+' · '+esc(statuses[entry.status]??"Not verified")
+      +readings.map((reading,index)=>{const {entry,complete}=reading;return '<article class="tuning-case"><h3>'+esc(cases[entry.kind]??"Case")+' · '+esc(statuses[entry.status]??"Not verified")
         +'</h3><p>'+esc(settings(entry.profile))+'</p><p class="quiet">'+entry.samples.length+' of '+report.workload.repeats+' measured samples.'
         +(entry.reason?" "+esc(reasons[entry.reason]??"The worker did not return a verified result."):"")
-        +(!entry.comparable&&entry.status==="completed"?" Not comparable at the requested token lengths or baseline.":"")+'</p>'
-        +(entry.kind==="baseline"?"":comparison(entry,runs[0]))+metricMarkup(entry)+evidenceSamples(entry)
-        +(usable&&!report.cancelled&&entry.kind==="candidate"&&entry.comparable?action("apply","Review this measured profile","ghost",index):"")+'</article>').join("");
+        +(!complete&&entry.status==="completed"?" Not comparable at the requested token lengths or baseline.":"")+'</p>'
+        +(entry.kind==="baseline"?"":comparison(reading,readings[0]))+metricMarkup(entry)+evidenceSamples(entry)
+        +(usable&&entry.kind==="candidate"&&complete?action("apply","Review this measured profile","ghost",index):"")+'</article>';}).join("");
     sync();
   }
   async function load(){
