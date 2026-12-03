@@ -50,6 +50,20 @@ impl Storage {
             root: local_app_data.join("models-v1"),
         })
     }
+    #[cfg(windows)]
+    pub(super) fn prepare_windows_shell_directory(&self) -> Result<()> {
+        let app = self.app_data()?;
+        // Storage::new admits a direct child of the native known folder.
+        // Reject redirected or missing ancestors before any possible create.
+        validate_dir_chain(app.parent().ok_or_else(storage_err)?)?;
+        if !dir_present(app)? {
+            // Same atomic owner-only creation and handle verification already
+            // used for models. A racing existing leaf is never rewritten.
+            owned_dir(app)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn lease(&self) -> Result<StoreLease> {
         prepare_app_data(self.app_data()?)?;
         owned_dir(&self.root)?;
@@ -119,6 +133,10 @@ impl Storage {
         cursor: Option<&ModelHandle>,
     ) -> Result<(Vec<ModelHandle>, Option<ModelHandle>)> {
         let app = self.app_data()?;
+        // A missing Windows shell leaf is empty only under the checked
+        // Local AppData chain; a refused startup preflight is not absence.
+        #[cfg(windows)]
+        validate_dir_chain(app.parent().ok_or_else(storage_err)?)?;
         if !dir_present(app)? {
             return Ok((Vec::new(), None));
         }

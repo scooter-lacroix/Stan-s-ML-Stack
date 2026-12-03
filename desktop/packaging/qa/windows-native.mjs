@@ -13,12 +13,19 @@ import {observeCatalogScroll} from "./windows-native-catalog-scroll.mjs";
 import {validateUiaFrameReceipt,validateUiaFrameViewport} from "./windows-native-uia-frames.mjs";
 import {classifyOwnedProfile} from "./windows-native-profile.mjs";
 import {compactGuideEvidence,isCompactGuideClient} from "./windows-native-compact-guide.mjs";
-import {projectNativeModelLibrary,requiredNativeRecipes,validateNativeDefault,validateNativeReadOnly,validateNativeStoreSnapshots} from "./windows-native-installed-evidence.mjs";
+import {freshModelShellProved,modelsFixtureHosted,projectNativeModelLibrary,requiredNativeRecipes,selectOrdinaryModelProfile,validateNativeDefault,validateNativeReadOnly,validateNativeStoreSnapshots} from "./windows-native-installed-evidence.mjs";
 
-const [appPath,out,profile] = process.argv.slice(2);
+const [appPath,out,profile,modelPreSmoke,modelPostSmoke] = process.argv.slice(2);
 assert.equal(process.platform,"win32","Run Windows native QA on a real Windows runner.");
 assert.ok(appPath && out && profile && path.isAbsolute(appPath) && path.isAbsolute(profile),"Pass the verified installed executable, output directory and fresh absolute profile directory.");
 assert.equal(path.basename(appPath),"rusty-stack-desktop.exe");
+if (process.env.RUSTY_QA_MODEL_LIBRARY==="1") {
+  // Direct invocation cannot launch even the disposable WebView timing
+  // session with Models armed unless the installer proved the fresh shell.
+  assert.ok(modelsFixtureHosted(process.env,process.platform) && existsSync(process.env.RUNNER_TEMP) &&
+    modelPreSmoke==="shell-root-absent" && modelPostSmoke==="shell-root-prepared",
+  "Installed Windows Models qualification requires fresh hosted-shell evidence.");
+}
 assert.equal(existsSync(profile),false,"WebView2 QA needs a new private profile.");
 await mkdir(out,{recursive:true});
 const profileAllocatedAtMs = Date.now();
@@ -464,21 +471,86 @@ async function verifyNativeProductAfterTiming() {
   }
 }
 
-async function recordModelsAfterTiming() {
+const webviewOverrides = new Set(["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS","WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
+  "WEBVIEW2_USER_DATA_FOLDER","WEBVIEW2_RELEASE_CHANNEL_PREFERENCE","WEBVIEW2_RELEASE_CHANNELS",
+  "WEBVIEW2_CHANNEL_SEARCH_KIND"]);
+
+function stopOwnedQaApp(child) {
+  if (child?.pid && child.exitCode === null && child.signalCode === null) {
+    // The exact child started by this fixture, never a process selected by name.
+    spawnSync("taskkill.exe",["/PID",String(child.pid),"/T","/F"],
+      {timeout:5000,windowsHide:true,stdio:"ignore"});
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  }
+}
+async function finishTimingApp() {
+  socket?.close();
+  const child = app;
+  stopOwnedQaApp(child);
+  const deadline = performance.now()+5000;
+  while (child.exitCode === null && child.signalCode === null && performance.now()<deadline) await sleep(40);
+  assert.ok(child.exitCode !== null || child.signalCode !== null,"The instrumented owned app did not stop.");
+  app = undefined;
+  appError = undefined;
+}
+
+async function recordOrdinaryModelsAfterTiming() {
   if (process.env.RUSTY_QA_MODEL_LIBRARY!=="1") return;
-  const fallback={schema:1,route:"ModelsOnly",status:"blocked",stage:"owned-uia-transport",
+  const refuse={schema:1,route:"ModelsOnly",status:"blocked",stage:"ordinary-profile-preflight",
     modelDownload:false,selectedWslTested:false,inference:false};
+  const ordinary=evidence.ordinaryModelProfile={
+    status:"blocked",
+    preSmoke:["shell-root-absent","shell-root-not-proven-absent","hosted-scope-unverified",
+      "known-folder-unverified","preflight-unavailable","profile-overrides-present"].includes(modelPreSmoke)?modelPreSmoke:"unavailable",
+    afterFirstSmoke:["shell-root-prepared","post-smoke-unavailable","shell-acl-unverified",
+      "shell-root-unverified","model-root-not-proven-absent","known-folder-unverified","hosted-scope-unverified",
+      "different-owner","unprotected","wrong-explicit-grant"].includes(modelPostSmoke)?modelPostSmoke:"unavailable",
+    source:"owned installed process without a WebView2 override"
+  };
+  evidence.modelLibrary=refuse;
   try {
-    evidence.modelLibrary=projectNativeModelLibrary(await uiAutomation("ModelsOnly"));
-    if(evidence.modelLibrary.status==="verified"){
-      try {
-        evidence.modelLibrary.screenshot=await captureOwnedClient("native-model-library.png");
-      } catch {
-        evidence.modelLibrary.screenshot=null;
+    assert.ok(modelsFixtureHosted(process.env,process.platform) && existsSync(process.env.RUNNER_TEMP) &&
+      ordinary.preSmoke==="shell-root-absent" && ordinary.afterFirstSmoke==="shell-root-prepared" &&
+      !Object.keys(process.env).some(key=>webviewOverrides.has(key.toUpperCase())),
+    "Default WebView2 Models must start with a fresh hosted shell and no WebView2 override.");
+    await finishTimingApp();
+    refuse.stage="ordinary-profile-launch";
+    app=spawn(appPath,[],{cwd:path.dirname(appPath),stdio:"ignore"});
+    app.on("error",err=>{appError=err;});
+    await until(()=>app.pid,"the owned ordinary Models application",5000);
+    await until(async()=>{
+      const win=await native.request({op:"window",pid:app.pid}).catch(()=>null);
+      return win?.identity?.pid===app.pid&&win?.identity?.title==="Rusty Stack" ? win : null;
+    },"the ordinary installed application HWND",15_000);
+    refuse.stage="ordinary-profile-not-observed";
+    const observe=async()=>selectOrdinaryModelProfile(
+      await native.request({op:"webview-profile",pid:app.pid,defaultModels:true}),app.pid);
+    const before=await until(observe,"the ordinary default profile of the installed browser",8000);
+    ordinary.location=before.defaultLocation;
+    refuse.stage="owned-uia-transport";
+    const result=projectNativeModelLibrary(await uiAutomation("ModelsOnly"));
+    // A route-only pass cannot survive a failed or missing postcheck.
+    evidence.modelLibrary=result.status==="verified"
+      ?{...result,status:"blocked",stage:"ordinary-profile-postcheck"}
+      :result;
+    const after=await observe();
+    ordinary.sameBrowser=after!==null && Object.keys(before).every(key=>before[key]===after[key]);
+    if(!ordinary.sameBrowser){
+      evidence.modelLibrary={...result,status:"blocked",stage:"ordinary-profile-identity-changed"};
+    } else if(result.status==="verified"){
+      const shell=result.initialStorageDiagnostic;
+      if(!freshModelShellProved(shell)){
+        evidence.modelLibrary={...result,status:"blocked",stage:"ordinary-shell-acl-unverified"};
+      } else {
+        ordinary.status="verified";
+        evidence.modelLibrary=result;
+        try {
+          result.screenshot=await captureOwnedClient("native-model-library.png",true);
+        } catch { result.screenshot=null; }
       }
     }
   } catch {
-    evidence.modelLibrary=fallback;
+    // The verdict remains blocked; never persist exception paths or provider text.
   }
   if(evidence.modelLibrary.status!=="verified") {
     console.error("Installed Windows model library QA blocked: "+evidence.modelLibrary.stage);
@@ -565,8 +637,8 @@ async function runNativeQa() {
     evidence.functional = {verified:true,source:"stock Win32 + Windows UI Automation",
       limits:"Private WebView2 debugging was unavailable; stock UIA does not certify DOM overflow or physical presentation."};
     await verifyNativeProductAfterTiming();
-    await recordModelsAfterTiming();
     await recordCompactGuideAfterTiming();
+    await recordOrdinaryModelsAfterTiming();
     evidence.completed = true;
     await save();
     console.log("Installed Windows functional QA passed using stock UIA; Windows 60-Hz evidence is assessed separately.");
@@ -676,8 +748,8 @@ async function runNativeQa() {
     source:"owned WebView2 active navigation rAF",elapsedMs,completedNavigationPairs,framesMs:frames};
   await recordCatalogScroll();
   await verifyNativeProductAfterTiming();
-  await recordModelsAfterTiming();
   await recordCompactGuideAfterTiming();
+  await recordOrdinaryModelsAfterTiming();
   evidence.completed = true;
   await save();
   console.log("Installed Windows functional QA passed with native WebView2. The active Windows frame evidence is assessed separately.");
@@ -695,11 +767,7 @@ catch (err) {
   closed = true;
   clearInterval(coldTimer);
   socket?.close();
-  if (app?.pid && app.exitCode === null) {
-    // Only the process started above; no name-based termination of unrelated Edge apps.
-    spawnSync("taskkill.exe",["/PID",String(app.pid),"/T","/F"],{timeout:5000,windowsHide:true,stdio:"ignore"});
-    if (app.exitCode === null) app.kill();
-  }
+  stopOwnedQaApp(app);
   helper.stdin.end();
   helper.kill();
 }

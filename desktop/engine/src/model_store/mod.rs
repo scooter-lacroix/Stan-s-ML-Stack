@@ -80,6 +80,14 @@ impl ModelStore {
         })
     }
 
+    /// Secure the Windows shell's not-yet-created Local AppData leaf before
+    /// Tauri's default WebView bootstrap creates it with ambient ownership.
+    /// Does not create a model namespace or check/rewrite an existing ACL.
+    #[cfg(windows)]
+    pub fn prepare_windows_shell_directory(app_local_data: &Path) -> Result<()> {
+        storage::Storage::new(app_local_data)?.prepare_windows_shell_directory()
+    }
+
     pub async fn search(&self, request: SearchRequest) -> Result<SearchResults> {
         self.with_metadata(move |inner| inner.hub().search(request))
             .await

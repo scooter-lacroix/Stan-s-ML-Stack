@@ -55,6 +55,16 @@ if ($sdkRun -and (Test-Path -LiteralPath "$RocmPrivateEvidenceDir.lifecycle.json
     throw 'Refusing to replace an existing private lifecycle record.'
 }
 
+$modelQaRequested=$NativeQaOutput -and $env:RUSTY_QA_MODEL_LIBRARY -ceq '1'
+$modelQaHosted=$modelQaRequested -and [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and
+    $env:GITHUB_ACTIONS -ceq 'true' -and $env:RUNNER_ENVIRONMENT -ceq 'github-hosted' -and
+    $env:RUNNER_OS -ceq 'Windows' -and $env:GITHUB_REPOSITORY -ieq 'scooter-lacroix/Stan-s-ML-Stack' -and
+    $env:GITHUB_JOB -ceq 'windows-native-ui' -and [IO.Directory]::Exists($env:RUNNER_TEMP) -and
+    $NativeQaOutput -ceq 'windows-native-evidence' -and (Get-Location).ProviderPath -ieq $env:GITHUB_WORKSPACE
+if ($modelQaRequested -and -not $modelQaHosted) {
+    throw 'Installed Windows Models qualification refused at hosted-scope-unverified.'
+}
+
 # NSIS requires /D= as the last token and consumes the unquoted remaining path.
 Invoke-CheckedProcess $installerPath @('/S', "/D=$installDir") 120 0 'NSIS install'
 try {
@@ -71,7 +81,57 @@ try {
     } elseif ($componentNames.Count -ne 0) {
         throw 'An internal AMDNR resource was found in an ordinary Windows installer; do not upload it.'
     }
+    $modelBeforeShell='not-requested'
+    $modelAfterSmoke='not-requested'
+    function Stop-InstalledModelsQa([string] $Stage) {
+        # Only the workflow's exact dedicated output, never a caller's other
+        # path or an existing report. Outside that scope fail with a code only.
+        if ($modelQaHosted) {
+            try {
+                $entry=Get-Item -LiteralPath $NativeQaOutput
+                if ($entry.PSIsContainer -and -not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    $report=[ordered]@{
+                        completed=$false
+                        modelLibrary=@{schema=1;route='ModelsOnly';status='blocked';stage=$Stage}
+                        ordinaryModelProfile=@{status='blocked';preSmoke=$modelBeforeShell;afterFirstSmoke=$modelAfterSmoke}
+                    } | ConvertTo-Json -Depth 4
+                    $file=[IO.File]::Open((Join-Path $entry.FullName 'native-windows-report.json'),
+                        [IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
+                    try {
+                        $bytes=[Text.Encoding]::UTF8.GetBytes($report)
+                        $file.Write($bytes,0,$bytes.Length)
+                    } finally { $file.Dispose() }
+                }
+            } catch { }
+        }
+        throw "Installed Windows Models qualification refused at $Stage."
+    }
+    if ($modelQaRequested) {
+        $modelBeforeShell='hosted-scope-unverified'
+        if ($modelQaHosted) {
+            $modelBeforeShell='preflight-unavailable'
+            $profileOverride=$false
+            foreach ($name in @('WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS','WEBVIEW2_BROWSER_EXECUTABLE_FOLDER',
+                'WEBVIEW2_USER_DATA_FOLDER','WEBVIEW2_RELEASE_CHANNEL_PREFERENCE','WEBVIEW2_RELEASE_CHANNELS',
+                'WEBVIEW2_CHANNEL_SEARCH_KIND')) {
+                if (Test-Path "Env:$name") { $profileOverride=$true; break }
+            }
+            if ($profileOverride) { $modelBeforeShell='profile-overrides-present' }
+            else {
+                try {
+                    Add-Type -Path (Join-Path $PSScriptRoot 'qa/windows-native-model-storage-diagnostic.cs')
+                    $modelBeforeShell=[RustyQaModelStorage]::ProbeFreshHostedShell()
+                } catch { }
+            }
+        }
+        if ($modelBeforeShell -cne 'shell-root-absent') { Stop-InstalledModelsQa 'ordinary-pre-smoke-unverified' }
+    }
     Invoke-CheckedProcess $installed @('--smoke-test') 45 42 'Native WebView smoke'
+    if ($modelQaRequested) {
+        $modelAfterSmoke='post-smoke-unavailable'
+        try { $modelAfterSmoke=[RustyQaModelStorage]::ProbeFreshHostedShellAfterSmoke() } catch { }
+        if ($modelAfterSmoke -cne 'shell-root-prepared') { Stop-InstalledModelsQa 'ordinary-first-shell-unverified' }
+    }
     Write-Output 'Installed native WebView completed the renderer-to-Rust handshake (exit 42).'
 
     if ($ConfinementOutput) {
@@ -89,7 +149,7 @@ try {
         $profile = Join-Path $installDir 'qa-webview2-profile'
         'NSIS installation and exit-42 smoke passed before native diagnostics.' |
             Set-Content -LiteralPath (Join-Path $output 'windows-installer-smoke.txt') -Encoding ascii
-        & node (Join-Path $PSScriptRoot 'qa/windows-native.mjs') $installed $output $profile 2>&1 |
+        & node (Join-Path $PSScriptRoot 'qa/windows-native.mjs') $installed $output $profile $modelBeforeShell $modelAfterSmoke 2>&1 |
             Tee-Object -FilePath (Join-Path $output 'windows-native.log')
         if ($LASTEXITCODE -ne 0) {
             throw "Installed Windows native QA returned $LASTEXITCODE; see the diagnostic artifact."

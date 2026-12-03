@@ -225,22 +225,56 @@ function Assert-ModelEmpty {
     } 'paired current owned Models empty state' -AppStateArguments @($Proof,$Moment)
 }
 
+function Read-InstalledModelShellDiagnostic {
+    try {
+        [RustyQaKeys]::AssertForeground($window)
+        if (-not ('RustyQaModelStorage' -as [type])) {
+            Add-Type -Path (Join-Path $PSScriptRoot 'windows-native-model-storage-diagnostic.cs')
+        }
+        $result=[RustyQaModelStorage]::ProbeOwnedModelShell($window,[uint32]$AppPid)
+        [RustyQaKeys]::AssertForeground($window)
+        return $result
+    } catch { return @{status='unavailable'} }
+}
+
+function Test-ModelFreshShellDiagnostic($Check) {
+    return $null -ne $Check -and $Check.status -ceq 'observed' -and
+        $Check.knownAncestors -ceq 'plain-directory-chain' -and
+        $Check.appDirectory -ceq 'plain-directory' -and $Check.modelDirectory -ceq 'missing' -and
+        $Check.descriptor -ceq 'readable' -and $Check.appOwner -ceq 'current-account' -and
+        $Check.appGrants -ceq 'trusted-grants-only' -and
+        $Check.appFreshAcl -ceq 'protected-explicit-owner-grant'
+}
+
+function Assert-ModelOwnedMarker($Handle) {
+    # Inspect our retained disposable handle, not whatever may now be at a path.
+    if ($Handle.Length -ne 1) { throw 'The owned model QA marker changed shape.' }
+    $Handle.Position=0
+    if ($Handle.ReadByte() -ne 0x52) { throw 'The owned model QA marker changed bytes.' }
+}
+
 function Invoke-InstalledModelLibrary {
     $proof = [ordered]@{schema=1;route='ModelsOnly';status='blocked';stage='hosted-private-account';
         modelDownload=$false;selectedWslTested=$false;inference=$false;emptyWitness=[ordered]@{}}
     $fixture=$null
     try {
-        if ($env:GITHUB_ACTIONS -cne 'true' -or -not [IO.Directory]::Exists($env:RUNNER_TEMP) -or
-            $env:RUSTY_QA_MODEL_LIBRARY -cne '1') { return $proof }
+        if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT -or
+            $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+            $env:RUNNER_OS -cne 'Windows' -or $env:GITHUB_REPOSITORY -ine 'scooter-lacroix/Stan-s-ML-Stack' -or
+            $env:GITHUB_JOB -cne 'windows-native-ui' -or $env:RUSTY_QA_MODEL_LIBRARY -cne '1' -or
+            -not [IO.Directory]::Exists($env:RUNNER_TEMP)) { return $proof }
         $proof.stage='native-known-folder'
-        $known=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
-        if (-not [IO.Path]::IsPathRooted($known)) { return $proof }
+        $known=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData,
+            [Environment+SpecialFolderOption]::DoNotVerify)
+        if ($known -notmatch '^[A-Z]:[\\/]' -or -not [IO.Path]::IsPathRooted($known)) { return $proof }
+        # Inspect no model records. The fixed-leaf diagnostic does not read an
+        # ACL if any model directory, file or unresolved leaf occupies the path.
+        $proof.stage='initial-fresh-shell-unverified'
+        $proof.initialStorageDiagnostic=Read-InstalledModelShellDiagnostic
+        if (-not (Test-ModelFreshShellDiagnostic $proof.initialStorageDiagnostic)) { return $proof }
         Assert-PlainModelParent $known
         $appData=Join-Path $known 'io.github.scooterlacroix.RustyStack'
         $modelRoot=Join-Path $appData 'models-v1'
-        # First witness the ordinary, unmodified installation. Do not replace or
-        # read an existing user's store, or manufacture a permissive app folder.
-        if ([IO.File]::Exists($modelRoot) -or [IO.Directory]::Exists($modelRoot)) {return $proof}
         $proof.stage='installed-inference-menu'
         Invoke-ModelNativeClick @('Inference') @('ControlType.Button','ControlType.CheckBox','ControlType.TreeItem','ControlType.Group')
         $proof.stage='installed-model-link'
@@ -252,23 +286,29 @@ function Invoke-InstalledModelLibrary {
             [RustyQaKeys]::AssertForeground($window)
             $route
         } 'real Models page heading'
-        Assert-ModelEmpty $proof 'initial'
-        $proof.initialEmptyBeforeMarker=$true
-        $proof.stage='disposable-known-folder-challenge'
-        $challenge=$appData
-        $proof.challengeLeaf='app-directory'
-        if ([IO.Directory]::Exists($appData)) {
-            Assert-PlainModelParent $appData
-            $challenge=$modelRoot
-            $proof.challengeLeaf='model-directory'
+        try { Assert-ModelEmpty $proof 'initial' } catch {
+            if ($proof.stage -ceq 'initial-store-read-error') {
+                # Observe only this opted-in owned installed process and its
+                # fixed fresh namespace, before any marker or other write.
+                $proof.initialStorageDiagnostic=Read-InstalledModelShellDiagnostic
+            }
+            throw
         }
-        # DeleteOnClose is attached to this newly-created file handle, not a
-        # later path lookup. Never create a directory or rewrite an existing ACL.
+        $proof.initialEmptyBeforeMarker=$true
+        $proof.stage='pre-marker-fresh-shell-unverified'
+        $proof.preMarkerStorageDiagnostic=Read-InstalledModelShellDiagnostic
+        if (-not (Test-ModelFreshShellDiagnostic $proof.preMarkerStorageDiagnostic)) { return $proof }
+        # Exactly models-v1, never the shared shell itself. Confirm its parent
+        # again because this temporary write uses the precise fixed known path.
+        Assert-PlainModelParent $appData
+        $proof.stage='disposable-known-folder-challenge'
+        $proof.challengeLeaf='model-directory'
         $fixture=[IO.FileStream]::new(
-            $challenge,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,
-            ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete),256,[IO.FileOptions]::DeleteOnClose)
+            $modelRoot,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,
+            ([IO.FileShare]::Read -bor [IO.FileShare]::Delete),256,[IO.FileOptions]::DeleteOnClose)
         $fixture.WriteByte(0x52)
         $fixture.Flush()
+        Assert-ModelOwnedMarker $fixture
         $proof.stage='real-private-store-error'
         Invoke-ModelNativeClick @('Refresh library') @('ControlType.Button') 'Model library'
         $null=Wait-AppState {
@@ -280,9 +320,13 @@ function Invoke-InstalledModelLibrary {
             [RustyQaKeys]::AssertForeground($window)
             $actualError
         } 'current owned Models error and retry'
+        Assert-ModelOwnedMarker $fixture
+        $proof.markerBytesUnchanged=$true
         $fixture.Dispose()
         $fixture=$null
-        if ([IO.File]::Exists($challenge) -or [IO.Directory]::Exists($challenge)) {return $proof}
+        $proof.stage='post-marker-fresh-shell-unverified'
+        $proof.postMarkerStorageDiagnostic=Read-InstalledModelShellDiagnostic
+        if (-not (Test-ModelFreshShellDiagnostic $proof.postMarkerStorageDiagnostic)) { return $proof }
         $proof.stage='real-private-empty-retry'
         Invoke-ModelNativeClick @('Retry local library') @('ControlType.Button') 'Model library'
         Assert-ModelEmpty $proof 'retry'
@@ -299,7 +343,9 @@ function Invoke-InstalledModelLibrary {
         $null=Wait-ModelNamed @('Find models') @('ControlType.Button') 'Model marketplace'
         Invoke-ModelNativeClick @('Open model library') @('ControlType.Hyperlink') 'Model marketplace'
         Assert-ModelEmpty $proof 'return'
-        if ([IO.File]::Exists($modelRoot) -or [IO.Directory]::Exists($modelRoot)) {return $proof}
+        $proof.stage='final-fresh-shell-unverified'
+        $proof.finalStorageDiagnostic=Read-InstalledModelShellDiagnostic
+        if (-not (Test-ModelFreshShellDiagnostic $proof.finalStorageDiagnostic)) { return $proof }
         $proof.status='verified'
         $proof.stage='complete'
         $proof.menu='owned-native-input'

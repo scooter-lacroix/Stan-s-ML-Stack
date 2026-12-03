@@ -2,6 +2,7 @@
 //! renderer cannot choose a filesystem path, arbitrary URL or credential.
 use crate::inference_commands::{FileCheckStarted, InferenceCommands};
 use rusty_stack_desktop_engine::model_store as store;
+use std::path::PathBuf;
 use tauri::{ipc::Channel, AppHandle, Manager, State};
 use tokio::sync::OnceCell;
 
@@ -12,18 +13,26 @@ impl Models {
     pub(crate) async fn store(&self, app: &AppHandle) -> Result<&store::ModelStore> {
         self.0
             .get_or_try_init(|| async {
-                let directory = app
-                    .path()
-                    .app_local_data_dir()
-                    .map_err(|_| store::ModelError {
-                        code: "storage",
-                        message: "The app’s local model directory could not be located.",
-                    })?;
+                let directory = shell_data_directory(app)?;
                 store::ModelStore::new(&directory)
             })
             .await
     }
 }
+fn shell_data_directory(app: &AppHandle) -> Result<PathBuf> {
+    app.path()
+        .app_local_data_dir()
+        .map_err(|_| store::ModelError {
+            code: "storage",
+            message: "The app’s local model directory could not be located.",
+        })
+}
+
+#[cfg(windows)]
+pub(crate) fn prepare_windows_shell_directory(app: &AppHandle) -> Result<()> {
+    store::ModelStore::prepare_windows_shell_directory(&shell_data_directory(app)?)
+}
+
 #[tauri::command]
 pub(crate) async fn model_search(
     request: store::SearchRequest,

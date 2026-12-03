@@ -302,7 +302,7 @@ fn main() {
         return;
     }
     let smoke = std::env::args_os().skip(1).any(|arg| arg == "--smoke-test");
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .setup(|app| {
             let window = app.get_webview_window("main").ok_or_else(|| {
                 std::io::Error::other("configured main workbench window was not created")
@@ -391,13 +391,23 @@ fn main() {
             inference_commands::inference_tuning_profile_apply,
         ])
         .build(tauri::generate_context!())
-        .expect("start Rusty Stack Desktop")
-        .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                app.state::<inference_commands::InferenceCommands>()
-                    .exit_requested(app, code, &api);
-            }
-        });
+        .expect("start Rusty Stack Desktop");
+
+    // Tauri 2 creates configured windows on Ready, before Rusty Stack's
+    // setup callback. Do not let its default WebView2 bootstrap choose the
+    // owner of the still-absent shell root. A refused preflight stays scoped
+    // to Models: the normal store read will report actual current failures.
+    #[cfg(windows)]
+    if models::prepare_windows_shell_directory(app.handle()).is_err() {
+        eprintln!("Windows Models shell-directory preparation unavailable.");
+    }
+
+    app.run(|app, event| {
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+            app.state::<inference_commands::InferenceCommands>()
+                .exit_requested(app, code, &api);
+        }
+    });
 }
 
 #[cfg(test)]

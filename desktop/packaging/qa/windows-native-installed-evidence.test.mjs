@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {projectNativeModelLibrary,requiredNativeRecipes,validateNativeDefault,validateNativeReadOnly,validateNativeStoreSnapshots} from "./windows-native-installed-evidence.mjs";
+import {freshModelShellProved,modelsFixtureHosted,projectModelShellDiagnostic,projectNativeModelLibrary,requiredNativeRecipes,selectOrdinaryModelProfile,validateNativeDefault,validateNativeReadOnly,validateNativeStoreSnapshots} from "./windows-native-installed-evidence.mjs";
 
 const defaultView = () => ({route:"NativeDefault",target:"Windows (this PC)",selectionMethod:"SelectionPattern",
   status:"Ready to check this PC",readOnly:true,nativeKeys:[]});
@@ -49,9 +49,14 @@ test("compares hashed user/machine PATH and refuses pre-existing or modified man
 });
 
 const emptyModelView=()=>({route:true,index:true,indexMethod:"named-region",refresh:"ready",storage:"exact-name",empty:"exact-name",zero:"readonly-text",paired:true});
+const freshShell=()=>({status:"observed",knownAncestors:"plain-directory-chain",appDirectory:"plain-directory",
+  modelDirectory:"missing",appOwner:"current-account",descriptor:"readable",
+  appGrants:"trusted-grants-only",appFreshAcl:"protected-explicit-owner-grant"});
 const modelReceipt=()=>({schema:1,route:"ModelsOnly",status:"verified",stage:"complete",menu:"owned-native-input",
   storageScope:"known-folder-windows-local-app-data",initialEmptyBeforeMarker:true,challengeLeaf:"model-directory",
-  expectedStoreReadRefused:true,recoveredEmptyCount:0,storeCreatedOnRead:false,
+  expectedStoreReadRefused:true,recoveredEmptyCount:0,storeCreatedOnRead:false,markerBytesUnchanged:true,
+  initialStorageDiagnostic:freshShell(),preMarkerStorageDiagnostic:freshShell(),
+  postMarkerStorageDiagnostic:freshShell(),finalStorageDiagnostic:freshShell(),
   marketplace:"form-present-no-search-submitted",modelDownload:false,selectedWslTested:false,inference:false,
   emptyWitness:{initial:emptyModelView(),retry:emptyModelView(),return:emptyModelView()}});
 test("installed model qualification requires simultaneous real empty and zero on first, retry, and return",()=>{
@@ -83,4 +88,69 @@ test("blocked Models output retains only fixed phase and scoped witness flags, n
   }
   candidate.stage="private path";
   assert.throws(()=>projectNativeModelLibrary(candidate));
+});
+
+
+test("ordinary Models requires one owned browser with a fixed profile category and no reported raw path",()=>{
+  const report={parentPid:42,browserPid:57,ownerStartTicks:"12345678901234567",
+    browserStartTicks:"12345678901234568",defaultLocation:"app-root-ebwebview"};
+  assert.deepEqual(selectOrdinaryModelProfile([{...report,unrelatedDetail:"ignored"}],42),report);
+  for(const rows of [
+    [],[report,report],[{...report,parentPid:43}],[{...report,browserPid:42}],
+    [{...report,browserStartTicks:""}],[{...report,browserStartTicks:"12345678901234566"}],
+    [{...report,defaultLocation:"other"}],
+    [{...report,dataDir:"C:\\private\\model-temp"}]
+  ]) assert.equal(selectOrdinaryModelProfile(rows,42),null);
+});
+
+test("diagnosis reports only owned shell failure categories, never identifiers or provider data",()=>{
+  const native={schema:1,route:"ModelsOnly",status:"blocked",stage:"initial-store-read-error",initialStorageDiagnostic:{
+    status:"observed",productElevation:"elevated",productDefaultOwner:"administrators",
+    appDirectory:"plain-directory",modelDirectory:"missing",descriptor:"readable",appOwner:"administrators",
+    appGrants:"outside-grant",sid:"private sentinel",path:"private sentinel",raw:"private sentinel"
+  }};
+  const projected=projectNativeModelLibrary(native);
+  assert.equal(projected.status,"blocked");
+  assert.deepEqual(projected.initialStorageDiagnostic,{
+    status:"observed",productElevation:"elevated",productDefaultOwner:"administrators",
+    appDirectory:"plain-directory",modelDirectory:"missing",descriptor:"readable",appOwner:"administrators",
+    appGrants:"outside-grant"
+  });
+  assert.doesNotMatch(JSON.stringify(projected),/private sentinel/);
+  assert.deepEqual(projectModelShellDiagnostic({status:"unavailable",appOwner:"private sentinel"}),{status:"unavailable"});
+});
+
+
+test("legacy trusted ACL, missing proof and denied absence cannot qualify a fresh shell",()=>{
+  const fresh=freshShell();
+  assert.equal(freshModelShellProved(fresh),true);
+  for(const partial of [
+    {appFreshAcl:"unprotected"},{appFreshAcl:"wrong-explicit-grant"},{appFreshAcl:undefined},
+    {modelDirectory:"access-denied"},{modelDirectory:"plain-directory"},{descriptor:"open-denied"},
+    {knownAncestors:"redirected"}
+  ])assert.equal(freshModelShellProved({...fresh,...partial}),false);
+  for(const edit of [
+    x=>{x.initialStorageDiagnostic.appFreshAcl="unprotected";},
+    x=>{delete x.preMarkerStorageDiagnostic;},
+    x=>{x.postMarkerStorageDiagnostic.modelDirectory="access-denied";},
+    x=>{x.finalStorageDiagnostic.modelDirectory="wrong-type";},
+    x=>{x.challengeLeaf="app-directory";},
+    x=>{x.markerBytesUnchanged=false;}
+  ]){
+    const candidate=modelReceipt(); edit(candidate);
+    assert.throws(()=>projectNativeModelLibrary(candidate));
+  }
+});
+
+test("self-hosted Windows, a fork, another job and wrong runner OS cannot arm a known-folder canary",()=>{
+  const env={GITHUB_ACTIONS:"true",RUNNER_ENVIRONMENT:"github-hosted",RUNNER_OS:"Windows",
+    GITHUB_REPOSITORY:"scooter-lacroix/Stan-s-ML-Stack",GITHUB_JOB:"windows-native-ui",
+    RUSTY_QA_MODEL_LIBRARY:"1",RUNNER_TEMP:"synthetic runner temp"};
+  assert.equal(modelsFixtureHosted(env,"win32"),true);
+  assert.equal(modelsFixtureHosted(env,"linux"),false);
+  for(const values of [
+    {RUNNER_ENVIRONMENT:"self-hosted"},{RUNNER_ENVIRONMENT:undefined},{RUNNER_OS:"Linux"},
+    {GITHUB_REPOSITORY:"fork/Stan-s-ML-Stack"},{GITHUB_JOB:"general-ci"},
+    {GITHUB_ACTIONS:"false"},{RUSTY_QA_MODEL_LIBRARY:"0"},{RUNNER_TEMP:""}
+  ])assert.equal(modelsFixtureHosted({...env,...values},"win32"),false);
 });

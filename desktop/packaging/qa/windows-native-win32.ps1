@@ -441,6 +441,21 @@ function Read-PathFingerprint {
     } finally { $key.Dispose() }
 }
 
+function Get-DefaultModelBrowserLocation([string]$Candidate) {
+    # Match only the observed owned browser argument, not a caller-supplied
+    # file read. The shell diagnostic separately proves non-reparse ancestry.
+    if ($Candidate -notmatch '^[A-Z]:[\\/]' -or -not [IO.Path]::IsPathFullyQualified($Candidate)) { return }
+    $absolute=[IO.Path]::GetFullPath($Candidate).TrimEnd('\')
+    $known=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData,
+        [Environment+SpecialFolderOption]::DoNotVerify)
+    if ($known -notmatch '^[A-Z]:[\\/]') { return }
+    $root=Join-Path $known 'io.github.scooterlacroix.RustyStack'
+    if ($absolute -ieq $root -and (Get-ExactDirectoryPresence $root)) { return 'app-root' }
+    $browserRoot=Join-Path $root 'EBWebView'
+    if ($absolute -ieq $browserRoot -and (Get-ExactDirectoryPresence $root) -and
+        (Get-ExactDirectoryPresence $browserRoot)) { return 'app-root-ebwebview' }
+}
+
 function Native-ReadOnlySnapshot {
     $local = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
     if (-not $local -or -not (Get-ExactDirectoryPresence $local)) { throw 'Cannot attest the current user LocalAppData known folder.' }
@@ -493,8 +508,13 @@ while ($null -ne ($line = [Console]::ReadLine())) {
                         if ($null -eq $candidate) { continue }
                         try {
                             if ($candidate.StartTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture) -cne $entry.startTicks) { continue }
-                            @{ parentPid=$root; ownerStartTicks=$appIdentity[0].startTicks; browserPid=$entry.pid;
-                               browserStartTicks=$entry.startTicks; dataDir=$path }
+                            if ($request.defaultModels -eq $true) {
+                                @{ parentPid=$root; ownerStartTicks=$appIdentity[0].startTicks; browserPid=$entry.pid;
+                                   browserStartTicks=$entry.startTicks; defaultLocation=(Get-DefaultModelBrowserLocation $path) }
+                            } else {
+                                @{ parentPid=$root; ownerStartTicks=$appIdentity[0].startTicks; browserPid=$entry.pid;
+                                   browserStartTicks=$entry.startTicks; dataDir=$path }
+                            }
                         } finally { $candidate.Dispose() }
                     }
                 )

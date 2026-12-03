@@ -14,14 +14,19 @@ Do not count syntax/fixture tests as an installed pass.
   current AppImage native launcher runs the authentic extracted AppDir; this
   does not independently certify FUSE mounts. Do not separately rerun package
   builds just to activate this extension.
-- NSIS: set `RUSTY_QA_MODEL_LIBRARY=1` in the already-requested installed
-  Windows UI lane, not the plain package build. The verified NSIS installer
-  and disposable hosted account are still required. Uses the same exact owned
-  native HWND and Windows UIA, after timing and before compact Guide capture,
-  with no extra browser debugger capability. The optional screenshot captures
-  only the resulting owned empty-library view through the existing screenshot
-  helper. Real LocalAppData is resolved from the Known Folder API; the
-  WebView2 profile override is not misreported as model storage.
+- NSIS: set `RUSTY_QA_MODEL_LIBRARY=1` in the already-requested native
+  Windows UI lane on an official GitHub-hosted Windows runner in the
+  canonical repository only. Before the first ordinary installed WebView
+  smoke, the installer verifier proves the exact Known Folder shell leaf
+  is absent. A refusal stops before launching; it never uses old profile
+  contents. Immediately after the first smoke, the root must have a
+  protected DACL with one explicit full-access grant to the current
+  owner and no `models-v1` namespace. The timing/Guide session is
+  unchanged and retains its separate temporary profile. After it stops,
+  a short distinct installed session uses the stock WebView2 data directory
+  with no profile or debugging override. The owned WebView2 browser must
+  identify that exact Known Folder profile before/after the model actions.
+  The optional screenshot is only of the owned empty-library window.
 - Test helpers separately with `python3 -B desktop/packaging/qa/models_installed.test.py`.
   This is only the exclusive-marker/path prerequisite test, not installed UI.
 
@@ -57,13 +62,21 @@ necessary to claim qualification; no receipt is a skipped result and
 environments, arbitrary UI text and raw search results are not persisted.
 
 
-Windows first observes an empty library on the ordinary unmodified installation,
-then uses the visible **Refresh library** action to distinguish a missing store
-from a wrong-type component. If the app-data directory already exists, the
-exclusively created marker temporarily occupies its absent `models-v1` leaf.
-If the app-data directory itself is absent, the marker occupies that absent
-leaf instead. This does not create an app-data directory, loosen ACLs, or
-touch an existing model store. A successful receipt identifies which path was
-challenged without disclosing the actual path. Retrying after deleting the
-owned handle must again return an empty library. The native engine, separately,
-exercises live explicitly private writes under a genuine Local AppData child.
+Windows first observes an empty library on the ordinary unmodified
+installation. Before the disposable write it must prove again the current
+owner, protected DACL, single explicit owner grant and definite absence
+of `models-v1`. The exclusively created marker may occupy only that
+absent child, never the shared app root. Its original byte is checked
+via the retained handle before and after the visible read error. After
+the handle closes and again at the end, exact no-follow observations
+must show the namespace still absent. Wrong type, redirects, access
+denial and unavailable metadata are not absence.
+
+The default-profile verdict also requires the same owned browser
+generation across actions; the child cannot predate its owner.
+An inherited but otherwise trusted ACL may still be admitted by the
+legacy product read path, but is not evidence of a freshly prepared
+root. The fixed-resolution shell probe records only enums and booleans,
+never SIDs, paths, descriptor bytes or profile contents. Native default
+profile and ACL behavior stay unverified until the Windows job actually
+runs.

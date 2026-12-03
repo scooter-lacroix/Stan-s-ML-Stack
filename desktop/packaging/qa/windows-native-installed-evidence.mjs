@@ -52,7 +52,52 @@ const modelRefreshStates=["missing","offscreen","disabled","ready"];
 const modelShellStages=["hosted-private-account","native-known-folder","disposable-known-folder-challenge",
   "installed-inference-menu","installed-model-link","installed-model-library-route",
   "real-private-store-error","real-private-empty-retry","installed-model-marketplace-route",
-  "native-marketplace-no-search","complete"];
+  "native-marketplace-no-search","initial-fresh-shell-unverified","pre-marker-fresh-shell-unverified",
+  "post-marker-fresh-shell-unverified","final-fresh-shell-unverified","complete"];
+// The passive Windows diagnosis owns a fixed handful of field/value pairs.
+const modelShellDiagnostic={
+  status:["unavailable","owned-foreground-lost","observed"],
+  knownAncestors:["plain-directory-chain","unproved-local-disk","over-bound","missing","wrong-type","redirected","access-denied","unavailable"],
+  productElevation:["elevated","not-elevated","unavailable"],
+  productDefaultOwner:["current-account","administrators","system","other","unavailable"],
+  appDirectory:["plain-directory","missing","wrong-type","redirected","access-denied","unavailable"],
+  modelDirectory:["plain-directory","missing","wrong-type","redirected","access-denied","unavailable"],
+  descriptor:["open-denied","open-unavailable","unverified-directory","over-bound","unreadable","unsupported-record","readable"],
+  appOwner:["current-account","administrators","system","other","unavailable"],
+  appGrants:["trusted-grants-only","outside-grant","no-grant","unsupported"],
+  appFreshAcl:["protected-explicit-owner-grant","different-owner","unprotected","wrong-explicit-grant"]
+};
+export function projectModelShellDiagnostic(raw) {
+  return Object.fromEntries(Object.entries(modelShellDiagnostic).flatMap(([key,values])=>
+    values.includes(raw?.[key])?[[key,raw[key]]]:[]));
+}
+
+export function modelsFixtureHosted(env,platform) {
+  return platform==="win32" && env.GITHUB_ACTIONS==="true" && env.RUNNER_ENVIRONMENT==="github-hosted" &&
+    env.RUNNER_OS==="Windows" && env.GITHUB_REPOSITORY?.toLowerCase()==="scooter-lacroix/stan-s-ml-stack" &&
+    env.GITHUB_JOB==="windows-native-ui" && env.RUSTY_QA_MODEL_LIBRARY==="1" && Boolean(env.RUNNER_TEMP);
+}
+
+export function freshModelShellProved(shell) {
+  return shell?.status==="observed" && shell.knownAncestors==="plain-directory-chain" &&
+    shell.appDirectory==="plain-directory" && shell.modelDirectory==="missing" &&
+    shell.descriptor==="readable" && shell.appOwner==="current-account" &&
+    shell.appGrants==="trusted-grants-only" && shell.appFreshAcl==="protected-explicit-owner-grant";
+}
+const modelShellMoments=["initialStorageDiagnostic","preMarkerStorageDiagnostic",
+  "postMarkerStorageDiagnostic","finalStorageDiagnostic"];
+
+export function selectOrdinaryModelProfile(rows,pid) {
+  if(!Array.isArray(rows)||rows.length!==1)return null;
+  const {parentPid,browserPid,ownerStartTicks,browserStartTicks,defaultLocation}=rows[0]??{};
+  const ticks=value=>typeof value==="string"&&/^[1-9]\d{16,17}$/.test(value);
+  if(!Number.isInteger(pid)||pid<1||parentPid!==pid||!Number.isInteger(browserPid)||browserPid<1
+    ||browserPid===pid||!ticks(ownerStartTicks)||!ticks(browserStartTicks)
+    ||BigInt(browserStartTicks)<BigInt(ownerStartTicks)
+    ||!["app-root","app-root-ebwebview"].includes(defaultLocation)||Object.hasOwn(rows[0],"dataDir"))return null;
+  return {parentPid,browserPid,ownerStartTicks,browserStartTicks,defaultLocation};
+}
+
 export function projectNativeModelLibrary(receipt) {
   assert.equal(receipt.schema,1);
   assert.equal(receipt.route,"ModelsOnly");
@@ -71,10 +116,14 @@ export function projectNativeModelLibrary(receipt) {
   }));
   const common={schema:1,route:"ModelsOnly",status:receipt.status,stage,
     modelDownload:false,selectedWslTested:false,inference:false,emptyWitness};
+  for(const moment of modelShellMoments){
+    if(receipt[moment])common[moment]=projectModelShellDiagnostic(receipt[moment]);
+  }
   if(receipt.status==="blocked")return common;
   assert.ok(stage==="complete"&&receipt.menu==="owned-native-input"&&
     receipt.storageScope==="known-folder-windows-local-app-data"&&
-    receipt.initialEmptyBeforeMarker===true&&["app-directory","model-directory"].includes(receipt.challengeLeaf)&&
+    receipt.initialEmptyBeforeMarker===true&&receipt.challengeLeaf==="model-directory"&&
+    receipt.markerBytesUnchanged===true&&modelShellMoments.every(moment=>freshModelShellProved(common[moment]))&&
     receipt.expectedStoreReadRefused===true&&receipt.recoveredEmptyCount===0&&receipt.storeCreatedOnRead===false&&
     receipt.marketplace==="form-present-no-search-submitted"&&receipt.modelDownload===false&&
     receipt.selectedWslTested===false&&receipt.inference===false);
@@ -85,6 +134,6 @@ export function projectNativeModelLibrary(receipt) {
       "Missing simultaneous owned empty-state evidence for "+moment+".");
   }
   return {...common,menu:"owned-native-input",storageScope:"known-folder-windows-local-app-data",initialEmptyBeforeMarker:true,
-    challengeLeaf:receipt.challengeLeaf,expectedStoreReadRefused:true,recoveredEmptyCount:0,storeCreatedOnRead:false,
+    challengeLeaf:"model-directory",markerBytesUnchanged:true,expectedStoreReadRefused:true,recoveredEmptyCount:0,storeCreatedOnRead:false,
     marketplace:"form-present-no-search-submitted"};
 }

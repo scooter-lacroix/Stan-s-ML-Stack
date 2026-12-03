@@ -73,6 +73,7 @@ jobs:
         run: |
           node --test desktop/packaging/qa/*.test.mjs desktop/tests/ui/*.test.mjs
           pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-native-uia.test.ps1
+          pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-native-model-storage-diagnostic.test.ps1
           pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-amdnr-qualification-fixture.test.ps1
           pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-amdnr-qualification.test.ps1
           pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-rocm-hosted-once.test.ps1
@@ -764,7 +765,14 @@ jobs:
       - name: Verify package SHA and inspect the real installed WebView2 UI
         id: native-windows-ui
         env:
-          RUSTY_QA_MODEL_LIBRARY: '1'
+          # The fixed Known Folder canary is only for a disposable official runner.
+          # Ordinary timing remains enabled independently, including on forks.
+          RUSTY_QA_MODEL_LIBRARY: >-
+            ${{ runner.environment == 'github-hosted' && runner.os == 'Windows' &&
+            github.repository == 'scooter-lacroix/Stan-s-ML-Stack' &&
+            ((github.event_name == 'pull_request' &&
+              github.event.pull_request.head.repo.full_name == github.repository) ||
+             (github.event_name == 'workflow_dispatch' && github.ref_protected)) && '1' || '0' }}
         shell: pwsh
         run: |
           $artifact = 'rusty-stack-desktop-windows-x64-setup.exe'

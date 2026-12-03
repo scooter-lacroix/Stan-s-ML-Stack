@@ -116,6 +116,8 @@ fn refuse_an_existing_directory_even_when_everyone_has_only_metadata_read() {
         Ok(())
     })
     .unwrap();
+    // Preflight does not reinterpret or repair an existing shell ACL.
+    ModelStore::prepare_windows_shell_directory(&fixture.0).unwrap();
     let result = storage.lease();
     assert!(
         matches!(result, Err(e) if e.code == "storage" && e.message.contains("grants access outside"))
@@ -198,4 +200,95 @@ async fn windows_known_folder_library_stays_lazy_and_rejects_non_directory() {
         !path.exists(),
         "remove only the actual Windows model test fixture"
     );
+}
+
+#[tokio::test]
+async fn first_shell_preparation_leaves_models_lazy_and_existing_descriptor_unchanged() {
+    let fixture = FixtureRoot::new();
+    let root = fixture.0.join("models-v1");
+    assert!(!fixture.0.exists());
+
+    ModelStore::prepare_windows_shell_directory(&fixture.0).unwrap();
+    verify_directory(&fixture.0, &CurrentUser::query().unwrap()).unwrap();
+    let descriptor = || {
+        let directory = open_directory(&fixture.0).unwrap();
+        let mut bytes = DescriptorBuffer::<4096>::new();
+        bytes.read(&directory).unwrap().to_vec()
+    };
+    let initial = descriptor();
+    let record = crate::windows_acl::record::Dacl::read(&initial).unwrap();
+    assert!(record.protected);
+    assert!(
+        record.owner == CurrentUser::query().unwrap().sid_bytes(),
+        "shell directory owner differs from the current account"
+    );
+    assert_eq!(record.count, 1);
+
+    let store = ModelStore::new(&fixture.0).unwrap();
+    assert!(store
+        .list_owned(OwnedModelsRequest::default())
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+    ModelStore::prepare_windows_shell_directory(&fixture.0).unwrap();
+    assert!(
+        initial == descriptor(),
+        "existing shell descriptor was changed"
+    );
+    assert!(
+        !root.exists(),
+        "shell preparation and listing must not create model storage"
+    );
+
+    // Existing legitimate model namespaces keep their original location and
+    // contents; rerunning shell bootstrap neither reinitializes nor migrates them.
+    drop(store.inner.storage.lease().unwrap());
+    let partial_marker = root.join("partial").join("shell-fixture-marker");
+    fs::write(&partial_marker, b"existing owned fixture").unwrap();
+    ModelStore::prepare_windows_shell_directory(&fixture.0).unwrap();
+    assert!(
+        initial == descriptor(),
+        "existing shell descriptor was changed"
+    );
+    assert_eq!(fs::read(partial_marker).unwrap(), b"existing owned fixture");
+}
+
+#[test]
+fn shell_preparation_never_replaces_a_wrong_type_existing_leaf() {
+    let fixture = FixtureRoot::new();
+    fs::write(&fixture.0, b"occupied fixture").unwrap();
+    assert_eq!(
+        ModelStore::prepare_windows_shell_directory(&fixture.0)
+            .unwrap_err()
+            .code,
+        "storage"
+    );
+    assert_eq!(fs::read(&fixture.0).unwrap(), b"occupied fixture");
+    fs::remove_file(&fixture.0).unwrap();
+}
+
+#[test]
+fn absent_shell_is_not_an_empty_library_under_invalid_windows_ancestors() {
+    let fixture = FixtureRoot::new();
+    ModelStore::prepare_windows_shell_directory(&fixture.0).unwrap();
+
+    // Exercise handle_page's parent checks under an owned synthetic tree,
+    // not by changing the account's known folder or any system setting.
+    let parent = fixture.0.join("test-parent");
+    let store = Storage {
+        root: parent.join("shell").join("models-v1"),
+    };
+    assert_eq!(store.list(None).unwrap_err().code, "storage");
+    assert!(!parent.exists());
+
+    fs::write(&parent, b"wrong type owned fixture").unwrap();
+    assert_eq!(store.list(None).unwrap_err().code, "storage");
+    assert_eq!(fs::read(&parent).unwrap(), b"wrong type owned fixture");
+
+    fs::remove_file(&parent).unwrap();
+    ensure_private_dir(&parent).unwrap();
+    let page = store.list(None).unwrap();
+    assert!(page.items.is_empty() && page.next_cursor.is_none());
+    assert!(!parent.join("shell").exists());
 }
