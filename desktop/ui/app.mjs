@@ -15,7 +15,8 @@ const fixedChrome = window.matchMedia("(min-width: 791px)");
 const modal = document.getElementById("confirmation");
 const announcement = document.getElementById("announcement");
 const routeTitles = Object.freeze({
-  overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup",preferences:"Preferences",models:"Model library",marketplace:"Model marketplace"
+  overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup",preferences:"Preferences",models:"Model library",
+  marketplace:"Model marketplace",services:"Inference services",playground:"Playground",tuning:"Benchmark & Tune"
 });
 const oldGuideKey = "rusty-stack.guide.v1";
 const sessionGuides = new Map();
@@ -36,7 +37,35 @@ const invoke = (command, args) => {
   return core.invoke(command, args);
 };
 
-const modelRoutes=createModelRoutes({view,invoke,announce,channel:()=>new window.__TAURI__.core.Channel()});
+const listInferenceModels=cursor=>invoke("model_list_owned",{request:{cursor}});
+const lookupInferenceModel=modelId=>invoke("inference_model_lookup",{modelId});
+function inferenceContext() {
+  const {startup,platform,sandbox,windowsTarget}=state;
+  let scope=null,targetLabel="",unavailableReason="";
+  if(startup!=="ready") {
+    unavailableReason=startup==="error"?"Desktop could not identify the local execution boundary. Reopen the app and try again.":
+      "Identifying which execution boundary this desktop package can manage…";
+  } else if(platform==="linux"&&sandbox==="native") {
+    scope="linux";targetLabel="This native Linux app";
+  } else if(sandbox==="flatpak") {
+    scope="flatpak";targetLabel="This Flatpak app";
+    unavailableReason="This Flatpak does not start inference services here or on the Linux host. You can still verify models in its private library.";
+  } else if(platform==="windows"&&windowsTarget==="wsl2") {
+    scope="wsl2";targetLabel="Existing WSL 2 target";
+    unavailableReason="This Windows app does not start managed inference in WSL 2. Its model library is separate from the selected distribution.";
+  } else if(platform==="windows") {
+    scope="windows-native";targetLabel="This Windows app";
+    unavailableReason="This Windows build does not start managed inference services. You can still store and verify models here.";
+  }
+  const enabled=scope==="linux";
+  const blocked=Boolean(state.hostBusy||state.job||state.checkCancellationPending||state.handoff||state.launching||state.terminalReceipt||modal.open||modelRoutes.catalogBusy());
+  return {scope,enabled,targetLabel,unavailableReason,blocked,
+    listModels:enabled?listInferenceModels:null,lookupModel:enabled?lookupInferenceModel:null};
+}
+const modelRoutes=createModelRoutes({view,invoke,announce,navigate,launchContext:inferenceContext,
+  channel:()=>new window.__TAURI__.core.Channel(),changed:busy=>{
+    if(state.inferenceBusy!==busy){state.inferenceBusy=busy;render();}
+  }});
 const inferenceNav=document.getElementById("inference-nav");
 function dismissInference(restore=false){
   if(!inferenceNav.open)return;
@@ -97,7 +126,7 @@ const state = {
   query: "",
   category: "",
   guide: emptyGuide(),
-  hostBusy:false,checkCancellationPending:false,hostCheckEvidence:null,evidenceRevision:0,
+  hostBusy:false,inferenceBusy:false,checkCancellationPending:false,hostCheckEvidence:null,evidenceRevision:0,
   workspaceInventory:null,workspaceActivity:null,observedTarget:null,
   probing: false,
   job: null,
@@ -333,7 +362,7 @@ function render() {
   if (modelRoutes.includes(state.view)) {
     disposeCatalog();
     windowsView?.leaveRoute();
-    modelRoutes.show(state.view,state.platform,state.sandbox);
+    modelRoutes.show(state.view,state.platform,state.sandbox,inferenceContext());
   } else if (state.view==="preferences") {
     disposeCatalog();
     windowsView?.leaveRoute();
@@ -357,7 +386,7 @@ function render() {
       const scope=activeScope();
       if (slot && scope) {
         operations.update({scope,targetLabel:scopeName(state),ready:!state.probing&&state.runtime.available===true,
-          terminal:state.capabilities.terminal===true,blocked:Boolean(state.job||state.checkCancellationPending||state.handoff||state.launching||state.terminalReceipt),catalog:state.catalog});
+          terminal:state.capabilities.terminal===true,blocked:Boolean(state.inferenceBusy||state.job||state.checkCancellationPending||state.handoff||state.launching||state.terminalReceipt),catalog:state.catalog});
         operations.mount(slot);
       }
     }

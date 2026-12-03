@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #[cfg(windows)]
 mod first_window;
+mod inference_commands;
 mod models;
 use rusty_stack_desktop_engine as engine;
 use serde::Serialize;
@@ -320,6 +321,23 @@ fn main() {
             Ok(())
         })
         .manage(models::Models::default())
+        .manage(inference_commands::InferenceCommands::default())
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && payload.event() == tauri::webview::PageLoadEvent::Started
+            {
+                webview
+                    .state::<inference_commands::InferenceCommands>()
+                    .replace_renderer(true);
+            }
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                window
+                    .state::<inference_commands::InferenceCommands>()
+                    .replace_renderer(false);
+            }
+        })
         .manage(Workbench {
             host: engine::Host::current(),
             check: Mutex::new(None),
@@ -350,9 +368,31 @@ fn main() {
             models::model_cancel_download,
             models::model_list_owned,
             models::model_verify,
+            inference_commands::inference_service_inventory,
+            inference_commands::inference_model_lookup,
+            inference_commands::inference_service_status,
+            inference_commands::inference_service_watch,
+            inference_commands::inference_service_review,
+            inference_commands::inference_service_start,
+            inference_commands::inference_service_stop,
+            inference_commands::inference_chat_begin,
+            inference_commands::inference_chat_stream,
+            inference_commands::inference_chat_cancel,
+            inference_commands::inference_tuning_inventory,
+            inference_commands::inference_tuning_preview,
+            inference_commands::inference_tuning_run,
+            inference_commands::inference_tuning_cancel,
+            inference_commands::inference_tuning_profile_preview,
+            inference_commands::inference_tuning_profile_apply,
         ])
-        .run(tauri::generate_context!())
-        .expect("start Rusty Stack Desktop");
+        .build(tauri::generate_context!())
+        .expect("start Rusty Stack Desktop")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                app.state::<inference_commands::InferenceCommands>()
+                    .exit_requested(app, code, &api);
+            }
+        });
 }
 
 #[cfg(test)]

@@ -1,0 +1,428 @@
+import {esc} from "./text.mjs";
+
+const limit = {promptTokens:[16,8192],generateTokens:[1,512],repeats:[2,5]};
+const defaults = () => ({pattern:"prose",promptTokens:128,generateTokens:64,repeats:3});
+const parameters = Object.freeze({cpuThreads:"CPU threads",gpuLayers:"GPU layers",batchTokens:"Batch tokens",
+  microBatchTokens:"Micro-batch tokens",schedulerTokens:"Scheduler batch tokens",schedulerSequences:"Scheduler sequences"});
+const backendName = Object.freeze({llamaCpp:"llama.cpp",vllm:"vLLM"});
+const cases = Object.freeze({baseline:"Baseline",candidate:"Candidate",baselineRepeat:"Baseline repeat"});
+const statuses = Object.freeze({completed:"Completed",failed:"Failed",cancelled:"Canceled",skipped:"Skipped"});
+const stages = Object.freeze({starting:"Starting the isolated worker",warmingUp:"Running one unmeasured warmup",
+  measuring:"Measuring the requested workload",stopping:"Stopping the isolated worker"});
+const reasons = Object.freeze({
+  noVerifiedTarget:"No verified runtime and model can start an isolated benchmark yet.",
+  readyBaselineRequired:"Start a managed Rusty Llama service with an installed model and an explicit context size. After it is ready, stop it to establish a baseline.",
+  explicitContextRequired:"In the inference workspace choose an explicit context size of 17 tokens or more, then start and stop that service before benchmarking.",
+  activeService:"An app-owned inference service is active. Stop it yourself before trying again.",
+  memoryNotVerified:"Desktop could not verify free system RAM at least equal to the model files’ size. Passing this check does not guarantee that the run will fit.",
+  unsupportedBackend:"This runtime has not proved the required benchmark protocol or options.",
+  identityChanged:"The model, runtime, or device has changed. Refresh and review a new plan.",
+  workerUnavailable:"The owned worker could not start, complete, or be confirmed stopped.",
+  deadline:"The safety time limit ended this operation.",
+  invalidEvidence:"The worker did not return complete and consistent measurements.",
+  cancelled:"The benchmark was canceled."
+});
+const formatter = new Intl.NumberFormat(undefined,{maximumFractionDigits:2});
+const number = value => formatter.format(value);
+const metrics = Object.freeze([
+  ["elapsedMs","Total request time","ms"],["firstTokenMs","Time to first observed token","ms"],
+  ["firstOutputMs","Time to first streamed text","ms"],["requestTokensPerSecond","End-to-end output","tok/s"],
+  ["prefillTokensPerSecond","Backend prefill","tok/s"],["decodeTokensPerSecond","Backend decode","tok/s"]
+]);
+const id = value => typeof value==="string" && /^[A-Za-z0-9._-]{1,80}$/.test(value);
+const digest = value => typeof value==="string" && /^[a-f0-9]{64}$/.test(value);
+const fingerprintLabels = Object.freeze({
+  modelReceiptSha256:"Model receipt SHA-256",runtimeSha256:"Runtime archive SHA-256",
+  hardwareSha256:"Hardware scope SHA-256",environmentSha256:"GPU launch environment SHA-256"
+});
+const fingerprints = Object.keys(fingerprintLabels);
+const same = (a,b) => Boolean(a&&b&&fingerprints.every(key=>digest(a[key])&&a[key]===b[key]));
+const text = error => typeof error==="string"?error.slice(0,480):typeof error?.message==="string"?error.message.slice(0,480):"The benchmark runtime did not return a usable response.";
+const option = (value,name,current) => '<option value="'+esc(String(value))+'"'+(value===current?' selected':'')+'>'+esc(String(name))+'</option>';
+const action = (name,label,style="ghost",data="") => '<button type="button" class="button '+style+'" data-tuning-action="'+name+'"'+(data!==""?' data-index="'+data+'"':'')+'>'+label+'</button>';
+
+function settings(profile) {
+  if (!profile?.settings?.length) return "Unmodified backend template";
+  return profile.settings.filter(s=>Object.hasOwn(parameters,s.parameter)&&Number.isSafeInteger(s.value))
+    .map(s=>parameters[s.parameter]+": "+s.value).join(" · ") || "Unmodified backend template";
+}
+
+function usableTarget(target) {
+  return target && id(target.id) && Object.hasOwn(backendName,target.backend) &&
+    ["model","runtime","device"].every(key=>typeof target[key]==="string"&&target[key].length>0&&target[key].length<=160) &&
+    same(target.fingerprint,target.fingerprint) && Number.isSafeInteger(target.maxContextTokens) && target.maxContextTokens>=17 &&
+    Array.isArray(target.parameters) && target.parameters.length<=6 &&
+    target.parameters.every(entry=>Object.hasOwn(parameters,entry.parameter)&&Array.isArray(entry.values)&&
+      entry.values.length<=8&&entry.values.every(Number.isSafeInteger)) && Array.isArray(target.baseline?.settings);
+}
+
+function workloadMatches(actual,expected) {
+  return actual?.pattern===expected.pattern && Object.keys(limit).every(key=>Number.isSafeInteger(actual?.[key])&&actual[key]===expected[key]);
+}
+
+function valueOf(value,unit) { return number(unit==="MiB"?value/1048576:value)+" "+unit; }
+
+function metricMarkup(entry) {
+  return '<dl class="tuning-metrics">'+metrics.map(([key,label,unit])=>{
+    const reading=entry.summary?.[key];
+    if (!reading || ![reading.median,reading.min,reading.max].every(Number.isFinite) ||
+        !Number.isSafeInteger(reading.count) || reading.count<1) {
+      return '<div><dt>'+label+'</dt><dd>Not available</dd></div>';
+    }
+    return '<div><dt>'+label+'</dt><dd>'+valueOf(reading.median,unit)
+      +' <small>'+valueOf(reading.min,unit)+' to '+valueOf(reading.max,unit)+' · '+reading.count+' samples</small></dd></div>';
+  }).join("")+'<div><dt>Owned process RAM peak</dt><dd>'
+    +(peakRss(entry)?valueOf(entry.workerPeakRssBytes,"MiB")+' <small>Worker RSS through the last request, including load and warmup. May include shared pages.</small>':"Not measured")
+    +'</dd></div><div><dt>Attributed VRAM peak</dt><dd>Not measured</dd></div></dl>';
+}
+
+function peakRss(entry) {
+  return Number.isSafeInteger(entry?.workerPeakRssBytes)&&entry.workerPeakRssBytes>0;
+}
+
+function evidenceSamples(entry) {
+  if (!entry.samples?.length) return "";
+  return '<details class="tuning-samples"><summary>Observed prompt and output lengths</summary><ol>'
+    +entry.samples.map(sample=>'<li>'+esc(String(sample.promptTokens))+' prompt tokens · '+esc(String(sample.generatedTokens))+' output tokens</li>').join("")+'</ol></details>';
+}
+
+function comparison(entry,baseline) {
+  if (!entry.comparable||!baseline?.comparable) return "";
+  const parts=[];
+  const before=baseline.summary?.requestTokensPerSecond,after=entry.summary?.requestTokensPerSecond;
+  if(Number.isFinite(before?.median)&&before.median>0&&Number.isFinite(after?.median)&&
+      before.count===baseline.samples.length&&after.count===entry.samples.length){
+    const delta=100*(after.median-before.median)/before.median;
+    parts.push('<li>Median end-to-end output '+(delta>=0?"+":"")+number(delta)+'%</li>');
+  }
+  if(peakRss(entry)&&peakRss(baseline)){
+    const delta=entry.workerPeakRssBytes-baseline.workerPeakRssBytes;
+    parts.push('<li>Worker peak RSS '+(delta>=0?"+":"")+valueOf(delta,"MiB")+'</li>');
+  }
+  return parts.length?'<p class="quiet">Change from the starting baseline. Compare the sample ranges and final baseline before deciding.</p><ul>'+parts.join("")+'</ul>':"";
+}
+
+function initial() {
+  return '<section class="tuning" aria-labelledby="page-title">'
+    +'<header class="page-head"><p class="eyebrow">Inference performance</p><h1 id="page-title">Benchmark &amp; Tune</h1>'
+    +'<p>Measure one verified local model on your workstation. Compare actual results before choosing a profile.</p></header>'
+    +'<p id="tuning-target-scope" class="quiet"></p><p id="tuning-workstation-busy" class="quiet" hidden>Finish the active managed host operation or stop the local service before reviewing another benchmark.</p>'
+    +'<p id="tuning-status" class="quiet" role="status"></p><p id="tuning-error" tabindex="-1" class="quiet" role="alert" hidden></p>'
+    +'<div id="tuning-form-slot"></div><section id="tuning-review" class="surface tuning-panel" aria-labelledby="tuning-review-title" hidden></section>'
+    +'<section id="tuning-progress" class="surface tuning-panel" aria-labelledby="tuning-progress-title" hidden>'
+    +'<h2 id="tuning-progress-title" tabindex="-1">Benchmark in progress</h2><p id="tuning-progress-text" role="status"></p>'
+    +'<progress id="tuning-progress-count" aria-label="Recorded measurement samples"></progress><div class="actions">'
+    +action("cancel","Cancel benchmark")+'</div></section>'
+    +'<section id="tuning-results" class="surface tuning-panel" aria-labelledby="tuning-results-title" hidden></section></section>';
+}
+
+export function createInferenceTuning({invoke,channel,announce=()=>{},view,changed=()=>{}}) {
+  let mount=null,inventory=[],profiles=[],selected="",workload=defaults(),mode="baseline",param="",values=new Set();
+  let loaded=false,pending=null,run=null,report=null,review=null,unavailable=null,errorMessage="",context={};
+  const target=()=>inventory.find(entry=>entry.id===selected);
+  const busy=()=>pending!==null||run!==null;
+  const refresh=()=>action("refresh","Refresh eligible models");
+  const get = name=>mount?.root.querySelector("#tuning-"+name);
+  function syncError(){
+    const box=get("error");if (!box) return;
+    box.hidden=!errorMessage;box.textContent=errorMessage;
+  }
+  const error = message =>{
+    errorMessage=message??"";syncError();
+  };
+  const disabled=(node,value)=>{if(node && node.disabled!==value)node.disabled=value;};
+  function supported() {return target()?.parameters.find(entry=>entry.parameter===param);}
+  function updateForm() {
+    const node=get("form-slot");
+    if (!node) return;
+    const current=target();
+    const place=document.activeElement;
+    const focusKey=node.contains(place)?place.id:null;
+    if(!current) {
+      node.innerHTML='<section class="surface tuning-panel"><h2>No eligible local benchmark</h2><p>'
+        +esc(loaded?(reasons[unavailable]??reasons.noVerifiedTarget):"Looking for a verified local runtime and model…")+'</p>'
+        +'<p class="quiet">An installed runtime alone is not enough. Tuning never attaches to a running chat service or downloads model files.</p>'
+        +'<div class="actions">'+refresh()+'</div></section>';
+      sync();return;
+    }
+    const profile=profiles.find(entry=>entry.targetId===current.id&&same(entry.fingerprint,current.fingerprint));
+    const declaration=supported();
+    const listed=s=>current.baseline.settings.find(entry=>entry.parameter===s)?.value;
+    const available=declaration?.values.filter(value=>value!==listed(param))??[];
+    node.innerHTML='<section class="surface tuning-panel"><h2>Workload</h2><div class="tuning-fields">'
+      +'<label for="tuning-target">Verified model<select id="tuning-target">'+inventory.map(model=>option(model.id,model.model+" · "+backendName[model.backend],selected)).join("")+'</select></label>'
+      +'<label for="tuning-pattern">Synthetic prompt family<select id="tuning-pattern">'+Object.entries({prose:"Prose",code:"Code",table:"Table"}).map(([key,label])=>option(key,label,workload.pattern)).join("")+'</select></label>'
+      +Object.entries(limit).map(([key,[min,max]])=>'<label for="tuning-'+key+'">'+({promptTokens:"Prompt length (tokens)",generateTokens:"Generated length (tokens)",repeats:"Measured repeats"})[key]
+        +'<input required type="number" id="tuning-'+key+'" min="'+min+'" max="'+max+'" value="'+Number(workload[key])+'"></label>').join("")
+      +'<label for="tuning-mode">Test type<select id="tuning-mode">'+option("baseline","Baseline only",mode)
+      +(current.parameters.length?option("sweep","Compare eligible settings",mode):"")+'</select></label></div>'
+      +'<p class="quiet">'+esc(current.runtime)+" · "+esc(current.device)+". Prompt and output together must fit "+current.maxContextTokens+' tokens on this model.</p>'
+      +(mode==="sweep"?'<div class="tuning-sweep"><label for="tuning-parameter">Settings to vary<select id="tuning-parameter">'
+        +current.parameters.map(entry=>option(entry.parameter,parameters[entry.parameter],param)).join("")
+        +'</select></label><fieldset><legend>Choose up to three eligible alternatives</legend>'
+        +available.map(value=>'<label><input type="checkbox" data-tuning-value="'+value+'"'+(values.has(value)?' checked':'')+'> '+value+'</label>').join("")
+        +'</fieldset></div>':current.parameters.length?"":'<p class="quiet">This setup has no supported settings to compare. A baseline run is still available.</p>')
+      +'<p class="quiet">One isolated worker at a time. One warmup per case. Tests stop admitting work after seven minutes, followed by bounded cleanup.</p>'
+      +'<div class="actions">'+action("preview","Review benchmark","primary")+action("defaults","Reset to quick baseline")+refresh()+'</div>'
+      +'<h3>Session profile</h3><p>'+esc(settings(profile?.active))+'</p><p class="quiet">A confirmed profile is for the next matching app-owned launch from this stopped setup. Different launch settings do not use it; a new stopped setup or an app restart invalidates it. It cannot change a running service.</p>'
+      +(profile?.canRevert?action("revert","Review profile revert"):"")+'</section>';
+    if(focusKey) get(focusKey.slice("tuning-".length))?.focus({preventScroll:true});
+    sync();
+  }
+  function sync(){
+    if(!mount)return;
+    const primary=get("form-slot"),localLock=busy()||review!==null;
+    primary.querySelectorAll("input,select,button").forEach(node=>disabled(node,
+      localLock||Boolean(context.blocked&&node.dataset.tuningAction!=="refresh")));
+    const results=get("results");
+    results.querySelectorAll("button").forEach(node=>disabled(node,localLock||Boolean(context.blocked)));
+    get("workstation-busy").hidden=!context.blocked;
+    const confirm=get("review")?.querySelector('[data-tuning-action="confirm"]');
+    disabled(confirm,Boolean(context.blocked));
+    const bar=get("progress");
+    bar.hidden=!run;
+    if(run) {
+      const note=run.progress;
+      get("progress-text").textContent=run.cancelling?"Cancellation requested. Waiting for the worker to stop."
+        :note?(stages[note.stage]??"Running the benchmark")+". Case "+(note.caseIndex+1)+" of "+note.caseCount+"."
+        :"Rechecking the approved model and runtime.";
+      const progress=get("progress-count");
+      const actual=note?.recordedSamples;
+      if(Number.isSafeInteger(actual)&&Number.isSafeInteger(note.samplesPerCase)&&note.samplesPerCase>0&&actual>=0&&actual<=note.samplesPerCase) {
+        progress.max=note.samplesPerCase;progress.value=actual;
+      } else progress.removeAttribute("value");
+      disabled(bar.querySelector("button"),run.cancelling);
+    }
+  }
+
+  function revealHeading(heading) {
+    if (!heading) return;
+    heading.focus({preventScroll:true});
+    heading.scrollIntoView({block:"start",inline:"nearest"});
+  }
+
+  function showReview() {
+    const node=get("review");if(!node)return;
+    node.hidden=!review;
+    if(!review){node.replaceChildren();sync();return;}
+    const {plan,kind}=review;
+    const title=kind==="run"?"Review isolated benchmark":kind==="revert"?"Review profile revert":"Review measured profile";
+    const body=kind==="run"
+      ? '<p>'+plan.workload.promptTokens+' prompt tokens · '+plan.workload.generateTokens+' requested output tokens · '
+        +plan.workload.repeats+' measured repeats plus one warmup per case.</p><ol>'
+        +plan.cases.map(entry=>'<li>'+esc(cases[entry.kind]??"Case")+': '+esc(settings(entry.profile))+'</li>').join("")+'</ol>'
+      : '<dl class="tuning-metrics"><div><dt>Before</dt><dd>'+esc(settings(plan.before))+'</dd></div><div><dt>After</dt><dd>'+esc(settings(plan.after))+'</dd></div></dl>';
+    node.innerHTML='<h2 tabindex="-1" id="tuning-review-title">'+title+'</h2><p>'+esc(plan.target.model)
+      +' · '+esc(backendName[plan.target.backend])+' · '+esc(plan.target.device)+'</p>'+body
+      +'<p class="quiet">'+(kind==="run"?"This starts a separate worker with the approved local model. It will not stop, reuse or change your service. The current RAM check is only a floor based on model file sizes. The run may still use significant memory or fail.":"This changes the next matching app-owned launch only. No running service or user file changes.")+'</p>'
+      +(kind==="run"?'<p class="quiet">Finish any install or update you already opened in a terminal before starting. Desktop cannot see when an external terminal finishes.</p>':"")
+      +'<div class="actions">'+action("dismiss","Cancel review")+action("confirm",kind==="run"?"Start reviewed benchmark":kind==="revert"?"Revert for future launch":"Apply for future launch","primary")+'</div>';
+    sync();
+    revealHeading(node.querySelector("#tuning-review-title"));
+  }
+  function showReport(){
+    const node=get("results");if(!node)return;
+    const current=target();
+    node.hidden=!report;
+    if(!report){node.replaceChildren();return;}
+    const usable=Boolean(current&&current.id===report.target.id&&same(current.fingerprint,report.target.fingerprint));
+    const runs=report.cases;
+    node.innerHTML='<h2 tabindex="-1" id="tuning-results-title">'+(report.cancelled?"Canceled benchmark":"Benchmark results")
+      +'</h2><p>'+esc(report.target.model)+" · "+esc(report.target.runtime)+" · "+esc(report.target.device)+'</p>'
+      +'<details><summary>Exact model, runtime, hardware and environment fingerprints</summary><dl class="tuning-fingerprint">'
+      +fingerprints.map(key=>'<div><dt>'+fingerprintLabels[key]+'</dt><dd><code>'+esc(report.target.fingerprint[key])+'</code></dd></div>').join("")+'</dl>'
+      +'<p class="quiet">The model receipt identifies the source revision and file manifest. The runtime checks each model file separately; this digest is not a weight-file hash.</p></details>'
+      +'<p class="quiet">Median and observed range, not a guarantee. Rates based on backend timings are shown only when present. Request timings exclude model load and warmup. Worker peak RAM includes both.</p>'
+      +(usable?"":'<p class="quiet">The currently selected model or runtime no longer matches this report. Profiles cannot be applied.</p>')
+      +runs.map((entry,index)=>'<article class="tuning-case"><h3>'+esc(cases[entry.kind]??"Case")+' · '+esc(statuses[entry.status]??"Not verified")
+        +'</h3><p>'+esc(settings(entry.profile))+'</p><p class="quiet">'+entry.samples.length+' of '+report.workload.repeats+' measured samples.'
+        +(entry.reason?" "+esc(reasons[entry.reason]??"The worker did not return a verified result."):"")
+        +(!entry.comparable&&entry.status==="completed"?" Not comparable at the requested token lengths or baseline.":"")+'</p>'
+        +(entry.kind==="baseline"?"":comparison(entry,runs[0]))+metricMarkup(entry)+evidenceSamples(entry)
+        +(usable&&!report.cancelled&&entry.kind==="candidate"&&entry.comparable?action("apply","Review this measured profile","ghost",index):"")+'</article>').join("");
+    sync();
+  }
+  async function load(){
+    if(busy()||review)return;
+    const reading=pending={kind:"inventory",view:mount};
+    sync();get("status").textContent="Checking eligible models…";error(null);
+    try {
+      const response=await invoke("inference_tuning_inventory");
+      if(pending!==reading)return;
+      if(!Array.isArray(response?.targets)||response.targets.length>32||!response.targets.every(usableTarget))
+        throw new Error("The local runtime did not return verified benchmark targets.");
+      inventory=response.targets;unavailable=response.unavailable;
+      profiles=Array.isArray(response.profiles)?response.profiles.slice(0,32):[];
+      if(!target()) selected=inventory[0]?.id??"";
+      setParameter();
+    } catch(cause){if(pending===reading){inventory=[];profiles=[];unavailable="invalidEvidence";error(text(cause));}}
+    finally {
+      if(pending===reading){
+        pending=null;loaded=true;if(get("status"))get("status").textContent="";
+        updateForm();showReport();
+      }
+    }
+  }
+  function setParameter(){
+    mode="baseline";param=target()?.parameters[0]?.parameter??"";values.clear();
+  }
+  function readWorkload(){
+    const result={...workload};
+    for(const [key,[min,max]] of Object.entries(limit)){
+      const field=get(key),value=field?.valueAsNumber;
+      if(!field?.reportValidity()||!Number.isInteger(value)||value<min||value>max)return null;
+      result[key]=value;
+    }
+    if(result.promptTokens+result.generateTokens>target().maxContextTokens) {
+      error("Prompt and output exceed the verified model context limit."); return null;
+    }
+    return result;
+  }
+  function restore(origin){if(origin?.isConnected&&!origin.disabled)origin.focus();}
+  async function preview(kind,button){
+    if(busy()||review||context.blocked||!target())return;
+    let request;const current=target();
+    if(kind==="run"){
+      const measured=readWorkload();if(!measured)return;
+      workload=measured;
+      if(mode==="sweep"&&!(values.size>=1&&values.size<=3)){error("Choose one to three reported alternatives.");return;}
+      request={targetId:selected,workload,search:mode==="sweep"
+        ?{kind:"sweep",parameter:param,alternatives:[...values]}:{kind:"baseline"}};
+    } else if(kind==="revert")request={kind:"revert",targetId:selected};
+    else request={kind:"useCandidate",runId:report.id,caseIndex:Number(button.dataset.index)};
+    // Merely looking at a plan neither owns a worker nor locks other tools.
+    // Navigation discards this route's review, even if it returns later.
+    const reading=pending={kind:"preview",view:mount};sync();error(null);
+    try {
+      const plan=await invoke(kind==="run"?"inference_tuning_preview":"inference_tuning_profile_preview",{request});
+      if(pending!==reading)return;
+      if(!id(plan?.id)||!usableTarget(plan?.target)||!same(plan.target.fingerprint,current.fingerprint)||plan.target.id!==current.id||
+        (kind==="run"&&(!Array.isArray(plan.cases)||!(plan.cases.length>=1&&plan.cases.length<=5)||!workloadMatches(plan.workload,request.workload)))) {
+        throw new Error("The benchmark preview was not for this verified model and runtime.");
+      }
+      review={plan,kind,origin:button};
+    } catch(cause){if(pending===reading)error(text(cause));}
+    finally {if(pending===reading){pending=null;showReview();}}
+  }
+  async function confirm(){
+    if(!review||busy()||context.blocked)return;
+    const {plan,kind}=review;
+    review=null;error(null);
+    if(kind==="run"){
+      const active=run={id:plan.id,progress:null,cancelling:false};
+      showReview();sync();revealHeading(get("progress-title"));changed();
+      let completed=false;
+      try {
+        const progress=channel();
+        progress.onmessage=update=>{
+          if(run!==active||update?.runId!==active.id||!Number.isSafeInteger(update.caseIndex)||!Number.isSafeInteger(update.caseCount)
+            ||update.caseIndex<0||update.caseIndex>=update.caseCount||update.caseCount>5)return;
+          active.progress=update;sync();
+        };
+        const response=await invoke("inference_tuning_run",{planId:plan.id,confirmed:true,progress});
+        if(response?.id!==plan.id||!usableTarget(response?.target)||!same(response.target.fingerprint,plan.target.fingerprint)||
+          response.target.id!==plan.target.id||!Array.isArray(response.cases)||response.cases.length!==plan.cases.length||
+          !workloadMatches(response.workload,plan.workload)||
+          !response.cases.every(entry=>Array.isArray(entry.samples)&&entry.samples.length<=5)) {
+          throw new Error("No benchmark report could be verified for this plan.");
+        }
+        report=response;completed=true;announce(response.cancelled?"Benchmark canceled.":"Benchmark report is ready.");
+      } catch(cause){error(text(cause));}
+      finally {
+        const focus=get("progress")?.contains(document.activeElement);
+        run=null;sync();showReport();
+        if (focus) {if(completed)revealHeading(get("results-title")); else revealHeading(get("error"));}
+        changed();
+      }
+    } else {
+      // A confirmed profile mutation remains exclusive across navigation.
+      const applying=pending={kind:"apply",view:mount};showReview();changed();
+      try {
+        const applied=await invoke("inference_tuning_profile_apply",{planId:plan.id,confirmed:true});
+        if(applied?.targetId!==plan.target.id||!same(applied.fingerprint,plan.target.fingerprint))
+          throw new Error("The runtime did not confirm a profile change on this fingerprint.");
+        profiles=profiles.filter(entry=>entry.targetId!==applied.targetId);
+        if(applied.active)profiles.push(applied);
+        announce(kind==="revert"?"Reverted the session profile.":"Applied the profile for the next matching app-owned launch.");
+      } catch(cause){error(text(cause));}
+      finally {
+        pending=null;updateForm();showReport();
+        if(mount===applying.view)get("form-slot")?.querySelector("button")?.focus({preventScroll:true});
+        changed();
+      }
+    }
+  }
+  async function cancel(){
+    if(!run||run.cancelling)return;
+    const active=run;
+    active.cancelling=true;sync();
+    try {if(await invoke("inference_tuning_cancel",{runId:active.id})!==true)throw new Error("The benchmark may already be finishing.");}
+    catch(cause){if(run===active){active.cancelling=false;sync();error(text(cause));}}
+  }
+  function dismiss(){
+    if(!review)return;
+    const {origin}=review;review=null;showReview();restore(origin);changed();
+  }
+  function click(event){
+    if(!event.isTrusted)return;
+    const button=event.target.closest("[data-tuning-action]");
+    if(!button||button.disabled||!mount?.root.contains(button))return;
+    const name=button.dataset.tuningAction;
+    if(name==="cancel"){void cancel();return;}
+    if(name==="dismiss"){dismiss();return;}
+    if(name==="confirm"){void confirm();return;}
+    if(busy()||review)return;
+    if(name==="refresh")void load();
+    else if(name==="defaults"){workload=defaults();setParameter();updateForm();get("form-slot")?.querySelector('[data-tuning-action="defaults"]')?.focus();}
+    else if(name==="preview")void preview("run",button);
+    else if(name==="apply"||name==="revert")void preview(name,button);
+  }
+  function input(event){
+    if(!event.isTrusted||busy()||review||context.blocked)return;
+    const field=event.target,key=field.id.slice("tuning-".length),value=field.value;
+    if(Object.hasOwn(limit,key)){workload[key]=field.valueAsNumber;return;}
+    if(key==="pattern"){if(["prose","code","table"].includes(value))workload.pattern=value;return;}
+    if(key==="target"&&inventory.some(entry=>entry.id===value)){selected=value;setParameter();}
+    else if (key==="mode"&&(value==="baseline"||value==="sweep")) {mode=value;values.clear();}
+    else if (key==="parameter"&&target()?.parameters.some(entry=>entry.parameter===value)){param=value;values.clear();}
+    else if (field.hasAttribute("data-tuning-value")) {
+      const candidate=Number(field.dataset.tuningValue);
+      if (!supported()?.values.includes(candidate)) return;
+      if (field.checked) values.add(candidate);else values.delete(candidate);
+      return;
+    } else return;
+    updateForm();showReport();
+  }
+  function update(next={}) {
+    const wasBlocked=context.blocked===true;
+    const changedScope=context.targetLabel!==next.targetLabel;
+    context=next;
+    if(changedScope&&mount)get("target-scope").textContent=next.targetLabel??"";
+    sync();
+    if(wasBlocked&&!next.blocked&&mount&&!busy()&&!review)void load();
+  }
+  return {
+    blocksHostActions:()=>run!==null||pending?.kind==="apply",
+    update,
+    mount(next={}){
+      context=next;
+      if(mount&&view.contains(mount.root))return;
+      const events=new AbortController();
+      view.innerHTML=initial();
+      const root=view.querySelector(".tuning");
+      mount={root,events};
+      get("target-scope").textContent=context.targetLabel??"";
+      root.addEventListener("click",click,{signal:events.signal});
+      root.addEventListener("input",input,{signal:events.signal});
+      root.addEventListener("keydown",event=>{if(event.isTrusted&&event.key==="Escape"&&get("review")?.contains(event.target)){event.preventDefault();dismiss();}},{signal:events.signal});
+      updateForm();showReview();showReport();sync();syncError();
+      if(!busy()&&!review)void load();
+    },
+    unmount(){
+      if(!mount)return;
+      mount.events.abort();mount=null;
+      review=null;
+      if(pending?.kind!=="apply")pending=null;
+    },
+  };
+}

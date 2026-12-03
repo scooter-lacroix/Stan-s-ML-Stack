@@ -1,52 +1,96 @@
-// The workstation is usable without loading model UI, Hub metadata, storage
-// receipts, any model asset or network/client state. No idle polling.
-const titles=Object.freeze({models:"Model library",marketplace:"Model marketplace"});
-export function createModelRoutes({view,invoke,announce,channel,launchModel}){
-  let modulePromise=null,stylePromise=null,controller=null,active=null,mounted=null,platform=null,sandbox=null,contextNode=null;
+// The workstation does not load Model or runtime controllers, styles,
+// metadata or native listeners until an inference destination is opened.
+const titles=Object.freeze({models:"Model library",marketplace:"Model marketplace",services:"Inference services",
+  playground:"Playground",tuning:"Benchmark & Tune"});
+const models=route=>route==="models"||route==="marketplace";
+const handle=value=>typeof value==="string"&&/^gguf-[a-f0-9]{64}$/.test(value);
+export function createModelRoutes({view,invoke,announce,channel,navigate,launchContext,changed}) {
+  const styles=new Map();
+  let catalog=null,catalogLoad=null,runtime=null,runtimeLoad=null;
+  let active=null,mounted=null,platform=null,sandbox=null,context=null,note=null,choice=null;
   const includes=route=>Object.hasOwn(titles,route);
-  function style(){
-    if(!stylePromise)stylePromise=new Promise((resolve,reject)=>{
-      const link=document.createElement("link");link.rel="stylesheet";link.href="./model-catalog.css";
-      link.onload=()=>resolve();link.onerror=()=>{link.remove();stylePromise=null;reject(new Error("Model styles unavailable"));};
-      document.head.append(link);
-    });
-    return stylePromise;
+  function style(name) {
+    if(!styles.has(name)) {
+      const loading=new Promise((resolve,reject)=>{
+        const link=document.createElement("link");
+        link.rel="stylesheet";link.href="./"+name;
+        link.onload=()=>resolve();
+        link.onerror=()=>{link.remove();styles.delete(name);reject(Error("Styles unavailable"));};
+        document.head.append(link);
+      });
+      styles.set(name,loading);
+    }
+    return styles.get(name);
   }
-  function load(){
-    if(!modulePromise)modulePromise=Promise.all([import("./model-catalog.mjs"),style()]).then(([mod])=>
-      controller=mod.createModelCatalog({invoke,channel,announce,launchModel})).catch(error=>{modulePromise=null;throw error;});
-    return modulePromise;
+  function choose({handle:value}) {
+    if(!handle(value)) throw Error("An owned model handle is required.");
+    const next=launchContext();
+    choice={value,scope:next.scope,targetLabel:next.targetLabel};
+    navigate("services");
   }
-  function describe(){
-    const text=sandbox==="flatpak"?(active==="marketplace"?"This Flatpak is offline by design. You can verify files already in its private library; use the native Linux package for online discovery.":"This library belongs to the Flatpak. Online discovery and downloads are not available in this offline package.")
-      :platform==="windows"?"Model files belong to this Windows app, not to a WSL distribution.":"";
-    if(!text){contextNode?.remove();contextNode=null;return;}
-    if(!contextNode){contextNode=document.createElement("p");contextNode.className="model-target-note";view.querySelector(".model-catalog")?.prepend(contextNode);}
-    if(contextNode.textContent!==text)contextNode.textContent=text;
+  function loadModel() {
+    catalogLoad??=Promise.all([import("./model-catalog.mjs"),style("model-catalog.css")]).then(([mod])=>
+      catalog=mod.createModelCatalog({invoke,channel,announce,launchModel:choose})).catch(error=>{catalogLoad=null;throw error;});
+    return catalogLoad;
   }
-  function mount(route){
+  function loadRuntime() {
+    runtimeLoad??=import("./inference-session-routes.mjs").then(mod=>runtime=mod.createInferenceSessionRoutes({
+      view,invoke,announce,channel,changed,style
+    })).catch(error=>{runtimeLoad=null;throw error;});
+    return runtimeLoad;
+  }
+  function describeModels() {
+    const text=sandbox==="flatpak"?(active==="marketplace"?
+      "This Flatpak is offline by design. You can verify files already in its private library; use the native Linux package for online discovery.":
+      "This library belongs to the Flatpak. Online discovery and downloads are not available in this offline package."):
+      platform==="windows"?"Model files belong to this Windows app, not to a WSL distribution.":"";
+    if(!text){note?.remove();note=null;return;}
+    if(!note){note=document.createElement("p");note.className="model-target-note";view.querySelector(".model-catalog")?.prepend(note);}
+    if(note.textContent!==text)note.textContent=text;
+  }
+  function mount(route) {
     if(active!==route)return;
-    if(mounted!==route){controller.mount(view,route);mounted=route;contextNode=null;}
-    describe();
+    if(models(route)) {
+      if(mounted!==route){catalog.mount(view,route);mounted=route;note=null;}
+      describeModels();
+      return;
+    }
+    if(route==="services"&&choice) {
+      if(choice.scope===context.scope&&choice.targetLabel===context.targetLabel)runtime.choose(choice.value,context);
+      else announce("The selected model was not sent to a different execution target.");
+      choice=null;
+    }
+    mounted=route;
+    runtime.show(route,context);
   }
-  function leave(){
+  function leave() {
     if(!active)return;
-    active=null;mounted=null;contextNode=null;controller?.unmount();
+    if(models(active))catalog?.unmount();
+    else {
+      runtime?.leave();
+      if(active==="services"&&!runtime) choice=null;
+    }
+    active=null;mounted=null;note=null;
   }
-  function show(route,os,box){
-    platform=os;sandbox=box;
-    if(route===active){if(mounted===route)describe();return;}
+  function show(route,os,box,settings) {
+    platform=os;sandbox=box;context=settings;
+    if(route===active){if(mounted===route)mount(route);return;}
     leave();active=route;
-    if(controller){mount(route);return;}
-    const heading=document.createElement("h1");heading.id="page-title";heading.textContent=titles[route];
-    const section=document.createElement("section");section.className="page-head";section.append(heading);
-    const status=document.createElement("p");status.setAttribute("role","status");status.textContent="Opening model tools…";section.append(status);view.replaceChildren(section);
-    void load().then(()=>mount(route),()=>{
+    if(models(route)?catalog:runtime){mount(route);return;}
+    const section=document.createElement("section");
+    const heading=document.createElement("h1"), status=document.createElement("p");
+    section.className="page-head";heading.id="page-title";heading.textContent=titles[route];
+    status.setAttribute("role","status");status.textContent="Opening "+titles[route].toLowerCase()+"…";
+    section.append(heading,status);view.replaceChildren(section);
+    void (models(route)?loadModel():loadRuntime()).then(()=>mount(route),()=>{
       if(active!==route)return;
-      status.textContent="The model tools could not open. Nothing was downloaded.";
+      status.textContent=models(route)?"The model tools could not open. Nothing was downloaded.":
+        "The inference route could not open. No service or benchmark was started.";
       const retry=document.createElement("button");retry.className="button secondary";retry.textContent="Try again";
-      retry.addEventListener("click",()=>{view.focus({preventScroll:true});leave();show(route,platform,sandbox);},{once:true});section.append(retry);
+      retry.addEventListener("click",()=>{view.focus({preventScroll:true});leave();show(route,platform,sandbox,context);},{once:true});
+      section.append(retry);
     });
   }
-  return {show,leave,includes,busy:()=>controller?.busy()??false};
+  return {show,leave,includes,busy:()=>Boolean(catalog?.busy()||runtime?.busy()),
+    catalogBusy:()=>catalog?.busy()??false};
 }

@@ -703,6 +703,11 @@ def probe(options, workspace):
                 report["modelLibrary"] = qualify_models(
                     window, workspace, stage, options.package, env, checkpoint, require, wait_for,
                 )
+            if options.qualify_inference_at is not None:
+                from inference_installed import operate as qualify_inference
+                report["inference"] = qualify_inference(
+                    window, workspace, stage, options.package, env, checkpoint, require, wait_for,
+                )
             report.update(operate(window, stage, options.mode, checkpoint))
         checkpoint("complete")
         report.update(status="verified", inputMethod="private-native-x11-xtest",
@@ -761,6 +766,8 @@ def main():
     parser.add_argument("--flatpak-data-home", type=Path, help="private 0700 XDG deployment for the exact Flatpak")
     parser.add_argument("--qualify-models", action="store_true",
                         help="also check the installed Models UI and prove its real private store scope")
+    parser.add_argument("--qualify-inference-at", metavar="EXACT_PACKAGE_SHA",
+                        help="also check the installed read-only inference routes for this exact package source")
     parser.add_argument("--private-workspace", type=Path, help=argparse.SUPPRESS)
     options = parser.parse_args()
     if (not sys.platform.startswith("linux") or os.geteuid() == 0
@@ -769,6 +776,10 @@ def main():
     same = options.mode == "same-sha"
     if not re.fullmatch(r"[0-9a-f]{40}", options.package_source):
         parser.error("provide the exact package source commit")
+    if options.qualify_inference_at is not None:
+        from inference_installed import selected_source
+        if not selected_source(options.qualify_inference_at, options.package_source):
+            parser.error("installed inference qualification requires the exact package source")
     if same and options.companion_source is not None:
         parser.error("same-sha mode builds its companion from the package source")
     if not same and (not re.fullmatch(r"[0-9a-f]{40}", options.companion_source or "")
@@ -806,6 +817,8 @@ def main():
             args.extend(("--companion-source", options.companion_source))
         if options.qualify_models:
             args.append("--qualify-models")
+        if options.qualify_inference_at is not None:
+            args.extend(("--qualify-inference-at", options.qualify_inference_at))
         args.extend(("--private-workspace", str(workspace)))
         try:
             with subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

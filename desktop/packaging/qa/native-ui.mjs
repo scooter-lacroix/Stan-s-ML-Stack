@@ -282,7 +282,7 @@ async function optionalCssAblations() {
   }
 }
 
-async function nativeFrameSample(pid,{observeMemory=true} = {}) {
+async function nativeFrameSample(pid,{observeMemory=true,anchorActiveStart=false} = {}) {
   await execution(startRecorder);
   const samples = observeMemory ? [sampleProcessTree(pid)] : [];
   let sampleError;
@@ -291,6 +291,12 @@ async function nativeFrameSample(pid,{observeMemory=true} = {}) {
     catch (err) { sampleError ??= err; clearInterval(peak); }
   },250) : null;
   try {
+    if (anchorActiveStart) {
+      // Attribution only: bracket the first trusted event with a real
+      // preceding interval. The ordinary cadence sample is unmodified.
+      await api("POST","/session/"+id+"/execute/async",
+        {script:"const done=arguments[0]; requestAnimationFrame(() => requestAnimationFrame(() => done()));",args:[]});
+    }
     await runNavigationTyping({navigate,element,api,xdo});
     await execution(finishWorkload);
     const trace = await api("POST","/session/" + id + "/execute/async",{script:takeRecorder,args:[]});
@@ -513,6 +519,23 @@ try {
       console.log("Optional native DOM-cost diagnostic: "+report.status+" (does not feed the frame gate).");
     } catch {
       console.warn("Optional native DOM-cost diagnostic could not produce evidence.");
+    }
+  }
+  if (process.env.RUSTY_QA_RENDER_ISOLATION==="1") {
+    // The unmodified cadence and package receipts already exist. The
+    // render diagnostic cannot affect or substitute for those receipts.
+    try {
+      const {runRenderIsolation}=await import("./native-render-isolation.mjs");
+      const report=await runRenderIsolation({
+        open:openPackagedSession,close:closePackagedSession,execute:execution,navigate,
+        catalogSize:manifest.components.length,
+        prepare:async ({win})=>{ await resize(win,1600,960); parkPointer(); },
+        sample:({pid})=>nativeFrameSample(pid,{observeMemory:false,anchorActiveStart:true})
+      });
+      await writeFile(path.join(out,"native-linux-render-isolation.json"),JSON.stringify(report,null,2)+"\n");
+      console.log("Optional native render isolation: "+report.status+" (does not feed the frame gate).");
+    } catch {
+      console.warn("Optional native render isolation could not produce evidence.");
     }
   }
   const {captureOrdinaryVisuals}=await import("./native-visual-witness.mjs");

@@ -8,7 +8,7 @@ use tokio::sync::OnceCell;
 pub(crate) struct Models(OnceCell<store::ModelStore>);
 type Result<T> = std::result::Result<T, store::ModelError>;
 impl Models {
-    async fn store(&self, app: &AppHandle) -> Result<&store::ModelStore> {
+    pub(crate) async fn store(&self, app: &AppHandle) -> Result<&store::ModelStore> {
         self.0
             .get_or_try_init(|| async {
                 let directory = app

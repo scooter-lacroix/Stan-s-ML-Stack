@@ -272,3 +272,7 @@ dialog h2{font-size:1.55rem;line-height:1.13;letter-spacing:-.04em}
 @media(max-width:790px){.chrome{position:relative;z-index:2}.navigation{position:static;justify-content:flex-start}.inference-nav-panel{inset:100% .65rem auto auto;inline-size:min(21rem,calc(100% - 1.3rem))}}
 @media(max-width:390px){.inference-nav>summary{font-size:.79rem}}
 @media(forced-colors:active){.inference-nav-panel{color:CanvasText;background:Canvas;border:1px solid CanvasText;box-shadow:none}.inference-nav>summary{color:LinkText}.inference-nav[data-current]>summary::after{background:Highlight}}
+
+@media (max-width:390px) and (max-height:390px){
+  .inference-nav-panel{max-block-size:clamp(4rem,calc(100dvh - 9.25rem),22rem)}
+}

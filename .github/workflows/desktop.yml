@@ -101,8 +101,12 @@ jobs:
           node desktop/tests/ui/advanced-install-smoke.mjs
           node desktop/tests/ui/windows-guide-layout.mjs
           python3 -B desktop/packaging/qa/models_installed.test.py
+          python3 -B desktop/packaging/qa/inference_installed.test.py
           node desktop/tests/ui/model-catalog.mjs
           EXPECT_PAGING=1 node desktop/tests/ui/models-entrypoint.mjs "$GITHUB_WORKSPACE" "$RUNNER_TEMP/models-entrypoint"
+          QA_OUTPUT="$RUNNER_TEMP/inference-entrypoint" node desktop/tests/ui/inference-entrypoint.mjs
+          node desktop/tests/ui/inference-routes-smoke.mjs
+          node desktop/tests/ui/inference-tuning.mjs
 
   appimage:
     name: Linux x86_64 Debian security AppImage candidate
@@ -148,6 +152,9 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm exec --offline -- tauri build --ci --bundles appimage --config packaging/appimage-debian.conf.json -- --locked
+      - name: Verify the actual Linux desktop command and lifecycle boundary
+        working-directory: desktop
+        run: cargo test --release --locked -p rusty-stack-desktop --bin rusty-stack-desktop
       - name: Extract and audit all ELF objects and Debian engine copies without executing the desktop
         run: |
           shopt -s nullglob
@@ -253,6 +260,12 @@ jobs:
             (github.event_name == 'pull_request' && github.run_attempt == '1' &&
             github.event.pull_request.head.repo.full_name == github.repository &&
             contains(github.event.pull_request.body, format('Measure synchronous DOM work at {0}.', github.event.pull_request.head.sha))))
+            && '1' || '0' }}
+          # Diagnostic-only after product/control and standard DOM captures.
+          RUSTY_QA_RENDER_ISOLATION: >-
+            ${{ github.event_name == 'pull_request' && github.run_attempt == '1' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            contains(github.event.pull_request.body, format('Isolate installed rendering at {0}.', github.event.pull_request.head.sha))
             && '1' || '0' }}
           RUSTY_QA_CSS_ABLATIONS: ${{ inputs.profile_paint && '1' || '0' }}
         run: |
@@ -503,6 +516,7 @@ jobs:
           esac
           source="$(git rev-parse HEAD)"
           test "$source" = "$GITHUB_SHA"
+          native_args+=(--qualify-inference-at "$source")
           cli=rusty-stack/target/debug/rusty-stack
           digest="$(sha256sum "$cli" | cut -d ' ' -f 1)"
           /usr/bin/python3 -B desktop/packaging/qa/host-installed-operations.py "$QA_PACKAGE" \

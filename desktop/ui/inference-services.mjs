@@ -1,0 +1,862 @@
+import {chapter} from "./workbench.mjs";
+import {esc} from "./text.mjs";
+import {promptFormatFields,requestedPromptFormat,reviewPromptFormat,confirmedPromptFormat,
+  decodePromptFormat,promptFormatLabel} from "./inference-prompt-format.mjs";
+
+const backendLabels=Object.freeze({rustyLlama:"Rusty llama.cpp",vllm:"vLLM"});
+const backendStates=Object.freeze({available:"Verified on this target",missing:"Not found",unverified:"Not verified",unsupported:"Unavailable on this target"});
+const phaseLabels=Object.freeze({starting:"Starting",ready:"Ready for requests",stopping:"Stopping",stopped:"Stopped",failed:"Service failed"});
+const phaseCopy=Object.freeze({
+  starting:"A process has started. Wait for its local health check before sending a prompt.",
+  ready:"The managed local server passed its readiness check.",
+  stopping:"A stop was requested; wait for the process to exit.",
+  stopped:"The managed process has stopped. You can review and start it again.",
+  failed:"The service is not available. Check the details and logs before trying again."
+});
+const phaseTransitions=Object.freeze({
+  starting:["starting","ready","stopping","stopped","failed"],ready:["ready","stopping","stopped","failed"],
+  stopping:["stopping","stopped","failed"],stopped:["stopped"],failed:["failed"]
+});
+const settingsHelp=Object.freeze({
+  contextSize:"Total tokens the runtime reserves for prompts and replies. Larger values can use more memory.",
+  gpuLayers:"Layers to put on the GPU. Use 0 to keep layers on the CPU.",
+  cpuThreads:"CPU threads used to evaluate requests."
+});
+const has=(object,key)=>typeof key==="string"&&Object.hasOwn(object,key);
+const text=(value,max)=>typeof value==="string"&&value.length<=max&&!value.includes("\0");
+const modelKey=value=>typeof value==="string"&&/^gguf-[a-f0-9]{64}$/.test(value);
+const serviceKey=value=>typeof value==="string"&&/^[a-f0-9]{32}$/.test(value);
+const scopes=["linux","flatpak","wsl2","windows-native"];
+const EMPTY_MODELS=Object.freeze([]);
+const activeSnapshot=snapshot=>snapshot!==null&&["starting","ready","stopping"].includes(snapshot.phase);
+const modelLabel=(id,models)=>{
+  const model=models.find(item=>item.id===id);
+  return model?model.label+" · "+model.variant:"Owned model "+id.slice(-12);
+};
+const modelUI=model=>model.label+" · "+model.variant+" · "+model.revision.slice(0,12)+" · "+model.id.slice(-8);
+const setText=(node,value)=>{if (node.textContent!==value) node.textContent=value;};
+const displayError=(value,fallback)=>typeof value==="string"&&value.trim()?value.slice(0,600):
+  typeof value?.message==="string"&&value.message.trim()?value.message.slice(0,600):fallback;
+
+export function decodeLaunchReview(value, options) {
+  if (!serviceKey(value?.reviewId)||!value?.effectiveSettings||typeof value.effectiveSettings!=="object"||
+      Array.isArray(value.effectiveSettings)||!value.memory) return null;
+  const allowed=new Map(options.map(option=>[option.key,option]));
+  const settings=value.effectiveSettings;
+  for (const [key,number] of Object.entries(settings)) {
+    const option=allowed.get(key);
+    if(!option||!Number.isSafeInteger(number)||number<option.min||number>option.max) return null;
+  }
+  const {modelFileBytes,hostAvailableBytes,cgroupHeadroomBytes,cgroupState,requiresAcknowledgement}=value.memory;
+  const byteCount=n=>Number.isSafeInteger(n)&&n>=0;
+  if (!byteCount(modelFileBytes)||modelFileBytes===0||
+      (hostAvailableBytes!==null&&!byteCount(hostAvailableBytes))||
+      !["limited","noVisibleLimit","unavailable"].includes(cgroupState)||
+      (cgroupState==="limited"?!byteCount(cgroupHeadroomBytes):cgroupHeadroomBytes!==null)) return null;
+  const knownPressure=(hostAvailableBytes!==null&&modelFileBytes>hostAvailableBytes)||
+    (cgroupState==="limited"&&modelFileBytes>cgroupHeadroomBytes);
+  const unknown=hostAvailableBytes===null||cgroupState==="unavailable";
+  if(requiresAcknowledgement!==(knownPressure||unknown))return null;
+  return {reviewId:value.reviewId,settings,modelFileBytes,hostAvailableBytes,cgroupHeadroomBytes,cgroupState,
+    requiresAcknowledgement,knownPressure,unknown};
+}
+
+function capacityText(bytes) {
+  if (bytes===null) return "Not available";
+  if (bytes>=1024**3) return (bytes/1024**3).toFixed(2)+" GiB";
+  if (bytes>=1024**2) return (bytes/1024**2).toFixed(2)+" MiB";
+  if (bytes>=1024) return (bytes/1024).toFixed(2)+" KiB";
+  return String(bytes)+" bytes";
+}
+
+export function decodeServiceInventory(payload) {
+  if (!Array.isArray(payload?.backends)||payload.backends.length>Object.keys(backendLabels).length) return null;
+  const known=new Set();
+  const backends=[];
+  for (const value of payload.backends) {
+    if (!value||!has(backendLabels,value.backend)||known.has(value.backend)||!has(backendStates,value.state)||
+      !text(value.detail,1000)||!Array.isArray(value.options)||value.options.length>Object.keys(settingsHelp).length) return null;
+    const provenance=value.provenance;
+    if (provenance!==null&&(!text(provenance?.version,120)||!provenance.version.trim()||
+      !text(provenance?.revision,120)||!["pinnedArtifact","managedEnvironment"].includes(provenance?.verification))) return null;
+    if (value.state==="available"&&provenance===null) return null;
+    const keys=new Set(), options=[];
+    for (const entry of value.options) {
+      if (!entry||!has(settingsHelp,entry.key)||keys.has(entry.key)||!text(entry.label,80)||!entry.label.trim()||
+        ![entry.min,entry.max].every(Number.isSafeInteger)||entry.min<0||entry.max<entry.min||
+        (entry.defaultValue!==null&&(!Number.isSafeInteger(entry.defaultValue)||
+          entry.defaultValue<entry.min||entry.defaultValue>entry.max))) return null;
+      keys.add(entry.key);
+      options.push({key:entry.key,label:entry.label,min:entry.min,max:entry.max,defaultValue:entry.defaultValue});
+    }
+    known.add(value.backend);
+    backends.push({backend:value.backend,state:value.state,detail:value.detail,provenance,options});
+  }
+  return backends;
+}
+
+// Renderer code never uses a native endpoint to make a request or construct a URL.
+// Only typed service IDs cross this boundary. Logs are plain text, not HTML.
+export function decodeServiceSnapshot(value) {
+  if (!value||!serviceKey(value.id)||!Number.isSafeInteger(value.revision)||value.revision<0||
+    !has(backendLabels,value.backend)||!modelKey(value.modelId)||!has(phaseLabels,value.phase)||
+    !["interactive","tuning"].includes(value.purpose)||!text(value.detail,1600)||
+    !Array.isArray(value.logs)||value.logs.length>128||typeof value.logsTruncated!=="boolean") return null;
+  let length=0;
+  const logs=[];
+  for (const log of value.logs) {
+    if (!log||!["stdout","stderr"].includes(log.stream)||!text(log.text,16384)) return null;
+    length+=log.text.length;
+    if (length>65536) return null;
+    logs.push({stream:log.stream,text:log.text});
+  }
+  const promptFormat=decodePromptFormat(value.promptFormat);
+  if (value.promptFormat!=null&&!promptFormat || value.phase==="ready"&&!promptFormat) return null;
+  return {promptFormat,id:value.id,revision:value.revision,backend:value.backend,modelId:value.modelId,phase:value.phase,
+    purpose:value.purpose,detail:value.detail,logs,logsTruncated:value.logsTruncated};
+}
+
+function compatibleModels(models,backend) {
+  // The current vLLM integration has not verified a local tokenizer/config
+  // alongside its GGUF support; file format alone is not a launch contract.
+  return backend?.backend==="rustyLlama"?models:EMPTY_MODELS;
+}
+function selectOptions(control,items,keyOf,labelOf,emptyText,intent,autoSelect=true) {
+  const fragment=document.createDocumentFragment();
+  const placeholder=document.createElement("option");
+  placeholder.value="";
+  placeholder.textContent=emptyText;
+  fragment.append(placeholder);
+  for (const item of items) {
+    const option=document.createElement("option");
+    option.value=keyOf(item);
+    option.textContent=labelOf(item);
+    fragment.append(option);
+  }
+  control.replaceChildren(fragment);
+  control.value=items.some(item=>keyOf(item)===intent)?intent:autoSelect&&!intent&&items.length===1?keyOf(items[0]):"";
+}
+function decodeModels(candidate) {
+  if (!Array.isArray(candidate)||candidate.length>512) return null;
+  const models=[],known=new Set();
+  for (const model of candidate) {
+    if (!model||!modelKey(model.handle)||known.has(model.handle)||!text(model.repo,200)||!model.repo.trim()||
+      !text(model.revision,40)||!/^[a-f0-9]{40}$/.test(model.revision)||model.variant?.format!=="gguf"||
+      !["notChecked","verified"].includes(model.integrity)) return null;
+    known.add(model.handle);
+    const quantization=text(model.variant.quantization,70)?model.variant.quantization:"";
+    const format=quantization?"GGUF "+quantization:"GGUF";
+    const variant=text(model.variant.label,180)&&model.variant.label.trim()?model.variant.label:format;
+    models.push({id:model.handle,label:model.repo,revision:model.revision,format,variant,verified:model.integrity==="verified"});
+  }
+  return models;
+}
+
+function sameModels(before,after) {
+  return before===after||before.length===after.length&&before.every((item,index)=>{
+    const next=after[index];
+    return item.id===next.id&&item.label===next.label&&item.revision===next.revision&&item.format===next.format&&
+      item.variant===next.variant&&item.verified===next.verified;
+  });
+}
+
+const base=()=>chapter("06","Local inference","Inference services",
+  "Choose a model you already have, start its local runtime, and check that it is ready before sending prompts.")+
+  `<div class="inference-services">
+  <section class="inference-service-target" aria-labelledby="inference-service-target-title">
+    <div><p class="eyebrow">Execution target</p><h2 id="inference-service-target-title"></h2></div>
+    <p id="inference-service-target-state"></p>
+  </section>
+  <div class="inference-services-grid">
+    <section class="inference-service-launch" aria-labelledby="inference-launch-title">
+      <h2 id="inference-launch-title">Start a local service</h2>
+      <p class="quiet" id="inference-launch-intro">A service loads a model into memory so this desktop can send it requests. Nothing starts until you review and confirm.</p>
+      <p class="inference-service-message" role="status" id="inference-inventory-status"></p>
+      <p class="inference-service-message" role="status" id="inference-model-handoff"></p>
+      <form id="inference-launch-form">
+        <div class="inference-service-field"><label for="inference-backend">1. Runtime</label>
+          <select id="inference-backend" aria-describedby="inference-backend-help"></select>
+          <p class="quiet" id="inference-backend-help">Choose a verified runtime on the selected target.</p>
+        </div>
+        <div class="inference-service-field"><label for="inference-launch-model">2. Model on this target</label>
+          <select id="inference-launch-model" aria-describedby="inference-model-help"></select>
+          <p class="quiet" id="inference-model-help"></p>
+          <div id="inference-model-pages" class="actions" hidden>
+            <button type="button" id="inference-prev-models" class="button ghost">Previous model page</button>
+            <button type="button" id="inference-next-models" class="button ghost">Next model page</button>
+            <span id="inference-model-page-summary" class="quiet" role="status"></span>
+          </div>
+        ${promptFormatFields()}
+        </div>
+        <details class="inference-service-settings" id="inference-service-settings" hidden>
+          <summary>Advanced service settings</summary>
+          <p class="quiet">Leave a field blank to use the verified runtime’s default. These settings apply only to this launch.</p>
+          <div class="inference-service-options" id="inference-service-options"></div>
+        </details>
+        <p role="alert" id="inference-launch-error"></p>
+        <div class="actions"><button type="submit" class="button primary" id="inference-launch-review">Review service launch</button></div>
+      </form>
+      <nav class="inference-service-help" aria-label="Prepare local inference">
+        <a href="#models">Open model library</a><a href="#components" id="inference-runtime-components">Find runtime components</a>
+      </nav>
+    </section>
+    <div class="inference-service-side">
+    <section class="inference-service-live" aria-labelledby="inference-service-state-title">
+      <p class="eyebrow">Service console</p><h2 id="inference-service-state-title" tabindex="-1">No service running</h2>
+      <p class="quiet" id="inference-service-status"></p>
+      <dl id="inference-service-identity" class="inference-service-receipt" hidden>
+        <div><dt>Runtime</dt><dd id="inference-service-runtime"></dd></div>
+        <div><dt>Prompt format</dt><dd id="inference-service-format"></dd></div>
+        <div><dt>Model</dt><dd id="inference-service-model"></dd></div>
+      </dl>
+      <p role="alert" id="inference-service-error"></p>
+      <div class="actions">
+        <button type="button" class="button ghost" id="inference-service-stop" hidden>Stop service</button>
+        <button type="button" class="button ghost" id="inference-status-refresh" hidden>Refresh service status</button>
+        <a class="button primary" href="#playground" id="inference-service-play" hidden>Open Playground</a>
+      </div>
+      <details id="inference-service-logs" hidden>
+        <summary>Recent process logs</summary>
+        <p class="quiet" id="inference-service-log-note"></p>
+        <pre tabindex="0" aria-label="Recent process log tail" id="inference-service-log-tail"></pre>
+      </details>
+    </section>
+    <section class="inference-backend-panel" aria-labelledby="inference-backends-title">
+      <header><div><p class="eyebrow">Read-only discovery</p><h2 id="inference-backends-title">Runtime inventory</h2></div>
+      <button class="button ghost" type="button" id="inference-inventory-refresh">Refresh inventory</button></header>
+      <ul id="inference-backend-list" aria-label="Runtime discovery results"></ul>
+    </section>
+    </div>
+  </div>
+  <dialog id="inference-launch-dialog" aria-labelledby="inference-review-title" aria-describedby="inference-review-copy">
+    <h2 id="inference-review-title" tabindex="-1" autofocus>Review service launch</h2>
+    <p id="inference-review-copy">This starts a local process on the shown target. Loading a model can reserve RAM or GPU memory until you stop the service.</p>
+    <p class="quiet">Finish any install or update you already opened in a terminal before starting. Desktop cannot see when an external terminal finishes.</p>
+    <dl class="inference-service-receipt" id="inference-review-facts"></dl>
+    <details class="inference-launch-provenance" id="inference-launch-provenance">
+      <summary>File identity and verification</summary>
+      <dl class="inference-service-receipt" id="inference-review-provenance"></dl>
+    </details>
+    <label class="inference-format-acknowledgement" id="inference-format-acknowledgement" hidden>
+      <input id="inference-format-ack" type="checkbox">
+      I checked the publisher’s documented format for this model and choose this built-in.
+    </label>
+    <p class="quiet" id="inference-memory-advisory" aria-live="polite"></p>
+    <label class="inference-format-acknowledgement" id="inference-memory-acknowledgement" hidden>
+      <input id="inference-memory-ack" type="checkbox">
+      I understand this launch may run short of memory.
+    </label>
+    <div class="actions"><button type="button" class="button ghost" id="inference-review-cancel">Cancel</button>
+    <button type="button" class="button primary" id="inference-review-start">Start local service</button></div>
+  </dialog>
+  </div>`;
+
+// No request is issued by constructing the factory. One read on route entry,
+// plus user refreshes and backend channel events; no polling or URL fetch.
+export function createInferenceServices({invoke,announce=()=>{},createChannel,onBusyChange=()=>{}}) {
+  let context={scope:null,targetLabel:"",enabled:false,unavailableReason:"",models:EMPTY_MODELS,blocked:false};
+  let scopeVersion=0;
+  let root=null, nodes=null, listeners=null, inventory=null, inventoryPending=null, inventoryError="";
+  let modelsPending=null, modelsLoaded=false, modelsError="", suppliedModels;
+  let modelIntent=null, handoffNote="", requiresModelChoice=false,pin=null,lookupPending=null;
+  let page={cursor:null,next:null,history:[]},pickerCache=null,observedModel=null,modelReceiptId=null;
+  let nativeSupported=null,watchRegistered=false,watchPending=null;
+  const retired=new Set();
+  let statusRead=null, statusError="", statusKnown=false, snapshot=null, receiptChanges=0, stopping=false, launch=null;
+  let desiredBackend="",desiredModel="";
+  let review=null, selectionKey="", settingsKey="", rowsKey="", paintedModels=null, logReceipt=null;
+  const subscribers=new Set();
+  const safeDraft=new Map();
+  let promptModel="";
+  const notice=()=>{
+    const publicSnapshot=currentService();
+    for (const listener of subscribers) listener(publicSnapshot);
+  };
+  function selectedModels() {
+    if (!pin) return context.models;
+    if (pickerCache?.page===context.models&&pickerCache.pin===pin) return pickerCache.list;
+    const already=context.models.some(item=>item.id===pin.id);
+    const list=already?context.models.map(item=>item.id===pin.id?pin:item):[pin,...context.models];
+    pickerCache={page:context.models,pin,list};
+    return list;
+  }
+  function refreshModelReceipt(service) {
+    if (!context.lookupModel||observedModel?.id===service.modelId||modelReceiptId===service.modelId) return;
+    if (selectedModels().some(item=>item.id===service.modelId)) return;
+    const expectedScope=scopeVersion,id=service.modelId;
+    modelReceiptId=id;
+    void Promise.resolve().then(()=>context.lookupModel(id)).then(raw=>{
+      if (scopeVersion!==expectedScope||snapshot?.modelId!==id) return;
+      const [record]=decodeModels([raw])??[];
+      if (record?.id!==id) return;
+      observedModel=record;
+      paintStatus();notice();
+    },()=>{ /* Keep the typed model suffix if no exact metadata remains. */ });
+  }
+  function currentService() {
+    if (!context.enabled||snapshot?.purpose!=="interactive") return null;
+    const {id,revision,backend,modelId,phase,detail}=snapshot;
+    return {id,revision,backend,modelId,phase,detail,promptFormat:snapshot.promptFormat,scope:context.scope,usable:phase==="ready"&&!stopping&&!statusError,
+      modelLabel:modelLabel(modelId,observedModel?.id===modelId?[observedModel]:selectedModels()),backendLabel:backendLabels[backend]};
+  }
+  function blocksHostActions() {return launch?.pending===true||stopping||activeSnapshot(snapshot);}
+  function take(value,attempt=null) {
+    const next=decodeServiceSnapshot(value);
+    if (!next||retired.has(next.id)) return false;
+    if (attempt) {
+      if (attempt!==launch||next.purpose!=="interactive"||next.backend!==attempt.request.backend||next.modelId!==attempt.request.modelId||
+        (attempt.id&&attempt.id!==next.id)||attempt.previousId===next.id) return false;
+      attempt.id=next.id;
+    }
+    if (snapshot?.id===next.id) {
+      if (next.backend!==snapshot.backend||next.modelId!==snapshot.modelId||next.purpose!==snapshot.purpose||
+          next.promptFormat?.format!==snapshot.promptFormat?.format||
+          next.promptFormat?.provenance!==snapshot.promptFormat?.provenance) return false;
+      if (next.revision<=snapshot.revision) return true;
+      if (!phaseTransitions[snapshot.phase].includes(next.phase)) return false;
+    } else if (activeSnapshot(snapshot)) return false;
+    const prior=snapshot;
+    if (prior&&prior.id!==next.id) {
+      retired.add(prior.id);
+      if (retired.size>32) retired.delete(retired.values().next().value);
+      if (nodes?.logs.open) nodes.logs.open=false;
+      if(nodes)nodes.logTail.textContent="";
+      logReceipt=null;
+    }
+    snapshot=next;
+    ++receiptChanges;
+    if (activeSnapshot(next)!==activeSnapshot(prior)) {paintSelection();onBusyChange();}
+    const phaseChanged=next.id!==prior?.id||next.phase!==prior?.phase;
+    if(phaseChanged||next.detail!==prior?.detail)paintStatus();else logPaint();
+    if (phaseChanged) {
+      if(next.purpose==="interactive")refreshModelReceipt(next);
+      notice();
+      announce(phaseLabels[next.phase]+". "+phaseCopy[next.phase]);
+    }
+    return true;
+  }
+  function applyStatus(result,before) {
+    if (before!==receiptChanges&&result?.id!==snapshot?.id) return currentService();
+    if (result===null) {
+      if (before===receiptChanges&&!launch&&!stopping&&snapshot!==null) {
+        snapshot=null;++receiptChanges;onBusyChange();
+      }
+    } else if(!take(result)) {
+      statusError="The local runtime returned an unexpected service receipt.";
+      return null;
+    }
+    statusError="";statusKnown=true;
+    return currentService();
+  }
+  function ensureWatch() {
+    if (!context.enabled||nativeSupported===false) return Promise.resolve(null);
+    if(watchRegistered)return Promise.resolve(currentService());
+    if(watchPending)return watchPending;
+    const expectedScope=scopeVersion,before=receiptChanges;
+    const operation=Promise.resolve().then(()=>{
+      const events=createChannel();
+      events.onmessage=value=>{
+        if(expectedScope!==scopeVersion||!context.enabled||retired.has(value?.id))return;
+        if(launch?.pending&&value?.id!==snapshot?.id) {
+          if(value?.id===launch.previousId)return;
+          if(!take(value,launch)) {statusError="An unexpected local service update was ignored.";paint();}
+        } else if(!take(value)) {
+          statusError="An unexpected local service update was ignored.";paint();
+        }
+      };
+      return invoke("inference_service_watch",{events});
+    }).then(result=>{
+      if(expectedScope!==scopeVersion)return null;
+      watchRegistered=true;
+      return applyStatus(result,before);
+    },error=>{
+      if(expectedScope===scopeVersion)statusError=displayError(error,"Could not observe the owned service. Try refreshing.");
+      return null;
+    }).finally(()=>{
+      if(watchPending===operation){watchPending=null;paint();notice();}
+    });
+    watchPending=operation;paint();
+    return operation;
+  }
+  function refreshStatus() {
+    if (!context.enabled) return Promise.resolve(null);
+    if(!watchRegistered)return ensureWatch();
+    if (statusRead) return statusRead;
+    const expectedScope=scopeVersion,before=receiptChanges;
+    const operation=Promise.resolve().then(()=>invoke("inference_service_status")).then(result=>{
+      return expectedScope===scopeVersion?applyStatus(result,before):null;
+    },error=>{
+      if (expectedScope===scopeVersion) statusError=displayError(error,"The current service state could not be read.");
+      return null;
+    }).finally(()=>{
+      if (statusRead===operation) {statusRead=null;paint();notice();}
+    });
+    statusRead=operation;paint();
+    return operation;
+  }
+  async function refreshInventory() {
+    if (!context.enabled||inventoryPending) return;
+    const expectedScope=scopeVersion;
+    inventoryError="";
+    const operation=Promise.resolve().then(()=>invoke("inference_service_inventory")).then(payload=>{
+      if (expectedScope!==scopeVersion) return;
+      const next=decodeServiceInventory(payload);
+      if (!next) {inventory=null;inventoryError="The local runtime returned an unexpected inventory.";return;}
+      inventory=next;
+      if(typeof payload.nativeLocalSupported==="boolean") nativeSupported=payload.nativeLocalSupported;
+    },error=>{
+      if (expectedScope===scopeVersion) {inventory=null;inventoryError=displayError(error,"Runtime discovery could not finish.");}
+    }).finally(()=>{
+      if (inventoryPending===operation) {inventoryPending=null;paint();}
+    });
+    inventoryPending=operation;
+    paint();
+    await operation;
+  }
+  function readPage(result,cursor) {
+    const models=decodeModels(result?.items);
+    if(!models||models.length>24||!models.every((item,index)=>item.id>(index===0?(cursor??""):models[index-1].id)))return null;
+    const next=result.nextCursor;
+    if(next!==null&&(!modelKey(next)||next!==models.at(-1)?.id||models.length!==24))return null;
+    return {models,next};
+  }
+  function refreshModels(cursor=page.cursor,history=page.history,move=false) {
+    if (!context.enabled||nativeSupported===false||(!context.listModels&&!context.refreshModels)||modelsPending) return;
+    const expectedScope=scopeVersion;
+    const pageLoader=context.listModels, arrayLoader=context.refreshModels;
+    modelsError="";
+    const operation=Promise.resolve().then(()=>pageLoader?pageLoader(cursor):arrayLoader()).then(result=>{
+      if(scopeVersion!==expectedScope||result===undefined)return;
+      const resultPage=pageLoader?readPage(result,cursor):{models:decodeModels(result),next:null};
+      if(!resultPage?.models){modelsError="The local runtime returned an unexpected model inventory.";return;}
+      if(!sameModels(context.models,resultPage.models))context.models=resultPage.models;
+      page={cursor,next:resultPage.next,history};
+      if(modelIntent&&!context.lookupModel)modelIntent.needsRefresh=false;
+      modelsLoaded=true;
+      notice();
+    },error=>{
+      if(scopeVersion===expectedScope)modelsError=displayError(error,"Model inventory could not be read.");
+    }).finally(()=>{
+      if(modelsPending!==operation)return;
+      modelsPending=null;paintSelection();
+      if(move&&(document.activeElement===document.body||nodes?.pages.contains(document.activeElement))) nodes?.model.focus();
+    });
+    modelsPending=operation;paintSelection();
+    return operation;
+  }
+  function lookupSelection() {
+    const intent=modelIntent, lookup=context.lookupModel;
+    if(!intent||!lookup||!context.enabled||nativeSupported===false||intent.lookupStarted)return;
+    intent.lookupStarted=true;
+    const expectedScope=scopeVersion;
+    const operation=Promise.resolve().then(()=>lookup(intent.handle)).then(value=>{
+      if(scopeVersion!==expectedScope||modelIntent!==intent)return;
+      const [record]=decodeModels([value])??[];
+      if(record?.id===intent.handle)pin=record;
+      else intent.unavailable=true;
+    },()=>{
+      if(scopeVersion===expectedScope&&modelIntent===intent)intent.unavailable=true;
+    }).finally(()=>{
+      if(lookupPending===operation)lookupPending=null;
+      if(modelIntent===intent){intent.needsRefresh=false;paintSelection();}
+    });
+    lookupPending=operation;
+  }
+  // Hint only: no service process starts from a model library selection.
+  function selectModel(handle) {
+    if(!modelKey(handle))return false;
+    closeReview(false);
+    pin=null;
+    modelIntent={handle,scope:context.scope,targetLabel:context.targetLabel,
+      needsRefresh:!!(context.lookupModel||context.refreshModels)};
+    handoffNote="Checking the Model library selection…";
+    if(root&&context.enabled){
+      if(context.lookupModel)lookupSelection();
+      else if(modelIntent.needsRefresh)void refreshModels();
+    }
+    paintSelection();
+    return true;
+  }
+  function applyModelIntent(chosen,compatible) {
+    if(!modelIntent||inventoryPending||modelsPending)return;
+    if(!context.enabled||nativeSupported===false) {
+      if(!context.scope)return;
+      modelIntent=null;
+      handoffNote="Local service control is unavailable for this Model library selection on the current target.";
+      return;
+    }
+    if(!modelsLoaded||modelsError||modelIntent.needsRefresh||inventory===null)return;
+    if(inventory.some(item=>item.state==="available")&&!chosen){
+      handoffNote="Choose a verified runtime to use the Model library selection.";
+      return;
+    }
+    const selected=modelIntent.unavailable?null:compatible.find(item=>item.id===modelIntent.handle);
+    modelIntent=null;
+    desiredModel=selected?.id??"";
+    requiresModelChoice=!selected;
+    nodes.model.value=desiredModel;
+    handoffNote=selected?"Selected from Model library: "+selected.label+" · "+selected.variant+".":
+      "That Model library selection is not available for the current runtime or target. Choose another model to continue.";
+  }
+  function subscribeService(listener) {
+    subscribers.add(listener);
+    return ()=>subscribers.delete(listener);
+  }
+  function backend() {return inventory?.find(item=>item.backend===nodes?.backend.value&&item.state==="available")??null;}
+  function model(chosen) {
+    return compatibleModels(selectedModels(),chosen).find(item=>item.id===nodes?.model.value)??null;
+  }
+  function logPaint() {
+    if (!nodes?.logs.open||snapshot?.purpose!=="interactive"||logReceipt===snapshot) return;
+    logReceipt=snapshot;
+    nodes.logTail.textContent=snapshot?.logs.map(log=>"["+log.stream+"] "+log.text).join("\n")||"No output has been reported.";
+    nodes.logNote.textContent=snapshot?.logsTruncated?"Earlier output or long lines were omitted from this bounded tail.":"Recent process output only.";
+  }
+  function optionsPaint(chosen) {
+    const nextKey=JSON.stringify([chosen?.backend,chosen?.options]);
+    if (nextKey===settingsKey) return;
+    settingsKey=nextKey;
+    nodes.settings.hidden=!chosen?.options.length;
+    if (nodes.settings.hidden) nodes.settings.open=false;
+    nodes.options.innerHTML=(chosen?.options??[]).map(option=>{
+      const id="inference-tune-"+option.key;
+      const placeholder=option.defaultValue===null?"":' placeholder="'+option.defaultValue+'"';
+      return '<div class="inference-service-field"><label for="'+id+'">'+esc(option.label)+'</label>'+
+        '<input id="'+id+'" type="number" step="1" min="'+option.min+'" max="'+option.max+'"'+placeholder+' data-inference-option="'+option.key+'" aria-describedby="'+id+'-help">'+
+        '<p class="quiet" id="'+id+'-help">'+esc(settingsHelp[option.key])+' Range '+option.min+'–'+option.max+
+        (option.defaultValue===null?".":"; default "+option.defaultValue+".")+'</p></div>';
+    }).join("");
+    for (const control of nodes.options.querySelectorAll("[data-inference-option]")) {
+      control.value=safeDraft.get(chosen.backend+":"+control.dataset.inferenceOption)??"";
+    }
+  }
+  function paintSelection() {
+    if (!nodes) return;
+    const enabled=context.enabled&&nativeSupported!==false, locked=blocksHostActions()||!enabled||context.blocked;
+    nodes.target.textContent=context.targetLabel||"No execution target selected";
+    nodes.targetState.textContent=enabled?"Services use only this selected target.":
+      context.unavailableReason||(nativeSupported===false?"This native package does not have a qualified managed inference runner.":"Local service control is not available on this target.");
+    nodes.targetState.dataset.available=String(enabled);
+    setText(nodes.launchTitle,enabled?"Start a local service":"Your model library");
+    nodes.launchIntro.hidden=!enabled;
+    nodes.runtimeComponents.hidden=!enabled;
+    nodes.inventoryStatus.textContent=!enabled?"":
+      context.blocked?"Finish the active managed workstation operation before starting a service.":
+      inventoryError|| (inventoryPending?"Looking for verified runtimes…":inventory===null?"Runtime inventory is not loaded.":
+        inventory.some(item=>item.state==="available")?"Choose a runtime to see approved compatible models.":"No verified runtimes were found on this target.");
+    nodes.form.hidden=!enabled;
+    nodes.backendPanel.hidden=!context.enabled;
+    nodes.refresh.disabled=!enabled||!!inventoryPending||!!modelsPending;
+    const backends=inventory?.filter(item=>item.state==="available")??[];
+    const nextSelection=JSON.stringify(backends.map(item=>item.backend));
+    if (nextSelection!==selectionKey) {
+      selectionKey=nextSelection;
+      selectOptions(nodes.backend,backends,item=>item.backend,item=>backendLabels[item.backend],"Choose a runtime",desiredBackend);
+    }
+    desiredBackend=nodes.backend.value;
+    const chosen=backend(), compatible=compatibleModels(selectedModels(),chosen);
+    if (compatible!==paintedModels) {
+      paintedModels=compatible;
+      selectOptions(nodes.model,compatible,item=>item.id,modelUI,"Choose a model",desiredModel,!modelIntent&&!requiresModelChoice);
+    }
+    if (nodes.model.value) desiredModel=nodes.model.value;
+    applyModelIntent(chosen,compatible);
+    if(promptModel!==nodes.model.value){promptModel=nodes.model.value;nodes.promptFormat.value="";}
+    nodes.promptFormat.disabled=locked||!nodes.model.value;
+    setText(nodes.handoffNote,handoffNote);
+    nodes.backend.disabled=locked||!backends.length;
+    nodes.model.disabled=locked||!!modelsPending||!!lookupPending||!compatible.length;
+    nodes.pages.hidden=!context.listModels||(!page.history.length&&!page.next);
+    nodes.prevPage.disabled=locked||!!modelsPending||!page.history.length;
+    nodes.nextPage.disabled=locked||!!modelsPending||!page.next;
+    if(!nodes.pages.hidden)setText(nodes.pageSummary,"Page "+(page.history.length+1)+" · "+context.models.length+" listed model receipts");
+    nodes.modelHelp.textContent=modelsPending||lookupPending?"Reading owned model metadata…":modelsError||(!chosen?"Select a verified runtime first.":
+      !modelsLoaded?"No owned model inventory has been read yet.":
+      context.models.length===0?"No owned local models are visible on this target. Use the model library before starting.":
+      compatible.length===0?"No approved local model matches this runtime. Check the model library for compatible formats.":
+      "Only owned local models approved for this runtime are listed.");
+    optionsPaint(chosen);
+    for (const control of nodes.options.querySelectorAll("[data-inference-option]")) control.disabled=locked;
+    nodes.review.disabled=locked||!watchRegistered||!statusKnown||!!statusError||!!modelsPending||!chosen||!nodes.model.value||!!modelsError||!!modelIntent;
+    if (inventory!==rowsKey) {
+      rowsKey=inventory;
+      nodes.backendList.innerHTML=(inventory??[]).map(row=>'<li><div><strong>'+esc(backendLabels[row.backend])+
+        '</strong><span class="inference-runtime-state" data-state="'+row.state+'">'+esc(backendStates[row.state])+'</span></div><p>'+
+        esc(row.detail)+'</p>'+(row.provenance?'<p class="quiet">Source: '+esc(row.provenance.verification==="pinnedArtifact"?
+          "verified release artifact":"verified managed environment")+' · '+esc(row.provenance.version)+
+          (row.provenance.revision?' · '+esc(row.provenance.revision):"")+'</p>':"")+'</li>').join("");
+    }
+  }
+  function paintStatus() {
+    if (!nodes) return;
+    const tuning=activeSnapshot(snapshot)&&snapshot.purpose==="tuning";
+    const interactive=snapshot?.purpose==="interactive"?snapshot:null;
+    setText(nodes.serviceTitle,tuning?"Benchmark worker active":interactive?phaseLabels[interactive.phase]:launch?.pending?"Launch requested":
+      statusRead||watchPending?"Checking service status…":statusError?"Service status unavailable":"No service running");
+    const phase=interactive?.phase??"";
+    if (nodes.serviceTitle.dataset.phase!==phase) nodes.serviceTitle.dataset.phase=phase;
+    setText(nodes.serviceStatus,tuning?"A separate tuning run owns this runtime. It does not accept Playground prompts.":
+      interactive?(interactive.detail||phaseCopy[phase]):launch?.pending?
+        "Waiting for the local runtime to confirm the process.":"Only a ready service can be used from the Playground.");
+    setText(nodes.serviceError,statusError);
+    nodes.identity.hidden=!interactive;
+    if (interactive) {
+      setText(nodes.serviceRuntime,backendLabels[interactive.backend]);
+      setText(nodes.serviceFormat,promptFormatLabel(interactive.promptFormat));
+      setText(nodes.serviceModel,currentService().modelLabel);
+    }
+    const hadStopFocus=document.activeElement===nodes.stop;
+    nodes.stop.hidden=!activeSnapshot(interactive);
+    nodes.stop.setAttribute("aria-disabled",String(stopping||phase==="stopping"));
+    setText(nodes.stop,stopping?"Stop requested…":"Stop service");
+    if (hadStopFocus&&nodes.stop.hidden) nodes.serviceTitle.focus();
+    nodes.statusRefresh.hidden=!context.enabled||(!snapshot&&!statusError);
+    nodes.statusRefresh.disabled=!!statusRead||!!watchPending;
+    nodes.play.hidden=phase!=="ready"||stopping||!!statusError;
+    nodes.logs.hidden=!interactive;
+    logPaint();
+  }
+  function paint() {paintSelection();paintStatus();}
+  async function reviewLaunch() {
+    if (!nodes||nodes.review.disabled||blocksHostActions()||review) return;
+    const chosen=backend(), selected=chosen&&model(chosen);
+    if (!selected) return;
+    const promptFormat=requestedPromptFormat(nodes.promptFormat.value);
+    if(!promptFormat)return;
+    const settings={}, facts=[
+      ["Execution target",context.targetLabel],["Runtime",backendLabels[chosen.backend]],["Model",selected.label],
+      ["Variant",selected.variant],["Prompt format",reviewPromptFormat(promptFormat)]
+    ];
+    const formOptions=nodes.options.querySelectorAll("[data-inference-option]");
+    for (const [index,option] of chosen.options.entries()) {
+      const input=formOptions[index];
+      if (!input||input.validity.badInput) return;
+      if (input.value==="") continue;
+      const value=Number(input.value);
+      if (!Number.isSafeInteger(value)||value<option.min||value>option.max) {
+        input.reportValidity();
+        return;
+      }
+      settings[option.key]=value;
+    }
+    nodes.provenance.open=false;
+    paintReviewFacts([["File format",selected.format],["Pinned revision",selected.revision],
+      ["Local receipt",selected.id],["Integrity","All local bytes are checked again before launch"]],nodes.reviewProvenance);
+    nodes.error.textContent="";
+    const pending={context:scopeVersion,inventory,request:{backend:chosen.backend,modelId:selected.id,settings,promptFormat},selected};
+    review=pending;
+    nodes.formatAck.checked=false;
+    nodes.formatAcknowledgement.hidden=promptFormat.kind!=="explicitBuiltIn";
+    nodes.memoryAck.checked=false;
+    nodes.memoryAcknowledgement.hidden=true;
+    reviewReadiness();
+    paintReviewFacts(facts);
+    nodes.memoryAdvisory.textContent="Reading local memory conditions…";
+    nodes.dialog.showModal();
+    nodes.dialog.scrollTop=0;
+    try {
+      const payload=await invoke("inference_service_review",{request:pending.request});
+      if(review!==pending||!nodes)return;
+      const evidence=decodeLaunchReview(payload,chosen.options);
+      if(!evidence)throw new Error("The runtime returned an unexpected launch review. Nothing was started.");
+      pending.evidence=evidence;
+      for(const option of chosen.options) {
+        const value=evidence.settings[option.key];
+        if(value===undefined)continue;
+        const applied=option.key==="cpuThreads"&&value!==settings[option.key];
+        facts.push([option.label+(applied?" (applied profile)":""),String(value)]);
+      }
+      if (!Object.keys(evidence.settings).length) facts.push(["Advanced settings","Verified runtime defaults"]);
+      facts.push(["Local model files",capacityText(evidence.modelFileBytes)],["Linux available RAM",capacityText(evidence.hostAvailableBytes)],
+        ["App group RAM to its current limit",evidence.cgroupState==="noVisibleLimit"?"No visible limit":capacityText(evidence.cgroupHeadroomBytes)]);
+      paintReviewFacts(facts);
+      const notice=evidence.knownPressure?
+        "The model files are larger than at least one of these readings. Consider a smaller model or context, or free up memory first.":
+        evidence.unknown?"Some host limits could not be read. Consider a smaller model or context if memory is tight.":"";
+      nodes.memoryAdvisory.textContent=[notice,"File size is not RAM usage. These readings can change. Peak use and GPU memory were not measured; context and offload affect memory usage."].filter(Boolean).join(" ");
+      nodes.memoryAcknowledgement.hidden=!evidence.requiresAcknowledgement;
+      reviewReadiness();
+    } catch(error) {
+      if(review!==pending||!nodes)return;
+      closeReview();
+      nodes.error.textContent=displayError(error,"Could not review this service launch. Nothing was started.");
+    }
+  }
+  function paintReviewFacts(facts,scope=nodes.reviewFacts) {
+    scope.innerHTML=facts.map(([name,value])=>'<div><dt>'+esc(name)+'</dt><dd>'+esc(value)+'</dd></div>').join("");
+  }
+  function reviewReadiness() {
+    nodes.reviewStart.disabled=!review?.evidence||
+      (!nodes.formatAcknowledgement.hidden&&!nodes.formatAck.checked)||
+      (review.evidence.requiresAcknowledgement&&!nodes.memoryAck.checked);
+  }
+  function closeReview(restore=true) {
+    if (!review) return;
+    review=null;
+    if (nodes?.dialog.open) nodes.dialog.close();
+    if (restore&&nodes) {
+      const target=[nodes.review,nodes.model,nodes.refresh].find(node=>!node.disabled&&!node.closest("[hidden]"));
+      (target??nodes.serviceTitle).focus();
+    }
+  }
+  async function start() {
+    const approved=review;
+    if (!approved||nodes?.reviewStart.disabled) return;
+    const promptFormat=confirmedPromptFormat(approved.request.promptFormat,nodes.formatAck.checked);
+    if (!promptFormat)return;
+    if (!context.enabled||context.blocked||!watchRegistered||!statusKnown||statusError||blocksHostActions()||
+      approved.context!==scopeVersion||approved.inventory!==inventory||modelsPending||modelsError||modelIntent||
+      nodes?.model.value!==approved.request.modelId||!compatibleModels(selectedModels(),backend()).some(item=>item.id===approved.selected.id)) {
+      closeReview();
+      if (nodes) nodes.error.textContent="The verified runtime or model changed. Review the new selection before starting.";
+      return;
+    }
+    closeReview(false);
+    const attempt={request:{...approved.request,promptFormat},id:null,previousId:snapshot?.id,pending:true};
+    const {reviewId}=approved.evidence;
+    const memoryAcknowledged=nodes.memoryAck.checked;
+    launch=attempt;
+    statusError="";
+    paint();
+    nodes?.serviceTitle.focus();
+    onBusyChange();
+    try {
+      const result=await invoke("inference_service_start",{request:attempt.request,consent:{confirmed:true,reviewId,memoryAcknowledged}});
+      if(launch===attempt&&!take(result,attempt))statusError="The local runtime returned an unexpected launch receipt.";
+    } catch(error) {
+      if(launch===attempt)statusError=displayError(error,"The local service could not be started.");
+    } finally {
+      if(launch===attempt){launch=null;paint();onBusyChange();}
+    }
+  }
+  async function stop() {
+    if (!context.enabled||!activeSnapshot(snapshot)||snapshot.purpose!=="interactive"||stopping||snapshot.phase==="stopping") return;
+    const id=snapshot.id, expectedScope=scopeVersion;
+    stopping=true;
+    statusError="";
+    paintStatus();notice();onBusyChange();
+    try {
+      const next=await invoke("inference_service_stop",{id});
+      if (scopeVersion===expectedScope&&(next?.id!==id||!take(next))) statusError="The local runtime returned an unexpected stop receipt.";
+    } catch (error) {
+      if (scopeVersion===expectedScope) statusError=displayError(error,"The local service could not be stopped.");
+    } finally {
+      if (scopeVersion===expectedScope) {stopping=false;paint();notice();onBusyChange();}
+    }
+  }
+  function update(next={}) {
+    const scope=scopes.includes(next.scope)?next.scope:null;
+    const enabled=scope!==null&&next.enabled===true;
+    const targetLabel=text(next.targetLabel,180)?next.targetLabel:"";
+    const unavailableReason=text(next.unavailableReason,500)?next.unavailableReason:"";
+    const changed=scope!==context.scope||enabled!==context.enabled||targetLabel!==context.targetLabel;
+    const blocked=next.blocked===true;
+    const reasonChanged=unavailableReason!==context.unavailableReason||blocked!==context.blocked;
+    const oldModels=context.models, oldError=modelsError, wasLoaded=modelsLoaded;
+    if (changed) {
+      ++scopeVersion;
+      closeReview(false);
+      inventory=null;inventoryPending=null;statusRead=null;snapshot=null;launch=null;stopping=false;
+      logReceipt=null;
+      pin=null;pickerCache=null;observedModel=null;modelReceiptId=null;lookupPending=null;retired.clear();
+      page={cursor:null,next:null,history:[]};
+      watchRegistered=false;watchPending=null;nativeSupported=null;
+      if (nodes) {
+        nodes.logTail.textContent="";
+        nodes.logNote.textContent="";
+        nodes.logs.open=false;
+      }
+      inventoryError="";statusError="";statusKnown=false;safeDraft.clear();
+      modelsPending=null;modelsError="";modelsLoaded=false;desiredBackend="";desiredModel="";suppliedModels=undefined;
+      requiresModelChoice=false;
+      if (modelIntent?.scope&&(modelIntent.scope!==scope||modelIntent.targetLabel!==targetLabel)) {
+        modelIntent=null;
+        handoffNote="The target changed before the selected model could be reviewed.";
+      } else if (modelIntent) {
+        modelIntent.scope=scope;
+        modelIntent.targetLabel=targetLabel;
+        modelIntent.needsRefresh=typeof next.lookupModel==="function"||typeof next.refreshModels==="function";
+        modelIntent.lookupStarted=false;
+      } else handoffNote="";
+    }
+    let models=changed?EMPTY_MODELS:oldModels;
+    if (Object.hasOwn(next,"models")&&(next.models!==suppliedModels||!modelsLoaded)) {
+      suppliedModels=next.models;
+      const decoded=decodeModels(next.models);
+      if (decoded&&!sameModels(models,decoded)) models=decoded;
+      modelsLoaded=true;
+      modelsError=decoded===null?"The local runtime returned an unexpected model inventory.":"";
+    }
+    const modelChange=models!==oldModels;
+    context={scope,enabled,targetLabel,models,unavailableReason,blocked,
+      listModels:typeof next.listModels==="function"?next.listModels:null,
+      lookupModel:typeof next.lookupModel==="function"?next.lookupModel:null,
+      refreshModels:typeof next.refreshModels==="function"?next.refreshModels:null};
+    if (changed||reasonChanged||modelChange||oldError!==modelsError||wasLoaded!==modelsLoaded) paint();
+    if (changed||modelChange) notice();
+    if (changed&&root&&enabled) {void ensureWatch();void refreshInventory();void refreshModels();lookupSelection();}
+  }
+  function mount(element,next) {
+    unmount();
+    root=element;
+    root.innerHTML=base();
+    const get=id=>root.querySelector("#inference-"+id);
+    nodes={
+      target:get("service-target-title"),targetState:get("service-target-state"),inventoryStatus:get("inventory-status"),
+      launchTitle:get("launch-title"),launchIntro:get("launch-intro"),runtimeComponents:get("runtime-components"),form:get("launch-form"),backend:get("backend"),model:get("launch-model"),modelHelp:get("model-help"),handoffNote:get("model-handoff"),pages:get("model-pages"),prevPage:get("prev-models"),
+      nextPage:get("next-models"),pageSummary:get("model-page-summary"),
+      settings:get("service-settings"),options:get("service-options"),error:get("launch-error"),review:get("launch-review"),
+      serviceTitle:get("service-state-title"),serviceStatus:get("service-status"),identity:get("service-identity"),
+      serviceRuntime:get("service-runtime"),serviceFormat:get("service-format"),serviceModel:get("service-model"),serviceError:get("service-error"),
+      stop:get("service-stop"),statusRefresh:get("status-refresh"),play:get("service-play"),logs:get("service-logs"),logNote:get("service-log-note"),
+      logTail:get("service-log-tail"),refresh:get("inventory-refresh"),backendList:get("backend-list"),
+      backendPanel:root.querySelector(".inference-backend-panel"),
+      dialog:get("launch-dialog"),reviewFacts:get("review-facts"),provenance:get("launch-provenance"),reviewProvenance:get("review-provenance"),reviewCancel:get("review-cancel"),reviewStart:get("review-start"),
+      promptFormat:get("prompt-format"),formatAck:get("format-ack"),formatAcknowledgement:get("format-acknowledgement"),
+      memoryAck:get("memory-ack"),memoryAcknowledgement:get("memory-acknowledgement"),memoryAdvisory:get("memory-advisory")
+    };
+    selectionKey="";settingsKey="";rowsKey="";paintedModels=null;logReceipt=null;
+    listeners=new AbortController();
+    const on=(element,event,handler)=>element.addEventListener(event,handler,{signal:listeners.signal});
+    on(nodes.form,"submit",event=>{event.preventDefault();if (event.isTrusted) void reviewLaunch();});
+    on(nodes.backend,"change",event=>{if (event.isTrusted) paint();});
+    on(nodes.model,"change",event=>{
+      if (!event.isTrusted) return;
+      desiredModel=nodes.model.value;modelIntent=null;handoffNote="";requiresModelChoice=false;paintSelection();
+    });
+    on(nodes.options,"input",event=>{
+      const chosen=backend(), option=event.target.dataset.inferenceOption;
+      if (event.isTrusted&&chosen?.options.some(entry=>entry.key===option)) safeDraft.set(chosen.backend+":"+option,event.target.value);
+    });
+    on(nodes.prevPage,"click",event=>{
+      if(event.isTrusted&&!nodes.prevPage.disabled)void refreshModels(page.history.at(-1),page.history.slice(0,-1),true);
+    });
+    on(nodes.nextPage,"click",event=>{
+      if(event.isTrusted&&!nodes.nextPage.disabled)void refreshModels(page.next,[...page.history,page.cursor],true);
+    });
+    on(nodes.refresh,"click",event=>{if (event.isTrusted) {void refreshInventory();void refreshModels();}});
+    on(nodes.statusRefresh,"click",event=>{if (event.isTrusted) void refreshStatus();});
+    on(nodes.stop,"click",event=>{if (event.isTrusted) void stop();});
+    on(nodes.logs,"toggle",logPaint);
+    on(nodes.formatAck,"change",event=>{if(event.isTrusted)reviewReadiness();});
+    on(nodes.memoryAck,"change",event=>{if(event.isTrusted)reviewReadiness();});
+    on(nodes.dialog,"cancel",event=>{event.preventDefault();closeReview();});
+    on(nodes.reviewCancel,"click",event=>{if (event.isTrusted) closeReview();});
+    on(nodes.reviewStart,"click",event=>{if (event.isTrusted) void start();});
+    if (next) update(next);
+    paint();
+    if (context.enabled) {
+      void ensureWatch();
+      if (inventory===null) void refreshInventory();
+      if (!modelsLoaded||(modelIntent?.needsRefresh&&!context.lookupModel)) void refreshModels();
+      lookupSelection();
+    }
+  }
+  function unmount() {
+    closeReview(false);
+    listeners?.abort();
+    listeners=null;
+    root=null;nodes=null;
+  }
+  return {mount,update,unmount,ensureWatch,refreshStatus,currentService,subscribeService,blocksHostActions,selectModel};
+}

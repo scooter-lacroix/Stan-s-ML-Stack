@@ -1,0 +1,468 @@
+import {chapter} from "./workbench.mjs";
+import {decodePromptFormat,promptFormatLabel} from "./inference-prompt-format.mjs";
+
+const INPUT_BUDGET=1024*1024;
+const RESPONSE_BUDGET=2*1024*1024;
+const TRANSCRIPT_BUDGET=6*1024*1024;
+const HISTORY_ITEMS=128;
+const CHUNKS_PER_SEGMENT=256;
+const DELIVERY_GRACE_MS=4000;
+const SERVICE_ID=/^[a-f0-9]{32}$/;
+const REQUEST_ID=/^chat-[a-f0-9]{32}$/;
+const EXAMPLE="Explain how the CPU and GPU share work during local language-model inference. Use one example.";
+const ELIGIBLE_PHASES=["starting","ready","stopping","stopped","failed"];
+
+export function utf8Length(value) {
+  let bytes=0;
+  for (let index=0;index<value.length;index++) {
+    const char=value.charCodeAt(index);
+    if (char<0x80) bytes++;
+    else if (char<0x800) bytes+=2;
+    else if (char>=0xd800&&char<=0xdbff&&index+1<value.length) {
+      const next=value.charCodeAt(index+1);
+      if (next>=0xdc00&&next<=0xdfff) {bytes+=4;index++;}
+      else bytes+=3;
+    } else bytes+=3;
+  }
+  return bytes;
+}
+const boundedString=(value,max)=>typeof value==="string"&&value.length<=max;
+const shortError=(error,fallback)=>typeof error==="string"&&error.trim()?error.slice(0,600):
+  typeof error?.message==="string"&&error.message.trim()?error.message.slice(0,600):fallback;
+
+function serviceIdentity(value) {
+  if (!value||typeof value.id!=="string"||!SERVICE_ID.test(value.id)||
+    typeof value.modelId!=="string"||!/^gguf-[a-f0-9]{64}$/.test(value.modelId)||
+    !ELIGIBLE_PHASES.includes(value.phase)||!boundedString(value.modelLabel,400)||!boundedString(value.backendLabel,80)) return null;
+  const format=decodePromptFormat(value.promptFormat);
+  return {id:value.id,modelId:value.modelId,modelLabel:value.modelLabel,backendLabel:value.backendLabel,
+    phase:value.phase,format,usable:value.phase==="ready"&&value.usable!==false&&format!==null};
+}
+
+const markup=()=>chapter("07","Local inference","Playground",
+  "Try prompts with the model served on this device. Launch and tune the runtime in Inference services.")+
+  `<div class="inference-playground">
+    <section class="inference-chat-target" aria-labelledby="inference-chat-service-title">
+      <div><p class="eyebrow">Execution target</p><h2 id="inference-chat-service-title"></h2>
+        <p id="inference-chat-route-status" class="quiet"></p>
+        <p id="inference-chat-template" class="quiet" hidden></p></div>
+      <a href="#services" class="button ghost" id="inference-chat-service-link">Open Inference services</a>
+    </section>
+    <section class="inference-chat-workspace" aria-labelledby="inference-chat-title">
+      <header><div><p class="eyebrow">This window only</p><h2 id="inference-chat-title">Local conversation</h2></div>
+        <button class="button ghost" type="button" id="inference-chat-clear">Clear conversation</button></header>
+      <p class="quiet">Prompts and replies are not saved by Desktop. A different service or model starts a new conversation.</p>
+      <p id="inference-chat-empty">No messages yet. Try a short question to check your local setup.</p>
+      <ol aria-label="Conversation messages" id="inference-chat-transcript" hidden></ol>
+      <p id="inference-chat-status" role="status"></p><p id="inference-chat-error" role="alert"></p>
+      <form id="inference-chat-form">
+        <label for="inference-chat-prompt">Prompt</label>
+        <textarea rows="3" id="inference-chat-prompt" maxlength="1048576" aria-describedby="inference-chat-prompt-help"></textarea>
+        <div class="actions"><button class="button primary" type="submit" id="inference-chat-send">Send prompt</button>
+          <button class="button ghost" type="button" id="inference-chat-cancel" hidden>Cancel response</button>
+          <button class="button ghost" type="button" id="inference-chat-example">Use example prompt</button></div>
+        <p class="quiet" id="inference-chat-prompt-help">Enter adds a new line. Choose Send prompt to run it locally.</p>
+        <details id="inference-chat-settings">
+          <summary>Response settings for this request</summary>
+          <div class="inference-chat-options">
+            <div><label for="inference-chat-max">Maximum response tokens</label>
+              <input id="inference-chat-max" type="number" min="1" max="32768" step="1" aria-describedby="inference-chat-max-help">
+              <p class="quiet" id="inference-chat-max-help">Tokens are pieces of text the model emits. Leave blank for the Desktop default of 512 tokens.</p></div>
+            <div><label for="inference-chat-temperature">Temperature</label>
+              <input id="inference-chat-temperature" type="number" min="0" max="2" step="any" aria-describedby="inference-chat-temperature-help">
+              <p class="quiet" id="inference-chat-temperature-help">0–2: lower is more predictable. Leave blank for the runtime default.</p></div>
+          </div>
+        </details>
+      </form>
+    </section>
+    <dialog id="inference-chat-clear-dialog" aria-labelledby="inference-chat-clear-title" aria-describedby="inference-chat-clear-text">
+      <h2 id="inference-chat-clear-title">Clear this conversation?</h2>
+      <p id="inference-chat-clear-text">This removes the messages and draft from this window. It does not stop the local service or remove any models.</p>
+      <div class="actions"><button class="button ghost" type="button" id="inference-chat-keep" autofocus>Keep conversation</button>
+        <button class="button primary" type="button" id="inference-chat-confirm-clear">Clear conversation</button></div>
+    </dialog>
+  </div>`;
+
+// The process, endpoint and request IDs belong to the native service. The
+// Playground never directly calls a network API or keeps a persistent log.
+export function createInferencePlayground({invoke,announce=()=>{},createChannel,currentService,subscribeService,refreshStatus}) {
+  let context={scope:null,targetLabel:"",enabled:false,unavailableReason:""};
+  let service=null, job=null, releasing=0, status="", error="", draft="", settings={max:"",temperature:""};
+  let transcript=[], history=[], historyBytes=0, transcriptBytes=0;
+  let root=null, nodes=null, events=null, paintTimer=0, disposeService=null;
+
+  function connected() {return context.enabled&&service?.usable===true;}
+  function transcriptFull() {
+    return transcript.length+2>HISTORY_ITEMS||transcriptBytes>TRANSCRIPT_BUDGET-RESPONSE_BUDGET;
+  }
+  function canSend() {
+    return connected()&&!job&&!releasing&&draft.length>0&&!transcriptFull();
+  }
+  function setText(node,value) {if (node.textContent!==value) node.textContent=value;}
+  function statePaint() {
+    if (!nodes) return;
+    const available=connected();
+    setText(nodes.target,context.targetLabel||"No execution target selected");
+    setText(nodes.routeStatus,!context.enabled?(context.unavailableReason||"The Playground is not available on this target."):
+      !service?"No managed local service is ready. Start one from Inference services.":
+      available?service.modelLabel+" · "+service.backendLabel+" · Ready for prompts":
+        service.phase==="starting"?"The managed runtime is starting. Wait for readiness before sending a prompt.":
+          "This local service cannot accept prompts. Check Inference services.");
+    nodes.template.hidden=!available||!service.format;
+    if (!nodes.template.hidden) setText(nodes.template,"Prompt format: "+promptFormatLabel(service.format)+".");
+    setText(nodes.status,!job&&releasing?"Waiting for the previous request to be released…":
+      !job&&transcriptFull()?"The conversation is full. Clear it to start another.":status);
+    setText(nodes.error,error);
+    const hadCancelFocus=document.activeElement===nodes.cancel;
+    nodes.cancel.hidden=!job;
+    nodes.cancel.setAttribute("aria-disabled",String(!!job?.cancelWanted));
+    setText(nodes.cancel,job?.cancelWanted?"Cancel requested…":"Cancel response");
+    if (hadCancelFocus&&nodes.cancel.hidden) (available?nodes.prompt:nodes.services).focus();
+    nodes.prompt.readOnly=!available;
+    setText(nodes.promptHelp,available?"Enter adds a new line. Choose Send prompt to run it locally.":
+      "Start a ready local service to send a prompt.");
+    nodes.max.disabled=!available;
+    nodes.temperature.disabled=!available;
+    nodes.send.setAttribute("aria-disabled",String(!canSend()));
+    nodes.example.disabled=!available||!!job||draft.length!==0;
+    nodes.clear.disabled=!!job||(!transcript.length&&!draft);
+    nodes.transcript.hidden=!transcript.length;
+    nodes.empty.hidden=!!transcript.length;
+  }
+  function showItem(record) {
+    const row=document.createElement("li");
+    row.className="inference-chat-message";
+    row.dataset.role=record.role;
+    const label=document.createElement("h3");
+    label.textContent=record.role==="user"?"You":"Assistant";
+    const body=document.createElement("p");
+    const output=document.createTextNode(record.content);
+    body.append(output);
+    const result=document.createElement("p");
+    result.className="inference-chat-message-note";
+    result.textContent=record.note;
+    row.append(label,body,result);
+    nodes.itemNodes.set(record,{output,result});
+    nodes.transcript.append(row);
+  }
+  function paintTranscript() {
+    if (!nodes) return;
+    nodes.itemNodes.clear();
+    nodes.transcript.replaceChildren();
+    for (const record of transcript) showItem(record);
+    if (job&&nodes.itemNodes.has(job.reply)) {
+      const output=nodes.itemNodes.get(job.reply).output;
+      if (job.segments.length||job.chunks.length) output.appendData([...job.segments,...job.chunks].join(""));
+      job.painted=job.chunks.length;
+    }
+    statePaint();
+  }
+  function flush() {
+    if (paintTimer) {cancelAnimationFrame(paintTimer);paintTimer=0;}
+    if (!nodes||!job||job.painted===job.chunks.length) return;
+    const out=nodes.itemNodes.get(job.reply)?.output;
+    if (!out) return;
+    const delta=job.chunks.slice(job.painted).join("");
+    out.appendData(delta);
+    job.painted=job.chunks.length;
+    if (job.painted>=CHUNKS_PER_SEGMENT) collapseChunks(job);
+  }
+  function collapseChunks(current) {
+    current.segments.push(current.chunks.join(""));
+    current.chunks=[];
+    current.painted=0;
+  }
+  function queuePaint(current) {
+    if (current.chunks.length>=CHUNKS_PER_SEGMENT) {
+      if (nodes) flush(); else collapseChunks(current);
+    } else if (nodes&&!paintTimer) paintTimer=requestAnimationFrame(flush);
+  }
+  async function cancelNative(requestId) {
+    const accepted=await invoke("inference_chat_cancel",{requestId});
+    if (accepted!==true) throw new Error("The local runtime did not confirm cancellation. The request may have already ended.");
+  }
+  function abandon() {
+    const old=job;
+    job=null;
+    if (!old) return;
+    old.abandoned=true;
+    clearTimeout(old.terminalTimer);
+    if (old.requestId&&!old.cancelSent) {
+      old.cancelSent=true;
+      ++releasing;
+      void cancelNative(old.requestId).catch(()=>{}).finally(()=>{
+        --releasing;
+        statePaint();
+      });
+    }
+  }
+  function clearMemory() {
+    if (paintTimer) {cancelAnimationFrame(paintTimer);paintTimer=0;}
+    transcript=[];history=[];historyBytes=0;transcriptBytes=0;draft="";settings={max:"",temperature:""};
+    status="";error="";
+    if (nodes) {
+      nodes.prompt.value="";nodes.max.value="";nodes.temperature.value="";
+      paintTranscript();
+    }
+  }
+  function observeService(value) {
+    const next=context.enabled&&value?.scope===context.scope?serviceIdentity(value):null;
+    if (next?.id!==service?.id||next?.modelId!==service?.modelId) {
+      abandon();
+      if (nodes?.dialog.open) nodes.dialog.close();
+      service=next;
+      clearMemory();
+      return;
+    }
+    service=next;
+    statePaint();
+  }
+  function end(current,kind,detail) {
+    if (job!==current) return;
+    clearTimeout(current.terminalTimer);
+    flush();
+    const reply=current.reply;
+    reply.content=[...current.segments,...current.chunks].join("");
+    transcriptBytes+=current.received;
+    job=null;
+    if (["stop","length"].includes(kind)&&reply.content.trim()) {
+      history.push({role:"user",content:current.prompt},{role:"assistant",content:reply.content});
+      historyBytes+=current.promptBytes+current.received;
+      reply.note="";
+      status=kind==="length"?"Response reached its token limit.":"Response finished.";
+      error="";
+    } else {
+      const hasPartial=reply.content.trim().length>0;
+      reply.note=hasPartial?"Partial response. It will not be sent as conversation history.":
+        "No response was added to conversation history.";
+      status=kind==="cancelled"?"Response canceled.":"";
+      error=kind==="cancelled"?"":detail||"The local runtime did not return a complete response. Check the service and try again.";
+      if (!hasPartial&&!draft) draft=current.prompt;
+    }
+    if (nodes) {
+      if (nodes.prompt.value!==draft) nodes.prompt.value=draft;
+      const row=nodes.itemNodes.get(reply);
+      if (row) setText(row.result,reply.note);
+    }
+    current.chunks=[];current.segments=[];
+    statePaint();
+  }
+  function protocolFailure(current,detail) {
+    if (!current.cancelSent&&current.requestId) {
+      current.cancelSent=true;
+      ++releasing;
+      void cancelNative(current.requestId).catch(()=>{}).finally(()=>{
+        --releasing;
+        statePaint();
+      });
+    }
+    end(current,"failed",detail);
+  }
+  function receive(current,event) {
+    if (job!==current||event?.requestId!==current.requestId) return;
+    switch (event.kind) {
+      case "start":
+        if (current.started) {protocolFailure(current,"The local runtime returned duplicate stream headers.");break;}
+        current.started=true;
+        status="Waiting for the first text from the local model…";
+        statePaint();
+        break;
+      case "delta": {
+        if (!current.started||!boundedString(event.text,RESPONSE_BUDGET)) {
+          protocolFailure(current,"The local runtime returned an unexpected response fragment.");
+          break;
+        }
+        if (!event.text) break;
+        const bytes=utf8Length(event.text);
+        if (current.received+bytes>RESPONSE_BUDGET) {
+          protocolFailure(current,"The response exceeded the supported size. The partial response was kept.");
+          break;
+        }
+        if (!current.received) {
+          status="Receiving response…";
+          statePaint();
+        }
+        current.received+=bytes;
+        current.chunks.push(event.text);
+        queuePaint(current);
+        break;
+      }
+      case "done":
+        if (!current.started) protocolFailure(current,"The runtime ended the stream before acknowledging it.");
+        else if (["stop","length"].includes(event.finishReason)) end(current,event.finishReason);
+        else if (event.finishReason==="content_filter") end(current,"failed","The local runtime filtered the response.");
+        else protocolFailure(current,"The local runtime returned an unrecognized response finish reason.");
+        break;
+      case "failed":
+        end(current,"failed",boundedString(event.detail,600)?event.detail:"");
+        break;
+      case "cancelled":
+        end(current,"cancelled");
+        break;
+      default:
+        protocolFailure(current,"The local runtime returned an unexpected stream event.");
+    }
+  }
+  async function cancel(current) {
+    if (!current||job!==current||current.cancelWanted) return;
+    current.cancelWanted=true;
+    status=current.requestId?"Requesting cancellation…":"Canceling as soon as the runtime assigns a request…";
+    statePaint();
+    if (!current.requestId) return;
+    current.cancelSent=true;
+    try {
+      await cancelNative(current.requestId);
+      // Do not report completion before the channel confirms cancellation.
+    } catch (failure) {
+      if (job===current) {
+        current.cancelWanted=false;current.cancelSent=false;
+        error=shortError(failure,"Cancellation was not confirmed. Try again or stop the service.");
+        statePaint();
+      }
+    }
+  }
+  function readSettings() {
+    const result={};
+    if (nodes.max.validity.badInput||nodes.temperature.validity.badInput) return null;
+    if (nodes.max.value!=="") {
+      const value=Number(nodes.max.value);
+      if (!Number.isInteger(value)||value<1||value>32768) return null;
+      result.maxTokens=value;
+    }
+    if (nodes.temperature.value!=="") {
+      const value=Number(nodes.temperature.value);
+      if (!Number.isFinite(value)||value<0||value>2) return null;
+      result.temperature=value;
+    }
+    return result;
+  }
+  async function send() {
+    if (!nodes||!canSend()) return;
+    const content=draft;
+    if (!content.trim()) {error="Enter a prompt before sending.";statePaint();return;}
+    const promptBytes=utf8Length(content), params=readSettings();
+    if (promptBytes+historyBytes>INPUT_BUDGET||transcriptBytes+promptBytes>TRANSCRIPT_BUDGET-RESPONSE_BUDGET) {
+      error="This prompt and conversation exceed the local input limit. Shorten the prompt or clear the conversation.";
+      statePaint();
+      return;
+    }
+    if (params===null) {error="Check the response settings before sending.";statePaint();return;}
+    const user={role:"user",content,note:""}, reply={role:"assistant",content:"",note:""};
+    const current={reply,prompt:content,promptBytes,requestId:null,chunks:[],segments:[],painted:0,received:0,
+      started:false,cancelWanted:false,cancelSent:false,abandoned:false,terminalTimer:undefined};
+    job=current;
+    transcript.push(user,reply);
+    transcriptBytes+=promptBytes;
+    showItem(user);showItem(reply);
+    draft="";nodes.prompt.value="";
+    error="";status="Reserving a local request…";
+    statePaint();
+
+    const request={serviceId:service.id,messages:[...history,{role:"user",content}],settings:params};
+    let begin;
+    // Reserve synchronously before allowing this scope to abandon the request.
+    ++releasing;
+    try {begin=await invoke("inference_chat_begin",{request});}
+    catch (failure) {
+      if (job===current) end(current,"failed",shortError(failure,"The local service could not start the request."));
+      return;
+    } finally {--releasing;statePaint();}
+    if (!begin||typeof begin.requestId!=="string"||!REQUEST_ID.test(begin.requestId)) {
+      if (job===current) end(current,"failed","The local runtime returned an invalid request identifier.");
+      return;
+    }
+    current.requestId=begin.requestId;
+    if (current.abandoned||current.cancelWanted) {
+      current.cancelSent=true;
+      ++releasing;
+      try {
+        await cancelNative(current.requestId);
+        if (job===current) end(current,"cancelled");
+      } catch(failure) {
+        if (job===current) end(current,"failed",shortError(failure,"The reserved request could not be released. Check the service before trying again."));
+      } finally {--releasing;statePaint();}
+      return;
+    }
+    try {
+      const channel=createChannel();
+      channel.onmessage=event=>receive(current,event);
+      await invoke("inference_chat_stream",{requestId:current.requestId,events:channel});
+      // Invoke and the queued channel callback can be delivered in either order.
+      // This one-shot timeout is only armed after native stream completion.
+      if (job===current) current.terminalTimer=setTimeout(()=>{
+        if (job===current) protocolFailure(current,"The response stream ended without a final result. Any partial text was kept.");
+      },DELIVERY_GRACE_MS);
+    } catch(failure) {
+      if (job===current) protocolFailure(current,shortError(failure,"The local response connection ended. Any partial text was kept."));
+    }
+  }
+  function closeDialog(restore=true) {
+    if (nodes?.dialog.open) nodes.dialog.close();
+    if (restore) nodes?.clear.focus();
+  }
+  function update(next={}) {
+    const scope=next.scope??null;
+    const enabled=next.enabled===true&&scope!==null;
+    const changed=scope!==context.scope||enabled!==context.enabled;
+    context={scope,enabled,targetLabel:boundedString(next.targetLabel,180)?next.targetLabel:"",
+      unavailableReason:boundedString(next.unavailableReason,500)?next.unavailableReason:""};
+    if (changed) {
+      abandon();
+      closeDialog(false);
+      clearMemory();
+    }
+    observeService(currentService());
+    if (changed&&root&&enabled) void refreshStatus();
+  }
+  function mount(element,next) {
+    unmount();
+    root=element;
+    root.innerHTML=markup();
+    const get=id=>root.querySelector("#inference-chat-"+id);
+    nodes={target:get("service-title"),routeStatus:get("route-status"),template:get("template"),transcript:get("transcript"),status:get("status"),
+      error:get("error"),prompt:get("prompt"),promptHelp:get("prompt-help"),max:get("max"),temperature:get("temperature"),form:get("form"),
+      send:get("send"),cancel:get("cancel"),clear:get("clear"),empty:get("empty"),example:get("example"),
+      dialog:get("clear-dialog"),keep:get("keep"),confirm:get("confirm-clear"),services:get("service-link"),itemNodes:new Map()};
+    events=new AbortController();
+    const on=(node,event,listener)=>node.addEventListener(event,listener,{signal:events.signal});
+    on(nodes.prompt,"input",event=>{if(event.isTrusted){draft=nodes.prompt.value;statePaint();}});
+    on(nodes.max,"input",event=>{if(event.isTrusted) settings.max=nodes.max.value;});
+    on(nodes.temperature,"input",event=>{if(event.isTrusted) settings.temperature=nodes.temperature.value;});
+    on(nodes.form,"submit",event=>{event.preventDefault();if(event.isTrusted) void send();});
+    on(nodes.cancel,"click",event=>{if(event.isTrusted) void cancel(job);});
+    on(nodes.example,"click",event=>{
+      if (!event.isTrusted||!connected()||job||draft) return;
+      draft=EXAMPLE;nodes.prompt.value=EXAMPLE;statePaint();nodes.prompt.focus();
+    });
+    on(nodes.clear,"click",event=>{
+      if (event.isTrusted&&!job&&(transcript.length||draft)) nodes.dialog.showModal();
+    });
+    on(nodes.keep,"click",event=>{if(event.isTrusted) closeDialog();});
+    on(nodes.dialog,"cancel",event=>{event.preventDefault();closeDialog();});
+    on(nodes.confirm,"click",event=>{
+      if (!event.isTrusted||job||!nodes.dialog.open) return;
+      closeDialog(false);
+      clearMemory();
+      (connected()?nodes.prompt:nodes.services).focus();
+      announce("Conversation cleared.");
+    });
+    if (!disposeService) disposeService=subscribeService(observeService);
+    if(next) update(next);else observeService(currentService());
+    nodes.prompt.value=draft;nodes.max.value=settings.max;nodes.temperature.value=settings.temperature;
+    paintTranscript();
+    if(context.enabled) void refreshStatus();
+  }
+  function unmount() {
+    if (paintTimer) {cancelAnimationFrame(paintTimer);paintTimer=0;}
+    closeDialog(false);
+    events?.abort();
+    events=null;
+    nodes=null;root=null;
+  }
+  function dispose() {
+    unmount();
+    disposeService?.();disposeService=null;
+    abandon();clearMemory();service=null;
+  }
+  return {mount,update,unmount,dispose};
+}

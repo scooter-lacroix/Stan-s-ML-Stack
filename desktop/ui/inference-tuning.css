@@ -1,0 +1,19 @@
+.tuning{min-inline-size:0}
+.tuning-panel{margin:.9rem 0;padding:clamp(.75rem,2vw,1.35rem)}
+.tuning-fields,.tuning-metrics,.tuning-fingerprint{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.85rem 1.1rem}
+.tuning-fields :is(label,select,input),.tuning-sweep :is(label,select){display:block;min-inline-size:0;max-inline-size:100%}
+.tuning-fields :is(select,input),.tuning-sweep select{inline-size:100%;min-block-size:2.55rem;margin-block-start:.35rem}
+.tuning-fields :is(select,input),.tuning-sweep :is(select,fieldset){border:1px solid currentColor;border-radius:.35rem;padding:.35rem .5rem}
+.tuning-sweep{display:flex;align-items:flex-start;gap:.75rem;flex-wrap:wrap}
+.tuning-sweep fieldset{min-inline-size:0}
+.tuning-sweep fieldset label{display:inline-flex;gap:.35rem;align-items:center;margin-inline-end:.65rem}
+.tuning-case{border-block-start:1px solid currentColor;margin-block:1.15rem;padding-block-start:.85rem}
+.tuning-case dd,.tuning-fingerprint dd,.tuning-metrics dd{margin:0;overflow-wrap:anywhere}
+.tuning-metrics dt,.tuning-fingerprint dt{font-weight:650}
+.tuning-metrics small{display:block}
+.tuning-panel progress{inline-size:min(100%,22rem)}
+@media(max-width:460px){.tuning-fields,.tuning-metrics,.tuning-fingerprint{grid-template-columns:minmax(0,1fr)}}
+
+.tuning-panel>h2[tabindex],#tuning-error {scroll-margin-block-start:.85rem}
+.tuning-panel>.actions {margin-block:.65rem}
+.tuning-panel>.actions+h3 {border-block-start:1px solid var(--line);padding-block-start:.7rem}

@@ -1,7 +1,7 @@
 import {esc} from "./text.mjs";
 import {chapter,guideControls,controlRoom,noActivity} from "./workbench.mjs";
 export {esc};
-export const routes = ["overview", "components", "checks", "guide", "preferences", "models", "marketplace"];
+export const routes = ["overview", "components", "checks", "guide", "preferences", "models", "marketplace", "services", "playground", "tuning"];
 
 const paths = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.3"/><rect x="14" y="3" width="7" height="7" rx="1.3"/><rect x="3" y="14" width="7" height="7" rx="1.3"/><rect x="14" y="14" width="7" height="7" rx="1.3"/>',
@@ -72,10 +72,11 @@ export function canLaunch(state, action, {review=action==="install"}={}) {
   // terminal is unavailable. Actual launch still requires both.
   const available=action==="install" && review
     ? state.startup==="ready" && !state.probing : terminalAvailable(state,action);
-  return available && !state.hostBusy && !state.job && !state.checkCancellationPending && !state.launching && !state.terminalReceipt;
+  return available && !state.inferenceBusy && !state.hostBusy && !state.job && !state.checkCancellationPending && !state.launching && !state.terminalReceipt;
 }
 
 function terminalWait(state) {
+  if (state.inferenceBusy) return "Stop the managed service or finish the benchmark before opening a managed terminal operation.";
   if (state.job) return "Finish or cancel the current check before opening a terminal.";
   if (state.checkCancellationPending) return "Wait for the cancellation request to finish before opening a terminal.";
   if (state.launching || state.terminalReceipt) return "Finish the active terminal launch before starting another.";
@@ -206,7 +207,7 @@ export function operation(state) {
     + '</section>';
 }
 export function canRunChecks(state) {
-  return !state.hostBusy && !state.job && !state.checkCancellationPending && !state.handoff && !state.launching && !state.terminalReceipt && !state.probing && state.runtime.available === true;
+  return !state.inferenceBusy && !state.hostBusy && !state.job && !state.checkCancellationPending && !state.handoff && !state.launching && !state.terminalReceipt && !state.probing && state.runtime.available === true;
 }
 
 export function checkStatus(state) {
