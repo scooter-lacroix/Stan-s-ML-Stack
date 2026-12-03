@@ -38,16 +38,23 @@ async function open(width,height,extra={}) {
   page.setDefaultTimeout(6000);
   if (process.env.AXE_CORE) await page.addInitScript({path:process.env.AXE_CORE});
   await page.addInitScript(({sdk})=>{
+    let wslView=1;
     window.guideFixtureCalls=[];
     window.__TAURI__={core:{Channel:class {},invoke:async (command,request)=>{
       window.guideFixtureCalls.push(command);
       if (command==="startup") return {
-        platform:"windows",sandbox:"native",version:"0.1.0",smokeRequired:false,catalog:[],
+        platform:"windows",wslView,sandbox:"native",version:"0.1.0",smokeRequired:false,catalog:[],
         windowsNative:{schema:1,components:[sdk]},runtime:{available:null,detail:"Not checked yet"},
         capabilities:{terminal:false,cargo:false}
       };
       if (command==="ui_ready") return null;
-      if (command==="probe_runtime") return {target:{kind:"wsl2",distribution:"Guide fixture"},runtime:{available:true,detail:"CLI available in the fixture."},capabilities:{terminal:true,cargo:true}};
+      if (command==="wsl_disconnect") {
+        if (request?.wslView!==wslView) throw Error("The Guide did not send the current WSL scope.");
+        return new Promise(resolve=>{window.finishGuideDisconnect=()=>{
+          delete window.finishGuideDisconnect;
+          resolve(++wslView);
+        };});
+      }
       if (command==="windows_native_discover") return new Promise(resolve=>{
         window.finishGuideDiscovery=()=>resolve({components:[{id:sdk.id,status:"notInstalled",detail:"No fixture version found."}]});
       });
@@ -138,8 +145,17 @@ try {
     await compact.waitForFunction(()=>!document.getElementById("windows-execution-target")?.disabled);
     await target(compact).focus();
     await compact.keyboard.press("Home");
+    await compact.waitForFunction(()=>typeof window.finishGuideDisconnect==="function");
+    await heading(compact,"Choose where your tools run").waitFor();
+    assert.equal(await target(compact).inputValue(),"wsl2","Do not present Windows until WSL disconnection is acknowledged.");
+    assert.equal(await target(compact).isDisabled(),true);
+    await compact.evaluate(()=>window.finishGuideDisconnect());
     await heading(compact,titles[0]).waitFor();
     assert.equal(await target(compact).inputValue(),"native");
+    const targetCalls=await calls(compact);
+    assert.equal(targetCalls.filter(call=>call==="wsl_disconnect").length,1);
+    assert.equal(targetCalls.some(call=>call==="wsl_request_connection"||call==="probe_runtime"),false,
+      "Browsing either target must not start or review a guest.");
     await button(compact,"Pause guide").click();
     await compact.getByRole("link",{name:/^Resume guided setup/}).waitFor();
     assert.equal((await calls(compact)).includes("windows_native_apply"),false);
