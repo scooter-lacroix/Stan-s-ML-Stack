@@ -80,6 +80,8 @@ jobs:
           python3 -B desktop/packaging/qa/confinement-linux.test.py
           python3 -B desktop/packaging/qa/windows-python.test.py
           python3 -B desktop/packaging/qa/host-installed-operations.test.py
+          python3 -B desktop/packaging/qa/owned-disclosure.test.py
+          python3 -B desktop/packaging/qa/private-x11-owner.test.py
           pwsh -NoLogo -NoProfile -File desktop/packaging/qa/confinement-windows.test.ps1
       - name: Verify opt-in installer options do not mutate saved defaults
         working-directory: rusty-stack
@@ -467,7 +469,7 @@ jobs:
           test "$(id -u)" -ne 0
           sudo apt-get -o APT::Update::Error-Mode=any update
           sudo apt-get install --yes --no-install-recommends xvfb xauth xdotool xterm \
-            dbus-daemon bubblewrap xdg-dbus-proxy at-spi2-core gir1.2-atspi-2.0 python3-gi \
+            dbus-daemon bubblewrap xdg-dbus-proxy at-spi2-core gir1.2-atspi-2.0 python3-gi libxres1 \
             libgl1-mesa-dri libgl1 libegl1 libgbm1 fonts-dejavu-core gsettings-desktop-schemas flatpak libflatpak0
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           env -u GITHUB_INSTALLER_TOKEN cargo build --locked --manifest-path rusty-stack/Cargo.toml --bin rusty-stack

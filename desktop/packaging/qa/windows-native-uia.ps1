@@ -44,15 +44,22 @@ function Wait-AppState {
     throw "Timed out waiting for the installed app's accessible $AppStateDescription."
 }
 
-function Assert-Focus {
-    param ([string] $Name)
-    # UIAutomation FocusedElement may belong to another app. Read only the
-    # focus property of a descendant already found within this app's HWND.
+function Assert-RailFocus {
+    param ([System.Windows.Automation.AutomationElement] $ExpectedLink,[string] $Name)
+    # Workspace is both the landmark and a hyperlink. The caller already
+    # selected a unique, owned hyperlink; do not replace it with a name-only
+    # first match, a global focused element, or a same-named caption.
+    if ($null -eq $ExpectedLink -or $ExpectedLink.Current.Name -cne $Name -or
+        $ExpectedLink.Current.ControlType -ne [System.Windows.Automation.ControlType]::Hyperlink) {
+        throw 'The focus witness is not the expected navigation hyperlink.'
+    }
     $null = Wait-AppState {
-        param($expectedFocusName)
-        $candidate = Find-AppControl $expectedFocusName
-        $null -ne $candidate -and $candidate.Current.HasKeyboardFocus
-    } "keyboard focus on '$Name'" -AppStateArguments @($Name)
+        param($linkToCheck)
+        [RustyQaKeys]::AssertForeground($window)
+        $focused = $linkToCheck.Current.HasKeyboardFocus -and -not $linkToCheck.Current.IsOffscreen
+        [RustyQaKeys]::AssertForeground($window)
+        $focused
+    } "keyboard focus on the '$Name' hyperlink" -AppStateArguments @($ExpectedLink)
 }
 
 function Wait-WhileForeground {
@@ -999,11 +1006,12 @@ $destinations = @{
 $origin, $destination, $title = $destinations[$Route]
 $before = Wait-AppState { param($expectedOrigin) Find-RailLink $expectedOrigin } "navigation item '$origin'" -AppStateArguments @($origin)
 $before.SetFocus()
-Assert-Focus $origin
+Assert-RailFocus $before $origin
 $keys = @()
 if ($origin -ne $destination) {
+    $after = Wait-AppState { param($expectedDestination) Find-RailLink $expectedDestination } "navigation item '$destination'" -AppStateArguments @($destination)
     [RustyQaKeys]::Press($window, 9) # VK_TAB
-    Assert-Focus $destination
+    Assert-RailFocus $after $destination
     $keys += 'Tab'
 }
 [RustyQaKeys]::Press($window, 13) # VK_RETURN

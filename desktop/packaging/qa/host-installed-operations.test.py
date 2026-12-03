@@ -18,6 +18,8 @@ class HostOperationsTest(unittest.TestCase):
         self.win = HOST.NativeWindow.__new__(HOST.NativeWindow)
         self.win.assert_process = Mock()
         self.win.pid_domain = ("10247", "2")
+        self.win.package = "appimage"
+        self.win.a11y_proxy = None
 
     def test_search_scopes_all_conditions_to_each_owned_pid(self):
         good = subprocess.CompletedProcess([], 0, b"31415\n", b"")

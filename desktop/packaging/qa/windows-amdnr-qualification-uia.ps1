@@ -43,6 +43,16 @@ public static class RustyAmdNrQaNative {
         if (GetForegroundWindow()!=hwnd) SetForegroundWindow(hwnd);
         return Owned(hwnd,pid) && GetForegroundWindow()==hwnd;
     }
+    // No unrelated window names, PID values, class names or handles escape.
+    public static string ForegroundScope(IntPtr hwnd, uint pid) {
+        if (!Owned(hwnd,pid)) return "owned-main-unavailable";
+        var foreground=GetForegroundWindow();
+        if (foreground==hwnd) return "owned-main";
+        if (foreground==IntPtr.Zero) return "no-foreground";
+        uint current;
+        if (GetWindowThreadProcessId(foreground,out current)==0) return "unknown";
+        return current==pid ? "another-owned-window" : "different-process";
+    }
     public static void Require(IntPtr hwnd, uint pid) {
         if (!Owned(hwnd,pid) || GetForegroundWindow()!=hwnd) throw new InvalidOperationException("uia-lost-foreground");
     }

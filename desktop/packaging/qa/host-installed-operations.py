@@ -9,7 +9,9 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,6 +27,7 @@ ADVANCED_COMMAND = (f"{MANUAL_COMMAND} --reviewed-target --onnx-method migraphx 
                     "--vllm-version-lag 0 --vllm-min-age-days 30")
 DISPLAY_SIZE = (1600, 1000)
 XDO_TOOL = "/usr/bin/xdotool"
+A11Y_PROXY = Path("/usr/bin/xdg-dbus-proxy")
 X_ID = re.compile(r"[1-9][0-9]{0,9}")
 OPERATIONS = (
     ("core", "Check depth", 0, "Run verification", "Core checks"),
@@ -172,8 +175,10 @@ def launch_package(confinement, mode, bundle, stage, checkpoint):
 
 
 class NativeWindow:
-    def __init__(self, atspi, confinement, process, app_inode, checkpoint):
+    def __init__(self, atspi, confinement, process, app_inode, checkpoint, *, package, commits, evidence):
         self.atspi, self.confinement, self.process, self.app_inode = atspi, confinement, process, app_inode
+        self.package, self.commits, self.evidence = package, commits, evidence
+        self.a11y_proxy = None
         checkpoint("owned-native-process")
         self.owner = wait_for(self.find_owned_process, "exact-native-process")
         self.ticks = confinement.generation(self.owner)
@@ -229,8 +234,38 @@ class NativeWindow:
             current = False
         require(current, "owned-native-process-identity")
 
+    def flatpak_owned_windows(self):
+        # GTK suppresses _NET_WM_PID inside Flatpak. An exact private
+        # title is only a candidate, not authority. XRes LocalClientPid
+        # comes from the X server's Unix peer, in the host PID domain.
+        from private_x11_owner import MAX_CANDIDATES
+        proposed = self.x("search", "--all", "--onlyvisible", "--limit", str(MAX_CANDIDATES + 1),
+                          "--name", "^Rusty Stack$").splitlines()
+        require(len(proposed) <= MAX_CANDIDATES and len(set(proposed)) == len(proposed)
+                and all(X_ID.fullmatch(win) for win in proposed), "unexpected-private-window")
+        proof = self.evidence["flatpakX11"] = {"matchingTitleCount": len(proposed), "ownedCount": 0}
+        if not proposed:
+            return []
+        result = subprocess.run([sys.executable, "-I", "-B", HERE / "private_x11_owner.py",
+                                 self.owner.name, *proposed], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=4, check=False)
+        reason = {2: "xres-private-query-refused", 3: "xres-private-display-unavailable",
+                  4: "xres-local-client-pid-unavailable", 5: "xres-library-unavailable"}
+        require(result.returncode == 0, reason.get(result.returncode, "xres-private-query-failed"))
+        bits = result.stdout[:-1] if result.stdout.endswith(b"\n") else b""
+        require(len(bits) == len(proposed) and all(byte in b"01" for byte in bits),
+                "xres-private-reply-invalid")
+        verified = [win for win, bit in zip(proposed, bits) if bit == ord("1")]
+        proof["ownedCount"] = len(verified)
+        require(len(verified) <= 1, "ambiguous-owned-x-window")
+        return verified
+
     def find_window(self):
         self.assert_process()
+        if self.package == "flatpak":
+            owned = self.flatpak_owned_windows()
+            self.assert_process()
+            return owned[0] if owned else None
         candidates = set()
         # Query title, visibility and the verified process's PID together on
         # this private display. A mapped window whose PID property is not yet
@@ -245,7 +280,11 @@ class NativeWindow:
 
     def assert_window_owner(self):
         self.assert_process()
-        require(self.x("getwindowpid", self.id) in self.pid_domain, "owned-window-pid-changed")
+        if self.package == "flatpak":
+            require(self.flatpak_owned_windows() == [self.id], "owned-window-xres-changed")
+            self.assert_process()
+        else:
+            require(self.x("getwindowpid", self.id) in self.pid_domain, "owned-window-pid-changed")
 
     def geometry(self):
         lines = self.x("getwindowgeometry", "--shell", self.id).splitlines()
@@ -257,17 +296,103 @@ class NativeWindow:
     def focused(self):
         return self.x("getwindowfocus", "-f") == self.id
 
+    def flatpak_a11y_peer(self):
+        """Use only the bus peer mounted by Flatpak for this exact process."""
+        try:
+            self.confinement.validate_flatpak(self.confinement.flatpak_metadata(self.owner),
+                                               self.commits, sub_sandbox=False)
+        except (OSError, self.confinement.Unverified):
+            raise Unverified("owned-atspi-flatpak-metadata") from None
+        address = self.owner / "root/run/flatpak/at-spi-bus"
+        try:
+            if not stat.S_ISSOCK(address.lstat().st_mode):
+                raise Unverified("owned-atspi-proxy-not-socket")
+            format_ = struct.Struct("iII")  # Linux struct ucred: pid_t, uid_t, gid_t.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(1)
+                client.connect(os.fsencode(address))
+                pid, uid, _ = format_.unpack(client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, format_.size))
+        except FileNotFoundError:
+            return None
+        except (PermissionError, ConnectionRefusedError, TimeoutError):
+            raise Unverified("owned-atspi-proxy-not-connectable") from None
+        self.assert_process()
+        expected = self.confinement.optional_inode(A11Y_PROXY)
+        require(pid > 1 and uid == os.geteuid() and expected, "owned-atspi-proxy-peer")
+        for process in self.confinement.process_tree(self.process.pid):
+            if process.name != str(pid):
+                continue
+            ticks = self.confinement.generation(process)
+            require(self.confinement.stable_executable(process, expected)
+                    and ticks == self.confinement.generation(process), "owned-atspi-proxy-executable")
+            return process, expected, ticks
+        raise Unverified("owned-atspi-proxy-not-descendant")
+
+    def assert_a11y_proxy(self):
+        if self.a11y_proxy is None:
+            return
+        process, expected, ticks = self.a11y_proxy
+        try:
+            same = (self.confinement.stable_executable(process, expected)
+                    and self.confinement.generation(process) == ticks)
+        except (self.confinement.Unverified, OSError):
+            same = False
+        require(same, "owned-atspi-proxy-changed")
+
+    def frame_matches_window(self, app):
+        position = self.geometry()
+        if not position:
+            return False
+        count = app.get_child_count()
+        require(0 <= count <= 12, "owned-atspi-toplevel-bound")
+        matching = 0
+        for i in range(count):
+            frame = app.get_child_at_index(i)
+            if (frame is not None and frame.get_role() == self.atspi.Role.FRAME
+                    and self.visible_text(frame) == "Rusty Stack"
+                    and frame.get_state_set().contains(self.atspi.StateType.SHOWING)):
+                component = frame.get_component_iface()
+                if component:
+                    box = component.get_extents(self.atspi.CoordType.SCREEN)
+                    matching += (box.x, box.y, box.width, box.height) == position
+        require(matching <= 1, "ambiguous-owned-atspi-toplevel")
+        return matching == 1
+
     def find_application(self):
+        self.assert_process()
         registry = self.atspi.get_desktop(0)
         if registry is None:
             return None
         count = registry.get_child_count()
         require(0 <= count <= 12, "private-atspi-registry-bound")
-        matching = []
+        registrations = []
         for i in range(count):
             app = registry.get_child_at_index(i)
-            if app is not None and app.get_process_id() == int(self.owner.name):
-                matching.append(app)
+            if app is not None:
+                registrations.append((app.get_process_id(), app))
+        owner = int(self.owner.name)
+        matching = [app for pid, app in registrations if pid == owner]
+        if self.package == "flatpak":
+            facts = self.evidence["flatpakAtspi"] = {
+                "registrationCount": count, "directMatchCount": len(matching),
+                "proxyMatchCount": 0, "verifiedFrame": False
+            }
+            # Trust the direct kernel-backed owner when it is visible.
+            # The regular filtered a11y bus otherwise reports the identity
+            # of this exact application's proxy, never an inner PID alias.
+            if not matching and registrations:
+                if self.a11y_proxy is None:
+                    self.a11y_proxy = self.flatpak_a11y_peer()
+                self.assert_a11y_proxy()
+                if self.a11y_proxy is not None:
+                    proxy = int(self.a11y_proxy[0].name)
+                    matching = [app for pid, app in registrations if pid == proxy]
+                    facts["proxyMatchCount"] = len(matching)
+            require(len(matching) <= 1, "ambiguous-owned-atspi-application")
+            if matching:
+                self.assert_target()
+                facts["verifiedFrame"] = self.frame_matches_window(matching[0])
+                return matching[0] if facts["verifiedFrame"] else None
         require(len(matching) <= 1, "ambiguous-owned-atspi-application")
         return matching[0] if matching else None
 
@@ -287,7 +412,7 @@ class NativeWindow:
                     label = self.atspi.Text.get_text(text, 0, count) or ""
         return " ".join(label.split()) if len(label) <= 180 else ""
 
-    def find_control(self, text, roles):
+    def find_control(self, text, roles, *, predicate=None):
         queue, seen, matches = [self.application], 0, []
         while queue:
             node = queue.pop()
@@ -295,7 +420,8 @@ class NativeWindow:
                 continue
             seen += 1
             require(seen <= 1400, "owned-atspi-tree-bound")
-            if node.get_role() in roles and self.visible_text(node) == text:
+            if (predicate(node) if predicate is not None
+                    else node.get_role() in roles and self.visible_text(node) == text):
                 matches.append(node)
             child_count = node.get_child_count()
             require(0 <= child_count <= 300, "owned-atspi-child-bound")
@@ -306,12 +432,63 @@ class NativeWindow:
     def control(self, text, *roles, timeout=15):
         return wait_for(lambda: self.find_control(text, roles), "expected-owned-control", timeout)
 
+    def disclosure(self, label, *, timeout=15):
+        # For WebKitGTK >= 2.54 the active HTML summary can be AT-SPI
+        # UNKNOWN, not a button. Never generalize UNKNOWN to other controls.
+        from models_installed import role_set
+        role, state = self.atspi.Role, self.atspi.StateType
+        ordinary = role_set(role, "PUSH_BUTTON", "TOGGLE_BUTTON", "DISCLOSURE_TRIANGLE",
+                            "TREE_ITEM", "CHECK_BOX")
+        names = (label, "Inference⌄", "Inference ⌄") if label == "Inference" else (label,)
+
+        def lookup():
+            facts = {"namedRole": False, "summaryTag": False, "summaryLabel": False, "showingFocusable": False}
+            self.evidence["lastDisclosure"] = facts
+
+            def match(node):
+                kind = node.get_role()
+                if kind in ordinary:
+                    if self.visible_text(node) not in names:
+                        return False
+                    facts["namedRole"] = True
+                elif kind == role.UNKNOWN:
+                    attrs = node.get_attributes()
+                    if attrs.get("toolkit") != "WebKitGTK" or attrs.get("tag") != "summary":
+                        return False
+                    facts["summaryTag"] = True
+                    title = self.visible_text(node)
+                    if not title:
+                        # A port may expose the Summary label as one direct
+                        # static child rather than as accessible name.
+                        count = node.get_child_count()
+                        require(0 <= count <= 8, "owned-summary-children-bound")
+                        children = [node.get_child_at_index(i) for i in range(count)]
+                        text = role_set(role, "TEXT", "STATIC", "LABEL", "PARAGRAPH")
+                        parts = [self.visible_text(child) for child in children if child and child.get_role() in text]
+                        title = " ".join(part for part in parts if part)
+                    if title not in names:
+                        return False
+                    facts["summaryLabel"] = True
+                else:
+                    return False
+                states = node.get_state_set()
+                ready = all(states.contains(flag) for flag in (state.SHOWING, state.FOCUSABLE, state.ENABLED))
+                facts["showingFocusable"] |= ready
+                return ready
+
+            return self.find_control(label, (), predicate=match)
+
+        return wait_for(lookup, "expected-owned-disclosure", timeout)
+
     def assert_target(self):
         self.assert_window_owner()
+        self.assert_a11y_proxy()
         require(self.focused(), "owned-window-input-boundary")
 
     def click(self, text, *roles):
-        node = self.control(text, *roles)
+        self.click_node(self.control(text, *roles))
+
+    def click_node(self, node):
         self.assert_target()
         component = require(node.get_component_iface(), "accessible-control-position-unavailable")
         # Standard accessibility scroll brings the real control onscreen; it
@@ -402,7 +579,7 @@ def operate(win, stage, companion_mode, checkpoint):
 
     def select_advanced():
         checkpoint("advanced-options-input")
-        win.click("Advanced installer settings", roles.TOGGLE_BUTTON, roles.PUSH_BUTTON)
+        win.click_node(win.disclosure("Advanced installer settings"))
         win.select("ONNX installation method", 1)  # explicit MIGraphX
         win.select("MIGraphX wheel version", 2)     # 1.27.1, not the default marker
         win.select("vLLM version lag", 1)          # explicit 0, not inherit
@@ -519,7 +696,8 @@ def probe(options, workspace):
         Atspi.set_timeout(2000, 8000)
         checkpoint("native-app-launch")
         with confinement.ordinary_process(command, env) as process:
-            window = NativeWindow(Atspi, confinement, process, owned_app, checkpoint)
+            window = NativeWindow(Atspi, confinement, process, owned_app, checkpoint,
+                                  package=options.package, commits=commits, evidence=report)
             if options.qualify_models:
                 from models_installed import operate as qualify_models
                 report["modelLibrary"] = qualify_models(

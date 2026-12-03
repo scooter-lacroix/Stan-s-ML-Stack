@@ -10,7 +10,7 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $receipt=[ordered]@{
     schemaVersion=1; status='unverified'; phase='preflight'; step='preflight'; failureCode=$null; elapsedMs=$null; appSha256=$null
-    library=$null; install=$null; warp=$null; warpObservation=$null; image=$null; temporal=$null; removal=$null; filePicker=$null
+    foregroundAtFailure=$null; library=$null; install=$null; warp=$null; warpObservation=$null; image=$null; temporal=$null; removal=$null; filePicker=$null
     physicalHardware='not-tested'; neuralInference='not-tested'; scratchCleaned=$false
 }
 $phase='preflight'
@@ -562,6 +562,11 @@ try {
     # Never serialize exception strings, control dumps, file paths or contents.
     $receipt.status='unverified'
     $receipt.failureCode=Get-QualificationFailureCode $_.Exception
+    if ($receipt.failureCode -eq 'uia-lost-foreground' -and $null -ne $app) {
+        # Observe only. Never steal a different window's focus or send keys.
+        try { $receipt.foregroundAtFailure=[RustyAmdNrQaNative]::ForegroundScope($window,$app.Id) }
+        catch { $receipt.foregroundAtFailure='unknown' }
+    }
     Write-Warning ('Internal installed AMDNR qualification stopped: '+$phase+' / '+$step+' / '+$receipt.failureCode)
 } finally {
     if ($null -ne $app) {

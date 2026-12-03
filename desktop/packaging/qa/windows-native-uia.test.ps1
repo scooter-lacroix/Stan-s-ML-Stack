@@ -191,7 +191,7 @@ $automation | Add-Member -MemberType ScriptMethod -Name FindFirst -Value {
     return $this.Focus
 }
 
-foreach ($helperName in @('Wait-AppState','Find-RailLink','Read-ScopedNamedFocus','Find-AppControl',
+foreach ($helperName in @('Wait-AppState','Assert-RailFocus','Find-RailLink','Read-ScopedNamedFocus','Find-AppControl',
     'Find-FrameButton','Read-FrameButtonFacts','Read-FramePreparationState','Find-ExactNamedScope',
     'Find-ExactDescendant','Find-OwnedRouteTitle','Find-OwnedRecipeRowButton',
     'Find-OwnedCatalogSearch','Read-OwnedCatalogSearchPattern')) {
@@ -245,6 +245,21 @@ $text=[System.Windows.Automation.ControlType]::Text
 $group=[System.Windows.Automation.ControlType]::Group
 $link=[System.Windows.Automation.ControlType]::Hyperlink
 $button=[System.Windows.Automation.ControlType]::Button
+# A focused target link must succeed even when the same accessible name on a
+# navigation landmark wins a name-only query; a focused wrong role must fail.
+$window=[IntPtr]1
+$landmark=New-Node 'Workspace' $group
+$automation.Named['Workspace']=$landmark
+$actualLink=New-Node 'Workspace' $link
+$actualLink.HasKeyboardFocus=$true
+Assert-RailFocus $actualLink 'Workspace'
+$landmark.HasKeyboardFocus=$true
+$rejected=$false
+try { Assert-RailFocus $landmark 'Workspace' } catch {
+    $rejected=$_.Exception.Message -eq 'The focus witness is not the expected navigation hyperlink.'
+}
+if (-not $rejected) { throw 'A focused landmark must never certify link focus.' }
+
 $searchLabel='Search native components'
 $caption=New-Node $searchLabel $text
 $edit=New-Node $searchLabel ([System.Windows.Automation.ControlType]::Edit)

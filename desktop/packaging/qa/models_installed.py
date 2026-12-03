@@ -70,13 +70,13 @@ def operate(window, workspace, stage, mode, env, checkpoint, require, wait_for):
     text = role_set(roles, "PARAGRAPH", "TEXT", "STATIC", "LABEL", "STATUS_BAR")
     links = role_set(roles, "LINK")
     buttons = role_set(roles, "PUSH_BUTTON", "TOGGLE_BUTTON", "DISCLOSURE_TRIANGLE")
-    disclosure = buttons + role_set(roles, "TREE_ITEM", "CHECK_BOX")
 
     def menu_link():
         names = ("Model library Manage your local model files", "Model library")
-        matched = [(name, node) for name in names if (node := window.find_control(name, links))]
+        matched = [node for name in names if (node := window.find_control(name, links))
+                   and node.get_state_set().contains(window.atspi.StateType.SHOWING)]
         require(len(matched) <= 1, "model-library-destination-ambiguous")
-        return matched[0][0] if matched else None
+        return matched[0] if matched else None
 
     def visible_label(label, *where):
         def probe():
@@ -100,9 +100,10 @@ def operate(window, workspace, stage, mode, env, checkpoint, require, wait_for):
     model_root = parent / "models-v1"
     with blocked_store(model_root, require):
         checkpoint("models-open-installed-menu")
-        window.click("Inference", *disclosure)
+        require(menu_link() is None, "model-library-menu-not-collapsed")
+        window.click_node(window.disclosure("Inference"))
         link = wait_for(menu_link, "model-library-destination-not-visible", timeout=8)
-        window.click(link, *links)
+        window.click_node(link)
         visible_label("Model library", roles.HEADING)
         visible_label("Installed models", roles.HEADING)
         visible_label(ERROR, *text)

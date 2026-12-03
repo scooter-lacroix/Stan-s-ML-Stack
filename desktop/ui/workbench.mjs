@@ -25,9 +25,17 @@ export const noInventory=()=>({label:"Not checked yet",detail:"The catalog lists
 export const noActivity=()=>({label:"No checks yet",detail:"Completed check results appear here for this target during this session."});
 export function inventoryEvidence(inventory) {
   if (!Array.isArray(inventory?.items)||!inventory.items.length) return "";
-  return '<div class="inventory-meter"><meter min="0" max="'+inventory.total+'" value="'+inventory.detected+'" aria-label="Detected out of checked items">'+inventory.detected+' of '+inventory.total+'</meter></div>'
-    +'<details class="inventory-details"><summary>View checked tools <span>'+inventory.total+'</span></summary><ul aria-label="Observed tool states">'
-    +inventory.items.map(item=>'<li><span>'+esc(item.label)+'</span><strong>'+esc(item.status??(item.installed?"Detected":"Not detected"))+'</strong></li>').join("")+'</ul></details>';
+  const {detected,items}=inventory,total=items.length;
+  const observed=inventory.total===total&&Number.isSafeInteger(detected)&&detected>=0&&detected<=total;
+  const reading=observed?detected+" of "+total+" checked items detected":"";
+  // Draw the same measured range independently of platform meter artwork.
+  // The native meter remains the only accessible value.
+  return (observed?'<div class="inventory-meter"><meter min="0" max="'+total+'" value="'+detected
+    +'" aria-label="Detected out of checked items" aria-valuetext="'+reading+'">'+reading+'</meter>'
+    +'<svg viewBox="0 0 '+total+' 1" preserveAspectRatio="none" aria-hidden="true" focusable="false">'
+    +'<rect width="'+detected+'" height="1"/></svg></div>':"")
+    +'<details class="inventory-details"><summary>View checked tools <span>'+total+'</span></summary><ul aria-label="Observed tool states">'
+    +items.map(item=>'<li><span>'+esc(item.label)+'</span><strong>'+esc(item.status??(item.installed?"Detected":"Not detected"))+'</strong></li>').join("")+'</ul></details>';
 }
 export function controlRoom({target,runtime,detail,tone,source,count,guideLabel,guideStep,guideTotal,guideFinished,guideTitle,
   showWelcome=false,native=false,inventory=noInventory(),activity=noActivity(),primaryMarkup,browseMarkup,refreshMarkup="",targetMarkup=""}) {

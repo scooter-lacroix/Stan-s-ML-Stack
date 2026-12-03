@@ -578,17 +578,23 @@ const runAll = async () => {
     assert.equal(await inventory.getByRole("listitem").count(),2);
     await inventory.getByRole("listitem").filter({hasText:"ROCm"}).getByText("Detected",{exact:true}).waitFor();
     await inventory.getByRole("listitem").filter({hasText:"PyTorch"}).getByText("Not detected",{exact:true}).waitFor();
-    assert.equal(await wide.getByRole("meter",{name:"Detected out of checked items"}).getAttribute("value"),"1");
+    const meter=wide.getByRole("meter",{name:"Detected out of checked items"});
+    assert.equal(await meter.count(),1);
+    assert.deepEqual(await meter.evaluate(node=>[node.min,node.max,node.value,node.getAttribute("aria-valuetext")]),
+      [0,2,1,"1 of 2 checked items detected"]);
+    const meterGraphic=wide.locator(".inventory-meter svg");
+    assert.equal(await meterGraphic.getAttribute("aria-hidden"),"true");
+    assert.equal(await meterGraphic.locator("rect").getAttribute("width"),"1");
     await wide.getByRole("button",{name:"Check installed components",exact:true}).focus();
     await wide.keyboard.press("Shift+Tab");
     const ring=await wide.locator(".inventory-details > summary").evaluate(summary=>{
-      const style=getComputedStyle(summary), meter=document.querySelector(".inventory-meter meter");
+      const style=getComputedStyle(summary), meter=document.querySelector(".inventory-meter svg");
       return {focused:summary===document.activeElement&&summary.matches(":focus-visible"),
         gap:summary.getBoundingClientRect().top-meter.getBoundingClientRect().bottom,
         extent:parseFloat(style.outlineOffset)+parseFloat(style.outlineWidth)};
     });
     assert.ok(ring.focused&&ring.gap>=ring.extent,
-      "The keyboard outline must not intersect the native inventory meter: "+JSON.stringify(ring));
+      "The keyboard outline must not intersect the painted inventory meter: "+JSON.stringify(ring));
 
     await screenshot(wide,"overview-observed-inventory");
     await audit(wide,"Actual inventory receipt on Overview");

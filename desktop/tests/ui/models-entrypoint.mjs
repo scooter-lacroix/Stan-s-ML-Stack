@@ -84,10 +84,10 @@ function issue(condition,id,detail) {
 }
 
 async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none",colorScheme="dark",
-  sandbox="native",route="overview",blockedAsset=false,library=[],failLibrary=false}={}) {
+  platform="linux",sandbox="native",route="overview",blockedAsset=false,library=[],failLibrary=false,font=null,textSize=100}={}) {
   const page=await browser.newPage({viewport:{width,height},deviceScaleFactor,forcedColors,colorScheme,reducedMotion:"reduce"});
   page.setDefaultTimeout(6000);
-  const state={page,width,height,deviceScaleFactor,forcedColors,sandbox,requests:[],unexpected:[],errors:[],policy:[]};
+  const state={page,width,height,deviceScaleFactor,forcedColors,platform,sandbox,font,textSize,requests:[],unexpected:[],errors:[],policy:[]};
   page.on("pageerror",error=>state.errors.push(error.message));
   page.on("console",event=>{if(event.type()==="error"&&/Content Security Policy|Refused to (?:load|execute)/i.test(event.text()))state.policy.push(event.text());});
   await page.route("**/*",request=>{
@@ -98,9 +98,13 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
     if (blockedAsset&&url.pathname==="/model-catalog.css") {
       blockedAsset=false;return request.fulfill({status:503,body:"Local candidate asset unavailable"});
     }
-    return request.fulfill({...asset,headers:{"Content-Security-Policy":csp}});
+    // Alternate local desktop fonts and enlarged text are stress fixtures only;
+    // normal runs still serve the exact bundled CSS under the production CSP.
+    const body=url.pathname==="/app.css"&&font?Buffer.concat([asset.body,Buffer.from(
+      '\n:root{font-family:'+JSON.stringify(font)+',sans-serif;font-size:'+textSize+'%}')]):asset.body;
+    return request.fulfill({...asset,body,headers:{"Content-Security-Policy":csp}});
   });
-  await page.addInitScript(({catalog,sandbox,detail,list,owned,library,failLibrary,paging})=>{
+  await page.addInitScript(({catalog,platform,sandbox,detail,list,owned,library,failLibrary,paging})=>{
     const qa=window.modelQa={calls:[],violations:[],consent:"normal",mode:"normal",rows:library,failLibrary,wrongPage:false};
     let download;
     window.addEventListener("securitypolicyviolation",event=>{qa.violations.push({directive:event.effectiveDirective,origin:event.blockedURI});});
@@ -109,7 +113,7 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
     window.__TAURI__={core:{Channel:class{},invoke:async(name,args)=>{
       qa.calls.push([name,name==="model_download"?{request:args.request}:args??null]);
       switch (name) {
-        case "startup": return {platform:"linux",sandbox,version:"0.1.0",catalog,runtime:{available:null,detail:"Not checked yet"},capabilities:{},smokeRequired:true};
+        case "startup": return {platform,sandbox,version:"0.1.0",catalog,runtime:{available:null,detail:"Not checked yet"},capabilities:{},smokeRequired:true};
         case "probe_runtime":return {runtime,target,capabilities:{cargo:true,terminal:true}};
         case "ui_ready":if(args.componentCount===catalog.length)return null;break;
         case "model_search":
@@ -158,11 +162,12 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
       qa.rows=[owned];
       download.resolve(owned);download=null;
     };
-  },{catalog,sandbox,detail,list,owned,library,failLibrary,paging});
+  },{catalog,platform,sandbox,detail,list,owned,library,failLibrary,paging});
   if (process.env.AXE_CORE) await page.addInitScript({path:process.env.AXE_CORE});
   const start=performance.now();
   await page.goto(origin+"/#"+route);
-  await role(page,"CLI detected").waitFor();
+  if(platform==="linux")await role(page,"CLI detected").waitFor();
+  else await page.waitForFunction(()=>window.modelQa.calls.some(([name])=>name==="ui_ready"));
   await settle(page);
   state.bootMs=Number((performance.now()-start).toFixed(2));
   return state;
@@ -186,9 +191,9 @@ async function close(state,label) {
 }
 async function fit(page,label) {
   const frame=await page.evaluate(()=>{
-    const pane=document.querySelector(".workbench-scroll"),root=document.documentElement;
+    const pane=document.querySelector(".workbench-scroll"),root=document.documentElement,chrome=document.querySelector(".chrome");
     const panel=document.querySelector(".inference-nav-panel");
-    const opened=document.querySelector("#inference-nav").open;
+    const opened=document.querySelector("#inference-nav").open, trigger=document.querySelector("#inference-nav>summary");
     const r=panel.getBoundingClientRect();
     // ScrollWidth cannot detect text overpaint between flex siblings.
     const controls=[...document.querySelectorAll(".brand span,.navigation > a,#inference-nav > summary,#platform,#connection-label")];
@@ -204,16 +209,20 @@ async function fit(page,label) {
       if(x>2&&y>2)intersections.push({a:a.label,b:b.label,x:Math.round(x*10)/10,y:Math.round(y*10)/10});
     }
     return {width:innerWidth,height:innerHeight,dpr:devicePixelRatio,intersections,
+      chromeHeight:Math.ceil(chrome.getBoundingClientRect().height),chromeBottom:chrome.getBoundingClientRect().bottom,
+      scope:document.querySelector("#platform").textContent,connection:document.querySelector("#connection-label").textContent,
+      navLines:new Set([...document.querySelectorAll(".navigation>a,#inference-nav>summary")]
+        .map(node=>Math.round(node.getBoundingClientRect().top))).size,
       overflow:Math.max(root.scrollWidth-root.clientWidth,pane.scrollWidth-pane.clientWidth),
       paneOverflow:getComputedStyle(pane).overflowY,rootRange:root.scrollHeight-root.clientHeight,
-      panel:opened?{left:r.left,right:r.right,top:r.top,bottom:r.bottom}:null,
+      panel:opened?{left:r.left,right:r.right,top:r.top,bottom:r.bottom,anchorRight:trigger.getBoundingClientRect().right}:null,
       running:document.getAnimations().filter(a=>a.playState==="running").length};
   });
   issue(frame.overflow<=1,"horizontal-overflow",{label,...frame});
   issue(frame.intersections.length===0,"header-text-overpaint",{label,width:frame.width,overlap:frame.intersections});
   if(frame.width>=791)issue(frame.rootRange<=1&&["auto","scroll"].includes(frame.paneOverflow),
     "desktop-scroll-ownership",{label,...frame});
-  if(frame.panel)issue(frame.panel.left>=-.5&&frame.panel.right<=frame.width+.5&&frame.panel.top>=-.5&&frame.panel.bottom<=frame.height+.5,
+  if(frame.panel)issue(frame.panel.left>=-.5&&frame.panel.right<=frame.width+.5&&frame.panel.top>=frame.chromeBottom-1&&frame.panel.bottom<=frame.height+.5,
     "chooser-clipped",{label,...frame});
   assert.equal(frame.running,0);
   if(process.env.AXE_CORE) {
@@ -268,6 +277,42 @@ try {
       assert.ok(!requests.includes("/model-catalog.mjs")&&!requests.includes("/model-catalog.css"));
     });
   } else {
+  for(const [font,platform,sandbox,textSize,widths,height=760] of [
+    ["DejaVu Sans","linux","native",100,[1000,1024,1050,1051,1070,1100,1150,1200,1280]],
+    ["Noto Sans","linux","flatpak",112.5,[1050,1051,1100,1200,1280]],
+    ["Liberation Sans","windows","native",125,[1050,1051,1100,1200,1280]],
+    ["DejaVu Sans","linux","native",200,[600,1051,1280]],
+    ["DejaVu Sans","linux","native",200,[600,1051],480]
+  ]) {
+    const label="intrinsic-header-"+platform+"-"+sandbox+"-"+textSize+"-"+height;
+    await test(label,{width:widths[0],height,font,platform,sandbox,textSize,
+      forcedColors:textSize===200?"active":"none"},async state=>{
+      const {page}=state;
+      const expected=platform==="windows"?"Windows (this PC)":sandbox==="flatpak"?"Linux / Flatpak":"Linux workstation";
+      const observations=[];
+      for(const width of widths) {
+        await page.setViewportSize({width,height});
+        const closed=await fit(page,label+"-closed-"+width);
+        assert.equal(closed.scope,expected,"The actual boundary label must not be elided.");
+        assert.ok(closed.connection.trim(),"The connection badge remains informative.");
+        const summary=await keyboardChooser(page,"marketplace");
+        const open=await fit(page,label+"-open-"+width);
+        assert.equal(open.chromeHeight,closed.chromeHeight,"Opening the absolute menu must not move the workbench.");
+        if(width>=791)assert.ok(Math.abs(open.panel.right-open.panel.anchorRight)<=1,
+          "The menu must still align with Inference when it wraps to a new line.");
+        observations.push({closed,open});
+        if(width===1051||width===600)await evidence(page,label+"-"+width);
+        await page.keyboard.press("Escape");
+        assert.equal(await summary.evaluate(node=>!node.parentElement.open&&document.activeElement===node),true);
+      }
+      state.headerObservations=observations;
+      await keyboardChooser(page,"marketplace");
+      await page.keyboard.press("Enter");
+      await h1(page,"Model marketplace").waitFor();await rendered(page).waitFor();
+      assert.equal(await page.evaluate(()=>document.activeElement.id),"view");
+      await fit(page,label+"-selected-marketplace");
+    });
+  }
   for (const [width,height,scale,scheme] of [[600,480,1,"none"],[791,610,1,"none"],[850,650,1,"none"],
     [1050,650,1,"none"],[1051,650,1,"none"],[1440,900,1,"none"],[360,480,1,"light"],[300,480,2,"dark"]]) {
     const label="nav-"+width;
