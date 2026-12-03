@@ -147,6 +147,21 @@ try {
 
     const narrow=await open(300,480,{deviceScaleFactor:2,...(engine==="chromium"?{forcedColors:"active"}:{})});
     await narrow.evaluate(()=>document.documentElement.style.fontSize="200%");
+    // Native selects have a long intrinsic option width. Runner system fonts
+    // and a magnified profile must both fit without hiding document overflow.
+    for (const family of ["", "DejaVu Sans", "monospace"]) {
+      const geometry=await narrow.evaluate(f=>{
+        document.documentElement.style.fontFamily=f;
+        const b=selector=>document.querySelector(selector).getBoundingClientRect();
+        const brand=b(".chrome .brand"), scope=b(".chrome-scope"), box=b(".guide-card"), control=b("#windows-execution-target");
+        return {scroll:document.documentElement.scrollWidth,viewport:innerWidth,brand:brand.width,
+          overlap:brand.right>scope.left+.5 && scope.right>brand.left+.5 && brand.bottom>scope.top+.5 && scope.bottom>brand.top+.5,
+          controlRight:control.right,availableRight:box.right};
+      },family);
+      assert.ok(geometry.scroll<=geometry.viewport && geometry.brand>0 && !geometry.overlap
+        && geometry.controlRight<=geometry.availableRight+.5,JSON.stringify({family,geometry}));
+    }
+    await narrow.evaluate(()=>document.documentElement.style.fontFamily="");
     assert.equal((await measure(narrow)).overflow,false);
     assert.equal(await target(narrow).inputValue(),"native");
     await expectJump(narrow,"End",3);

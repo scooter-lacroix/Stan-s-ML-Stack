@@ -1,7 +1,7 @@
 # Windows model directory ACL qualification
 
 The private store validates the ACL returned for the same opened, non-reparse
-directory handle. It does not edit that ACL. The bounded self-relative
+directory handle. It does not edit ACLs on existing directories. A new app-owned directory is created atomically with the current account as owner and a protected inheritable owner-only DACL. The bounded self-relative
 descriptor reader is shared with the graphics staging gate. The graphics gate
 still requires a protected DACL and its exact single inherited-rights allow
 entry; that is not the Models policy.

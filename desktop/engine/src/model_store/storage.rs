@@ -50,11 +50,8 @@ impl Storage {
         })
     }
     pub(crate) fn lease(&self) -> Result<StoreLease> {
-        let app_data = self.app_data()?;
-        ensure_tree(app_data)?;
-        check_app_data(app_data)?;
-        ensure_tree(&self.root)?;
-        private_dir(&self.root)?;
+        prepare_app_data(self.app_data()?)?;
+        owned_dir(&self.root)?;
         let file = regular_open(&self.root.join("store.lock"), true, true)?;
         file.try_lock().map_err(|_| {
             err(
@@ -120,10 +117,16 @@ impl Storage {
         &self,
         cursor: Option<&ModelHandle>,
     ) -> Result<(Vec<ModelHandle>, Option<ModelHandle>)> {
+        let app = self.app_data()?;
+        if !dir_present(app)? {
+            return Ok((Vec::new(), None));
+        }
+        // A wrong-type or replaced app directory is not an empty library.
+        // Inspect the first app-owned component before trusting child absence.
+        check_app_data(app)?;
         let Some(root) = existing_dir(&self.root)? else {
             return Ok((Vec::new(), None));
         };
-        check_app_data(self.app_data()?)?;
         private_dir(&root)?;
         let Some(owned) = existing_dir(&root.join("owned"))? else {
             return Ok((Vec::new(), None));
@@ -396,6 +399,7 @@ fn validate_dir_chain(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(target_os = "linux")]
 fn ensure_tree(path: &Path) -> Result<()> {
     let mut chain = path
         .ancestors()
@@ -408,6 +412,22 @@ fn ensure_tree(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+fn prepare_app_data(path: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        ensure_tree(path)?;
+        check_app_data(path)
+    }
+    #[cfg(windows)]
+    {
+        // Storage::new admits only the application leaf of the actual known
+        // folder. Never create or modify the profile/known folder itself.
+        validate_dir_chain(path.parent().ok_or_else(storage_err)?).map_err(|_| {
+            err("storage", "The Windows Local AppData folder is missing or redirected. The private model store was not created.")
+        })?;
+        owned_dir(path)
+    }
 }
 fn check_app_data(path: &Path) -> Result<()> {
     #[cfg(windows)]
@@ -449,18 +469,17 @@ fn private_dir(path: &Path) -> Result<()> {
 }
 pub(crate) fn owned_dir(path: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
-    let result = {
+    {
         use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(path)
-    };
-    #[cfg(windows)]
-    let result = fs::create_dir(path);
-    match result {
-        Ok(()) => (),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-        Err(_) => return Err(storage_err()),
+        match fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(_) => return Err(storage_err()),
+        }
+        private_dir(path)
     }
-    private_dir(path)
+    #[cfg(windows)]
+    super::win_storage::ensure_private_dir(path)
 }
 
 pub(crate) fn plain_size(path: &Path) -> Result<Option<u64>> {

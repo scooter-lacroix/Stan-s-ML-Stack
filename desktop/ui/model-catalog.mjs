@@ -348,7 +348,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     const results=table.length?'<ul class="model-results">'+table.map(card).join("")+'</ul>'
       :'<p class="model-empty">'+(history.length?"No more models on this page. Return to the previous page."
         :"No managed model files are recorded here. Start by finding a model in the marketplace.")+'</p>';
-    return pager+legacyNote+results;
+    return pager+legacyNote+results+'<div class="actions">'+action("Refresh library","refresh-current","ghost")+'</div>';
   }
   function renderLibrary() {
     if (mounted?.route!=="models") return;
@@ -646,6 +646,9 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       }
       case "estimate":void readEstimate();break;
       case "refresh":void readLibrary({...libraryRetry,cursor:libraryRetry?.cursor??null,history:libraryRetry?.history??[],focus:true});break;
+      case "refresh-current":
+        if (store==="ready") void readLibrary({cursor:libraryPage.cursor,history:libraryPage.history,focus:true});
+        break;
       case "previous-page":{
         const {history}=libraryPage;
         if (store==="ready"&&history.length) void readLibrary({cursor:history.at(-1),history:history.slice(0,-1),focus:true});

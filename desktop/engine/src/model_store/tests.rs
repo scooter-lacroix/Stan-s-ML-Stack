@@ -1,10 +1,12 @@
+#[cfg(target_os = "linux")]
+use super::storage::Storage;
+#[cfg(windows)]
+use super::win_storage::tests::fixture_storage;
 use super::{
     download::{self, ArtifactSource},
-    hub,
-    storage::{self, Storage},
-    *,
+    hub, storage, *,
 };
-use std::{cell::RefCell, fs::File, io::Write, path::PathBuf, sync::atomic::AtomicBool};
+use std::{cell::RefCell, fs::File, io::Write, sync::atomic::AtomicBool};
 use ureq::{http::Response, Body};
 
 fn metadata_string(out: &mut Vec<u8>, data: &[u8]) {
@@ -111,15 +113,17 @@ impl ArtifactSource for Fixture {
             .unwrap())
     }
 }
-fn store(root: PathBuf) -> Storage {
-    Storage { root }
+#[cfg(target_os = "linux")]
+fn fixture_storage() -> (tempfile::TempDir, Storage) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Storage::new(tmp.path()).unwrap();
+    (tmp, store)
 }
 const TAG: &str = "\"exact-object-tag\"";
 
 #[test]
 fn synthetic_split_is_not_listed_until_all_shards_are_rehashed_and_published() {
-    let tmp = tempfile::tempdir().unwrap();
-    let storage = store(tmp.path().join("models"));
+    let (_fixture, storage) = fixture_storage();
     let local_data = [g(b"llama", 0, 2), g(b"llama", 1, 2)];
     let review = plan(&local_data);
     let handle = review.variant.id.handle();
@@ -189,8 +193,7 @@ fn synthetic_split_is_not_listed_until_all_shards_are_rehashed_and_published() {
 
 #[test]
 fn resumes_only_matching_staged_range_then_rehashes_whole_file() {
-    let tmp = tempfile::tempdir().unwrap();
-    let storage = store(tmp.path().join("models"));
+    let (_fixture, storage) = fixture_storage();
     let data = g(b"llama", 0, 1);
     let review = plan(std::slice::from_ref(&data));
     let handle = review.variant.id.handle();
@@ -240,8 +243,7 @@ fn resumes_only_matching_staged_range_then_rehashes_whole_file() {
 
 #[test]
 fn refuses_wrong_format_wrong_shard_wrong_checksum_and_abandoned_job_without_publishing() {
-    let tmp = tempfile::tempdir().unwrap();
-    let storage = store(tmp.path().join("models"));
+    let (_fixture, storage) = fixture_storage();
     for (data, wrong, expected) in [
         (vec![g(b"qwen2", 0, 1)], false, "format"),
         (vec![g(b"llama", 0, 2), g(b"llama", 0, 2)], false, "format"),
@@ -284,11 +286,12 @@ fn refuses_wrong_format_wrong_shard_wrong_checksum_and_abandoned_job_without_pub
 fn never_uses_redirected_store_or_replaces_an_occupied_leaf() {
     use std::os::unix::fs::symlink;
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("model");
+    let storage = Storage::new(tmp.path()).unwrap();
+    let root = &storage.root;
     let outside = tmp.path().join("outside");
     std::fs::create_dir(&outside).unwrap();
-    symlink(&outside, &root).unwrap();
-    assert!(store(root).lease().is_err());
+    symlink(&outside, root).unwrap();
+    assert!(storage.lease().is_err());
     assert_eq!(std::fs::read_dir(outside).unwrap().count(), 0);
     let source = tmp.path().join("a");
     let dest = tmp.path().join("b");
@@ -421,4 +424,20 @@ fn refuses_an_app_data_parent_that_grants_group_write() {
     let model = Storage::new(temporary.path()).unwrap();
     assert!(model.lease().is_err());
     assert!(!temporary.path().join("models-v1").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn absent_and_wrong_type_app_roots_are_distinct_without_writing() {
+    let temporary = tempfile::tempdir().unwrap();
+    let app = temporary.path().join("workbench");
+    let storage = Storage::new(&app).unwrap();
+    assert!(storage.list(None).unwrap().items.is_empty());
+    assert!(!app.exists());
+    std::fs::write(&app, b"not an app directory").unwrap();
+    assert_eq!(storage.list(None).unwrap_err().code, "storage");
+    assert_eq!(std::fs::read(&app).unwrap(), b"not an app directory");
+    std::fs::remove_file(&app).unwrap();
+    assert!(storage.list(None).unwrap().items.is_empty());
+    assert!(!app.exists());
 }

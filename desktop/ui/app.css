@@ -98,8 +98,8 @@ dialog .actions{justify-content:flex-end; margin-top:1rem}
 details[data-report-stream="diagnostics"] summary{color:var(--gold)}
 
 /* Native setup uses the same restrained surfaces as the existing workbench. */
-.native-target-picker{display:grid; gap:.28rem; color:var(--muted); font-size:.79rem; max-inline-size:28rem; min-inline-size:0}
-.native-target-picker select{max-inline-size:100%; min-block-size:2.5rem; border:1px solid #453a49; border-radius:9px; padding:.4rem .55rem; color:var(--ink); background:#1f1a23}
+.native-target-picker{display:grid; grid-template-columns:minmax(0,1fr); gap:.28rem; color:var(--muted); font-size:.79rem; max-inline-size:28rem; min-inline-size:0}
+.native-target-picker select{inline-size:100%; min-inline-size:0; max-inline-size:100%; min-block-size:2.5rem; border:1px solid #453a49; border-radius:9px; padding:.4rem .55rem; color:var(--ink); background:#1f1a23}
 .native-plan{display:grid; grid-template-columns:minmax(7em,1fr) minmax(0,2fr); margin:.7rem 0; gap:.35rem .65rem; overflow-wrap:anywhere}
 .native-plan dt{color:var(--muted); font-size:.78rem}
 .native-plan dd{margin:0; min-inline-size:0; font-size:.85rem}
@@ -192,7 +192,7 @@ dialog h2{font-size:1.55rem;line-height:1.13;letter-spacing:-.04em}
   #view:has(> [data-guide-controls]){padding-block-start:.75rem}
   [data-guide-controls]{margin:0 0 .58rem;align-items:end}
   [data-guide-controls]>span,[data-guide-controls]+.guide-layout>.guide-steps{display:none}
-  .guide-step-select{display:grid;flex:1;gap:.2rem;min-inline-size:0}
+  .guide-step-select{display:grid;grid-template-columns:minmax(0,1fr);flex:1;gap:.2rem;min-inline-size:0}
   .guide-step-select select{inline-size:100%;min-inline-size:0;min-block-size:2.3rem;padding:.28rem .42rem;border:1px solid #69605a;border-radius:4px;background:var(--raised);color:var(--ink);font-size:.87rem}
   [data-guide-controls] .button{flex:none;min-block-size:2.3rem}
   .page-head:has(+ [data-guide-controls]){margin-block-end:.48rem}
@@ -212,9 +212,20 @@ dialog h2{font-size:1.55rem;line-height:1.13;letter-spacing:-.04em}
   [data-guide-controls]+.guide-layout [data-guide-first]>.actions{margin-block-start:.58rem;padding-block-start:.48rem}
 }
 @media (max-width:390px){
-  [data-guide-controls]{display:grid;grid-template-columns:1fr auto}
-  .guide-step-select{display:contents}
-  .guide-step-select label{grid-column:1/-1}
+  /* Intrinsic wrapping also responds to enlarged system text: neither
+     workstation context nor Pause can squeeze a live control to zero. */
+  .chrome{display:flex;flex-wrap:wrap;align-items:center;gap:.25rem .5rem}
+  .chrome .brand{order:0;flex:0 1 auto;min-inline-size:0}
+  .chrome-scope{order:1;flex:1 1 auto;flex-flow:row wrap;align-items:center}
+  .chrome>.navigation{order:2;flex:1 0 100%}
+  [data-guide-controls]{display:flex;flex-wrap:wrap;align-items:end}
+  .guide-step-select{display:grid;flex:1 1 10em;min-inline-size:min(100%,10em)}
+  /* WebKit counts offscreen options of a closed native select as page ink
+     at large text sizes. Isolate this widget only; its native picker,
+     keyboard commands and outside focus outline remain available. */
+  .guide-step-select select{contain:paint}
+  [data-guide-controls]+.guide-layout #guide-step-title{grid-area:2/1/auto/-1}
+  [data-guide-controls]+.guide-layout .step-label{grid-area:1/1/auto/-1;margin-block-end:.28rem}
 }
 @media (forced-colors:active){
   .guide-step-select select{background:Field;color:FieldText;border-color:FieldText}
@@ -234,6 +245,7 @@ dialog h2{font-size:1.55rem;line-height:1.13;letter-spacing:-.04em}
 .inference-nav>summary::-webkit-details-marker{display:none}
 .inference-nav>summary span{color:var(--red);font-size:.95em}
 .inference-nav[data-current]>summary::after{content:"";position:absolute;inset:auto 0 0;height:3px;background:var(--red-solid)}
+.inference-nav:not([open])>.inference-nav-panel{display:none}
 .inference-nav-panel{position:absolute;z-index:9;inset:100% 0 auto auto;inline-size:min(20rem,92vw);max-block-size:min(60vh,22rem);overflow:auto;overscroll-behavior:contain;padding:.3rem;background:var(--rail);border:1px solid var(--line);border-top:2px solid var(--red-solid);border-radius:0 0 6px 6px;box-shadow:0 .65rem 1.6rem #0006}
 .navigation .inference-nav-panel a{display:grid;align-items:center;gap:.05rem;min-block-size:2.8rem;padding:.47rem .68rem;white-space:normal;word-break:break-word;border-inline-start:2px solid transparent}
 .navigation .inference-nav-panel a:hover,.navigation .inference-nav-panel a:focus-visible{background:var(--panel)}

@@ -13,15 +13,25 @@ const ACCESS_SYSTEM_SECURITY: u32 = 0x01000000;
 const FILE_RIGHTS: u32 = FILE_ALL_ACCESS | GENERIC_RIGHTS | ACCESS_SYSTEM_SECURITY;
 const MAX_MODEL_ACES: u16 = 16;
 
-pub(super) fn matches(descriptor: &[u8], user: &[u8]) -> bool {
-    let Some(dacl) = Dacl::read(descriptor) else {
-        return false;
-    };
-    if dacl.owner != user || !(1..=MAX_MODEL_ACES).contains(&dacl.count) {
-        return false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rejection {
+    UnreadableAcl,
+    DifferentOwner,
+    OutsideGrant,
+    NoGrant,
+}
+
+pub(super) fn verify(descriptor: &[u8], user: &[u8]) -> Result<(), Rejection> {
+    let dacl = Dacl::read(descriptor).ok_or(Rejection::UnreadableAcl)?;
+    if dacl.owner != user {
+        return Err(Rejection::DifferentOwner);
+    }
+    if !(1..=MAX_MODEL_ACES).contains(&dacl.count) {
+        return Err(Rejection::UnreadableAcl);
     }
     let mut has_grant = false;
-    dacl.all(|ace| {
+    let mut invalid = Rejection::UnreadableAcl;
+    if !dacl.all(|ace| {
         if ace.mask & !FILE_RIGHTS != 0 {
             return false;
         }
@@ -31,9 +41,16 @@ pub(super) fn matches(descriptor: &[u8], user: &[u8]) -> bool {
         let trusted =
             ace.trustee == user || ace.trustee == LOCAL_SYSTEM || ace.trustee == ADMINISTRATORS;
         // Never use a deny (or its position) to justify an outside grant.
-        has_grant |= trusted && ace.mask != 0;
-        trusted
-    }) && has_grant
+        if !trusted {
+            invalid = Rejection::OutsideGrant;
+            return false;
+        }
+        has_grant |= ace.mask != 0;
+        true
+    }) {
+        return Err(invalid);
+    }
+    has_grant.then_some(()).ok_or(Rejection::NoGrant)
 }
 
 #[cfg(test)]
@@ -45,15 +62,23 @@ mod tests {
     const CREATOR_OWNER: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0];
     const USERS: &[u8] = &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0];
 
+    fn matches(descriptor: &[u8], user: &[u8]) -> bool {
+        verify(descriptor, user).is_ok()
+    }
+
     type TestAce<'a> = (u8, u8, u32, &'a [u8]);
 
     fn descriptor(aces: &[TestAce<'_>]) -> Vec<u8> {
+        for_owner(USER, aces)
+    }
+
+    fn for_owner(owner: &[u8], aces: &[TestAce<'_>]) -> Vec<u8> {
         let mut bytes = vec![0; 20];
         bytes[0] = 1;
         bytes[2..4].copy_from_slice(&0x8004u16.to_le_bytes());
         bytes[4..8].copy_from_slice(&20u32.to_le_bytes());
-        bytes[16..20].copy_from_slice(&32u32.to_le_bytes());
-        bytes.extend_from_slice(USER);
+        bytes[16..20].copy_from_slice(&(20 + owner.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(owner);
         let acl_at = bytes.len();
         bytes.extend_from_slice(&[2, 0, 0, 0]);
         bytes.extend_from_slice(&(aces.len() as u16).to_le_bytes());
@@ -85,6 +110,16 @@ mod tests {
         entries.reverse();
         assert!(matches(&descriptor(&entries), USER));
         assert!(!matches(&descriptor(&entries), EVERYONE));
+    }
+
+    #[test]
+    fn administrators_are_not_the_current_owner_even_with_a_user_only_grant() {
+        let entries = [(0, 0x03, FILE_ALL_ACCESS, USER)];
+        assert_eq!(
+            verify(&for_owner(&ADMINISTRATORS, &entries), USER),
+            Err(Rejection::DifferentOwner)
+        );
+        assert_eq!(verify(&descriptor(&entries), USER), Ok(()));
     }
 
     #[test]

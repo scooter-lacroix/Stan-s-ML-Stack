@@ -423,6 +423,10 @@ try {
     const focused=await heading(page,"Installed models").evaluate(node=>node===document.activeElement);
     issue(focused,"paging-focus-lost","The new page heading did not receive focus.");
     assert.deepEqual((await calls(page,"model_list_owned")).at(-1),["model_list_owned",{request:{cursor:many[23].handle}}]);
+    const priorReads=(await calls(page,"model_list_owned")).length;
+    await role(page,"Refresh library").press("Enter");
+    await page.waitForFunction(n=>window.modelQa.calls.filter(x=>x[0]==="model_list_owned").length>n,priorReads);
+    assert.deepEqual((await calls(page,"model_list_owned")).at(-1),["model_list_owned",{request:{cursor:many[23].handle}}]);
     await control(page,"wrongPage",true);
     await role(page,"Previous page").press("Enter");
     await role(page,"Retry local library").waitFor();
