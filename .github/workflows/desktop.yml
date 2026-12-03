@@ -189,8 +189,8 @@ jobs:
 
   owner-cpu-once:
     name: Pinned Rusty Llama CPU backend only (exact owner opt-in; no retries)
-    # Earlier gated job 144061103304 had no runner or steps. This is the
-    # sole unused attempt; never rebind after any qualification has started.
+    # Approval is for one reviewed from/to transition. A skipped or
+    # completed job conveys no authorization for a later transition.
     if: >-
       github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == '1' &&
       github.event.before == 'cc4f235deadc23e1f7855bcadd111f8dc6367beb' &&
