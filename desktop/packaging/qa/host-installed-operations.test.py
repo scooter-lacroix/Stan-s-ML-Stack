@@ -99,6 +99,64 @@ class HostOperationsTest(unittest.TestCase):
         self.assertEqual(self.win.visible_text(node), "bounded witness")
         interface.assert_called_once_with(node, 0, 17)
 
+    def test_exact_status_text_interface_and_child_are_observed_only_on_owned_tree(self):
+        from models_installed import ZERO
+        roles = types.SimpleNamespace(TEXT=1, STATIC=2, LABEL=3, PARAGRAPH=4, STATUS_BAR=5)
+        self.win.atspi = types.SimpleNamespace(Role=roles, Text=types.SimpleNamespace(
+            get_text=lambda node, start, count: node.value[start:count]),
+            StateType=types.SimpleNamespace(SHOWING="showing"), CoordType=types.SimpleNamespace(SCREEN="screen"))
+        self.win.assert_target = Mock()
+        self.win.geometry = Mock(return_value=(16, 16, 1600, 1000))
+
+        def node(kind, value, *, visible=True, x=25, name=None):
+            control = Mock(value=value)
+            control.get_role.return_value = kind
+            control.get_name.return_value = name
+            control.get_text_iface.return_value = control
+            control.get_character_count.return_value = len(value)
+            control.get_state_set.return_value.contains.return_value = visible
+            control.get_component_iface.return_value.get_extents.return_value = types.SimpleNamespace(
+                x=x, y=25, width=90, height=15)
+            control.get_child_count.return_value = 0
+            return control
+
+        status = node(roles.STATUS_BAR, ZERO)
+        child = node(roles.STATIC, ZERO)
+        child.get_parent.return_value = status
+        # An exact summary twice in one status subtree is one witness,
+        # but a second independent exact node must never be silently picked.
+        self.win.owned_nodes = Mock(return_value=iter((status, child)))
+        expected = {"zero": (ZERO, (roles.STATUS_BAR, roles.STATIC), True)}
+        self.assertEqual(self.win.fixed_text_witnesses(expected)["zero"], {
+            "projection": "statusText", "showing": True, "inViewport": True,
+        })
+        child.get_parent.return_value = None
+        self.win.owned_nodes.return_value = iter((status, child))
+        with self.assertRaisesRegex(HOST.Unverified, "^ambiguous-owned-text-witness$"):
+            self.win.fixed_text_witnesses(expected)
+
+        status.get_text_iface.return_value = None
+        status.get_child_count.return_value = 1
+        status.get_child_at_index.return_value = child
+        child.get_parent.return_value = status
+        self.win.owned_nodes.return_value = iter((status, child))
+        self.assertEqual(self.win.fixed_text_witnesses(expected)["zero"]["projection"], "statusChildren")
+
+        hidden = node(roles.LABEL, ZERO, visible=False)
+        offscreen = node(roles.LABEL, ZERO, x=2000)
+        expected = {"zero": (ZERO, (roles.LABEL,), True)}
+        self.win.owned_nodes.return_value = iter((hidden,))
+        self.assertFalse(self.win.fixed_text_witnesses(expected)["zero"]["showing"])
+        self.win.owned_nodes.return_value = iter((offscreen,))
+        self.assertEqual(self.win.fixed_text_witnesses(expected)["zero"], {
+            "projection": "text", "showing": True, "inViewport": False,
+        })
+        self.win.assert_target.side_effect = HOST.Unverified("owned-window-input-boundary")
+        self.win.owned_nodes.reset_mock()
+        with self.assertRaisesRegex(HOST.Unverified, "^owned-window-input-boundary$"):
+            self.win.fixed_text_witnesses(expected)
+        self.win.owned_nodes.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

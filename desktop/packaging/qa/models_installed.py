@@ -11,6 +11,7 @@ import stat
 
 APP_ID = "io.github.scooterlacroix.RustyStack"
 ERROR = "The local model library could not be read."
+LOADING = "Checking your local model library…"
 EMPTY = "No managed model files are recorded here. Start by finding a model in the marketplace."
 ZERO = "Page 1 · 0 models shown · 0 B in listed files"
 OFFLINE = ("This Flatpak is offline by design. You can verify files already in its private library; "
@@ -65,6 +66,31 @@ def role_set(roles, *names):
     return tuple(role for name in names if (role := getattr(roles, name, None)) is not None)
 
 
+def expect_empty(window, text, buttons, prefix, checkpoint, wait_for):
+    expected = {
+        "empty": (EMPTY, text, False),
+        "zero": (ZERO, text, True),
+        "readError": (ERROR, text, False),
+        "loading": (LOADING, text, False),
+        "retry": ("Retry local library", buttons, False),
+    }
+    witness = window.evidence["modelEmptyView"] = {"phase": prefix, "loadingObserved": False}
+
+    def settled(*keys):
+        facts = window.fixed_text_witnesses(expected)
+        witness["current"] = facts
+        witness["loadingObserved"] |= facts["loading"]["showing"]
+        # A stale prior summary beside an error or loading indicator is not
+        # recovery. Require the exact final copy inside this owned viewport.
+        return (not any(facts[key]["showing"] for key in ("readError", "loading", "retry"))
+                and all(facts[key]["showing"] and facts[key]["inViewport"] for key in keys))
+
+    checkpoint(prefix + "-empty-copy")
+    wait_for(lambda: settled("empty"), "model-empty-state-not-visible", timeout=12)
+    checkpoint(prefix + "-zero-summary")
+    wait_for(lambda: settled("empty", "zero"), "model-zero-summary-not-visible", timeout=12)
+
+
 def operate(window, workspace, stage, mode, env, checkpoint, require, wait_for):
     roles = window.atspi.Role
     text = role_set(roles, "PARAGRAPH", "TEXT", "STATIC", "LABEL", "STATUS_BAR")
@@ -83,11 +109,6 @@ def operate(window, workspace, stage, mode, env, checkpoint, require, wait_for):
             node = window.find_control(label, where)
             return node and node.get_state_set().contains(window.atspi.StateType.SHOWING)
         wait_for(probe, "model-expected-visible-evidence", timeout=12)
-
-    def expect_empty():
-        visible_label(EMPTY, *text)
-        # Some AT-SPI versions expose the role=status text on its child.
-        visible_label(ZERO, *text)
 
     checkpoint("models-private-storage")
     if mode == "appimage":
@@ -110,7 +131,7 @@ def operate(window, workspace, stage, mode, env, checkpoint, require, wait_for):
 
     checkpoint("models-real-local-retry")
     window.click("Retry local library", *buttons)
-    expect_empty()
+    expect_empty(window, text, buttons, "models-retry", checkpoint, wait_for)
     require(not os.path.lexists(model_root), "model-list-must-not-create-storage")
     checkpoint("models-marketplace-navigation")
     window.click("Browse marketplace", *links)
@@ -138,7 +159,7 @@ def operate(window, workspace, stage, mode, env, checkpoint, require, wait_for):
     else:
         window.control("Find models", *buttons)
     window.click("Open model library", *links)
-    expect_empty()
+    expect_empty(window, text, buttons, "models-library-return", checkpoint, wait_for)
     return {"schema": 1, "status": "verified", "menu": "owned-native-input", "storageScope": storage_scope,
             "expectedStoreReadRefused": True, "recoveredEmptyCount": 0, "storeCreatedOnRead": False,
             "marketplace": result, "modelDownload": False, "selectedWslTested": False,

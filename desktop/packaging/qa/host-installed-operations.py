@@ -296,45 +296,70 @@ class NativeWindow:
     def focused(self):
         return self.x("getwindowfocus", "-f") == self.id
 
+    def a11y_endpoint(self):
+        return self.owner / "root/run/flatpak/at-spi-bus"
+
+    @staticmethod
+    def a11y_socket_identity(address):
+        info = address.lstat()
+        require(stat.S_ISSOCK(info.st_mode), "owned-atspi-proxy-not-socket")
+        return info.st_dev, info.st_ino
+
     def flatpak_a11y_peer(self):
-        """Use only the bus peer mounted by Flatpak for this exact process."""
+        """Match the real mounted socket and Flatpak launch metadata, not PPid."""
+        facts = self.evidence["flatpakProxy"] = {
+            "matchedUid": False, "matchedExecutable": False,
+            "matchedLaunchInstance": False, "stableSocket": False,
+        }
         try:
-            self.confinement.validate_flatpak(self.confinement.flatpak_metadata(self.owner),
-                                               self.commits, sub_sandbox=False)
+            app = self.confinement.flatpak_metadata(self.owner)
+            instance = self.confinement.validate_flatpak(app, self.commits, sub_sandbox=False)
         except (OSError, self.confinement.Unverified):
             raise Unverified("owned-atspi-flatpak-metadata") from None
-        address = self.owner / "root/run/flatpak/at-spi-bus"
+        address = self.a11y_endpoint()
         try:
-            if not stat.S_ISSOCK(address.lstat().st_mode):
-                raise Unverified("owned-atspi-proxy-not-socket")
+            endpoint = self.a11y_socket_identity(address)
             format_ = struct.Struct("iII")  # Linux struct ucred: pid_t, uid_t, gid_t.
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(1)
                 client.connect(os.fsencode(address))
                 pid, uid, _ = format_.unpack(client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, format_.size))
+                facts["matchedUid"] = pid > 1 and uid == os.geteuid()
+                require(facts["matchedUid"], "owned-atspi-proxy-peer")
+                process = self.owner.parent / str(pid)
+                expected = self.confinement.optional_inode(A11Y_PROXY)
+                ticks = self.confinement.generation(process)
+                facts["matchedExecutable"] = bool(expected) and self.confinement.stable_executable(process, expected)
+                require(facts["matchedExecutable"], "owned-atspi-proxy-executable")
+                try:
+                    # Flatpak 1.16.6's proxy launcher deliberately omits
+                    # G_SPAWN_DO_NOT_REAP_CHILD and puts the same app info into
+                    # the proxy's bwrap root. A detached PPid is legitimate.
+                    proxy = self.confinement.flatpak_metadata(process)
+                    peer_instance = self.confinement.validate_flatpak(proxy, self.commits, sub_sandbox=False)
+                except (OSError, self.confinement.Unverified):
+                    raise Unverified("owned-atspi-proxy-metadata") from None
+                facts["matchedLaunchInstance"] = bool(instance and peer_instance == instance)
+                require(facts["matchedLaunchInstance"], "owned-atspi-proxy-instance-mismatch")
+                self.assert_process()
+                facts["stableSocket"] = (self.a11y_socket_identity(address) == endpoint
+                                         and self.confinement.generation(process) == ticks
+                                         and self.confinement.stable_executable(process, expected))
+                require(facts["stableSocket"], "owned-atspi-proxy-changed")
+                return process, expected, ticks, endpoint
         except FileNotFoundError:
             return None
         except (PermissionError, ConnectionRefusedError, TimeoutError):
             raise Unverified("owned-atspi-proxy-not-connectable") from None
-        self.assert_process()
-        expected = self.confinement.optional_inode(A11Y_PROXY)
-        require(pid > 1 and uid == os.geteuid() and expected, "owned-atspi-proxy-peer")
-        for process in self.confinement.process_tree(self.process.pid):
-            if process.name != str(pid):
-                continue
-            ticks = self.confinement.generation(process)
-            require(self.confinement.stable_executable(process, expected)
-                    and ticks == self.confinement.generation(process), "owned-atspi-proxy-executable")
-            return process, expected, ticks
-        raise Unverified("owned-atspi-proxy-not-descendant")
 
     def assert_a11y_proxy(self):
         if self.a11y_proxy is None:
             return
-        process, expected, ticks = self.a11y_proxy
+        process, expected, ticks, endpoint = self.a11y_proxy
         try:
             same = (self.confinement.stable_executable(process, expected)
-                    and self.confinement.generation(process) == ticks)
+                    and self.confinement.generation(process) == ticks
+                    and self.a11y_socket_identity(self.a11y_endpoint()) == endpoint)
         except (self.confinement.Unverified, OSError):
             same = False
         require(same, "owned-atspi-proxy-changed")
@@ -396,38 +421,103 @@ class NativeWindow:
         require(len(matching) <= 1, "ambiguous-owned-atspi-application")
         return matching[0] if matching else None
 
-    def visible_text(self, node):
-        # Text/markup/diagnostics are never emitted. Avoid reading a large
-        # text control when all witnesses are short fixed UI labels.
+    def text_projection(self, node, *, status=False):
+        # Text/markup/diagnostics are never emitted. Bound text reads to fixed
+        # witnesses, not arbitrary node contents. Status is opt-in because some
+        # WebKit versions also expose the same live text as a child.
         label = node.get_name() or ""
-        if not label and node.get_role() in (self.atspi.Role.TEXT, self.atspi.Role.STATIC,
-                                              self.atspi.Role.LABEL, self.atspi.Role.PARAGRAPH):
+        if label:
+            return (" ".join(label.split()), "name") if len(label) <= 180 else ("", "none")
+        source = "none"
+        role = self.atspi.Role
+        ordinary = (role.TEXT, role.STATIC, role.LABEL, role.PARAGRAPH)
+        is_status = status and node.get_role() == getattr(role, "STATUS_BAR", None)
+        if node.get_role() in ordinary or is_status:
             text = node.get_text_iface()
             if text:
                 count = text.get_character_count()
                 if 0 < count <= 180:
-                    # GI returns an Accessible wrapper for the interface.
-                    # Accessible.get_text() is a legacy no-argument getter;
-                    # explicitly dispatch the range read to Atspi.Text.
+                    # Accessible.get_text() is the legacy interface getter.
                     label = self.atspi.Text.get_text(text, 0, count) or ""
-        return " ".join(label.split()) if len(label) <= 180 else ""
+                    source = "statusText" if is_status else "text"
+        if not label and is_status:
+            count = node.get_child_count()
+            if 0 < count <= 8:
+                nodes = [node.get_child_at_index(i) for i in range(count)]
+                if all(child is not None and child.get_role() in ordinary for child in nodes):
+                    parts = [self.text_projection(child)[0] for child in nodes]
+                    if all(parts):
+                        label, source = " ".join(parts), "statusChildren"
+        return (" ".join(label.split()), source) if 0 < len(label) <= 180 else ("", "none")
 
-    def find_control(self, text, roles, *, predicate=None):
-        queue, seen, matches = [self.application], 0, []
+    def visible_text(self, node):
+        return self.text_projection(node)[0]
+
+    def owned_nodes(self):
+        queue, seen = [self.application], 0
         while queue:
             node = queue.pop()
             if node is None:
                 continue
             seen += 1
             require(seen <= 1400, "owned-atspi-tree-bound")
-            if (predicate(node) if predicate is not None
-                    else node.get_role() in roles and self.visible_text(node) == text):
-                matches.append(node)
+            yield node
             child_count = node.get_child_count()
             require(0 <= child_count <= 300, "owned-atspi-child-bound")
             queue.extend(node.get_child_at_index(index) for index in reversed(range(child_count)))
+
+    def find_control(self, text, roles, *, predicate=None):
+        matches = [node for node in self.owned_nodes() if (
+            predicate(node) if predicate is not None
+            else node.get_role() in roles and self.visible_text(node) == text)]
         require(len(matches) <= 1, "ambiguous-owned-control")
         return matches[0] if matches else None
+
+    def fixed_text_witnesses(self, expected):
+        """Allowlisted facts for known fixed text, under the already-owned AT-SPI app."""
+        self.assert_target()
+        matches = {key: [] for key in expected}
+        role = self.atspi.Role
+        status_role = getattr(role, "STATUS_BAR", None)
+        allowed = {kind for _, roles, _ in expected.values() for kind in roles}
+        allow_status = status_role is not None and status_role in allowed
+        for node in self.owned_nodes():
+            kind = node.get_role()
+            if kind not in allowed:
+                continue
+            actual, via = self.text_projection(node, status=allow_status)
+            if not actual:
+                continue
+            for key, (label, roles, prefer_status) in expected.items():
+                if kind in roles and actual == label and (via not in ("statusText", "statusChildren") or prefer_status):
+                    matches[key].append((node, via, kind == status_role))
+
+        viewport = self.geometry()
+        evidence = {}
+        state = self.atspi.StateType.SHOWING
+        for key, candidates in matches.items():
+            # WebKit can expose both a live status container and its text
+            # child. When both express the exact same fixed status, verify
+            # their parent/child relationship before treating them as one.
+            statuses = [(node, via) for node, via, is_status in candidates if is_status]
+            if expected[key][2] and len(statuses) == 1 and len(candidates) > 1:
+                status_node = statuses[0][0]
+                if all(node.get_parent() == status_node for node, _, is_status in candidates if not is_status):
+                    candidates = [(status_node, statuses[0][1], True)]
+            require(len(candidates) <= 1, "ambiguous-owned-text-witness")
+            fact = {"projection": "none", "showing": False, "inViewport": False}
+            if candidates:
+                node, source, _ = candidates[0]
+                fact["projection"] = source
+                fact["showing"] = bool(node.get_state_set().contains(state))
+                component = node.get_component_iface()
+                if fact["showing"] and viewport and component:
+                    box = component.get_extents(self.atspi.CoordType.SCREEN)
+                    left, top, width, height = viewport
+                    fact["inViewport"] = (box.width > 0 and box.height > 0 and box.x < left + width
+                        and box.y < top + height and box.x + box.width > left and box.y + box.height > top)
+            evidence[key] = fact
+        return evidence
 
     def control(self, text, *roles, timeout=15):
         return wait_for(lambda: self.find_control(text, roles), "expected-owned-control", timeout)

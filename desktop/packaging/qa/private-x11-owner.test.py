@@ -70,7 +70,7 @@ class FlatpakWindow(unittest.TestCase):
         self.win.frame_matches_window = Mock(return_value=False)
         self.assertIsNone(self.win.find_application())
         self.win.frame_matches_window.assert_not_called()
-        self.win.flatpak_a11y_peer.return_value = (Path("/proc/5389"), (1, 2), "84")
+        self.win.flatpak_a11y_peer.return_value = (Path("/proc/5389"), (1, 2), "84", (1, 3))
         self.assertIsNone(self.win.find_application())
         self.win.frame_matches_window.assert_called_once_with(app)
         self.win.frame_matches_window.return_value = True
@@ -100,32 +100,48 @@ class FlatpakWindow(unittest.TestCase):
         with self.assertRaisesRegex(HOST.Unverified, "^ambiguous-owned-atspi-toplevel$"):
             self.win.frame_matches_window(app)
 
-    def test_only_exact_launcher_descended_signed_a11y_proxy_may_match(self):
+    def test_daemonized_a11y_proxy_requires_exact_mounted_socket_and_instance(self):
         proxy = Path("/proc/5389")
-        self.win.process = SimpleNamespace(pid=222)
         self.win.commits = ("a" * 64, "b" * 64)
         self.win.confinement = Mock(Unverified=RuntimeError)
         self.win.confinement.optional_inode.return_value = (1, 8)
         self.win.confinement.generation.return_value = "89"
         self.win.confinement.stable_executable.return_value = True
-        self.win.confinement.process_tree.return_value = [self.win.owner]
+        self.win.confinement.flatpak_metadata.side_effect = lambda process: {
+            self.win.owner: "exact-app-record", proxy: "socket-peer-record"
+        }[process]
         client = Mock()
         client.__enter__ = Mock(return_value=client)
         client.__exit__ = Mock(return_value=None)
         client.getsockopt.return_value = HOST.struct.pack("iII", 5389, HOST.os.geteuid(), 0)
-        with patch.object(HOST.Path, "lstat", return_value=SimpleNamespace(st_mode=HOST.stat.S_IFSOCK)), patch.object(
+        info = SimpleNamespace(st_mode=HOST.stat.S_IFSOCK, st_dev=2, st_ino=5)
+        with patch.object(HOST.Path, "lstat", return_value=info), patch.object(
             HOST.socket, "socket", return_value=client,
         ):
-            with self.assertRaisesRegex(HOST.Unverified, "^owned-atspi-proxy-not-descendant$"):
+            self.win.confinement.validate_flatpak.side_effect = [str(10247), str(101)]
+            with self.assertRaisesRegex(HOST.Unverified, "^owned-atspi-proxy-instance-mismatch$"):
                 self.win.flatpak_a11y_peer()
-            self.win.confinement.process_tree.return_value.append(proxy)
-            self.assertEqual(self.win.flatpak_a11y_peer(), (proxy, (1, 8), "89"))
+            self.assertFalse(self.win.evidence["flatpakProxy"]["matchedLaunchInstance"])
+            self.win.confinement.validate_flatpak.side_effect = [str(10247), str(10247)]
+            self.assertEqual(self.win.flatpak_a11y_peer(), (proxy, (1, 8), "89", (2, 5)))
+            self.assertTrue(all(self.win.evidence["flatpakProxy"].values()))
             self.win.confinement.validate_flatpak.assert_called_with(
-                self.win.confinement.flatpak_metadata.return_value, self.win.commits, sub_sandbox=False)
+                "socket-peer-record", self.win.commits, sub_sandbox=False)
+            self.win.confinement.process_tree.assert_not_called()
+            self.win.confinement.validate_flatpak.side_effect = [str(10247)]
             self.win.confinement.stable_executable.return_value = False
             with self.assertRaisesRegex(HOST.Unverified, "^owned-atspi-proxy-executable$"):
                 self.win.flatpak_a11y_peer()
         client.connect.assert_called_with(b"/proc/10247/root/run/flatpak/at-spi-bus")
+
+    def test_proxy_mounted_socket_replacement_never_retains_authority(self):
+        self.win.confinement = Mock(Unverified=RuntimeError)
+        self.win.confinement.stable_executable.return_value = True
+        self.win.confinement.generation.return_value = "89"
+        self.win.a11y_proxy = (Path("/proc/5389"), (1, 8), "89", (2, 5))
+        with patch.object(self.win, "a11y_socket_identity", return_value=(2, 6)):
+            with self.assertRaisesRegex(HOST.Unverified, "^owned-atspi-proxy-changed$"):
+                self.win.assert_a11y_proxy()
 
     def test_helper_writes_only_bits_and_rejects_non_private_session_before_xlib(self):
         with patch.object(XRES, "private_display", return_value=False), patch.object(
