@@ -102,6 +102,7 @@ jobs:
           node desktop/tests/ui/advanced-install-smoke.mjs
           node desktop/tests/ui/windows-guide-layout.mjs
           python3 -B desktop/packaging/qa/models_installed.test.py
+          python3 -B desktop/packaging/qa/marketplace_installed.test.py
           python3 -B desktop/packaging/qa/inference_installed.test.py
           node desktop/tests/ui/model-catalog.mjs
           EXPECT_PAGING=1 node desktop/tests/ui/models-entrypoint.mjs "$GITHUB_WORKSPACE" "$RUNNER_TEMP/models-entrypoint"
@@ -528,6 +529,9 @@ jobs:
         id: host-operations
         env:
           QA_PACKAGE: ${{ matrix.package }}
+          # External read-only Hub metadata, not a deterministic quality gate.
+          # No weights or new job; never enable the network-denied Flatpak.
+          QA_MARKET_METADATA: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == '1' && matrix.package == 'appimage' && contains(github.event.pull_request.body, format('Qualify public Marketplace metadata without weights at {0}.', github.event.pull_request.head.sha)) }}
         run: |
           native_args=(--qualify-models)
           case "$QA_PACKAGE" in
@@ -555,6 +559,10 @@ jobs:
           source="$(git rev-parse HEAD)"
           test "$source" = "$GITHUB_SHA"
           native_args+=(--qualify-inference-at "$source")
+          if [[ "$QA_MARKET_METADATA" == true ]]; then
+            test "$QA_PACKAGE" = appimage
+            native_args+=(--qualify-marketplace-at "$source")
+          fi
           cli=rusty-stack/target/debug/rusty-stack
           digest="$(sha256sum "$cli" | cut -d ' ' -f 1)"
           /usr/bin/python3 -B desktop/packaging/qa/host-installed-operations.py "$QA_PACKAGE" \

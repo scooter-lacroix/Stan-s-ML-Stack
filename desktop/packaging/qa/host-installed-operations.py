@@ -848,8 +848,37 @@ def receipt(options):
             "mode": options.mode, "packageSource": options.package_source, "companionSource": options.companion_source}
 
 
+def qualify_external_marketplace(command, env, owner, confinement, workspace, info, atspi, glib_error):
+    """Run after deterministic receipts; External Hub failures are non-gating."""
+    from marketplace_installed import operate as market_operate, ubuntu_26
+
+    def checkpoint(stage):
+        info["stage"] = stage
+
+    checkpoint("market-ordinary-host")
+    try:
+        with Path("/etc/os-release").open(encoding="utf-8") as release:
+            contents = release.read(4097)
+        require(len(contents) <= 4096 and ubuntu_26(contents), "market-requires-ordinary-ubuntu-26")
+        checkpoint("market-owned-app-launch")
+        with confinement.ordinary_process(command, env) as process:
+            window = NativeWindow(atspi, confinement, process, owner, checkpoint,
+                                  package="appimage", evidence=info)
+            market_operate(window, workspace, env, info, checkpoint, require, wait_for)
+    except Unverified as error:
+        info.update(status="unverified", reason=str(error))
+    except Exception as error:
+        info.update(status="unverified", reason=exception_reason(error, glib_error))
+
+
+
 def probe(options, workspace):
     report = receipt(options)
+    marketplace = getattr(options, "qualify_marketplace_at", None) is not None
+    if marketplace:
+        from marketplace_installed import CONTRACT_VERSION
+        report["externalMarketplace"] = {"status": "notRun", "contractVersion": CONTRACT_VERSION,
+                                         "reason": "deterministic-qualification-incomplete"}
     glib_error = ()
 
     def checkpoint(stage):
@@ -903,6 +932,11 @@ def probe(options, workspace):
                     window, workspace, stage, options.package, env, checkpoint, require, wait_for,
                 )
             report.update(operate(window, stage, options.mode, checkpoint))
+        if marketplace:
+            info = report["externalMarketplace"] = {"status": "unverified", "contractVersion": CONTRACT_VERSION}
+            qualify_external_marketplace(
+                command, env, owned_app, confinement, workspace, info, Atspi, glib_error,
+            )
         checkpoint("complete")
         report.update(status="verified", inputMethod="private-native-x11-xtest",
                       displayProof="owned window and accessible visible result",
@@ -962,6 +996,8 @@ def main():
                         help="also check the installed Models UI and prove its real private store scope")
     parser.add_argument("--qualify-inference-at", metavar="EXACT_PACKAGE_SHA",
                         help="also check the installed read-only inference routes for this exact package source")
+    parser.add_argument("--qualify-marketplace-at", metavar="EXACT_PACKAGE_SHA",
+                        help="one non-gating live public Hub metadata check in this exact Ubuntu 26 AppImage")
     parser.add_argument("--private-workspace", type=Path, help=argparse.SUPPRESS)
     options = parser.parse_args()
     if (not sys.platform.startswith("linux") or os.geteuid() == 0
@@ -974,6 +1010,11 @@ def main():
         from inference_installed import selected_source
         if not selected_source(options.qualify_inference_at, options.package_source):
             parser.error("installed inference qualification requires the exact package source")
+    if options.qualify_marketplace_at is not None:
+        from marketplace_installed import selected_source
+        if not selected_source(options.qualify_marketplace_at, options.package_source,
+                               options.package, options.mode):
+            parser.error("live Marketplace qualification requires the exact same-source AppImage")
     if same and options.companion_source is not None:
         parser.error("same-sha mode builds its companion from the package source")
     if not same and (not re.fullmatch(r"[0-9a-f]{40}", options.companion_source or "")
@@ -1013,6 +1054,8 @@ def main():
             args.append("--qualify-models")
         if options.qualify_inference_at is not None:
             args.extend(("--qualify-inference-at", options.qualify_inference_at))
+        if options.qualify_marketplace_at is not None:
+            args.extend(("--qualify-marketplace-at", options.qualify_marketplace_at))
         args.extend(("--private-workspace", str(workspace)))
         try:
             with subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

@@ -2,7 +2,7 @@
 //! No renderer-provided filesystem paths, network endpoints, tokens, or code.
 pub(crate) mod chat_metadata;
 mod compare;
-pub use compare::{CompareRequest, VariantComparison};
+pub use compare::{CompareRequest, ComparisonPackaging, PlanningBasis, VariantComparison};
 mod download;
 mod gguf;
 mod hub;
