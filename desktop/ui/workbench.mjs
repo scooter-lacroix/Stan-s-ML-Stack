@@ -44,10 +44,10 @@ export function controlRoom({target,runtime,detail,tone,source,count,guideLabel,
   showWelcome=false,native=false,inventory=noInventory(),activity=noActivity(),primaryMarkup,browseMarkup,refreshMarkup="",targetMarkup=""}) {
   return '<header class="page-head control-room-head"><div><p class="eyebrow"><span>01</span> / Workspace</p><h1 id="page-title">Control room</h1></div>'
     +'<div class="target-stamp"><span class="instrument-label">Execution target</span><strong id="signal-target" data-signal-target>'+esc(target)+'</strong></div></header>'
-    +'<section class="signal-console" aria-labelledby="inventory-title"><div class="signal-context"><p class="instrument-label"><span class="channel-mark" aria-hidden="true"></span>Installation evidence</p>'
+    +'<section class="signal-console" aria-labelledby="inventory-title"><div class="signal-context"><p class="instrument-label">Installation evidence</p>'
     +'<h2 id="inventory-title">Component inventory</h2><p class="inventory-reading" id="overview-inventory-reading">'+esc(inventory.label)+'</p>'
     +'<p class="quiet" id="overview-inventory-description">'+esc(inventory.detail)+'</p><div id="overview-inventory-items">'+inventoryEvidence(inventory)+'</div><div class="actions">'+primaryMarkup+browseMarkup+'</div></div>'
-    +'<div class="connection-strip"><p class="instrument-label">Connection</p><div class="connection-signal"><span id="overview-runtime-state" class="'+esc(tone)+'">'+esc(runtime)+'</span></div>'
+    +'<div class="connection-strip" role="group" aria-labelledby="overview-connection-label"><div class="connection-summary"><p class="instrument-label" id="overview-connection-label">Connection</p><p id="overview-runtime-state" class="'+esc(tone)+'">'+esc(runtime)+'</p></div>'
     +'<p id="overview-runtime-description" class="quiet">'+esc(detail)+'</p>'+(refreshMarkup?'<div class="actions">'+refreshMarkup+'</div>':'')
     +'<div id="session-target"'+(targetMarkup?' class="target-control"':'')+'>'+targetMarkup+'</div></div></section>'
     +'<div class="workspace-rack"><section class="receipt-rack" aria-labelledby="receipt-title"><div class="section-rule"><h2 id="receipt-title">Latest activity</h2><span>This session</span></div>'
