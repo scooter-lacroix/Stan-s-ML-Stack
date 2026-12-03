@@ -145,6 +145,7 @@ fn blocked(planned: &super::CasePlan, reason: Unavailable) -> CaseReport {
 pub(crate) async fn run(
     backend: &dyn TuningBackend,
     plan: Plan,
+    memory: crate::inference_service::MemoryApproval,
     cancel: &watch::Receiver<bool>,
     progress: &(dyn Fn(Progress) + Send + Sync),
 ) -> RunReport {
@@ -159,7 +160,7 @@ pub(crate) async fn run(
     let prepared = bounded(
         deadline,
         cancel,
-        backend.prepare(&plan.target, cancel.clone(), deadline),
+        backend.prepare(&plan.target, memory, cancel.clone(), deadline),
     )
     .await;
     let mut skip = prepared.as_ref().err().copied();
@@ -189,7 +190,7 @@ pub(crate) async fn run(
             entry.reason,
             Some(
                 Unavailable::ActiveService
-                    | Unavailable::MemoryNotVerified
+                    | Unavailable::MemoryReviewChanged
                     | Unavailable::IdentityChanged
                     | Unavailable::WorkerUnavailable
                     | Unavailable::Deadline

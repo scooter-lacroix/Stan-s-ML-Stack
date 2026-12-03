@@ -28,7 +28,7 @@ const origin="http://rusty-tuning.test";
 const browser=process.env.TUNING_TEST_ENGINE==="wpe"?await webkit.launch():
   await chromium.launch({executablePath:process.env.CHROMIUM_BIN||undefined,args:["--disable-dev-shm-usage"]});
 
-async function open(width,empty) {
+async function open(width,empty,resourceState="healthy") {
   const page=await browser.newPage({viewport:{width,height:640},reducedMotion:"reduce"});
   page.setDefaultTimeout(5000);
   await page.route("**/*",async route=>{
@@ -37,12 +37,17 @@ async function open(width,empty) {
     await route.fulfill({status:200,contentType:asset.type,
       headers:{"content-security-policy":"default-src 'self'; object-src 'none'; base-uri 'none'"},body:asset.data});
   });
-  await page.addInitScript(({empty})=>{
+  await page.addInitScript(({empty,resourceState})=>{
     const fingerprints={modelReceiptSha256:"a".repeat(64),runtimeSha256:"b".repeat(64),hardwareSha256:"c".repeat(64),environmentSha256:"d".repeat(64)};
     const fixed=(threads=8)=>({settings:[{parameter:"cpuThreads",value:threads}]});
     const target={id:"local-model",model:"Local fixture model",backend:"llamaCpp",runtime:"Verified fixture runtime",
-      device:"Fixture CPU (not real)",fingerprint:fingerprints,maxContextTokens:1024,baseline:fixed(),
+      device:"Fixture CPU (not real)",fingerprint:fingerprints,maxContextTokens:1024,modelFileBytes:128*1048576,baseline:fixed(),
       parameters:[{parameter:"cpuThreads",values:[1,4,8]}]};
+    const memory={modelFileBytes:target.modelFileBytes,
+      hostAvailableBytes:resourceState==="unknown"?null:resourceState==="pressure"?8*1048576:4096*1048576,
+      cgroupHeadroomBytes:resourceState==="pressure"?0:null,
+      cgroupState:resourceState==="unknown"?"unavailable":resourceState==="pressure"?"limited":"noVisibleLimit",
+      requiresAcknowledgement:resourceState!=="healthy"};
     let seq=0,latest=null,profile=null,active=null;
     const fixture=window.tuningFixture={
       empty,calls:[], pending:()=>active!==null,
@@ -73,10 +78,11 @@ async function open(width,empty) {
               for(const threads of request.search.alternatives)cases.push({kind:"candidate",profile:fixed(threads)});
               cases.push({kind:"baselineRepeat",profile:fixed()});
             }
-            return latest={id:"tuning-"+(++seq),target:copy(target),cases,workload:request.workload};
+            return latest={id:"tuning-"+(++seq),target:copy(target),cases,workload:request.workload,memory};
           }
           case "inference_tuning_run":{
-            if(!args.confirmed||args.planId!==latest?.id)throw new Error("Missing exact fixture approval");
+            if(!args.confirmed||args.planId!==latest?.id||args.memoryAcknowledged!==latest.memory.requiresAcknowledgement)
+              throw new Error("Missing exact fixture approval or required acknowledgement");
             args.progress.onmessage({runId:args.planId,stage:"measuring",recordedSamples:1,samplesPerCase:latest.workload.repeats,
               caseIndex:0,caseCount:latest.cases.length});
             return new Promise(resolve=>{active={plan:latest,end:resolve};});
@@ -100,7 +106,7 @@ async function open(width,empty) {
         }
       }
     };
-  },{empty});
+  },{empty,resourceState});
   await page.goto(origin);
   return page;
 }
@@ -174,6 +180,43 @@ try {
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth===document.documentElement.clientWidth),true);
       assert.deepEqual(errors,[]);
     } finally {await page.close();}
+  }
+  for(const resourceState of ["pressure","unknown"]){
+    const page=await open(600,false,resourceState);
+    const review=page.locator("#tuning-review");
+    const run=page.getByRole("button",{name:"Start reviewed benchmark",exact:true});
+    const choose=page.getByRole("button",{name:"Review benchmark",exact:true});
+    const check=review.getByRole("checkbox",{name:"I understand this benchmark may use significant memory or fail."});
+    try{
+      await choose.click();
+      await review.getByText("Local model files",{exact:true}).waitFor();
+      await review.getByText("Linux available RAM",{exact:true}).waitFor();
+      await review.getByText("App group RAM headroom",{exact:true}).waitFor();
+      await review.getByText(resourceState==="pressure"?
+        /model files are larger than at least one current RAM reading/:/At least one memory reading is unavailable/).waitFor();
+      await accessible(page,resourceState+" memory review");
+      assert.equal(await run.isDisabled(),true);
+      assert.equal(await check.isChecked(),false);
+      await check.evaluate(node=>{
+        node.checked=true;node.dispatchEvent(new InputEvent("input",{bubbles:true}));node.checked=false;
+      });
+      assert.equal(await run.isDisabled(),true);
+      assert.equal(await page.evaluate(()=>window.tuningFixture.calls.includes("inference_tuning_run")),false);
+      await check.focus();
+      await page.keyboard.press("Space");
+      assert.equal(await run.isEnabled(),true);
+      await review.getByRole("button",{name:"Cancel review",exact:true}).click();
+      await choose.click();
+      await check.waitFor();
+      assert.equal(await run.isDisabled(),true);
+      assert.equal(await check.isChecked(),false);
+      await check.check();
+      await run.click();
+      await page.getByText(/Measuring the requested workload/).waitFor();
+      await page.evaluate(()=>window.tuningFixture.finish({cancelled:false}));
+      await page.getByRole("heading",{name:"Benchmark results",exact:true}).waitFor();
+      assert.equal(await page.evaluate(()=>window.tuningFixture.calls.filter(v=>v==="inference_tuning_run").length),1);
+    }finally{await page.close();}
   }
   console.log("Benchmark & Tune owned-worker UI fixture passed: no eligible target, bounds, explicit preview, focus and Escape, optional evidence, apply/revert, stale identity, cancellation and compact/wide layout.");
 } finally {

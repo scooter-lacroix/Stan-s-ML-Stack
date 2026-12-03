@@ -467,6 +467,7 @@ pub(crate) async fn inference_tuning_preview(
 pub(crate) async fn inference_tuning_run(
     plan_id: String,
     confirmed: bool,
+    memory_acknowledged: bool,
     progress: Channel<tuning::Progress>,
     workbench: State<'_, Workbench>,
     inference: State<'_, InferenceCommands>,
@@ -479,6 +480,9 @@ pub(crate) async fn inference_tuning_run(
         .get()
         .ok_or("Review an eligible local benchmark first.")?
         .clone();
+    state
+        .tuning
+        .check_run_consent(&plan_id, memory_acknowledged)?;
     let services = inference
         .services
         .get()
@@ -490,7 +494,13 @@ pub(crate) async fn inference_tuning_run(
             .reviewed_activity(&workbench.operation, ReviewKind::Benchmark, &plan_id)?;
 
     tauri::async_runtime::spawn(owned_work::run_tuning(
-        services, state, plan_id, confirmed, progress, ticket, activity,
+        services,
+        state,
+        plan_id,
+        memory_acknowledged,
+        progress,
+        ticket,
+        activity,
     ))
     .await
     .map_err(|_| "Could not complete the owned benchmark operation.".to_owned())?

@@ -14,7 +14,7 @@ const reasons = Object.freeze({
   readyBaselineRequired:"Start a managed Rusty Llama service with an installed model and an explicit context size. After it is ready, stop it to establish a baseline.",
   explicitContextRequired:"In the inference workspace choose an explicit context size of 17 tokens or more, then start and stop that service before benchmarking.",
   activeService:"An app-owned inference service is active. Stop it yourself before trying again.",
-  memoryNotVerified:"Desktop could not verify free system RAM at least equal to the model files’ size. Passing this check does not guarantee that the run will fit.",
+  memoryReviewChanged:"Memory conditions changed since review. Review the current readings before another run.",
   unsupportedBackend:"This runtime has not proved the required benchmark protocol or options.",
   identityChanged:"The model, runtime, or device has changed. Refresh and review a new plan.",
   workerUnavailable:"The owned worker could not start, complete, or be confirmed stopped.",
@@ -51,9 +51,38 @@ function usableTarget(target) {
   return target && id(target.id) && Object.hasOwn(backendName,target.backend) &&
     ["model","runtime","device"].every(key=>typeof target[key]==="string"&&target[key].length>0&&target[key].length<=160) &&
     same(target.fingerprint,target.fingerprint) && Number.isSafeInteger(target.maxContextTokens) && target.maxContextTokens>=17 &&
+    Number.isSafeInteger(target.modelFileBytes)&&target.modelFileBytes>0 &&
     Array.isArray(target.parameters) && target.parameters.length<=6 &&
     target.parameters.every(entry=>Object.hasOwn(parameters,entry.parameter)&&Array.isArray(entry.values)&&
       entry.values.length<=8&&entry.values.every(Number.isSafeInteger)) && Array.isArray(target.baseline?.settings);
+}
+
+function memoryFacts(memory,fileBytes) {
+  if(!memory||memory.modelFileBytes!==fileBytes)return null;
+  const {hostAvailableBytes,cgroupHeadroomBytes,cgroupState,requiresAcknowledgement}=memory;
+  const validBytes=value=>Number.isSafeInteger(value)&&value>=0;
+  if((hostAvailableBytes!==null&&!validBytes(hostAvailableBytes))||
+    !["limited","noVisibleLimit","unavailable"].includes(cgroupState)||
+    (cgroupState==="limited"?!validBytes(cgroupHeadroomBytes):cgroupHeadroomBytes!==null))return null;
+  const pressure=(hostAvailableBytes!==null&&hostAvailableBytes<fileBytes)||
+    (cgroupState==="limited"&&cgroupHeadroomBytes<fileBytes);
+  const unknown=hostAvailableBytes===null||cgroupState==="unavailable";
+  if(requiresAcknowledgement!==(pressure||unknown))return null;
+  return {...memory,pressure,unknown};
+}
+
+function renderMemoryReview(facts) {
+  const measured=bytes=>bytes===null?"Unknown":bytes<1048576?number(bytes)+" bytes":valueOf(bytes,"MiB");
+  const group=facts.cgroupState==="noVisibleLimit"?"No visible limit":measured(facts.cgroupHeadroomBytes);
+  const notice=facts.pressure?
+    "The model files are larger than at least one current RAM reading. Free memory or change the setup before testing if possible.":
+    facts.unknown?"At least one memory reading is unavailable. Desktop cannot estimate the pressure from that source.":"";
+  return '<dl class="tuning-metrics"><div><dt>Local model files</dt><dd>'+esc(measured(facts.modelFileBytes))
+    +'</dd></div><div><dt>Linux available RAM</dt><dd>'+esc(measured(facts.hostAvailableBytes))
+    +'</dd></div><div><dt>App group RAM headroom</dt><dd>'+esc(group)+'</dd></div></dl>'
+    +'<p class="quiet">File size is not resident RAM. The runtime may map files or offload some work. These readings do not measure VRAM, reserve memory, or predict model fit.</p>'
+    +(facts.requiresAcknowledgement?'<p id="tuning-memory-warning">'+notice+'</p><label>'
+      +'<input type="checkbox" id="tuning-memory-ack" aria-describedby="tuning-memory-warning"> I understand this benchmark may use significant memory or fail.</label>':"");
 }
 
 function workloadMatches(actual,expected) {
@@ -178,7 +207,8 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     results.querySelectorAll("button").forEach(node=>disabled(node,localLock||Boolean(context.blocked)));
     get("workstation-busy").hidden=!context.blocked;
     const confirm=get("review")?.querySelector('[data-tuning-action="confirm"]');
-    disabled(confirm,Boolean(context.blocked));
+    disabled(confirm,Boolean(context.blocked||review?.memory?.requiresAcknowledgement&&!review.memoryAcknowledged));
+    disabled(get("memory-ack"),Boolean(context.blocked));
     const bar=get("progress");
     bar.hidden=!run;
     if(run) {
@@ -205,7 +235,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     const node=get("review");if(!node)return;
     node.hidden=!review;
     if(!review){node.replaceChildren();sync();return;}
-    const {plan,kind}=review;
+    const {plan,kind,memory}=review;
     const title=kind==="run"?"Review isolated benchmark":kind==="revert"?"Review profile revert":"Review measured profile";
     const body=kind==="run"
       ? '<p>'+plan.workload.promptTokens+' prompt tokens · '+plan.workload.generateTokens+' requested output tokens · '
@@ -214,7 +244,8 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       : '<dl class="tuning-metrics"><div><dt>Before</dt><dd>'+esc(settings(plan.before))+'</dd></div><div><dt>After</dt><dd>'+esc(settings(plan.after))+'</dd></div></dl>';
     node.innerHTML='<h2 tabindex="-1" id="tuning-review-title">'+title+'</h2><p>'+esc(plan.target.model)
       +' · '+esc(backendName[plan.target.backend])+' · '+esc(plan.target.device)+'</p>'+body
-      +'<p class="quiet">'+(kind==="run"?"This starts a separate worker with the approved local model. It will not stop, reuse or change your service. The current RAM check is only a floor based on model file sizes. The run may still use significant memory or fail.":"This changes the next matching app-owned launch only. No running service or user file changes.")+'</p>'
+      +'<p class="quiet">'+(kind==="run"?"This starts a separate worker with the approved local model. It will not stop, reuse or change your service.":"This changes the next matching app-owned launch only. No running service or user file changes.")+'</p>'
+      +(kind==="run"?renderMemoryReview(memory):"")
       +(kind==="run"?'<p class="quiet">Finish any install or update you already opened in a terminal before starting. Desktop cannot see when an external terminal finishes.</p>':"")
       +'<div class="actions">'+action("dismiss","Cancel review")+action("confirm",kind==="run"?"Start reviewed benchmark":kind==="revert"?"Revert for future launch":"Apply for future launch","primary")+'</div>';
     sync();
@@ -300,13 +331,17 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
         (kind==="run"&&(!Array.isArray(plan.cases)||!(plan.cases.length>=1&&plan.cases.length<=5)||!workloadMatches(plan.workload,request.workload)))) {
         throw new Error("The benchmark preview was not for this verified model and runtime.");
       }
-      review={plan,kind,origin:button};
+      const memory=kind==="run"?memoryFacts(plan.memory,current.modelFileBytes):null;
+      if(kind==="run"&&(!memory||plan.target.modelFileBytes!==current.modelFileBytes))
+        throw new Error("The benchmark review did not contain valid memory readings for this model receipt.");
+      review={plan,kind,memory,memoryAcknowledged:false,origin:button};
     } catch(cause){if(pending===reading)error(text(cause));}
     finally {if(pending===reading){pending=null;showReview();}}
   }
   async function confirm(){
     if(!review||busy()||context.blocked)return;
-    const {plan,kind}=review;
+    const {plan,kind,memory,memoryAcknowledged}=review;
+    if(memory?.requiresAcknowledgement&&!memoryAcknowledged)return;
     review=null;error(null);
     if(kind==="run"){
       const active=run={id:plan.id,progress:null,cancelling:false};
@@ -319,9 +354,9 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
             ||update.caseIndex<0||update.caseIndex>=update.caseCount||update.caseCount>5)return;
           active.progress=update;sync();
         };
-        const response=await invoke("inference_tuning_run",{planId:plan.id,confirmed:true,progress});
+        const response=await invoke("inference_tuning_run",{planId:plan.id,confirmed:true,memoryAcknowledged,progress});
         if(response?.id!==plan.id||!usableTarget(response?.target)||!same(response.target.fingerprint,plan.target.fingerprint)||
-          response.target.id!==plan.target.id||!Array.isArray(response.cases)||response.cases.length!==plan.cases.length||
+          response.target.id!==plan.target.id||response.target.modelFileBytes!==plan.target.modelFileBytes||!Array.isArray(response.cases)||response.cases.length!==plan.cases.length||
           !workloadMatches(response.workload,plan.workload)||
           !response.cases.every(entry=>Array.isArray(entry.samples)&&entry.samples.length<=5)) {
           throw new Error("No benchmark report could be verified for this plan.");
@@ -378,7 +413,13 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     else if(name==="apply"||name==="revert")void preview(name,button);
   }
   function input(event){
-    if(!event.isTrusted||busy()||review||context.blocked)return;
+    if(!event.isTrusted||busy()||context.blocked)return;
+    if(review){
+      if(review.memory?.requiresAcknowledgement&&event.target===get("memory-ack")){
+        review.memoryAcknowledged=event.target.checked;sync();
+      }
+      return;
+    }
     const field=event.target,key=field.id.slice("tuning-".length),value=field.value;
     if(Object.hasOwn(limit,key)){workload[key]=field.valueAsNumber;return;}
     if(key==="pattern"){if(["prose","code","table"].includes(value))workload.pattern=value;return;}

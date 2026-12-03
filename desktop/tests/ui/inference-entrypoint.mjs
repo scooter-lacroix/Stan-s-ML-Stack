@@ -139,7 +139,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       api.run=null;
     };
     const summary=(name,args)=>name==="inference_service_watch"?{channel:typeof args.events?.onmessage==="function"}:
-      name==="inference_chat_stream"?{requestId:args.requestId}:name==="inference_tuning_run"?{planId:args.planId,confirmed:args.confirmed}:args??null;
+      name==="inference_chat_stream"?{requestId:args.requestId}:name==="inference_tuning_run"?{planId:args.planId,confirmed:args.confirmed,memoryAcknowledged:args.memoryAcknowledged}:args??null;
     window.__TAURI__={core:{Channel:class{},async invoke(name,args){
       api.calls.push([name,summary(name,args)]);
       switch(name){
@@ -196,7 +196,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           if(!baseline)return {targets:[],profiles:[],unavailable:"readyBaselineRequired"};
           tuningTarget??={id:"owned-inference-benchmark",backend:"llamaCpp",model:activeModel.repo,
             runtime:example?"Owner fork (sample)": "Pinned runtime fixture",
-            device:example?"Example local workstation":"Observed fixture device",maxContextTokens:4096,
+            device:example?"Example local workstation":"Observed fixture device",maxContextTokens:4096,modelFileBytes:128*1048576,
             fingerprint:{modelReceiptSha256:example?"3f41baf303e966c48d451568bd38c2653315f84687ab2674af7b7f642ce17410":"4".repeat(64),
               runtimeSha256:"5".repeat(64),hardwareSha256:"6".repeat(64),environmentSha256:"7".repeat(64)},
             baseline:{settings:example?[{parameter:"cpuThreads",value:8}]:[]},
@@ -212,7 +212,9 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
             cases.push({kind:"candidate",profile:{settings:[{parameter:"cpuThreads",value:4}]}},
               {kind:"baselineRepeat",profile:tuningTarget.baseline});
           }
-          plan={id:"approved-fixture-plan",target:tuningTarget,workload,cases};
+          plan={id:"approved-fixture-plan",target:tuningTarget,workload,cases,
+            memory:{modelFileBytes:tuningTarget.modelFileBytes,hostAvailableBytes:4*1024**3,cgroupHeadroomBytes:null,
+              cgroupState:"noVisibleLimit",requiresAcknowledgement:false}};
           if(api.pauseNextPreview){
             api.pauseNextPreview=false;
             const reviewed=plan;
@@ -224,7 +226,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           if(!example||args.request.kind!=="useCandidate"||args.request.runId!==plan?.id||args.request.caseIndex!==1)break;
           return {id:"sample-profile-review",target:tuningTarget,before:tuningTarget.baseline,after:plan.cases[1].profile};
         case "inference_tuning_run":
-          if(!plan||args.planId!==plan.id||args.confirmed!==true||typeof args.progress?.onmessage!=="function")break;
+          if(!plan||args.planId!==plan.id||args.confirmed!==true||args.memoryAcknowledged!==false||typeof args.progress?.onmessage!=="function")break;
           return new Promise((resolve,reject)=>{api.run={resolve,reject,progress:args.progress};});
       }
       throw Error("Missing or malformed fixture IPC: "+name);
@@ -561,7 +563,7 @@ try{
     assert.equal(await role(page,"Start reviewed benchmark").evaluate(node=>node===document.activeElement),true);
     await page.keyboard.press("Enter");
     await expectCalls(page,"inference_tuning_run",1);
-    assert.deepEqual(await calls(page,"inference_tuning_run"),[["inference_tuning_run",{planId:"approved-fixture-plan",confirmed:true}]]);
+    assert.deepEqual(await calls(page,"inference_tuning_run"),[["inference_tuning_run",{planId:"approved-fixture-plan",confirmed:true,memoryAcknowledged:false}]]);
     await fire(page,"measure");
     await text(page,"Benchmark results").waitFor();
     await text(page,"Owned process RAM peak").waitFor();

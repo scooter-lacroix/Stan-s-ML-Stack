@@ -9,6 +9,7 @@ pub mod llama_protocol;
 mod manager;
 mod metrics;
 mod runner;
+use crate::inference_service::{MemoryApproval, MemoryReview};
 pub use contract::*;
 pub use manager::{InteractivePlan, ManagerAuthority};
 pub use metrics::*;
@@ -28,9 +29,16 @@ pub type AdapterFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Unavailabl
 /// Dropping either the start future or worker must stop/reap only its owned process.
 pub trait TuningBackend: Send + Sync {
     fn inventory(&self) -> AdapterFuture<'_, Inventory>;
+
+    /// One on-demand reading from the same kernel source as interactive launch.
+    fn review_memory(&self, model_file_bytes: u64) -> AdapterFuture<'_, MemoryReview> {
+        Box::pin(async move { Ok(MemoryReview::observe(model_file_bytes).await) })
+    }
+
     fn prepare<'a>(
         &'a self,
         target: &'a Target,
+        memory: MemoryApproval,
         cancel: watch::Receiver<bool>,
         deadline: Instant,
     ) -> AdapterFuture<'a, Box<dyn TuningSweep + 'a>>;
@@ -75,6 +83,7 @@ pub struct Plan {
     pub id: String,
     pub target: Target,
     pub workload: Workload,
+    pub memory: MemoryReview,
     pub cases: Vec<CasePlan>,
     pub maximum_seconds: u64,
     pub warmups_per_case: u8,
@@ -169,6 +178,26 @@ impl State {
         self.applied
             .as_ref()
             .filter(|entry| &entry.target == target)
+    }
+
+    fn reviewed_run(&self, id: &str, acknowledged: bool) -> Result<MemoryApproval, String> {
+        if self.active.is_some() {
+            return Err("Finish or cancel the active benchmark.".into());
+        }
+        let plan = self
+            .run_plan
+            .as_ref()
+            .filter(|plan| plan.id == id)
+            .ok_or("The benchmark plan expired. Review the current settings again.")?;
+        if plan.memory.requires_acknowledgement && !acknowledged {
+            return Err(
+                "Acknowledge the memory advisory for this reviewed benchmark before starting."
+                    .into(),
+            );
+        }
+        plan.memory
+            .approve(acknowledged)
+            .map_err(|error| error.to_string())
     }
 
     fn reserve_review(&mut self) -> Result<u64, String> {
@@ -275,15 +304,31 @@ impl InferenceTuning {
             .ok_or_else(|| Unavailable::IdentityChanged.to_string())
     }
 
+    async fn memory_review(&self, model_file_bytes: u64) -> Result<MemoryReview, String> {
+        let observed = tokio::time::timeout(
+            Duration::from_secs(8),
+            self.backend.review_memory(model_file_bytes),
+        )
+        .await
+        .unwrap_or(Err(Unavailable::Deadline))
+        .map_err(|reason| reason.to_string())?;
+        if observed.model_file_bytes != model_file_bytes {
+            return Err(Unavailable::IdentityChanged.to_string());
+        }
+        Ok(observed)
+    }
+
     pub async fn preview(&self, request: RunRequest) -> Result<Plan, String> {
         let reservation = self.state()?.reserve_review()?;
         let target = self.lookup(&request.target_id).await?;
         let cases = runner::lay_out(&request, &target)?;
+        let memory = self.memory_review(target.model_file_bytes).await?;
         let mut state = self.state()?;
         let plan = Plan {
             id: state.finish_review(reservation)?,
             target,
             workload: request.workload,
+            memory,
             cases,
             maximum_seconds: RUN_SECONDS,
             warmups_per_case: 1,
@@ -292,25 +337,25 @@ impl InferenceTuning {
         Ok(plan)
     }
 
+    /// Check before the view consumes its confirmation. It still needs the
+    /// same plan id and performs the same check again when taking the plan.
+    pub fn check_run_consent(&self, id: &str, acknowledged: bool) -> Result<(), String> {
+        self.state()?.reviewed_run(id, acknowledged).map(drop)
+    }
+
     pub async fn run(
         &self,
         id: &str,
         confirmed: bool,
+        memory_acknowledged: bool,
         progress: &(dyn Fn(Progress) + Send + Sync),
     ) -> Result<RunReport, String> {
         if !confirmed || !valid_id(id) {
             return Err("Review and confirm an actual benchmark plan first.".into());
         }
-        let (plan, cancel, _active) = {
+        let (plan, memory, mut cancel, _active) = {
             let mut state = self.state()?;
-            if state.active.is_some() {
-                return Err("Finish or cancel the active benchmark.".into());
-            }
-            if !state.run_plan.as_ref().is_some_and(|plan| plan.id == id) {
-                return Err(
-                    "The benchmark plan expired. Review the current settings again.".into(),
-                );
-            }
+            let memory = state.reviewed_run(id, memory_acknowledged)?;
             let plan = state.run_plan.take().ok_or("The benchmark plan expired.")?;
             let (signal, cancel) = watch::channel(false);
             state.active = Some((id.to_owned(), signal));
@@ -319,12 +364,20 @@ impl InferenceTuning {
                 owner: self,
                 id: id.to_owned(),
             };
-            (plan, cancel, active)
+            (plan, memory, cancel, active)
         };
-        if self.lookup(&plan.target.id).await? != plan.target {
+        let (current, resources) = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|cancelled| *cancelled) => return Err(Unavailable::Cancelled.to_string()),
+            evidence = async { tokio::join!(self.lookup(&plan.target.id), self.memory_review(plan.target.model_file_bytes)) } => evidence,
+        };
+        if current? != plan.target {
             return Err(Unavailable::IdentityChanged.to_string());
         }
-        let report = runner::run(&*self.backend, plan, &cancel, progress).await;
+        memory
+            .accept_current(resources?)
+            .map_err(|_| Unavailable::MemoryReviewChanged.to_string())?;
+        let report = runner::run(&*self.backend, plan, memory, &cancel, progress).await;
         self.state()?.recent = Some(report.clone());
         Ok(report)
     }

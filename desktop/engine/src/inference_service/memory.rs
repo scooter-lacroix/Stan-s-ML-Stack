@@ -22,7 +22,6 @@ pub struct MemoryReview {
     pub requires_acknowledgement: bool,
 }
 
-#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Signal {
     NoPressureObserved,
@@ -30,7 +29,6 @@ enum Signal {
     Unknown,
 }
 
-#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
 impl Signal {
     fn for_reading(file_bytes: u64, reading: Option<u64>) -> Self {
         match reading {
@@ -63,7 +61,6 @@ impl MemoryReview {
         review
     }
 
-    #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
     fn signals(self) -> [Signal; 2] {
         [
             Signal::for_reading(self.model_file_bytes, self.host_available_bytes),
@@ -98,10 +95,7 @@ impl MemoryReview {
                     .into(),
             ));
         }
-        Ok(MemoryApproval {
-            #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
-            reviewed: self,
-        })
+        Ok(MemoryApproval { reviewed: self })
     }
 }
 
@@ -109,7 +103,6 @@ impl MemoryReview {
 /// that the model fits, or permission to bypass validation of the model.
 #[derive(Clone, Copy)]
 pub struct MemoryApproval {
-    #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
     reviewed: MemoryReview,
 }
 
@@ -121,8 +114,7 @@ impl MemoryApproval {
         self.accept_current(read(verified_model_bytes))
     }
 
-    #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
-    fn accept_current(self, current: MemoryReview) -> Result<(), ServiceError> {
+    pub(crate) fn accept_current(self, current: MemoryReview) -> Result<(), ServiceError> {
         if self.reviewed.model_file_bytes != current.model_file_bytes {
             return Err(ServiceError::Stale(
                 "The verified model size changed after review. Review this launch again.".into(),

@@ -184,6 +184,7 @@ pub struct Target {
     pub device: String,
     pub fingerprint: Fingerprint,
     pub max_context_tokens: u32,
+    pub model_file_bytes: u64,
     pub baseline: Profile,
     pub parameters: Vec<SupportedParameter>,
 }
@@ -195,6 +196,7 @@ impl Target {
         }
         if !valid_id(&self.id)
             || !self.fingerprint.verified()
+            || self.model_file_bytes == 0
             || ![&self.model, &self.runtime, &self.device]
                 .into_iter()
                 .all(|s| label(s))
@@ -239,7 +241,7 @@ pub enum Unavailable {
     ReadyBaselineRequired,
     ExplicitContextRequired,
     ActiveService,
-    MemoryNotVerified,
+    MemoryReviewChanged,
     UnsupportedBackend,
     IdentityChanged,
     WorkerUnavailable,
@@ -255,7 +257,7 @@ impl std::fmt::Display for Unavailable {
             Self::ReadyBaselineRequired => "Start a managed Rusty Llama service with an installed model, wait for it to be ready, then stop it cleanly to establish a baseline.",
             Self::ExplicitContextRequired => "Start and stop the managed service with an explicit reviewed context size of at least 17 tokens before benchmarking.",
             Self::ActiveService => "An app-owned service is active. Stop it yourself before starting an isolated benchmark.",
-            Self::MemoryNotVerified => "The worker could not verify available host RAM at least equal to the model files’ size. Passing this floor does not prove the run will fit.",
+            Self::MemoryReviewChanged => "Memory conditions changed since this benchmark was reviewed. Review current readings before another run.",
             Self::UnsupportedBackend => "This runtime could not prove the supported benchmark protocol and parameters.",
             Self::IdentityChanged => "The model, runtime, device or execution identity changed. Make a new plan.",
             Self::WorkerUnavailable => "The isolated worker could not start or complete its owned operation.",

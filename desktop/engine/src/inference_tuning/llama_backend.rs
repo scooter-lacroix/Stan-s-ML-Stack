@@ -4,7 +4,10 @@ use super::{
     llama_protocol, AdapterFuture, Backend, Inventory, Pattern, Profile, Sample, Target,
     TuningBackend, TuningSweep, TuningWorker, Unavailable, Workload,
 };
-use crate::inference_http::{HttpError, JsonEndpoint, OwnedHttpGrant, OwnedTransport, SseEndpoint};
+use crate::{
+    inference_http::{HttpError, JsonEndpoint, OwnedHttpGrant, OwnedTransport, SseEndpoint},
+    inference_service::MemoryApproval,
+};
 use std::sync::Arc;
 use tokio::{sync::watch, time::Instant};
 
@@ -19,6 +22,7 @@ pub trait OwnedLlamaAuthority: Send + Sync {
     fn prepare<'a>(
         &'a self,
         target: &'a Target,
+        memory: MemoryApproval,
         cancel: watch::Receiver<bool>,
         deadline: Instant,
     ) -> AdapterFuture<'a, Box<dyn OwnedLlamaSweep + 'a>>;
@@ -43,6 +47,7 @@ impl TuningBackend for LlamaBenchmark {
     fn prepare<'a>(
         &'a self,
         target: &'a Target,
+        memory: MemoryApproval,
         cancel: watch::Receiver<bool>,
         deadline: Instant,
     ) -> AdapterFuture<'a, Box<dyn TuningSweep + 'a>> {
@@ -50,7 +55,7 @@ impl TuningBackend for LlamaBenchmark {
             if target.backend != Backend::LlamaCpp {
                 return Err(Unavailable::UnsupportedBackend);
             }
-            let sweep = self.0.prepare(target, cancel, deadline).await?;
+            let sweep = self.0.prepare(target, memory, cancel, deadline).await?;
             Ok(Box::new(LlamaSweep(sweep)) as Box<dyn TuningSweep>)
         })
     }

@@ -15,11 +15,6 @@ pub(super) fn pinned(fp: &ServiceFingerprint) -> bool {
     fp.source_revision == RUSTY_LLAMA_SOURCE_REVISION
         && fp.artifact_sha256 == RUSTY_LLAMA_ARCHIVE_SHA256
 }
-pub(super) fn check_floor(ram: u64, bytes: u64) -> Result<(), Unavailable> {
-    (bytes != 0 && ram >= bytes)
-        .then_some(())
-        .ok_or(Unavailable::MemoryNotVerified)
-}
 pub(super) fn selection_id(stopped: &StoppedServiceEvidence) -> Result<String, ServiceError> {
     let id = stopped
         .fingerprint
@@ -101,6 +96,7 @@ pub(super) fn target(
             environment_sha256: fp.gpu_scope_sha256.clone(),
         },
         max_context_tokens: context,
+        model_file_bytes: model.variant.bytes,
         baseline,
         parameters,
     };
@@ -179,9 +175,6 @@ mod tests {
             .values,
             [1, 2]
         );
-        assert_eq!(check_floor(42, 42), Ok(()));
-        assert_eq!(check_floor(41, 42), Err(Unavailable::MemoryNotVerified));
-        assert_eq!(check_floor(100, 0), Err(Unavailable::MemoryNotVerified));
     }
 
     #[test]

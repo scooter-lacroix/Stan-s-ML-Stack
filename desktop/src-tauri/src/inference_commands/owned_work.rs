@@ -120,7 +120,7 @@ pub(super) async fn run_tuning(
     services: Arc<service::InferenceServices>,
     binding: Arc<Binding>,
     plan: String,
-    confirmed: bool,
+    memory_acknowledged: bool,
     chan: Channel<tuning::Progress>,
     ticket: ViewTicket,
     activity: Activity,
@@ -132,7 +132,9 @@ pub(super) async fn run_tuning(
         }
     };
     let close = ticket.clone();
-    let run = binding.tuning.run(&plan, confirmed, &notify);
+    let run = binding
+        .tuning
+        .run(&plan, true, memory_acknowledged, &notify);
     tokio::pin!(run);
     let mut close = close;
     let result = tokio::select! {

@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Read},
-    path::{Component, Path, PathBuf},
+    path::Path,
 };
 
 pub(super) struct Scope {
@@ -95,107 +95,4 @@ pub(super) async fn current() -> Result<Scope, Unavailable> {
         .ok()
         .flatten()
         .ok_or(Unavailable::IdentityChanged)
-}
-
-fn memory_in_kib(data: &str) -> Option<u64> {
-    let mut fields = value("MemAvailable:", data)?.split_whitespace();
-    let value = fields.next()?.parse::<u64>().ok()?;
-    if fields.next() != Some("kB") || fields.next().is_some() {
-        return None;
-    }
-    value.checked_mul(1024)
-}
-
-fn cgroup_path(report: &str) -> Option<PathBuf> {
-    let mut lines = report.lines();
-    let path = Path::new(lines.next()?.strip_prefix("0::")?);
-    if lines.next().is_some() || !path.is_absolute() {
-        return None;
-    }
-    let mut result = PathBuf::from("/sys/fs/cgroup");
-    let mut depth = 0;
-    for element in path.components() {
-        match element {
-            Component::RootDir => {}
-            Component::Normal(part) if depth < 16 => {
-                result.push(part);
-                depth += 1;
-            }
-            _ => return None,
-        }
-    }
-    Some(result)
-}
-
-fn limit(maximum: &str, used: &str) -> Option<Option<u64>> {
-    if maximum.trim() == "max" {
-        return Some(None);
-    }
-    Some(Some(
-        maximum
-            .trim()
-            .parse::<u64>()
-            .ok()?
-            .saturating_sub(used.trim().parse::<u64>().ok()?),
-    ))
-}
-
-fn readable_memory() -> Option<u64> {
-    let procfs = bounded("/proc/meminfo", 8 * 1024).ok()?;
-    let mut available = memory_in_kib(&procfs)?;
-    let report = bounded("/proc/self/cgroup", 4096).ok()?;
-    let directory = cgroup_path(&report)?;
-    let root = Path::new("/sys/fs/cgroup");
-    // Observe all visible ancestors so the tighter enclosing memory.max
-    // cannot be lost. Cgroup v1, fabricated paths and incomplete evidence
-    // are deliberately unavailable on this diagnostic, not unlimited RAM.
-    for group in directory
-        .ancestors()
-        .take_while(|path| path.starts_with(root))
-    {
-        match bounded(group.join("memory.max"), 64) {
-            Ok(maximum) => {
-                let current = bounded(group.join("memory.current"), 64).ok()?;
-                if let Some(headroom) = limit(&maximum, &current)? {
-                    available = available.min(headroom);
-                }
-            }
-            Err(e) if group == root && e.kind() == io::ErrorKind::NotFound => {
-                bounded(root.join("cgroup.controllers"), 512).ok()?;
-            }
-            Err(_) => return None,
-        }
-    }
-    Some(available)
-}
-
-pub(super) async fn ram_headroom() -> Result<u64, Unavailable> {
-    tokio::task::spawn_blocking(readable_memory)
-        .await
-        .ok()
-        .flatten()
-        .ok_or(Unavailable::MemoryNotVerified)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn uses_reported_units_and_denies_bad_hierarchy() {
-        assert_eq!(
-            memory_in_kib("MemAvailable: 1024 kB\nMemFree: 64 kB"),
-            Some(1 << 20)
-        );
-        assert_eq!(memory_in_kib("MemAvailable: 1024 MB"), None);
-        assert_eq!(
-            cgroup_path("0::/user.slice/user-1.scope\n").unwrap(),
-            Path::new("/sys/fs/cgroup/user.slice/user-1.scope")
-        );
-        assert!(cgroup_path("0::/../../other\n").is_none());
-        assert!(cgroup_path("9:memory:/\n0::/\n").is_none());
-        assert_eq!(limit("max", "12"), Some(None));
-        assert_eq!(limit("20", "7"), Some(Some(13)));
-        assert_eq!(limit("20", "30"), Some(Some(0)));
-        assert!(limit("20", "?").is_none());
-    }
 }

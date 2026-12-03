@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     inference_service::{
-        Backend as RuntimeBackend, ServiceFingerprint, StoppedServiceEvidence, SweepInputs,
-        TuningWorker,
+        Backend as RuntimeBackend, MemoryReview, ServiceFingerprint, StoppedServiceEvidence,
+        SweepInputs, TuningWorker,
     },
     inference_tuning::{host_scope, llama_backend::OwnedLlamaLease, Profile, Target},
     model_store::{Format, ModelHandle},
@@ -29,7 +29,6 @@ struct Eligible {
     evidence: StoppedServiceEvidence,
     target: Target,
     handle: ModelHandle,
-    bytes: u64,
 }
 
 pub(super) struct Binding {
@@ -125,10 +124,9 @@ impl Native {
         let handle =
             serde_json::from_value::<ModelHandle>(serde_json::Value::String(fp.model_id.clone()))
                 .map_err(|_| Unavailable::InvalidEvidence)?;
-        let (scope, metadata, ram) = tokio::join!(
+        let (scope, metadata) = tokio::join!(
             host_scope::current(),
-            self.models.owned_metadata(handle.clone()),
-            host_scope::ram_headroom()
+            self.models.owned_metadata(handle.clone())
         );
         let scope = scope?;
         let metadata = metadata.map_err(|_| Unavailable::IdentityChanged)?;
@@ -138,8 +136,6 @@ impl Native {
         {
             return Err(Unavailable::IdentityChanged);
         }
-        let bytes = metadata.variant.bytes;
-        check_floor(ram?, bytes)?;
         let managed_gpu_scope = current_gpu_scope(services).await?;
         if scope.hardware != witness.hardware
             || managed_gpu_scope != fp.gpu_scope_sha256
@@ -152,7 +148,6 @@ impl Native {
             evidence: witness.evidence,
             target,
             handle,
-            bytes,
         })
     }
 
@@ -171,6 +166,7 @@ impl Native {
         &'a self,
         services: &'a Arc<InferenceServices>,
         requested: &Target,
+        memory: MemoryApproval,
         cancel: watch::Receiver<bool>,
         deadline: Instant,
     ) -> Result<Box<dyn OwnedLlamaSweep + 'a>, Unavailable> {
@@ -186,7 +182,7 @@ impl Native {
         let abandoned = verification_stop.0.clone();
         let checked = cancel.clone();
         let id = current.handle.clone();
-        let bytes = current.bytes;
+        let bytes = current.target.model_file_bytes;
         let baseline = current.evidence.clone();
         let authority = services.clone();
         let mut verify = tokio::task::spawn_blocking(move || {
@@ -224,6 +220,7 @@ impl Native {
             services,
             reviewed: current,
             inputs,
+            memory,
         }))
     }
 
@@ -277,6 +274,7 @@ struct Sweep<'a> {
     services: &'a Arc<InferenceServices>,
     reviewed: Eligible,
     inputs: SweepInputs,
+    memory: MemoryApproval,
 }
 
 impl OwnedLlamaSweep for Sweep<'_> {
@@ -287,8 +285,9 @@ impl OwnedLlamaSweep for Sweep<'_> {
         deadline: Instant,
     ) -> AdapterFuture<'a, Box<dyn OwnedLlamaLease>> {
         Box::pin(async move {
-            // Re-read current host, model receipt, memory, and stopped witness,
-            // even though byte hashing is scoped to the sweep.
+            // Re-attest stopped identity before a fresh child. The sweep's
+            // owned inputs retain the model whose verified bytes matched
+            // the reviewed target; there is no separate RAM eligibility gate.
             let current = self.owner.eligible(self.services).await?;
             if current.target != self.reviewed.target || current.evidence != self.reviewed.evidence
             {
@@ -299,6 +298,14 @@ impl OwnedLlamaSweep for Sweep<'_> {
                 current.evidence.fingerprint.settings,
                 profile,
             )?;
+            if *cancel.borrow() {
+                return Err(Unavailable::Cancelled);
+            }
+            // A read after preflight/earlier cases cannot rely on old headroom.
+            // This is one observation per launch, never background polling.
+            self.memory
+                .accept_current(MemoryReview::observe(current.target.model_file_bytes).await)
+                .map_err(|_| Unavailable::MemoryReviewChanged)?;
             if *cancel.borrow() {
                 return Err(Unavailable::Cancelled);
             }
@@ -396,4 +403,4 @@ async fn current_gpu_scope(services: &Arc<InferenceServices>) -> Result<String, 
 }
 
 mod target;
-use target::{admitted_settings, check_floor, pinned, selection_id, target};
+use target::{admitted_settings, pinned, selection_id, target};

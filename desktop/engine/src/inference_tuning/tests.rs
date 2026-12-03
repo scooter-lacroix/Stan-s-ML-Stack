@@ -1,6 +1,52 @@
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use crate::inference_service::CgroupState;
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use tokio::sync::Notify;
+
+const FIXTURE_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy, Default)]
+enum MemoryState {
+    #[default]
+    Healthy,
+    Pressure,
+    Unknown,
+}
+
+impl MemoryState {
+    fn review(self, file_bytes: u64) -> MemoryReview {
+        let (host_available_bytes, cgroup_headroom_bytes, cgroup_state, requires_acknowledgement) =
+            match self {
+                Self::Healthy => (
+                    Some(fixture_room()),
+                    None,
+                    CgroupState::NoVisibleLimit,
+                    false,
+                ),
+                Self::Pressure => (
+                    Some(fixture_room() / 8),
+                    Some(fixture_room() / 16),
+                    CgroupState::Limited,
+                    true,
+                ),
+                Self::Unknown => (None, None, CgroupState::Unavailable, true),
+            };
+        MemoryReview {
+            model_file_bytes: file_bytes,
+            host_available_bytes,
+            cgroup_headroom_bytes,
+            cgroup_state,
+            requires_acknowledgement,
+        }
+    }
+}
+
+fn fixture_room() -> u64 {
+    FIXTURE_FILE_BYTES * 2
+}
 
 fn target() -> Target {
     Target {
@@ -16,6 +62,7 @@ fn target() -> Target {
             environment_sha256: "d".repeat(64),
         },
         max_context_tokens: 512,
+        model_file_bytes: FIXTURE_FILE_BYTES,
         baseline: Profile {
             settings: vec![Setting {
                 parameter: Parameter::CpuThreads,
@@ -55,6 +102,10 @@ struct Fixture {
     pause_inventory_once: Mutex<Option<Arc<InventoryPause>>>,
     events: Arc<Mutex<Vec<Event>>>,
     prepares: AtomicUsize,
+    memory: Mutex<MemoryState>,
+    memory_reads: AtomicUsize,
+    per_case_memory: Mutex<VecDeque<MemoryState>>,
+    pause_memory_once: Mutex<Option<Arc<InventoryPause>>>,
     block: Arc<AtomicBool>,
     fail_stop: Arc<AtomicBool>,
     short: Arc<AtomicBool>,
@@ -68,6 +119,10 @@ impl Default for Fixture {
             pause_inventory_once: Mutex::new(None),
             events: Arc::default(),
             prepares: AtomicUsize::new(0),
+            memory: Mutex::default(),
+            memory_reads: AtomicUsize::new(0),
+            per_case_memory: Mutex::default(),
+            pause_memory_once: Mutex::new(None),
             block: Arc::default(),
             fail_stop: Arc::default(),
             short: Arc::default(),
@@ -114,9 +169,23 @@ impl TuningBackend for Fixture {
             })
         })
     }
+    fn review_memory(&self, model_file_bytes: u64) -> AdapterFuture<'_, MemoryReview> {
+        Box::pin(async move {
+            self.memory_reads.fetch_add(1, Ordering::Relaxed);
+            let review = self.memory.lock().unwrap().review(model_file_bytes);
+            let paused = self.pause_memory_once.lock().unwrap().take();
+            if let Some(pause) = paused {
+                pause.entered.notify_one();
+                pause.resume.notified().await;
+            }
+            Ok(review)
+        })
+    }
+
     fn prepare<'a>(
         &'a self,
         target: &'a Target,
+        memory: MemoryApproval,
         _cancel: watch::Receiver<bool>,
         _deadline: Instant,
     ) -> AdapterFuture<'a, Box<dyn TuningSweep + 'a>> {
@@ -125,6 +194,7 @@ impl TuningBackend for Fixture {
             Ok(Box::new(FixtureSweep {
                 fixture: self,
                 target,
+                memory,
             }) as Box<dyn TuningSweep>)
         })
     }
@@ -133,6 +203,7 @@ impl TuningBackend for Fixture {
 struct FixtureSweep<'a> {
     fixture: &'a Fixture,
     target: &'a Target,
+    memory: MemoryApproval,
 }
 
 impl TuningSweep for FixtureSweep<'_> {
@@ -146,6 +217,16 @@ impl TuningSweep for FixtureSweep<'_> {
             if self.target != &*self.fixture.target.lock().unwrap() {
                 return Err(Unavailable::IdentityChanged);
             }
+            let memory = self
+                .fixture
+                .per_case_memory
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| *self.fixture.memory.lock().unwrap());
+            self.memory
+                .accept_current(memory.review(self.target.model_file_bytes))
+                .map_err(|_| Unavailable::MemoryReviewChanged)?;
             self.fixture
                 .events
                 .lock()
@@ -226,9 +307,9 @@ async fn no_actions_without_exact_review_and_only_one_worker_at_a_time() {
     let tuning = InferenceTuning::new(fixture.clone());
     let plan = tuning.preview(request()).await.unwrap();
     assert!(fixture.events.lock().unwrap().is_empty());
-    assert!(tuning.run(&plan.id, false, &|_| {}).await.is_err());
+    assert!(tuning.run(&plan.id, false, false, &|_| {}).await.is_err());
     assert!(!tuning.cancel(&plan.id));
-    let report = tuning.run(&plan.id, true, &|_| {}).await.unwrap();
+    let report = tuning.run(&plan.id, true, false, &|_| {}).await.unwrap();
     assert_eq!(fixture.prepares.load(Ordering::Relaxed), 1);
     let events = fixture.events.lock().unwrap().clone();
     assert_eq!(events.len(), 24);
@@ -259,7 +340,7 @@ async fn no_actions_without_exact_review_and_only_one_worker_at_a_time() {
         report.cases[0].worker_peak_rss_bytes,
         Some(17 * 1024 * 1024)
     );
-    assert!(tuning.run(&plan.id, true, &|_| {}).await.is_err());
+    assert!(tuning.run(&plan.id, true, false, &|_| {}).await.is_err());
 }
 
 #[tokio::test]
@@ -267,7 +348,7 @@ async fn identity_change_and_short_real_workloads_cannot_apply_and_revert_restor
     let fixture = Arc::new(Fixture::default());
     let tuning = InferenceTuning::new(fixture.clone());
     let plan = tuning.preview(request()).await.unwrap();
-    let report = tuning.run(&plan.id, true, &|_| {}).await.unwrap();
+    let report = tuning.run(&plan.id, true, false, &|_| {}).await.unwrap();
     let choice = ProfileRequest::UseCandidate {
         run_id: report.id,
         case_index: 1,
@@ -306,7 +387,7 @@ async fn identity_change_and_short_real_workloads_cannot_apply_and_revert_restor
 
     fixture.short.store(true, Ordering::Relaxed);
     let plan = tuning.preview(request()).await.unwrap();
-    let report = tuning.run(&plan.id, true, &|_| {}).await.unwrap();
+    let report = tuning.run(&plan.id, true, false, &|_| {}).await.unwrap();
     assert_eq!(report.cases[0].samples[0].generated_tokens, 63);
     assert!(!report.cases[1].comparable);
     assert!(tuning
@@ -324,7 +405,7 @@ async fn single_profile_slot_preserves_only_the_exact_next_generation() {
     let tuning = InferenceTuning::new(fixture.clone());
     let original = target();
     let plan = tuning.preview(request()).await.unwrap();
-    let report = tuning.run(&plan.id, true, &|_| {}).await.unwrap();
+    let report = tuning.run(&plan.id, true, false, &|_| {}).await.unwrap();
     let choice = ProfileRequest::UseCandidate {
         run_id: report.id.clone(),
         case_index: 1,
@@ -385,7 +466,7 @@ async fn single_profile_slot_preserves_only_the_exact_next_generation() {
         })
         .await
         .unwrap();
-    let report = tuning.run(&plan.id, true, &|_| {}).await.unwrap();
+    let report = tuning.run(&plan.id, true, false, &|_| {}).await.unwrap();
     let preview = tuning
         .profile_preview(ProfileRequest::UseCandidate {
             run_id: report.id,
@@ -425,7 +506,8 @@ async fn exact_cancel_cleans_only_real_active_worker_and_stops_remaining_cases()
     let plan = tuning.preview(request()).await.unwrap();
     let run_id = plan.id.clone();
     let child = tuning.clone();
-    let task = tokio::spawn(async move { child.run(&plan.id, true, &|_| {}).await.unwrap() });
+    let task =
+        tokio::spawn(async move { child.run(&plan.id, true, false, &|_| {}).await.unwrap() });
     fixture.touched.notified().await;
     assert!(!tuning.cancel("wrong-id"));
     assert!(tuning.preview(request()).await.is_err());
@@ -445,7 +527,7 @@ async fn exact_cancel_cleans_only_real_active_worker_and_stops_remaining_cases()
 
 async fn measured_choice(tuning: &InferenceTuning) -> ProfileRequest {
     let planned = tuning.preview(request()).await.unwrap();
-    let measured = tuning.run(&planned.id, true, &|_| {}).await.unwrap();
+    let measured = tuning.run(&planned.id, true, false, &|_| {}).await.unwrap();
     ProfileRequest::UseCandidate {
         run_id: measured.id,
         case_index: 1,
@@ -487,8 +569,11 @@ async fn newest_review_wins_when_benchmark_and_profile_lookups_finish_in_reverse
             );
             assert!(tuning.profile_apply(&newest, true).await.is_err());
         } else {
-            assert_eq!(tuning.run(&newest, true, &|_| {}).await.unwrap().id, newest);
-            assert!(tuning.run(&newest, true, &|_| {}).await.is_err());
+            assert_eq!(
+                tuning.run(&newest, true, false, &|_| {}).await.unwrap().id,
+                newest
+            );
+            assert!(tuning.run(&newest, true, false, &|_| {}).await.is_err());
         }
     }
 }
@@ -540,7 +625,7 @@ async fn pending_benchmark_cannot_publish_after_rejected_profile_dispatch() {
         .contains("latest measured run"));
     pause.resume.notify_one();
     assert!(older.await.unwrap().unwrap_err().contains("newer"));
-    assert!(tuning.run(&prior.id, true, &|_| {}).await.is_err());
+    assert!(tuning.run(&prior.id, true, false, &|_| {}).await.is_err());
     assert!(fixture.events.lock().unwrap().is_empty());
 }
 
@@ -561,7 +646,7 @@ async fn dropping_newest_lookup_does_not_restore_any_superseded_review() {
     assert!(newest.await.unwrap_err().is_cancelled());
     first_pause.resume.notify_one();
     assert!(older.await.unwrap().unwrap_err().contains("newer"));
-    assert!(tuning.run(&prior.id, true, &|_| {}).await.is_err());
+    assert!(tuning.run(&prior.id, true, false, &|_| {}).await.is_err());
     assert!(fixture.events.lock().unwrap().is_empty());
 }
 
@@ -571,7 +656,7 @@ async fn unknown_stop_does_not_admit_second_child() {
     fixture.fail_stop.store(true, Ordering::Relaxed);
     let tuning = InferenceTuning::new(fixture.clone());
     let plan = tuning.preview(request()).await.unwrap();
-    let report = tuning.run(&plan.id, true, &|_| {}).await.unwrap();
+    let report = tuning.run(&plan.id, true, false, &|_| {}).await.unwrap();
     assert_eq!(report.cases[0].reason, Some(Unavailable::WorkerUnavailable));
     assert!(report.cases[1..]
         .iter()
@@ -615,4 +700,136 @@ fn rejects_unknown_parameters_duplicate_values_and_unattested_phase_timing() {
             && proof.prefill_tokens_per_second.is_none()
             && proof.decode_tokens_per_second.is_none()
     );
+}
+
+#[tokio::test]
+async fn pressure_and_unknown_are_eligible_but_no_preparation_is_allowed_without_opt_in() {
+    for condition in [MemoryState::Pressure, MemoryState::Unknown] {
+        let fixture = Arc::new(Fixture::default());
+        *fixture.memory.lock().unwrap() = condition;
+        // Represent a ready/stopped setup with an explicit offload setting.
+        // The fixture proves policy only, not actual mapped or device memory.
+        fixture
+            .target
+            .lock()
+            .unwrap()
+            .baseline
+            .settings
+            .push(Setting {
+                parameter: Parameter::GpuLayers,
+                value: 4,
+            });
+        let tuning = InferenceTuning::new(fixture.clone());
+        assert_eq!(tuning.workspace().await.inventory.targets.len(), 1);
+        assert_eq!(fixture.memory_reads.load(Ordering::Relaxed), 0);
+
+        let plan = tuning.preview(request()).await.unwrap();
+        assert_eq!(plan.memory, condition.review(FIXTURE_FILE_BYTES));
+        assert!(plan.memory.requires_acknowledgement);
+        assert!(tuning
+            .check_run_consent(&plan.id, false)
+            .unwrap_err()
+            .contains("Acknowledge"));
+        assert!(tuning
+            .run(&plan.id, true, false, &|_| {})
+            .await
+            .unwrap_err()
+            .contains("Acknowledge"));
+        assert_eq!(fixture.memory_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(fixture.prepares.load(Ordering::Relaxed), 0);
+        assert!(fixture.events.lock().unwrap().is_empty());
+
+        // Same one-use plan remains actionable after explicit acknowledgement.
+        tuning.check_run_consent(&plan.id, true).unwrap();
+        let report = tuning.run(&plan.id, true, true, &|_| {}).await.unwrap();
+        assert!(report.cases.iter().all(|case| case.comparable));
+        assert_eq!(report.workload, request().workload);
+        assert_eq!(fixture.prepares.load(Ordering::Relaxed), 1);
+        assert!(tuning.check_run_consent(&plan.id, true).is_err());
+        let readings = fixture.memory_reads.load(Ordering::Relaxed);
+        let profile = tuning
+            .profile_preview(ProfileRequest::UseCandidate {
+                run_id: report.id,
+                case_index: 1,
+            })
+            .await
+            .unwrap();
+        assert!(tuning
+            .profile_apply(&profile.id, true)
+            .await
+            .unwrap()
+            .active
+            .is_some());
+        assert_eq!(fixture.memory_reads.load(Ordering::Relaxed), readings);
+    }
+}
+
+#[tokio::test]
+async fn worsened_or_unknown_memory_requires_a_fresh_review_before_any_preparation() {
+    for later in [MemoryState::Pressure, MemoryState::Unknown] {
+        let fixture = Arc::new(Fixture::default());
+        let tuning = InferenceTuning::new(fixture.clone());
+        let initial = tuning.preview(request()).await.unwrap();
+        assert!(!initial.memory.requires_acknowledgement);
+        let id = initial.id;
+        *fixture.memory.lock().unwrap() = later;
+        // An unrequested true bit on a healthy plan is not standing consent
+        // for a different observation, nor does it let any worker start.
+        assert_eq!(
+            tuning.run(&id, true, true, &|_| {}).await.unwrap_err(),
+            Unavailable::MemoryReviewChanged.to_string(),
+        );
+        assert_eq!(fixture.prepares.load(Ordering::Relaxed), 0);
+        assert!(fixture.events.lock().unwrap().is_empty());
+        assert!(tuning.check_run_consent(&id, true).is_err());
+        let refreshed = tuning.preview(request()).await.unwrap();
+        assert_ne!(refreshed.id, id);
+        assert!(refreshed.memory.requires_acknowledgement);
+    }
+}
+
+#[tokio::test]
+async fn memory_change_between_cases_keeps_results_but_does_not_shorten_or_continue_the_sweep() {
+    let fixture = Arc::new(Fixture::default());
+    fixture
+        .per_case_memory
+        .lock()
+        .unwrap()
+        .extend([MemoryState::Healthy, MemoryState::Pressure]);
+    let tuning = InferenceTuning::new(fixture.clone());
+    let plan = tuning.preview(request()).await.unwrap();
+    let report = tuning.run(&plan.id, true, false, &|_| {}).await.unwrap();
+    assert_eq!(report.workload, request().workload);
+    assert_eq!(report.cases.len(), plan.cases.len());
+    assert_eq!(report.cases[0].status, CaseStatus::Completed);
+    assert_eq!(report.cases[0].samples.len(), 3);
+    assert_eq!(
+        report.cases[1].reason,
+        Some(Unavailable::MemoryReviewChanged)
+    );
+    assert!(report.cases[2..]
+        .iter()
+        .all(|case| case.status == CaseStatus::Skipped));
+    assert!(report.cases.iter().all(|case| !case.comparable));
+    assert_eq!(fixture.events.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn delayed_memory_observation_cannot_restore_superseded_review() {
+    let fixture = Arc::new(Fixture::default());
+    let tuning = Arc::new(InferenceTuning::new(fixture.clone()));
+    let pause = Arc::new(InventoryPause::default());
+    *fixture.pause_memory_once.lock().unwrap() = Some(pause.clone());
+    let older = {
+        let tuning = tuning.clone();
+        tokio::spawn(async move { tuning.preview(request()).await })
+    };
+    pause.entered().await;
+    *fixture.memory.lock().unwrap() = MemoryState::Unknown;
+    let newest = tuning.preview(request()).await.unwrap();
+    pause.resume.notify_one();
+    assert!(older.await.unwrap().unwrap_err().contains("newer"));
+    assert!(newest.memory.requires_acknowledgement);
+    assert!(tuning.check_run_consent(&newest.id, false).is_err());
+    assert!(tuning.check_run_consent(&newest.id, true).is_ok());
 }

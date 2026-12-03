@@ -128,6 +128,7 @@ impl OwnedLlamaAuthority for ManagerAuthority {
     fn prepare<'a>(
         &'a self,
         target: &'a super::Target,
+        memory: MemoryApproval,
         cancel: tokio::sync::watch::Receiver<bool>,
         deadline: tokio::time::Instant,
     ) -> AdapterFuture<'a, Box<dyn OwnedLlamaSweep + 'a>> {
@@ -135,11 +136,11 @@ impl OwnedLlamaAuthority for ManagerAuthority {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             return self
                 .native
-                .prepare(&self.services, target, cancel, deadline)
+                .prepare(&self.services, target, memory, cancel, deadline)
                 .await;
             #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
             {
-                let _ = (target, cancel, deadline);
+                let _ = (target, memory, cancel, deadline);
                 Err(Unavailable::UnsupportedBackend)
             }
         })
