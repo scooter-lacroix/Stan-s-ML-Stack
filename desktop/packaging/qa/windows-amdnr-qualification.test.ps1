@@ -22,7 +22,8 @@ $functions=Import-QualificationDefinitions 'windows-amdnr-qualification.ps1' @(
     'Read-QualificationReceipt','Assert-QualificationPlain','Get-QualificationHash')
 . ([scriptblock]::Create($functions -join [Environment]::NewLine))
 $functions=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Wait-QualificationState','Resolve-QualificationFilenameRole',
-    'Get-QualificationFilenameLeaf','Test-QualificationFilenameName','New-QualificationFilenameOutline')
+    'Get-QualificationFilenameLeaf','Test-QualificationFilenameName','New-QualificationFilenameOutline',
+    'Resolve-QualificationFilenameMnemonic','Test-QualificationFocusedFilenameMnemonic')
 . ([scriptblock]::Create($functions -join [Environment]::NewLine))
 
 function Assert-QualificationCase([object] $Seen,[object] $Wanted) {
@@ -87,6 +88,30 @@ Assert-QualificationCase (Resolve-QualificationFilenameRole @($aui,$address,$sea
 Assert-QualificationCase (Resolve-QualificationFilenameRole @($aui,$classic)).status 'ambiguous'
 $aui.Writable=$false
 Assert-QualificationCase (Resolve-QualificationFilenameRole @($aui,$address,$search)).status 'not-proved'
+# cc4f235 deployed receipt: one writable Edit, zero native HWNDs or label
+# links. Cardinality alone remains a rejection. Test a separately witnessed
+# OS mnemonic, no unrelated/ambient Edit promoted, then exact focus proof.
+$absent=@{Owned=$true;Enabled=$true;OnScreen=$true;Password=$false;AccessKey='';Name='';Role='Edit'}
+$wrong=@{Owned=$true;Enabled=$true;OnScreen=$true;Password=$false;AccessKey='Alt+N';Name='Search';Role='Edit'}
+$labelKey=@{Owned=$true;Enabled=$true;OnScreen=$true;Password=$false;AccessKey='Alt+n';Name='File name:';Role='Text'}
+Assert-QualificationCase (Resolve-QualificationFilenameMnemonic @($absent,$wrong)).matches 0
+Assert-QualificationCase (Resolve-QualificationFilenameMnemonic @($absent,$wrong,$labelKey)).matches 1
+Assert-QualificationCase (Resolve-QualificationFilenameMnemonic @($labelKey,$labelKey)).matches 2
+$observed=@{Owned=$true;OnScreen=$true;Enabled=$true;Focused=$true;Focusable=$true
+    Password=$false;Writable=$true;Role='Edit';Name='';WithinAnchor=$false;FocusMoved=$true}
+Assert-QualificationCase (Test-QualificationFocusedFilenameMnemonic $labelKey $observed) $true
+foreach ($flag in @('Owned','OnScreen','Enabled','Focused','Focusable','Writable','FocusMoved')) {
+    $counterexample=$observed.Clone()
+    $counterexample[$flag]=$false
+    Assert-QualificationCase (Test-QualificationFocusedFilenameMnemonic $labelKey $counterexample) $false
+}
+$withoutProof=$observed.Clone()
+$withoutProof.Name='Address'
+Assert-QualificationCase (Test-QualificationFocusedFilenameMnemonic $labelKey $withoutProof) $false
+$combo=$labelKey.Clone();$combo.Role='ComboBox'
+Assert-QualificationCase (Test-QualificationFocusedFilenameMnemonic $combo $observed) $false
+$observed.WithinAnchor=$true
+Assert-QualificationCase (Test-QualificationFocusedFilenameMnemonic $combo $observed) $true
 $outline=New-QualificationFilenameOutline 123
 Assert-QualificationCase ($outline.controlCount -eq 64 -and $outline.ownedTree -eq 0 -and
     $outline.exactFilenameName -eq 0 -and $outline.knownRoleMissingValue -eq 0 -and
@@ -132,6 +157,8 @@ $hasClosed=[RustyAmdNrQaNative].GetMethod('HasClosed',[type[]]@([IntPtr]))
 Assert-QualificationCase ($null -ne $hasClosed -and $hasClosed.IsPublic -and $hasClosed.IsStatic -and
     $hasClosed.ReturnType -eq [bool]) $true
 Assert-QualificationCase ([RustyAmdNrQaNative]::HasClosed([IntPtr]::Zero)) $false
+$filenameKey=[RustyAmdNrQaNative].GetMethod('FilenameAccessKey',[type[]]@([IntPtr],[uint32]))
+Assert-QualificationCase ($null -ne $filenameKey -and $filenameKey.IsPublic -and $filenameKey.IsStatic) $true
 # A missing native handle for a virtual provider is a negative on only the
 # Win32 branch; it must not read Win32 or masquerade as proven SDK ownership.
 Assert-QualificationCase ([RustyAmdNrQaNative]::IsFilenameDialogItem([IntPtr]::Zero,[IntPtr]::Zero,0,$true)) $false

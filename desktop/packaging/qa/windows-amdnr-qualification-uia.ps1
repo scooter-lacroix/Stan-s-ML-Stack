@@ -131,6 +131,11 @@ public static class RustyAmdNrQaNative {
     public static void Press(IntPtr hwnd, uint pid, ushort vk) {
         InputBatch(hwnd,pid,new [] {KeyEvent(vk,0,0),KeyEvent(vk,0,2)});
     }
+    public static void FilenameAccessKey(IntPtr hwnd, uint pid) {
+        // Microsoft MSAA Edit reference: File name on the standard dialog
+        // has Alt+N. Send the entire sequence only to the witnessed picker.
+        InputBatch(hwnd,pid,new [] {KeyEvent(18,0,0),KeyEvent(78,0,0),KeyEvent(78,0,2),KeyEvent(18,0,2)});
+    }
     public static void SelectAll(IntPtr hwnd, uint pid) {
         InputBatch(hwnd,pid,new [] {KeyEvent(17,0,0),KeyEvent(65,0,0),KeyEvent(65,0,2),KeyEvent(17,0,2)});
     }
@@ -338,6 +343,81 @@ function Test-QualificationKnownFilenameLabel {
         (Test-QualificationWithinDialog $label $Dialog $Walker)
 }
 
+function Resolve-QualificationFilenameMnemonic {
+    param([object[]] $Observations)
+    # A generic/unique writable field, an initially focused edit, or an Alt
+    # accelerator on Search/Address is never enough to release fixture input.
+    $known=@($Observations | Where-Object {
+        $_.Owned -and $_.OnScreen -and $_.Enabled -and -not $_.Password -and
+        $_.AccessKey -ieq 'Alt+N' -and $_.Role -cin @('Edit','ComboBox','Text') -and
+        ((Test-QualificationFilenameName $_.Name) -or ($_.Role -ceq 'Edit' -and $_.Name -ceq ''))
+    })
+    return @{matches=$known.Count; anchor=$(if ($known.Count -eq 1) { $known[0] } else { $null })}
+}
+
+function Find-QualificationFilenameMnemonic {
+    param([System.Windows.Automation.AutomationElement] $Dialog,[IntPtr] $DialogHwnd)
+    [RustyAmdNrQaNative]::Require($DialogHwnd,$app.Id)
+    $keyCondition=[System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::AccessKeyProperty,'Alt+N',
+        [System.Windows.Automation.PropertyConditionFlags]::IgnoreCase)
+    $options=$Dialog.FindAll([System.Windows.Automation.TreeScope]::Descendants,$keyCondition)
+    if ($options.Count -gt 32) { throw 'native-filename-scope-unbounded' }
+    $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
+    $seen=@(foreach ($node in $options) {
+        $current=$node.Current
+        if ($current.ProcessId -ne $app.Id -or -not (Test-QualificationWithinDialog $node $Dialog $walker)) { continue }
+        $role=switch ($current.ControlType) {
+            ([System.Windows.Automation.ControlType]::Edit) { 'Edit'; break }
+            ([System.Windows.Automation.ControlType]::ComboBox) { 'ComboBox'; break }
+            ([System.Windows.Automation.ControlType]::Text) { 'Text'; break }
+            default { '' }
+        }
+        @{Element=$node;Owned=$true;OnScreen=(-not $current.IsOffscreen);Enabled=$current.IsEnabled
+          Password=$current.IsPassword;AccessKey=$current.AccessKey;Role=$role;Name=$current.Name}
+    })
+    $resolved=Resolve-QualificationFilenameMnemonic $seen
+    $script:receipt.filePicker.mnemonicCandidates=$resolved.matches
+    [RustyAmdNrQaNative]::Require($DialogHwnd,$app.Id)
+    return $resolved.anchor
+}
+
+function Test-QualificationFocusedFilenameMnemonic {
+    param([object] $Anchor,[object] $Observation)
+    # Shortcut delivery is not proof of focus. A virtual Edit may now be
+    # focused, but it must be inside the same owned picker and writable. When
+    # UIA identifies an actual control (not a label), bind its identity too.
+    return $Observation.Owned -and $Observation.OnScreen -and $Observation.Enabled -and
+        $Observation.Focused -and $Observation.Focusable -and -not $Observation.Password -and
+        $Observation.Writable -and
+        (($Observation.Role -ceq 'Edit' -and (($Anchor.Role -ceq 'Text' -and $Observation.FocusMoved) -or $Observation.WithinAnchor)) -or
+         ($Observation.Role -ceq 'ComboBox' -and $Anchor.Role -ceq 'ComboBox' -and $Observation.WithinAnchor)) -and
+        ($Observation.Name -ceq '' -or (Test-QualificationFilenameName $Observation.Name))
+}
+
+function Get-QualificationFocusedFilenameMnemonic {
+    param([object] $Anchor,[System.Windows.Automation.AutomationElement] $Dialog,[IntPtr] $DialogHwnd,
+        [System.Windows.Automation.AutomationElement] $Before)
+    [RustyAmdNrQaNative]::Require($DialogHwnd,$app.Id)
+    $editor=[System.Windows.Automation.AutomationElement]::FocusedElement
+    if ($null -eq $editor -or $editor.Current.ProcessId -ne $app.Id) { return $null }
+    $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
+    if (-not (Test-QualificationWithinDialog $editor $Dialog $walker)) { return $null }
+    $now=$editor.Current
+    $role=if ($now.ControlType -eq [System.Windows.Automation.ControlType]::Edit) {'Edit'}
+        elseif ($now.ControlType -eq [System.Windows.Automation.ControlType]::ComboBox) {'ComboBox'} else {''}
+    if ($role -ceq '') { return $null }
+    $value=$null
+    $writable=$editor.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$value) -and -not $value.Current.IsReadOnly
+    $read=@{Owned=$true;OnScreen=(-not $now.IsOffscreen);Enabled=$now.IsEnabled;Focused=$now.HasKeyboardFocus
+        Focusable=$now.IsKeyboardFocusable;Password=$now.IsPassword;Writable=$writable;Role=$role;Name=$now.Name
+        WithinAnchor=(Test-QualificationWithinDialog $editor $Anchor.Element $walker)
+        FocusMoved=($null -ne $Before -and -not $editor.Equals($Before))}
+    if (-not (Test-QualificationFocusedFilenameMnemonic $Anchor $read)) { return $null }
+    [RustyAmdNrQaNative]::Require($DialogHwnd,$app.Id)
+    return @{Editor=$editor;ValuePattern=$value}
+}
+
 function New-QualificationFilenameOutline([int] $Count) {
     # Do not retain labels, generic IDs, class names, handles, coordinates,
     # keyboard text or paths. All counters describe fixed role predicates.
@@ -348,6 +428,7 @@ function New-QualificationFilenameOutline([int] $Count) {
         exactFilenameName=0; exactFilenameLabel=0; filenameCombo=0; classicFilenameEdit=0
         knownRoleMissingValue=0; knownRoleReadonly=0
         writableFilenameNames=0; writableFilenameCombos=0; writableLabeledEdits=0; writableClassicEdits=0
+        mnemonicCandidates=0; nativeMnemonicSent=$false; nativeMnemonicFocusProved=$false
         typed=$false; closed=$false
     }
 }
@@ -453,6 +534,7 @@ function Set-QualificationFilename {
     if ($null -eq $scope -or $scope.Current.ProcessId -ne $app.Id -or $scope.Current.Name -cne $Title) {
         throw 'native-file-dialog-not-owned'
     }
+    $usedMnemonic=$false
     try {
         $resolved=Wait-QualificationState {
             param($ownedDialog,$ownedHandle,$exactTitle)
@@ -462,14 +544,32 @@ function Set-QualificationFilename {
             Find-QualificationFilenameEditor $ownedDialog $ownedHandle
         } 'native-filename-field-unverified' 8 -QualificationProbeArgs @($scope,$dialog,$Title)
     } catch {
-        if ($_.Exception.Message -ceq 'native-filename-field-unverified' -and
-            $null -ne $script:receipt.filePicker -and $script:receipt.filePicker.state -ceq 'ambiguous') {
-            throw 'native-filename-field-not-unique'
+        if ($_.Exception.Message -cne 'native-filename-field-unverified' -or $null -eq $script:receipt.filePicker) { throw }
+        if ($script:receipt.filePicker.state -ceq 'ambiguous') { throw 'native-filename-field-not-unique' }
+        $mnemonic=Find-QualificationFilenameMnemonic $scope $dialog
+        if ($script:receipt.filePicker.mnemonicCandidates -gt 1) { throw 'native-filename-field-not-unique' }
+        if ($null -eq $mnemonic) { throw }
+        if ([RustyAmdNrQaNative]::Dialog($window,$app.Id,$Title) -ne $dialog) { throw 'native-file-dialog-not-owned' }
+        $before=[System.Windows.Automation.AutomationElement]::FocusedElement
+        if ($null -eq $before -or $before.Current.ProcessId -ne $app.Id -or
+            -not (Test-QualificationWithinDialog $before $scope ([System.Windows.Automation.TreeWalker]::RawViewWalker))) {
+            throw 'uia-focus-not-witnessed'
         }
-        throw
+        [RustyAmdNrQaNative]::FilenameAccessKey($dialog,$app.Id)
+        $script:receipt.filePicker.nativeMnemonicSent=$true
+        $resolved=Wait-QualificationState {
+            param($pairedMnemonic,$pairedScope,$pairedDialog,$pairedTitle,$priorEditor)
+            if ([RustyAmdNrQaNative]::Dialog($window,$app.Id,$pairedTitle) -ne $pairedDialog) {
+                throw 'native-file-dialog-not-owned'
+            }
+            Get-QualificationFocusedFilenameMnemonic $pairedMnemonic $pairedScope $pairedDialog $priorEditor
+        } 'uia-focus-not-witnessed' 5 -QualificationProbeArgs @($mnemonic,$scope,$dialog,$Title,$before)
+        $usedMnemonic=$true
+        $script:receipt.filePicker.state='native-filename-access-key'
+        $script:receipt.filePicker.nativeMnemonicFocusProved=$true
     }
     $editor=$resolved.Editor
-    Focus-QualificationControl $editor $dialog
+    if (-not $usedMnemonic) { Focus-QualificationControl $editor $dialog }
     if ([RustyAmdNrQaNative]::Dialog($window,$app.Id,$Title) -ne $dialog) { throw 'native-file-dialog-not-owned' }
     if (-not $editor.Current.HasKeyboardFocus -or $resolved.ValuePattern.Current.IsReadOnly) { throw 'uia-focus-not-witnessed' }
     [RustyAmdNrQaNative]::SelectAll($dialog,$app.Id)
