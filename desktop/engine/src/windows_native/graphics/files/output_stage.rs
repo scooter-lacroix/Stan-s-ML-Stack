@@ -1,4 +1,6 @@
 //! Same-volume private staging and handle-bound publication for one chosen leaf.
+mod owner_acl;
+
 use super::{local_disk, wide};
 use std::{
     ffi::{c_void, OsStr, OsString},
@@ -6,6 +8,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     mem::{offset_of, size_of, size_of_val},
+    ops::Range,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
@@ -25,13 +28,11 @@ use windows_sys::Win32::{
     Security::{
         AddAccessAllowedAceEx,
         Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
-        EqualSid, GetAce, GetKernelObjectSecurity, GetLengthSid, GetSecurityDescriptorControl,
-        GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, InitializeAcl,
-        InitializeSecurityDescriptor, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
-        SetSecurityDescriptorOwner, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION,
-        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
-        OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-        SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+        GetKernelObjectSecurity, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+        TokenUser, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
+        OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
+        SECURITY_DESCRIPTOR, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::{
         CreateDirectoryW, FileDispositionInfo, GetFinalPathNameByHandleW,
@@ -49,7 +50,6 @@ use windows_sys::Win32::{
 // Windows SDK: fileapi.h/winnt.h. Kept here to avoid pulling all SystemServices.
 const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
 const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
-const ALLOW_ACE_TYPE: u8 = 0;
 const INHERIT_CHILDREN: u32 = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
 const ALTERNATIVE: &str = r"Choose a folder on an NTFS drive, such as Rusty Stack under your Local AppData folder (%LOCALAPPDATA%\Rusty Stack).";
 const NO_ACL: &str = "This output drive does not support persistent Windows file permissions.";
@@ -165,21 +165,27 @@ fn check_volume(observed: bool, flags: u32) -> Result<(), String> {
     Ok(())
 }
 
-struct CurrentUser(Box<[usize; 16]>);
+#[repr(C, align(8))]
+struct Aligned<const N: usize>([u8; N]);
+
+struct CurrentUser {
+    token_data: Box<Aligned<128>>,
+    sid: Range<usize>,
+}
 
 impl CurrentUser {
     fn query() -> Result<Self, String> {
+        let refused =
+            || cannot_stage("Windows did not identify this user's private staging permissions.");
         let mut token = null_mut();
         // SAFETY: current process pseudohandle; output slot and resulting
         // TOKEN_QUERY handle are owned here. No elevation or impersonation.
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err(cannot_stage(
-                "Windows did not identify this user's private staging permissions.",
-            ));
+            return Err(refused());
         }
         // SAFETY: OpenProcessToken succeeded and transfers ownership.
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
-        let mut result = Self(Box::new([0; 16]));
+        let mut token_data = Box::new(Aligned([0; 128]));
         let mut needed = 0;
         // TOKEN_USER plus the maximum 68-byte SID fits this aligned buffer.
         // SAFETY: real token and writable aligned buffer of the supplied size.
@@ -187,23 +193,41 @@ impl CurrentUser {
             GetTokenInformation(
                 token.as_raw_handle(),
                 TokenUser,
-                result.0.as_mut_ptr().cast(),
-                size_of_val(result.0.as_ref()) as u32,
+                token_data.0.as_mut_ptr().cast(),
+                token_data.0.len() as u32,
                 &mut needed,
             )
         };
-        if read == 0 || result.sid().is_null() {
-            return Err(cannot_stage(
-                "Windows did not identify this user's private staging permissions.",
-            ));
+        if read == 0 || (needed as usize) < size_of::<TOKEN_USER>() {
+            return Err(refused());
         }
-        Ok(result)
+        let data = token_data.0.get(..needed as usize).ok_or_else(refused)?;
+        // SAFETY: the successful query filled at least TOKEN_USER bytes in this
+        // aligned allocation. Only copy out the stored pointer value, never read
+        // through that pointer. The SID itself must fit the returned byte extent.
+        let sid_value = unsafe { data.as_ptr().cast::<TOKEN_USER>().read().User.Sid };
+        let start = sid_value
+            .addr()
+            .checked_sub(data.as_ptr().addr())
+            .filter(|at| *at >= size_of::<TOKEN_USER>() && at.is_multiple_of(4))
+            .ok_or_else(refused)?;
+        let sid =
+            owner_acl::sid_record(data.get(start..).ok_or_else(refused)?).ok_or_else(refused)?;
+        let len = sid.len();
+        Ok(Self {
+            token_data,
+            sid: start..start + len,
+        })
+    }
+
+    fn sid_bytes(&self) -> &[u8] {
+        &self.token_data.0[self.sid.clone()]
     }
 
     fn sid(&self) -> PSID {
-        // SAFETY: the aligned heap allocation stays in place from the
-        // successful TOKEN_USER query through its use; the SID lives in it.
-        unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        // The Windows creation APIs use PSID for an input SID. This allocation
+        // is retained and aligned; the supplied range was checked once above.
+        self.sid_bytes().as_ptr().cast_mut().cast()
     }
 }
 
@@ -240,52 +264,28 @@ fn secure_create(path: &Path, user: &CurrentUser) -> io::Result<()> {
 }
 
 fn is_owner_only(directory: &File, user: &CurrentUser) -> bool {
-    let mut bytes = [0usize; 64];
-    let desc = bytes.as_mut_ptr().cast();
+    let mut storage = Aligned([0; 512]);
     let mut needed = 0;
-    let mut owner = null_mut();
-    let mut defaulted = 0;
-    let mut control = 0;
-    let mut revision = 0;
-    let mut present = 0;
-    let mut acl = null_mut();
-    let mut ace = null_mut();
-    // SAFETY: valid handles, aligned descriptor buffer and writable output
-    // slots. The Win32 getters supply its SID/ACL/ACE pointers only on success.
-    unsafe {
-        if GetKernelObjectSecurity(
+    // SAFETY: the handle is live and the aligned storage is writable for
+    // exactly its supplied capacity. A self-relative record is returned.
+    let result = unsafe {
+        GetKernelObjectSecurity(
             directory.as_raw_handle(),
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            desc,
-            size_of_val(&bytes) as u32,
+            storage.0.as_mut_ptr().cast(),
+            storage.0.len() as u32,
             &mut needed,
-        ) == 0
-            || GetSecurityDescriptorOwner(desc, &mut owner, &mut defaulted) == 0
-            || owner.is_null()
-            || EqualSid(owner, user.sid()) == 0
-            || GetSecurityDescriptorControl(desc, &mut control, &mut revision) == 0
-            || control & SE_DACL_PROTECTED == 0
-            || GetSecurityDescriptorDacl(desc, &mut present, &mut acl, &mut defaulted) == 0
-            || present == 0
-            || acl.is_null()
-            || (*acl).AceCount != 1
-            || GetAce(acl, 0, &mut ace) == 0
-            || ace.is_null()
-        {
-            return false;
-        }
-        let header = &*ace.cast::<ACE_HEADER>();
-        if header.AceType != ALLOW_ACE_TYPE
-            || u32::from(header.AceFlags) != INHERIT_CHILDREN
-            || usize::from(header.AceSize)
-                != offset_of!(ACCESS_ALLOWED_ACE, SidStart) + GetLengthSid(user.sid()) as usize
-        {
-            return false;
-        }
-        let entry = &*ace.cast::<ACCESS_ALLOWED_ACE>();
-        entry.Mask == FILE_ALL_ACCESS
-            && EqualSid(ptr::addr_of!(entry.SidStart).cast_mut().cast(), user.sid()) != 0
-    }
+        )
+    };
+    result != 0
+        && storage.0.get(..needed as usize).is_some_and(|bytes| {
+            owner_acl::matches(
+                bytes,
+                user.sid_bytes(),
+                INHERIT_CHILDREN as u8,
+                FILE_ALL_ACCESS,
+            )
+        })
 }
 
 fn random_name() -> Result<String, String> {
