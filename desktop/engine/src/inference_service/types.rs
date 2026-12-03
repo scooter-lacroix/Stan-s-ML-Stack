@@ -13,6 +13,8 @@ pub enum Backend {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Availability {
+    /// Managed layout detected; no file-byte proof at this phase.
+    Detected,
     Available,
     Missing,
     Unverified,
@@ -30,6 +32,7 @@ pub enum Verification {
 pub struct Provenance {
     pub version: &'static str,
     pub revision: &'static str,
+    pub artifact_sha256: &'static str,
     pub verification: Verification,
 }
 

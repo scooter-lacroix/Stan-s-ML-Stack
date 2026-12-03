@@ -29,10 +29,14 @@ const fixture=window.fixture={calls:[],id:"a".repeat(32),model:"gguf-"+"c".repea
 const model={handle:fixture.model,repo:"fixture/owned-model",revision:"0".repeat(40),integrity:"notChecked",variant:{format:"gguf",quantization:"Q4_K_M"}};
 const second={...model,handle:"gguf-"+"d".repeat(64),repo:"fixture/second-model",revision:"2".repeat(40)};
 let completeModelRead;
+const detected=location.search.includes("detected");
+const checkId="2".repeat(32);
+let checking;
+const verified={backend:"rustyLlama",state:"available",detail:"Pinned runtime files checked. No service started.",
+  provenance:{version:"fixture fork",revision:"abc123",artifactSha256:"a".repeat(64),verification:"pinnedArtifact"},
+  options:[{key:"contextSize",label:"Context size",min:128,max:32768,defaultValue:4096}]};
 const inventory={backends:[
-  {backend:"rustyLlama",state:"available",detail:"Exact owner artifact verified.",
-    provenance:{version:"fixture fork",revision:"abc123",verification:"pinnedArtifact"},
-    options:[{key:"contextSize",label:"Context size",min:128,max:32768,defaultValue:4096}]},
+  detected?{...verified,state:"detected",detail:"Managed files present. Their contents have not been checked.",provenance:null}:verified,
   {backend:"vllm",state:"unverified",detail:"Managed vLLM was not verified.",provenance:null,options:[]}]};
 let context={scope:"linux",targetLabel:"This Linux machine",enabled:!location.search.includes("unavailable"),
   unavailableReason:"No native runtime is available.",models:location.search.includes("empty")?[]:[model]};
@@ -42,6 +46,10 @@ const argsToReport=(command,args)=>["inference_service_start","inference_chat_be
 async function invoke(command,args) {
   fixture.calls.push([command,argsToReport(command,args)]);
   if(command==="inference_service_inventory")return inventory;
+  if(command==="inference_runtime_verify")return new Promise((resolve,reject)=>{
+    checking={events:args.events,resolve,reject};
+  });
+  if(command==="inference_runtime_cancel")return args.id===checkId;
   if(command==="inference_service_status")return snapshot;
   if(command==="inference_service_watch"){serviceEvent=args.events.onmessage;return snapshot;}
   if(command==="inference_service_review")return {reviewId:"1".repeat(32),effectiveSettings:args.request.settings,memory:{
@@ -92,6 +100,12 @@ fixture.setupHandoff=()=>{
   services.update(context);
 };
 fixture.completeModels=found=>{const reply=completeModelRead;completeModelRead=null;reply(found?[model,second]:[model]);};
+fixture.checkId=()=>checking.events.onmessage({id:checkId});
+fixture.verifyResult=(result)=>{
+  if(result==="invalid")checking.resolve({...verified,provenance:{...verified.provenance,artifactSha256:undefined}});
+  else if(result==="pass")checking.resolve(verified);
+  else checking.reject("The local file verification was canceled.");
+};
 fixture.handoff=choice=>services.selectModel(choice==="second"?second.handle:"gguf-"+"f".repeat(64));
 fixture.parity=()=>{
   const modelControl=document.querySelector("#inference-launch-model");
@@ -174,6 +188,50 @@ async function launch(page){
 }
 try{
   if(output)await mkdir(output,{recursive:true});
+  {
+    const {page,errors}=await open("services",{query:"?detected"});
+    await byText(page,"Files found, not checked").waitFor();
+    assert.deepEqual(await calls(page,"inference_runtime_verify"),[]);
+    assert.equal(await byText(page,"Verified on this target").count(),0);
+    await page.waitForFunction(()=>!document.querySelector("#inference-launch-review").disabled);
+    const check=role(page,"Verify runtime files");
+    await check.press("Enter");
+    await expectCalls(page,"inference_runtime_verify",1);
+    await byText(page,"Checking the exact installed files…").waitFor();
+    await call(page,"checkId");
+    await call(page,"verifyResult","pass");
+    await byText(page,"Pinned runtime files checked. No service started.").waitFor();
+    assert.equal(await check.evaluate(node=>node===document.activeElement),true);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+    await audit(page);
+    await check.click();
+    await expectCalls(page,"inference_runtime_verify",2);
+    await route(page,"Playground");
+    assert.deepEqual(await calls(page,"inference_runtime_cancel"),[]);
+    await call(page,"checkId");
+    await expectCalls(page,"inference_runtime_cancel",1);
+    assert.deepEqual(await calls(page,"inference_runtime_cancel"),[{id:"2".repeat(32)}]);
+    await call(page,"verifyResult","pass"); // A late result from a view the user left.
+    await route(page,"Inference services");
+    await byText(page,"Files found, not checked").waitFor();
+    assert.equal(await byText(page,"Pinned runtime files checked. No service started.").count(),0);
+    assert.equal((await calls(page,"inference_runtime_verify")).length,2);
+    await check.click();
+    await expectCalls(page,"inference_runtime_verify",3);
+    await call(page,"checkId");
+    await role(page,"Cancel runtime check").press("Enter");
+    await expectCalls(page,"inference_runtime_cancel",2);
+    await byText(page,"Cancel requested. Waiting for the file check to finish.").waitFor();
+    await call(page,"verifyResult","cancel");
+    await byText(page,"The local file verification was canceled.").waitFor();
+    await check.click();
+    await expectCalls(page,"inference_runtime_verify",4);
+    await call(page,"checkId");
+    await call(page,"verifyResult","invalid");
+    await byText(page,"The runtime did not return a verified file receipt.").waitFor();
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
   {
     const {page,errors}=await open("services",{width:300,forcedColors:"active",deviceScaleFactor:2,query:"?unavailable"});
     await byText(page,"No native runtime is available.").waitFor();

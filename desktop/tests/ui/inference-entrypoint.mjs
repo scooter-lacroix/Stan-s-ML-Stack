@@ -731,7 +731,7 @@ try{
   });
   await test("first-run-services-600",{route:"services",width:600,height:480},async ({page})=>{
     await role(page,"Refresh inventory").waitFor();
-    await page.getByText("Choose a runtime to see approved compatible models.").waitFor();
+    await page.getByText("Choose a runtime to see compatible owned models.").waitFor();
     const runtime=await role(page,"1. Runtime","combobox").evaluate(node=>{
       const bounds=node.getBoundingClientRect();
       return {top:Math.round(bounds.top),bottom:Math.round(bounds.bottom),viewport:innerHeight};

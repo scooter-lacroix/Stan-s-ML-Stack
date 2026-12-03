@@ -4,12 +4,13 @@ import {promptFormatFields,requestedPromptFormat,reviewPromptFormat,confirmedPro
   decodePromptFormat,promptFormatLabel} from "./inference-prompt-format.mjs";
 
 const backendLabels=Object.freeze({rustyLlama:"Rusty llama.cpp",vllm:"vLLM"});
-const backendStates=Object.freeze({available:"Verified on this target",missing:"Not found",unverified:"Not verified",unsupported:"Unavailable on this target"});
+const backendStates=Object.freeze({detected:"Files found, not checked",available:"Verified on this target",missing:"Not found",unverified:"Not verified",unsupported:"Unavailable on this target"});
+const canReviewRuntime=backend=>backend.state==="detected"||backend.state==="available";
 const phaseLabels=Object.freeze({starting:"Starting",ready:"Ready for requests",stopping:"Stopping",stopped:"Stopped",failed:"Service failed"});
 const phaseCopy=Object.freeze({
-  starting:"A process has started. Wait for its local health check before sending a prompt.",
+  starting:"Desktop is checking files or waiting for the local service. Prompts are not available yet.",
   ready:"The managed local server passed its readiness check.",
-  stopping:"A stop was requested; wait for the process to exit.",
+  stopping:"Desktop is waiting for the local check or owned process to finish.",
   stopped:"The managed process has stopped. You can review and start it again.",
   failed:"The service is not available. Check the details and logs before trying again."
 });
@@ -78,8 +79,10 @@ export function decodeServiceInventory(payload) {
       !text(value.detail,1000)||!Array.isArray(value.options)||value.options.length>Object.keys(settingsHelp).length) return null;
     const provenance=value.provenance;
     if (provenance!==null&&(!text(provenance?.version,120)||!provenance.version.trim()||
-      !text(provenance?.revision,120)||!["pinnedArtifact","managedEnvironment"].includes(provenance?.verification))) return null;
+      !text(provenance?.revision,120)||!["pinnedArtifact","managedEnvironment"].includes(provenance?.verification)||
+      (provenance.artifactSha256!==undefined&&(typeof provenance.artifactSha256!=="string"||!/^[a-f0-9]{64}$/.test(provenance.artifactSha256))))) return null;
     if (value.state==="available"&&provenance===null) return null;
+    if (value.state==="detected"&&(value.backend!=="rustyLlama"||provenance!==null)) return null;
     const keys=new Set(), options=[];
     for (const entry of value.options) {
       if (!entry||!has(settingsHelp,entry.key)||keys.has(entry.key)||!text(entry.label,80)||!entry.label.trim()||
@@ -176,7 +179,7 @@ const base=()=>chapter("06","Local inference","Inference services",
       <form id="inference-launch-form">
         <div class="inference-service-field"><label for="inference-backend">1. Runtime</label>
           <select id="inference-backend" aria-describedby="inference-backend-help"></select>
-          <p class="quiet" id="inference-backend-help">Choose a verified runtime on the selected target.</p>
+          <p class="quiet" id="inference-backend-help">Desktop checks the managed runtime before it starts a service.</p>
         </div>
         <div class="inference-service-field"><label for="inference-launch-model">2. Model on this target</label>
           <select id="inference-launch-model" aria-describedby="inference-model-help"></select>
@@ -190,7 +193,7 @@ const base=()=>chapter("06","Local inference","Inference services",
         </div>
         <details class="inference-service-settings" id="inference-service-settings" hidden>
           <summary>Advanced service settings</summary>
-          <p class="quiet">Leave a field blank to use the verified runtime’s default. These settings apply only to this launch.</p>
+          <p class="quiet">Leave a field blank to use the runtime’s default. These settings apply only to this launch.</p>
           <div class="inference-service-options" id="inference-service-options"></div>
         </details>
         <p role="alert" id="inference-launch-error"></p>
@@ -225,6 +228,12 @@ const base=()=>chapter("06","Local inference","Inference services",
       <header><div><p class="eyebrow">Read-only discovery</p><h2 id="inference-backends-title">Runtime inventory</h2></div>
       <button class="button ghost" type="button" id="inference-inventory-refresh">Refresh inventory</button></header>
       <ul id="inference-backend-list" aria-label="Runtime discovery results"></ul>
+      <div id="inference-runtime-check" hidden>
+        <div class="actions"><button class="button ghost" type="button" id="inference-runtime-check-action"
+          aria-describedby="inference-runtime-check-help">Verify runtime files</button></div>
+        <p class="quiet" id="inference-runtime-check-help">Optional. Checks the installed files without starting a service.</p>
+        <p role="status" id="inference-runtime-check-status"></p>
+      </div>
     </section>
     </div>
   </div>
@@ -257,6 +266,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   let context={scope:null,targetLabel:"",enabled:false,unavailableReason:"",models:EMPTY_MODELS,blocked:false};
   let scopeVersion=0;
   let root=null, nodes=null, listeners=null, inventory=null, inventoryPending=null, inventoryError="";
+  let runtimeCheck=null, runtimeNote="";
   let modelsPending=null, modelsLoaded=false, modelsError="", suppliedModels;
   let modelIntent=null, handoffNote="", requiresModelChoice=false,pin=null,lookupPending=null;
   let page={cursor:null,next:null,history:[]},pickerCache=null,observedModel=null,modelReceiptId=null;
@@ -413,6 +423,58 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     paint();
     await operation;
   }
+  function cancelRuntime(check) {
+    if(!check)return;
+    check.cancelling=true;
+    if(check===runtimeCheck) {
+      runtimeNote="Cancel requested. Waiting for the file check to finish.";
+      paintSelection();
+    }
+    if(!check.id||check.cancelSent)return;
+    check.cancelSent=true;
+    void Promise.resolve().then(()=>invoke("inference_runtime_cancel",{id:check.id})).catch(()=>{
+      if(check!==runtimeCheck)return;
+      check.cancelling=false;check.cancelSent=false;
+      runtimeNote="The cancellation request could not be confirmed. Try Cancel again.";
+      paintSelection();
+    });
+  }
+  function abandonRuntime() {
+    const previous=runtimeCheck;
+    runtimeCheck=null;runtimeNote="";
+    cancelRuntime(previous);
+  }
+  async function verifyRuntime() {
+    if(!nodes||nodes.runtimeAction.getAttribute("aria-disabled")==="true")return;
+    if(runtimeCheck) {cancelRuntime(runtimeCheck);return;}
+    const check={id:null,cancelling:false,cancelSent:false};
+    runtimeCheck=check;
+    runtimeNote="Checking the exact installed files…";
+    paintSelection();
+    try {
+      const events=createChannel();
+      events.onmessage=value=>{
+        if(check.id||!serviceKey(value?.id))return;
+        check.id=value.id;
+        if(check.cancelling)cancelRuntime(check);
+      };
+      const raw=await invoke("inference_runtime_verify",{events});
+      if(runtimeCheck!==check)return;
+      const [verified]=decodeServiceInventory({backends:[raw]})??[];
+      if(!check.id||verified?.backend!=="rustyLlama"||verified.state!=="available"||
+          verified.provenance?.verification!=="pinnedArtifact"||!verified.provenance.artifactSha256) {
+        runtimeNote="The runtime did not return a verified file receipt.";
+      } else if(check.cancelling) {
+        runtimeNote="The files matched before cancellation took effect. No service was started.";
+      } else {
+        runtimeNote=verified.detail;
+      }
+    } catch(error) {
+      if(runtimeCheck===check)runtimeNote=displayError(error,"Runtime file verification could not finish.");
+    } finally {
+      if(runtimeCheck===check){runtimeCheck=null;paintSelection();}
+    }
+  }
   function readPage(result,cursor) {
     const models=decodeModels(result?.items);
     if(!models||models.length>24||!models.every((item,index)=>item.id>(index===0?(cursor??""):models[index-1].id)))return null;
@@ -486,8 +548,8 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       return;
     }
     if(!modelsLoaded||modelsError||modelIntent.needsRefresh||inventory===null)return;
-    if(inventory.some(item=>item.state==="available")&&!chosen){
-      handoffNote="Choose a verified runtime to use the Model library selection.";
+    if(inventory.some(canReviewRuntime)&&!chosen){
+      handoffNote="Choose the managed runtime to use the Model library selection.";
       return;
     }
     const selected=modelIntent.unavailable?null:compatible.find(item=>item.id===modelIntent.handle);
@@ -502,7 +564,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     subscribers.add(listener);
     return ()=>subscribers.delete(listener);
   }
-  function backend() {return inventory?.find(item=>item.backend===nodes?.backend.value&&item.state==="available")??null;}
+  function backend() {return inventory?.find(item=>item.backend===nodes?.backend.value&&canReviewRuntime(item))??null;}
   function model(chosen) {
     return compatibleModels(selectedModels(),chosen).find(item=>item.id===nodes?.model.value)??null;
   }
@@ -532,7 +594,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   }
   function paintSelection() {
     if (!nodes) return;
-    const enabled=context.enabled&&nativeSupported!==false, locked=blocksHostActions()||!enabled||context.blocked;
+    const enabled=context.enabled&&nativeSupported!==false, locked=blocksHostActions()||!enabled||context.blocked||!!runtimeCheck;
     nodes.target.textContent=context.targetLabel||"No execution target selected";
     nodes.targetState.textContent=enabled?"Services use only this selected target.":
       context.unavailableReason||(nativeSupported===false?"This native package does not have a qualified managed inference runner.":"Local service control is not available on this target.");
@@ -542,12 +604,16 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     nodes.runtimeComponents.hidden=!enabled;
     nodes.inventoryStatus.textContent=!enabled?"":
       context.blocked?"Finish the active managed workstation operation before starting a service.":
-      inventoryError|| (inventoryPending?"Looking for verified runtimes…":inventory===null?"Runtime inventory is not loaded.":
-        inventory.some(item=>item.state==="available")?"Choose a runtime to see approved compatible models.":"No verified runtimes were found on this target.");
+      inventoryError|| (inventoryPending?"Looking for managed runtime files…":inventory===null?"Runtime inventory is not loaded.":
+        inventory.some(canReviewRuntime)?"Choose a runtime to see compatible owned models.":"No verified runtimes were found on this target.");
     nodes.form.hidden=!enabled;
     nodes.backendPanel.hidden=!context.enabled;
-    nodes.refresh.disabled=!enabled||!!inventoryPending||!!modelsPending;
-    const backends=inventory?.filter(item=>item.state==="available")??[];
+    nodes.refresh.disabled=!enabled||!!inventoryPending||!!modelsPending||!!runtimeCheck;
+    const backends=inventory?.filter(canReviewRuntime)??[];
+    nodes.runtimeCheck.hidden=!enabled||!backends.some(item=>item.backend==="rustyLlama");
+    nodes.runtimeAction.setAttribute("aria-disabled",String(runtimeCheck?runtimeCheck.cancelling:locked||!!inventoryPending));
+    setText(nodes.runtimeAction,runtimeCheck?(runtimeCheck.cancelling?"Cancel requested…":"Cancel runtime check"):"Verify runtime files");
+    setText(nodes.runtimeStatus,runtimeNote);
     const nextSelection=JSON.stringify(backends.map(item=>item.backend));
     if (nextSelection!==selectionKey) {
       selectionKey=nextSelection;
@@ -570,14 +636,14 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     nodes.prevPage.disabled=locked||!!modelsPending||!page.history.length;
     nodes.nextPage.disabled=locked||!!modelsPending||!page.next;
     if(!nodes.pages.hidden)setText(nodes.pageSummary,"Page "+(page.history.length+1)+" · "+context.models.length+" listed model receipts");
-    nodes.modelHelp.textContent=modelsPending||lookupPending?"Reading owned model metadata…":modelsError||(!chosen?"Select a verified runtime first.":
+    nodes.modelHelp.textContent=modelsPending||lookupPending?"Reading owned model metadata…":modelsError||(!chosen?"Select a managed runtime first.":
       !modelsLoaded?"No owned model inventory has been read yet.":
       context.models.length===0?"No owned local models are visible on this target. Use the model library before starting.":
       compatible.length===0?"No approved local model matches this runtime. Check the model library for compatible formats.":
       "Only owned local models approved for this runtime are listed.");
     optionsPaint(chosen);
     for (const control of nodes.options.querySelectorAll("[data-inference-option]")) control.disabled=locked;
-    nodes.review.disabled=locked||!watchRegistered||!statusKnown||!!statusError||!!modelsPending||!chosen||!nodes.model.value||!!modelsError||!!modelIntent;
+    nodes.review.disabled=locked||!!inventoryPending||!watchRegistered||!statusKnown||!!statusError||!!modelsPending||!chosen||!nodes.model.value||!!modelsError||!!modelIntent;
     if (inventory!==rowsKey) {
       rowsKey=inventory;
       nodes.backendList.innerHTML=(inventory??[]).map(row=>'<li><div><strong>'+esc(backendLabels[row.backend])+
@@ -756,6 +822,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     if (changed) {
       ++scopeVersion;
       closeReview(false);
+      abandonRuntime();
       inventory=null;inventoryPending=null;statusRead=null;snapshot=null;launch=null;stopping=false;
       logReceipt=null;
       pin=null;pickerCache=null;observedModel=null;modelReceiptId=null;lookupPending=null;retired.clear();
@@ -811,6 +878,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       stop:get("service-stop"),statusRefresh:get("status-refresh"),play:get("service-play"),logs:get("service-logs"),logNote:get("service-log-note"),
       logTail:get("service-log-tail"),refresh:get("inventory-refresh"),backendList:get("backend-list"),
       backendPanel:root.querySelector(".inference-backend-panel"),
+      runtimeCheck:get("runtime-check"),runtimeAction:get("runtime-check-action"),runtimeStatus:get("runtime-check-status"),
       dialog:get("launch-dialog"),reviewFacts:get("review-facts"),provenance:get("launch-provenance"),reviewProvenance:get("review-provenance"),reviewCancel:get("review-cancel"),reviewStart:get("review-start"),
       promptFormat:get("prompt-format"),formatAck:get("format-ack"),formatAcknowledgement:get("format-acknowledgement"),
       memoryAck:get("memory-ack"),memoryAcknowledgement:get("memory-acknowledgement"),memoryAdvisory:get("memory-advisory")
@@ -834,7 +902,8 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     on(nodes.nextPage,"click",event=>{
       if(event.isTrusted&&!nodes.nextPage.disabled)void refreshModels(page.next,[...page.history,page.cursor],true);
     });
-    on(nodes.refresh,"click",event=>{if (event.isTrusted) {void refreshInventory();void refreshModels();}});
+    on(nodes.refresh,"click",event=>{if (event.isTrusted) {runtimeNote="";void refreshInventory();void refreshModels();}});
+    on(nodes.runtimeAction,"click",event=>{if(event.isTrusted)void verifyRuntime();});
     on(nodes.statusRefresh,"click",event=>{if (event.isTrusted) void refreshStatus();});
     on(nodes.stop,"click",event=>{if (event.isTrusted) void stop();});
     on(nodes.logs,"toggle",logPaint);
@@ -847,13 +916,14 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     paint();
     if (context.enabled) {
       void ensureWatch();
-      if (inventory===null) void refreshInventory();
+      void refreshInventory();
       if (!modelsLoaded||(modelIntent?.needsRefresh&&!context.lookupModel)) void refreshModels();
       lookupSelection();
     }
   }
   function unmount() {
     closeReview(false);
+    abandonRuntime();
     listeners?.abort();
     listeners=null;
     root=null;nodes=null;

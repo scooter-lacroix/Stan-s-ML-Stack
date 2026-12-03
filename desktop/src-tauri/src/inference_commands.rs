@@ -2,6 +2,7 @@
 //! a native process, filesystem path, URL, credential, or host/WSL target.
 mod lifecycle;
 mod owned_work;
+mod runtime_check;
 use self::lifecycle::{launch_intent, Activity, Exit, Hub, LaunchReview, ReviewKind, ViewTicket};
 use crate::{models::Models, Workbench};
 use rusty_stack_desktop_engine::{
@@ -64,6 +65,7 @@ pub(crate) struct InferenceCommands {
     binding: OnceCell<Arc<Binding>>,
     hub: Arc<Hub>,
     chats: chat::Chats,
+    runtime_checks: runtime_check::RuntimeChecks,
 }
 
 struct Binding {
@@ -168,6 +170,30 @@ pub(crate) async fn inference_service_inventory(
         native_local_supported: owned_work::native_available(workbench.host),
         inventory,
     })
+}
+
+#[tauri::command]
+pub(crate) async fn inference_runtime_verify(
+    events: Channel<runtime_check::Started>,
+    app: AppHandle,
+    workbench: State<'_, Workbench>,
+    inference: State<'_, InferenceCommands>,
+) -> Result<service::BackendInfo, String> {
+    let ticket = inference.hub.ticket()?;
+    let services = inference.services(&app, workbench.host).await?;
+    inference
+        .runtime_checks
+        .verify(services, ticket, events)
+        .await
+}
+
+#[tauri::command]
+pub(crate) fn inference_runtime_cancel(
+    id: String,
+    inference: State<'_, InferenceCommands>,
+) -> Result<bool, String> {
+    let ticket = inference.hub.ticket()?;
+    Ok(inference.runtime_checks.cancel(&ticket, &id))
 }
 
 #[tauri::command]

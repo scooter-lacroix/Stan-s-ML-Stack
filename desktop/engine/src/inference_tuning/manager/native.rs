@@ -16,6 +16,7 @@ use std::{
 };
 use tokio::{
     sync::{watch, Semaphore},
+    task::{AbortHandle, JoinHandle},
     time::Instant,
 };
 
@@ -170,7 +171,14 @@ impl Native {
         cancel: watch::Receiver<bool>,
         deadline: Instant,
     ) -> Result<Box<dyn OwnedLlamaSweep + 'a>, Unavailable> {
-        let current = self.eligible(services).await?;
+        let mut stop = cancel.clone();
+        let current = tokio::select! {
+            biased;
+            _ = stop.wait_for(|flag| *flag) => return Err(Unavailable::Cancelled),
+            result = tokio::time::timeout_at(deadline, self.eligible(services)) => {
+                result.map_err(|_| Unavailable::Deadline)??
+            }
+        };
         if requested != &current.target {
             return Err(Unavailable::IdentityChanged);
         }
@@ -178,17 +186,17 @@ impl Native {
             .try_acquire_owned()
             .map_err(|_| Unavailable::WorkerUnavailable)?;
         let import = self.models.clone();
-        let verification_stop = VerificationStop::default();
-        let abandoned = verification_stop.0.clone();
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let verifying = abandoned.clone();
         let checked = cancel.clone();
         let id = current.handle.clone();
         let bytes = current.target.model_file_bytes;
         let baseline = current.evidence.clone();
         let authority = services.clone();
-        let mut verify = tokio::task::spawn_blocking(move || {
+        let verify = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let interrupted = || {
-                *checked.borrow() || abandoned.load(Ordering::Acquire) || Instant::now() >= deadline
+                *checked.borrow() || verifying.load(Ordering::Acquire) || Instant::now() >= deadline
             };
             let guard = import
                 .resolve_for_runtime_cancelable(&id, interrupted)
@@ -205,16 +213,14 @@ impl Native {
                 )
                 .map_err(service_error)
         });
-        let cancelled = async {
-            let mut outcome = cancel.clone();
-            let _ = outcome.wait_for(|stopped| *stopped).await;
-        };
-        let inputs = tokio::select! {
-            biased;
-            _ = cancelled => return Err(Unavailable::Cancelled),
-            _ = tokio::time::sleep_until(deadline) => return Err(Unavailable::Deadline),
-            result = &mut verify => result.map_err(|_|Unavailable::WorkerUnavailable)??,
-        };
+        let inputs = finish_verification(verify, abandoned, async {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|flag| *flag) => Unavailable::Cancelled,
+                _ = tokio::time::sleep_until(deadline) => Unavailable::Deadline,
+            }
+        })
+        .await?;
         Ok(Box::new(Sweep {
             owner: self,
             services,
@@ -349,15 +355,88 @@ impl OwnedLlamaSweep for Sweep<'_> {
     }
 }
 
-struct VerificationStop(Arc<AtomicBool>);
-impl Default for VerificationStop {
-    fn default() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+struct VerificationStop {
+    abandoned: Arc<AtomicBool>,
+    worker: AbortHandle,
+}
+
+impl VerificationStop {
+    fn interrupt(&self) {
+        self.abandoned.store(true, Ordering::Release);
+        self.worker.abort();
     }
 }
+
 impl Drop for VerificationStop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.interrupt();
+    }
+}
+
+async fn finish_verification<T>(
+    mut worker: JoinHandle<Result<T, Unavailable>>,
+    abandoned: Arc<AtomicBool>,
+    interruption: impl std::future::Future<Output = Unavailable>,
+) -> Result<T, Unavailable> {
+    let guard = VerificationStop {
+        abandoned,
+        worker: worker.abort_handle(),
+    };
+    let reason = tokio::select! {
+        biased;
+        reason = interruption => reason,
+        joined = &mut worker => return joined.map_err(|_| Unavailable::WorkerUnavailable)?,
+    };
+    // Aborting only stops a queued blocking task. A read already in the
+    // kernel can finish later; keep the run nonterminal through its join.
+    guard.interrupt();
+    let _ = worker.await;
+    Err(reason)
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interruption_waits_for_actual_blocking_verification_release() {
+        for reason in [Unavailable::Cancelled, Unavailable::Deadline] {
+            let sem = Arc::new(Semaphore::new(1));
+            let permit = sem.clone().try_acquire_owned().unwrap();
+            let abandoned = Arc::new(AtomicBool::new(false));
+            let (ready, entered) = tokio::sync::oneshot::channel();
+            let (release, drain) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                ready.send(()).unwrap();
+                drain.recv().unwrap();
+                // A result after interruption must never turn into inputs.
+                Ok(17)
+            });
+            entered.await.unwrap();
+
+            let verification = finish_verification(worker, abandoned.clone(), async { reason });
+            tokio::pin!(verification);
+            // Deterministic single poll of actual join: there is no busy loop
+            // or wall clock heuristic; the blocking body is held by the fixture.
+            std::future::poll_fn(|cx| {
+                use std::future::Future;
+                assert!(verification.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert!(abandoned.load(Ordering::Acquire));
+            assert!(
+                sem.try_acquire().is_err(),
+                "blocking verifier owns its lease"
+            );
+            release.send(()).unwrap();
+            assert_eq!(verification.await, Err(reason));
+            assert!(
+                sem.try_acquire().is_ok(),
+                "reported only after the lease dropped"
+            );
+        }
     }
 }
 

@@ -217,37 +217,32 @@ impl InferenceServices {
         {
             let home = self.home.clone();
             let Ok(verification) = self.verification.clone().try_acquire_owned() else {
-                return unavailable(Backend::RustyLlama, Availability::Unverified, "The pinned Rusty Llama files are already being checked. Refresh after that check finishes.");
+                return unavailable(
+                    Backend::RustyLlama,
+                    Availability::Unverified,
+                    RUNTIME_CHECK_BUSY,
+                );
             };
             let inspected = tokio::task::spawn_blocking(move || {
                 let _verification = verification;
-                let (_keep, cancel) = watch::channel(false);
-                artifact::discover(&home, &cancel).map(drop)
+                artifact::hint(&home)
             })
             .await;
-
             match inspected {
-                Ok(Ok(())) => BackendInfo {
-                    backend: Backend::RustyLlama,
-                    state: Availability::Available,
-                    detail: "Pinned owner-fork files verified. Desktop checks the owned model’s declared prompt framing at launch or uses a reviewed built-in. Model loading and the system runtime are checked at start.".into(),
-                    provenance: Some(Provenance {
-                        version: "llama-hip-8317454b (ROCm 7.2.1)",
-                        revision: RUSTY_LLAMA_SOURCE_REVISION,
-                        verification: Verification::PinnedArtifact,
-                    }),
-                    options: ServiceSettings::options(),
-                },
+                Ok(Ok(())) => detected_llama(),
                 Ok(Err(error)) => {
-                    let detail = error.to_string();
                     let state = if matches!(error, ServiceError::Missing(_)) {
                         Availability::Missing
                     } else {
                         Availability::Unverified
                     };
-                    unavailable(Backend::RustyLlama, state, detail)
+                    unavailable(Backend::RustyLlama, state, error.to_string())
                 }
-                Err(_) => unavailable(Backend::RustyLlama, Availability::Unverified, "Could not verify the pinned Rusty Llama files."),
+                Err(_) => unavailable(
+                    Backend::RustyLlama,
+                    Availability::Unverified,
+                    "Could not inspect the managed Rusty Llama installation.",
+                ),
             }
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -256,6 +251,49 @@ impl InferenceServices {
             Availability::Unsupported,
             "No pinned native release on this platform.",
         )
+    }
+
+    /// Explicit read-only integrity check; not launch or readiness authority.
+    /// Receipts are never reused in startup or tuning admissions.
+    pub async fn verify_runtime(
+        &self,
+        stop: watch::Receiver<bool>,
+    ) -> Result<BackendInfo, ServiceError> {
+        support(self.host, Backend::RustyLlama)
+            .map_err(|reason| ServiceError::Unavailable(reason.into()))?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let permit = self
+                .verification
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ServiceError::Busy(RUNTIME_CHECK_BUSY.into()))?;
+            if self.has_active_worker() {
+                return Err(ServiceError::Busy(
+                    "Stop the local service before checking runtime files.".into(),
+                ));
+            }
+            linux::verify_runtime(self.home.clone(), stop, permit).await?;
+            Ok(BackendInfo {
+                backend: Backend::RustyLlama,
+                state: Availability::Available,
+                detail: "Finished checking the pinned Rusty Llama files. Starting checks the bytes again; no service, GPU, or model was tested.".into(),
+                provenance: Some(Provenance {
+                    version: "llama-hip-8317454b (ROCm 7.2.1)",
+                    revision: RUSTY_LLAMA_SOURCE_REVISION,
+                    artifact_sha256: RUSTY_LLAMA_ARCHIVE_SHA256,
+                    verification: Verification::PinnedArtifact,
+                }),
+                options: ServiceSettings::options(),
+            })
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = stop;
+            Err(ServiceError::Unavailable(
+                "No pinned native release on this platform.".into(),
+            ))
+        }
     }
 
     pub fn new_review_id() -> Result<String, ServiceError> {
@@ -742,6 +780,21 @@ fn vllm_availability(host: Host) -> BackendInfo {
     unavailable(Backend::Vllm, state, vllm_detail(host))
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const RUNTIME_CHECK_BUSY: &str =
+    "Rusty Llama files are already being checked. Try again when that check finishes.";
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn detected_llama() -> BackendInfo {
+    BackendInfo {
+        backend: Backend::RustyLlama,
+        state: Availability::Detected,
+        detail: "Managed files found. Their contents have not been checked. Desktop verifies the exact runtime again when you start a service.".into(),
+        provenance: None,
+        options: ServiceSettings::options(),
+    }
+}
+
 fn unavailable(backend: Backend, state: Availability, detail: impl Into<String>) -> BackendInfo {
     BackendInfo {
         backend,
@@ -773,6 +826,45 @@ fn hex_bytes(bits: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn runtime_check_is_not_cached_authority_and_shares_the_native_slot() {
+        let home = tempfile::tempdir().unwrap();
+        let service = InferenceServices::new(Host::Linux, home.path().into());
+        let hint = detected_llama();
+        assert_eq!(hint.state, Availability::Detected);
+        assert!(hint.provenance.is_none() && !hint.options.is_empty());
+        let (_keep, stop) = watch::channel(false);
+        let permit = service.verification.try_acquire().unwrap();
+        assert!(matches!(
+            service.verify_runtime(stop.clone()).await,
+            Err(ServiceError::Busy(_))
+        ));
+        assert_eq!(
+            service.inventory().await.backends[0].state,
+            Availability::Unverified
+        );
+        drop(permit);
+        assert!(matches!(
+            service.verify_runtime(stop.clone()).await,
+            Err(ServiceError::Missing(_))
+        ));
+        assert_eq!(
+            service.inventory().await.backends[0].state,
+            Availability::Missing
+        );
+        let (_keep, stopped) = watch::channel(true);
+        assert!(matches!(
+            service.verify_runtime(stopped).await,
+            Err(ServiceError::Canceled(_))
+        ));
+        assert!(service.verification.try_acquire().is_ok());
+        assert!(
+            service.status().is_none(),
+            "inventory and file checks never admit a service"
+        );
+    }
 
     #[tokio::test]
     async fn unsupported_and_unqualified_backends_never_spawn_or_offer_settings() {

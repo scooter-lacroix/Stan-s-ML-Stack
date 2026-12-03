@@ -369,6 +369,8 @@ fn main() {
             models::model_list_owned,
             models::model_verify,
             inference_commands::inference_service_inventory,
+            inference_commands::inference_runtime_verify,
+            inference_commands::inference_runtime_cancel,
             inference_commands::inference_model_lookup,
             inference_commands::inference_service_status,
             inference_commands::inference_service_watch,

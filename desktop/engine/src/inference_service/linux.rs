@@ -1,4 +1,5 @@
 mod group;
+mod verification;
 
 use super::{
     artifact::{self, Artifact, Loader},
@@ -86,19 +87,22 @@ impl Runner<'_> {
         sweep: Option<SweepSeed>,
     ) -> (Result<(), ServiceError>, bool) {
         let deadline = Instant::now() + STARTUP;
-        let prepared = prepare(
-            home,
-            model,
+        let memory = self.lease.memory;
+        let prepared = verification::run(
             self.lease.stop.clone(),
             deadline,
             verification,
-            self.lease.memory,
-            sweep,
+            |reason| self.verification_interrupted(reason),
+            move |check| prepare(&home, model, check, memory, sweep),
         )
         .await;
-        let launch = match prepared.and_then(|prepared| prepared.launch(&self.lease, settings)) {
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return (Err(error), false),
+        };
+        let launch = match prepared.launch(&self.lease, settings, deadline).await {
             Ok(launch) => launch,
-            Err(e) => return (Err(e), false),
+            Err(failure) => return (Err(failure.error), failure.cleanup_uncertain),
         };
         self.update(Some(
             "Waiting for the owned local socket, model loading, and API verification…",
@@ -212,6 +216,24 @@ impl Runner<'_> {
         true
     }
 
+    fn verification_interrupted(&self, reason: verification::Interruption) {
+        let slot = self.lease.shared.lock();
+        if let Some(slot) = slot
+            .as_ref()
+            .filter(|slot| slot.snapshots.borrow().id == self.lease.id)
+        {
+            slot.snapshots.send_if_modified(|s| {
+                if !matches!(s.phase, Phase::Starting | Phase::Stopping) {
+                    return false;
+                }
+                s.revision += 1;
+                s.phase = Phase::Stopping;
+                s.detail = reason.pending().into();
+                true
+            });
+        }
+    }
+
     fn update(&self, detail: Option<&str>) {
         let slot = self.lease.shared.lock();
         if let Some(slot) = slot
@@ -292,69 +314,55 @@ enum Exit {
     Child,
 }
 
+pub(super) async fn verify_runtime(
+    home: PathBuf,
+    stop: watch::Receiver<bool>,
+    verification: OwnedSemaphorePermit,
+) -> Result<(), ServiceError> {
+    verification::run(
+        stop,
+        Instant::now() + Duration::from_secs(90),
+        verification,
+        |_| {},
+        move |check| artifact::discover_checked(&home, &|| check.checkpoint()).map(drop),
+    )
+    .await
+}
+
 struct Prepared {
     artifact: Artifact,
     model_id: String,
     model: ModelLaunchView,
 }
 
-async fn prepare(
-    home: PathBuf,
+fn prepare(
+    home: &Path,
     model: ServiceModel,
-    mut stop: watch::Receiver<bool>,
-    deadline: Instant,
-    verification: OwnedSemaphorePermit,
+    check: &verification::Check,
     memory: Option<MemoryApproval>,
     sweep: Option<SweepSeed>,
 ) -> Result<Prepared, ServiceError> {
-    let check = stop.clone();
-    let mut work = tokio::task::spawn_blocking(move || {
-        let _verification = verification;
-        artifact::canceled(&check)?;
-        let strict = sweep.is_some();
-        let artifact = if let Some(seed) = sweep {
-            model.check_sweep_case(&seed.store)?;
-            seed.artifact.sweep_case(&home)?
-        } else {
-            artifact::discover(&home, &check)?
-        };
-        if let Some(approval) = memory {
-            approval.recheck(model.verified_file_bytes())?;
-        }
-        artifact::canceled(&check)?;
-        let model = model.launch_view(strict, || *check.borrow() || Instant::now() >= deadline);
-        artifact::canceled(&check)?;
-        if Instant::now() >= deadline {
-            return Err(verification_timeout());
-        }
-        let (model_id, model) = model?;
-        Ok(Prepared {
-            artifact,
-            model_id,
-            model,
-        })
-    });
-    tokio::select! {
-        biased;
-        () = async { let _ = stop.wait_for(|s| *s).await; } => {
-            // Abort a queued verification immediately. If it already began,
-            // wait for its cancellation-aware reader to release the lease.
-            work.abort();
-            if time::timeout(Duration::from_secs(2), &mut work).await.is_err() {
-                return Err(ServiceError::Failed("Canceled; local file verification has not finished. Retry after its file read returns.".into()));
-            }
-            Err(ServiceError::Canceled("Service launch canceled.".into()))
-        },
-        result = time::timeout_at(deadline, &mut work) => match result {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(ServiceError::Failed("The pinned native runtime could not be verified.".into())),
-            Err(_) => Err(verification_timeout()),
-        }
+    let strict = sweep.is_some();
+    let artifact = if let Some(seed) = sweep {
+        model.check_sweep_case(&seed.store)?;
+        check.checkpoint()?;
+        seed.artifact.sweep_case(home)?
+    } else {
+        artifact::discover_checked(home, &|| check.checkpoint())?
+    };
+    check.checkpoint()?;
+    if let Some(approval) = memory {
+        approval.recheck(model.verified_file_bytes())?;
     }
-}
-
-fn verification_timeout() -> ServiceError {
-    ServiceError::Failed("The local runtime and model verification timed out.".into())
+    check.checkpoint()?;
+    let model = model.launch_view(strict, || check.checkpoint().is_err());
+    check.checkpoint()?;
+    let (model_id, model) = model?;
+    Ok(Prepared {
+        artifact,
+        model_id,
+        model,
+    })
 }
 
 struct Launch {
@@ -371,15 +379,27 @@ struct Launch {
 }
 
 impl Prepared {
-    fn launch(self, lease: &RunLease, settings: ServiceSettings) -> Result<Launch, ServiceError> {
-        artifact::canceled(&lease.stop)?;
+    async fn launch(
+        self,
+        lease: &RunLease,
+        settings: ServiceSettings,
+        deadline: Instant,
+    ) -> Result<Launch, group::SpawnError> {
+        let check = || {
+            artifact::canceled(&lease.stop)?;
+            if Instant::now() >= deadline {
+                return Err(verification::Interruption::Deadline.error());
+            }
+            Ok(())
+        };
+        check()?;
         let gpu_scope_sha256 = artifact::scope_digest(&self.artifact.gpu_environment);
         if lease
             .expected_scope
             .as_ref()
             .is_some_and(|required| *required != gpu_scope_sha256)
         {
-            return Err(ServiceError::Stale("Effective GPU visibility changed since the reviewed baseline. No process was started.".into()));
+            return Err(ServiceError::Stale("Effective GPU visibility changed since the reviewed baseline. No process was started.".into()).into());
         }
         let bearer: Arc<str> = random_hex::<32>()?.into();
         let directory =
@@ -405,8 +425,8 @@ impl Prepared {
             &alias,
             (settings, lease.prompt_format.format()),
         );
-        artifact::canceled(&lease.stop)?;
-        let mut group = Group::spawn(&mut command, Some(checks))?;
+        check()?;
+        let mut group = Group::spawn(&mut command, Some(checks)).await?;
         let auth = Arc::new(Redactions {
             terms: [
                 bearer.to_string(),
@@ -597,18 +617,19 @@ async fn drain(
     }
 }
 
-async fn join_captures(mut handles: [JoinHandle<()>; 2]) {
-    let [stdout, stderr] = &mut handles;
-    if time::timeout(Duration::from_millis(350), async {
-        let _ = tokio::join!(stdout, stderr);
-    })
-    .await
-    .is_err()
-    {
-        for handle in handles {
-            handle.abort();
+async fn join_captures([stdout, stderr]: [JoinHandle<()>; 2]) {
+    async fn finish(mut capture: JoinHandle<()>) {
+        if time::timeout(Duration::from_millis(350), &mut capture)
+            .await
+            .is_err()
+        {
+            capture.abort();
+            // Abort is a request, not proof the capture or its private
+            // directory/pipe has dropped. Don't publish a terminal state yet.
+            let _ = capture.await;
         }
     }
+    tokio::join!(finish(stdout), finish(stderr));
 }
 
 fn sanitize(bytes: &[u8], redactions: &[String]) -> String {

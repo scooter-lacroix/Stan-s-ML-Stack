@@ -35,6 +35,9 @@ pub trait TuningBackend: Send + Sync {
         Box::pin(async move { Ok(MemoryReview::observe(model_file_bytes).await) })
     }
 
+    /// A stop or deadline must stop preparation, join any owned verifier,
+    /// and release its file handles and admission before resolving. The
+    /// caller keeps this future alive while its cleanup finishes.
     fn prepare<'a>(
         &'a self,
         target: &'a Target,

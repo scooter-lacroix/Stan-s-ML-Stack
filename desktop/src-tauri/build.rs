@@ -16,6 +16,8 @@ const COMMANDS: &[&str] = &[
     "model_list_owned",
     "model_verify",
     "inference_service_inventory",
+    "inference_runtime_verify",
+    "inference_runtime_cancel",
     "inference_model_lookup",
     "inference_service_status",
     "inference_service_watch",

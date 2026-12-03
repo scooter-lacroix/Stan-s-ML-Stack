@@ -183,7 +183,7 @@ try {
       await action("Review benchmark").click();
       await action("Start reviewed benchmark").click();
       await action("Cancel benchmark").click();
-      await page.getByText(/Waiting for the worker to stop/).waitFor();
+      await page.getByText(/Waiting for local work to stop/).waitFor();
       assert.equal(await action("Review benchmark").isDisabled(),true);
       await page.evaluate(()=>window.tuningFixture.finish({cancelled:true}));
       await page.getByRole("heading",{name:"Canceled benchmark",exact:true}).waitFor();

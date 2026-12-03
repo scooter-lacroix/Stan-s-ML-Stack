@@ -23,7 +23,7 @@ async fn group_cleanup_kills_only_owned_tree_and_never_reuses_a_reaped_id() {
         ])
         .arg(&spawned)
         .arg(&leaked);
-    let mut group = Group::spawn(&mut fixture, None).unwrap();
+    let mut group = Group::spawn(&mut fixture, None).await.unwrap();
     let mut unrelated = Command::new("/bin/sleep")
         .arg("5")
         .kill_on_drop(true)
@@ -187,8 +187,13 @@ async fn stopped_reviewed_identity_is_exact_and_fresh_scope_mismatch_never_launc
         prompt_format: template_fixture(),
     };
     assert!(matches!(
-        prepared.launch(&lease, ServiceSettings::default()),
-        Err(ServiceError::Stale(_))
+        prepared
+            .launch(&lease, ServiceSettings::default(), Instant::now() + STARTUP)
+            .await,
+        Err(group::SpawnError {
+            error: ServiceError::Stale(_),
+            cleanup_uncertain: false
+        })
     ));
 }
 
@@ -208,7 +213,7 @@ async fn owned_child_cannot_exec_with_a_disconnected_second_model_shard() {
     };
     let (_loader, mut checks) = artifact.loader().unwrap();
     add_model_checks(&mut checks, &view).unwrap();
-    let mut valid = Group::spawn(&mut fixture(), Some(checks)).unwrap();
+    let mut valid = Group::spawn(&mut fixture(), Some(checks)).await.unwrap();
     let _ = time::timeout(Duration::from_secs(3), valid.exited.readable())
         .await
         .unwrap()
@@ -224,7 +229,7 @@ async fn owned_child_cannot_exec_with_a_disconnected_second_model_shard() {
     // Held verified bytes remain valid; the child must separately prove
     // every private alias is accessible through its own process policy.
     view.check_open_files().unwrap();
-    assert!(Group::spawn(&mut fixture(), Some(checks)).is_err());
+    assert!(Group::spawn(&mut fixture(), Some(checks)).await.is_err());
     assert!(!marker.exists());
 }
 
@@ -338,4 +343,193 @@ fn rotation_and_secret_scrubbing_bound_each_snapshot() {
     assert!(tail.bytes <= LOG_BYTES);
     assert!(tail.lines.len() <= LOG_COUNT);
     assert!(tail.lines.back().unwrap().text.starts_with("39 "));
+}
+
+#[tokio::test]
+async fn runtime_verification_deadline_joins_an_inflight_reader_before_failure() {
+    interrupted_runtime_reader(verification::Interruption::Deadline).await;
+}
+
+#[tokio::test]
+async fn runtime_verification_stop_joins_an_inflight_reader_before_stopped() {
+    interrupted_runtime_reader(verification::Interruption::Cancelled).await;
+}
+
+async fn interrupted_runtime_reader(interruption: verification::Interruption) {
+    use std::{
+        io::{self, Read},
+        sync::{atomic::AtomicUsize, mpsc as thread_channel},
+    };
+    use tokio::sync::oneshot;
+
+    struct GatedRead {
+        file: fs::File,
+        entered: Option<oneshot::Sender<()>>,
+        release: thread_channel::Receiver<()>,
+        reads: Arc<AtomicUsize>,
+    }
+    impl Read for GatedRead {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+                self.release.recv().map_err(io::Error::other)?;
+            }
+            self.file.read(buf)
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let service = super::super::InferenceServices::new(crate::Host::Linux, home.path().into());
+    let permit = service.verification.clone().try_acquire_owned().unwrap();
+    let super::super::Initial { started, stop } = service
+        .admit(
+            super::super::Backend::RustyLlama,
+            "fixture".into(),
+            super::super::Purpose::Interactive,
+            None,
+            template_fixture(),
+        )
+        .unwrap();
+    let id = started.initial.id;
+    let mut updates = started.updates;
+    let lease = RunLease {
+        id: id.clone(),
+        shared: service.shared.clone(),
+        stop,
+        expected_scope: None,
+        prompt_format: template_fixture(),
+        memory: None,
+    };
+    let size = 128 * 1024;
+    let path = home.path().join("runtime-bytes");
+    fs::write(&path, vec![0x21; size]).unwrap();
+    let (entered, reading) = oneshot::channel();
+    let (unblock, release) = thread_channel::channel();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reader = GatedRead {
+        file: fs::File::open(path).unwrap(),
+        entered: Some(entered),
+        release,
+        reads: reads.clone(),
+    };
+
+    let worker = tokio::spawn(async move {
+        let mut logs = LogTail::default();
+        let runner = Runner {
+            lease,
+            logs: &mut logs,
+        };
+        let deadline = Instant::now()
+            + match interruption {
+                verification::Interruption::Cancelled => Duration::from_secs(30),
+                verification::Interruption::Deadline => Duration::from_secs(2),
+            };
+        let result = verification::run(
+            runner.lease.stop.clone(),
+            deadline,
+            permit,
+            |reason| runner.verification_interrupted(reason),
+            move |check| artifact::verify_bytes(reader, size as u64, &|| check.checkpoint()),
+        )
+        .await;
+        let (phase, detail) = match &result {
+            Err(ServiceError::Canceled(_)) => {
+                (Phase::Stopped, "Stopped after worker cleanup.".into())
+            }
+            Err(error) => (Phase::Failed, error.to_string()),
+            _ => panic!("interrupted runtime read was certified"),
+        };
+        runner.finish(phase, detail, false);
+        result
+    });
+
+    time::timeout(Duration::from_secs(5), reading)
+        .await
+        .unwrap()
+        .unwrap();
+    if interruption == verification::Interruption::Cancelled {
+        assert_eq!(service.stop(&id).unwrap().phase, Phase::Stopping);
+    }
+    {
+        let snapshot = time::timeout(
+            Duration::from_secs(5),
+            updates.wait_for(|s| s.detail == interruption.pending()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(snapshot.phase, Phase::Stopping);
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert!(service.has_active_worker());
+    assert!(service.verification.try_acquire().is_err());
+    assert!(!worker.is_finished());
+    unblock.send(()).unwrap();
+    let error = time::timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.to_string(), interruption.error().to_string());
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        1,
+        "did not start a second 64-KiB read"
+    );
+    assert_eq!(
+        service.status().unwrap().phase,
+        match interruption {
+            verification::Interruption::Cancelled => Phase::Stopped,
+            verification::Interruption::Deadline => Phase::Failed,
+        }
+    );
+    assert!(!service.has_active_worker());
+    assert!(service.verification.try_acquire().is_ok());
+}
+
+#[tokio::test]
+async fn normal_runtime_verification_returns_the_full_digest_and_releases_its_permit() {
+    use sha2::{Digest, Sha256};
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = semaphore.clone().try_acquire_owned().unwrap();
+    let (_keep, stop) = watch::channel(false);
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let bytes = vec![0xa7; 128 * 1024];
+    fs::write(file.path(), &bytes).unwrap();
+    let file = file.reopen().unwrap();
+    let actual = verification::run(
+        stop,
+        Instant::now() + Duration::from_secs(5),
+        permit,
+        |_| panic!("ordinary local verification was interrupted"),
+        move |check| artifact::verify_bytes(&file, 128 * 1024, &|| check.checkpoint()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(actual, <[u8; 32]>::from(Sha256::digest(bytes)));
+    assert!(semaphore.try_acquire().is_ok());
+}
+
+#[tokio::test]
+async fn capture_deadline_joins_abort_even_with_one_already_completed_stream() {
+    use tokio::{io::AsyncReadExt, sync::oneshot};
+    let (mut reader, _writer_open) = async_io::duplex(32);
+    let (entered, started) = oneshot::channel();
+    let (exited, mut released) = oneshot::channel::<()>();
+    let completed = tokio::spawn(async {});
+    let reading = tokio::spawn(async move {
+        let _drop_to_witness = exited;
+        let _ = entered.send(());
+        let _ = reader.read_u8().await;
+    });
+    time::timeout(Duration::from_secs(3), started)
+        .await
+        .unwrap()
+        .unwrap();
+    join_captures([completed, reading]).await;
+    assert!(matches!(
+        released.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
 }

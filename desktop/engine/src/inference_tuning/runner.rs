@@ -157,12 +157,27 @@ pub(crate) async fn run(
     let mut cases = Vec::with_capacity(plan.cases.len());
     window.emit(&plan.id, 0, &plan, Stage::Starting, 0);
     let deadline = window.limit(START_SECONDS);
-    let prepared = bounded(
-        deadline,
-        cancel,
-        backend.prepare(&plan.target, memory, cancel.clone(), deadline),
-    )
-    .await;
+    // Never drop an in-progress hash preparation on cancellation or
+    // deadline. These stop the measurement, not an owned kernel read. The
+    // backend must join its verifier before this run can release admission.
+    let prepared = {
+        let mut preparation = backend.prepare(&plan.target, memory, cancel.clone(), deadline);
+        let mut signal = cancel.clone();
+        let outcome = tokio::select! {
+            biased;
+            _ = signal.wait_for(|flag| *flag) => Err(Unavailable::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(Unavailable::Deadline),
+            result = &mut preparation => Ok(result),
+        };
+        match outcome {
+            Ok(result) => result,
+            Err(reason) => {
+                window.emit(&plan.id, 0, &plan, Stage::Stopping, 0);
+                drop(preparation.await);
+                Err(reason)
+            }
+        }
+    };
     let mut skip = prepared.as_ref().err().copied();
     for (index, planned) in plan.cases.iter().enumerate() {
         if *cancel.borrow() {

@@ -22,6 +22,7 @@ const COMPONENT: &str = "llama-cpp";
 #[cfg(test)]
 thread_local! {
     static VERIFIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BYTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct RuntimeFiles {
@@ -68,38 +69,91 @@ impl Artifact {
     }
 }
 
-pub(super) fn discover(
-    home: &Path,
-    cancel: &watch::Receiver<bool>,
-) -> Result<Artifact, ServiceError> {
-    discover_cancelable(home, || *cancel.borrow())
+/// A hint about a known managed layout, not artifact verification. Never open
+/// a runtime file, read its contents, or inspect ambient GPU environment here.
+pub(super) fn hint(home: &Path) -> Result<(), ServiceError> {
+    let (_, generation, uid) = installation(home)?;
+    let bin = generation.join("bin");
+    let lib = generation.join("lib");
+    for path in [&bin, &lib] {
+        private_directory(path, uid).map_err(check_context)?;
+    }
+    let (name, bytes, _) = fork_payload::SERVER;
+    let server = check_file_shape(fs::symlink_metadata(bin.join(name)), uid, name, bytes)?;
+    check_executable(server.mode())?;
+    check_library_layout(&lib, &|| Ok(()))?;
+    for &(name, bytes, _) in fork_payload::LIBRARIES {
+        check_file_shape(fs::symlink_metadata(lib.join(name)), uid, name, bytes)?;
+    }
+    Ok(())
 }
 
 pub(super) fn discover_cancelable(
     home: &Path,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<Artifact, ServiceError> {
-    let check = || check_canceled(is_cancelled());
+    discover_checked(home, &|| check_canceled(is_cancelled()))
+}
+
+pub(super) fn discover_checked(
+    home: &Path,
+    check: &impl Fn() -> Result<(), ServiceError>,
+) -> Result<Artifact, ServiceError> {
     check()?;
     let (root, generation, uid) = installation(home)?;
+    check()?;
     let generation_id = directory_id(&generation)?;
+    check()?;
     let gpu_environment = gpu_environment(&root, &generation, uid, std::env::var_os)?;
     let bin = generation.join("bin");
     let libraries = generation.join("lib");
     for dir in [&bin, &libraries] {
+        check()?;
         private_directory(dir, uid).map_err(check_context)?;
     }
-    let executable = verify_file(&bin, fork_payload::SERVER, uid, &check)?;
-    let mode = executable.file.metadata().map_err(check_context)?.mode();
+    let executable = verify_file(&bin, fork_payload::SERVER, uid, check)?;
+    check()?;
+    check_executable(executable.file.metadata().map_err(check_context)?.mode())?;
+    check_library_layout(&libraries, check)?;
+    let files = fork_payload::LIBRARIES
+        .iter()
+        .map(|&(name, size, hash)| {
+            verify_file(&libraries, (name, size, hash), uid, check).map(|pin| (name, pin))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    check()?;
+    Ok(Artifact {
+        files: Arc::new(RuntimeFiles {
+            executable,
+            libraries: files,
+            generation_id,
+        }),
+        generation,
+        gpu_environment,
+    })
+}
+
+fn check_executable(mode: u32) -> Result<(), ServiceError> {
     if mode & (libc::S_ISUID | libc::S_ISGID) != 0 || mode & 0o100 == 0 {
         return Err(invalid("The pinned Rusty Llama server is not executable."));
     }
+    Ok(())
+}
 
+fn check_library_layout(
+    libraries: &Path,
+    check: &impl Fn() -> Result<(), ServiceError>,
+) -> Result<(), ServiceError> {
+    check()?;
     // Loader order includes this exact directory. Reject outsiders before any
     // invocation, even if the expected executable itself matches.
     let mut count = 0;
-    for entry in fs::read_dir(&libraries).map_err(check_context)? {
+    let mut entries = fs::read_dir(libraries).map_err(check_context)?;
+    loop {
         check()?;
+        let Some(entry) = entries.next() else {
+            break;
+        };
         let entry = entry.map_err(check_context)?;
         let name = entry.file_name();
         if !fork_payload::LIBRARIES
@@ -119,27 +173,27 @@ pub(super) fn discover_cancelable(
         ));
     }
     for &(name, target) in fork_payload::LIBRARY_LINKS {
+        check()?;
         if fs::read_link(libraries.join(name)).map_err(check_context)? != Path::new(target) {
             return Err(invalid(
                 "A Rusty Llama library link does not match the pinned build.",
             ));
         }
     }
-    let files = fork_payload::LIBRARIES
-        .iter()
-        .map(|&(name, size, hash)| {
-            verify_file(&libraries, (name, size, hash), uid, &check).map(|pin| (name, pin))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Artifact {
-        files: Arc::new(RuntimeFiles {
-            executable,
-            libraries: files,
-            generation_id,
-        }),
-        generation,
-        gpu_environment,
-    })
+    Ok(())
+}
+
+fn check_file_shape(
+    metadata: io::Result<Metadata>,
+    uid: u32,
+    name: &str,
+    bytes: u64,
+) -> Result<Metadata, ServiceError> {
+    let metadata = metadata.map_err(check_context)?;
+    if !metadata.is_file() || !trusted_permissions(&metadata, uid) || metadata.len() != bytes {
+        return Err(mismatch(name));
+    }
+    Ok(metadata)
 }
 
 impl Artifact {
@@ -358,33 +412,47 @@ fn verify_file(
     check: &impl Fn() -> Result<(), ServiceError>,
 ) -> Result<PinnedFile, ServiceError> {
     check()?;
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(dir.join(name))
         .map_err(check_context)?;
-    let initial = file.metadata().map_err(check_context)?;
-    if !initial.is_file() || !trusted_permissions(&initial, uid) || initial.len() != size {
-        return Err(mismatch(name));
-    }
+    check()?;
+    let initial = check_file_shape(file.metadata(), uid, name, size)?;
     let stamp = Stamp::new(&initial);
-    let mut hash = Sha256::new();
-    let mut buf = [0; 64 * 1024];
-    let mut remaining = size;
-    while remaining != 0 {
-        check()?;
-        let block = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-        file.read_exact(&mut buf[..block]).map_err(check_context)?;
-        hash.update(&buf[..block]);
-        remaining -= block as u64;
-    }
+    let digest = verify_bytes(&file, size, check)?;
     let current = Stamp::new(&file.metadata().map_err(check_context)?);
-    if stamp != current || super::hex_bytes(&hash.finalize()) != expected {
+    check()?;
+    if stamp != current || super::hex_bytes(&digest) != expected {
         return Err(mismatch(name));
     }
     #[cfg(test)]
     VERIFIES.set(VERIFIES.get() + 1);
     Ok(PinnedFile { file, stamp })
+}
+
+/// Checks even after the final read, before certifying its bytes. This is
+/// cooperative: a read already inside the kernel must still return.
+pub(super) fn verify_bytes(
+    mut file: impl Read,
+    size: u64,
+    check: &impl Fn() -> Result<(), ServiceError>,
+) -> Result<[u8; 32], ServiceError> {
+    let mut hash = Sha256::new();
+    let mut buf = [0; 64 * 1024];
+    let mut remaining = size;
+    check()?;
+    while remaining != 0 {
+        let block = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        file.read_exact(&mut buf[..block]).map_err(check_context)?;
+        #[cfg(test)]
+        BYTES_READ.set(BYTES_READ.get() + block);
+        check()?;
+        hash.update(&buf[..block]);
+        remaining -= block as u64;
+    }
+    check()?;
+    Ok(hash.finalize().into())
 }
 
 fn mismatch(name: &str) -> ServiceError {
@@ -423,6 +491,54 @@ fn check_canceled(cancel: bool) -> Result<(), ServiceError> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn exact_layout_is_only_a_zero_byte_hint_and_known_bytes_must_still_be_verified() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        assert!(matches!(hint(home.path()), Err(ServiceError::Missing(_))));
+        let generation = home.path().join(".mlstack/components/llama-cpp");
+        let bin = generation.join("bin");
+        let libraries = generation.join("lib");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir(&libraries).unwrap();
+        // Sparse metadata-only files. No vendor bytes are fetched or hashed.
+        let (name, len, _) = fork_payload::SERVER;
+        let server = bin.join(name);
+        fs::File::create(&server).unwrap().set_len(len).unwrap();
+        fs::set_permissions(&server, fs::Permissions::from_mode(0o700)).unwrap();
+        for &(name, len, _) in fork_payload::LIBRARIES {
+            fs::File::create(libraries.join(name))
+                .unwrap()
+                .set_len(len)
+                .unwrap();
+        }
+        for &(name, target) in fork_payload::LIBRARY_LINKS {
+            symlink(target, libraries.join(name)).unwrap();
+        }
+        let before = BYTES_READ.get();
+        for _ in 0..8 {
+            hint(home.path()).unwrap();
+        }
+        assert_eq!(
+            BYTES_READ.get(),
+            before,
+            "no exact bytes were checked by the hint"
+        );
+        assert!(discover_checked(home.path(), &|| Ok(())).is_err());
+        assert_eq!(
+            BYTES_READ.get(),
+            before + len as usize,
+            "verify reads the real server bytes and rejects their SHA before bulk libraries"
+        );
+        fs::remove_file(&server).unwrap();
+        symlink(libraries.join(fork_payload::LIBRARIES[0].0), &server).unwrap();
+        assert!(
+            hint(home.path()).is_err(),
+            "shape detection refuses symlinked server names"
+        );
+    }
 
     #[test]
     fn retained_runtime_hashes_each_input_once_and_rejects_stale_managed_inode() {

@@ -111,7 +111,10 @@
 .inference-backend-panel li>p {margin-block-start:.25rem;font-size:.87rem}
 .inference-runtime-state {color:var(--muted);font:600 .73rem/1.45 ui-monospace,monospace}
 .inference-runtime-state[data-state=available] {color:var(--okay)}
-.inference-runtime-state[data-state=unverified] {color:var(--gold)}
+.inference-runtime-state[data-state=unverified],.inference-runtime-state[data-state=detected] {color:var(--gold)}
+#inference-runtime-check {margin-block-start:.75rem}
+#inference-runtime-check-help,#inference-runtime-check-status {margin:.35rem 0 0;overflow-wrap:anywhere}
+#inference-runtime-check-status:empty {margin:0}
 @media (max-width:700px) {
   .inference-services-grid {grid-template-columns:minmax(0,1fr)}
 }

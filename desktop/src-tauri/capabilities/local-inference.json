@@ -7,6 +7,8 @@
   ],
   "permissions": [
     "allow-inference-service-inventory",
+    "allow-inference-runtime-verify",
+    "allow-inference-runtime-cancel",
     "allow-inference-model-lookup",
     "allow-inference-service-status",
     "allow-inference-service-watch",

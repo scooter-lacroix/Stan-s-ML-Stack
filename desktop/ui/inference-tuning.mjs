@@ -8,7 +8,7 @@ const backendName = Object.freeze({llamaCpp:"llama.cpp",vllm:"vLLM"});
 const cases = Object.freeze({baseline:"Baseline",candidate:"Candidate",baselineRepeat:"Baseline repeat"});
 const statuses = Object.freeze({completed:"Completed",failed:"Failed",cancelled:"Canceled",skipped:"Skipped"});
 const stages = Object.freeze({starting:"Starting the isolated worker",warmingUp:"Running one unmeasured warmup",
-  measuring:"Measuring the requested workload",stopping:"Stopping the isolated worker"});
+  measuring:"Measuring the requested workload",stopping:"Finishing cleanup before another run"});
 const reasons = Object.freeze({
   noVerifiedTarget:"No verified runtime and model can start an isolated benchmark yet.",
   readyBaselineRequired:"Start a managed Rusty Llama service with an installed model and an explicit context size. After it is ready, stop it to establish a baseline.",
@@ -250,7 +250,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     bar.hidden=!run;
     if(run) {
       const note=run.progress;
-      get("progress-text").textContent=run.cancelling?"Cancellation requested. Waiting for the worker to stop."
+      get("progress-text").textContent=run.cancelling?"Cancellation requested. Waiting for local work to stop."
         :note?(stages[note.stage]??"Running the benchmark")+". Case "+(note.caseIndex+1)+" of "+note.caseCount+"."
         :"Rechecking the approved model and runtime.";
       const progress=get("progress-count");

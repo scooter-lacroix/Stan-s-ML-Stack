@@ -100,6 +100,7 @@ impl InventoryPause {
 struct Fixture {
     target: Mutex<Target>,
     pause_inventory_once: Mutex<Option<Arc<InventoryPause>>>,
+    pause_prepare_once: Mutex<Option<Arc<InventoryPause>>>,
     events: Arc<Mutex<Vec<Event>>>,
     prepares: AtomicUsize,
     memory: Mutex<MemoryState>,
@@ -117,6 +118,7 @@ impl Default for Fixture {
         Self {
             target: Mutex::new(target()),
             pause_inventory_once: Mutex::new(None),
+            pause_prepare_once: Mutex::new(None),
             events: Arc::default(),
             prepares: AtomicUsize::new(0),
             memory: Mutex::default(),
@@ -191,6 +193,11 @@ impl TuningBackend for Fixture {
     ) -> AdapterFuture<'a, Box<dyn TuningSweep + 'a>> {
         Box::pin(async move {
             self.prepares.fetch_add(1, Ordering::Relaxed);
+            let paused = self.pause_prepare_once.lock().unwrap().take();
+            if let Some(pause) = paused {
+                pause.entered.notify_one();
+                pause.resume.notified().await;
+            }
             Ok(Box::new(FixtureSweep {
                 fixture: self,
                 target,
@@ -648,6 +655,56 @@ async fn dropping_newest_lookup_does_not_restore_any_superseded_review() {
     assert!(older.await.unwrap().unwrap_err().contains("newer"));
     assert!(tuning.run(&prior.id, true, false, &|_| {}).await.is_err());
     assert!(fixture.events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_preparation_keeps_benchmark_admission_until_owned_cleanup() {
+    let fixture = Arc::new(Fixture::default());
+    let held = Arc::new(InventoryPause::default());
+    fixture
+        .pause_prepare_once
+        .lock()
+        .unwrap()
+        .replace(held.clone());
+    let tuning = Arc::new(InferenceTuning::new(fixture.clone()));
+    let plan = tuning.preview(request()).await.unwrap();
+    let run_id = plan.id.clone();
+    let engine = tuning.clone();
+    let stopping = Arc::new(Notify::new());
+    let progress = stopping.clone();
+    let run = tokio::spawn(async move {
+        engine
+            .run(&run_id, true, false, &|event| {
+                if matches!(event.stage, Stage::Stopping) {
+                    progress.notify_one();
+                }
+            })
+            .await
+    });
+    held.entered().await;
+    assert!(tuning.cancel(&plan.id));
+    tokio::time::timeout(Duration::from_secs(2), stopping.notified())
+        .await
+        .unwrap();
+    assert!(!run.is_finished());
+    assert!(tuning
+        .preview(request())
+        .await
+        .unwrap_err()
+        .contains("active benchmark"));
+    assert!(fixture.events.lock().unwrap().is_empty());
+
+    held.resume.notify_one();
+    let report = run.await.unwrap().unwrap();
+    assert!(report.cancelled);
+    assert!(matches!(report.cases[0].status, CaseStatus::Cancelled));
+    assert!(report
+        .cases
+        .iter()
+        .skip(1)
+        .all(|case| case.status == CaseStatus::Skipped));
+    assert!(fixture.events.lock().unwrap().is_empty());
+    assert!(tuning.preview(request()).await.is_ok());
 }
 
 #[tokio::test]
