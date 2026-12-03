@@ -2,8 +2,10 @@
 //! The installed files are normally immutable: Rusty downloads to private
 //! staging and publishes a new directory, never rewriting a published file.
 //! Open handles preserve identity through rename/unlink; metadata checks
-//! catch ordinary writes before launch. This is not isolation from a local
-//! process which already has our UID and deliberately mutates live inodes.
+//! detect observable changes before launch. Filesystem timestamps can coalesce:
+//! a same-size in-place edit with identical observed timestamps and link count
+//! is not distinguishable from an unchanged file. The store never does that;
+//! arbitrary same-UID writers to live inodes are not isolated by this cache.
 
 use super::{hub::artifact_leaf, wire::*};
 use std::{
@@ -20,6 +22,8 @@ use std::{
 pub(super) struct ShardStamp {
     device: u64,
     inode: u64,
+    links: u64,
+    owner: u32,
     size: u64,
     mtime: (i64, i64),
     ctime: (i64, i64),
@@ -34,6 +38,8 @@ impl ShardStamp {
         Ok(Self {
             device: meta.dev(),
             inode: meta.ino(),
+            links: meta.nlink(),
+            owner: meta.uid(),
             size: meta.len(),
             mtime: (meta.mtime(), meta.mtime_nsec()),
             ctime: (meta.ctime(), meta.ctime_nsec()),
@@ -41,7 +47,17 @@ impl ShardStamp {
         })
     }
 
-    pub(super) fn read(file: &File) -> Result<Self> {
+    pub(super) fn initial(file: &File) -> Result<Self> {
+        let meta = file.metadata().map_err(|_| binding_error())?;
+        // Bind the original ownership/single-link policy to the same stamp
+        // that will bracket verification, not just the earlier open call.
+        if !super::storage::safe_file_meta(&meta) {
+            return Err(changed());
+        }
+        Self::from_meta(&meta)
+    }
+
+    fn read(file: &File) -> Result<Self> {
         Self::from_meta(&file.metadata().map_err(|_| binding_error())?)
     }
 
@@ -65,12 +81,15 @@ impl ShardStamp {
         let meta = file.metadata().map_err(|_| binding_error())?;
         let observed = Self::from_meta(&meta)?;
         if observed != self {
-            // A rename/unlink may change only ctime. It is not evidence of
-            // unchanged bytes. Only an interactive start can re-attest this
-            // original open file, with exact metadata bracketing the read.
+            // A name may be added or removed even when ctime coalesces. A
+            // ctime change or retirement of its sole name is not evidence
+            // of unchanged bytes. Interactive start can re-attest the
+            // original held file. A multiply-linked file is never admitted.
             if strict
+                || observed.links > 1
                 || (Self {
                     ctime: self.ctime,
+                    links: self.links,
                     ..observed
                 }) != self
             {
@@ -239,7 +258,7 @@ mod tests {
     const CHILD: &str = "model_store::launch_view::tests::mmap_child";
 
     #[test]
-    fn unchanged_interactive_view_does_not_rehash_and_late_rename_fails_closed() {
+    fn unchanged_interactive_view_does_not_rehash_and_late_unlink_fails_closed() {
         use super::super::storage::HASHED;
 
         let home = tempfile::tempdir().unwrap();
@@ -254,8 +273,9 @@ mod tests {
         );
 
         let original = model.entrypoint();
-        fs::rename(original, original.with_extension("moved")).unwrap();
-        // Once alias metadata has been accepted it cannot be refreshed.
+        fs::remove_file(original).unwrap();
+        // Unlink changes the original inode's link count even on a coarse
+        // filesystem. An already-admitted view cannot refresh this stamp.
         assert!(existing.check_open_files().is_err());
         assert_eq!(HASHED.get(), before);
         assert!(alias.exists());
@@ -269,9 +289,10 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let model = Arc::new(verified_fd_fixture(home.path(), 1));
         let original = model.entrypoint();
-        let renamed = original.with_extension("one");
-        let final_name = original.with_extension("two");
-        fs::rename(original, &renamed).unwrap();
+        let held = &model._files[0]._file;
+        fs::remove_file(original).unwrap();
+        assert_eq!(held.metadata().unwrap().nlink(), 0);
+        let before_mode = held.metadata().unwrap().mode() & 0o777;
         let before = HASHED.get();
 
         let reads = Cell::new(0);
@@ -286,8 +307,11 @@ mod tests {
         let outcome = model.clone().launch_view(false, || {
             reads.set(reads.get() + 1);
             if reads.get() == 2 {
-                // Benign second rename after initial revalidation metadata.
-                fs::rename(&renamed, &final_name).unwrap();
+                // The retired inode is still the one being read. Toggle
+                // only owner-write on this private test file, yielding an
+                // independently observable post-review stamp at any clock resolution.
+                held.set_permissions(Permissions::from_mode(before_mode ^ 0o200))
+                    .unwrap();
             }
             false
         });
@@ -295,9 +319,57 @@ mod tests {
         assert_eq!(
             HASHED.get(),
             before + 1,
-            "unchanged bytes passed, new ctime did not"
+            "unchanged bytes passed, changed mode did not"
         );
-        assert!(final_name.exists());
+        assert!(!original.exists());
+    }
+
+    #[test]
+    fn newly_multiply_linked_inode_is_rejected_before_hash_or_reuse() {
+        use super::super::storage::HASHED;
+        let home = tempfile::tempdir().unwrap();
+        let model = Arc::new(verified_fd_fixture(home.path(), 1));
+        let before = HASHED.get();
+        fs::hard_link(model.entrypoint(), home.path().join("unexpected-link")).unwrap();
+        assert!(ShardStamp::initial(&model._files[0]._file).is_err());
+        for strict in [false, true] {
+            assert!(
+                matches!(model.clone().launch_view(strict, || false), Err(e) if e.code == "integrity")
+            );
+        }
+        assert_eq!(
+            HASHED.get(),
+            before,
+            "The extra link is not an eligible rehash path."
+        );
+    }
+
+    #[test]
+    fn ctime_only_difference_requires_interactive_reverification_not_a_strict_sweep() {
+        use std::cell::Cell;
+
+        let home = tempfile::tempdir().unwrap();
+        let model = verified_fd_fixture(home.path(), 1);
+        let file = &model._files[0]._file;
+        let observed = ShardStamp::read(file).unwrap();
+        // Deliberately supply an older comparable observation. Whether the
+        // local filesystem assigned two distinct ctimes is not under test.
+        let earlier = ShardStamp {
+            ctime: (observed.ctime.0 - 1, observed.ctime.1),
+            ..observed
+        };
+        let calls = Cell::new(0);
+        let review = || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        assert!(
+            matches!(earlier.launch_metadata(file, true, review), Err(e) if e.code == "integrity")
+        );
+        assert_eq!(calls.get(), 0);
+        let checked = earlier.launch_metadata(file, false, review).unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(ShardStamp::from_meta(&checked).unwrap(), observed);
     }
 
     #[test]
@@ -334,6 +406,11 @@ mod tests {
             fs::metadata(path).unwrap().modified().unwrap(),
             original_mtime
         );
+        // Retire the old generation as a real publisher can. A retained,
+        // single-link-then-unlinked inode requires a successful new hash
+        // before interactive use even if the kernel coalesced timestamps.
+        fs::remove_file(path).unwrap();
+        assert_eq!(writer.metadata().unwrap().nlink(), 0);
         assert!(store.check_sweep_current(&model).is_err());
         assert!(
             matches!(model.clone().launch_view(true, || false), Err(e) if e.code == "integrity")

@@ -233,7 +233,7 @@ impl Storage {
             .map(|(index, f)| {
                 let file = regular_open(&dir.join(artifact_leaf(&f.name)), false, false)?;
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                let stamp = super::launch_view::ShardStamp::read(&file)?;
+                let stamp = super::launch_view::ShardStamp::initial(&file)?;
                 let observe_chat = cfg!(all(target_os = "linux", target_arch = "x86_64"));
                 let (file, _chat) =
                     verify_file_impl(file, f, index, shard_count, &canceled, observe_chat)?;
@@ -582,7 +582,7 @@ pub(crate) fn plain_size(path: &Path) -> Result<Option<u64>> {
         _ => Err(storage_err()),
     }
 }
-fn safe_file_meta(meta: &fs::Metadata) -> bool {
+pub(super) fn safe_file_meta(meta: &fs::Metadata) -> bool {
     if !meta.is_file() || reparse(meta) {
         return false;
     }

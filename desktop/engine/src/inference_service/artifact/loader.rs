@@ -20,6 +20,8 @@ use std::{
 pub(in crate::inference_service) struct Stamp {
     dev: u64,
     ino: u64,
+    links: u64,
+    owner: u32,
     mode: u32,
     len: u64,
     modified: (i64, i64),
@@ -31,6 +33,8 @@ impl Stamp {
         Self {
             dev: meta.dev(),
             ino: meta.ino(),
+            links: meta.nlink(),
+            owner: meta.uid(),
             mode: meta.mode(),
             len: meta.len(),
             modified: (meta.mtime(), meta.mtime_nsec()),
@@ -42,6 +46,8 @@ impl Stamp {
         self == Self {
             dev: meta.st_dev,
             ino: meta.st_ino,
+            links: meta.st_nlink,
+            owner: meta.st_uid,
             mode: meta.st_mode,
             len: meta.st_size as u64,
             modified: (meta.st_mtime, meta.st_mtime_nsec),

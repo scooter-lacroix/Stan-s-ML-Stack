@@ -139,6 +139,24 @@ fn observed_in_place_library_change_is_refused_before_the_elf_starts() {
 }
 
 #[test]
+fn a_new_hard_link_is_rejected_by_the_actual_child_before_exec() {
+    let root = tempfile::tempdir().unwrap();
+    library(root.path(), 41);
+    let path = root.path().join("lib").join(FILE);
+    let held = PinnedFile::fixture(File::open(&path).unwrap());
+    let approved = held.stamp;
+    let exe = PinnedFile::fixture(File::open("/bin/true").unwrap());
+    let (loader, checks) = Loader::new(&exe, &[(FILE, held)], &[(SONAME, FILE)]).unwrap();
+    fs::hard_link(&path, root.path().join("another-name")).unwrap();
+    let current = Stamp::new(&fs::metadata(&path).unwrap());
+    assert_eq!((approved.links, current.links), (1, 2));
+    assert_eq!(
+        run(&loader, checks, &[]).unwrap_err().raw_os_error(),
+        Some(libc::ESTALE)
+    );
+}
+
+#[test]
 fn unavailable_alias_never_starts_the_elf_or_uses_a_fallback() {
     let exe = PinnedFile::fixture(File::open("/bin/true").unwrap());
     let (loader, checks) = Loader::new(&exe, &[], &[]).unwrap();
