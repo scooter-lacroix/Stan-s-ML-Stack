@@ -177,7 +177,11 @@ function shell(route) {
       +'<div class="model-cross"><a href="#models">Open model library</a><span>Browsing does not download model files.</span></div>'
       +'<section class="model-columns" aria-label="Marketplace results and model details">'
       +'<div class="model-index"><header><h2>Search results</h2><div id="model-format-controls" hidden><label for="model-format-filter">Runtime file format</label><select id="model-format-filter"><option value="all">All formats</option><option value="gguf">GGUF</option><option value="safetensors">SafeTensors</option><option value="unknown">Not reported</option></select><small>Filters these results only. GGUF is the Rusty Llama format; SafeTensors is browse only. A Hub tag does not prove that a model runs.</small></div><p id="model-search-status" role="status"></p></header><div id="model-results"></div></div>'
-      +'<section class="model-inspector" aria-labelledby="model-details-title" id="model-inspector"></section></section>'
+      +'<section class="model-inspector" aria-labelledby="model-details-title" id="model-inspector">'
+      +'<header class="model-inspector-head"><p class="eyebrow" id="model-inspector-eyebrow">Model files</p>'
+      +'<h2 id="model-details-title" tabindex="-1">Compare a model</h2></header>'
+      +'<div class="model-back" hidden>'+action("Back to search results","back")+'</div>'
+      +'<div id="model-inspector-body"></div></section></section>'
       :'<div class="model-tabs" role="group" aria-label="Library views">'
       +action("Installed","installed","secondary")+action("Downloads","downloads","secondary")
       +'<a href="#marketplace">Browse marketplace</a></div><section class="model-index" aria-labelledby="model-library-title">'
@@ -232,19 +236,13 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     note("#model-search-status",status);
     write("#model-results",resultsMarkup(shown));
   }
-  function detailHead(label,eyebrow="Model files") {
-    return '<header class="model-inspector-head"><p class="eyebrow">'+esc(eyebrow)+'</p>'
-      +'<h2 id="model-details-title" tabindex="-1">'+esc(label)+'</h2></header>'
-      +(selected?'<div class="model-back">'+action("Back to search results","back")+'</div>':"");
-  }
   function detailMarkup() {
-    if (!selected) return detailHead("Compare a model")+'<p>Choose a result for pinned file variants, access, and an estimated memory budget.</p>';
-    if (inspect) return detailHead(selected)+"<p>Checking source details…</p>";
-    if (!details) return detailHead(selected)+'<p class="model-warn">Model details are unavailable. Search again or retry the source.</p>'
+    if (!selected) return '<p>Choose a result for pinned file variants, access, and an estimated memory budget.</p>';
+    if (inspect) return "<p>Checking source details…</p>";
+    if (!details) return '<p class="model-warn">Model details are unavailable. Search again or retry the source.</p>'
       +action("Retry model details","inspect","secondary",selected);
     const d=details;
-    return detailHead(d.repo,"Hugging Face")
-      +(d.variants.length?'<div class="model-variant-control"><label for="model-variant">File variant</label><select id="model-variant">'
+    return (d.variants.length?'<div class="model-variant-control"><label for="model-variant">File variant</label><select id="model-variant">'
         +d.variants.map(v=>'<option value="'+esc(v.id)+'"'+(variantId===v.id?' selected':'')+'>'+esc(v.label)+' · '+size(v.bytes)+'</option>').join("")
         +'</select></div>'+(d.variants.length>1?'<section class="model-comparison" aria-label="Variant comparison"><button class="button secondary" type="button" data-model-action="compare" aria-expanded="false" aria-controls="model-comparison-result">Compare variants for this system</button><div id="model-comparison-result"></div></section>':"")+'<div id="model-variant-detail"></div>':
         '<p class="model-warn">This repository has no managed GGUF variant with known files in this view.</p>')
@@ -285,11 +283,19 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
   }
   function renderDetails() {
     if (!isMarketplace()) return;
-    write("#model-inspector",detailMarkup());
+    // Metadata may arrive after Tab has moved to Back. Keep the named
+    // heading and that control mounted; only replace the model's body.
+    note("#model-details-title",selected??"Compare a model");
+    note("#model-inspector-eyebrow",details?"Hugging Face":"Model files");
+    setHidden(".model-back",!selected);
+    write("#model-inspector-body",detailMarkup());
     renderVariant();
     updateComparison();
+  }
+  function updateSelectedResult() {
     for (const node of find("#model-results")?.querySelectorAll("[data-model-id]")??[]) {
-      node.setAttribute("aria-expanded",String(node.dataset.modelId===selected));
+      const expanded=String(node.dataset.modelId===selected);
+      if(node.getAttribute("aria-expanded")!==expanded)node.setAttribute("aria-expanded",expanded);
     }
   }
   function renderEstimate() {
@@ -519,8 +525,10 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
   async function seeModel(repo) {
     if (!results?.items.some(item=>item.repo===repo)) return;
     const started={};
+    const selectionChanged=selected!==repo;
     selected=repo; inspect=started; details=null; variantId=""; estimate=null; estimateAttempt=null;
     comparison=null;capacityFilter="all";
+    if (selectionChanged) updateSelectedResult();
     renderDetails();
     find("#model-details-title")?.focus();
     try {
@@ -531,10 +539,8 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     } catch { /* A malformed or inaccessible source is unavailable. */ }
     finally {
       if (inspect===started) {
-        const restore=find("#model-details-title")===document.activeElement;
         inspect=null;renderDetails();
         if(currentAsset()&&isMarketplace())void readEstimate();
-        if (restore) find("#model-details-title")?.focus({preventScroll:true});
       }
     }
   }

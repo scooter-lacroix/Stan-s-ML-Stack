@@ -37,6 +37,14 @@ import {createModelCatalog} from "/model-catalog.mjs";
 const view=document.getElementById("view"),announcer=document.getElementById("announcement");
 window.calls=[]; window.launches=[];window.reviewMode="normal";window.resumeBytes=0;window.localRows=[]; window.pageMode=false; window.badPage=false;
 let review=0,transfer,verifyPending;
+const inspections=[];
+window.holdInspect=false;
+window.finishInspect=(fail,at=0,revision)=>{
+  const current=inspections[at];inspections[at]=null;
+  if(!current)throw Error("No held inspector request");
+  if(fail)current.reject({code:"network"});
+  else current.resolve(revision?{...current.value,revision}:current.value);
+};
 const verifyId="3".repeat(32);
 window.deliverVerifyId=()=>verifyPending.events.onmessage({id:verifyId});
 window.completeDownload=(status)=>{
@@ -61,9 +69,13 @@ const app=createModelCatalog({
     const d=window.data;
     switch(name) {
       case "model_search": return {items:d.searchItems,truncated:false};
-      case "model_inspect": return args.request.repo===d.bundled.repo?d.bundled
-        :args.request.repo===d.restricted?{...d.bundled,repo:d.restricted,publisher:"bartowski",access:"gated"}
-        :{...d.bundled,repo:d.legacy,publisher:"other",access:"unverified",license:null,variants:[]};
+      case "model_inspect": {
+        const value=args.request.repo===d.bundled.repo?d.bundled
+          :args.request.repo===d.restricted?{...d.bundled,repo:d.restricted,publisher:"bartowski",access:"gated"}
+          :{...d.bundled,repo:d.legacy,publisher:"other",access:"unverified",license:null,variants:[]};
+        if(!window.holdInspect)return value;
+        return new Promise((resolve,reject)=>inspections.push({value,resolve,reject}));
+      }
       case "model_recommend":return {
         contextTokens:args.request.contextTokens,modelContextLimit:8192,weightsBytes:d.bundled.variants[0].bytes,
         estimatedRamFloorBytes:6442450944,estimatedFullOffloadVramFloorBytes:4294967296,availableRamBytes:17179869184,planningBasis:"hostAvailable",
@@ -159,9 +171,125 @@ async function consent(page) {
   await box.focus();await page.keyboard.press("Space");
   await button(review(page),"Download approved files").press("Enter");
 }
+async function verifyPendingInspector(width, fail=false, focusElsewhere="") {
+  const page=await open(width,480);
+  const assertFocused=async (selector,message)=>assert.ok(
+    await page.locator(selector).evaluate(node=>node===document.activeElement),message);
+  try {
+    await search(page,"qwen");
+    await page.evaluate(()=>window.holdInspect=true);
+    await resultButton(page,repo).press("Enter");
+    await text(page,"Checking source details…").waitFor();
+    await expectCall(page,"model_inspect",1);
+    await assertFocused("#model-details-title","Opening a model focuses its named inspector");
+    assert.equal(await resultButton(page,repo).getAttribute("aria-expanded"),"true");
+    assert.equal(await resultButton(page,restricted).getAttribute("aria-expanded"),"false");
+    const compact=width<=850;
+    if (focusElsewhere==="query") {
+      await page.getByLabel("Search models",{exact:true}).click();
+    } else if (focusElsewhere==="other-result") {
+      await page.keyboard.press("Shift+Tab");
+      assert.ok(await resultButton(page,legacy).evaluate(node=>node===document.activeElement),
+        "Keyboard can move to another result while metadata is pending");
+    } else if (compact) {
+      await page.keyboard.press("Tab");
+      await assertFocused('[data-model-action="back"]',"Back is reachable while metadata is pending");
+    } else {
+      assert.equal(await button(page,"Back to search results").count(),0);
+    }
+    const take=await page.evaluateHandle(()=>{
+      const heading=document.getElementById("model-details-title");
+      const back=document.querySelector('[data-model-action="back"]');
+      const active=document.activeElement;
+      const list=document.getElementById("model-results");
+      const rows=[...list.querySelectorAll("[data-model-id]")];
+      const changes=[];
+      const observer=new MutationObserver(events=>changes.push(...events));
+      observer.observe(list,{subtree:true,childList:true,attributes:true,attributeFilter:["aria-expanded"]});
+      return ()=>{
+        changes.push(...observer.takeRecords());
+        observer.disconnect();
+        const next=[...list.querySelectorAll("[data-model-id]")];
+        return {heading:heading===document.getElementById("model-details-title"),
+          back:back===document.querySelector('[data-model-action="back"]'),active:active===document.activeElement,
+          rows:list===document.getElementById("model-results")&&rows.length===next.length&&rows.every((row,i)=>row===next[i]),
+          resultMutations:changes.length};
+      };
+    });
+    await page.evaluate(fail=>window.finishInspect(fail),fail);
+    const next=fail?button(page,"Retry model details"):page.getByLabel("File variant",{exact:true});
+    await next.waitFor();
+    assert.deepEqual(await take.evaluate(finish=>finish()),
+      {heading:true,back:true,active:true,rows:true,resultMutations:0},
+      "A completed request must keep the mounted inspector controls, focus and unchanged result rows");
+    await take.dispose();
+    if (!focusElsewhere) {
+      await page.keyboard.press("Tab");
+      assert.ok(await next.evaluate(node=>document.activeElement===node),
+        "The next Tab must reach the new result action rather than loop back");
+    } else if (focusElsewhere==="query") {
+      await assertFocused("#model-search-query","Late model metadata must not reclaim displaced focus");
+    } else {
+      assert.ok(await resultButton(page,legacy).evaluate(node=>node===document.activeElement),
+        "Metadata completion must not replace the other result or reclaim its focus");
+    }
+    assert.ok(!(await calls(page)).some(([command])=>["model_review_download","model_download"].includes(command)));
+  } finally {await page.close();}
+}
+
+async function verifyLatestInspectorOnly() {
+  const page=await open(600,480);
+  try {
+    await search(page,"qwen");
+    await page.evaluate(()=>window.holdInspect=true);
+    for (const [index,target] of [repo,restricted,repo].entries()) {
+      await resultButton(page,target).press("Enter");
+      await expectCall(page,"model_inspect",index+1);
+    }
+    const latest="9".repeat(40);
+    await page.evaluate(latest=>window.finishInspect(false,2,latest),latest);
+    await page.getByLabel("File variant",{exact:true}).waitFor();
+    await text(page,"Publisher, license and pinned source").click();
+    await text(page,latest).waitFor();
+    await page.evaluate(()=>{window.finishInspect(false,0);window.finishInspect(true,1);});
+    assert.equal(await heading(page,repo).count(),1);
+    assert.ok(await text(page,latest).isVisible(),"An older request for the same repository cannot replace the latest revision");
+    assert.equal(await text(page,"Model details are unavailable. Search again or retry the source.").count(),0);
+    assert.equal(await resultButton(page,repo).getAttribute("aria-expanded"),"true");
+    assert.equal((await calls(page)).filter(([cmd])=>cmd==="model_recommend").length,1);
+  } finally {await page.close();}
+}
+
+async function verifyInspectionAfterLeaving() {
+  const page=await open(600,480);
+  try {
+    await search(page,"qwen");
+    await page.evaluate(()=>window.holdInspect=true);
+    await resultButton(page,repo).press("Enter");
+    await expectCall(page,"model_inspect",1);
+    await page.getByRole("link",{name:"Open model library",exact:true}).click();
+    await heading(page,"Model library").waitFor();
+    await button(page,"Installed").click();
+    assert.ok(await button(page,"Installed").evaluate(node=>node===document.activeElement));
+    await page.evaluate(()=>window.finishInspect(false));
+    assert.ok(await button(page,"Installed").evaluate(node=>node===document.activeElement),
+      "Late metadata must not repaint or steal focus from the new route");
+    assert.equal(await heading(page,repo).count(),0);
+    assert.ok(!(await calls(page)).some(([cmd])=>cmd==="model_recommend"));
+  } finally {await page.close();}
+}
+
 const tick=(stage,count,resumedBytes=0)=>({stage,bytes:count,totalBytes:bytes,resumedBytes});
 try {
   if(output) await mkdir(output,{recursive:true});
+  await verifyPendingInspector(600);
+  await verifyPendingInspector(600,true);
+  await verifyPendingInspector(850);
+  await verifyPendingInspector(851);
+  await verifyPendingInspector(600,false,"query");
+  await verifyPendingInspector(600,false,"other-result");
+  await verifyLatestInspectorOnly();
+  await verifyInspectionAfterLeaving();
   const page=await open(600,480);
   const buttonEdge=await button(page,"Find models").evaluate(node=>node.getBoundingClientRect().bottom);
   assert.ok(buttonEdge<=480,"primary search action above fold at 600×480: "+buttonEdge);
