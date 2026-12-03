@@ -1,0 +1,35 @@
+# Models and Marketplace browser contract
+
+Run `PLAYWRIGHT_MODULE=/absolute/path/to/playwright node desktop/tests/ui/model-catalog.mjs`.
+Optional `CHROMIUM_BIN`, `AXE_CORE`, `QA_OUTPUT`, and `PLAYWRIGHT_ENGINE=webkit` use
+the same test with the locally staged browser and accessibility tooling. The
+fixture mounts the production controller and stylesheet in the repository's
+shell. Typed fake IPC verifies the interaction and wire contract; it does
+not replace native download, filesystem, or GPU qualification.
+
+| Area | UI acceptance |
+| --- | --- |
+| Catalog | An explicit text or namespace search; no idle network traffic. Canonical repo, known Hugging Face namespace, declared license, pinned revision, and safe sharded file names/digests. Gated listings and unpinned variants are browse-only. |
+| Fit estimate | Display reported device capacity and native planning floors separately. The context, offload, and runtime notes do not promise a fit or change settings. |
+| Consent | Read-only preview first; an exact identity, byte totals, same digests and sufficient known storage. A trusted explicit checkbox/button is required. Closing the dialog does not download. |
+| Transfer | Only progress for the exact reviewed ID, byte bounds, typed cancellation and a new consent review before resuming. Cancel/failed digest never publishes an installed record. |
+| Library | List source-bound metadata without claiming a new file check. Actual Verify files or a completed matching verified download enables a typed handle-only handoff to Services. It does not run anything. |
+| Reflow | Working search at 600×480 with shell; two-column layout at 1440 px; marketplace, review and library at 300 CSS px and 200% text, with scrolling, keyboard focus, reduced motion and Chromium forced colors. |
+
+The Downloads tab is current and most-recent session evidence, not a list
+of the native store’s private partial files. To recover a partial after a
+restart, revisit the same pinned variant. The native reviewer reports any
+matching resumable bytes and revalidates their source before appending.
+Models lists the sum of returned managed file bytes, not whole-disk usage.
+Models/Marketplace intentionally do not expose a URL box, tokens,
+credential collection, purchases, publisher-term acceptance, remote code
+or paths. Only a typed handle can select a model in Services; Services
+must resolve the managed files again before execution.
+
+`model-catalog.mjs` exercises the controller; `models-entrypoint.mjs` also loads the actual app shell and locally lazy-loaded route under the configured CSP with typed native IPC fixtures. From repository root:
+
+```sh
+EXPECT_PAGING=1 node desktop/tests/ui/models-entrypoint.mjs . /tmp/rusty-model-browser-receipts
+```
+
+Both Chromium and WebKit passed keyboard open/choose/Escape, a failed local asset followed by a successful retry, local-library retry focus, actual cursor navigation, missing/malformed receipts, that fit precedes review, compact/wide layout and local-only network behavior. At 790 CSS px the document scrolls, and from 791 CSS px the fixed workbench scrolls. The 791–1050 px two-row header prevents overlap with the system target without removing a navigation destination. Screenshots/Axe can cause the browser harness itself to attempt inline styles in WebKit; clean no-instrumentation passes reported no such CSP violation. A 300 CSS px reflow/DPR 2 case is not an actual 200% Windows native monitor. No installed runtime, frame timing, or real GPU qualification is inferred.

@@ -1,0 +1,397 @@
+//! Public Hugging Face model metadata and opt-in app-owned model data.
+//! No renderer-provided filesystem paths, network endpoints, tokens, or code.
+mod download;
+mod gguf;
+mod hub;
+mod storage;
+#[cfg(windows)]
+mod win_storage;
+mod wire;
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock,
+    },
+    time::{Duration, Instant},
+};
+pub use wire::*;
+
+const REVIEW_VALID: Duration = Duration::from_secs(10 * 60);
+const CACHE_ENTRIES: usize = 8;
+
+#[derive(Default)]
+struct Session {
+    details: VecDeque<ModelDetails>,
+    review: Option<(DownloadPlan, Instant)>,
+    active: Option<(ReviewId, Arc<AtomicBool>)>,
+}
+struct Inner {
+    storage: storage::Storage,
+    hub: OnceLock<hub::Hub>,
+    session: Mutex<Session>,
+    metadata_active: AtomicBool,
+}
+impl Inner {
+    fn hub(&self) -> &hub::Hub {
+        self.hub.get_or_init(hub::Hub::new)
+    }
+
+    fn session(&self) -> Result<MutexGuard<'_, Session>> {
+        self.session.lock().map_err(|_| {
+            err(
+                "state",
+                "The managed model session could not be safely read.",
+            )
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct ModelStore {
+    inner: Arc<Inner>,
+}
+
+impl ModelStore {
+    /// Pass only the native application’s Local App Data or XDG data location,
+    /// never an IPC field. App-owned model subdirectories are created lazily.
+    pub fn new(app_local_data: &Path) -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(Inner {
+                storage: storage::Storage::new(app_local_data)?,
+                hub: OnceLock::new(),
+                session: Mutex::default(),
+                metadata_active: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    pub async fn search(&self, request: SearchRequest) -> Result<SearchResults> {
+        self.with_metadata(move |inner| inner.hub().search(request))
+            .await
+    }
+
+    pub async fn inspect(&self, request: InspectRequest) -> Result<ModelDetails> {
+        self.with_metadata(move |inner| {
+            let model = inner.hub().inspect(&request.repo)?;
+            let mut session = inner.session()?;
+            session.details.retain(|entry| entry.repo != model.repo);
+            session.details.push_front(model.clone());
+            session.details.truncate(CACHE_ENTRIES);
+            Ok(model)
+        })
+        .await
+    }
+
+    async fn with_metadata<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&Inner) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        permit_network()?;
+        let inner = self.inner.clone();
+        if inner.metadata_active.swap(true, Ordering::AcqRel) {
+            return Err(busy());
+        }
+        run_blocking(move || {
+            struct Clear<'a>(&'a AtomicBool);
+            impl Drop for Clear<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _reset = Clear(&inner.metadata_active);
+            operation(&inner)
+        })
+        .await
+    }
+
+    pub async fn review_download(&self, request: DownloadReviewRequest) -> Result<DownloadPlan> {
+        permit_network()?;
+        let inner = self.inner.clone();
+        run_blocking(move || {
+            let (model, license, variant) = {
+                let session = inner.session()?;
+                let model = session
+                    .details
+                    .iter()
+                    .find(|m| m.repo == request.repo && m.revision == request.revision)
+                    .ok_or_else(stale)?;
+                let variant = model
+                    .variants
+                    .iter()
+                    .find(|v| v.id == request.variant_id)
+                    .ok_or_else(stale)?;
+                if model.access != Access::Public || !variant.downloadable {
+                    return Err(err(
+                        "browseOnly",
+                        "This model variant cannot be managed from its current public metadata.",
+                    ));
+                }
+                let license = model
+                    .license
+                    .as_ref()
+                    .filter(|s| hub::downloadable_license(s))
+                    .ok_or_else(stale)?;
+                (model.clone(), license.clone(), variant.clone())
+            };
+            let _lease = inner.storage.lease()?;
+            let owned_model = OwnedModel {
+                handle: variant.id.handle(),
+                repo: model.repo.clone(),
+                revision: model.revision.clone(),
+                license: license.clone(),
+                variant: variant.clone(),
+                integrity: Integrity::NotChecked,
+                storage_scope: StorageScope::current(),
+            };
+            let (free_bytes, required_bytes, resumable_bytes, owned) =
+                inner.storage.prepare(&owned_model)?;
+            // CSPRNG-backed filename generated only in an already verified private directory.
+            // Do not depend on it being written or persist a ticket across app sessions.
+            let nonce = tempfile::Builder::new()
+                .prefix(".model-review-")
+                .rand_bytes(24)
+                .tempfile_in(&inner.storage.root)
+                .map_err(|_| storage::storage_err())?;
+            let review_id = ReviewId::from_digest(&hub::digest(
+                nonce
+                    .path()
+                    .file_name()
+                    .ok_or_else(storage::storage_err)?
+                    .as_encoded_bytes(),
+            ));
+            let plan = DownloadPlan {
+                review_id,
+                repo: model.repo,
+                revision: model.revision,
+                license,
+                publisher: model.publisher,
+                variant,
+                free_bytes,
+                required_bytes,
+                resumable_bytes,
+                owned,
+                storage_scope: StorageScope::current(),
+            };
+            inner.session()?.review = Some((plan.clone(), Instant::now()));
+            Ok(plan)
+        })
+        .await
+    }
+
+    pub async fn download(
+        &self,
+        request: DownloadRequest,
+        progress: impl Fn(DownloadProgress) -> bool + Send + 'static,
+    ) -> Result<OwnedModel> {
+        permit_network()?;
+        if !request.confirmed {
+            return Err(err(
+                "consent",
+                "Review the exact files and confirm before downloading.",
+            ));
+        }
+        let inner = self.inner.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let plan = {
+            let mut session = inner.session()?;
+            if session.active.is_some() {
+                return Err(busy());
+            }
+            if !session.review.as_ref().is_some_and(|(plan, at)| {
+                plan.review_id == request.review_id && at.elapsed() < REVIEW_VALID
+            }) {
+                return Err(stale());
+            }
+            let (plan, _) = session.review.take().ok_or_else(stale)?;
+            if plan.free_bytes < plan.required_bytes {
+                return Err(err(
+                    "diskSpace",
+                    "The reviewed download does not fit in the available managed disk space.",
+                ));
+            }
+            session.active = Some((plan.review_id.clone(), cancel.clone()));
+            plan
+        };
+        struct Abandoned(Arc<AtomicBool>);
+        impl Drop for Abandoned {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _on_abandon = Abandoned(cancel.clone());
+        run_blocking(move || {
+            struct Finish<'a>(&'a Inner);
+            impl Drop for Finish<'_> {
+                fn drop(&mut self) {
+                    if let Ok(mut session) = self.0.session() {
+                        session.active = None;
+                    }
+                }
+            }
+            let _finish = Finish(&inner);
+            download::execute(&inner.storage, inner.hub(), plan, &cancel, &progress)
+        })
+        .await
+    }
+
+    pub fn cancel_download(&self, review_id: &ReviewId) -> Result<bool> {
+        let state = self.inner.session()?;
+        if let Some((id, cancel)) = &state.active {
+            if id == review_id {
+                cancel.store(true, Ordering::Release);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub async fn list_owned(&self, request: OwnedModelsRequest) -> Result<OwnedModelsPage> {
+        let inner = self.inner.clone();
+        run_blocking(move || inner.storage.list(request.cursor.as_ref())).await
+    }
+
+    /// Read metadata for exactly one owned handle; no paging or weight bytes.
+    pub async fn owned_metadata(&self, handle: ModelHandle) -> Result<OwnedModel> {
+        let inner = self.inner.clone();
+        run_blocking(move || inner.storage.owned_metadata(&handle)).await
+    }
+
+    pub async fn verify(&self, handle: ModelHandle) -> Result<OwnedModel> {
+        let inner = self.inner.clone();
+        run_blocking(move || Ok(inner.storage.resolve(&handle)?.receipt().clone())).await
+    }
+
+    /// Runtime-side only: call at launch, not in the UI renderer. Retain the
+    /// returned lease while the trusted runtime may read the immutable files.
+    pub fn resolve_for_runtime(&self, handle: &ModelHandle) -> Result<VerifiedModel> {
+        self.inner.storage.resolve(handle)
+    }
+
+    /// Cancellable variant for bounded offline tuning/preflight. The caller
+    /// evaluates a process-local cancellation flag, never renderer code.
+    pub fn resolve_for_runtime_cancelable(
+        &self,
+        handle: &ModelHandle,
+        canceled: impl Fn() -> bool,
+    ) -> Result<VerifiedModel> {
+        self.inner.storage.resolve_cancelable(handle, canceled)
+    }
+
+    pub fn recommend(
+        &self,
+        request: RecommendRequest,
+        mut facts: RuntimeFacts,
+    ) -> Result<Recommendation> {
+        if ![512, 1024, 2048, 4096, 8192, 16384, 32768].contains(&request.context_tokens) {
+            return Err(err("context", "Choose one of the listed context sizes."));
+        }
+        if facts.available_ram_bytes.is_none() {
+            facts.available_ram_bytes = available_ram();
+        }
+        let state = self.inner.session()?;
+        let variant = state
+            .details
+            .iter()
+            .flat_map(|m| &m.variants)
+            .find(|v| v.id == request.variant_id)
+            .ok_or_else(stale)?;
+        let weights = variant.bytes;
+        let floor = weights
+            .saturating_add(weights / 5)
+            .saturating_add(512 * 1024 * 1024);
+        let compare = |bytes: Option<u64>| match bytes {
+            None => "unverified",
+            Some(n) if n < floor => "belowEstimate",
+            Some(_) => "aboveEstimate",
+        };
+        let runtime = if !variant.downloadable {
+            "unverifiedFormat"
+        } else if facts.rusty_llama_verified {
+            "rustyLlamaCandidate"
+        } else {
+            "rustyLlamaNotVerified"
+        };
+        let mut notes=vec!["Estimates use the pinned quantized file bytes, plus 20% and 512 MiB for provisional runtime headroom. This is a planning floor, not a fit guarantee.",
+            "KV cache and context memory depend on model architecture, cache precision and actual runtime settings; neither GPU offload nor successful generation was tested.",
+            "A locally reported amount can change, and RAM and VRAM are not interchangeable."];
+        if variant
+            .context_length
+            .is_some_and(|limit| request.context_tokens > limit)
+        {
+            notes.push("The requested context exceeds the model card’s reported training context.");
+        } else if request.context_tokens > 4096 {
+            notes.push("Start with a smaller context to limit unknown KV-cache memory.");
+        }
+        Ok(Recommendation {
+            context_tokens: request.context_tokens,
+            model_context_limit: variant.context_length,
+            weights_bytes: weights,
+            estimated_ram_floor_bytes: floor,
+            estimated_full_offload_vram_floor_bytes: floor,
+            available_ram_bytes: facts.available_ram_bytes,
+            dedicated_vram_bytes: facts.dedicated_vram_bytes,
+            ram: compare(facts.available_ram_bytes),
+            vram: compare(facts.dedicated_vram_bytes),
+            runtime,
+            notes,
+        })
+    }
+}
+
+fn permit_network() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if Path::new("/.flatpak-info").is_file() {
+        return Err(err("offlineSandbox", "This Flatpak has no model networking. Use the native package for public Hub discovery and downloads."));
+    }
+    Ok(())
+}
+
+fn available_ram() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        // Linux MemAvailable includes reclaimable memory, unlike MemFree.
+        // Read only this fixed system counter file, never its neighbours.
+        let mem = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = mem.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+        let mut fields = line.split_ascii_whitespace();
+        let kb = fields.next()?.parse::<u64>().ok()?;
+        if fields.next()? != "kB" {
+            return None;
+        }
+        kb.checked_mul(1024)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut stats = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: correctly sized, initialized OS output structure.
+        (unsafe { GlobalMemoryStatusEx(&mut stats) } != 0).then_some(stats.ullAvailPhys)
+    }
+}
+fn stale() -> ModelError {
+    err(
+        "reviewRequired",
+        "Reopen the exact model variant and review it again before proceeding.",
+    )
+}
+fn busy() -> ModelError {
+    err("busy", "Another model request of this kind is active.")
+}
+async fn run_blocking<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|_| err("worker", "The restricted model worker did not complete."))?
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod transport_qa;

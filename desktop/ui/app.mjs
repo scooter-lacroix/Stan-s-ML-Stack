@@ -1,3 +1,4 @@
+import {createModelRoutes} from "./model-routes.mjs";
 import {scopeTarget,sameHost} from "./host-plan.mjs";
 import {observedCheck,noInventory,inventoryEvidence} from "./workbench.mjs";
 import {createOperations} from "./operations-view.mjs";
@@ -14,7 +15,7 @@ const fixedChrome = window.matchMedia("(min-width: 791px)");
 const modal = document.getElementById("confirmation");
 const announcement = document.getElementById("announcement");
 const routeTitles = Object.freeze({
-  overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup",preferences:"Preferences"
+  overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup",preferences:"Preferences",models:"Model library",marketplace:"Model marketplace"
 });
 const oldGuideKey = "rusty-stack.guide.v1";
 const sessionGuides = new Map();
@@ -34,6 +35,18 @@ const invoke = (command, args) => {
   if (typeof core?.invoke !== "function") return Promise.reject("This page is not connected to the Rusty Stack Desktop runtime.");
   return core.invoke(command, args);
 };
+
+const modelRoutes=createModelRoutes({view,invoke,announce,channel:()=>new window.__TAURI__.core.Channel()});
+const inferenceNav=document.getElementById("inference-nav");
+function dismissInference(restore=false){
+  if(!inferenceNav.open)return;
+  inferenceNav.open=false;
+  if(restore)inferenceNav.querySelector("summary").focus({preventScroll:true});
+}
+document.addEventListener("pointerdown",event=>{if(!inferenceNav.contains(event.target))dismissInference();});
+document.addEventListener("focusin",event=>{if(!inferenceNav.contains(event.target))dismissInference();});
+inferenceNav.addEventListener("keydown",event=>{if(event.key==="Escape"&&inferenceNav.open){event.preventDefault();dismissInference(true);}});
+inferenceNav.addEventListener("click",event=>{const link=event.target.closest?.("[data-route]");if(link){dismissInference();if(link.dataset.route===state.view)view.focus({preventScroll:true});}});
 
 const emptyGuide=()=>({step:0,skipped:false,finished:false});
 const activeScope=()=>scopeFor(state.platform,state.sandbox,state.windowsTarget);
@@ -130,7 +143,7 @@ function disposeCatalog() {
   catalogMount=null;
 }
 function canSwitchTarget() {
-  return !(state.hostBusy || state.job || state.checkCancellationPending || state.handoff || state.launching || state.terminalReceipt || modal.open || windowsView?.blocksSwitch());
+  return !(modelRoutes.busy() || state.hostBusy || state.job || state.checkCancellationPending || state.handoff || state.launching || state.terminalReceipt || modal.open || windowsView?.blocksSwitch());
 }
 function setGuideCheckpoint(scope,next) {
   if (!scope || scope!==activeScope() || !validGuide(next)) return false;
@@ -180,6 +193,11 @@ function syncRail() {
   if (rail.active !== state.view) {
     rail.links.get(rail.active)?.removeAttribute("aria-current");
     rail.links.get(state.view)?.setAttribute("aria-current","page");
+    const inferenceCurrent=modelRoutes.includes(state.view);
+    inferenceNav.toggleAttribute("data-current",inferenceCurrent);
+    const disclosure=inferenceNav.querySelector("summary");
+    if(inferenceCurrent)disclosure.setAttribute("aria-description","Current section: "+routeTitles[state.view]);
+    else disclosure.removeAttribute("aria-description");
     rail.active = state.view;
   }
   writeText(rail.platform,state.platform === "windows" ? (nativeSelected()?"Windows (this PC)":"Windows / WSL")
@@ -311,7 +329,12 @@ function render() {
   if (state.view !== "checks") checksView.reset();
   if (state.view!=="checks" || nativeSelected()) operations.unmount();
   if (state.view!=="preferences" && renderedRoute==="preferences") preferences.unmount();
-  if (state.view==="preferences") {
+  if (!modelRoutes.includes(state.view)) modelRoutes.leave();
+  if (modelRoutes.includes(state.view)) {
+    disposeCatalog();
+    windowsView?.leaveRoute();
+    modelRoutes.show(state.view,state.platform,state.sandbox);
+  } else if (state.view==="preferences") {
     disposeCatalog();
     windowsView?.leaveRoute();
     preferences.mount(view);

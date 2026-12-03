@@ -2,17 +2,17 @@
 mod owner_acl;
 
 use super::{local_disk, wide};
+use crate::windows_acl::{CurrentUser, DescriptorBuffer};
 use std::{
     ffi::{c_void, OsStr, OsString},
     fmt::Write,
     fs::{self, File, OpenOptions},
     io,
     mem::{offset_of, size_of, size_of_val},
-    ops::Range,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::AsRawHandle,
     },
     path::{Path, PathBuf},
     ptr::{self, null_mut},
@@ -28,11 +28,10 @@ use windows_sys::Win32::{
     Security::{
         AddAccessAllowedAceEx,
         Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
-        GetKernelObjectSecurity, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
-        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
-        TokenUser, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION,
-        OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
-        SECURITY_DESCRIPTOR, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+        InitializeAcl, InitializeSecurityDescriptor, SetSecurityDescriptorControl,
+        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, ACL, ACL_REVISION,
+        CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+        SE_DACL_PROTECTED,
     },
     Storage::FileSystem::{
         CreateDirectoryW, FileDispositionInfo, GetFinalPathNameByHandleW,
@@ -41,10 +40,7 @@ use windows_sys::Win32::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
         FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL,
     },
-    System::{
-        Threading::{GetCurrentProcess, OpenProcessToken},
-        IO::IO_STATUS_BLOCK,
-    },
+    System::IO::IO_STATUS_BLOCK,
 };
 
 // Windows SDK: fileapi.h/winnt.h. Kept here to avoid pulling all SystemServices.
@@ -165,72 +161,6 @@ fn check_volume(observed: bool, flags: u32) -> Result<(), String> {
     Ok(())
 }
 
-#[repr(C, align(8))]
-struct Aligned<const N: usize>([u8; N]);
-
-struct CurrentUser {
-    token_data: Box<Aligned<128>>,
-    sid: Range<usize>,
-}
-
-impl CurrentUser {
-    fn query() -> Result<Self, String> {
-        let refused =
-            || cannot_stage("Windows did not identify this user's private staging permissions.");
-        let mut token = null_mut();
-        // SAFETY: current process pseudohandle; output slot and resulting
-        // TOKEN_QUERY handle are owned here. No elevation or impersonation.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err(refused());
-        }
-        // SAFETY: OpenProcessToken succeeded and transfers ownership.
-        let token = unsafe { OwnedHandle::from_raw_handle(token) };
-        let mut token_data = Box::new(Aligned([0; 128]));
-        let mut needed = 0;
-        // TOKEN_USER plus the maximum 68-byte SID fits this aligned buffer.
-        // SAFETY: real token and writable aligned buffer of the supplied size.
-        let read = unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                token_data.0.as_mut_ptr().cast(),
-                token_data.0.len() as u32,
-                &mut needed,
-            )
-        };
-        if read == 0 || (needed as usize) < size_of::<TOKEN_USER>() {
-            return Err(refused());
-        }
-        let data = token_data.0.get(..needed as usize).ok_or_else(refused)?;
-        // SAFETY: the successful query filled at least TOKEN_USER bytes in this
-        // aligned allocation. Only copy out the stored pointer value, never read
-        // through that pointer. The SID itself must fit the returned byte extent.
-        let sid_value = unsafe { data.as_ptr().cast::<TOKEN_USER>().read().User.Sid };
-        let start = sid_value
-            .addr()
-            .checked_sub(data.as_ptr().addr())
-            .filter(|at| *at >= size_of::<TOKEN_USER>() && at.is_multiple_of(4))
-            .ok_or_else(refused)?;
-        let sid =
-            owner_acl::sid_record(data.get(start..).ok_or_else(refused)?).ok_or_else(refused)?;
-        let len = sid.len();
-        Ok(Self {
-            token_data,
-            sid: start..start + len,
-        })
-    }
-
-    fn sid_bytes(&self) -> &[u8] {
-        &self.token_data.0[self.sid.clone()]
-    }
-
-    fn sid(&self) -> PSID {
-        // The Windows creation APIs use PSID for an input SID. This allocation
-        // is retained and aligned; the supplied range was checked once above.
-        self.sid_bytes().as_ptr().cast_mut().cast()
-    }
-}
-
 fn secure_create(path: &Path, user: &CurrentUser) -> io::Result<()> {
     let name = wide(path);
     let sid = user.sid();
@@ -264,21 +194,9 @@ fn secure_create(path: &Path, user: &CurrentUser) -> io::Result<()> {
 }
 
 fn is_owner_only(directory: &File, user: &CurrentUser) -> bool {
-    let mut storage = Aligned([0; 512]);
-    let mut needed = 0;
-    // SAFETY: the handle is live and the aligned storage is writable for
-    // exactly its supplied capacity. A self-relative record is returned.
-    let result = unsafe {
-        GetKernelObjectSecurity(
-            directory.as_raw_handle(),
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            storage.0.as_mut_ptr().cast(),
-            storage.0.len() as u32,
-            &mut needed,
-        )
-    };
-    result != 0
-        && storage.0.get(..needed as usize).is_some_and(|bytes| {
+    DescriptorBuffer::<512>::new()
+        .read(directory)
+        .is_ok_and(|bytes| {
             owner_acl::matches(
                 bytes,
                 user.sid_bytes(),
@@ -341,7 +259,9 @@ impl OutputStage {
     pub(in crate::windows_native::graphics) fn new(parent_path: &Path) -> Result<Self, String> {
         let parent = Parent::pin(parent_path)?;
         let absolute = final_local_directory(&parent.directory)?;
-        let user = CurrentUser::query()?;
+        let user = CurrentUser::query().map_err(|_| {
+            cannot_stage("Windows did not identify this user's private staging permissions.")
+        })?;
         for _ in 0..8 {
             let path = absolute.join(random_name()?);
             match secure_create(&path, &user) {

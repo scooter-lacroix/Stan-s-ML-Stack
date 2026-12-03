@@ -5,6 +5,7 @@ mod host;
 #[cfg(unix)]
 mod host_env;
 mod install_options;
+pub mod model_store;
 mod process;
 mod terminal;
 mod workstation_plan;
@@ -26,6 +27,8 @@ pub use workstation_plan::{
 #[cfg(any(windows, test))]
 pub mod window_bounds;
 
+#[cfg(windows)]
+mod windows_acl;
 pub mod windows_native;
 #[cfg(windows)]
 mod windows_python;

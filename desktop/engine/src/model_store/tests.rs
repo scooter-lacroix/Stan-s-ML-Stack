@@ -1,0 +1,424 @@
+use super::{
+    download::{self, ArtifactSource},
+    hub,
+    storage::{self, Storage},
+    *,
+};
+use std::{cell::RefCell, fs::File, io::Write, path::PathBuf, sync::atomic::AtomicBool};
+use ureq::{http::Response, Body};
+
+fn metadata_string(out: &mut Vec<u8>, data: &[u8]) {
+    out.extend((data.len() as u64).to_le_bytes());
+    out.extend(data);
+}
+fn g(model: &[u8], index: usize, shards: usize) -> Vec<u8> {
+    let mut data = b"GGUF".to_vec();
+    data.extend(3u32.to_le_bytes());
+    data.extend(1u64.to_le_bytes());
+    data.extend(if shards == 1 { 1u64 } else { 3u64 }.to_le_bytes());
+    metadata_string(&mut data, b"general.architecture");
+    data.extend(8u32.to_le_bytes());
+    metadata_string(&mut data, model);
+    if shards > 1 {
+        for (key, n) in [(b"split.no".as_slice(), index), (b"split.count", shards)] {
+            metadata_string(&mut data, key);
+            data.extend(2u32.to_le_bytes());
+            data.extend((n as u16).to_le_bytes());
+        }
+    }
+    data.extend(b"synthetic data only, not loadable tensors");
+    data
+}
+fn plan(data: &[Vec<u8>]) -> DownloadPlan {
+    let count = data.len();
+    let files = data
+        .iter()
+        .enumerate()
+        .map(|(i, chunk)| ModelFile {
+            name: if count == 1 {
+                "fixture.gguf".into()
+            } else {
+                format!("test/fixture-{:05}-of-{count:05}.gguf", i + 1)
+            },
+            bytes: chunk.len() as u64,
+            sha256: hub::digest(chunk),
+        })
+        .collect::<Vec<_>>();
+    let repo = "unsloth/test".to_owned();
+    let revision = "a".repeat(40);
+    let license = "apache-2.0".to_owned();
+    let architecture = Some("llama".into());
+    let variant = ModelVariant {
+        id: hub::variant_id(&repo, &revision, Some(&license), &architecture, &files),
+        label: "Fixture".into(),
+        format: Format::Gguf,
+        quantization: None,
+        bytes: files.iter().map(|f| f.bytes).sum(),
+        files,
+        downloadable: true,
+        reason: None,
+        architecture,
+        context_length: Some(4096),
+        parameters: None,
+    };
+    DownloadPlan {
+        review_id: ReviewId::from_digest(&"b".repeat(64)),
+        repo,
+        revision,
+        license,
+        publisher: Publisher::Unsloth,
+        variant,
+        free_bytes: u64::MAX,
+        required_bytes: 0,
+        resumable_bytes: 0,
+        owned: false,
+        storage_scope: StorageScope::current(),
+    }
+}
+struct Fixture {
+    bytes: Vec<Vec<u8>>,
+    requests: RefCell<Vec<(u64, bool)>>,
+    tag: &'static str,
+    override_byte: bool,
+}
+impl ArtifactSource for Fixture {
+    fn fetch(
+        &self,
+        model: &OwnedModel,
+        file: &ModelFile,
+        begin: u64,
+        end: u64,
+        tag: Option<&str>,
+    ) -> Result<Response<Body>> {
+        self.requests
+            .borrow_mut()
+            .push((begin, tag == Some(self.tag)));
+        let n = model.variant.files.iter().position(|f| f == file).unwrap();
+        let mut bytes = self.bytes[n][begin as usize..=end as usize].to_vec();
+        if self.override_byte {
+            *bytes.last_mut().unwrap() ^= 1;
+        }
+        let body = Body::builder().data(bytes);
+        Ok(Response::builder()
+            .status(206)
+            .header("etag", self.tag)
+            .header("content-length", end - begin + 1)
+            .header(
+                "content-range",
+                format!("bytes {begin}-{end}/{}", file.bytes),
+            )
+            .body(body)
+            .unwrap())
+    }
+}
+fn store(root: PathBuf) -> Storage {
+    Storage { root }
+}
+const TAG: &str = "\"exact-object-tag\"";
+
+#[test]
+fn synthetic_split_is_not_listed_until_all_shards_are_rehashed_and_published() {
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = store(tmp.path().join("models"));
+    let local_data = [g(b"llama", 0, 2), g(b"llama", 1, 2)];
+    let review = plan(&local_data);
+    let handle = review.variant.id.handle();
+    let source = Fixture {
+        bytes: local_data.into(),
+        requests: RefCell::default(),
+        tag: TAG,
+        override_byte: false,
+    };
+    assert!(storage.list(None).unwrap().items.is_empty());
+    let events = RefCell::new(Vec::new());
+    let committed = download::execute(
+        &storage,
+        &source,
+        review.clone(),
+        &AtomicBool::new(false),
+        &|p| {
+            events.borrow_mut().push(p);
+            true
+        },
+    )
+    .unwrap();
+    assert_eq!(committed.integrity, Integrity::Verified);
+    assert_eq!(
+        storage.list(None).unwrap().items[0].integrity,
+        Integrity::NotChecked
+    );
+    let canceled = storage.resolve_cancelable(&handle, || true);
+    assert!(matches!(canceled,Err(error) if error.code=="cancelled"));
+    let reads = std::cell::Cell::new(0);
+    let interrupted = storage.resolve_cancelable(&handle, || {
+        reads.set(reads.get() + 1);
+        reads.get() >= 3
+    });
+    assert!(matches!(interrupted,Err(error) if error.code=="cancelled"));
+    let resolved = storage.resolve(&handle).unwrap();
+    assert_eq!(
+        resolved.entrypoint().file_name().unwrap(),
+        "fixture-00001-of-00002.gguf"
+    );
+    assert_eq!(events.borrow().last().unwrap().bytes, review.variant.bytes);
+    let before = source.requests.borrow().len();
+    let repeat = download::execute(&storage, &source, review, &AtomicBool::new(false), &|_| {
+        true
+    })
+    .unwrap();
+    assert_eq!(repeat.handle, handle);
+    assert_eq!(
+        source.requests.borrow().len(),
+        before,
+        "verified existing model does not get overwritten"
+    );
+    assert_eq!(
+        storage.owned_metadata(&handle).unwrap().integrity,
+        Integrity::NotChecked
+    );
+    let path = resolved.entrypoint().to_owned();
+    drop(resolved);
+    File::options()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(b"x")
+        .unwrap();
+    assert!(storage.resolve(&handle).is_err());
+}
+
+#[test]
+fn resumes_only_matching_staged_range_then_rehashes_whole_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = store(tmp.path().join("models"));
+    let data = g(b"llama", 0, 1);
+    let review = plan(std::slice::from_ref(&data));
+    let handle = review.variant.id.handle();
+    {
+        let _lease = storage.lease().unwrap();
+        let stage = storage.stage(&handle);
+        storage::owned_dir(&stage).unwrap();
+        storage::regular_open(&stage.join(storage::part_name(0)), false, true)
+            .unwrap()
+            .write_all(&data[..17])
+            .unwrap();
+        storage::write_resume(&stage, 0, Some(TAG)).unwrap();
+    }
+    let wrong = Fixture {
+        bytes: vec![data.clone()],
+        requests: RefCell::default(),
+        tag: "\"wrong-object-tag\"",
+        override_byte: false,
+    };
+    assert_eq!(
+        download::execute(
+            &storage,
+            &wrong,
+            review.clone(),
+            &AtomicBool::new(false),
+            &|_| true
+        )
+        .unwrap_err()
+        .code,
+        "rangeNotVerified"
+    );
+    assert!(storage.list(None).unwrap().items.is_empty());
+    let correct = Fixture {
+        bytes: vec![data],
+        requests: RefCell::default(),
+        tag: TAG,
+        override_byte: false,
+    };
+    download::execute(&storage, &correct, review, &AtomicBool::new(false), &|p| {
+        assert_eq!(p.resumed_bytes, 17);
+        true
+    })
+    .unwrap();
+    assert_eq!(*correct.requests.borrow(), [(17, true)]);
+    assert!(storage.resolve(&handle).is_ok());
+}
+
+#[test]
+fn refuses_wrong_format_wrong_shard_wrong_checksum_and_abandoned_job_without_publishing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = store(tmp.path().join("models"));
+    for (data, wrong, expected) in [
+        (vec![g(b"qwen2", 0, 1)], false, "format"),
+        (vec![g(b"llama", 0, 2), g(b"llama", 0, 2)], false, "format"),
+        (vec![g(b"llama", 0, 1)], true, "integrity"),
+    ] {
+        let review = plan(&data);
+        let f = Fixture {
+            bytes: data,
+            requests: RefCell::default(),
+            tag: TAG,
+            override_byte: wrong,
+        };
+        assert_eq!(
+            download::execute(&storage, &f, review, &AtomicBool::new(false), &|_| true)
+                .unwrap_err()
+                .code,
+            expected
+        );
+        assert!(storage.list(None).unwrap().items.is_empty());
+    }
+    let data = vec![g(b"llama", 0, 1)];
+    let review = plan(&data);
+    let f = Fixture {
+        bytes: data,
+        requests: RefCell::default(),
+        tag: TAG,
+        override_byte: false,
+    };
+    assert_eq!(
+        download::execute(&storage, &f, review, &AtomicBool::new(false), &|_| false)
+            .unwrap_err()
+            .code,
+        "cancelled"
+    );
+    assert!(storage.list(None).unwrap().items.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn never_uses_redirected_store_or_replaces_an_occupied_leaf() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("model");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    symlink(&outside, &root).unwrap();
+    assert!(store(root).lease().is_err());
+    assert_eq!(std::fs::read_dir(outside).unwrap().count(), 0);
+    let source = tmp.path().join("a");
+    let dest = tmp.path().join("b");
+    std::fs::write(&source, b"new").unwrap();
+    std::fs::write(&dest, b"keep").unwrap();
+    assert!(storage::no_replace(&source, &dest).is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"keep");
+    assert_eq!(std::fs::read(&source).unwrap(), b"new");
+}
+
+#[test]
+fn serde_never_admits_paths_or_unknown_fields() {
+    let valid = format!("gguf-{}", "a".repeat(64));
+    assert_eq!(ModelHandle::parse(&valid).unwrap().as_str(), valid);
+    assert!(ModelHandle::parse("../outside/blob.gguf").is_err());
+    assert!(serde_json::from_str::<ModelHandle>(r#" "../outside/blob.gguf" "#).is_err());
+    assert!(serde_json::from_str::<DownloadRequest>(
+        r#"{"reviewId":"none","confirmed":true,"path":"/somewhere"}"#
+    )
+    .is_err());
+    assert!(
+        serde_json::from_str::<SearchRequest>(r#"{"query":"smol","publisher":"other"}"#).is_err()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn review_is_exact_expiring_and_never_downloads_without_explicit_consent() {
+    let temporary = tempfile::tempdir().unwrap();
+    let p = plan(&[g(b"llama", 0, 1)]);
+    let desktop = ModelStore::new(temporary.path()).unwrap();
+    let details = ModelDetails {
+        repo: p.repo.clone(),
+        revision: p.revision.clone(),
+        publisher: Publisher::Unsloth,
+        license: Some(p.license.clone()),
+        access: Access::Public,
+        format: Format::Gguf,
+        base_model: None,
+        variants: vec![p.variant.clone()],
+        truncated: false,
+    };
+    desktop.inner.session().unwrap().details.push_front(details);
+    let request = DownloadReviewRequest {
+        repo: p.repo,
+        revision: p.revision,
+        variant_id: p.variant.id.clone(),
+    };
+    assert!(
+        desktop.inner.hub.get().is_none(),
+        "managed library startup does not initialize HTTP"
+    );
+    assert!(!temporary.path().join("models-v1").exists());
+    let review = desktop.review_download(request).await.unwrap();
+    assert_eq!(review.variant, p.variant);
+    let unconfirmed = DownloadRequest {
+        review_id: review.review_id.clone(),
+        confirmed: false,
+    };
+    assert_eq!(
+        desktop
+            .download(unconfirmed, |_| true)
+            .await
+            .unwrap_err()
+            .code,
+        "consent"
+    );
+    let unknown = DownloadRequest {
+        review_id: ReviewId::from_digest(&"0".repeat(64)),
+        confirmed: true,
+    };
+    assert_eq!(
+        desktop.download(unknown, |_| true).await.unwrap_err().code,
+        "reviewRequired"
+    );
+    assert!(!desktop.cancel_download(&review.review_id).unwrap());
+    {
+        let mut session = desktop.inner.session().unwrap();
+        session.review.as_mut().unwrap().1 = Instant::now() - REVIEW_VALID;
+    }
+    assert_eq!(
+        desktop
+            .download(
+                DownloadRequest {
+                    review_id: review.review_id,
+                    confirmed: true
+                },
+                |_| true
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "reviewRequired"
+    );
+    assert!(desktop
+        .list_owned(OwnedModelsRequest::default())
+        .await
+        .unwrap()
+        .items
+        .is_empty());
+    let advice = desktop
+        .recommend(
+            RecommendRequest {
+                variant_id: p.variant.id,
+                context_tokens: 8192,
+            },
+            RuntimeFacts {
+                available_ram_bytes: Some(16),
+                dedicated_vram_bytes: None,
+                rusty_llama_verified: false,
+            },
+        )
+        .unwrap();
+    assert!(
+        desktop.inner.hub.get().is_none(),
+        "review, local metadata and recommendations remain offline"
+    );
+    assert_eq!(advice.ram, "belowEstimate");
+    assert_eq!(advice.vram, "unverified");
+    assert_eq!(advice.runtime, "rustyLlamaNotVerified");
+    assert!(advice.notes.last().unwrap().contains("exceeds"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn refuses_an_app_data_parent_that_grants_group_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let temporary = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+    let model = Storage::new(temporary.path()).unwrap();
+    assert!(model.lease().is_err());
+    assert!(!temporary.path().join("models-v1").exists());
+}

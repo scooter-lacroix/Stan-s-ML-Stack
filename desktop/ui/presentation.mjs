@@ -1,7 +1,7 @@
 import {esc} from "./text.mjs";
 import {chapter,guideControls,controlRoom,noActivity} from "./workbench.mjs";
 export {esc};
-export const routes = ["overview", "components", "checks", "guide", "preferences"];
+export const routes = ["overview", "components", "checks", "guide", "preferences", "models", "marketplace"];
 
 const paths = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.3"/><rect x="14" y="3" width="7" height="7" rx="1.3"/><rect x="3" y="14" width="7" height="7" rx="1.3"/><rect x="14" y="14" width="7" height="7" rx="1.3"/>',

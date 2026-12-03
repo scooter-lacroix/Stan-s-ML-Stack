@@ -1,0 +1,732 @@
+import {chapter} from "./workbench.mjs";
+import {esc} from "./text.mjs";
+
+const publishers = Object.freeze({any:"All publishers",unsloth:"Unsloth",bartowski:"bartowski"});
+const routes = new Set(["models","marketplace"]);
+const tabs = new Set(["installed","downloads"]);
+const formats = Object.freeze({gguf:"GGUF",safetensors:"Safetensors",unknown:"Format not reported"});
+const accessLabels = Object.freeze({public:"Public",gated:"Requires publisher access",unverified:"Access not confirmed"});
+const storageNames=Object.freeze({appLocalData:"This app’s Windows Local AppData",appUserData:"This app’s Linux user data"});
+const phases = Object.freeze({downloading:"Downloading files",verifying:"Checking file integrity",complete:"Finalizing local record"});
+const failures = Object.freeze({
+  cancelled:"Download canceled. Review the same files again to check whether a saved partial can resume.",
+  integrity:"A file did not match its reviewed digest. It cannot be used. Review the pinned source and try again.",
+  format:"A file is not the reviewed GGUF format. It cannot be used here.",
+  offlineSandbox:"This offline Flatpak does not connect to Hugging Face. Use the native Linux package for online discovery and downloads.",
+  network:"The connection stopped. Review the same files again to check whether they can resume.",
+  gated:"The publisher restricts access. Desktop cannot request access or accept the publisher’s terms for you.",
+  access:"Public access to these files could not be confirmed. Desktop does not send credentials.",
+  diskSpace:"There is not enough free storage. Free space or choose a smaller variant, then review again.",
+  identity:"The approved file or source changed. Inspect the repository and review the exact revision again.",
+  redirect:"The source returned a download location outside the allowed providers. Nothing was accepted from it.",
+  rangeNotVerified:"The server did not prove the requested resumable range. Review the exact files again.",
+  reviewRequired:"Open the exact file variant and review it again before proceeding.",
+  rateLimit:"Hugging Face is limiting requests. Wait and then try again.",
+  browseOnly:"This listing can be inspected but cannot be managed as a local download.",
+  query:"Enter a shorter model name or choose a publisher. Search text is limited to 96 UTF-8 bytes.",
+  busy:"Finish or cancel the active model operation first.",
+  storage:"The private model store could not be read safely. No existing model was overwritten."
+});
+const memoryComparisons = Object.freeze({unverified:"No capacity measurement",
+  belowEstimate:"Reported capacity is below the estimated floor",
+  aboveEstimate:"Reported capacity meets the estimated floor; fit is still unverified"});
+const runtimeLabels = Object.freeze({
+  unverifiedFormat:"The current metadata does not establish a managed GGUF variant.",
+  rustyLlamaCandidate:"Candidate for the verified Rusty Llama runtime. This model has not been run.",
+  rustyLlamaNotVerified:"Rusty Llama was not verified for this session. Check runtime setup before trying this model."
+});
+const listLimit = 128;
+const ownedPageSize = 24;
+const legacyOwnedLimit = 512;
+const repoPattern = /^[a-zA-Z0-9][\w.-]{0,95}\/[a-zA-Z0-9][\w.-]{0,95}$/u;
+const revisionPattern = /^[a-f0-9]{40}$/u;
+const shaPattern = /^[a-f0-9]{64}$/u;
+const handlePattern = /^gguf-[a-f0-9]{64}$/u;
+const reviewPattern = /^review-[a-f0-9]{64}$/u;
+const variantPattern = /^variant-[a-f0-9]{64}$/u;
+const contexts = Object.freeze([512,1024,2048,4096,8192,16384,32768]);
+const byteCount = value=>Number.isSafeInteger(value)&&value>=0;
+const cleanText = (value,max=160) => typeof value==="string" && value.length<=max
+  && !/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(value) ? value.trim() : "";
+function size(value) {
+  if (!byteCount(value)) return "Not measured";
+  if (value < 1024) return value+" B";
+  for (const [base,unit] of [[1024**4,"TiB"],[1024**3,"GiB"],[1024**2,"MiB"],[1024,"KiB"]]) {
+    if (value>=base) return (value/base).toFixed(value/base<10?2:1)+" "+unit;
+  }
+}
+const exactSize = value=>byteCount(value)&&value>=1024 ? size(value)+" ("+value.toLocaleString()+" bytes)" : size(value);
+function requireFacts(condition) {
+  if (!condition) throw new Error("Invalid model facts");
+}
+function identity(value) {
+  const repo=cleanText(value?.repo,193);
+  requireFacts(repoPattern.test(repo));
+  const namespace=repo.split("/")[0];
+  const publisher=namespace==="unsloth"||namespace==="bartowski"?namespace:"other";
+  requireFacts(value.publisher==null||value.publisher===publisher);
+  return {repo,publisher,namespace,license:cleanText(value.license,100)||null};
+}
+function listing(value) {
+  const base=identity(value);
+  return {...base,format:Object.hasOwn(formats,value.format)?value.format:"unknown",
+    access:Object.hasOwn(accessLabels,value.access)?value.access:"unverified",
+    downloads:byteCount(value.downloads)?value.downloads:null};
+}
+function asset(value) {
+  requireFacts(variantPattern.test(value?.id??"")&&value?.format==="gguf"&&byteCount(value.bytes)
+    &&Array.isArray(value.files)&&value.files.length<=64);
+  const files=value.files.map(file=>{
+    const name=cleanText(file?.name,240);
+    requireFacts(name&&!name.includes("\\") && name.split("/").every(segment=>segment&&segment!=="."&&segment!=="..")
+      &&byteCount(file.bytes));
+    return {name,bytes:file.bytes,sha256:shaPattern.test(file.sha256??"")?file.sha256:null};
+  }).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
+  const pinned=files.length>0&&files.every(file=>file.sha256!==null)
+    &&new Set(files.map(file=>file.name)).size===files.length
+    &&files.reduce((bytes,file)=>bytes+file.bytes,0)===value.bytes;
+  return {id:value.id,label:cleanText(value.label,160)||value.id,format:"gguf",bytes:value.bytes,
+    quantization:cleanText(value.quantization,65)||null,files,pinned,
+    downloadable:value.downloadable===true&&pinned,reason:cleanText(value.reason,220),
+    architecture:cleanText(value.architecture,65),contextLength:byteCount(value.contextLength)?value.contextLength:null,
+    parameters:byteCount(value.parameters)?value.parameters:null};
+}
+function inspected(value,repo) {
+  const base=listing(value);
+  requireFacts(base.repo===repo&&revisionPattern.test(value.revision??"")&&Array.isArray(value.variants)
+    &&value.variants.length<=listLimit);
+  const variants=value.variants.map(asset);
+  requireFacts(new Set(variants.map(file=>file.id)).size===variants.length);
+  return {...base,revision:value.revision,baseModel:cleanText(value.baseModel,193),variants,truncated:value.truncated===true};
+}
+function owned(value) {
+  const base=identity(value);
+  requireFacts(handlePattern.test(value.handle??"")&&revisionPattern.test(value.revision??""));
+  const variant=asset(value.variant);
+  requireFacts(base.license&&variant.pinned&&value.handle==="gguf-"+variant.id.slice(8)
+    &&(value.integrity==="verified"||value.integrity==="notChecked"));
+  return {...base,handle:value.handle,revision:value.revision,variant,integrity:value.integrity};
+}
+function ownedPage(value,cursor) {
+  const legacy=Array.isArray(value);
+  const raw=legacy ? value : value?.items;
+  requireFacts(Array.isArray(raw)&&raw.length<=(legacy?legacyOwnedLimit:ownedPageSize));
+  const items=raw.map(owned);
+  requireFacts(new Set(items.map(item=>item.handle)).size===items.length);
+  if (legacy) {
+    items.sort((a,b)=>a.handle<b.handle?-1:a.handle>b.handle?1:0);
+    const remaining=cursor ? items.filter(item=>item.handle>cursor) : items;
+    const page=remaining.slice(0,ownedPageSize);
+    return {items:page,next:remaining.length>ownedPageSize?page.at(-1).handle:null,
+      legacyLimit:items.length===legacyOwnedLimit};
+  }
+  requireFacts(items.every((item,index)=>item.handle>(index===0?(cursor??""):items[index-1].handle)));
+  const next=value.nextCursor;
+  requireFacts(next===null || items.length===ownedPageSize&&next===items.at(-1).handle);
+  return {items,next,legacyLimit:false};
+}
+function sameAsset(left,right) {
+  return left.id===right.id&&left.bytes===right.bytes&&left.files.length===right.files.length
+    &&left.files.every((file,index)=>{
+      const other=right.files[index];
+      return file.name===other.name&&file.sha256===other.sha256&&file.bytes===other.bytes;
+    });
+}
+function reviewFacts(value,target) {
+  const base=identity(value);
+  const variant=asset(value.variant);
+  requireFacts(typeof value.reviewId==="string"&&reviewPattern.test(value.reviewId)&&base.repo===target.repo
+    &&value.revision===target.revision&&base.license===target.license&&base.publisher===target.publisher
+    &&variant.pinned&&sameAsset(variant,target.variant)&&byteCount(value.requiredBytes)
+    &&byteCount(value.resumableBytes)&&value.resumableBytes<=variant.bytes
+    &&byteCount(value.freeBytes)&&Object.hasOwn(storageNames,value.storageScope)&&typeof value.owned==="boolean");
+  return {...value,...base,variant};
+}
+
+const action=(label,key,style="ghost",id="")=>'<button type="button" class="button '+style+'" data-model-action="'+key+'"'
+  +(id?' data-model-id="'+esc(id)+'"':'')+'>'+esc(label)+'</button>';
+const facts=items=>'<dl class="model-facts">'+items.map(([label,content])=>'<div><dt>'+esc(label)+'</dt><dd>'+content+'</dd></div>').join("")+'</dl>';
+const code=value=>'<code>'+esc(value)+'</code>';
+const publisherLabel=value=>esc(value.namespace)+(value.publisher!=="other"?' <span class="model-proof">Recognized HF namespace</span>':'');
+const scopeCost=asset=>size(asset.bytes);
+const failure=(error,fallback)=> typeof error?.code==="string"&&Object.hasOwn(failures,error.code)
+  ? failures[error.code] : fallback;
+function filesMarkup(variant) {
+  if (!variant.files.length) return "";
+  return '<details class="model-file-list"><summary>Pinned file details ('+variant.files.length+')</summary><ul>'
+    +variant.files.map(file=>'<li><strong>'+esc(file.name)+'</strong><span>'+size(file.bytes)+'</span>'
+      +(file.sha256?'<code>SHA-256: '+esc(file.sha256)+'</code>':'<p>SHA-256 not supplied</p>')+'</li>').join("")
+    +'</ul></details>';
+}
+function shell(route) {
+  const marketplace=route==="marketplace";
+  return chapter(marketplace?"07":"06","Local models",marketplace?"Model marketplace":"Model library",
+    marketplace?"Find model weights on Hugging Face. Review exact files before storing them locally."
+      :"Use verified downloads or resume a transfer. Storage does not start a model.")
+    +'<div class="model-catalog" data-model-route="'+route+'">'
+    +(marketplace?'<form class="model-search" data-model-search><div><label for="model-search-query">Search models</label>'
+      +'<input type="search" id="model-search-query" name="query" maxlength="96" autocomplete="off" placeholder="e.g. Qwen or Llama"></div>'
+      +'<div><label for="model-publisher">Publisher</label><select id="model-publisher" name="publisher">'
+      +Object.entries(publishers).map(([id,label])=>'<option value="'+id+'">'+label+'</option>').join("")
+      +'</select></div><button class="button primary" type="submit">Find models</button></form>'
+      +'<div class="model-cross"><a href="#models">Open model library</a><span>Browsing does not download model files.</span></div>'
+      +'<section class="model-columns" aria-label="Marketplace results and model details">'
+      +'<div class="model-index"><header><h2>Search results</h2><p id="model-search-status" role="status"></p></header><div id="model-results"></div></div>'
+      +'<section class="model-inspector" aria-labelledby="model-details-title" id="model-inspector"></section></section>'
+      :'<div class="model-tabs" role="group" aria-label="Library views">'
+      +action("Installed","installed","secondary")+action("Downloads","downloads","secondary")
+      +'<a href="#marketplace">Browse marketplace</a></div><section class="model-index" aria-labelledby="model-library-title">'
+      +'<header><h2 id="model-library-title" tabindex="-1"></h2><p id="model-store-status" role="status"></p></header><div id="model-library-results"></div></section>')
+    +'<section class="model-transfer" id="model-transfer" aria-label="Current model transfer" hidden></section>'
+    +'<dialog class="model-review" aria-labelledby="model-review-title" aria-describedby="model-review-intro">'
+    +'<h2 id="model-review-title" tabindex="-1">Review model download</h2>'
+    +'<p id="model-review-intro">Compare the declared license, exact files and storage requirements before approving.</p>'
+    +'<div id="model-review-body"></div>'
+    +'<div class="model-review-actions actions"><button type="button" class="button ghost" data-model-action="close-review" autofocus>Cancel</button>'
+    +'<button type="button" class="button primary" data-model-action="approve-download" hidden>Download approved files</button></div></dialog></div>';
+}
+
+/** Route-scoped UI with a single event-driven native transfer across routes. */
+export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}={}) {
+  let mounted=null,search=null,inspect=null,operation=null,last=null,approval=null,verification=null;
+  const proofs=new Map();
+  let query="",publisher="any",tab="installed",results=null,searchError="",table=[],store="idle",storeAttempt=null;
+  let libraryPage={cursor:null,history:[],next:null,legacyLimit:false},libraryRetry=null;
+  let selected=null,details=null,variantId="",estimate=null,estimateAttempt=null;
+  const safeCall = (name,args)=>Promise.resolve().then(()=>invoke(name,args));
+  const find = selector=>mounted?.node.querySelector(selector);
+  const isMarketplace=()=>mounted?.route==="marketplace";
+  const currentAsset = ()=>details?.variants.find(variant=>variant.id===variantId);
+  const transferBusy = ()=>Boolean(operation||verification);
+  function write(selector,markup) { const node=find(selector); if (node) node.innerHTML=markup; }
+  function note(selector,text) { const node=find(selector); if (node&&node.textContent!==text) node.textContent=text; }
+  function setHidden(selector,value) { const node=find(selector); if (node&&node.hidden!==value) node.hidden=value; }
+  function setDisabled(selector,value) { const node=find(selector); if (node&&node.disabled!==value) node.disabled=value; }
+
+  function resultsMarkup() {
+    if (search) return '<p class="model-empty">Searching the Hugging Face catalog…</p>';
+    if (searchError) return '<p class="model-empty model-warn">'+esc(searchError)+'</p>';
+    if (!results) return '<p class="model-empty">Search by model name or choose a publisher. Inspect a result to compare formats, download size, and access.</p>';
+    if (!results.items.length) return '<p class="model-empty">No models matched. Try a shorter name or another publisher.</p>';
+    return '<ul class="model-results">'+results.items.map(item=>'<li><button class="model-result" type="button" data-model-action="inspect" data-model-id="'+esc(item.repo)
+      +'" aria-controls="model-inspector" aria-expanded="'+(selected===item.repo)+'"><strong>'+esc(item.repo)
+      +'</strong><span>'+publisherLabel(item)+' · '+formats[item.format]+'</span><span>'+esc(accessLabels[item.access])
+      +(item.downloads===null?'':' · '+item.downloads.toLocaleString()+' downloads')+'</span></button></li>').join("")+'</ul>';
+  }
+  function renderResults() {
+    if (!isMarketplace()) return;
+    const status=search?"Searching…":searchError?"Search unavailable.":results
+      ? results.items.length+" model"+(results.items.length===1?"":"s")+(results.truncated?" shown · refine your search":" found"):"";
+    note("#model-search-status",status);
+    write("#model-results",resultsMarkup());
+  }
+  function detailHead(label,eyebrow="Model files") {
+    return '<header class="model-inspector-head"><p class="eyebrow">'+esc(eyebrow)+'</p>'
+      +'<h2 id="model-details-title" tabindex="-1">'+esc(label)+'</h2></header>'
+      +(selected?'<div class="model-back">'+action("Back to search results","back")+'</div>':"");
+  }
+  function detailMarkup() {
+    if (!selected) return detailHead("Compare a model")+'<p>Choose a result for pinned file variants, access, and an estimated memory budget.</p>';
+    if (inspect) return detailHead(selected)+"<p>Checking source details…</p>";
+    if (!details) return detailHead(selected)+'<p class="model-warn">Model details are unavailable. Search again or retry the source.</p>'
+      +action("Retry model details","inspect","secondary",selected);
+    const d=details;
+    return detailHead(d.repo,"Hugging Face")
+      +(d.variants.length?'<div class="model-variant-control"><label for="model-variant">File variant</label><select id="model-variant">'
+        +d.variants.map(v=>'<option value="'+esc(v.id)+'"'+(variantId===v.id?' selected':'')+'>'+esc(v.label)+' · '+size(v.bytes)+'</option>').join("")
+        +'</select></div><div id="model-variant-detail"></div>':
+        '<p class="model-warn">This repository has no managed GGUF variant with known files in this view.</p>')
+      +'<details class="model-file-list model-source"><summary>Publisher, license and pinned source</summary>'
+      +facts([["Publisher",publisherLabel(d)],["Declared license",esc(d.license||"Not declared")],
+        ["Pinned revision",code(d.revision)],["Access",esc(accessLabels[d.access])],
+        ...(d.baseModel?[["Card base model",esc(d.baseModel)]]:[])])+'</details>'
+      +(d.truncated?'<p class="small-copy">Only a bounded set of variants is shown. Refine your search to compare other repositories.</p>':"");
+  }
+  function canReview(model,variant) {
+    return model?.access==="public"&&Boolean(model.license&&variant?.downloadable);
+  }
+  function renderVariant() {
+    const variant=currentAsset();
+    if (!variant) return;
+    const available=canReview(details,variant);
+    const reason=details.access==="gated"?failures.gated
+      : details.access!=="public"?"Public file access could not be confirmed."
+      : !details.license?"No model license is declared. This download is not available here."
+      : !variant.pinned?"Not every file has an exact size and SHA-256 digest. This download is not available here."
+      : variant.reason||"This variant cannot be downloaded through Desktop.";
+    write("#model-variant-detail",
+      '<section class="model-fit" aria-labelledby="model-fit-heading"><header><h3 id="model-fit-heading">Hardware fit</h3><span>Estimate · not tested</span></header>'
+      +'<div id="model-estimate-result" role="status"></div></section>'
+      +(available?'<div class="actions model-detail-actions">'+action("Review download","review","primary")
+        +'<span>Public · '+esc(details.license)+'</span></div>':'<p class="model-warn">'+esc(reason)+'</p>')
+      +'<details class="model-file-list" id="model-context-tools"><summary>Context, memory assumptions and runtime</summary>'
+      +'<p>Estimates are not compatibility checks. Choose a context length to update this planning view.</p>'
+      +'<div class="model-estimate"><div><label for="model-context">Context length</label><select id="model-context">'
+      +contexts.map(count=>'<option value="'+count+'"'+(count===4096?" selected":"")+'>'+count.toLocaleString()+" tokens</option>").join("")
+      +'</select></div>'+action("Estimate memory","estimate","secondary")+'</div><div id="model-estimate-explained"></div>'
+      +facts([["Format","GGUF"],...(variant.architecture?[["Architecture",esc(variant.architecture)]]:[]),
+        ...(variant.parameters?[["Declared parameters",variant.parameters.toLocaleString()]]:[]),
+        ...(variant.contextLength?[["Reported model context",variant.contextLength.toLocaleString()+" tokens"]]:[])])+'</details>'
+      +filesMarkup(variant));
+    renderEstimate();
+    renderTransfer();
+  }
+  function renderDetails() {
+    if (!isMarketplace()) return;
+    write("#model-inspector",detailMarkup());
+    renderVariant();
+    for (const node of find("#model-results")?.querySelectorAll("[data-model-id]")??[]) {
+      node.setAttribute("aria-expanded",String(node.dataset.modelId===selected));
+    }
+  }
+  function renderEstimate() {
+    const variant=currentAsset();
+    if(!variant)return;
+    const report=estimate?.value;
+    const suffix=estimate?.pending?"Checking…":"Unknown";
+    const label=(key,value)=>'<div><dt>'+esc(key)+'</dt><dd>'+esc(value)+'</dd></div>';
+    const quant=variant.quantization||"Not reported";
+    const fit=label("Quantization",quant)+label("Model storage",size(variant.bytes))
+      +label("CPU RAM estimate",report?size(report.estimatedRamFloorBytes):suffix)
+      +label("Full GPU offload estimate",report?size(report.estimatedFullOffloadVramFloorBytes):suffix);
+    let message=report?runtimeLabels[report.runtime]:estimate?.error||"No runtime or GPU capability is inferred from file size.";
+    if(report?.ram==="belowEstimate"||report?.vram==="belowEstimate")message="Reported capacity is below at least one estimate. You can still review this download. "+message;
+    write("#model-estimate-result",'<dl class="model-fit-grid">'+fit+'</dl><p class="model-fit-caption">'+esc(message)+'</p>');
+    if(!report){write("#model-estimate-explained","");return;}
+    write("#model-estimate-explained",facts([["Available RAM",size(report.availableRamBytes)+" · "+esc(memoryComparisons[report.ram])],
+      ["Dedicated VRAM",size(report.dedicatedVramBytes)+" · "+esc(memoryComparisons[report.vram])]])
+      +'<details class="model-file-list"><summary>How this estimate was made</summary><ul>'
+      +report.notes.map(note=>'<li><p>'+esc(note)+'</p></li>').join("")+'</ul></details>');
+  }
+
+  function localBytes() {
+    const total=table.reduce((sum,item)=>sum+item.variant.bytes,0);
+    return byteCount(total)?size(total):"Not measured";
+  }
+  function card(item) {
+    return '<li class="model-owned" data-model-owned="'+item.handle+'"><div><h3>'+esc(item.repo)+'</h3><p>'+esc(item.variant.label)+' · '
+      +scopeCost(item.variant)+' · '+esc(item.license||"License not declared")+'</p></div>'
+      +'<details><summary>Show pinned file record</summary>'
+      +facts([["Source","Hugging Face"],["Revision",code(item.revision)],["Model handle",code(item.handle)]])+filesMarkup(item.variant)+'</details>'
+      +'<p data-model-integrity role="status"></p><div class="actions">'+action("Verify files","verify","secondary",item.handle)
+      +(launchModel?action("Choose for Services","choose","primary",item.handle):"")+'</div></li>';
+  }
+  function renderProofs() {
+    for (const row of find("#model-library-results")?.querySelectorAll("[data-model-owned]")??[]) {
+      const handle=row.dataset.modelOwned;
+      const proof=proofs.get(handle);
+      const status=row.querySelector("[data-model-integrity]");
+      const checking=verification?.handle===handle;
+      const message=checking?"Checking every stored file…":proof?.status==="verified"?"Files verified this session."
+        :proof?.status==="error"?proof.message:"Files not checked this session.";
+      if (status.textContent!==message) status.textContent=message;
+      row.querySelector('[data-model-action="verify"]').setAttribute("aria-disabled",String(transferBusy()));
+      const choose=row.querySelector('[data-model-action="choose"]');
+      if (choose) {
+        choose.hidden=proof?.status!=="verified";
+        choose.disabled=transferBusy();
+      }
+    }
+  }
+
+  function libraryMarkup() {
+    if (tab==="downloads") {
+      if (operation) return '<p class="model-empty">A transfer is active. Its progress and cancel control are below.</p>';
+      if (!last) return '<p class="model-empty">No transfers in this session. In Marketplace, review the same pinned variant to check whether a saved partial can resume.</p>';
+      return '<div class="model-download-last"><h3>'+esc(last.target.repo)+'</h3><p>'+esc(last.message)+'</p>'
+        +(last.kind==="ready"?'<div class="actions">'+action("Show installed models","installed","secondary")+'</div>'
+          :'<div class="actions">'+action("Review resume","resume","secondary")+'</div>')+'</div>';
+    }
+    if (store==="loading") return '<p class="model-empty">Checking your local model library…</p>';
+    if (store==="error") return '<p class="model-empty model-warn">The local model library could not be read.</p>'
+      +'<div class="actions model-retry">'+action("Retry local library","refresh","secondary")+'</div>';
+    const {history,next,legacyLimit}=libraryPage;
+    const pager=(history.length||next)?'<nav class="model-page-actions actions" aria-label="Model library pages">'
+      +(history.length?action("Previous page","previous-page","secondary"):"")
+      +(next?action("Next page","next-page","secondary"):"")+'</nav>':"";
+    const legacyNote=legacyLimit?'<p class="model-empty model-warn">The older backend returned its library limit. Update Desktop to see the complete library.</p>':"";
+    const results=table.length?'<ul class="model-results">'+table.map(card).join("")+'</ul>'
+      :'<p class="model-empty">'+(history.length?"No more models on this page. Return to the previous page."
+        :"No managed model files are recorded here. Start by finding a model in the marketplace.")+'</p>';
+    return pager+legacyNote+results;
+  }
+  function renderLibrary() {
+    if (mounted?.route!=="models") return;
+    for (const group of tabs) find('[data-model-action="'+group+'"]').setAttribute("aria-pressed",String(tab===group));
+    note("#model-library-title",tab==="installed"?"Installed models":"Downloads this session");
+    note("#model-store-status",tab==="installed"&&store==="ready"
+      ?"Page "+(libraryPage.history.length+1)+" · "+table.length+" models shown · "+localBytes()+" in listed files":"");
+    write("#model-library-results",libraryMarkup());
+    renderProofs();
+  }
+  function transferMarkup(job) {
+    const tick=job.tick;
+    const progress = tick?'<progress aria-label="Download bytes" max="'+tick.totalBytes+'" value="'+tick.bytes+'"></progress>'
+      :'<progress aria-label="Download bytes"></progress>';
+    return '<h2>'+esc(job.target.repo)+'</h2><p id="model-transfer-stage" role="status">'+esc(job.cancelPending
+      ?"Waiting for cancellation…":job.cancelled?"Cancel requested; waiting for the runtime.":tick?phases[tick.stage]:"Preparing download")+'</p>'
+      +'<div id="model-transfer-progress">'+progress+'</div><p id="model-transfer-bytes" class="small-copy">'
+      +(tick?size(tick.bytes)+" of "+size(tick.totalBytes)+(tick.resumedBytes?" · "+size(tick.resumedBytes)+" resumed":""):"")+'</p>'
+      +action("Cancel download","cancel","secondary");
+  }
+  function renderTransfer() {
+    const panel=find("#model-transfer");
+    if (!panel) return;
+    panel.hidden=!operation;
+    if (operation&&mounted.transfer!==operation) panel.innerHTML=transferMarkup(operation);
+    if (!operation&&mounted.transfer) panel.replaceChildren();
+    mounted.transfer=operation;
+    setDisabled('[data-model-action="review"]',transferBusy());
+    setDisabled('[data-model-action="resume"]',transferBusy());
+  }
+  function renderProgress(job) {
+    if (job!==operation||!mounted) return;
+    renderTransfer();
+    const tick=job.tick;
+    const progress=find("#model-transfer-progress progress");
+    if (tick&&progress) {
+      if (progress.max!==tick.totalBytes) progress.max=tick.totalBytes;
+      if (!progress.hasAttribute("value")||progress.value!==tick.bytes) progress.value=tick.bytes;
+      note("#model-transfer-bytes",size(tick.bytes)+" of "+size(tick.totalBytes)+(tick.resumedBytes?" · "+size(tick.resumedBytes)+" resumed":""));
+    }
+    note("#model-transfer-stage",job.cancelPending?"Waiting for cancellation…":job.cancelled
+      ?"Cancel requested; waiting for the runtime.":tick?phases[tick.stage]:"Preparing download");
+    // Keep focused cancel control in the tree whilst its request settles.
+    const cancel=find('[data-model-action="cancel"]');
+    const disabled=String(job.cancelPending||job.cancelled);
+    if (cancel&&cancel.getAttribute("aria-disabled")!==disabled) cancel.setAttribute("aria-disabled",disabled);
+  }
+
+  async function readLibrary(target={cursor:null,history:[],focus:false}) {
+    if (storeAttempt) return;
+    const started={};
+    storeAttempt=started;
+    libraryRetry=target;
+    store="loading";
+    renderLibrary();
+    try {
+      const raw=await safeCall("model_list_owned",{request:{cursor:target.cursor}});
+      if (storeAttempt!==started) return;
+      const page=ownedPage(raw,target.cursor);
+      for (const item of page.items) {
+        const proof=proofs.get(item.handle);
+        if (proof&&!sameAsset(proof.variant,item.variant)) proofs.delete(item.handle);
+      }
+      table=page.items;
+      libraryPage={cursor:target.cursor,history:target.history,next:page.next,legacyLimit:page.legacyLimit};
+      store="ready";
+    } catch {
+      if (storeAttempt!==started) return;
+      store="error";
+    } finally {
+      if (storeAttempt===started) {
+        storeAttempt=null;
+        renderLibrary();
+        if (target.focus&&mounted?.route==="models"&&tab==="installed"&&document.activeElement===document.body) {
+          find(store==="error"?'[data-model-action="refresh"]':"#model-library-title")?.focus();
+        }
+      }
+    }
+  }
+  async function searchMarket(request) {
+    if (search) return;
+    query=request.query;
+    publisher=request.publisher;
+    const started={};
+    search=started;
+    results=null; searchError=""; selected=null; details=null; inspect=null; estimate=null; estimateAttempt=null;
+    renderResults(); renderDetails();
+    const form=find("[data-model-search]");
+    setDisabled('[data-model-search] button[type="submit"]',true);
+    try {
+      const found=await safeCall("model_search",{request});
+      if (search!==started) return;
+      requireFacts(Array.isArray(found?.items)&&found.items.length<=listLimit);
+      const items=found.items.map(listing);
+      requireFacts(new Set(items.map(item=>item.repo)).size===items.length);
+      results={items,truncated:found.truncated===true};
+    } catch (error) {
+      if (search===started) searchError=failure(error,"The catalog could not be searched. Check your connection and try again.");
+    } finally {
+      if (search===started) {
+        search=null;
+        renderResults();
+        if (form?.isConnected) setDisabled('[data-model-search] button[type="submit"]',false);
+        else if (isMarketplace()) setDisabled('[data-model-search] button[type="submit"]',false);
+      }
+    }
+  }
+  async function seeModel(repo) {
+    if (!results?.items.some(item=>item.repo===repo)) return;
+    const started={};
+    selected=repo; inspect=started; details=null; variantId=""; estimate=null; estimateAttempt=null;
+    renderDetails();
+    find("#model-details-title")?.focus();
+    try {
+      const raw=await safeCall("model_inspect",{request:{repo}});
+      if (inspect!==started) return;
+      details=inspected(raw,repo);
+      variantId=(details.variants.find(v=>canReview(details,v))??details.variants[0])?.id??"";
+    } catch { /* A malformed or inaccessible source is unavailable. */ }
+    finally {
+      if (inspect===started) {
+        const restore=find("#model-details-title")===document.activeElement;
+        inspect=null;renderDetails();
+        if(currentAsset()&&isMarketplace())void readEstimate();
+        if (restore) find("#model-details-title")?.focus({preventScroll:true});
+      }
+    }
+  }
+  async function readEstimate() {
+    const variant=currentAsset(), contextTokens=Number(find("#model-context")?.value);
+    if (!variant||!contexts.includes(contextTokens)||estimate?.pending) return;
+    const started={};
+    estimateAttempt=started;
+    estimate={pending:true};renderEstimate();
+    try {
+      const value=await safeCall("model_recommend",{request:{variantId:variant.id,contextTokens}});
+      if (estimateAttempt!==started) return;
+      requireFacts(value?.contextTokens===contextTokens&&value.weightsBytes===variant.bytes
+        &&byteCount(value.estimatedRamFloorBytes)&&byteCount(value.estimatedFullOffloadVramFloorBytes)
+        &&Object.hasOwn(memoryComparisons,value.ram)&&Object.hasOwn(memoryComparisons,value.vram)
+        &&Object.hasOwn(runtimeLabels,value.runtime)&&Array.isArray(value.notes)&&value.notes.length<=12);
+      estimate={value:{...value,notes:value.notes.map(note=>cleanText(note,420)).filter(Boolean)}};
+    } catch {
+      if (estimateAttempt===started) estimate={error:"A hardware estimate could not be obtained. You can still compare file size."};
+    } finally {
+      if (estimateAttempt===started) {estimateAttempt=null;renderEstimate();}
+    }
+  }
+
+  function reviewMarkup(receipt) {
+    return facts([["Publisher",publisherLabel(receipt)],["Declared license",esc(receipt.license)],
+      ["Pinned revision",code(receipt.revision)],["Size of pinned files",exactSize(receipt.variant.bytes)],
+      ["Storage location",esc(storageNames[receipt.storageScope])],["Free storage",size(receipt.freeBytes)],["Space needed for this download",size(receipt.requiredBytes)]])
+      +(receipt.resumableBytes?'<p>A matching local partial uses '+size(receipt.resumableBytes)
+        +'. The downloader revalidates it before resuming; it may restart if the source changed.</p>':"")
+      +filesMarkup(receipt.variant)
+      +(receipt.owned?'<p role="status">These exact files are already in your model library.</p>'
+        :'<label class="model-consent"><input type="checkbox" id="model-download-consent"> I reviewed the source, declared license and size and approve this download.</label>')
+      +(byteCount(receipt.freeBytes)&&receipt.requiredBytes>receipt.freeBytes?'<p class="model-warn">Not enough free storage. No download will start.</p>':"");
+  }
+  function closeApproval() {
+    const previous=approval;
+    approval=null;
+    if (!previous) return;
+    if (previous.modal.open) previous.modal.close();
+    if (previous.origin?.isConnected&&document.activeElement===document.body) previous.origin.focus({preventScroll:true});
+  }
+  async function review(target,origin) {
+    if (transferBusy()||approval||!mounted||!target?.variant.pinned) return;
+    const modal=find("dialog");
+    const active={target,origin,modal,receipt:null};
+    approval=active;
+    note("#model-review-title","Review model download");
+    write("#model-review-body",'<p role="status">Checking pinned files and available storage…</p>');
+    setHidden('[data-model-action="approve-download"]',true);
+    setDisabled('[data-model-action="approve-download"]',true);
+    modal.showModal();
+    find('[data-model-action="close-review"]').focus();
+    try {
+      const {repo,revision,variant}=target;
+      const response=await safeCall("model_review_download",{request:{repo,revision,variantId:variant.id}});
+      if (approval!==active) return;
+      const receipt=reviewFacts(response,target);
+      active.receipt=receipt;
+      active.canDownload=!receipt.owned&&receipt.freeBytes>=receipt.requiredBytes;
+      note("#model-review-title","Review "+repo);
+      write("#model-review-body",reviewMarkup(receipt));
+      setHidden('[data-model-action="approve-download"]',!active.canDownload);
+    } catch (error) {
+      if (approval===active) write("#model-review-body",'<p role="alert" class="model-warn">'
+        +esc(failure(error,"Could not verify the exact files and storage. Nothing was downloaded."))+'</p>');
+    }
+  }
+  async function startTransfer() {
+    const active=approval;
+    const consent=find("#model-download-consent");
+    if (!active?.modal.open||!active.canDownload||!consent?.checked||transferBusy()) return;
+    const {receipt,target}=active;
+    const job={target,reviewId:receipt.reviewId,tick:null,cancelPending:false,cancelled:false};
+    operation=job;last=null;
+    closeApproval();
+    renderTransfer();renderLibrary();
+    find("#model-transfer")?.scrollIntoView({block:"nearest"});
+    announce("Model download started.");
+    try {
+      const progress=channel();
+      progress.onmessage=value=>{
+        if (operation!==job||value?.reviewId!==job.reviewId||!Object.hasOwn(phases,value.stage)||!byteCount(value.bytes)||!byteCount(value.resumedBytes)
+            ||value.totalBytes!==target.variant.bytes||!value.totalBytes||value.bytes>value.totalBytes||value.resumedBytes>value.bytes) return;
+        job.tick={stage:value.stage,bytes:value.bytes,totalBytes:value.totalBytes,resumedBytes:value.resumedBytes};
+        renderProgress(job);
+      };
+      const raw=await safeCall("model_download",{request:{reviewId:job.reviewId,confirmed:true},progress});
+      const saved=owned(raw);
+      requireFacts(saved.repo===target.repo&&saved.revision===target.revision&&saved.license===target.license
+        &&saved.integrity==="verified"&&sameAsset(saved.variant,target.variant));
+      proofs.set(saved.handle,{status:"verified",variant:saved.variant});
+      storeAttempt=null;
+      last={kind:"ready",target,message:"Verified model files were saved. Choose the model explicitly in Services to use it."};
+      // A new handle can sort before the current cursor, so refresh from
+      // the first page instead of splicing it into a possibly full page.
+      store="idle";
+      announce("Verified model files saved.");
+    } catch (error) {
+      const message=failure(error,"The download did not finish. Review the same pinned files to check for a resumable partial.");
+      last={kind:"incomplete",target,message};
+      announce(message);
+    } finally {
+      if (operation===job) {
+        const cancelWasFocused=find("#model-transfer")?.contains(document.activeElement);
+        operation=null;
+        renderTransfer();renderLibrary();
+        if (mounted?.route==="models"&&tab==="installed"&&store==="idle") void readLibrary();
+        if (cancelWasFocused) {
+          (mounted?.route==="models"?find('[data-model-action="downloads"]')
+            :find('[data-model-action="review"]')??find("#model-details-title"))?.focus({preventScroll:true});
+        }
+      }
+    }
+  }
+  async function cancelTransfer() {
+    const job=operation;
+    if (!job||job.cancelPending||job.cancelled) return;
+    job.cancelPending=true;renderProgress(job);
+    try {
+      const accepted=await safeCall("model_cancel_download",{reviewId:job.reviewId});
+      if (operation===job&&accepted===true) job.cancelled=true;
+      else if (operation===job) announce("The runtime has not confirmed cancellation.");
+    } catch {
+      if (operation===job) announce("Could not request cancellation. The transfer may still be running.");
+    } finally {
+      if (operation===job) {job.cancelPending=false;renderProgress(job);}
+    }
+  }
+  async function verifyFiles(handle) {
+    const item=table.find(model=>model.handle===handle);
+    if (!item||store!=="ready"||transferBusy()) return;
+    const run={handle};
+    verification=run;
+    renderProofs();renderTransfer();
+    try {
+      const checked=owned(await safeCall("model_verify",{handle}));
+      requireFacts(checked.handle===handle&&checked.repo===item.repo&&checked.revision===item.revision
+        &&checked.license===item.license&&checked.integrity==="verified"&&sameAsset(checked.variant,item.variant));
+      proofs.set(handle,{status:"verified",variant:item.variant});
+      announce("Stored model files verified.");
+    } catch (error) {
+      const message=failure(error,"Stored files could not be verified. Inspect the pinned source before downloading again.");
+      proofs.set(handle,{status:"error",variant:item.variant,message});
+      announce(message);
+    } finally {
+      if (verification===run) {verification=null;renderProofs();renderTransfer();}
+    }
+  }
+  function localLaunch(handle) {
+    const item=table.find(model=>model.handle===handle);
+    if (!item||store!=="ready"||transferBusy()||proofs.get(handle)?.status!=="verified"||!launchModel) return;
+    void Promise.resolve().then(()=>launchModel({handle:item.handle})).catch(()=>{
+      announce("This verified model could not be selected for Services. Refresh your local library.");
+    });
+  }
+  function onClick(event) {
+    if (!event.isTrusted) return;
+    const button=event.target instanceof Element&&event.target.closest("[data-model-action]");
+    if (!button||button.getAttribute("aria-disabled")==="true") return;
+    const action=button.dataset.modelAction,id=button.dataset.modelId;
+    if (tabs.has(action)) {tab=action;renderLibrary();if(tab==="installed"&&store==="idle") void readLibrary();return;}
+    switch (action) {
+      case "inspect":void seeModel(id);break;
+      case "back": {
+        const result=[...find("#model-results").querySelectorAll("[data-model-id]")]
+          .find(button=>button.dataset.modelId===selected);
+        (result??find("#model-search-query"))?.focus();
+        break;
+      }
+      case "estimate":void readEstimate();break;
+      case "refresh":void readLibrary({...libraryRetry,cursor:libraryRetry?.cursor??null,history:libraryRetry?.history??[],focus:true});break;
+      case "previous-page":{
+        const {history}=libraryPage;
+        if (store==="ready"&&history.length) void readLibrary({cursor:history.at(-1),history:history.slice(0,-1),focus:true});
+        break;
+      }
+      case "next-page":{
+        const {cursor,history,next}=libraryPage;
+        if (store==="ready"&&next) void readLibrary({cursor:next,history:[...history,cursor],focus:true});
+        break;
+      }
+      case "verify":void verifyFiles(id);break;
+      case "choose":localLaunch(id);break;
+      case "review": {
+        const variant=currentAsset();
+        if (canReview(details,variant)) void review({...details,variant},button);
+        break;
+      }
+      case "resume":if(last?.kind==="incomplete") void review(last.target,button);break;
+      case "close-review":closeApproval();break;
+      case "approve-download":void startTransfer();break;
+      case "cancel":void cancelTransfer();break;
+    }
+  }
+  function onChange(event) {
+    if (!event.isTrusted) return;
+    if (event.target.id==="model-download-consent") {
+      setDisabled('[data-model-action="approve-download"]',!approval?.canDownload||!event.target.checked);
+    } else if (event.target.id==="model-variant"&&details?.variants.some(variant=>variant.id===event.target.value)) {
+      variantId=event.target.value;
+      estimate=null;estimateAttempt=null;renderVariant();void readEstimate();
+    } else if (event.target.id==="model-context") {
+      estimate=null;estimateAttempt=null;renderEstimate();void readEstimate();
+    }
+  }
+  function onSubmit(event) {
+    if (!event.target.matches("[data-model-search]")) return;
+    event.preventDefault();
+    if (!event.isTrusted) return;
+    const values=new FormData(event.target);
+    const candidate=values.get("query");
+    const normalized=cleanText(candidate,96);
+    if (typeof candidate!=="string"||candidate.trim()!==normalized||new TextEncoder().encode(normalized).length>96) {
+      note("#model-search-status",failures.query);
+      return;
+    }
+    const request={query:normalized,publisher:values.get("publisher")};
+    if (Object.hasOwn(publishers,request.publisher)) void searchMarket(request);
+  }
+  function unmount() {
+    if (!mounted) return;
+    const prior=mounted;
+    closeApproval();
+    mounted=null;
+    prior.events.abort();
+  }
+  return {
+    mount(node,route) {
+      if (!routes.has(route)||mounted?.node===node&&mounted.route===route) return;
+      unmount();
+      const events=new AbortController(), options={signal:events.signal};
+      mounted={node,route,events,transfer:null};
+      node.innerHTML=shell(route);
+      for (const [name,handler] of [["click",onClick],["change",onChange],["submit",onSubmit]]) node.addEventListener(name,handler,options);
+      // Native close events may be queued after a subsequent keypress. Release
+      // the exact open review synchronously on Escape; a delayed close from
+      // an older review must never consume the new review or its confirmation.
+      find("dialog").addEventListener("cancel",event=>{event.preventDefault();closeApproval();},options);
+      find("dialog").addEventListener("close",()=>{if (approval&&!approval.modal.open) closeApproval();},options);
+      if (route==="marketplace") {
+        find("#model-search-query").value=query;
+        find("#model-publisher").value=publisher;
+        setDisabled('[data-model-search] button[type="submit"]',Boolean(search));
+        renderResults();renderDetails();
+      } else {
+        renderLibrary();
+        if (!storeAttempt&&store==="idle") void readLibrary();
+      }
+      renderTransfer();
+      if (operation) renderProgress(operation);
+    },
+    unmount,
+    busy:transferBusy
+  };
+}

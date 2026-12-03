@@ -16,6 +16,12 @@
       <a class="brand" href="#overview" aria-label="Rusty Stack workspace"><img src="./mark.svg" width="32" height="32" alt=""><span>Rusty Stack</span></a>
       <nav class="navigation" aria-label="Workspace">
         <a href="#overview" data-route="overview">Workspace</a><a href="#components" data-route="components">Components</a><a href="#checks" data-route="checks">Checks</a><a href="#guide" data-route="guide">Guided setup</a><a href="#preferences" data-route="preferences">Preferences</a>
+        <details id="inference-nav" class="inference-nav"><summary>Inference<span aria-hidden="true">⌄</span></summary>
+          <div class="inference-nav-panel" role="group" aria-label="Inference destinations">
+            <a href="#models" data-route="models"><strong>Model library</strong><small>Manage your local model files</small></a>
+            <a href="#marketplace" data-route="marketplace"><strong>Model marketplace</strong><small>Find and compare model weights</small></a>
+          </div>
+        </details>
       </nav>
       <div class="chrome-scope"><span class="scope" id="platform">Workstation</span><button class="connection" type="button" id="connection" data-go="checks"><span class="lamp"></span><span id="connection-label">Connecting…</span></button></div>
     </header>

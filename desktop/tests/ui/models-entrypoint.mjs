@@ -1,0 +1,444 @@
+/**
+ * Exercises the actual integrated app.mjs / index.html under the configured
+ * CSP. Only typed native IPC is mocked. Browser snapshots do not attest to
+ * Tauri IPC/ACL enforcement, X11 window scaling or physical frame cadence.
+ *
+ * Usage: node models-entrypoint.mjs /path/to/model-integration /receipt-dir
+ * EXPECT_PAGING=1 uses the native cursor protocol instead of the legacy array.
+ */
+import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
+import {mkdir,readdir,readFile,writeFile} from "node:fs/promises";
+import {createRequire} from "node:module";
+import {join,resolve} from "node:path";
+
+const root=resolve(process.argv[2]), output=resolve(process.argv[3]);
+const engine=process.env.PLAYWRIGHT_ENGINE||"chromium", paging=process.env.EXPECT_PAGING==="1";
+const bootOnly=process.env.BOOT_ONLY==="1";
+const module=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||"playwright");
+const browser=await module[engine].launch(engine==="chromium"?{
+  executablePath:process.env.CHROMIUM_BIN||undefined,args:["--disable-dev-shm-usage"]
+}:{});
+await mkdir(output,{recursive:true});
+const config=JSON.parse(await readFile(join(root,"desktop/src-tauri/tauri.conf.json")));
+
+const csp=config.app.security.csp;
+assert.equal(typeof csp,"string");
+assert.match(csp,/default-src 'none'/);
+assert.match(csp,/style-src 'self'/);
+assert.match(csp,/object-src 'none'/);
+assert.doesNotMatch(csp,/unsafe-inline|unsafe-eval/);
+if(!bootOnly) {
+  const acl=JSON.parse(await readFile(join(root,"desktop/src-tauri/capabilities/model-library.json")));
+  assert.deepEqual(acl.windows,["main"]);
+  assert.equal(acl.local,true);
+  assert.equal(acl.remote,undefined);
+  const permissions=new Set(acl.permissions);
+  const names=["search","inspect","recommend","review-download","download","cancel-download","list-owned","verify"];
+  assert.deepEqual([...permissions].sort(),names.map(name=>"allow-model-"+name).sort());
+}
+
+const ui=join(root,"desktop/ui"), assets=new Map();
+const hashes={};
+for (const name of (await readdir(ui)).sort()) {
+  if (!/\.(?:mjs|css|svg|html)$/.test(name)) continue;
+  const bytes=await readFile(join(ui,name));
+  hashes[name]=createHash("sha256").update(bytes).digest("hex");
+  const type=name.endsWith(".css")?"text/css":name.endsWith(".svg")?"image/svg+xml":name.endsWith(".html")?"text/html":"text/javascript";
+  assets.set(name==="index.html"?"/":"/"+name,{body:bytes,contentType:type});
+}
+const manifest=JSON.parse(await readFile(join(root,"rusty-stack/src/core/fixtures/baseline_manifest.json")));
+const catalog=manifest.components.map(c=>({id:c.id,version:c.version,category:c.category,validationTier:c.validation_tier,
+  dependencies:c.dependencies??[],exclusiveGroup:c.exclusive_group??"",minRocmVersion:c.min_rocm_version??""}));
+const receipts={engine,browser:browser.version(),paging,csp,hashes,cases:[],issues:[]};
+const origin="http://desktop-model-qa.test";
+const repo="unsloth/UI-Audit-GGUF", gate="bartowski/Requires-Policy", revision="a".repeat(40), id="c".repeat(64), count=3072;
+const variant={id:"variant-"+id,label:"Q4_K_M sample",format:"gguf",quantization:"Q4_K_M",bytes:count,
+  files:[{name:"model-Q4_K_M.gguf",sha256:"b".repeat(64),bytes:count}],downloadable:true};
+const owned={handle:"gguf-"+id,repo,revision,license:"apache-2.0",variant,integrity:"verified"};
+const detail={repo,revision,publisher:"unsloth",license:"apache-2.0",access:"public",format:"gguf",variants:[variant],truncated:false};
+const list=[{repo,publisher:"unsloth",license:"apache-2.0",access:"public",format:"gguf",downloads:42},
+  {repo:gate,publisher:"bartowski",license:"custom",access:"gated",format:"gguf",downloads:1}];
+const many=Array.from({length:25},(_,i)=>{
+  const digest=(i+1).toString(16).padStart(64,"0");
+  return {...owned,handle:"gguf-"+digest,repo:"unsloth/Audit-Model-"+String(i+1),integrity:"notChecked",variant:{...variant,id:"variant-"+digest}};
+});
+const role=(page,name,type="button")=>page.getByRole(type,{name,exact:true});
+const h1=(page,name)=>page.getByRole("heading",{name,level:1,exact:true});
+const chooser=page=>page.locator("#inference-nav > summary");
+const calls=(page,name)=>page.evaluate(name=>window.modelQa.calls.filter(([key])=>!name||key===name),name);
+const control=(page,key,value)=>page.evaluate(([key,value])=>{window.modelQa[key]=value;},[key,value]);
+const screenshots=process.env.SNAPSHOTS==="1";
+const evidence=async(page,name)=>{
+  if (!screenshots) return;
+  const before=await page.evaluate(()=>window.modelQa.violations.length);
+  await page.screenshot({path:join(output,engine+"-"+name+".png"),animations:"allow",caret:"initial"});
+  await settle(page);
+  const injectedStyles=await page.evaluate(before=>window.modelQa.violations.slice(before),before);
+  if(injectedStyles.length)receipts.screenshotInstrumentation=(receipts.screenshotInstrumentation??[]).concat({name,events:injectedStyles});
+};
+const settle=page=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+const resourceSet=async(page)=>await page.evaluate(()=>performance.getEntriesByType("resource").map(entry=>new URL(entry.name).pathname));
+function issue(condition,id,detail) {
+  if (!condition) receipts.issues.push({id,detail});
+}
+
+async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none",colorScheme="dark",
+  sandbox="native",route="overview",blockedAsset=false,library=[],failLibrary=false}={}) {
+  const page=await browser.newPage({viewport:{width,height},deviceScaleFactor,forcedColors,colorScheme,reducedMotion:"reduce"});
+  page.setDefaultTimeout(6000);
+  const state={page,width,height,deviceScaleFactor,forcedColors,sandbox,requests:[],unexpected:[],errors:[],policy:[]};
+  page.on("pageerror",error=>state.errors.push(error.message));
+  page.on("console",event=>{if(event.type()==="error"&&/Content Security Policy|Refused to (?:load|execute)/i.test(event.text()))state.policy.push(event.text());});
+  await page.route("**/*",request=>{
+    const url=new URL(request.request().url());
+    state.requests.push(url.pathname);
+    const asset=url.origin===origin&&assets.get(url.pathname);
+    if (!asset) {state.unexpected.push(request.request().url());return request.abort();}
+    if (blockedAsset&&url.pathname==="/model-catalog.css") {
+      blockedAsset=false;return request.fulfill({status:503,body:"Local candidate asset unavailable"});
+    }
+    return request.fulfill({...asset,headers:{"Content-Security-Policy":csp}});
+  });
+  await page.addInitScript(({catalog,sandbox,detail,list,owned,library,failLibrary,paging})=>{
+    const qa=window.modelQa={calls:[],violations:[],consent:"normal",mode:"normal",rows:library,failLibrary,wrongPage:false};
+    let download;
+    window.addEventListener("securitypolicyviolation",event=>{qa.violations.push({directive:event.effectiveDirective,origin:event.blockedURI});});
+    const target={kind:sandbox==="flatpak"?"flatpakHost":"linux"};
+    const runtime={available:true,detail:"Discovered the fixture CLI on the selected target."};
+    window.__TAURI__={core:{Channel:class{},invoke:async(name,args)=>{
+      qa.calls.push([name,name==="model_download"?{request:args.request}:args??null]);
+      switch (name) {
+        case "startup": return {platform:"linux",sandbox,version:"0.1.0",catalog,runtime:{available:null,detail:"Not checked yet"},capabilities:{},smokeRequired:true};
+        case "probe_runtime":return {runtime,target,capabilities:{cargo:true,terminal:true}};
+        case "ui_ready":if(args.componentCount===catalog.length)return null;break;
+        case "model_search":
+          if(sandbox==="flatpak")throw {code:"offlineSandbox"};
+          if(args.request.query==="offline")throw {code:"network"};
+          return {items:list,truncated:args.request.query==="many"};
+        case "model_inspect":
+          if(args.request.repo===detail.repo)return detail;
+          if(args.request.repo===list[1].repo)return {...detail,...list[1]};
+          break;
+        case "model_recommend":
+          if(args.request.variantId!==detail.variants[0].id||args.request.contextTokens!==4096)break;
+          return {contextTokens:4096,modelContextLimit:null,weightsBytes:detail.variants[0].bytes,
+            estimatedRamFloorBytes:4*1024**3,estimatedFullOffloadVramFloorBytes:3*1024**3,
+            availableRamBytes:2*1024**3,dedicatedVramBytes:null,ram:"belowEstimate",vram:"unverified",
+            runtime:"rustyLlamaNotVerified",notes:["Planning fixture only; this model was not run."]};
+        case "model_review_download": {
+          if(args.request.repo!==detail.repo||args.request.variantId!==detail.variants[0].id||args.request.revision!==detail.revision)break;
+          const variant=detail.variants[0];
+          return {reviewId:"review-"+"e".repeat(64),repo:detail.repo,revision:detail.revision,publisher:detail.publisher,
+            license:detail.license,variant,freeBytes:qa.consent==="disk"?1:100000,storageScope:"appUserData",
+            requiredBytes:variant.bytes,resumableBytes:0,owned:false};
+        }
+        case "model_download":
+          if(args.request?.reviewId!=="review-"+"e".repeat(64)||args.request.confirmed!==true||!args.progress?.onmessage)break;
+          return new Promise((resolve,reject)=>{download={resolve,reject,progress:args.progress};});
+        case "model_list_owned": {
+          if(qa.failLibrary)throw {code:"storage"};
+          if(!paging)return qa.rows;
+          if(!args?.request||!Object.hasOwn(args.request,"cursor"))break;
+          const cursor=args.request.cursor;
+          const remaining=cursor?qa.rows.filter(row=>row.handle>cursor):qa.rows;
+          const items=remaining.slice(0,24);
+          return {items:qa.wrongPage?[...items].reverse():items,nextCursor:remaining.length>24?items.at(-1).handle:null};
+        }
+        case "model_verify":
+          if(qa.rows.some(row=>row.handle===args.handle))return {...qa.rows.find(row=>row.handle===args.handle),integrity:"verified"};
+          break;
+      }
+      throw Error("Unexpected or malformed fixture IPC: "+name);
+    }}};
+    qa.finish=()=>{
+      if(!download)throw Error("No requested fixture download.");
+      download.progress.onmessage({reviewId:"review-"+"e".repeat(64),stage:"verifying",bytes:owned.variant.bytes,
+        totalBytes:owned.variant.bytes,resumedBytes:0});
+      qa.rows=[owned];
+      download.resolve(owned);download=null;
+    };
+  },{catalog,sandbox,detail,list,owned,library,failLibrary,paging});
+  if (process.env.AXE_CORE) await page.addInitScript({path:process.env.AXE_CORE});
+  const start=performance.now();
+  await page.goto(origin+"/#"+route);
+  await role(page,"CLI detected").waitFor();
+  await settle(page);
+  state.bootMs=Number((performance.now()-start).toFixed(2));
+  return state;
+}
+async function close(state,label) {
+  const {page,requests,unexpected,errors,policy,...rest}=state;
+  const violations=await page.evaluate(()=>window.modelQa.violations);
+  assert.deepEqual(errors,[],"Renderer exceptions at "+label);
+  if (screenshots||process.env.AXE_CORE) {
+    // The Playwright WebKit screenshotter can inject a transient empty inline
+    // style. Retain these events, but use a separate non-instrumented run for
+    // the exact zero-CSP-rejection proof.
+    issue(policy.every(message=>message.includes("stylesheet")&&message.includes("style-src"))&&
+      violations.every(item=>item.directive.startsWith("style-src")&&item.origin==="inline"),"non-style-csp-violation",{label,policy,violations});
+  } else {
+    issue(policy.length===0&&violations.length===0,"production-csp-violation",{label,policy,violations});
+  }
+  assert.deepEqual(unexpected,[],"Non-bundled browser request at "+label);
+  receipts.cases.push({label,...rest,requests,policy,violations,ipc:await calls(page)});
+  await page.close();
+}
+async function fit(page,label) {
+  const frame=await page.evaluate(()=>{
+    const pane=document.querySelector(".workbench-scroll"),root=document.documentElement;
+    const panel=document.querySelector(".inference-nav-panel");
+    const opened=document.querySelector("#inference-nav").open;
+    const r=panel.getBoundingClientRect();
+    // ScrollWidth cannot detect text overpaint between flex siblings.
+    const controls=[...document.querySelectorAll(".brand span,.navigation > a,#inference-nav > summary,#platform,#connection-label")];
+    const fragments=controls.flatMap(control=>{
+      const range=document.createRange();range.selectNodeContents(control);
+      return [...range.getClientRects()].filter(rect=>rect.width>0&&rect.height>0)
+        .map(({left,right,top,bottom})=>({label:control.textContent.trim(),control,left,right,top,bottom}));
+    });
+    const intersections=[];
+    for(const [index,a] of fragments.entries())for(const b of fragments.slice(index+1)){
+      if(a.control===b.control)continue;
+      const x=Math.min(a.right,b.right)-Math.max(a.left,b.left),y=Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top);
+      if(x>2&&y>2)intersections.push({a:a.label,b:b.label,x:Math.round(x*10)/10,y:Math.round(y*10)/10});
+    }
+    return {width:innerWidth,height:innerHeight,dpr:devicePixelRatio,intersections,
+      overflow:Math.max(root.scrollWidth-root.clientWidth,pane.scrollWidth-pane.clientWidth),
+      paneOverflow:getComputedStyle(pane).overflowY,rootRange:root.scrollHeight-root.clientHeight,
+      panel:opened?{left:r.left,right:r.right,top:r.top,bottom:r.bottom}:null,
+      running:document.getAnimations().filter(a=>a.playState==="running").length};
+  });
+  issue(frame.overflow<=1,"horizontal-overflow",{label,...frame});
+  issue(frame.intersections.length===0,"header-text-overpaint",{label,width:frame.width,overlap:frame.intersections});
+  if(frame.width>=791)issue(frame.rootRange<=1&&["auto","scroll"].includes(frame.paneOverflow),
+    "desktop-scroll-ownership",{label,...frame});
+  if(frame.panel)issue(frame.panel.left>=-.5&&frame.panel.right<=frame.width+.5&&frame.panel.top>=-.5&&frame.panel.bottom<=frame.height+.5,
+    "chooser-clipped",{label,...frame});
+  assert.equal(frame.running,0);
+  if(process.env.AXE_CORE) {
+    const violations=await page.evaluate(async()=>(await axe.run()).violations.map(v=>({id:v.id,targets:v.nodes.map(x=>x.target)})));
+    issue(!violations.length,"axe",{label,violations});
+  }
+  return frame;
+}
+async function keyboardChooser(page,target) {
+  const summary=chooser(page);
+  const prefs=role(page,"Preferences","link");
+  await prefs.focus();
+  await page.keyboard.press("Tab");
+  assert.equal(await summary.evaluate(node=>node===document.activeElement),true,"Tab from Preferences reaches native disclosure");
+  await page.keyboard.press("Space");
+  assert.equal(await summary.evaluate(node=>node.parentElement.open),true);
+  const menu=page.getByRole("group",{name:"Inference destinations",exact:true});
+  await menu.waitFor();
+  assert.equal(await menu.getByRole("link").count(),2,"Only actual model routes are exposed in this slice.");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(()=>document.activeElement.dataset.route),"models");
+  if(target==="marketplace"){
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(()=>document.activeElement.dataset.route),"marketplace");
+  }
+  return summary;
+}
+async function search(page,query) {
+  const field=role(page,"Search models","searchbox");
+  await field.fill(query);await field.press("Enter");
+}
+const heading=(page,name)=>page.getByRole("heading",{name,exact:true});
+const rendered=page=>page.locator(".model-catalog");
+const modelResult=(page,id)=>page.locator('[data-model-action="inspect"]').filter({hasText:id});
+async function test(label,options,check) {
+  const state=await open(options);
+  try {await check(state);}
+  catch(error) {
+    receipts.issues.push({id:"test-failure",detail:{label,message:String(error)}});
+    if (!state.page.isClosed()) await evidence(state.page,label+"-failure");
+  }
+  await close(state,label);
+}
+try {
+  if(bootOnly){
+    for(let run=1;run<=3;run++)await test("cold-start-"+run,{width:1440,height:900},async state=>{
+      const {page,requests}=state;
+      await h1(page,"Control room").waitFor();
+      state.resourcesBefore=await resourceSet(page);
+      state.jsCssBytesBefore=requests.reduce((sum,file)=>sum+(/\.(?:mjs|css)$/.test(file)?assets.get(file)?.body?.length??0:0),0);
+      assert.deepEqual((await calls(page)).map(([id])=>id).sort(),["probe_runtime","startup","ui_ready"]);
+      assert.ok(!requests.includes("/model-catalog.mjs")&&!requests.includes("/model-catalog.css"));
+    });
+  } else {
+  for (const [width,height,scale,scheme] of [[600,480,1,"none"],[791,610,1,"none"],[850,650,1,"none"],
+    [1050,650,1,"none"],[1051,650,1,"none"],[1440,900,1,"none"],[360,480,1,"light"],[300,480,2,"dark"]]) {
+    const label="nav-"+width;
+    await test(label,{width,height,deviceScaleFactor:scale,forcedColors:scheme==="none"?"none":"active",
+      colorScheme:scheme==="none"?"dark":scheme},async state=>{
+      const {page,requests}=state;
+      await h1(page,"Control room").waitFor();
+      assert.equal(requests.filter(req=>req==="/model-catalog.mjs"||req==="/model-catalog.css").length,0,
+        "Model code and styles must be lazy on the workstation");
+      assert.deepEqual((await calls(page)).map(([id])=>id).sort(),["probe_runtime","startup","ui_ready"]);
+      assert.deepEqual(await calls(page,"ui_ready"),[["ui_ready",{componentCount:catalog.length}]]);
+      const before=await resourceSet(page);
+      state.resourcesBefore=before; state.jsCssBytesBefore=requests.reduce((sum,file)=>sum+(/\.(?:mjs|css)$/.test(file)?assets.get(file)?.body?.length??0:0),0);
+      await fit(page,label+"-workstation");
+      const menu=await keyboardChooser(page,"marketplace");
+      await fit(page,label+"-chooser");
+      await evidence(page,label+"-chooser");
+      await page.keyboard.press("Escape");
+      assert.equal(await menu.evaluate(node=>!node.parentElement.open&&node===document.activeElement),true,"Escape restores chooser focus");
+      await keyboardChooser(page,"marketplace");
+      await page.keyboard.press("Enter");
+      await h1(page,"Model marketplace").waitFor();await rendered(page).waitFor();
+      assert.equal(await menu.evaluate(node=>node.parentElement.open),false);
+      assert.equal(await page.evaluate(()=>document.activeElement.id),"view","Choosing a destination focuses the main landmark");
+      assert.equal(await page.locator('[data-route="marketplace"]').getAttribute("aria-current"),"page");
+      assert.equal(requests.filter(req=>req==="/model-catalog.css").length,1);
+      assert.equal(requests.filter(req=>req==="/model-catalog.mjs").length,1);
+      assert.equal(await page.locator('head link[href$="model-catalog.css"]').count(),1);
+      assert.equal(await page.locator(".model-search").evaluate(form=>getComputedStyle(form).display),"grid","The route-specific stylesheet really applies.");
+      assert.deepEqual((await calls(page)).filter(([id])=>id.startsWith("model_")),[]);
+      await fit(page,label+"-marketplace");
+      const firstSearch=await role(page,"Find models").evaluate(node=>{
+        const r=node.getBoundingClientRect();return {top:r.top,bottom:r.bottom,viewport:innerHeight};
+      });
+      if(width===600) issue(firstSearch.top>=0&&firstSearch.bottom<=firstSearch.viewport,"search-below-minimum-fold",{label,...firstSearch});
+      state.firstSearch=firstSearch;
+      await evidence(page,label+"-marketplace");
+      await role(page,"Open model library","link").click();
+      await heading(page,"Installed models").waitFor();
+      await page.getByText(/No managed model files are recorded/).waitFor();
+      assert.equal((await calls(page,"model_list_owned")).length,1);
+      await role(page,"Browse marketplace","link").click();
+      await h1(page,"Model marketplace").waitFor();
+      assert.equal(requests.filter(req=>req==="/model-catalog.css").length,1,"The lazy CSS is not reloaded on navigation.");
+    });
+  }
+
+  await test("typed-market-flow",{width:600,height:480},async ({page})=>{
+    await keyboardChooser(page,"marketplace");await page.keyboard.press("Enter");
+    await rendered(page).waitFor();
+    await search(page,"offline");
+    await page.getByText(/The connection stopped/).waitFor();
+    assert.equal(await page.locator(".model-result").count(),0);
+    await search(page,"many");
+    await page.getByText(/2 models shown · refine your search/).waitFor();
+    assert.deepEqual(await calls(page,"model_search"),[
+      ["model_search",{request:{query:"offline",publisher:"any"}}],["model_search",{request:{query:"many",publisher:"any"}}]]);
+    await modelResult(page,gate).press("Enter");
+    await page.getByText(/The publisher restricts access/).waitFor();
+    assert.equal(await role(page,"Review download").count(),0);
+    await modelResult(page,repo).press("Enter");
+    await page.getByLabel("File variant",{exact:true}).waitFor();
+    await page.getByRole("region",{name:"Hardware fit",exact:true}).getByText(/Reported capacity is below at least one estimate/).waitFor();
+    assert.equal(await heading(page,repo).evaluate(node=>node===document.activeElement),true);
+    await role(page,"Back to search results").press("Enter");
+    assert.equal(await modelResult(page,repo).evaluate(node=>node===document.activeElement),true);
+    await modelResult(page,repo).press("Enter");
+    const review=role(page,"Review download");
+    await control(page,"consent","disk");
+    await review.press("Enter");
+    const dialog=page.getByRole("dialog");
+    await dialog.getByText(/Not enough free storage/).waitFor();
+    assert.equal(await role(dialog,"Download approved files").count(),0);
+    await page.keyboard.press("Escape");
+    assert.equal(await review.evaluate(node=>node===document.activeElement),true,"Consent Escape restores the initiating control.");
+    await control(page,"consent","normal");
+    await review.press("Enter");
+    await dialog.getByRole("checkbox").waitFor();
+    assert.equal(await role(dialog,"Download approved files").isDisabled(),true);
+    assert.deepEqual(await calls(page,"model_download"),[]);
+    await dialog.getByRole("checkbox").press("Space");
+    await role(dialog,"Download approved files").press("Enter");
+    await page.waitForFunction(()=>window.modelQa.calls.some(([id])=>id==="model_download"));
+    assert.deepEqual(await calls(page,"model_download"),[["model_download",{request:{reviewId:"review-"+"e".repeat(64),confirmed:true}}]]);
+    await page.evaluate(()=>window.modelQa.finish());
+    await page.getByRole("link",{name:"Open model library",exact:true}).click();
+    await heading(page,repo).waitFor();
+    assert.equal(await page.locator('[data-model-action="choose"]').count(),0,"No Services handoff in the Models-only desktop slice.");
+    await role(page,"Verify files").press("Enter");
+    await page.waitForFunction(()=>window.modelQa.calls.some(([id])=>id==="model_verify"));
+    assert.deepEqual(await calls(page,"model_verify"),[["model_verify",{handle:owned.handle}]]);
+    await fit(page,"typed-market-flow-owned");
+    await evidence(page,"typed-market-flow-owned");
+  });
+
+  await test("blocked-flatpak",{width:600,height:480,sandbox:"flatpak",route:"marketplace"},async ({page})=>{
+    await page.getByText(/This Flatpak is offline by design/).waitFor();
+    await search(page,"sample");
+    await page.getByText(/This offline Flatpak does not connect to Hugging Face/).waitFor();
+    assert.deepEqual(await calls(page,"model_download"),[]);
+    await evidence(page,"blocked-flatpak");
+  });
+
+  await test("lazy-style-recovery",{width:600,height:480,blockedAsset:true},async ({page,requests})=>{
+    await keyboardChooser(page,"marketplace");await page.keyboard.press("Enter");
+    await page.getByText(/model tools could not open/i).waitFor();
+    const retry=role(page,"Try again");
+    await retry.press("Enter");
+    await rendered(page).waitFor();
+    assert.equal(requests.filter(req=>req==="/model-catalog.css").length,2);
+    assert.equal(await page.locator('head link[href$="model-catalog.css"]').count(),1);
+    const focused=await page.evaluate(()=>({tag:document.activeElement.tagName,id:document.activeElement.id,title:document.activeElement.getAttribute("aria-label")}));
+    issue(focused.id==="view"||focused.id==="page-title","lazy-retry-focus-lost",focused);
+    assert.deepEqual((await calls(page)).filter(([id])=>id.startsWith("model_")),[]);
+    await evidence(page,"lazy-style-recovery");
+  });
+
+  await test("owned-recovery",{width:600,height:480,route:"models",failLibrary:true},async ({page})=>{
+    const retry=role(page,"Retry local library");
+    await retry.waitFor();
+    await control(page,"rows",[owned]);await control(page,"failLibrary",false);
+    await retry.press("Enter");
+    await heading(page,repo).waitFor();
+    assert.equal((await calls(page,"model_list_owned")).length,2);
+    const focused=await page.evaluate(()=>({tag:document.activeElement.tagName,id:document.activeElement.id,text:document.activeElement.textContent?.slice(0,80)}));
+    issue(focused.tag!=="BODY","owned-retry-focus-lost",focused);
+  });
+
+  if(paging) for(const width of [790,791,850,1050,1051])await test("workbench-wheel-"+width,{width,height:620,route:"models",library:many},async state=>{
+    const {page}=state;
+    await heading(page,"unsloth/Audit-Model-1").waitFor();
+    await settle(page);
+    const position=()=>page.evaluate(()=>({root:window.scrollY,pane:document.querySelector(".workbench-scroll").scrollTop}));
+    const before=await position();
+    const marker=await page.locator("#model-library-results").evaluate(element=>{
+      const r=element.getBoundingClientRect();return {x:Math.round(r.left+Math.min(r.width/2,120)),y:Math.round(Math.min(innerHeight-15,r.top+60))};
+    });
+    await page.mouse.move(marker.x,marker.y);
+    await page.mouse.wheel(0,398);
+    await page.waitForFunction(([root,pane])=>scrollY>root||document.querySelector(".workbench-scroll").scrollTop>pane,[before.root,before.pane]);
+    const after=await position();
+    assert.equal(width>=791?after.root:after.pane,0);
+    assert.ok(width>=791?after.pane>before.pane:after.root>before.root,"Wheel must move the expected real scroll owner.");
+    state.scroll={before,after};
+  });
+  if(paging) await test("owned-paging",{width:600,height:480,route:"models",library:many},async ({page})=>{
+    const next=role(page,"Next page");
+    await next.waitFor();
+    assert.equal(await page.locator("[data-model-owned]").count(),24);
+    await next.press("Enter");
+    await heading(page,"unsloth/Audit-Model-25").waitFor();
+    assert.equal(await page.locator("[data-model-owned]").count(),1);
+    const focused=await heading(page,"Installed models").evaluate(node=>node===document.activeElement);
+    issue(focused,"paging-focus-lost","The new page heading did not receive focus.");
+    assert.deepEqual((await calls(page,"model_list_owned")).at(-1),["model_list_owned",{request:{cursor:many[23].handle}}]);
+    await control(page,"wrongPage",true);
+    await role(page,"Previous page").press("Enter");
+    await role(page,"Retry local library").waitFor();
+    assert.equal(await page.locator("[data-model-owned]").count(),0);
+    await control(page,"wrongPage",false);
+    await role(page,"Retry local library").press("Enter");
+    await heading(page,"unsloth/Audit-Model-1").waitFor();
+    assert.deepEqual((await calls(page,"model_list_owned")).at(-1),["model_list_owned",{request:{cursor:null}}]);
+    await evidence(page,"owned-paging");
+  });
+  else receipts.pagingNote="Current integrated source exposes only a native owned-array DTO; cursor UI qualification requires the integrated paging slice.";
+  }
+}finally{
+  await writeFile(join(output,engine+"-models-entrypoint.json"),JSON.stringify(receipts,null,2));
+  await browser.close();
+}
+console.log(engine,"production entry point:",receipts.cases.length,"cases;",receipts.issues.length,"findings");
+for(const finding of receipts.issues)console.log(JSON.stringify(finding));
+if(receipts.issues.length)process.exitCode=1;

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #[cfg(windows)]
 mod first_window;
+mod models;
 use rusty_stack_desktop_engine as engine;
 use serde::Serialize;
 use std::sync::{
@@ -318,6 +319,7 @@ fn main() {
             window.show()?;
             Ok(())
         })
+        .manage(models::Models::default())
         .manage(Workbench {
             host: engine::Host::current(),
             check: Mutex::new(None),
@@ -339,7 +341,15 @@ fn main() {
             windows_native_apply,
             windows_native_cancel,
             windows_native_image,
-            ui_ready
+            ui_ready,
+            models::model_search,
+            models::model_inspect,
+            models::model_recommend,
+            models::model_review_download,
+            models::model_download,
+            models::model_cancel_download,
+            models::model_list_owned,
+            models::model_verify,
         ])
         .run(tauri::generate_context!())
         .expect("start Rusty Stack Desktop");

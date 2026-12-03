@@ -98,6 +98,8 @@ jobs:
           node desktop/tests/ui/preferences-smoke.mjs
           node desktop/tests/ui/advanced-install-smoke.mjs
           node desktop/tests/ui/windows-guide-layout.mjs
+          node desktop/tests/ui/model-catalog.mjs
+          EXPECT_PAGING=1 node desktop/tests/ui/models-entrypoint.mjs "$GITHUB_WORKSPACE" "$RUNNER_TEMP/models-entrypoint"
 
   appimage:
     name: Linux x86_64 Debian security AppImage candidate

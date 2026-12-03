@@ -1,40 +1,5 @@
-//! Validate only the owner-only descriptor that this application creates.
-//! MS-DTYP §§2.4.2–2.4.6: GetKernelObjectSecurity returns contiguous,
-//! self-relative bytes; no value read from that record becomes a pointer.
-
-const DESCRIPTOR_BYTES: usize = 20;
-const ACL_BYTES: usize = 8;
-const ALLOW_ACE_PREFIX_BYTES: usize = 8;
-const SID_PREFIX_BYTES: usize = 8;
-const DESCRIPTOR_REVISION: u8 = 1;
-const SID_REVISION: u8 = 1;
-const MAX_SID_SUB_AUTHORITIES: u8 = 15;
-const DACL_PRESENT: u16 = 0x0004;
-const DACL_PROTECTED: u16 = 0x1000;
-const SELF_RELATIVE: u16 = 0x8000;
-const REQUIRED_CONTROL: u16 = DACL_PRESENT | DACL_PROTECTED | SELF_RELATIVE;
-const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-
-fn word(bytes: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
-}
-
-fn dword(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
-}
-
-pub(super) fn sid_record(bytes: &[u8]) -> Option<&[u8]> {
-    let (&revision, &count) = (bytes.first()?, bytes.get(1)?);
-    if revision != SID_REVISION || count > MAX_SID_SUB_AUTHORITIES {
-        return None;
-    }
-    bytes.get(..SID_PREFIX_BYTES + usize::from(count) * 4)
-}
-
-fn descriptor_offset(header: &[u8], field: usize) -> Option<usize> {
-    let at = dword(header, field)? as usize;
-    (at >= DESCRIPTOR_BYTES && at.is_multiple_of(4)).then_some(at)
-}
+//! Exact freshly-created staging ACL, stricter than the inherited Models store.
+use crate::windows_acl::record::{AceKind, Dacl};
 
 pub(super) fn matches(
     descriptor: &[u8],
@@ -42,43 +7,25 @@ pub(super) fn matches(
     ace_flags: u8,
     access_mask: u32,
 ) -> bool {
-    validate(descriptor, expected_sid, ace_flags, access_mask).is_some()
-}
-
-fn validate(descriptor: &[u8], expected_sid: &[u8], ace_flags: u8, access_mask: u32) -> Option<()> {
-    let header = descriptor.get(..DESCRIPTOR_BYTES)?;
-    if header[0] != DESCRIPTOR_REVISION || word(header, 2)? & REQUIRED_CONTROL != REQUIRED_CONTROL {
-        return None;
-    }
-    let owner_at = descriptor_offset(header, 4)?;
-    let acl_at = descriptor_offset(header, 16)?;
-    let owner = sid_record(descriptor.get(owner_at..)?)?;
-    let acl_tail = descriptor.get(acl_at..)?;
-    let acl = acl_tail.get(..usize::from(word(acl_tail, 2)?))?;
-    // ACL_REVISION and ACL_REVISION_DS both permit an ACCESS_ALLOWED_ACE.
-    // Space allocated to the ACL after the counted ACE is not an entry.
-    if owner != expected_sid
-        || !(matches!(acl.first()?, 2 | 4) && word(acl, 4)? == 1)
-        || (owner_at < acl_at + acl.len() && acl_at < owner_at + owner.len())
-    {
-        return None;
-    }
-    let ace_tail = acl.get(ACL_BYTES..)?;
-    let ace = ace_tail.get(..usize::from(word(ace_tail, 2)?))?;
-    if *ace.first()? != ACCESS_ALLOWED_ACE_TYPE
-        || *ace.get(1)? != ace_flags
-        || dword(ace, 4)? != access_mask
-        || ace.get(ALLOW_ACE_PREFIX_BYTES..)? != expected_sid
-    {
-        return None;
-    }
-    Some(())
+    Dacl::read(descriptor).is_some_and(|dacl| {
+        dacl.owner == expected_sid
+            && dacl.protected
+            && dacl.count == 1
+            && dacl.all(|ace| {
+                ace.kind == AceKind::Allow
+                    && ace.flags == ace_flags
+                    && ace.mask == access_mask
+                    && ace.trustee == expected_sid
+            })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const DESCRIPTOR_REVISION: u8 = 1;
+    const REQUIRED_CONTROL: u16 = 0x9004;
     const OWNER: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
     const FLAGS: u8 = 0x03;
     const MASK: u32 = 0x001f01ff;
