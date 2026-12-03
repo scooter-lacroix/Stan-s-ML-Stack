@@ -2,6 +2,8 @@
 
 An artifact is not a release. The job that creates each package installs or expands it on its target OS, opens the installed WebView, and waits for the renderer to round-trip the manifest count through native IPC. A missing CLI does not prevent browsing. Linux AppImage UI QA is an additional job, not a substitute for an actual installed launch on Windows and Flatpak.
 
+See [the 0cf8efaf installed qualification](installed-0cf8-evidence.md) for the later inference workbench, platform boundaries and open gates.
+
 ## Findings that changed the implementation
 
 | Failure or risk | Correction and regression |
