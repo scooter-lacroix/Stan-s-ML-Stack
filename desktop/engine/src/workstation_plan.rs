@@ -139,7 +139,7 @@ pub enum Disposition {
 }
 
 /// Host identity observed by the native bridge for a runnable plan.
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum HostActionTarget {
     Linux {},

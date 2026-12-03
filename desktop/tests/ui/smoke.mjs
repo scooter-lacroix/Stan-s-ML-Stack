@@ -97,7 +97,7 @@ const runAll = async () => {
         let verifyRuns = 0;
         let largeRuns = 0;
         let probeRuns = 0;
-        let nativeScans=0, nativeOperation=null, nativeImageRuns=0;
+        let nativeScans=0, nativeOperation=null, nativeImageRuns=0, wslApproved=false, wslView=23;
         const nativeFindings=new Map((config.native?.components ?? []).map(({id})=>[id,
           {id,status:"notInstalled",detail:"Fixture: no local generation was detected."}]));
         for (const finding of config.nativeFindings ?? []) nativeFindings.set(finding.id,finding);
@@ -118,7 +118,7 @@ const runAll = async () => {
           switch (command) {
             case "startup": {
               if (startFails-- > 0) throw "Fixture startup was unavailable.";
-              return {platform:config.platform ?? "linux",sandbox:config.sandbox ?? "native",version:"0.1.0",smokeRequired:config.smoke !== false,
+              return {platform:config.platform ?? "linux",wslView:config.platform==="windows"?wslView:undefined,sandbox:config.sandbox ?? "native",version:"0.1.0",smokeRequired:config.smoke !== false,
                 catalog:config.emptyCatalog?[]:catalog,windowsNative:config.native, runtime:{available:null,detail:"Not checked yet"},capabilities:{terminal:false,cargo:false}};
             }
             case "ui_ready": return null;
@@ -174,7 +174,14 @@ const runAll = async () => {
               nativeOperation=null;
               return true;
             }
+            case "wsl_request_connection": {
+              if (config.platform!=="windows") throw Error("A Linux view cannot review WSL.");
+              wslApproved=true;
+              return {view:++wslView,approved:true};
+            }
+            case "wsl_disconnect": wslApproved=false; return ++wslView;
             case "probe_runtime": {
+              if (config.platform==="windows"&&!wslApproved) throw Error("Unreviewed guest dispatch.");
               if (config.missing) return {runtime:{available:false,detail:"CLI was not found in the target environment."},capabilities:{terminal:true,cargo:config.cargo ?? true}};
               const detected = {runtime:{available:true,detail:"Rusty Stack is available in the target environment."},capabilities:{terminal:!config.terminalMissing,cargo:true}};
               if (config.deferProbe && ++probeRuns > 1) {
@@ -740,6 +747,8 @@ const runAll = async () => {
     await windows.getByText("PowerShell",{exact:true}).waitFor();
     await windows.getByRole("button",{name:"Continue"}).click();
     await windows.getByRole("heading",{name:"Connect the Rusty Stack CLI"}).waitFor();
+    assert.equal(await windows.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="probe_runtime"||name==="wsl_request_connection").length),0);
+    await windows.getByRole("button",{name:"Review WSL connection",exact:true}).click();
     await windows.getByText("rust-lang.org/tools/install/",{exact:true}).waitFor();
     await windows.getByRole("button",{name:"Set up the CLI"}).click();
     await windows.getByText("cargo install rusty-stack --locked",{exact:true}).last().waitFor();
@@ -764,6 +773,9 @@ const runAll = async () => {
     await windows.reload();
     await windows.getByRole("link",{name:"Resume guided setup"}).click();
     await windows.getByRole("heading",{name:"Connect the Rusty Stack CLI"}).waitFor();
+    assert.equal(await windows.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="probe_runtime"||name==="wsl_request_connection").length),0);
+    await windows.getByRole("button",{name:"Review WSL connection",exact:true}).click();
+    await windows.getByRole("button",{name:"Refresh connection",exact:true}).waitFor();
     await windows.getByRole("button",{name:"Install the stack",exact:false}).click();
     await inspectManualGuide(windows,"rusty-stack install --global","default");
     await windows.getByRole("button",{name:"Finish guide"}).click();

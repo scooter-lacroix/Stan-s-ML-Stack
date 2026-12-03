@@ -54,9 +54,13 @@ export function scopeName(state) {
   return state.platform === "linux" ? "This Linux machine" : "Workstation";
 }
 
+export const needsWslReview = state => state.platform==="windows" && state.windowsTarget==="wsl2"
+  && state.observedTarget?.kind!=="wsl2";
+
 export function runtimeTitle(state) {
   if (state.startup === "error") return "Desktop connection unavailable";
-  if (state.probing) return "Detecting CLI…";
+  if (state.probing) return needsWslReview(state) ? "Reviewing WSL connection…" : "Detecting CLI…";
+  if (needsWslReview(state)) return "WSL connection not reviewed";
   if (state.runtime.available) return "CLI detected";
   if (state.runtime.available === false) return "CLI not detected";
   return "Runtime not checked";
@@ -68,6 +72,7 @@ function terminalAvailable(state, action) {
 }
 
 export function canLaunch(state, action, {review=action==="install"}={}) {
+  if (state.wslSwitching||needsWslReview(state)) return false;
   // Install review may return manual instructions even when the CLI or a
   // terminal is unavailable. Actual launch still requires both.
   const available=action==="install" && review
@@ -83,8 +88,8 @@ function terminalWait(state) {
   return "";
 }
 
-export const refreshLabel = state => state.probing ? "Detecting…" : "Refresh connection";
-export const refreshDisabled = state => state.probing || state.startup === "loading";
+export const refreshLabel = state => state.probing ? (needsWslReview(state) ? "Reviewing…" : "Detecting…") : needsWslReview(state) ? "Review WSL connection" : "Refresh connection";
+export const refreshDisabled = state => state.probing || state.wslSwitching || state.startup === "loading";
 const refresh = state => button(refreshLabel(state),"action","refresh","ghost","refresh",refreshDisabled(state));
 const launch = (state, action, label, kind = "primary", blocked = false) => button(label, "terminal", action, kind, "terminal", blocked || !canLaunch(state, action));
 
@@ -207,7 +212,7 @@ export function operation(state) {
     + '</section>';
 }
 export function canRunChecks(state) {
-  return !state.inferenceBusy && !state.hostBusy && !state.job && !state.checkCancellationPending && !state.handoff && !state.launching && !state.terminalReceipt && !state.probing && state.runtime.available === true;
+  return !state.wslSwitching && !needsWslReview(state) && !state.inferenceBusy && !state.hostBusy && !state.job && !state.checkCancellationPending && !state.handoff && !state.launching && !state.terminalReceipt && !state.probing && state.runtime.available === true;
 }
 
 export function checkStatus(state) {
@@ -240,6 +245,7 @@ function platformInstructions(state) {
   if (state.platform === "windows") return '<li>Existing WSL 2 uses the default Linux distribution in <strong>Windows Subsystem for Linux</strong>. It does not see native Windows installs, and the app does not enable WSL or install a distribution.</li>'
     + '<li>Open <strong>Start</strong>, search for <strong>PowerShell</strong>, and open it normally. Type <code>wsl --list --verbose</code> and press Enter. Confirm the default distribution is marked with <code>*</code> and its version is <code>2</code>.</li>'
     + '<li>If no WSL 2 distribution is ready, switch the execution target to Windows (this PC) instead.</li>'
+    + '<li>On the next step, choose <strong>Review WSL connection</strong> before this app starts a check. Switching the view is not permission to start a Linux distribution.</li>'
     + '<li>For the rest of the WSL steps use the existing Linux distribution’s terminal, not PowerShell. Retest here after changing distributions.</li>';
   if (state.sandbox === "flatpak") return '<li>The Flatpak is the desktop interface. Cargo, the Rusty Stack CLI and your ML tools belong on the <strong>Linux host</strong>, outside the app sandbox.</li>'
     + '<li>From your desktop’s applications menu, search for <strong>Terminal</strong> and open it normally. If Flatpak policy blocks handoff, you can still type the commands shown here into that terminal. Do not loosen the sandbox just to make the app connect.</li>';
@@ -250,6 +256,7 @@ export function guidePlatformList(state) {
 }
 
 export function guideTerminalNote(state,action) {
+  if (needsWslReview(state)) return "Review the WSL connection before asking Desktop to prepare a command. You can still run the printed examples in your own Linux terminal.";
   if (action === "setup" && !terminalAvailable(state,action) && !state.probing) {
     return "Automatic handoff needs both Cargo and a supported terminal. You can still run the command in your target terminal.";
   }

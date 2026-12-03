@@ -53,6 +53,7 @@ export async function verifyHostCheckEvidence({newPage,origin}) {
       };
     },target);
     await picker.selectOption("wsl2");
+    await button("Review WSL connection").click();
     await page.locator("#signal-target").getByText("WSL 2 / "+target.distribution,{exact:true}).waitFor();
     await go("Checks");
 

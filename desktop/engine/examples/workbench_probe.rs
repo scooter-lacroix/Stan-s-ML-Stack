@@ -42,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|arg| arg == "--cli") {
         let t = Instant::now();
         let host = Host::current();
-        let p = rusty_stack_desktop_engine::probe(host).await;
+        let p = rusty_stack_desktop_engine::probe(host, None).await;
         println!(
             "Host runtime probe: {:?}; {}",
             t.elapsed(),
@@ -53,7 +53,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let (_keep, cancel) = tokio::sync::watch::channel(false);
         let t = Instant::now();
-        let checked = rusty_stack_desktop_engine::check(host, Check::Benchmarks, cancel).await?;
+        let checked =
+            rusty_stack_desktop_engine::check(host, None, Check::Benchmarks, cancel).await?;
         if p.target.as_ref() != Some(&checked.target) {
             return Err(
                 "The CLI target changed between probe and check. Retry the measurement.".into(),

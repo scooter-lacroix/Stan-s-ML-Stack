@@ -13,6 +13,9 @@ const HOST: &str = include_str!("host.sh");
 const PROBE_LIMIT: Duration = Duration::from_secs(8);
 const CHECK_LIMIT: Duration = Duration::from_secs(180);
 
+pub(crate) mod wsl_approval;
+use wsl_approval::WslApproval;
+
 #[cfg(test)]
 mod tests;
 
@@ -46,17 +49,28 @@ impl Host {
             "native"
         }
     }
-    async fn action_target(self) -> Result<HostActionTarget, String> {
+    async fn action_target(
+        self,
+        reviewed_wsl: Option<&WslApproval>,
+    ) -> Result<HostActionTarget, String> {
         match self {
             Self::Linux => Ok(HostActionTarget::Linux {}),
             Self::Flatpak => Ok(HostActionTarget::FlatpakHost {}),
             Self::Windows => {
+                let approved = require_wsl_approval(reviewed_wsl)?;
                 #[cfg(windows)]
-                return Ok(HostActionTarget::Wsl2 {
-                    distribution: super::wsl::default_distribution(&wsl_executable()?).await?,
-                });
+                return match observed_wsl_target().await {
+                    Ok(current) => approved.check_target(current),
+                    Err(error) => {
+                        approved.revoke();
+                        Err(error)
+                    }
+                };
                 #[cfg(not(windows))]
-                Err("Windows host requested on a non-Windows machine.".into())
+                {
+                    let _ = approved;
+                    Err("Windows host requested on a non-Windows machine.".into())
+                }
             }
         }
     }
@@ -114,6 +128,48 @@ fn wsl_guest_arguments(distribution: &str) -> [&str; 6] {
     ]
 }
 
+const WSL_REVIEW_REQUIRED: &str =
+    "Review the connection to the default WSL 2 distribution before starting a command.";
+
+fn require_wsl_approval(approval: Option<&WslApproval>) -> Result<&WslApproval, String> {
+    let approval = approval.ok_or(WSL_REVIEW_REQUIRED)?;
+    approval.ensure_live()?;
+    Ok(approval)
+}
+
+#[cfg(windows)]
+async fn observed_wsl_target() -> Result<HostActionTarget, String> {
+    Ok(HostActionTarget::Wsl2 {
+        distribution: super::wsl::default_distribution(&wsl_executable()?).await?,
+    })
+}
+
+/// Show an owned Windows consent prompt for the one Windows-observed default.
+/// Listing does not request a guest process. Every later operation independently
+/// compares that default and dispatches only the exact matching target.
+#[cfg(windows)]
+pub async fn review_windows_wsl(
+    window_owner: usize,
+    open_view: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Option<WslApproval>, String> {
+    let target = observed_wsl_target().await?;
+    let HostActionTarget::Wsl2 { distribution } = target else {
+        return Err(WSL_REVIEW_REQUIRED.into());
+    };
+    let name = distribution.clone();
+    let accepted = tokio::task::spawn_blocking(move || {
+        if !open_view.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(
+                "The workbench changed before the WSL connection could be reviewed.".into(),
+            );
+        }
+        super::wsl::confirm_connection(window_owner, &name)
+    })
+    .await
+    .map_err(|_| "Windows could not finish the WSL connection review.")??;
+    Ok(accepted.then(|| WslApproval::new(distribution)))
+}
+
 #[cfg(windows)]
 fn wsl_executable() -> Result<std::path::PathBuf, String> {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
@@ -161,12 +217,13 @@ impl Probe {
         }
     }
 }
-pub async fn probe(host: Host) -> Probe {
+pub async fn probe(host: Host, reviewed_wsl: Option<&WslApproval>) -> Probe {
     probe_using(
         host,
-        host.action_target(),
+        host.action_target(reviewed_wsl),
         |target| Host::bound_command(target, false),
         PROBE_LIMIT,
+        reviewed_wsl,
     )
     .await
 }
@@ -176,6 +233,7 @@ async fn probe_using(
     resolve: impl Future<Output = Result<HostActionTarget, String>>,
     bind: impl FnOnce(&HostActionTarget) -> Result<Command, String>,
     deadline: Duration,
+    reviewed_wsl: Option<&WslApproval>,
 ) -> Probe {
     let target = match resolve.await {
         Ok(target) => target,
@@ -189,7 +247,7 @@ async fn probe_using(
     };
     cmd.args(["probe", host.platform()]);
     let (_tx, rx) = watch::channel(false);
-    let result = match process::run(cmd, deadline, rx).await {
+    let result = match process::run(cmd, deadline, rx, reviewed_wsl).await {
         Ok(r) if r.ok && !r.output_truncated => r.output,
         Ok(r) if !r.ok => {
             return Probe::missing(
@@ -311,6 +369,7 @@ impl From<process::RunError> for HostCheckError {
 
 pub async fn check(
     host: Host,
+    reviewed_wsl: Option<&WslApproval>,
     kind: Check,
     cancel: watch::Receiver<bool>,
 ) -> Result<HostCheckReport, HostCheckError> {
@@ -319,16 +378,18 @@ pub async fn check(
         Check::Verify => "verify",
         Check::Benchmarks => "benchmarks",
     };
-    run_host_check(host, &[verb], cancel).await
+    run_host_check(host, reviewed_wsl, &[verb], cancel).await
 }
 
 pub async fn check_host(
     host: Host,
+    reviewed_wsl: Option<&WslApproval>,
     request: HostCheckRequest,
     cancel: watch::Receiver<bool>,
 ) -> Result<HostCheckReport, HostCheckError> {
     run_host_check(
         host,
+        reviewed_wsl,
         &request.arguments().map_err(process::RunError::from)?,
         cancel,
     )
@@ -337,15 +398,17 @@ pub async fn check_host(
 
 async fn run_host_check(
     host: Host,
+    reviewed_wsl: Option<&WslApproval>,
     arguments: &[&str],
     cancel: watch::Receiver<bool>,
 ) -> Result<HostCheckReport, HostCheckError> {
     check_using(
-        host.action_target(),
+        host.action_target(reviewed_wsl),
         |target| Host::bound_command(target, false),
         arguments,
         cancel,
         CHECK_LIMIT,
+        reviewed_wsl,
     )
     .await
 }
@@ -356,6 +419,7 @@ async fn check_using(
     arguments: &[&str],
     mut cancel: watch::Receiver<bool>,
     deadline: Duration,
+    reviewed_wsl: Option<&WslApproval>,
 ) -> Result<HostCheckReport, HostCheckError> {
     let target = tokio::select! {
         biased;
@@ -367,7 +431,7 @@ async fn check_using(
     let result = match bind(&target) {
         Ok(mut command) => {
             command.args(arguments);
-            process::run(command, deadline, cancel).await
+            process::run(command, deadline, cancel, reviewed_wsl).await
         }
         Err(error) => Err(error.into()),
     };
@@ -380,21 +444,36 @@ async fn check_using(
     }
 }
 
+enum ContractFailure {
+    Missing(InstallSchema),
+    Target(String),
+}
 async fn verify_install_contracts(
+    host: Host,
     target: &HostActionTarget,
     request: &HostActionRequest,
-) -> Result<(), InstallSchema> {
+    reviewed_wsl: Option<&WslApproval>,
+) -> Result<(), ContractFailure> {
     for schema in request.install_contracts() {
-        let mut command = Host::bound_command(target, false).map_err(|_| schema)?;
+        let mut command =
+            Host::bound_command(target, false).map_err(|_| ContractFailure::Missing(schema))?;
         command.arg(schema.verb());
         let (_lease, cancel) = watch::channel(false);
-        let supported = process::run(command, Duration::from_secs(8), cancel)
+        let supported = process::run(command, Duration::from_secs(8), cancel, reviewed_wsl)
             .await
             .is_ok_and(|report| {
                 report.ok && !report.output_truncated && report.output == schema.marker()
             });
+        // The first read of the default was before this await. Check again
+        // before a second schema process or the interactive terminal. Always
+        // use the exact approved name in argv; there is no OS atomic list+exec.
+        if reviewed_wsl.is_some() {
+            host.action_target(reviewed_wsl)
+                .await
+                .map_err(ContractFailure::Target)?;
+        }
         if !supported {
-            return Err(schema);
+            return Err(ContractFailure::Missing(schema));
         }
     }
     Ok(())
@@ -402,15 +481,20 @@ async fn verify_install_contracts(
 
 pub async fn preview_host_action(
     host: Host,
+    reviewed_wsl: Option<&WslApproval>,
     request: &HostActionRequest,
 ) -> Result<HostActionPlan, String> {
     let mut plan = describe_host_action(request)?;
     if matches!(plan.disposition, Disposition::Terminal) {
-        let target = host.action_target().await?;
-        if let Err(missing) = verify_install_contracts(&target, request).await {
-            return request
-                .manual_install(missing, &target)
-                .ok_or_else(|| missing.explanation().into());
+        let target = host.action_target(reviewed_wsl).await?;
+        match verify_install_contracts(host, &target, request, reviewed_wsl).await {
+            Ok(()) => {}
+            Err(ContractFailure::Missing(missing)) => {
+                return request
+                    .manual_install(missing, &target)
+                    .ok_or_else(|| missing.explanation().into());
+            }
+            Err(ContractFailure::Target(error)) => return Err(error),
         }
         plan.target = Some(target);
     }
@@ -419,18 +503,22 @@ pub async fn preview_host_action(
 
 pub async fn open_host_terminal(
     host: Host,
+    reviewed_wsl: Option<&WslApproval>,
     request: HostActionRequest,
     confirmed: bool,
     reviewed: HostActionTarget,
 ) -> Result<crate::terminal::Terminal, String> {
     let arguments = request.terminal_arguments(confirmed)?;
-    let current = host.action_target().await?;
+    let current = host.action_target(reviewed_wsl).await?;
     current.confirm(Some(&reviewed))?;
     // The original preview is not authority after a CLI upgrade or target
     // change. Check the same concrete host without opening a terminal.
-    verify_install_contracts(&current, &request)
+    verify_install_contracts(host, &current, &request, reviewed_wsl)
         .await
-        .map_err(|schema| schema.explanation())?;
+        .map_err(|error| match error {
+            ContractFailure::Missing(schema) => schema.explanation().into(),
+            ContractFailure::Target(error) => error,
+        })?;
     let mut command = Host::bound_command(&current, true)?;
     command.args(["launch", host.platform()]).args(arguments);
     // Leave the new Windows console and all of its interactive streams intact.
@@ -438,5 +526,8 @@ pub async fn open_host_terminal(
     if capture_diagnostics {
         command.stdin(Stdio::null()).stdout(Stdio::null());
     }
-    crate::terminal::Terminal::start(command, capture_diagnostics)
+    wsl_approval::with_launch(reviewed_wsl, || {
+        crate::terminal::Terminal::start(command, capture_diagnostics)
+    })
+    .map(|(terminal, _)| terminal)
 }

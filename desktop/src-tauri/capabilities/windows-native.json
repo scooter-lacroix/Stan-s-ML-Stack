@@ -4,5 +4,5 @@
   "local": true,
   "windows": ["main"],
   "platforms": ["windows"],
-  "permissions": ["allow-windows-native-discover", "allow-windows-native-apply", "allow-windows-native-cancel", "allow-windows-native-image"]
+  "permissions": ["allow-wsl-request-connection", "allow-wsl-disconnect", "allow-windows-native-discover", "allow-windows-native-apply", "allow-windows-native-cancel", "allow-windows-native-image"]
 }

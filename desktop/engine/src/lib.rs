@@ -16,6 +16,9 @@ mod workstation_plan;
 #[cfg(any(windows, test))]
 mod wsl;
 pub use catalog::{catalog, checked_selection, Component};
+#[cfg(windows)]
+pub use host::review_windows_wsl;
+pub use host::wsl_approval::WslApproval;
 pub use host::{
     check, check_host, open_host_terminal, preview_host_action, probe, Capabilities, Check, Host,
     HostCheckError, HostCheckReport, Probe, Runtime,

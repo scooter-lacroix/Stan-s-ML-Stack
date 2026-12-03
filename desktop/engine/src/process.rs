@@ -1,3 +1,4 @@
+use crate::host::wsl_approval::{self, WslApproval};
 use serde::Serialize;
 use std::{io, process::Stdio, time::Duration};
 use tokio::{
@@ -70,6 +71,7 @@ pub(crate) async fn run(
     mut command: Command,
     deadline: Duration,
     mut cancel: watch::Receiver<bool>,
+    reviewed_wsl: Option<&WslApproval>,
 ) -> Result<Report, RunError> {
     if *cancel.borrow() {
         return Err(RunError::Canceled("Check canceled before launch.".into()));
@@ -84,9 +86,11 @@ pub(crate) async fn run(
         use std::os::unix::process::CommandExt;
         command.as_std_mut().process_group(0);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("Could not start the host command: {e}"))?;
+    let (mut child, mut wsl_revoked) = wsl_approval::with_launch(reviewed_wsl, || {
+        command
+            .spawn()
+            .map_err(|e| format!("Could not start the host command: {e}"))
+    })?;
     let pipe = child
         .stdin
         .take()
@@ -110,6 +114,13 @@ pub(crate) async fn run(
             biased;
             // A definitive process result wins if it was ready with the cancel request.
             result = collect => result.map_err(|e| RunError::Host(format!("Could not read the host result: {e}"))),
+            _ = async {
+                if let Some(revoked) = &mut wsl_revoked {
+                    let _ = revoked.changed().await;
+                } else {
+                    std::future::pending().await
+                }
+            } => Err(RunError::Canceled("The WSL connection was closed. The check was canceled.".into())),
             _ = cancel.wait_for(|flag| *flag) => Err(RunError::Canceled("Check canceled. No installation was requested.".into())),
             _ = tokio::time::sleep(deadline) => Err(RunError::Timeout(format!("The host did not finish within {} seconds. Refresh runtime status, then retry the check.", deadline.as_secs()))),
         }
@@ -149,6 +160,7 @@ mod tests {
             Command::new("unavailable-on-purpose"),
             Duration::from_secs(5),
             rx,
+            None,
         )
         .await
         .unwrap_err();
@@ -162,13 +174,14 @@ mod tests {
             Command::new("/bin/cat"),
             Duration::from_millis(20),
             rx.clone(),
+            None,
         )
         .await
         .unwrap_err();
         assert!(matches!(err, RunError::Timeout(_)));
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "printf report; printf diagnostic >&2; exit 9"]);
-        let report = run(cmd, Duration::from_secs(3), rx).await.unwrap();
+        let report = run(cmd, Duration::from_secs(3), rx, None).await.unwrap();
         assert_eq!(report.exit_code, Some(9));
         assert!(!report.ok && !report.output_truncated && !report.diagnostics_truncated);
         assert_eq!(

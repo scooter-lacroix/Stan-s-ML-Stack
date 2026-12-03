@@ -3,6 +3,8 @@
 mod first_window;
 mod inference_commands;
 mod models;
+#[cfg(any(windows, test))]
+mod wsl_scope;
 use rusty_stack_desktop_engine as engine;
 use serde::Serialize;
 use std::sync::{
@@ -11,18 +13,48 @@ use std::sync::{
 };
 use tauri::{Manager, State};
 use tokio::sync::{watch, Semaphore};
+#[cfg(windows)]
+use wsl_scope::WslReview;
 
 struct Workbench {
     // The app stays in the same host/Flatpak context for this process lifetime.
     host: engine::Host,
     check: Mutex<Option<watch::Sender<bool>>>,
     native: Mutex<Option<watch::Sender<bool>>>,
+    #[cfg(windows)]
+    wsl: Mutex<WslReview>,
     probe: Semaphore,
     operation: Arc<Semaphore>,
     smoke: bool,
     initialized: AtomicBool,
 }
 impl Workbench {
+    #[cfg(windows)]
+    fn wsl_slot(&self) -> MutexGuard<'_, WslReview> {
+        self.wsl
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn wsl_view(&self) -> Option<u64> {
+        #[cfg(windows)]
+        return self.wsl_slot().view();
+        #[cfg(not(windows))]
+        None
+    }
+
+    fn reviewed_wsl(&self, view: Option<u64>) -> Result<Option<Arc<engine::WslApproval>>, String> {
+        #[cfg(windows)]
+        {
+            self.wsl_slot().approval(view)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = view;
+            Ok(None)
+        }
+    }
+
     fn check_slot(&self) -> MutexGuard<'_, Option<watch::Sender<bool>>> {
         self.check
             .lock()
@@ -72,6 +104,8 @@ struct Startup {
     platform: &'static str,
     #[serde(rename = "windowsNative", skip_serializing_if = "Option::is_none")]
     windows_native: Option<engine::windows_native::Descriptor>,
+    #[serde(rename = "wslView", skip_serializing_if = "Option::is_none")]
+    wsl_view: Option<u64>,
     sandbox: &'static str,
     version: &'static str,
     catalog: &'static [engine::Component],
@@ -92,6 +126,7 @@ fn startup(state: State<'_, Workbench>) -> Result<Startup, String> {
     Ok(Startup {
         platform: host.platform(),
         windows_native: engine::windows_native::descriptor(),
+        wsl_view: state.wsl_view(),
         sandbox: host.sandbox(),
         version: env!("CARGO_PKG_VERSION"),
         catalog,
@@ -107,47 +142,94 @@ fn startup(state: State<'_, Workbench>) -> Result<Startup, String> {
 
 #[tauri::command]
 async fn probe_runtime(
+    wsl_view: Option<u64>,
     state: State<'_, Workbench>,
 ) -> Result<engine::Probe, engine::HostCheckError> {
     let _job = state
         .probe
         .try_acquire()
         .map_err(|_| engine::RunError::from("A runtime check is already in progress."))?;
-    Ok(engine::probe(state.host).await)
+    let reviewed = state
+        .reviewed_wsl(wsl_view)
+        .map_err(engine::RunError::from)?;
+    Ok(engine::probe(state.host, reviewed.as_deref()).await)
 }
 
 #[tauri::command]
 async fn run_check(
     kind: engine::Check,
+    wsl_view: Option<u64>,
     state: State<'_, Workbench>,
 ) -> Result<engine::HostCheckReport, engine::HostCheckError> {
     let (rx, _running) = state.begin_check()?;
-    engine::check(state.host, kind, rx).await
+    let reviewed = state
+        .reviewed_wsl(wsl_view)
+        .map_err(engine::RunError::from)?;
+    engine::check(state.host, reviewed.as_deref(), kind, rx).await
 }
 
 #[tauri::command]
 async fn run_host_check(
     request: engine::HostCheckRequest,
+    wsl_view: Option<u64>,
     state: State<'_, Workbench>,
 ) -> Result<engine::HostCheckReport, engine::HostCheckError> {
     let (rx, _running) = state.begin_check()?;
-    engine::check_host(state.host, request, rx).await
+    let reviewed = state
+        .reviewed_wsl(wsl_view)
+        .map_err(engine::RunError::from)?;
+    engine::check_host(state.host, reviewed.as_deref(), request, rx).await
 }
 
 #[tauri::command]
-fn cancel_check(state: State<'_, Workbench>) -> bool {
+fn cancel_check(wsl_view: Option<u64>, state: State<'_, Workbench>) -> bool {
+    if state.host == engine::Host::Windows && state.reviewed_wsl(wsl_view).is_err() {
+        return false;
+    }
     state
         .check_slot()
         .as_ref()
         .is_some_and(|sender| sender.send(true).is_ok())
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum HostActionFailure {
+    WslReview { kind: &'static str, message: String },
+    Regular(String),
+}
+impl From<String> for HostActionFailure {
+    fn from(message: String) -> Self {
+        Self::Regular(message)
+    }
+}
+fn scope_failure(
+    host: engine::Host,
+    approval: Option<&engine::WslApproval>,
+    message: String,
+) -> HostActionFailure {
+    if host == engine::Host::Windows && approval.is_none_or(|lease| !lease.is_active()) {
+        HostActionFailure::WslReview {
+            kind: "wslReview",
+            message,
+        }
+    } else {
+        HostActionFailure::Regular(message)
+    }
+}
+
 #[tauri::command]
 async fn preview_host_action(
     request: engine::HostActionRequest,
+    wsl_view: Option<u64>,
     state: State<'_, Workbench>,
-) -> Result<engine::HostActionPlan, String> {
-    engine::preview_host_action(state.host, &request).await
+) -> Result<engine::HostActionPlan, HostActionFailure> {
+    let reviewed = state
+        .reviewed_wsl(wsl_view)
+        .map_err(|message| scope_failure(state.host, None, message))?;
+    engine::preview_host_action(state.host, reviewed.as_deref(), &request)
+        .await
+        .map_err(|message| scope_failure(state.host, reviewed.as_deref(), message))
 }
 
 #[tauri::command]
@@ -155,11 +237,18 @@ async fn open_host_terminal(
     request: engine::HostActionRequest,
     confirmed: bool,
     target: engine::HostActionTarget,
+    wsl_view: Option<u64>,
     receipt: tauri::ipc::Channel<engine::TerminalReceipt>,
     state: State<'_, Workbench>,
-) -> Result<(), String> {
+) -> Result<(), HostActionFailure> {
     let operation = state.begin_terminal()?;
-    let launcher = engine::open_host_terminal(state.host, request, confirmed, target).await?;
+    let reviewed = state
+        .reviewed_wsl(wsl_view)
+        .map_err(|message| scope_failure(state.host, None, message))?;
+    let launcher =
+        engine::open_host_terminal(state.host, reviewed.as_deref(), request, confirmed, target)
+            .await
+            .map_err(|message| scope_failure(state.host, reviewed.as_deref(), message))?;
     tauri::async_runtime::spawn(async move {
         let report = launcher.receipt().await;
         drop(operation);
@@ -185,6 +274,79 @@ fn ui_ready(
         app.exit(42); // deliberately distinct from closing the window or a launcher exiting 0
     }
     Ok(())
+}
+
+#[derive(Serialize)]
+struct WslReviewOutcome {
+    view: u64,
+    approved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+#[tauri::command]
+async fn wsl_request_connection(
+    wsl_view: Option<u64>,
+    window: tauri::WebviewWindow,
+    state: State<'_, Workbench>,
+) -> Result<WslReviewOutcome, String> {
+    #[cfg(windows)]
+    {
+        if window.label() != "main" || state.host != engine::Host::Windows {
+            return Err("The native Windows workbench is required to review WSL.".into());
+        }
+        let _operation = state.begin_terminal()?;
+        let _probe = state
+            .probe
+            .try_acquire()
+            .map_err(|_| "Wait for the current runtime check to finish.")?;
+        let owner = window
+            .hwnd()
+            .map_err(|_| "The Windows workbench is no longer available.")?
+            .0 as usize;
+        let epoch = {
+            let mut slot = state.wsl_slot();
+            slot.check_view(wsl_view)?;
+            slot.reset()
+        };
+        let (reviewed, reason) = match engine::review_windows_wsl(owner, Arc::clone(&epoch)).await {
+            Ok(reviewed) => (reviewed, None),
+            Err(error) => (None, Some(error)),
+        };
+        let mut slot = state.wsl_slot();
+        let view = slot
+            .view()
+            .ok_or("Reopen Rusty Stack to renew the WSL workbench.")?;
+        let approved = slot.record(&epoch, reviewed)?;
+        Ok(WslReviewOutcome {
+            view,
+            approved,
+            reason,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, state, wsl_view);
+        Err("WSL is a separate Windows target.".into())
+    }
+}
+
+#[tauri::command]
+fn wsl_disconnect(wsl_view: Option<u64>, state: State<'_, Workbench>) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let mut slot = state.wsl_slot();
+        if slot.check_view(wsl_view).is_err() {
+            return None;
+        }
+        slot.reset();
+        slot.view()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (state, wsl_view);
+        None
+    }
 }
 
 #[tauri::command]
@@ -326,6 +488,8 @@ fn main() {
             if webview.label() == "main"
                 && payload.event() == tauri::webview::PageLoadEvent::Started
             {
+                #[cfg(windows)]
+                webview.state::<Workbench>().wsl_slot().reset();
                 webview
                     .state::<inference_commands::InferenceCommands>()
                     .replace_renderer(true);
@@ -333,6 +497,8 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                #[cfg(windows)]
+                window.state::<Workbench>().wsl_slot().reset();
                 window
                     .state::<inference_commands::InferenceCommands>()
                     .replace_renderer(false);
@@ -343,6 +509,8 @@ fn main() {
             check: Mutex::new(None),
             probe: Semaphore::new(1),
             native: Mutex::new(None),
+            #[cfg(windows)]
+            wsl: Mutex::new(WslReview::default()),
             operation: Arc::new(Semaphore::new(1)),
             smoke,
             initialized: AtomicBool::new(false),
@@ -355,6 +523,8 @@ fn main() {
             cancel_check,
             preview_host_action,
             open_host_terminal,
+            wsl_request_connection,
+            wsl_disconnect,
             windows_native_discover,
             windows_native_apply,
             windows_native_cancel,
@@ -420,6 +590,8 @@ mod lease_tests {
             host: engine::Host::Linux,
             check: Mutex::new(None),
             native: Mutex::new(None),
+            #[cfg(windows)]
+            wsl: Mutex::new(WslReview::default()),
             probe: Semaphore::new(1),
             operation: Arc::new(Semaphore::new(1)),
             smoke: false,

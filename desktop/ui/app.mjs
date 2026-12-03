@@ -7,7 +7,7 @@ import {createTerminalReview} from "./terminal-review.mjs";
 import {createLibrary,libraryFacts,libraryMarkup} from "./library-view.mjs";
 import {createChecksView} from "./checks-view.mjs";
 import {parseCheckResult} from "./reports.mjs";
-import {banner, canLaunch, canRunChecks, catalogBar, catalogNotice, checkList, esc, finalStep, guide, guideSteps, guidePlatformList, guideTerminalNote, icon, indexCatalog, overview, overviewActivity, overviewInventory, overviewCatalogLabel, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, windowsTargetPicker} from "./presentation.mjs";
+import {banner, canLaunch, canRunChecks, catalogBar, catalogNotice, checkList, esc, finalStep, guide, guideSteps, guidePlatformList, guideTerminalNote, icon, indexCatalog, needsWslReview, overview, overviewActivity, overviewInventory, overviewCatalogLabel, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, windowsTargetPicker} from "./presentation.mjs";
 
 const view = document.getElementById("view");
 const workbenchScroll = document.querySelector(".workbench-scroll");
@@ -21,7 +21,8 @@ const routeTitles = Object.freeze({
 const oldGuideKey = "rusty-stack.guide.v1";
 const sessionGuides = new Map();
 const windowsTargetKey = "rusty-stack.windows-target.v1";
-let windowsView=null, legacyProbeRevision=0;
+let windowsView=null, legacyProbeRevision=0, pendingWslDisconnect=null;
+const wslReviewDetail = "Choose Review WSL connection to approve the default distribution before Rusty Stack starts a check.";
 function readWindowsTarget() {
   try { return localStorage.getItem(windowsTargetKey)==="wsl2" ? "wsl2" : "native"; }
   catch { return "native"; }
@@ -31,10 +32,27 @@ function targetPicker() {
   return windowsTargetPicker(state.windowsTarget,!canSwitchTarget());
 }
 
+const wslViewCommands=new Set(["wsl_request_connection","wsl_disconnect","probe_runtime","run_check","run_host_check",
+  "cancel_check","preview_host_action","open_host_terminal"]);
 const invoke = (command, args) => {
   const core = window.__TAURI__?.core;
   if (typeof core?.invoke !== "function") return Promise.reject("This page is not connected to the Rusty Stack Desktop runtime.");
-  return core.invoke(command, args);
+  if (state.platform==="windows"&&wslViewCommands.has(command)) {
+    if (!Number.isSafeInteger(state.wslView) || state.wslView<1)
+      return Promise.reject("The Windows workbench could not identify this view. Reopen Rusty Stack.");
+    args={...args,wslView:state.wslView};
+  }
+  const request=core.invoke(command,args);
+  if ((command!=="preview_host_action"&&command!=="open_host_terminal") || activeScope()!=="wsl2") return request;
+  const revision=state.evidenceRevision,wslView=state.wslView;
+  return request.catch(error=>{
+    if (error?.kind==="wslReview" && activeScope()==="wsl2" && revision===state.evidenceRevision && wslView===state.wslView) {
+      adoptHost(null);++state.evidenceRevision;
+      unknownConnection(displayError(error,wslReviewDetail));
+      render();
+    }
+    throw error;
+  });
 };
 
 const listInferenceModels=cursor=>invoke("model_list_owned",{request:{cursor}});
@@ -117,6 +135,8 @@ const state = {
   startup: "loading",
   platform: null,
   windowsTarget:"native",
+  wslSwitching:false,
+  wslView:null,
   sandbox: null,
   version: "",
   runtime: {available:null, detail:"Waiting for the desktop runtime."},
@@ -172,7 +192,7 @@ function disposeCatalog() {
   catalogMount=null;
 }
 function canSwitchTarget() {
-  return !(modelRoutes.busy() || state.hostBusy || state.job || state.checkCancellationPending || state.handoff || state.launching || state.terminalReceipt || modal.open || windowsView?.blocksSwitch());
+  return !(state.wslSwitching || state.platform==="windows"&&state.probing || modelRoutes.busy() || state.hostBusy || state.job || state.checkCancellationPending || state.handoff || state.launching || state.terminalReceipt || modal.open || windowsView?.blocksSwitch());
 }
 function setGuideCheckpoint(scope,next) {
   if (!scope || scope!==activeScope() || !validGuide(next)) return false;
@@ -423,7 +443,10 @@ function render() {
       const scope=activeScope();
       if (slot && scope) {
         operations.update({scope,targetLabel:scopeName(state),ready:!state.probing&&state.runtime.available===true,
-          terminal:state.capabilities.terminal===true,blocked:Boolean(state.inferenceBusy||state.job||state.checkCancellationPending||state.handoff||state.launching||state.terminalReceipt),catalog:state.catalog});
+          terminal:state.capabilities.terminal===true,
+          blocked:Boolean(state.wslSwitching || (scope==="wsl2"&&(state.probing||needsWslReview(state))) ||
+            state.inferenceBusy||state.job||state.checkCancellationPending||state.handoff||state.launching||state.terminalReceipt),
+          catalog:state.catalog});
         operations.mount(slot);
       }
     }
@@ -471,8 +494,21 @@ function displayError(err, fallback) {
   return text.trim() || fallback;
 }
 
+function acceptWslView(view) {
+  if (!Number.isSafeInteger(view) || view<=state.wslView) return false;
+  state.wslView=view;
+  return true;
+}
+function disconnectWsl() {
+  if (pendingWslDisconnect) return pendingWslDisconnect;
+  const pending = invoke("wsl_disconnect").then(acceptWslView,()=>false);
+  pendingWslDisconnect=pending;
+  void pending.then(()=>{ if (pendingWslDisconnect===pending) pendingWslDisconnect=null; });
+  return pending;
+}
 function adoptHost(raw) {
   const target=scopeTarget(raw,activeScope()),changed=!sameHost(state.observedTarget,target);
+  if (!target && activeScope()==="wsl2") void disconnectWsl();
   if (changed||!target) {
     state.workspaceInventory=null;state.workspaceActivity=null;state.result=null;state.notice=null;
     operations.clearHostEvidence();
@@ -518,11 +554,15 @@ async function connect() {
     state.platform = context.platform;
     state.sandbox = context.sandbox;
     state.version = context.version;
-    if (state.platform==="windows") state.windowsTarget=readWindowsTarget();
+    if (state.platform==="windows") {
+      state.windowsTarget=readWindowsTarget();
+      state.wslView=context.wslView;
+    }
     if (!nativeSelected()) state.guide=readGuide(activeScope());
     state.catalog = context.catalog;
     state.runtime = context.runtime;
     state.capabilities = {...state.capabilities, ...context.capabilities};
+    if (needsWslReview(state)) unknownConnection(wslReviewDetail);
     if (state.platform==="windows") {
       try {
         const {createWindowsNativeView}=await import("./windows-native.mjs");
@@ -534,8 +574,10 @@ async function connect() {
         console.error(displayError(error,"The native Windows workspace could not load."));
       }
     }
-    const probing = nativeSelected() ? undefined : refresh(); // Linux and explicit WSL keep their original detection.
-    if (nativeSelected()) render();
+    // A remembered Windows target is a view preference, never consent to
+    // start or reconnect to a guest. Linux and Flatpak retain automatic probe.
+    const probing = state.platform==="windows" ? undefined : refresh();
+    if (state.platform==="windows") render();
     if (context.smokeRequired === true) {
       await new Promise(resolve => requestAnimationFrame(resolve));
       const componentCount = new Set(state.catalog.map(item => item.id)).size;
@@ -551,13 +593,15 @@ async function connect() {
   }
 }
 
-async function refresh() {
+async function refresh(allowWslReview=false) {
   if (nativeSelected()) { windowsView?.handle("discover"); return; }
-  if (state.probing) return;
+  if (state.probing||state.wslSwitching) return;
   if (state.startup !== "ready") {
     if (state.startup === "error") await connect();
     return;
   }
+  const review=needsWslReview(state);
+  if (review&&!allowWslReview) return;
   const origin = {route:state.view, focus:focusIdentity()};
   const request=++legacyProbeRevision;
   if (activeScope()==="wsl2") {
@@ -565,9 +609,21 @@ async function refresh() {
     ++state.evidenceRevision;state.result=null;operations.clearHostEvidence();
   }
   state.probing = true;
-  state.runtime = {available:null,detail:"Looking for Cargo, a supported terminal and Rusty Stack in the target environment."};
+  state.runtime = {available:null,detail:review
+    ? "Use the local Windows confirmation to review which WSL 2 distribution Rusty Stack may start."
+    : "Looking for Cargo, a supported terminal and Rusty Stack in the target environment."};
   render();
   try {
+    if (review) {
+      if (pendingWslDisconnect && !await pendingWslDisconnect) throw new Error("The earlier WSL connection could not close. Reopen Rusty Stack and try again.");
+      const outcome=await invoke("wsl_request_connection");
+      if (request!==legacyProbeRevision) return;
+      if (!acceptWslView(outcome?.view)) throw new Error("The WSL review was not returned to this view. Reopen Rusty Stack.");
+      if (outcome.approved!==true) {
+        unknownConnection(displayError(outcome.reason,"The WSL connection was not approved. Nothing was started."));
+        return;
+      }
+    }
     const found=await invoke("probe_runtime");
     if (request!==legacyProbeRevision) return;
     useProbe(found);
@@ -692,8 +748,9 @@ function rememberObservation(ticket,label,outcome,mode,structured) {
   if (ticket!==state.evidenceRevision) return "stale";
   const {target,changed}=adoptHost(outcome.target);
   if (!target) {
-    unknownConnection("The check could not identify its execution target. Refresh the connection.");
-    state.workspaceActivity={label:"Execution target not identified",detail:"No installation status was recorded. Refresh the connection before trying again."};
+    const reason=needsWslReview(state) ? wslReviewDetail : "The check could not identify its execution target. Refresh the connection.";
+    unknownConnection(reason);
+    state.workspaceActivity={label:"Execution target not identified",detail:"No installation status was recorded. "+reason};
     return "unknown";
   }
   if (changed) {
@@ -771,6 +828,29 @@ function selectWindowsTarget(next,control) {
     announce("Finish or cancel the active operation before changing the target.");
     return false;
   }
+  if (next==="native") {
+    // A completed receipt is not the permission. Even a failed first probe
+    // could have followed an accepted native dialog. Acknowledge revocation
+    // before presenting Windows as the active destination.
+    if (control) control.value=state.windowsTarget;
+    state.wslSwitching=true;
+    render();
+    void disconnectWsl().then(revoked=>{
+      state.wslSwitching=false;
+      if (!revoked) {
+        render();
+        announce("The WSL connection did not close. Still in Existing WSL 2. Retry switching or reopen Rusty Stack.");
+        return;
+      }
+      applyWindowsTarget(next);
+    });
+    return true;
+  }
+  applyWindowsTarget(next);
+  return true;
+}
+
+function applyWindowsTarget(next) {
   if (nativeSelected()) windowsView?.deactivate();
   state.windowsTarget=next;
   operations.update({scope:activeScope(),targetLabel:scopeName(state),ready:false,terminal:false,blocked:false,catalog:[]});
@@ -782,19 +862,17 @@ function selectWindowsTarget(next,control) {
   // Terminal outcomes belong to the host that produced them, not the new target.
   state.notice=null;
   state.workspaceInventory=null;state.workspaceActivity=null;
-  state.runtime={available:null,detail:"The selected runtime has not been checked."};
+  state.runtime={available:null,detail:next==="wsl2"?wslReviewDetail:"The selected runtime has not been checked."};
   state.capabilities={terminal:false,cargo:false};
   renderedRoute=null;
   disposeCatalog();
   checksView.reset();
   render();
-  if (next==="wsl2" && state.startup==="ready") void refresh();
-  announce(next==="native" ? "Windows (this PC) selected." : "Existing WSL 2 selected.");
-  return true;
+  announce(next==="native" ? "Windows (this PC) selected." : "Existing WSL 2 selected. Review the connection before starting a check.");
 }
 
-function handleAction(action) {
-  if (action === "refresh") void refresh();
+function handleAction(action,trusted) {
+  if (action === "refresh") void refresh(trusted);
   if (action === "cancel") cancelCheck();
   if (action === "dismiss") {
     state.notice = null;
@@ -843,7 +921,7 @@ document.addEventListener("click", event => {
   const {go, action, check, terminal, step, dialog, nativeAction, nativeId} = control.dataset;
   if (nativeAction) { if (event.isTrusted && nativeSelected()) windowsView?.handle(nativeAction,nativeId,control,state.view); return; }
   if (go && routes.includes(go)) navigate(go);
-  if (action) handleAction(action);
+  if (action) handleAction(action,event.isTrusted);
   if (check && event.isTrusted && !nativeSelected()) void runCheck(check);
   if (terminal && !nativeSelected() && event.isTrusted) {
     const ids=terminal==="update"?state.catalog.map(item=>item.id).filter(id=>state.selected.has(id)):[];

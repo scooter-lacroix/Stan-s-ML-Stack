@@ -106,6 +106,52 @@ pub(crate) async fn default_distribution(wsl: &Path) -> Result<String, String> {
     default_wsl2(&bytes)
 }
 
+/// A renderer request can ask to show this fixed, owner-bound OS prompt; it
+/// cannot claim that it was accepted, choose a distribution, or supply the text.
+#[cfg(windows)]
+pub(crate) fn confirm_connection(owner: usize, distribution: &str) -> Result<bool, String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, MessageBoxW, IDCANCEL, IDOK, MB_DEFBUTTON2,
+        MB_ICONINFORMATION, MB_OKCANCEL,
+    };
+    if owner == 0 {
+        return Err("The Windows workbench is not available for a connection review.".into());
+    }
+    let owner = owner as windows_sys::Win32::Foundation::HWND;
+    let mut process = 0;
+    // SAFETY: GetWindowThreadProcessId writes one initialized local u32. The
+    // HWND comes from the native main window, not IPC arguments. Both queries
+    // tolerate a window that has closed or lost foreground in the meantime.
+    if unsafe { GetWindowThreadProcessId(owner, &mut process) } == 0
+        || process != std::process::id()
+        || unsafe { GetForegroundWindow() } != owner
+    {
+        return Err("Focus the Rusty Stack window to review the WSL connection.".into());
+    }
+    let body = format!(
+        "Connect to the existing WSL 2 distribution {distribution:?}?\n\n         Rusty Stack may start this distribution to check its local CLI.          This does not enable WSL, install anything, or share a service or port.          A default change requires a new review."
+    );
+    let body: Vec<_> = body.encode_utf16().chain([0]).collect();
+    let title: Vec<_> = "Rusty Stack: review WSL connection"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: both UTF-16 buffers remain live and nul-terminated for the call.
+    // The existing listing decoder refuses embedded control characters.
+    match unsafe {
+        MessageBoxW(
+            owner,
+            body.as_ptr(),
+            title.as_ptr(),
+            MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2,
+        )
+    } {
+        IDOK => Ok(true),
+        IDCANCEL => Ok(false),
+        _ => Err("Windows could not show the WSL connection review.".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

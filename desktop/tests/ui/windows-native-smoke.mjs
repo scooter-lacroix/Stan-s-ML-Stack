@@ -115,6 +115,8 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     await page.getByRole("button",{name:"Back",exact:true}).click();
     await route(page,"Workspace");
     await picker.selectOption("wsl2");
+    assert.equal(await countCalls(page,"probe_runtime"),0);
+    await page.getByRole("button",{name:"Review WSL connection",exact:true}).click();
     await page.getByRole("button",{name:"CLI detected"}).waitFor();
     assert.equal(await countCalls(page,"probe_runtime"),1);
     await route(page,"Components");
@@ -142,6 +144,7 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     await raced.getByRole("button",{name:"Check this PC",exact:true}).click();
     await raced.getByRole("button",{name:"Checking this PC…",exact:true}).first().waitFor();
     await raced.getByLabel("Execution target").selectOption("wsl2");
+    await raced.getByRole("button",{name:"Review WSL connection",exact:true}).click();
     await raced.getByRole("button",{name:"CLI detected"}).waitFor();
     await raced.evaluate(()=>window.finishNativeDiscovery());
     await raced.getByLabel("Execution target").selectOption("native");

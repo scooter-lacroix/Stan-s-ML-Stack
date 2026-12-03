@@ -36,6 +36,8 @@ const COMMANDS: &[&str] = &[
     "inference_tuning_cancel",
     "inference_tuning_profile_preview",
     "inference_tuning_profile_apply",
+    "wsl_request_connection",
+    "wsl_disconnect",
     "windows_native_discover",
     "windows_native_apply",
     "windows_native_cancel",

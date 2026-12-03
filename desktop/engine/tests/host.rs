@@ -440,19 +440,19 @@ async fn typed_action_previews_attest_the_host_and_launch_rejects_a_stale_target
         (Host::Linux, HostActionTarget::Linux {}),
         (Host::Flatpak, HostActionTarget::FlatpakHost {}),
     ] {
-        let setup = preview_host_action(host, &HostActionRequest::Setup {})
+        let setup = preview_host_action(host, None, &HostActionRequest::Setup {})
             .await
             .unwrap();
         assert_eq!(setup.target, Some(target));
         assert_eq!(setup.commands, ["cargo install rusty-stack --locked"]);
     }
     let seen = HostActionTarget::FlatpakHost {};
-    let error = open_host_terminal(Host::Linux, action(), true, seen)
+    let error = open_host_terminal(Host::Linux, None, action(), true, seen)
         .await
         .err()
         .expect("a mismatched reviewed host must not spawn anything");
     assert!(error.contains("execution target changed"), "{error}");
-    let manual = preview_host_action(Host::Windows, &HostActionRequest::Uninstall {})
+    let manual = preview_host_action(Host::Windows, None, &HostActionRequest::Uninstall {})
         .await
         .unwrap();
     assert_eq!(
@@ -461,6 +461,7 @@ async fn typed_action_previews_attest_the_host_and_launch_rejects_a_stale_target
     );
     assert!(open_host_terminal(
         Host::Linux,
+        None,
         HostActionRequest::Uninstall {},
         true,
         HostActionTarget::Linux {}
@@ -545,7 +546,9 @@ async fn install_authority_requires_the_target_before_options_in_preview_and_con
         fs::remove_file(&trace).unwrap();
     };
     let has_target = mode == "target-only" || mode == "both";
-    let initial = preview_host_action(Host::Linux, &plain()).await.unwrap();
+    let initial = preview_host_action(Host::Linux, None, &plain())
+        .await
+        .unwrap();
     check_trace("target\n");
     if has_target {
         assert!(matches!(initial.disposition, Disposition::Terminal));
@@ -560,7 +563,9 @@ async fn install_authority_requires_the_target_before_options_in_preview_and_con
         assert_eq!(initial.commands, ["rusty-stack install --global"]);
     }
 
-    let custom = preview_host_action(Host::Linux, &advanced()).await.unwrap();
+    let custom = preview_host_action(Host::Linux, None, &advanced())
+        .await
+        .unwrap();
     check_trace(if has_target {
         "target\noptions\n"
     } else {
@@ -589,10 +594,16 @@ async fn install_authority_requires_the_target_before_options_in_preview_and_con
             .iter()
             .any(|line| line.contains("does not apply the advanced choices")));
     }
-    let error = open_host_terminal(Host::Linux, advanced(), true, HostActionTarget::Linux {})
-        .await
-        .err()
-        .expect("an unsupported companion cannot reach a terminal launcher");
+    let error = open_host_terminal(
+        Host::Linux,
+        None,
+        advanced(),
+        true,
+        HostActionTarget::Linux {},
+    )
+    .await
+    .err()
+    .expect("an unsupported companion cannot reach a terminal launcher");
     check_trace(if mode == "target-only" {
         "target\noptions\n"
     } else {

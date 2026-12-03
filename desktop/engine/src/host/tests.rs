@@ -128,12 +128,12 @@ mod linux {
         let bind = |target: &HostActionTarget| guest(root.path(), target);
         let (_lease, cancel) = watch::channel(false);
 
-        let probe_a = probe_using(Host::Windows, select(), bind, SHORT).await;
+        let probe_a = probe_using(Host::Windows, select(), bind, SHORT, None).await;
         assert_eq!(resolutions.get(), 1);
         assert_eq!(probe_a.target, Some(wsl(A)));
         assert_eq!(probe_a.runtime.available, Some(true));
 
-        let cli_fail = check_using(select(), bind, &["verify"], cancel.clone(), SHORT)
+        let cli_fail = check_using(select(), bind, &["verify"], cancel.clone(), SHORT, None)
             .await
             .unwrap();
         assert_eq!(resolutions.get(), 2);
@@ -144,7 +144,7 @@ mod linux {
         assert_eq!(cli_fail.report.diagnostics, "fixture CLI failure\n");
 
         // Windows changes its default while A is the last probe the UI has.
-        let cli_missing = check_using(select(), bind, &["verify"], cancel, SHORT)
+        let cli_missing = check_using(select(), bind, &["verify"], cancel, SHORT, None)
             .await
             .unwrap();
         assert_eq!(resolutions.get(), 3);
@@ -152,7 +152,7 @@ mod linux {
         assert_eq!(cli_missing.report.exit_code, Some(127));
         assert!(cli_missing.report.diagnostics.contains("CLI was not found"));
 
-        let probe_b = probe_using(Host::Windows, select(), bind, SHORT).await;
+        let probe_b = probe_using(Host::Windows, select(), bind, SHORT, None).await;
         assert_eq!(resolutions.get(), 4);
         assert_eq!(probe_b.target, Some(wsl(B)));
         assert_eq!(probe_b.runtime.available, Some(false));
@@ -167,9 +167,16 @@ mod linux {
         let (_lease, cancel) = watch::channel(false);
         let selected = || ready(Ok(wsl(B)));
 
-        let bound = check_using(selected(), bind_failure, &["verify"], cancel.clone(), SHORT)
-            .await
-            .unwrap_err();
+        let bound = check_using(
+            selected(),
+            bind_failure,
+            &["verify"],
+            cancel.clone(),
+            SHORT,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(bound.target, Some(wsl(B)));
         assert_eq!(
             serde_json::to_value(bound).unwrap(),
@@ -186,6 +193,7 @@ mod linux {
             &["verify"],
             cancel.clone(),
             SHORT,
+            None,
         )
         .await
         .unwrap_err();
@@ -203,6 +211,7 @@ mod linux {
             &["verify"],
             cancel.clone(),
             Duration::from_millis(20),
+            None,
         )
         .await
         .unwrap_err();
@@ -212,16 +221,16 @@ mod linux {
         let unresolved = || ready(Err("No valid default distribution".into()));
         let not_bound =
             |_: &HostActionTarget| panic!("a pre-resolution failure cannot bind a command");
-        let missing = check_using(unresolved(), not_bound, &["verify"], cancel, SHORT)
+        let missing = check_using(unresolved(), not_bound, &["verify"], cancel, SHORT, None)
             .await
             .unwrap_err();
         assert!(missing.target.is_none());
         assert_eq!(missing.error.to_string(), "No valid default distribution");
-        let probe = probe_using(Host::Windows, unresolved(), not_bound, SHORT).await;
+        let probe = probe_using(Host::Windows, unresolved(), not_bound, SHORT, None).await;
         assert!(probe.target.is_none());
         assert_eq!(probe.runtime.detail, "No valid default distribution");
 
-        let probe = probe_using(Host::Windows, selected(), bind_failure, SHORT).await;
+        let probe = probe_using(Host::Windows, selected(), bind_failure, SHORT, None).await;
         assert_eq!(probe.target, Some(wsl(B)));
         assert_eq!(probe.runtime.available, Some(false));
         assert!(!probe.capabilities.cargo && !probe.capabilities.terminal);
@@ -248,6 +257,7 @@ mod linux {
                     Ok(command)
                 },
                 SHORT,
+                None,
             )
             .await;
 
@@ -267,6 +277,7 @@ mod linux {
             &["verify"],
             cancel,
             SHORT,
+            None,
         )
         .await
         .unwrap_err();
@@ -283,10 +294,99 @@ mod linux {
             &["verify"],
             cancel,
             SHORT,
+            None,
         )
         .await
         .unwrap_err();
         assert_eq!(error.target, Some(wsl(A)));
         assert!(matches!(error.error, process::RunError::Canceled(_)));
     }
+}
+
+#[tokio::test]
+async fn reviewed_wsl_scope_cannot_dispatch_after_default_drift() {
+    let a = HostActionTarget::Wsl2 {
+        distribution: "Approved distro A".into(),
+    };
+    let b = HostActionTarget::Wsl2 {
+        distribution: "Different distro B".into(),
+    };
+    assert!(require_wsl_approval(None).is_err());
+    let old = WslApproval::new("Approved distro A".into());
+    let selected = require_wsl_approval(Some(&old)).unwrap();
+    assert_eq!(selected.check_target(a.clone()).unwrap(), a);
+    let result = probe_using(
+        Host::Windows,
+        async { selected.check_target(b.clone()) },
+        |_| panic!("no guest command may bind to a different WSL distribution"),
+        Duration::from_secs(3),
+        Some(selected),
+    )
+    .await;
+    assert!(result.target.is_none());
+    assert!(!result.capabilities.terminal);
+    assert!(result.runtime.detail.contains("changed"));
+    // A -> B observed -> A is not valid with the old consent. A freshly
+    // approved lease for the same label is unaffected by stale old work.
+    let newer = WslApproval::new("Approved distro A".into());
+    assert!(selected.check_target(a.clone()).is_err());
+    assert!(newer.check_target(a).is_ok());
+
+    let (_permit, cancel) = watch::channel(false);
+    let failure = check_using(
+        async { selected.check_target(b) },
+        |_| panic!("no guest check may bind to a changed WSL distribution"),
+        &["verify"],
+        cancel,
+        Duration::from_secs(3),
+        Some(selected),
+    )
+    .await
+    .unwrap_err();
+    assert!(failure.target.is_none());
+    assert!(failure.to_string().contains("changed"));
+}
+
+#[tokio::test]
+async fn revocation_prevents_delayed_launch_and_notifies_admitted_checks() {
+    let approval = WslApproval::new("Approved distro".into());
+    let (_, mut running) = wsl_approval::with_launch(Some(&approval), || Ok(())).unwrap();
+    approval.revoke();
+    assert!(
+        wsl_approval::with_launch(Some(&approval), || -> Result<(), String> {
+            panic!("a revoked permission must not call the process launcher")
+        })
+        .is_err()
+    );
+    assert!(running.take().unwrap().changed().await.is_err());
+}
+
+#[tokio::test]
+async fn no_windows_approval_prevents_host_entrypoints_from_resolving_a_guest() {
+    assert_eq!(
+        probe(Host::Windows, None).await.runtime.detail,
+        WSL_REVIEW_REQUIRED
+    );
+    let (_permit, cancel) = watch::channel(false);
+    let error = check(Host::Windows, None, Check::Verify, cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), WSL_REVIEW_REQUIRED);
+    let error = preview_host_action(Host::Windows, None, &HostActionRequest::Setup {})
+        .await
+        .unwrap_err();
+    assert_eq!(error, WSL_REVIEW_REQUIRED);
+    let error = open_host_terminal(
+        Host::Windows,
+        None,
+        HostActionRequest::Setup {},
+        true,
+        HostActionTarget::Wsl2 {
+            distribution: "Unapproved".into(),
+        },
+    )
+    .await
+    .err()
+    .expect("must fail before creating a guest terminal");
+    assert_eq!(error, WSL_REVIEW_REQUIRED);
 }

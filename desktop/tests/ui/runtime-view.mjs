@@ -5,7 +5,7 @@ async function runtimePage(newPage,catalog,platform) {
   await page.addInitScript(({catalog,platform}) => {
     let startup, probe;
     window.completeStartup=()=>startup({
-      platform,sandbox:"native",version:"0.1.0",catalog,runtime:{available:null,detail:"Awaiting probe."},
+      platform,wslView:platform==="windows"?21:undefined,sandbox:"native",version:"0.1.0",catalog,runtime:{available:null,detail:"Awaiting probe."},
       capabilities:{terminal:false,cargo:false}
     });
     window.completeProbe=(success=true)=>{
@@ -16,6 +16,7 @@ async function runtimePage(newPage,catalog,platform) {
     };
     window.__TAURI__={core:{invoke(command) {
       if (command==="startup") return new Promise(resolve=>{startup=resolve;});
+      if (command==="wsl_request_connection") return Promise.resolve({view:22,approved:true});
       if (command==="probe_runtime") return new Promise((resolve,reject)=>{probe={resolve,reject};});
       throw new Error("Unexpected runtime fixture command "+command);
     }}};
@@ -105,9 +106,17 @@ export async function verifyStableRuntimeViews(newPage,origin,catalog) {
     await windows.evaluate(()=>window.completeStartup());
     await windows.getByText("wsl --list --verbose",{exact:true}).waitFor();
     assert.equal(await focused(next),true);
+    assert.equal(await sameRoots(guideRoots),true);
+    assert.equal(await button(windows,"WSL connection not reviewed").count(),1);
+    await next.click();
+    const wslStep=await captureRoots(windows);
+    await button(windows,"Review WSL connection").click();
+    await button(windows,"Reviewing…").waitFor();
+    const move=await button(windows,"Continue").elementHandle();
+    await move.focus();
     await windows.evaluate(()=>window.completeProbe());
     await button(windows,"CLI detected").waitFor();
-    assert.equal(await focused(next),true);
-    assert.equal(await sameRoots(guideRoots),true);
+    assert.equal(await focused(move),true);
+    assert.equal(await sameRoots(wslStep),true);
   } finally {await windows.close();}
 }

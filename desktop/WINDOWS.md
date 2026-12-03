@@ -2,6 +2,17 @@
 
 **Windows (this PC)** installs into your own Windows profile. WSL, Cargo, an account and administrator access are not required to open the desktop or choose this target. The separate **Existing WSL 2** target uses your default Linux distribution and its Rusty Stack CLI. Switching targets does not copy an installation, settings or a report from one into the other. The Linux AppImage and Flatpak keep their existing host CLI behavior.
 
+**Existing WSL 2** remembers the view, not permission to start a distribution.
+Choose **Review WSL connection** to see the existing default distribution in
+an owned Windows confirmation. Cancel leaves it unconnected. After approval,
+Desktop uses that exact registered distribution name for its existing typed CLI
+checks and separately reviewed terminal actions. If Windows reports a different
+default or the current workbench closes/reloads, review again. Going back to
+Windows requires acknowledged disconnection (an already opened terminal stays
+open). This does not enable WSL, install a distribution, or share a port.
+The registration name is not an authenticated WSL service identity. This build
+does not start or consume managed inference peers in WSL.
+
 ## Install ROCm for this user
 
 1. In **Guided setup** or **Components**, choose **AMD ROCm SDK**. Read the publisher, version, disk requirement and scope; then confirm if they match what you want. The package is AMD's actual native x64 multiarchitecture 10.2.0 archive: 5.62 GB downloaded and 16.33 GB extracted. You need at least the combined free space during installation. Nothing downloads on app launch.
