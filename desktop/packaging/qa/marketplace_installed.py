@@ -6,6 +6,7 @@ the deterministic installed evidence. Public receipts omit raw widget text.
 """
 from contextlib import contextmanager
 import ctypes
+import json
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,8 @@ QUERY = "Qwen2.5-0.5B-Instruct-GGUF"
 REPO = "bartowski/" + QUERY
 REVISION = "41ba88dbac95fed2528c92514c131d73eb5a174b"
 CONTRACT_VERSION = 2
+BINDING_VERSION = 1
+ARCHIVE_DIGEST = re.compile(r"[0-9a-f]{64}")
 FILTER_LABEL = "Show only managed variants within the estimate"
 VARIANTS = (
     ("Qwen2.5-0.5B-Instruct-Q4_K_M.gguf", 397_808_192,
@@ -42,6 +45,117 @@ LOST = 0x00000400 | 0x00000800 | 0x00002000 | 0x00004000 | 0x00008000
 def selected_source(requested, actual, package, mode):
     return (package == "appimage" and mode == "same-sha" and requested == actual
             and isinstance(actual, str) and bool(INSTANCE_SOURCE.fullmatch(actual)))
+
+
+def verified_models(report):
+    """Only the genuine deterministic native storage result can admit a search."""
+    wanted = {
+        "schema": 1, "status": "verified", "menu": "owned-native-input",
+        "storageScope": "private-native-linux-xdg-data", "expectedStoreReadRefused": True,
+        "recoveredEmptyCount": 0, "storeCreatedOnRead": False,
+        "marketplace": "form-present-no-search-submitted", "modelDownload": False,
+        "selectedWslTested": False, "inference": False,
+    }
+    return isinstance(report, dict) and all(
+        type(report.get(key)) is type(value) and report.get(key) == value
+        for key, value in wanted.items()
+    )
+
+
+def standalone_markers(body, expected):
+    # For future approvals, the exact two ordered markers must be the first
+    # two body lines, followed by a blank line. No Markdown inference.
+    lines = body.replace("\r\n", "\n").split("\n", 3)
+    return lines[:3] == [*expected, ""] and all(body.count(line) == 1 for line in expected)
+
+
+def owner_event(env, event, source):
+    """Mirrors the owner workflow conditions; exact SHA is not approval by itself."""
+    if (env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_EVENT_NAME") != "pull_request"
+            or env.get("GITHUB_RUN_ATTEMPT") != "1" or env.get("GITHUB_SHA") != source
+            or not isinstance(source, str) or not INSTANCE_SOURCE.fullmatch(source) or not isinstance(event, dict)
+            or event.get("action") != "synchronize"):
+        return False
+    owner, repo = env.get("GITHUB_REPOSITORY_OWNER"), env.get("GITHUB_REPOSITORY")
+    if (not owner or not repo or repo.split("/", 1)[0] != owner
+            or env.get("GITHUB_ACTOR") != owner or env.get("GITHUB_TRIGGERING_ACTOR") != owner):
+        return False
+
+    def value(parent, *path):
+        for key in path:
+            if not isinstance(parent, dict):
+                return None
+            parent = parent.get(key)
+        return parent
+
+    def same_repository(repository):
+        return value(repository, "full_name") == repo and value(repository, "owner", "login") == owner
+
+    pull = event.get("pull_request")
+    if (value(event, "sender", "login") != owner or value(pull, "user", "login") != owner
+            or not all(same_repository(candidate) for candidate in
+                       (event.get("repository"), value(pull, "base", "repo"), value(pull, "head", "repo")))):
+        return False
+    head_sha, body = value(pull, "head", "sha"), value(pull, "body")
+    if not isinstance(head_sha, str) or not INSTANCE_SOURCE.fullmatch(head_sha) or not isinstance(body, str):
+        return False
+    # GitHub checks out the exact merge commit; owner authorizes its exact
+    # reviewed PR head in both markers. Head and merge commit can differ.
+    return standalone_markers(body, (f"Qualify installed host operations at {head_sha}.",
+                                    f"Qualify public Marketplace metadata without weights at {head_sha}."))
+
+
+def claim_once(env, require):
+    """One invocation per approved workflow run, not one per output pathname."""
+    home = Path(env.get("RUNNER_TEMP", ""))
+    run_id = env.get("GITHUB_RUN_ID", "")
+    require(bool(re.fullmatch(r"[1-9][0-9]{0,19}", run_id)) and home.is_absolute()
+            and home.resolve(strict=True) == home, "market-run-identity-invalid")
+    identity = home.lstat()
+    require(stat.S_ISDIR(identity.st_mode) and identity.st_uid == os.geteuid()
+            and not identity.st_mode & 0o022, "market-run-directory-not-private")
+    try:
+        fd = os.open(home / f"rusty-marketplace-claim-{run_id}", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        require(False, "market-owner-opt-in-already-consumed")
+    else:
+        os.close(fd)
+
+
+def bind_source(options, digest):
+    return {"schema": BINDING_VERSION, "source": options.package_source, "artifactSha256": digest,
+            "purpose": "appimage-native-public-metadata-only"}
+
+
+def read_binding(stream, options, require):
+    raw = stream.read(513)
+    try:
+        value = json.loads(raw) if 0 < len(raw) <= 512 else None
+    except (ValueError, UnicodeError):
+        value = None
+    digest = value.get("artifactSha256") if isinstance(value, dict) else None
+    require(isinstance(digest, str) and bool(ARCHIVE_DIGEST.fullmatch(digest))
+            and type(value.get("schema")) is int and value == bind_source(options, digest),
+            "market-parent-binding-invalid")
+    return digest
+
+
+class SearchAdmission:
+    """Local one-shot edge: no proof, duplicate or canceled click is retried."""
+
+    def __init__(self, cancelled, attest, require):
+        self.cancelled, self.attest, self.require = cancelled, attest, require
+        self.started = False
+
+    def __call__(self, recheck=None):
+        self.require(not self.started, "market-search-already-admitted")
+        self.require(not self.cancelled(), "market-qualification-canceled")
+        self.attest()
+        self.require(not self.cancelled(), "market-qualification-canceled")
+        if recheck is not None:
+            recheck()
+        self.require(not self.cancelled(), "market-qualification-canceled")
+        self.started = True
 
 
 def ubuntu_26(os_release):
@@ -133,8 +247,15 @@ def no_model_store(parent, require, receipt=None):
             require(not os.path.lexists(root), "market-model-store-written")
             if receipt is not None:
                 receipt["modelStoreUntouched"] = True
+                receipt["managedModelPartFilesAbsent"] = True
         finally:
             os.close(fd)
+
+
+def exact_query(window, field):
+    entry = field.get_text_iface()
+    return (entry is not None and entry.get_character_count() == len(QUERY)
+            and window.atspi.Text.get_text(entry, 0, len(QUERY)) == QUERY)
 
 
 def showing(window, node):
@@ -202,14 +323,51 @@ def row_texts(window, anchor, roles, require):
     require(False, "market-variant-row-bound")
 
 
-def operate(window, workspace, env, report, checkpoint, require, wait_for):
+def private_model_parent(workspace, env, require):
+    data = Path(env["XDG_DATA_HOME"])
+    # host_launch installs a new private app-local data home below the
+    # archive extraction, not the supervising account's XDG_DATA_HOME.
+    require(data == workspace / "package/application/data", "market-private-xdg-scope")
+    return private_parent(workspace, data / APP_ID, require)
+
+
+def submit_search(window, search, field, heading, report, checkpoint, require, admit_search):
+    """Re-attest after native scroll and as close to XTest input as possible."""
+    roles, state = window.atspi.Role, window.atspi.StateType
+
+    def recheck(clicked_bounds):
+        def exact_inputs():
+            window.assert_target()
+            live_search = window.find_control("Find models", role_set(roles, "PUSH_BUTTON", "TOGGLE_BUTTON"))
+            live_field = window.find_control("Search models", role_set(roles, "ENTRY", "TEXT"))
+            live_heading = window.find_control("Model marketplace", (roles.HEADING,))
+            require(live_search == search and live_field == field and live_heading == heading
+                    and showing(window, live_heading) and showing(window, live_search)
+                    and live_search.get_state_set().contains(state.ENABLED)
+                    and live_search.get_state_set().contains(state.SENSITIVE)
+                    and live_field.get_state_set().contains(state.FOCUSED)
+                    and exact_query(window, live_field)
+                    and not any(node.get_role() == roles.DIALOG and showing(window, node)
+                                for node in window.owned_nodes()), "market-reviewed-query-no-longer-current")
+            component = require(live_search.get_component_iface(), "market-control-position-unavailable")
+            box = component.get_extents(window.atspi.CoordType.SCREEN)
+            require((box.x, box.y, box.width, box.height) == clicked_bounds, "market-reviewed-search-position-changed")
+            window.assert_target()
+
+        admit_search(exact_inputs)
+        checkpoint("market-live-search")
+        report["metadataSearchAttempted"] = True
+
+    window.click_node(search, recheck=recheck)
+    report["metadataSearchSubmitted"] = True
+
+
+def operate(window, workspace, env, report, checkpoint, require, wait_for, admit_search):
     roles = window.atspi.Role
     text = role_set(roles, "PARAGRAPH", "TEXT", "STATIC", "LABEL", "STATUS_BAR", "CODE")
     links = role_set(roles, "LINK")
     buttons = role_set(roles, "PUSH_BUTTON", "TOGGLE_BUTTON")
-    data = Path(env["XDG_DATA_HOME"])
-    require(data == workspace / "data", "market-private-xdg-scope")
-    parent = private_parent(workspace, data / APP_ID, require)
+    parent = private_model_parent(workspace, env, require)
 
     def witness(label, allowed, reason):
         def probe():
@@ -248,13 +406,11 @@ def operate(window, workspace, env, report, checkpoint, require, wait_for):
     report["contractVersion"] = CONTRACT_VERSION
     with no_model_store(parent, require, report):
         checkpoint("market-owned-navigation")
-        window.click_node(window.disclosure("Inference"))
-        navigation = ("Model marketplace Find and compare model weights", "Model marketplace")
-        control = wait_for(lambda: next((node for name in navigation
-                          if showing(window, node := window.find_control(name, links))), None),
-                           "market-owned-destination-not-visible", timeout=8)
-        window.click_node(control)
-        witness("Model marketplace", (roles.HEADING,), "market-owned-route-not-visible")
+        witness("Model library", (roles.HEADING,), "market-local-model-route-not-visible")
+        window.click("Browse marketplace", *links)
+        heading = witness("Model marketplace", (roles.HEADING,), "market-owned-route-not-visible")
+        witness("Search by model name or choose a publisher. Inspect a result to compare formats, download size, and access.",
+                text, "market-initial-empty-search-not-visible")
         field = window.control("Search models", *role_set(roles, "ENTRY", "TEXT"))
         window.click_node(field)
         wait_for(lambda: field.get_state_set().contains(window.atspi.StateType.FOCUSED),
@@ -263,8 +419,9 @@ def operate(window, workspace, env, report, checkpoint, require, wait_for):
         window.assert_target()
         require(field.get_state_set().contains(window.atspi.StateType.FOCUSED), "market-search-lost-focus")
         window.x("type", "--clearmodifiers", "--", QUERY)
-        checkpoint("market-live-search")
-        window.click("Find models", *buttons)
+        checkpoint("market-review-and-target")
+        search = window.control("Find models", *buttons)
+        submit_search(window, search, field, heading, report, checkpoint, require, admit_search)
         result = wait_for(exact_result_or_blocked, "market-exact-live-listing-not-visible", timeout=22)
         report["exactPublicListing"] = True
         checkpoint("market-inspect-reviewed-source")
@@ -274,6 +431,7 @@ def operate(window, workspace, env, report, checkpoint, require, wait_for):
         witness(REVISION, text, "market-reviewed-revision-not-visible")
         witness("apache-2.0", text, "market-reviewed-license-not-visible")
         report["pinnedRevision"] = REVISION
+        report["observedLicense"] = "apache-2.0"
 
         for index, (filename, size, sha) in enumerate(VARIANTS):
             label = filename.removesuffix(".gguf")
@@ -313,5 +471,5 @@ def operate(window, workspace, env, report, checkpoint, require, wait_for):
         for node in window.owned_nodes():
             if showing(window, node):
                 require(node.get_role() != roles.DIALOG, "market-unexpected-modal")
-    report.update(status="verified", stage="complete",
+    report.update(stage="market-ui-evidence-complete",
                   testRequestedReviewOrPayload=False, testRequestedRuntime=False)

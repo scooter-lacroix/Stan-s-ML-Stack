@@ -1037,38 +1037,70 @@ def receipt(options):
             "mode": options.mode, "packageSource": options.package_source, "companionSource": options.companion_source}
 
 
-def qualify_external_marketplace(command, env, owner, confinement, workspace, info, atspi, glib_error):
-    """Run after deterministic receipts; External Hub failures are non-gating."""
-    from marketplace_installed import operate as market_operate, ubuntu_26
+def app_leader_reaped(process):
+    # Only the exact private_app Popen object can report its reaped leader.
+    # Its descendants may legitimately still await the outer subreaper.
+    return process is not None and type(process.returncode) is int
 
-    def checkpoint(stage):
-        info["stage"] = stage
 
-    checkpoint("market-ordinary-host")
+def attest_application_closed(report, session_closed):
+    # Only called by an outer controller after native_child's subreaper has
+    # exited. A child cannot grant itself a whole-application receipt.
+    report.pop("ownedApplicationClosed", None)
+    if session_closed is True and report.get("ownedApplicationLeaderReaped") is True:
+        report["ownedApplicationClosed"] = True
+        return True
+    return False
+
+
+def require_private_display(workspace):
+    # This child gets a new private Xvfb and session bus, never a user DISPLAY.
+    display = require(re.fullmatch(r":(\d+)(?:\.0)?", os.environ.get("DISPLAY", "")), "private-display")
+    auth = Path(os.environ.get("XAUTHORITY", "/nonexistent")).resolve()
+    require((Path("/tmp/.X11-unix") / ("X" + display[1])).is_socket()
+            and re.match(r"^unix:path=", os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""))
+            and auth.is_relative_to(workspace) and auth.is_file(), "private-display-or-bus")
+
+
+def private_atspi(checkpoint):
+    checkpoint("atspi-binding")
     try:
-        with Path("/etc/os-release").open(encoding="utf-8") as release:
-            contents = release.read(4097)
-        require(len(contents) <= 4096 and ubuntu_26(contents), "market-requires-ordinary-ubuntu-26")
-        checkpoint("market-owned-app-launch")
-        with confinement.ordinary_process(command, env) as process:
-            window = NativeWindow(atspi, confinement, process, owner, checkpoint,
-                                  package="appimage", evidence=info)
-            market_operate(window, workspace, env, info, checkpoint, require, wait_for)
-    except Unverified as error:
-        info.update(status="unverified", reason=str(error))
-    except Exception as error:
-        info.update(status="unverified", reason=exception_reason(error, glib_error))
+        import gi
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi, GLib
+    except (ImportError, ValueError):
+        raise Unverified("private-atspi-unavailable") from None
+    checkpoint("atspi-private-bus")
+    require(Atspi.init() == 0, "private-atspi-init")
+    Atspi.set_timeout(2000, 8000)
+    return Atspi, GLib.Error
 
+
+def write_report(output, report):
+    # Exclusive output: cannot replace another result or follow a symlink.
+    with output.open("x", encoding="ascii") as stream:
+        json.dump(report, stream, indent=2)
+        stream.write("\n")
+
+
+def durable_host_report(stream, output, report):
+    json.dump(report, stream, indent=2)
+    stream.write("\n")
+    stream.flush()
+    os.fsync(stream.fileno())
+    directory = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def probe(options, workspace):
+    from native_session_supervisor import private_app
+
     report = receipt(options)
-    marketplace = getattr(options, "qualify_marketplace_at", None) is not None
-    if marketplace:
-        from marketplace_installed import CONTRACT_VERSION
-        report["externalMarketplace"] = {"status": "notRun", "contractVersion": CONTRACT_VERSION,
-                                         "reason": "deterministic-qualification-incomplete"}
     glib_error = ()
+    process = None
 
     def checkpoint(stage):
         report["stage"] = stage
@@ -1078,13 +1110,7 @@ def probe(options, workspace):
         stage = workspace / "package"
         require(stage.is_dir(), "private-package-stage-missing")
         confinement = exact_package_support()
-        # This child gets a freshly created private Xvfb and session bus, never
-        # a user DISPLAY. Avoid debugger, renderer/Flatpak or accessibility policy changes.
-        display = require(re.fullmatch(r":(\d+)(?:\.0)?", os.environ.get("DISPLAY", "")), "private-display")
-        auth = Path(os.environ.get("XAUTHORITY", "/nonexistent")).resolve()
-        require((Path("/tmp/.X11-unix") / ("X"+display[1])).is_socket()
-                and re.match(r"^unix:path=", os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""))
-                and auth.is_relative_to(workspace) and auth.is_file(), "private-display-or-bus")
+        require_private_display(workspace)
         checkpoint("package-and-companion-checksum")
         try:
             report["artifactSha256"] = confinement.checked_archive(options.bundle)
@@ -1095,19 +1121,9 @@ def probe(options, workspace):
         command, env, owned_app, commits = launch_package(confinement, options.package, options.bundle, stage, checkpoint)
         if commits:
             report["flatpakCommit"], report["runtimeCommit"] = commits
-        checkpoint("atspi-binding")
-        try:
-            import gi
-            gi.require_version("Atspi", "2.0")
-            from gi.repository import Atspi, GLib
-        except (ImportError, ValueError):
-            raise Unverified("private-atspi-unavailable") from None
-        glib_error = GLib.Error
-        checkpoint("atspi-private-bus")
-        require(Atspi.init() == 0, "private-atspi-init")
-        Atspi.set_timeout(2000, 8000)
+        Atspi, glib_error = private_atspi(checkpoint)
         checkpoint("native-app-launch")
-        with confinement.ordinary_process(command, env) as process:
+        with private_app(command, env) as process:
             window = NativeWindow(Atspi, confinement, process, owned_app, checkpoint,
                                   package=options.package, commits=commits, evidence=report)
             if options.qualify_models:
@@ -1121,11 +1137,6 @@ def probe(options, workspace):
                     window, workspace, stage, options.package, env, checkpoint, require, wait_for,
                 )
             report.update(operate(window, stage, options.mode, checkpoint))
-        if marketplace:
-            info = report["externalMarketplace"] = {"status": "unverified", "contractVersion": CONTRACT_VERSION}
-            qualify_external_marketplace(
-                command, env, owned_app, confinement, workspace, info, Atspi, glib_error,
-            )
         checkpoint("complete")
         report.update(status="verified", inputMethod="private-native-x11-xtest",
                       displayProof="owned window and accessible visible result",
@@ -1134,17 +1145,23 @@ def probe(options, workspace):
         report["reason"] = str(error)  # This local class is raised only with fixed reason codes.
     except Exception as error:
         report["reason"] = exception_reason(error, glib_error)
-    # Exclusive output: cannot replace another result or follow an output symlink.
-    with options.output.open("x", encoding="ascii") as output:
-        json.dump(report, output, indent=2)
-        output.write("\n")
+    if process is not None:
+        report["ownedApplicationLeaderReaped"] = app_leader_reaped(process)
+    if report["status"] == "verified" and report.get("ownedApplicationLeaderReaped") is not True:
+        report.update(status="unverified", reason="private-native-app-leader-reap-unproved")
+    write_report(options.output, report)
     return 0 if report["status"] == "verified" else 1
 
 
-def session_environment(options, workspace):
+def session_environment(options, workspace, *, market=False):
     stage = workspace / "package"
     stage.mkdir(mode=0o700)
-    fixture = set_up_fixture(stage, options.cli, options.mode)
+    if market:
+        fixture = fixture_environment(stage)
+        for path in fixture.values():
+            Path(path).mkdir(mode=0o700)
+    else:
+        fixture = set_up_fixture(stage, options.cli, options.mode)
     private_dirs = {key: workspace / leaf for key, leaf in (
         ("XDG_RUNTIME_DIR", "runtime"), ("XDG_CONFIG_HOME", "config"),
         ("XDG_CACHE_HOME", "cache"), ("TMPDIR", "tmp")
@@ -1170,6 +1187,65 @@ def private_flatpak_data(path):
     return path.resolve(strict=True)
 
 
+def supervisor_fallback(options):
+    return {**receipt(options), "stage": "private-supervisor",
+            "reason": "private-native-display-did-not-produce-receipt"}
+
+
+def native_child(options, workspace, output, *, binding=None):
+    market = binding is not None
+    env = session_environment(options, workspace, market=market)
+    # The distinct session starts X first so its D-Bus activation
+    # environment also uses the actual private display and Xauthority.
+    args = ["/usr/bin/xvfb-run", "-a", "-s", "-screen 0 1920x1080x24 -nolisten tcp",
+            "/usr/bin/dbus-run-session", "--", sys.executable, "-B", __file__,
+            options.package, str(options.bundle), str(options.cli), options.cli_sha256,
+            str(output), "--package-source", options.package_source, "--mode", options.mode,
+            "--private-workspace", str(workspace)]
+    if market:
+        args.extend(("--private-marketplace", "--qualify-marketplace-at", options.qualify_marketplace_at))
+    else:
+        if options.mode != "same-sha":
+            args.extend(("--companion-source", options.companion_source))
+        if options.qualify_models:
+            args.append("--qualify-models")
+        if options.qualify_inference_at is not None:
+            args.extend(("--qualify-inference-at", options.qualify_inference_at))
+    from native_session_supervisor import signal_handle
+
+    supervisor = [sys.executable, "-B", HERE / "native_session_supervisor.py", str(os.getpid()),
+                  "180" if market else "540", *args]
+    try:
+        with subprocess.Popen(supervisor, env=env, stdin=subprocess.PIPE if market else subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as process:
+            handle = os.pidfd_open(process.pid)
+            try:
+                try:
+                    data, _ = process.communicate(json.dumps(binding).encode("ascii") if market else None)
+                except KeyboardInterrupt:
+                    signal_handle(handle, signal.SIGTERM)
+                    process.communicate()
+                    raise
+            finally:
+                os.close(handle)
+            facts = json.loads(data) if len(data) <= 256 else None
+            require(process.returncode == 0 and isinstance(facts, dict)
+                    and type(facts.get("closed")) is bool and type(facts.get("exitCode")) is int,
+                    "private-native-session-receipt")
+            return facts["exitCode"], facts["closed"]
+    except (OSError, ValueError, Unverified):
+        return 1, False
+
+
+def child_receipt(path, capacity):
+    with path.open("rb") as stream:
+        raw = stream.read(capacity + 1)
+    require(len(raw) <= capacity, "private-receipt-size-unproved")
+    report = json.loads(raw)
+    require(isinstance(report, dict), "private-receipt-type-unproved")
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", choices=("appimage", "flatpak"))
@@ -1188,6 +1264,7 @@ def main():
     parser.add_argument("--qualify-marketplace-at", metavar="EXACT_PACKAGE_SHA",
                         help="one non-gating live public Hub metadata check in this exact Ubuntu 26 AppImage")
     parser.add_argument("--private-workspace", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--private-marketplace", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
     if (not sys.platform.startswith("linux") or os.geteuid() == 0
             or not re.fullmatch(r"[0-9a-f]{64}", options.cli_sha256)):
@@ -1214,10 +1291,15 @@ def main():
     options.bundle = options.bundle.resolve(strict=True)
     options.cli = options.cli.resolve(strict=True)
     options.output = Path(os.path.abspath(options.output))
+    if options.private_marketplace and (not options.private_workspace or options.qualify_marketplace_at is None):
+        parser.error("the optional Marketplace child requires the approved private supervisor")
     if options.private_workspace:
         workspace = options.private_workspace.resolve(strict=True)
         if os.environ.get("RUSTY_QA_PRIVATE_DESKTOP") != str(workspace):
             parser.error("use the outer runner to allocate a private display")
+        if options.private_marketplace:
+            from marketplace_qualification import child
+            return child(sys.modules[__name__], options, workspace, sys.stdin.buffer)
         return probe(options, workspace)
     if options.output.exists() or options.output.is_symlink():
         parser.error("a new evidence path is required")
@@ -1228,40 +1310,35 @@ def main():
             options.flatpak_data_home = private_flatpak_data(options.flatpak_data_home)
         except (OSError, Unverified):
             parser.error("supply the private, owned 0700 Flatpak deployment, not the regular user data directory")
-    with tempfile.TemporaryDirectory(prefix="rusty-installed-host-") as temp:
-        workspace = Path(temp)
-        env = session_environment(options, workspace)
-        # Start X first so the private D-Bus service activation environment
-        # also has the real private DISPLAY and XAUTHORITY for native helpers.
-        args = ["/usr/bin/xvfb-run", "-a", "-s", "-screen 0 1920x1080x24 -nolisten tcp",
-                "/usr/bin/dbus-run-session", "--", sys.executable, "-B", __file__,
-                options.package, str(options.bundle), str(options.cli), options.cli_sha256,
-                str(options.output), "--package-source", options.package_source, "--mode", options.mode]
-        if not same:
-            args.extend(("--companion-source", options.companion_source))
-        if options.qualify_models:
-            args.append("--qualify-models")
-        if options.qualify_inference_at is not None:
-            args.extend(("--qualify-inference-at", options.qualify_inference_at))
-        if options.qualify_marketplace_at is not None:
-            args.extend(("--qualify-marketplace-at", options.qualify_marketplace_at))
-        args.extend(("--private-workspace", str(workspace)))
+    with options.output.open("x", encoding="ascii") as output:
+        closed = False
         try:
-            with subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL, start_new_session=True) as process:
-                try:
-                    exit_code = process.wait(timeout=540)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)  # exact private X/DBus session only
-                    process.wait(timeout=5)
-                    exit_code = 1
-        except OSError:
+            with tempfile.TemporaryDirectory(prefix="rusty-installed-host-") as temp:
+                workspace = Path(temp)
+                result = workspace / "host.json"
+                exit_code, closed = native_child(options, workspace, result)
+                report = child_receipt(result, 65536) if result.is_file() else supervisor_fallback(options)
+        except (OSError, ValueError, Unverified):
+            report, exit_code, closed = supervisor_fallback(options), 1, False
+        application_closed = attest_application_closed(report, closed)
+        if not closed:
+            report["status"], exit_code = "unverified", 1
+            report.setdefault("reason", "private-display-cleanup-unproved")
+        elif report.get("status") == "verified" and not application_closed:
+            report.update(status="unverified", reason="private-native-app-leader-reap-unproved")
             exit_code = 1
-        if not options.output.is_file():
-            with options.output.open("x", encoding="ascii") as output:
-                json.dump({**receipt(options), "stage": "private-supervisor",
-                           "reason": "private-native-display-did-not-produce-receipt"}, output)
-        return exit_code
+        elif exit_code and report.get("status") == "verified":
+            report.update(status="unverified", reason="private-supervisor-nonzero")
+        if options.qualify_marketplace_at is not None:
+            from marketplace_qualification import pending_receipt
+            report["externalMarketplace"] = pending_receipt()
+        durable_host_report(output, options.output, report)
+        info = os.fstat(output.fileno())
+        identity = info.st_dev, info.st_ino
+    if options.qualify_marketplace_at is not None:
+        from marketplace_qualification import publish
+        publish(sys.modules[__name__], options, report, closed, identity)
+    return exit_code if report.get("status") == "verified" else 1
 
 
 if __name__ == "__main__":

@@ -83,6 +83,7 @@ jobs:
           python3 -B desktop/packaging/qa/host-installed-operations.test.py
           python3 -B desktop/packaging/qa/owned-disclosure.test.py
           python3 -B desktop/packaging/qa/private-x11-owner.test.py
+          python3 -B desktop/packaging/qa/native_session_supervisor.test.py
           python3 -B desktop/packaging/qa/owner-cpu-test.py
           pwsh -NoLogo -NoProfile -File desktop/packaging/qa/confinement-windows.test.ps1
       - name: Verify opt-in installer options do not mutate saved defaults
