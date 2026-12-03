@@ -193,28 +193,7 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     try { Get-QualificationShellFixturePath ('D:\elsewhere\'+$opened) 'D:\qa'; throw 'Accepted outside folder.' }
     catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'native-shell-fixture-invalid' }
 }
-$field=@{AutomationId='1148';Role='ControlType.Edit';Owned=$true;Enabled=$true;OnScreen=$true;
-    Password=$false;Writable=$true;Value='do not serialize provider values'}
-$selector=(Resolve-QualificationShellFilename @($field))
-Assert-QualificationCase ($selector.candidate -eq $field -and $selector.outline.writableMatches -eq 1) $true
-foreach ($flag in @('Owned','Enabled','OnScreen','Writable','Password')) {
-    $rejected=$field.Clone()
-    $rejected[$flag]=-not $rejected[$flag]
-    Assert-QualificationCase ($null -eq (Resolve-QualificationShellFilename @($rejected)).candidate) $true
-}
-foreach ($unrelatedId in @('1001','1152','', 'pane address 1148')) {
-    $unrelated=$field.Clone()
-    $unrelated.AutomationId=$unrelatedId
-    Assert-QualificationCase ($null -eq (Resolve-QualificationShellFilename @($unrelated)).candidate) $true
-}
-$badRole=$field.Clone();$badRole.Role='ControlType.ComboBox'
-$resolved=Resolve-QualificationShellFilename @($badRole)
-Assert-QualificationCase ($null -eq $resolved.candidate -and
-    $resolved.outline.idMatches -eq 1 -and $resolved.outline.editRoleMatches -eq 0) $true
-$readOnly=$field.Clone();$readOnly.Writable=$false
-$duplicated=Resolve-QualificationShellFilename @($field,$readOnly)
-Assert-QualificationCase ($duplicated.ambiguous -and $null -eq $duplicated.candidate) $true
-Assert-QualificationCase (@($selector.outline.Values | Where-Object {$_ -isnot [int]}).Count -eq 0) $true
+. (Join-Path $PSScriptRoot 'windows-amdnr-shell-picker-fixture.ps1')
 $expectedLeaf='rusty-mix-output.pfm'
 $expectedPath='D:\qa\'+$expectedLeaf
 Assert-QualificationCase (Test-QualificationShellSaveDefault $expectedLeaf $expectedLeaf $expectedPath) $true
@@ -224,7 +203,8 @@ foreach ($wrongSave in @('', 'D:\elsewhere\rusty-mix-output.pfm', 'computed-orig
 }
 
 $probeCode=(Import-QualificationDefinitions 'windows-amdnr-shell-picker.ps1' @(
-    'Use-QualificationShellPicker','Find-QualificationShellFilename','Read-QualificationShellEditOutline',
+    'Use-QualificationShellPicker','Find-QualificationShellFilename','Confirm-QualificationShellFilename',
+    'Read-QualificationShellEditOutline',
     'Invoke-QualificationShellControl','Find-QualificationShellFolderMarker')) -join [Environment]::NewLine
 Assert-QualificationCase ($probeCode -cmatch '(SendInput|::Press\(|::Type\(|FilenameAccessKey|SendKeys|Clipboard)') $false
 Assert-QualificationCase ([regex]::Matches($probeCode,'\.SetValue\(').Count) 1

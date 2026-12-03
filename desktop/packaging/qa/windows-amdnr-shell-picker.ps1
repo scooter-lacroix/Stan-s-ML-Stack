@@ -69,51 +69,110 @@ function Find-QualificationShellFolderMarker($Dialog,[string] $Leaf) {
 }
 
 function Resolve-QualificationShellFilename {
-    param([object[]] $Candidates)
-    $exact=@($Candidates | Where-Object { $_.AutomationId -ceq '1148' })
-    $edits=@($exact | Where-Object { $_.Role -ceq 'ControlType.Edit' })
-    $eligible=@($edits | Where-Object {
-        $_.Owned -and $_.Enabled -and $_.OnScreen -and -not $_.Password
-    })
-    $writable=@($eligible | Where-Object { $_.Writable })
-    $outline=@{idMatches=$exact.Count; editRoleMatches=$edits.Count; ownedVisibleEdits=$eligible.Count;
-        writableMatches=$writable.Count}
-    # An equally plausible read-only edit must not resolve an ambiguous ID.
-    $candidate=if ($edits.Count -eq 1 -and $writable.Count -eq 1) {$writable[0]} else {$null}
-    return @{candidate=$candidate; outline=$outline; ambiguous=($edits.Count -gt 1)}
+    param([object[]] $Anchors,[object[]] $Edits,[int] $LabelCount,[bool] $Save)
+    $typed=@($Anchors | Where-Object { $_.Role -cin @('ControlType.Edit','ControlType.ComboBox') })
+    $named=@($typed | Where-Object { $_.OwnedVisible -and $_.ExactLabel })
+    $linked=@($Edits | Where-Object { $_.RecordedRelationship })
+    $readable=@($linked | Where-Object { $_.OwnedVisible -and $null -ne $_.Value })
+    $writable=@($readable | Where-Object { -not $_.ReadOnly })
+    $usable=@(if ($Save) { $readable } else { $writable })
+    $outline=@{
+        idMatches=$Anchors.Count
+        idEditRoles=@($typed | Where-Object { $_.Role -ceq 'ControlType.Edit' }).Count
+        idComboRoles=@($typed | Where-Object { $_.Role -ceq 'ControlType.ComboBox' }).Count
+        idOtherRoles=($Anchors.Count-$typed.Count)
+        exactVisibleLabels=$LabelCount
+        labelledOwnedAnchors=$named.Count
+        linkedEdits=$linked.Count
+        readableMatches=$readable.Count
+        writableMatches=$writable.Count
+    }
+    # Provider duplicates or a second equally plausible embedded edit are not
+    # resolved by visibility, writability, ID aliases, or a first match.
+    $ambiguous=$typed.Count -gt 1 -or $LabelCount -gt 1 -or $linked.Count -gt 1
+    $candidate=if (-not $ambiguous -and $named.Count -eq 1 -and $usable.Count -eq 1) { $usable[0] }
+    return @{candidate=$candidate;outline=$outline;ambiguous=$ambiguous}
 }
 
-function Find-QualificationShellFilename($Dialog) {
+function Test-QualificationShellNode($Node,$Root,$Walker) {
+    if ($null -eq $Node) { return $false }
+    $state=$Node.Current
+    return ($state.ProcessId -eq $app.Id -and $state.IsEnabled -and -not $state.IsOffscreen -and -not $state.IsPassword -and
+        (Test-QualificationWithinDialog $Node $Root $Walker))
+}
+
+function Find-QualificationShellFilename($Dialog,[bool] $Save) {
     Assert-QualificationShellDialog $Dialog
-    # Microsoft's WinApp UIA guide documents AutomationId 1148 for the file
-    # item dialog's filename text field; require its actual Edit role and an
-    # editable ValuePattern in THIS dialog, never just a unique generic Edit.
-    $id=[System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::AutomationIdProperty,'1148')
-    $nodes=$Dialog.Scope.FindAll([System.Windows.Automation.TreeScope]::Descendants,$id)
-    if ($nodes.Count -gt 16) { throw 'native-shell-scope-unbounded' }
+    # dlgs.h maps 1148 to the traditional filename combo ID (cmb13), not to
+    # an Edit role. A Common Item Dialog's actual provider decides the shape.
+    # The UIA control-view relationship must identify the combo's unique edit;
+    # raw view also has to place that same object inside the exact combo.
+    $element=[System.Windows.Automation.AutomationElement]
+    $types=[System.Windows.Automation.ControlType]
+    $condition=[System.Windows.Automation.PropertyCondition]
+    $desc=[System.Windows.Automation.TreeScope]::Descendants
     $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
-    $observations=@(foreach ($node in $nodes) {
-        $state=$node.Current
-        $owned=$state.ProcessId -eq $app.Id -and (Test-QualificationWithinDialog $node $Dialog.Scope $walker)
-        $value=$null
-        $writable=$owned -and $state.AutomationId -ceq '1148' -and
-            $state.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and
-            $state.IsEnabled -and -not $state.IsOffscreen -and -not $state.IsPassword -and
-            $node.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$value) -and
-            -not $value.Current.IsReadOnly
-        @{
-            AutomationId=$state.AutomationId; Role=$state.ControlType.ProgrammaticName; Owned=$owned
-            Enabled=$state.IsEnabled; OnScreen=(-not $state.IsOffscreen); Password=$state.IsPassword
-            Writable=$writable; Value=$value
+    $controls=[System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $id=$condition::new($element::AutomationIdProperty,'1148')
+    $role=$condition::new($element::ControlTypeProperty,$types::Edit)
+    $names=@('PFM filename:','PFM filename')
+    $nodes=$Dialog.Scope.FindAll($desc,$id)
+    if ($nodes.Count -gt 16) { throw 'native-shell-scope-unbounded' }
+    $labelMatches=@(foreach ($name in $names) {
+        $matches=$Dialog.Scope.FindAll($desc,$condition::new($element::NameProperty,$name))
+        if ($matches.Count -gt 16) { throw 'native-shell-scope-unbounded' }
+        foreach ($label in $matches) {
+            if ($label.Current.Name -ceq $name -and $label.Current.ControlType -eq $types::Text -and
+                (Test-QualificationShellNode $label $Dialog.Scope $walker)) { $label }
         }
     })
-    $resolved=Resolve-QualificationShellFilename $observations
-    $script:receipt.filePicker.filenameProvider=$resolved.outline
+    $anchors=@(foreach ($node in $nodes) {
+        $state=$node.Current
+        $owned=(Test-QualificationShellNode $node $Dialog.Scope $walker)
+        $exact=$false
+        if ($owned -and $state.AutomationId -ceq '1148' -and $state.ControlType -in @($types::Edit,$types::ComboBox)) {
+            $exact=$state.Name -cin $names
+            $label=$state.LabeledBy
+            if ($null -ne $label) {
+                $exact=($labelMatches.Count -eq 1 -and $label.Equals($labelMatches[0]) -and
+                    ($exact -or [string]::IsNullOrEmpty($state.Name)))
+            }
+        }
+        @{Node=$node;Role=$state.ControlType.ProgrammaticName;OwnedVisible=$owned;ExactLabel=$exact}
+    })
+    $edits=@(foreach ($anchor in $anchors) {
+        if (-not $anchor.OwnedVisible -or -not $anchor.ExactLabel) { continue }
+        $node=$anchor.Node
+        $direct=$anchor.Role -ceq 'ControlType.Edit'
+        $children=if ($direct) { @($node) } else { @($node.FindAll($desc,$role)) }
+        if (@($children).Count -gt 16) { throw 'native-shell-scope-unbounded' }
+        foreach ($child in $children) {
+            $parent=if (-not $direct) { $controls.GetParent($child) }
+            $linked=$child.Current.ControlType -eq $types::Edit -and
+                ($direct -or ($null -ne $parent -and $parent.Equals($node) -and
+                    (Test-QualificationWithinDialog $child $node $walker)))
+            $owned=(Test-QualificationShellNode $child $Dialog.Scope $walker)
+            $value=$null
+            if ($linked -and $owned) {
+                $null=$child.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$value)
+            }
+            @{Node=$child;Anchor=$node;RecordedRelationship=$linked;OwnedVisible=$owned;Value=$value;
+                ReadOnly=($null -eq $value -or $value.Current.IsReadOnly)}
+        }
+    })
+    $result=Resolve-QualificationShellFilename $anchors $edits $labelMatches.Count $Save
+    $script:receipt.filePicker.filenameProvider=$result.outline
     Assert-QualificationShellDialog $Dialog
-    if ($resolved.ambiguous) { throw 'native-filename-field-not-unique' }
-    if ($null -ne $resolved.candidate) { return $resolved.candidate.Value }
+    if ($result.ambiguous) { throw 'native-filename-field-not-unique' }
+    if ($null -ne $result.candidate) { return $result.candidate }
     return $null
+}
+
+function Confirm-QualificationShellFilename($Dialog,$Previous,[bool] $Save) {
+    $current=Find-QualificationShellFilename $Dialog $Save
+    if ($null -eq $current -or -not $current.Node.Equals($Previous.Node) -or
+        -not $current.Anchor.Equals($Previous.Anchor)) { throw 'native-filename-field-unverified' }
+    return $current.Value
 }
 
 function Read-QualificationShellEditOutline($Dialog) {
@@ -148,15 +207,26 @@ function Test-QualificationShellSaveDefault([string] $Value,[string] $ExpectedLe
 }
 
 function Invoke-QualificationShellControl {
-    param($Dialog,[System.Windows.Automation.AutomationElement] $Node)
+    param($Dialog,[System.Windows.Automation.AutomationElement] $Node,[string] $ExpectedLabel)
+    if ($ExpectedLabel -cnotin @('Open selected PFM','Save new PFM')) { throw 'native-shell-action-unverified' }
     Assert-QualificationShellDialog $Dialog
-    $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
-    if ($null -eq $Node -or -not $Node.Current.IsEnabled -or $Node.Current.IsOffscreen -or
-        $Node.Current.ProcessId -ne $app.Id -or -not (Test-QualificationWithinDialog $Node $Dialog.Scope $walker)) {
+    # A Save collision is deliberately seeded after locating the button.
+    # A stale proxy, renamed action or newly competing button is not the
+    # same exact reviewed affordance, even if it is still in the dialog.
+    $current=Find-QualificationShellControl $Dialog $Dialog.Scope @($ExpectedLabel) @('ControlType.Button')
+    if ($null -eq $Node -or $null -eq $current -or -not $current.Equals($Node)) {
         throw 'native-shell-action-unverified'
     }
     $invoke=$null
-    if (-not $Node.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) {
+    if (-not $current.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) {
+        throw 'native-shell-action-unverified'
+    }
+    Assert-QualificationShellDialog $Dialog
+    $state=$current.Current
+    $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
+    if ($state.Name -cne $ExpectedLabel -or $state.ControlType -ne [System.Windows.Automation.ControlType]::Button -or
+        -not $state.IsEnabled -or $state.IsOffscreen -or $state.ProcessId -ne $app.Id -or
+        -not (Test-QualificationWithinDialog $current $Dialog.Scope $walker)) {
         throw 'native-shell-action-unverified'
     }
     Assert-QualificationShellDialog $Dialog
@@ -230,10 +300,10 @@ function Use-QualificationShellPicker {
     }
     $dialog=@{Scope=$scope;Handle=$handle;Title=$Title}
     try {
-        $value=Wait-QualificationState {
-            param($owned)
-            Find-QualificationShellFilename $owned
-        } 'native-filename-field-unverified' 5 -QualificationProbeArgs @($dialog)
+        $filename=Wait-QualificationState {
+            param($owned,$isSave)
+            Find-QualificationShellFilename $owned $isSave
+        } 'native-filename-field-unverified' 5 -QualificationProbeArgs @($dialog,$save)
     } catch {
         if ($_.Exception.Message -cin @('native-filename-field-unverified','native-filename-field-not-unique')) {
             # The diagnostic is read-only and best effort. Keep the original
@@ -243,6 +313,7 @@ function Use-QualificationShellPicker {
         throw
     }
     if ($save) {
+        $value=Confirm-QualificationShellFilename $dialog $filename $true
         if (-not (Test-QualificationShellSaveDefault $value.Current.Value $leaf $Path)) {
             throw 'native-shell-save-default-unverified'
         }
@@ -256,10 +327,11 @@ function Use-QualificationShellPicker {
         $script:receipt.filePicker.folderWitness=$true
     } else {
         Assert-QualificationShellFixture $Path $FixtureHash
+        $value=Confirm-QualificationShellFilename $dialog $filename $false
         Assert-QualificationShellDialog $dialog
         $value.SetValue($Path)
         $script:receipt.filePicker.filenameValueSet=$true
-        Assert-QualificationShellDialog $dialog
+        $value=Confirm-QualificationShellFilename $dialog $filename $false
         if ($value.Current.Value -cne $Path) { throw 'native-shell-filename-readback-unverified' }
         $script:receipt.filePicker.filenameReadBack=$true
     }
@@ -269,8 +341,7 @@ function Use-QualificationShellPicker {
         param($owned,$label)
         Find-QualificationShellControl $owned $owned.Scope @($label) @('ControlType.Button')
     } 'native-shell-action-unverified' 5 -QualificationProbeArgs @($dialog,$label)
-    $value=Find-QualificationShellFilename $dialog
-    if ($null -eq $value) { throw 'native-filename-field-unverified' }
+    $value=Confirm-QualificationShellFilename $dialog $filename $save
     if ($save) {
         if (-not (Test-QualificationShellSaveDefault $value.Current.Value $leaf $Path)) {
             throw 'native-shell-save-default-unverified'
@@ -290,7 +361,7 @@ function Use-QualificationShellPicker {
         Assert-QualificationShellFixture $Path $FixtureHash
         if ($value.Current.Value -cne $Path) { throw 'native-shell-filename-readback-unverified' }
     }
-    Invoke-QualificationShellControl $dialog $action
+    Invoke-QualificationShellControl $dialog $action $label
     $script:receipt.filePicker.namedActionInvoked=$true
     $null=Wait-QualificationState {
         param($ownedHandle)

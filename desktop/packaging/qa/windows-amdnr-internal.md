@@ -46,16 +46,24 @@ On same-repository changes the separate Windows proof runner builds the spatial 
 The spatial lane uses ordinary Windows Common Item dialogs owned by the
 installed app. It admits only the two exact synthetic PFM inputs in the
 disposable fixture directory, verifies their SHA-256, and writes the path
-through UI Automation's writable ValuePattern only if the documented
-filename Edit (AutomationId 1148) is unique in that owned dialog. The test
-reads that exact value back before using the named Open button. It never
+through UI Automation's writable ValuePattern only when the foreground
+picker exposes one exact owned filename control. The selector requires ID
+1148 and the app's current PFM filename label. It accepts either a direct
+Edit or one Edit under the exact ComboBox in both UIA control and raw views.
+No ID guarantees the provider's role: the
+[Windows SDK header](https://github.com/microsoft/win32metadata/blob/main/generation/WinSDK/RecompiledIdlHeaders/um/dlgs.h#L163-L185)
+assigns 1148 to the traditional filename combo, and the
+[UIA ComboBox contract](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-supportcomboboxcontroltype)
+shows how an editable combo exposes its child. The test revalidates both
+elements and reads that exact field back before the named Open action. It never
 uses the address bar, arbitrary Edit controls, shell-tree traversal,
 clipboard, or keyboard injection in the file picker.
 
-Spatial Open prompts identify the PFM filename. Additional inputs initially
+Spatial Open and Save prompts identify the PFM filename. Additional inputs initially
 open beside the last file the user selected; browsing remains unrestricted.
 Save opens beside the primary input and can suggest a fresh operation-specific
-name. Qualification reads that default without changing it and requires the
+name. Qualification reads that default from the attested Edit without changing it
+(a read-only ValuePattern is sufficient). It requires the
 unique fixture marker in the dialog's file list before invoking the named Save
 button. It checks actual output pixels and unchanged inputs. On a separate
 repeat the late collision is seeded with a valid PFM whose bytes differ from

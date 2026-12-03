@@ -359,6 +359,11 @@ fn choose(
                 .or_else(dialog_error)?;
         }
         dialog.SetTitle(choice.prompt().1).or_else(dialog_error)?;
+        if matches!(choice, Choice::Output) || choice.is_spatial_input() {
+            dialog
+                .SetFileNameLabel(w!("PFM filename:"))
+                .or_else(dialog_error)?;
+        }
         if output && !folder_name {
             dialog
                 .SetDefaultExtension(w!("pfm"))
@@ -367,11 +372,6 @@ fn choose(
                 .SetOkButtonLabel(w!("Save new PFM"))
                 .or_else(dialog_error)?;
         } else if !folder_name {
-            if choice.is_spatial_input() {
-                dialog
-                    .SetFileNameLabel(w!("PFM filename:"))
-                    .or_else(dialog_error)?;
-            }
             dialog
                 .SetOkButtonLabel(w!("Open selected PFM"))
                 .or_else(dialog_error)?;
