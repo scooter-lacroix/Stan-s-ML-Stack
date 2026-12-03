@@ -349,9 +349,17 @@ const graphicsCatalog = {...catalog,components:[...catalog.components,graphicsRe
 export async function verifyNativeManagement({newPage,origin,audit,screenshot,noOverflow}) {
   const qualification=JSON.parse(await readFile(new URL("../../packaging/qa/windows-amdnr-qualification-contract.json",import.meta.url),"utf8"));
   const {image:spec,report:proof,removal:retire}=qualification;
-  const nativeLabels=await readFile(new URL("../../engine/src/windows_native/graphics/dialogs.rs",import.meta.url),"utf8");
-  for (const title of Object.values(qualification.picker)) assert.ok(nativeLabels.includes('w!("'+title+'")'),
-    "The qualification title must be used by the actual native picker source: "+title);
+  const nativeLabels=(await readFile(new URL("../../engine/src/windows_native/graphics/dialogs.rs",import.meta.url),"utf8")).split("#[cfg(test)]")[0];
+  const picker=qualification.picker;
+  assert.deepEqual(Object.keys(picker).sort(),["denoised","openButton","output","outputLeaf","reference","saveButton"]);
+  for (const title of [picker.reference,picker.denoised,picker.output])
+    assert.ok(nativeLabels.includes('w!("'+title+'")'),"Native PFM selector title: "+title);
+  for (const caption of [picker.openButton,picker.saveButton])
+    assert.ok(nativeLabels.includes('SetOkButtonLabel(w!("'+caption+'"))'),"Native PFM action: "+caption);
+  // The default leaf is optional and chosen by the spatial operation, not a
+  // window title. The compiled Win32 tests exercise both absent and occupied leaves.
+  assert.ok(nativeLabels.includes('ImageKind::Mix => "'+picker.outputLeaf+'"'));
+  assert.ok(nativeLabels.includes(".SetFileName(PCWSTR(name.as_ptr()))"));
   const fileContract=await readFile(new URL("../../engine/src/windows_native/graphics/files.rs",import.meta.url),"utf8");
   for (const refusal of [proof.collisionBeforeWrite,proof.collisionAtPublish]) assert.ok(fileContract.includes('"'+refusal+'"'));
   const exact=(region,line)=>region.getByText(line,{exact:true}).waitFor();

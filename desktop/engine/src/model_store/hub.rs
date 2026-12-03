@@ -680,8 +680,8 @@ mod tests {
     }
     #[test]
     fn linked_tree_and_each_local_bound_are_reported_as_partial() {
-        let info: Info = serde_json::from_str(r#"{"tags":["gguf"],"gguf":{"architecture":"llama"}}"#)
-            .unwrap();
+        let info: Info =
+            serde_json::from_str(r#"{"tags":["gguf"],"gguf":{"architecture":"llama"}}"#).unwrap();
         let ctx = VariantContext {
             repo: "unsloth/model",
             revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -717,7 +717,9 @@ mod tests {
             .map(|v| &v.id)
             .eq(complete.iter().map(|v| &v.id)));
 
-        let mut tree: Vec<_> = (0..MAX_TREE - 1).map(|_| file("README.md".into())).collect();
+        let mut tree: Vec<_> = (0..MAX_TREE - 1)
+            .map(|_| file("README.md".into()))
+            .collect();
         tree.push(file("visible.gguf".into()));
         tree.push(file("not-fetched.gguf".into()));
         let (capped_tree, partial) = variant_page(tree, false, &ctx);

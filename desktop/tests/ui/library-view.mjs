@@ -22,6 +22,22 @@ export async function verifyLibraryReplacement(newPage,origin) {
         revision===1?[core("v1"),second]:revision===2?[core("v3"),second]:[second],chosen);
       window.filterLibraryFixture=value=>control.filter(value,"","No matching components.");
       window.applyLibraryFixture(1);
+      window.observeLibraryCategory=()=>{
+        const select=root.querySelector("#catalog-category");
+        const descriptor=Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,"value");
+        const writes=[];
+        Object.defineProperty(select,"value",{...descriptor,set(value){
+          writes.push(value);
+          descriptor.set.call(this,value);
+        }});
+        try {
+          const narrowed=control.filter("","Core","No matching components.");
+          const selected=select.value;
+          const unchanged=control.filter("First","Core","No matching components.");
+          const invalid=control.filter("","unknown category","No matching components.");
+          return {narrowed,selected,unchanged,invalid,rejectedSelection:select.value,writes};
+        } finally { delete select.value; }
+      };
     });
     const list=page.getByRole("list",{name:"Components",exact:true});
     assert.equal(await list.getByRole("listitem").count(),2);
@@ -54,5 +70,10 @@ export async function verifyLibraryReplacement(newPage,origin) {
     assert.equal(await toggled.count(),0);
     assert.equal(await page.getByRole("searchbox").evaluate(el=>el===document.activeElement),true);
     assert.equal(await list.getByRole("listitem").count(),1);
+
+    await page.evaluate(()=>window.applyLibraryFixture(1));
+    const selection=await page.evaluate(()=>window.observeLibraryCategory());
+    assert.deepEqual(selection,{narrowed:1,selected:"Core",unchanged:1,invalid:2,
+      rejectedSelection:"",writes:["Core","unknown category"]});
   } finally {await page.close();}
 }

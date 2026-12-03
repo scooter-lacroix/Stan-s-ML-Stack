@@ -153,9 +153,12 @@ export function createLibrary(root, details) {
       if (previous!==item.status) row.card.querySelector(".library-row-status").textContent=item.status||"Not reported";
     },
     filter(query, value, emptyMessage) {
-      category.value=value;
+      let chosenCategory=category.value;
+      if (chosenCategory!==value) {
+        category.value=value;
+        chosenCategory=category.value;
+      }
       const term=query.trim().toLowerCase();
-      const chosenCategory=category.value;
       let visible=0;
       for (const row of rows.values()) {
         const match=(!chosenCategory||row.item.category===chosenCategory)&&(!term||row.search.includes(term));
