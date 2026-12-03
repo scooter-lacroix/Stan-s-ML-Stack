@@ -485,7 +485,8 @@ async function recordModelsAfterTiming() {
   try {
     const receipt=await uiAutomation("ModelsOnly");
     const fixedStages=["hosted-private-account","native-known-folder","disposable-known-folder-challenge",
-      "installed-inference-menu","initial-empty-native","real-private-store-error","real-private-empty-retry",
+      "installed-inference-menu","installed-model-link","installed-model-library-route","initial-empty-native",
+      "real-private-store-error","real-private-empty-retry","installed-model-marketplace-route",
       "native-marketplace-no-search","complete"];
     assert.ok(fixedStages.includes(receipt.stage) && ["blocked","verified"].includes(receipt.status));
     // Project only the known bounded fields, never arbitrary UI or paths.

@@ -226,10 +226,21 @@ function Find-OwnedRouteTitle {
         'Component library' = 'Search native components'
         'System checks' = 'Frame diagnostics'
         'Guided setup' = 'Continue'
+        'Model library' = 'Browse marketplace'
+        'Model marketplace' = 'Find models'
+    }
+    $modelMarkerRoles=@{
+        'Model library' = [System.Windows.Automation.ControlType]::Hyperlink
+        'Model marketplace' = [System.Windows.Automation.ControlType]::Button
     }
     if (-not $markers.ContainsKey($KnownTitle)) { throw 'Unrecognized owned route title.' }
     $candidate = if ($KnownTitle -ceq 'Component library') { Find-OwnedCatalogSearch }
         else { Find-AppControl $markers[$KnownTitle] }
+    if ($null -ne $candidate -and $modelMarkerRoles.ContainsKey($KnownTitle)) {
+        $current=$candidate.Current
+        if ($current.Name -cne $markers[$KnownTitle] -or $current.ControlType -ne $modelMarkerRoles[$KnownTitle] -or
+            $current.IsOffscreen -or -not $current.IsEnabled) { return }
+    }
     $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
     for ($depth=0;$depth -lt 8 -and $null -ne $candidate -and -not $candidate.Equals($automation);$depth++) {
         if ($candidate.Current.Name -ceq $KnownTitle) { return $candidate }

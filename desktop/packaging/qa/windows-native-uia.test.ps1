@@ -304,6 +304,31 @@ $automation.Named['Guided setup']=$navGuide
 if ($null -ne (Find-OwnedRouteTitle 'Guided setup')) { throw 'A chrome link alone was accepted as a rendered route.' }
 $automation.Named['Continue']=$continue
 if (-not $guideMain.Equals((Find-OwnedRouteTitle 'Guided setup'))) { throw 'Did not attest the actual guide route behind its identically named chrome link.' }
+
+# The installed Models flow invokes this same shared helper (not its own
+# title matcher). Both former unsupported names must work with the actual
+# named Main + distinct persistent route controls emitted by model-catalog.
+foreach ($modelRoute in @(
+    @{title='Model library';marker='Browse marketplace';role=$link},
+    @{title='Model marketplace';marker='Find models';role=$button})) {
+    $nav=New-Node $modelRoute.title $link
+    $main=New-Node $modelRoute.title $group
+    $wrong=New-Node $modelRoute.marker $text
+    $wrong.Parent=$main
+    $actual=New-Node $modelRoute.marker $modelRoute.role
+    $actual.Parent=$main
+    $automation.Named[$modelRoute.title]=$nav
+    $automation.Named.Remove($modelRoute.marker)
+    if ($null -ne (Find-OwnedRouteTitle $modelRoute.title)) { throw 'A menu link alone was accepted as a model route.' }
+    $automation.Named[$modelRoute.marker]=$wrong
+    if ($null -ne (Find-OwnedRouteTitle $modelRoute.title)) { throw 'Inert route-marker text was accepted.' }
+    $automation.Named[$modelRoute.marker]=$actual
+    $actual.IsOffscreen=$true
+    if ($null -ne (Find-OwnedRouteTitle $modelRoute.title)) { throw 'An offscreen marker was accepted.' }
+    $actual.IsOffscreen=$false
+    if (-not $main.Equals((Find-OwnedRouteTitle $modelRoute.title))) { throw 'Expected the visible named Main containing the real model route control.' }
+}
+'Production Model library and Model marketplace routing requires actual, visible route-specific controls in their named content.'
 $recipe='AMD ROCm SDK'
 $recipeRow=New-Node $recipe $button
 $recipeTitle=New-Node $recipe $text

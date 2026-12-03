@@ -61,8 +61,15 @@ function Invoke-InstalledModelLibrary {
         if ([IO.File]::Exists($modelRoot) -or [IO.Directory]::Exists($modelRoot)) {return $proof}
         $proof.stage='installed-inference-menu'
         Invoke-ModelNativeClick @('Inference') @('ControlType.Button','ControlType.CheckBox','ControlType.TreeItem','ControlType.Group')
+        $proof.stage='installed-model-link'
         Invoke-ModelNativeClick @('Model library Manage your local model files','Model library') @('ControlType.Hyperlink')
-        $null=Wait-AppState { Find-OwnedRouteTitle 'Model library' } 'real Models page heading'
+        $proof.stage='installed-model-library-route'
+        $null=Wait-AppState {
+            [RustyQaKeys]::AssertForeground($window)
+            $route=Find-OwnedRouteTitle 'Model library'
+            [RustyQaKeys]::AssertForeground($window)
+            $route
+        } 'real Models page heading'
         $proof.stage='initial-empty-native'
         $null=Wait-ModelNamed @('Model files belong to this Windows app, not to a WSL distribution.') @('ControlType.Text')
         Assert-ModelEmpty
@@ -93,7 +100,14 @@ function Invoke-InstalledModelLibrary {
         Assert-ModelEmpty
         $proof.stage='native-marketplace-no-search'
         Invoke-ModelNativeClick @('Browse marketplace') @('ControlType.Hyperlink')
-        $null=Wait-AppState { Find-OwnedRouteTitle 'Model marketplace' } 'real Marketplace page heading'
+        $proof.stage='installed-model-marketplace-route'
+        $null=Wait-AppState {
+            [RustyQaKeys]::AssertForeground($window)
+            $route=Find-OwnedRouteTitle 'Model marketplace'
+            [RustyQaKeys]::AssertForeground($window)
+            $route
+        } 'real Marketplace page heading'
+        $proof.stage='native-marketplace-no-search'
         $null=Wait-ModelNamed @('Find models') @('ControlType.Button')
         Invoke-ModelNativeClick @('Open model library') @('ControlType.Hyperlink')
         Assert-ModelEmpty
