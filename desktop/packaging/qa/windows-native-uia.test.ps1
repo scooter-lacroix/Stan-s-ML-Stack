@@ -25,6 +25,8 @@ namespace System.Windows.Automation {
         public static readonly ControlType Edit = new ControlType("ControlType.Edit");
         public static readonly ControlType Button = new ControlType("ControlType.Button");
         public static readonly ControlType Group = new ControlType("ControlType.Group");
+        public static readonly ControlType Custom = new ControlType("ControlType.Custom");
+        public static readonly ControlType Document = new ControlType("ControlType.Document");
         public static readonly ControlType Text = new ControlType("ControlType.Text");
         public string ProgrammaticName { get; private set; }
         private ControlType(string name) { ProgrammaticName = name; }
@@ -46,6 +48,7 @@ namespace System.Windows.Automation {
         public int ValueReads;
         public int ValueCap = 10000;
         public int WholeCap = 10000;
+        public int LastTextLimit;
         public bool SupportsText = true;
         public bool SupportsValue = true;
         public bool ValueReadOnly = true;
@@ -80,15 +83,26 @@ namespace System.Windows.Automation {
     }
     public sealed class TreeWalker {
         public static readonly TreeWalker RawViewWalker = new TreeWalker();
-        public AutomationElement GetParent(AutomationElement child) { return child.Parent; }
+        public AutomationElement GetParent(AutomationElement child) { return child == null ? null : child.Parent; }
+        private AutomationElement Sibling(AutomationElement child, int offset) {
+            if (child.Parent == null) return null;
+            var siblings = child.Parent.Children;
+            var current = Array.IndexOf(siblings,child);
+            var next = current + offset;
+            return current >= 0 && next >= 0 && next < siblings.Length ? siblings[next] : null;
+        }
+        public AutomationElement GetPreviousSibling(AutomationElement child) { return Sibling(child,-1); }
+        public AutomationElement GetNextSibling(AutomationElement child) { return Sibling(child,1); }
     }
     public sealed class AutomationElement {
         public const string NameProperty = "Name";
+        public const string AutomationIdProperty = "AutomationId";
         public const string ControlTypeProperty = "ControlType";
         public const string HasKeyboardFocusProperty = "HasKeyboardFocus";
         public AutomationElement Current { get { return this; } }
         public ControlType ControlType { get; private set; }
-        public string Name { get; private set; }
+        public string Name { get; set; }
+        public string AutomationId { get; set; }
         public bool IsEnabled { get; set; } = true;
         public bool IsKeyboardFocusable { get; set; } = true;
         public bool HasKeyboardFocus { get; set; }
@@ -108,6 +122,17 @@ namespace System.Windows.Automation {
             }
             return null;
         }
+        public AutomationElement[] FindAll(TreeScope scope, PropertyCondition condition) {
+            if (scope != TreeScope.Descendants || (condition.Property != NameProperty && condition.Property != AutomationIdProperty))
+                throw new InvalidOperationException("Expected exact name or ID in descendants.");
+            var result = new System.Collections.Generic.List<AutomationElement>();
+            foreach (var child in Children) {
+                var value = condition.Property == NameProperty ? child.Name : child.AutomationId;
+                if (String.Equals(value, (string)condition.Value, StringComparison.Ordinal)) result.Add(child);
+                result.AddRange(child.FindAll(scope,condition));
+            }
+            return result.ToArray();
+        }
         public bool TryGetCurrentPattern(object pattern, out object value) {
             value = null;
             if (Document == null) return false;
@@ -123,7 +148,10 @@ namespace System.Windows.Automation {
         private readonly string payload;
         public TestRange(TestDocument source, string text) { document=source; payload=text; }
         public object GetAttributeValue(object attribute) { return document.RangeReadOnly; }
-        public string GetText(int requested) { return payload.Substring(0,Math.Min(Math.Min(requested,document.WholeCap),payload.Length)); }
+        public string GetText(int requested) {
+            document.LastTextLimit=requested;
+            return payload.Substring(0,Math.Min(Math.Min(requested,document.WholeCap),payload.Length));
+        }
     }
 }
 '@
@@ -679,3 +707,124 @@ try {
     if ($failure -notmatch 'not a directory') { throw 'A file must not be mistaken for an absent or valid managed store.' }
 } finally { [IO.Directory]::Delete($exactRoot,$true) }
 'Production native managed-store presence probe is read-only and refuses invalid path types.'
+
+
+# Exercise the installed Models helpers themselves; stub only the provider's
+# AX tree, TextPattern and the already-verified owned foreground window.
+& {
+    . (Join-Path $PSScriptRoot 'windows-native-model-library.ps1')
+    function Set-ModelTestChildren($parent,[object[]]$children) {
+        $parent.Children=[System.Windows.Automation.AutomationElement[]]$children
+        foreach($child in $children){$child.Parent=$parent}
+    }
+    function ModelTestText($control,[string]$value) {
+        $control.Document=[System.Windows.Automation.TestDocument]::new()
+        $control.Document.Text=$value
+    }
+    $custom=[System.Windows.Automation.ControlType]::Custom
+    $documentRole=[System.Windows.Automation.ControlType]::Document
+    $automation=New-Node 'Rusty Stack' $group
+    $library=New-Node 'Model library' $group
+    $navigation=New-Node 'Browse marketplace' $link
+    $tabs=New-Node 'Library views' $group
+    $noteText='Model files belong to this Windows app, not to a WSL distribution.'
+    $note=New-Node '' $custom
+    ModelTestText $note $noteText.Replace('not to a',("not"+[char]13+[char]10+"to a"))
+    $installed=New-Node 'Installed models' $group
+    $heading=New-Node 'Installed models' $text
+    $status=New-Node '' $group
+    $status.AutomationId='model-store-status'
+    $separator=[char]0x00b7
+    $zero="Page 1 $separator 0 models shown $separator 0 B in listed files"
+    ModelTestText $status $zero
+    $header=New-Node '' $group
+    Set-ModelTestChildren $header @($heading,$status)
+    $emptyText='No managed model files are recorded here. Start by finding a model in the marketplace.'
+    $empty=New-Node '' $text
+    ModelTestText $empty $emptyText
+    $refresh=New-Node 'Refresh library' $button
+    $actions=New-Node '' $group
+    Set-ModelTestChildren $actions @($refresh)
+    $results=New-Node '' $group
+    Set-ModelTestChildren $results @($empty,$actions)
+    Set-ModelTestChildren $installed @($header,$results)
+    Set-ModelTestChildren $tabs @($navigation)
+    Set-ModelTestChildren $library @($note,$tabs,$installed)
+    # Identically worded but unrelated chrome and editable/ambient content.
+    $other=New-Node 'Other view' $documentRole
+    ModelTestText $other $zero
+    $outside=New-Node $emptyText $text
+    Set-ModelTestChildren $other @($outside)
+    Set-ModelTestChildren $automation @($library,$other)
+    $proof=@{emptyWitness=@{}}
+    if($null -ne (Find-ModelNamed $installed @($zero) @('ControlType.Text','ControlType.StatusBar'))){
+        throw 'Expected the original exact-Name-only matcher to miss the real unnamed status.'
+    }
+    Assert-ModelEmpty $proof 'initial'
+    $first=$proof.emptyWitness.initial
+    if($first.storage -cne 'readonly-text' -or $first.empty -cne 'readonly-text' -or
+        $first.zero -cne 'readonly-text' -or -not $first.paired -or $status.Document.LastTextLimit -ne 192){
+        throw 'The real empty/zero pair was not independently proved through the bounded owned text surfaces.'
+    }
+    $status.AutomationId=''
+    if(-not (Read-ModelEmptyWitness $proof 'return')){
+        throw 'The exactly owned live-status neighbor should work without an exposed DOM ID.'
+    }
+    $status.AutomationId='model-store-status'
+    $note.Name=$noteText; $empty.Name=$emptyText; $status.Name=$zero
+    if(-not (Read-ModelEmptyWitness $proof 'retry') -or $proof.emptyWitness.retry.zero -cne 'exact-name'){
+        throw 'Plain exact UIA names remain valid under the same owned scopes.'
+    }
+    $note.Name=''; $empty.Name=''; $status.Name=''
+    $status.Document.Text=$zero.Replace('0 models','1 models')
+    if((Read-ModelEmptyWitness $proof 'retry') -or $proof.stage -cne 'retry-zero-status' -or
+          $proof.emptyWitness.retry.empty -ne 'readonly-text' -or $proof.emptyWitness.retry.paired){
+        throw 'A real empty message was wrongly paired with a nonzero status.'
+    }
+    $status.Document.Text=$zero
+    $empty.Document.Text='Checking your local model library...'
+    if((Read-ModelEmptyWitness $proof 'retry') -or $proof.stage -cne 'retry-empty-copy' -or
+         $proof.emptyWitness.retry.zero -ne 'readonly-text' -or $proof.emptyWitness.retry.paired){
+        throw 'Two partial states from different polls were incorrectly paired.'
+    }
+    $empty.Document.Text=$emptyText
+    $status.Document.RangeReadOnly=$false
+    if(Read-ModelEmptyWitness $proof 'return'){throw 'Writable fallback text must never qualify.'}
+    $status.Document.RangeReadOnly=$true
+    $status.Document.Text=$zero+(' '*192)
+    if(Read-ModelEmptyWitness $proof 'return'){throw 'A truncated TextPattern return cannot qualify.'}
+    $status.Document.Text=$zero
+    $status.IsOffscreen=$true
+    if(Read-ModelEmptyWitness $proof 'return'){throw 'Hidden/stale text cannot qualify.'}
+    $status.IsOffscreen=$false
+    if((Test-ModelTextCandidate $other $library $zero) -or $other.Document.RangeReads -ne 0){
+        throw 'An unowned page/document cannot be read or used as a fallback proof.'
+    }
+    $note.Document.Text='This library belongs to the Flatpak.'
+    if((Read-ModelEmptyWitness $proof 'initial') -or $proof.stage -cne 'initial-native-storage'){
+        throw 'A different target did not fail at its exact storage witness.'
+    }
+    $note.Document.Text=$noteText
+    $duplicate=New-Node '' $group
+    $duplicate.AutomationId='model-store-status'
+    ModelTestText $duplicate $zero
+    Set-ModelTestChildren $header @($heading,$status,$duplicate)
+    $rejected=$false
+    try {$null=Read-ModelEmptyWitness $proof 'return'}catch{$rejected=$_.Exception.Message -ceq 'The owned model status ID was ambiguous.'}
+    if(-not $rejected){throw 'Ambiguous status IDs may not select a matching provider arbitrarily.'}
+    Set-ModelTestChildren $header @($heading,$status)
+    $otherLibrary=New-Node 'Model library' $group
+    $routeReads=0
+    function Find-OwnedRouteTitle($wantedTitle) {
+        $script:modelWitnessTestRouteReads++
+        if($wantedTitle -cne 'Model library'){return}
+        if($script:modelWitnessTestRouteReads -eq 1){return $library}
+        return $otherLibrary
+    }
+    $script:modelWitnessTestRouteReads=0
+    if((Read-ModelEmptyWitness $proof 'return') -or $proof.stage -cne 'return-paired-empty'){
+        throw 'An old matching view replaced during sampling must not prove current emptiness.'
+    }
+    Remove-Variable -Scope Script modelWitnessTestRouteReads
+    'Installed Models witness rejects other routes, partial pairs, truncation, ambiguity and unowned/writable text; direct and readonly same-view evidence passed.'
+}

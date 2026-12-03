@@ -17,7 +17,10 @@
   "picker": {
     "reference": "Choose the reference PFM before denoising",
     "denoised": "Choose the already-denoised PFM",
-    "output": "Save as a new RGB PFM (no overwrite)"
+    "output": "Save as a new RGB PFM (no overwrite)",
+    "outputLeaf": "rusty-mix-output.pfm",
+    "openButton": "Open selected PFM",
+    "saveButton": "Save new PFM"
   },
   "report": {
     "scope": "Last native operation",

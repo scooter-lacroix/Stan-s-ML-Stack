@@ -4,7 +4,12 @@ use super::{
     files::{LockedPfm, NewPfm},
     image_progress, ImageKind, Observer,
 };
-use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+use std::{
+    ffi::OsString,
+    io,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+};
 use tokio::sync::watch;
 use windows::{
     core::{w, Interface, PCWSTR},
@@ -16,9 +21,9 @@ use windows::{
         },
         UI::Shell::{
             Common::COMDLG_FILTERSPEC, FileOpenDialog, FileSaveDialog, IFileDialog,
-            IFileOpenDialog, IFileSaveDialog, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST,
-            FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_NODEREFERENCELINKS, FOS_OVERWRITEPROMPT,
-            FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+            IFileOpenDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
+            FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+            FOS_NODEREFERENCELINKS, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
         },
     },
 };
@@ -64,7 +69,12 @@ pub(super) fn choose_paths(
     let Some(inputs) = choose_inputs(hwnd, fields, cancel, progress)? else {
         return Ok(None);
     };
-    let Some(output) = choose_if_active(hwnd, Choice::Output, cancel, progress)? else {
+    // Start Save in the folder the user explicitly chose for the primary
+    // input. The native dialog remains freely navigable and owns all paths.
+    let suggestion = inputs
+        .first()
+        .and_then(|(_, input)| SaveSuggestion::from_input(kind, input.path()));
+    let Some(output) = choose_if_active(hwnd, Choice::Output, cancel, progress, suggestion)? else {
         return Ok(None);
     };
     Ok(Some(Picked {
@@ -107,7 +117,8 @@ pub(super) fn choose_temporal_paths(
     let Some(inputs) = choose_inputs(hwnd, temporal_input_fields(carry), cancel, progress)? else {
         return Ok(None);
     };
-    let Some(output) = choose_if_active(hwnd, Choice::TemporalOutput, cancel, progress)? else {
+    let Some(output) = choose_if_active(hwnd, Choice::TemporalOutput, cancel, progress, None)?
+    else {
         return Ok(None);
     };
     Ok(Some(PickedTemporal { inputs, output }))
@@ -139,7 +150,7 @@ fn choose_inputs(
 ) -> Result<Option<Vec<(&'static str, LockedPfm)>>, String> {
     let mut inputs = Vec::with_capacity(fields.len());
     for &(field, flag) in fields {
-        let Some(path) = choose_if_active(hwnd, field, cancel, progress)? else {
+        let Some(path) = choose_if_active(hwnd, field, cancel, progress, None)? else {
             return Ok(None);
         };
         inputs.push((flag, LockedPfm::open(path)?));
@@ -152,12 +163,13 @@ fn choose_if_active(
     choice: Choice,
     cancel: &watch::Receiver<bool>,
     progress: &Observer,
+    suggestion: Option<SaveSuggestion<'_>>,
 ) -> Result<Option<PathBuf>, String> {
     if *cancel.borrow() {
         return Ok(None);
     }
     image_progress(progress, choice.prompt().0);
-    choose(hwnd, choice)
+    choose(hwnd, choice, suggestion)
 }
 
 #[derive(Clone, Copy)]
@@ -235,7 +247,39 @@ impl Choice {
     }
 }
 
-fn choose(hwnd: HWND, choice: Choice) -> Result<Option<PathBuf>, String> {
+struct SaveSuggestion<'a> {
+    folder: &'a Path,
+    leaf: Option<&'static str>,
+}
+
+impl<'a> SaveSuggestion<'a> {
+    fn from_input(kind: ImageKind, input: &'a Path) -> Option<Self> {
+        let folder = input.parent()?;
+        let leaf = match kind {
+            ImageKind::Mix => "rusty-mix-output.pfm",
+            ImageKind::Transfer => "rusty-transfer-output.pfm",
+            ImageKind::Residual => "rusty-residual-output.pfm",
+            ImageKind::Temporal => return None,
+        };
+        // A suggestion, not a reservation. Selecting/publishing still
+        // rechecks the actual path and cannot overwrite a file or folder.
+        let leaf = match folder.join(leaf).symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(leaf),
+            _ => None,
+        };
+        Some(Self { folder, leaf })
+    }
+}
+
+fn wide(what: &std::ffi::OsStr) -> Vec<u16> {
+    what.encode_wide().chain([0]).collect()
+}
+
+fn choose(
+    hwnd: HWND,
+    choice: Choice,
+    suggestion: Option<SaveSuggestion<'_>>,
+) -> Result<Option<PathBuf>, String> {
     fn dialog_error<T>(error: windows::core::Error) -> Result<T, String> {
         Err(format!(
             "Windows could not complete the graphics file dialog (0x{:08x}).",
@@ -292,6 +336,27 @@ fn choose(hwnd: HWND, choice: Choice) -> Result<Option<PathBuf>, String> {
             dialog
                 .SetDefaultExtension(w!("pfm"))
                 .or_else(dialog_error)?;
+            dialog
+                .SetOkButtonLabel(w!("Save new PFM"))
+                .or_else(dialog_error)?;
+            if let Some(suggestion) = suggestion {
+                let folder = wide(suggestion.folder.as_os_str());
+                let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(folder.as_ptr()), None)
+                    .or_else(dialog_error)?;
+                // This is the explicit primary input's folder in the same
+                // operation, not a forced preference across dialog sessions.
+                dialog.SetFolder(&item).or_else(dialog_error)?;
+                if let Some(leaf) = suggestion.leaf {
+                    let name = wide(std::ffi::OsStr::new(leaf));
+                    dialog
+                        .SetFileName(PCWSTR(name.as_ptr()))
+                        .or_else(dialog_error)?;
+                }
+            }
+        } else if !folder_name {
+            dialog
+                .SetOkButtonLabel(w!("Open selected PFM"))
+                .or_else(dialog_error)?;
         }
         if let Err(error) = dialog.Show(Some(hwnd)) {
             if error.code().0 == CANCELED_HRESULT {
@@ -334,6 +399,34 @@ mod tests {
                 "--history"
             ]
         );
+    }
+
+    #[test]
+    fn save_suggests_only_a_new_name_in_the_explicit_input_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.pfm");
+        std::fs::write(&source, b"immutable fixture").unwrap();
+        let suggested = SaveSuggestion::from_input(ImageKind::Mix, &source).unwrap();
+        assert_eq!(suggested.folder, dir.path());
+        assert_eq!(suggested.leaf, Some("rusty-mix-output.pfm"));
+        std::fs::write(
+            dir.path().join(suggested.leaf.unwrap()),
+            b"do not overwrite",
+        )
+        .unwrap();
+        assert_eq!(
+            SaveSuggestion::from_input(ImageKind::Mix, &source)
+                .unwrap()
+                .leaf,
+            None
+        );
+        assert_eq!(
+            SaveSuggestion::from_input(ImageKind::Transfer, &source)
+                .unwrap()
+                .leaf,
+            Some("rusty-transfer-output.pfm")
+        );
+        assert!(SaveSuggestion::from_input(ImageKind::Temporal, &source).is_none());
     }
 
     #[test]

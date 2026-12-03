@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {requiredNativeRecipes,validateNativeDefault,validateNativeReadOnly,validateNativeStoreSnapshots} from "./windows-native-installed-evidence.mjs";
+import {projectNativeModelLibrary,requiredNativeRecipes,validateNativeDefault,validateNativeReadOnly,validateNativeStoreSnapshots} from "./windows-native-installed-evidence.mjs";
 
 const defaultView = () => ({route:"NativeDefault",target:"Windows (this PC)",selectionMethod:"SelectionPattern",
   status:"Ready to check this PC",readOnly:true,nativeKeys:[]});
@@ -46,4 +46,35 @@ test("compares hashed user/machine PATH and refuses pre-existing or modified man
     const candidate=snapshots(); edit(candidate);
     assert.throws(()=>validateNativeStoreSnapshots(candidate));
   }
+});
+
+const emptyModelView=()=>({route:true,index:true,storage:"exact-name",empty:"exact-name",zero:"readonly-text",paired:true});
+const modelReceipt=()=>({schema:1,route:"ModelsOnly",status:"verified",stage:"complete",menu:"owned-native-input",
+  storageScope:"known-folder-windows-local-app-data",initialEmptyBeforeMarker:true,challengeLeaf:"model-directory",
+  expectedStoreReadRefused:true,recoveredEmptyCount:0,storeCreatedOnRead:false,
+  marketplace:"form-present-no-search-submitted",modelDownload:false,selectedWslTested:false,inference:false,
+  emptyWitness:{initial:emptyModelView(),retry:emptyModelView(),return:emptyModelView()}});
+test("installed model qualification requires simultaneous real empty and zero on first, retry, and return",()=>{
+  assert.equal(projectNativeModelLibrary(modelReceipt()).status,"verified");
+  for(const edit of [
+    x=>{delete x.emptyWitness.return;},x=>{x.emptyWitness.retry.paired=false;},x=>{x.emptyWitness.initial.route=false;},
+    x=>{x.emptyWitness.retry.empty="unseen";},x=>{x.emptyWitness.return.zero="unseen";},
+    x=>{x.emptyWitness.initial.storage="unseen";},x=>{x.emptyWitness.initial.zero="guessed";},
+    x=>{x.modelDownload=true;},x=>{x.selectedWslTested=true;},x=>{x.inference=true;}
+  ]){
+    const candidate=modelReceipt(); edit(candidate);
+    assert.throws(()=>projectNativeModelLibrary(candidate));
+  }
+});
+test("blocked Models output retains only fixed phase and scoped witness flags, never raw status or paths",()=>{
+  const candidate=modelReceipt();
+  candidate.status="blocked"; candidate.stage="initial-zero-status";candidate.raw="private path";
+  candidate.emptyWitness={initial:{...emptyModelView(),zero:"private path",paired:false,raw:"private path"},arbitrary:"private path"};
+  const report=projectNativeModelLibrary(candidate);
+  assert.equal(report.status,"blocked");
+  assert.equal(report.stage,"initial-zero-status");
+  assert.deepEqual(report.emptyWitness,{initial:{...emptyModelView(),zero:"unseen",paired:false}});
+  assert.doesNotMatch(JSON.stringify(report),/private path/);
+  candidate.stage="private path";
+  assert.throws(()=>projectNativeModelLibrary(candidate));
 });

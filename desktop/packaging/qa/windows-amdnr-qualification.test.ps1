@@ -166,6 +166,38 @@ Assert-QualificationCase ([RustyAmdNrQaNative]::IsFilenameComboEdit([IntPtr]::Ze
 $nativeClosure=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Set-QualificationFilename')
 Assert-QualificationCase ($nativeClosure -cmatch '\[RustyAmdNrQaNative\]::HasClosed\(\$oldOwnedDialog\)') $true
 
+# Exercise the actual no-edit spatial selector policy; do not simulate an
+# installed Shell provider or assume it exposes a particular role.
+$selection=Import-QualificationDefinitions 'windows-amdnr-shell-picker.ps1' @(
+    'Resolve-QualificationShellMatch','Get-QualificationFileLeafNames','Use-QualificationShellPicker',
+    'Enter-QualificationScratchInShell','Invoke-QualificationShellControl','Get-QualificationShellFixturePath')
+. ([scriptblock]::Create($selection -join [Environment]::NewLine))
+$opened='reference-4bb44cf2c67444efb939e274aaec258f.pfm'
+$names=Get-QualificationFileLeafNames $opened
+$allowed=@{Owned=$true;Enabled=$true;Name=$names[1];Role='ControlType.ListItem';Node='actual synthetic list item'}
+$wrongName=@{Owned=$true;Enabled=$true;Name=$names[1]+'.exe';Role='ControlType.ListItem'}
+$wrongRole=@{Owned=$true;Enabled=$true;Name=$names[1];Role='ControlType.Edit'}
+$wrongWindow=@{Owned=$false;Enabled=$true;Name=$names[1];Role='ControlType.ListItem'}
+$disabled=@{Owned=$true;Enabled=$false;Name=$names[1];Role='ControlType.ListItem'}
+$role=@('ControlType.ListItem','ControlType.DataItem')
+Assert-QualificationCase (Resolve-QualificationShellMatch @($wrongName,$wrongRole,$wrongWindow,$disabled,$allowed) $names $role).Node 'actual synthetic list item'
+Assert-QualificationCase ($null -eq (Resolve-QualificationShellMatch @($wrongName,$wrongRole,$wrongWindow,$disabled) $names $role)) $true
+try { Resolve-QualificationShellMatch @($allowed,$allowed) $names $role; throw 'Accepted duplicate file candidates.' }
+catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'native-shell-control-ambiguous' }
+foreach ($bad in @('../reference.pfm','reference.pfm.exe','..','some folder.pfm',('reference.pfm'+[char]10))) {
+    try { Get-QualificationFileLeafNames $bad; throw 'Accepted unscoped name.' }
+    catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'native-shell-fixture-invalid' }
+}
+if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+    Assert-QualificationCase (Get-QualificationShellFixturePath ('D:\qa\'+$opened) 'D:\qa') $opened
+    try { Get-QualificationShellFixturePath ('D:\elsewhere\'+$opened) 'D:\qa'; throw 'Accepted outside folder.' }
+    catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'native-shell-fixture-invalid' }
+}
+$probeCode=$selection -join [Environment]::NewLine
+Assert-QualificationCase ($probeCode -cmatch '(SendInput|::Press\(|::Type\(|ValuePattern|SetValue\(|FilenameAccessKey|SendKeys|Clipboard)') $false
+Assert-QualificationCase ($probeCode -cmatch '\$selection\.Select\(\)' -and
+    $probeCode -cmatch '\$invoke\.Invoke\(\)' -and $probeCode -cmatch '::HasClosed\(\$ownedHandle\)') $true
+
 # Exercise only the bounded diagnostic formatter; these synthetic captions
 # never stand in for an installed WARP result.
 $warpRecipe='AMDNR image stages'

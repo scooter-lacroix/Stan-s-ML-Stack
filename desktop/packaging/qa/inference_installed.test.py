@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
-from inference_installed import DESTINATIONS, FLATPAK_OFFLINE, MISSING_RUNTIME, NO_BASELINE
+from inference_installed import DESTINATIONS, FLATPAK_OFFLINE, MISSING_RUNTIME, NO_BASELINE, NO_VERIFIED_RUNTIME
 from inference_installed import operate, paths_without_runtime_or_models, selected_source
 
 
@@ -57,10 +57,13 @@ class TestReadOnlyPolicy(unittest.TestCase):
                 self.assertEqual(window.pointer_actions, ["Send prompt"])
                 self.assertTrue(result["nativeSendAttemptInert"])
                 self.assertFalse(result["liveInferenceTested"])
+                self.assertEqual(list(window.evidence.get("inferenceInventoryStatus", {})),
+                                 [] if flatpak else ["first", "reopened"])
         for fault, code in (("enabled-send", "inference-unready-send-enabled"),
                             ("accepts-text", "inference-unready-prompt-accepted-text"),
                             ("tuning-review", "inference-unqualified-benchmark-or-profile-exposed"),
                             ("no-native-baseline", "inference-tuning-native-baseline-proof-missing"),
+                            ("unsettled-native-inventory", "inference-inventory-not-stable"),
                             ("duplicate-link", "inference-menu-destination-ambiguous")):
             with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, code):
                 self.exercise(FakeWindow(False, fault), False)
@@ -76,8 +79,9 @@ class FakeWindow:
         self.flatpak, self.fault = flatpak, fault
         self.route, self.active, self.open, self.count = "", "", False, 0
         self.visits, self.pointer_actions = [], []
+        self.evidence = {}
         states = {name: name for name in ("SHOWING", "ENABLED", "SENSITIVE", "EDITABLE", "FOCUSED")}
-        roles = {name: name for name in ("TEXT", "LINK", "PUSH_BUTTON", "HEADING", "ENTRY")}
+        roles = {name: name for name in ("TEXT", "STATUS_BAR", "LINK", "PUSH_BUTTON", "HEADING", "ENTRY")}
         self.atspi = SimpleNamespace(StateType=SimpleNamespace(**states), Role=SimpleNamespace(**roles),
                                      ScrollType=SimpleNamespace(ANYWHERE=None))
 
@@ -86,7 +90,7 @@ class FakeWindow:
         shown = {
             "services": ["Inference services", target, "No service running"]
             + ([FLATPAK_OFFLINE, "Your model library"] if self.flatpak else
-               ["Runtime inventory", MISSING_RUNTIME, "No verified runtimes were found on this target.", "Review service launch"]),
+               ["Runtime inventory", MISSING_RUNTIME, "Review service launch"]),
             "playground": ["Playground", target,
                            FLATPAK_OFFLINE if self.flatpak else "No managed local service is ready. Start one from Inference services.",
                            "Start a ready local service to send a prompt.", "Prompt", "Send prompt",
@@ -118,6 +122,14 @@ class FakeWindow:
         return SimpleNamespace(get_state_set=lambda: SimpleNamespace(contains=flags.__contains__),
                                get_component_iface=lambda: SimpleNamespace(scroll_to=lambda _: None, grab_focus=grab_focus),
                                get_text_iface=lambda: SimpleNamespace(get_character_count=lambda: self.count))
+
+    def fixed_text_witnesses(self, expected):
+        require(self.route == "services" and not self.flatpak and expected == {
+            "settled": (NO_VERIFIED_RUNTIME, ("STATUS_BAR",), True),
+        }, "unexpected-fixed-inference-status-query")
+        actual = self.fault != "unsettled-native-inventory"
+        return {"settled": {"projection": "statusText" if actual else "none",
+                            "showing": actual, "inViewport": actual}}
 
     def disclosure(self, label):
         require(label == "Inference", "unexpected-disclosure")

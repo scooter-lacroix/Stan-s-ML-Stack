@@ -13,7 +13,7 @@ import {measurePresentMon} from "./windows-native-presentmon.mjs";
 import {validateUiaFrameReceipt,validateUiaFrameViewport} from "./windows-native-uia-frames.mjs";
 import {classifyOwnedProfile} from "./windows-native-profile.mjs";
 import {compactGuideEvidence,isCompactGuideClient} from "./windows-native-compact-guide.mjs";
-import {requiredNativeRecipes,validateNativeDefault,validateNativeReadOnly,validateNativeStoreSnapshots} from "./windows-native-installed-evidence.mjs";
+import {projectNativeModelLibrary,requiredNativeRecipes,validateNativeDefault,validateNativeReadOnly,validateNativeStoreSnapshots} from "./windows-native-installed-evidence.mjs";
 
 const [appPath,out,profile] = process.argv.slice(2);
 assert.equal(process.platform,"win32","Run Windows native QA on a real Windows runner.");
@@ -483,24 +483,8 @@ async function recordModelsAfterTiming() {
   const fallback={schema:1,route:"ModelsOnly",status:"blocked",stage:"owned-uia-transport",
     modelDownload:false,selectedWslTested:false,inference:false};
   try {
-    const receipt=await uiAutomation("ModelsOnly");
-    const fixedStages=["hosted-private-account","native-known-folder","disposable-known-folder-challenge",
-      "installed-inference-menu","installed-model-link","installed-model-library-route","initial-empty-native",
-      "real-private-store-error","real-private-empty-retry","installed-model-marketplace-route",
-      "native-marketplace-no-search","complete"];
-    assert.ok(fixedStages.includes(receipt.stage) && ["blocked","verified"].includes(receipt.status));
-    // Project only the known bounded fields, never arbitrary UI or paths.
-    evidence.modelLibrary={...fallback,stage:receipt.stage};
-    if(receipt.status==="verified"){
-      assert.ok(receipt.stage==="complete" && receipt.menu==="owned-native-input" &&
-        receipt.storageScope==="known-folder-windows-local-app-data" &&
-        receipt.initialEmptyBeforeMarker===true && ["app-directory","model-directory"].includes(receipt.challengeLeaf) &&
-        receipt.expectedStoreReadRefused===true && receipt.recoveredEmptyCount===0 &&
-        receipt.storeCreatedOnRead===false && receipt.marketplace==="form-present-no-search-submitted" &&
-        receipt.modelDownload===false && receipt.selectedWslTested===false && receipt.inference===false);
-      evidence.modelLibrary={...fallback,status:"verified",stage:"complete",menu:"owned-native-input",
-        storageScope:"known-folder-windows-local-app-data",initialEmptyBeforeMarker:true,challengeLeaf:receipt.challengeLeaf,expectedStoreReadRefused:true,
-        recoveredEmptyCount:0,storeCreatedOnRead:false,marketplace:"form-present-no-search-submitted"};
+    evidence.modelLibrary=projectNativeModelLibrary(await uiAutomation("ModelsOnly"));
+    if(evidence.modelLibrary.status==="verified"){
       try {
         evidence.modelLibrary.screenshot=await captureOwnedClient("native-model-library.png");
       } catch {

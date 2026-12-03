@@ -37,7 +37,9 @@ function Get-QualificationFailureCode([Exception] $Failure) {
         'native-catalog-unavailable', 'native-default-unavailable', 'native-file-dialog-did-not-accept',
         'native-file-dialog-not-owned', 'native-file-dialog-not-witnessed', 'native-filename-field-not-unique',
         'native-filename-field-unverified', 'native-filename-fixture-outside-scope', 'native-filename-scope-unbounded', 'native-filename-not-typed', 'native-interactive-windows-required', 'native-overview-unavailable',
-        'native-pfm-not-saved', 'native-search-not-fresh-editable','native-search-not-unique', 'native-search-unavailable',
+        'native-shell-control-ambiguous', 'native-shell-scope-unbounded', 'native-shell-action-unverified',
+        'native-shell-fixture-invalid', 'native-shell-navigation-unavailable', 'native-shell-folder-unverified',
+        'native-shell-item-unverified', 'native-pfm-not-saved', 'native-search-not-fresh-editable','native-search-not-unique', 'native-search-unavailable',
         'native-target-not-selected', 'native-target-selector-unavailable', 'non-plain-path',
         'not-current-user-internal-nsis', 'operation-unlocked-before-verifying', 'output-collision-mutated-files',
         'output-collision-not-refused', 'oversized-receipt', 'owned-app-still-running',
@@ -250,13 +252,18 @@ try {
     Assert-QualificationPlain $local $true
     $component=Join-Path $local 'Rusty Stack\components\amd-nr-stage\0.3.4.2-port.1'
     if (Test-Path -LiteralPath $component) { throw 'existing-managed-state' }
-    $scratch=Join-Path ([IO.Path]::GetTempPath()) ('rusty-amdnr-qa-'+[Guid]::NewGuid().ToString('N'))
+    $temporary=if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {[IO.Path]::GetTempPath()} else {$env:RUNNER_TEMP}
+    $temporary=[IO.Path]::GetFullPath($temporary)
+    Assert-QualificationPlain $temporary $true
+    $scenario=[Guid]::NewGuid().ToString('N')
+    $scratch=Join-Path $temporary ('rusty-amdnr-qa-'+$scenario)
     $null=New-Item -ItemType Directory -Path $scratch
     $profile=Join-Path $scratch 'webview'
     $null=New-Item -ItemType Directory -Path $profile
 
     $step='load-native-uia-helper'
     . (Join-Path $PSScriptRoot 'windows-amdnr-qualification-uia.ps1')
+    . (Join-Path $PSScriptRoot 'windows-amdnr-shell-picker.ps1')
     . (Join-Path $PSScriptRoot 'windows-amdnr-qualification-fixture.ps1')
     . (Join-Path $PSScriptRoot 'windows-amdnr-temporal-qualification.ps1')
     $step='load-reviewed-qualification-contract'
@@ -430,16 +437,21 @@ try {
     $step='create-synthetic-pfm-inputs'
     [double[][]]$before=@(@(1.0,0.2,0.1),@(0.2,1.0,0.3),@(0.2,0.3,0.1),@(0.4,0.5,0.2))
     [double[][]]$denoised=@(@(0.2,1.0,0.4),@(0.2,0.3,1.0),@(0.1,0.2,0.9),@(0.7,0.2,0.5))
-    $first=Join-Path $scratch 'baseline.pfm'
-    $second=Join-Path $scratch 'denoised.pfm'
-    $output=Join-Path $scratch 'exclusive-output.pfm'
+    $first=Join-Path $scratch ('reference-'+$scenario+'.pfm')
+    $second=Join-Path $scratch ('denoised-'+$scenario+'.pfm')
+    $output=Join-Path $scratch $qualificationContract.picker.outputLeaf
+    $marker=Join-Path $scratch ('witness-'+$scenario+'.pfm')
+    $backup=Join-Path $scratch 'computed-original.pfm'
+    Write-QualificationPfm $marker $before
+    $markerHash=Get-QualificationHash $marker
     Write-QualificationPfm $first $before
     Write-QualificationPfm $second $denoised
     $firstHash=Get-QualificationHash $first
     $secondHash=Get-QualificationHash $second
     if (Test-Path -LiteralPath $output) { throw 'fixture-output-not-new' }
 
-    function Use-QualificationImage {
+    $spatialPickers=[Collections.Generic.List[object]]::new()
+    function Use-QualificationImage([string] $CollisionSource='') {
         $spec=$qualificationContract.image
         $script:step='open-verified-file-only-stage'
         Assert-QualificationSelection $cursor $selected.generation $selectedHash
@@ -466,11 +478,14 @@ try {
         Assert-QualificationSelection $cursor $selected.generation $selectedHash
         Enter-QualificationControl (Find-QualificationNamed $imageDialog $spec.approve) $spec.approve
         $script:step='pick-owned-reference-file'
-        Set-QualificationFilename $qualificationContract.picker.reference $first $qualificationContract.picker
+        Use-QualificationShellPicker $qualificationContract.picker.reference $first $marker $qualificationContract.picker
+        $spatialPickers.Add($receipt.filePicker)
         $script:step='pick-owned-denoised-file'
-        Set-QualificationFilename $qualificationContract.picker.denoised $second $qualificationContract.picker
+        Use-QualificationShellPicker $qualificationContract.picker.denoised $second $marker $qualificationContract.picker
+        $spatialPickers.Add($receipt.filePicker)
         $script:step='pick-owned-output-file'
-        Set-QualificationFilename $qualificationContract.picker.output $output $qualificationContract.picker
+        Use-QualificationShellPicker $qualificationContract.picker.output $output $marker $qualificationContract.picker $CollisionSource
+        $spatialPickers.Add($receipt.filePicker)
         $script:step='resume-owned-app-after-file-picker'
         $null=Wait-QualificationState {
             if ([RustyAmdNrQaNative]::GetForegroundWindow() -eq $window) { $true }
@@ -491,7 +506,10 @@ try {
         $image.sha256 -in @($firstHash,$secondHash)) { throw 'image-input-or-output-integrity' }
 
     $phase='exclusive-output'
-    Use-QualificationImage
+    # Begin with an absent preset; the genuine Save dialog receives the
+    # later collision precisely while open, before its named Save action.
+    [IO.File]::Move($output,$backup)
+    Use-QualificationImage $backup
     $step='verify-existing-output-was-refused'
     $collision=Wait-QualificationState {
         Find-QualificationScope $qualificationContract.report.scope $qualificationContract.report.imageFailed
@@ -499,11 +517,20 @@ try {
     $collisionProved=(Confirm-QualificationExactText $collision ($name+': '+$qualificationContract.report.collisionBeforeWrite)) -or
         (Confirm-QualificationExactText $collision ($name+': '+$qualificationContract.report.collisionAtPublish))
     if (-not $collisionProved -or
-        $image.sha256 -cne (Get-QualificationHash $output) -or
+        $image.sha256 -cne (Get-QualificationHash $output) -or $image.sha256 -cne (Get-QualificationHash $backup) -or
+        $markerHash -cne (Get-QualificationHash $marker) -or -not $receipt.filePicker.collisionSeeded -or
         $firstHash -cne (Get-QualificationHash $first) -or $secondHash -cne (Get-QualificationHash $second)) {
         throw 'output-collision-mutated-files'
     }
-    $image.backend='warp'; $image.inputFilesUnchanged=$true; $image.overwriteRejected=$true; $image.nativeDialogs=6
+    if ($spatialPickers.Count -ne 6 -or
+        @($spatialPickers | Where-Object { -not $_.folderWitness -or -not $_.namedActionInvoked -or -not $_.closed -or $_.typed }).Count -ne 0 -or
+        @($spatialPickers | Where-Object { $_.selectedItem -and $_.state -ceq 'owned-shell-pfm-selected' }).Count -ne 4 -or
+        @($spatialPickers | Where-Object { $_.state -ceq 'owned-shell-save-accepted' }).Count -ne 2) {
+        throw 'native-shell-action-unverified'
+    }
+    $image.backend='warp'; $image.inputFilesUnchanged=$true; $image.overwriteRejected=$true
+    $image.nativeDialogs=$spatialPickers.Count; $image.nativeSelection='owned-shell-selection-and-invoke'
+    $image.noFilenameInput=$true
     $receipt.image=$image
 
     $phase='synthetic-temporal-pfm'

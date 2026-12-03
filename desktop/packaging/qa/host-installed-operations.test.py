@@ -58,21 +58,101 @@ class HostOperationsTest(unittest.TestCase):
             with self.assertRaisesRegex(HOST.Unverified, "^ambiguous-owned-x-window$"):
                 self.win.find_window()
 
-    def test_failed_structured_benchmark_requires_the_actual_visible_summary(self):
+    def covered_result(self, heading, absent=None, conflict=None):
         roles = types.SimpleNamespace(**{role: role for role in (
-            "TEXT", "STATIC", "LABEL", "PARAGRAPH", "STATUS_BAR", "LINK", "HEADING", "PUSH_BUTTON")})
-        picker = Mock()
-        # Stop after diagnostics; no plan, environment, install or X side effects.
-        picker.select.side_effect = [None] * len(HOST.OPERATIONS) + [RuntimeError("end of diagnostics")]
-        picker.atspi = types.SimpleNamespace(Role=roles)
-        evidence = {"success": False, "missing": 2, "detected": 1, "exitCode": 1, "durationMs": 37}
-        with patch.object(HOST, "read_receipt", return_value=evidence):
-            with self.assertRaisesRegex(RuntimeError, "^end of diagnostics$"):
-                HOST.operate(picker, None, "same-sha", lambda _stage: None)
-        labels = [call.args[0] for call in picker.control.call_args_list]
-        self.assertIn("Benchmark did not complete", labels)
-        self.assertIn("CLI-reported duration: 37 ms.", labels)
-        self.assertNotIn("Check failed", labels)
+            "TEXT", "STATIC", "LABEL", "PARAGRAPH", "STATUS_BAR", "HEADING", "PUSH_BUTTON", "LANDMARK", "SECTION")})
+        window = Mock(evidence={}, assert_target=Mock())
+        window.atspi = types.SimpleNamespace(Role=roles, ScrollType=types.SimpleNamespace(TOP_EDGE=1))
+        title, landmark = Mock(), Mock()
+        title.get_role.return_value = roles.HEADING
+        title.get_parent.return_value = landmark
+        landmark.get_role.return_value = roles.LANDMARK
+        window.find_control.return_value = title
+        window.visible_text.side_effect = lambda node: heading if node in (landmark, title) else ""
+        labels = {}
+
+        def facts(expected, *, subtree):
+            self.assertIs(subtree, landmark, "Only the named owned result landmark may supply facts")
+            labels.update({key: label for key, (label, _, _) in expected.items()})
+            present = (set(expected) - {absent, "genericFailure", "unknownTarget"}) | {conflict}
+            return {key: {"projection": "text" if key in present else "none", "showing": key in present,
+                          "inViewport": key in present and key != "settled"} for key in expected}
+
+        window.fixed_text_witnesses.side_effect = facts
+        return window, labels
+
+    @staticmethod
+    def bounded_wait(probe, reason, timeout=None):
+        for _ in range(3):
+            result = probe()
+            if result:
+                return result
+        raise HOST.Unverified(reason)
+
+    def test_benchmark_requires_the_honest_summary_duration_and_exit(self):
+        window, labels = self.covered_result("GPU capability")
+        result = HOST.check_receipt("benchmark", {"kind": "benchmark", "name": "gpu-capability",
+                                    "success": False, "exitCode": 1, "durationMs": 37}, "same-sha")
+        with patch.object(HOST, "wait_for", self.bounded_wait):
+            HOST.verify_visible_result(window, "GPU capability", "benchmark", result, Mock())
+        proof = window.evidence["hostCheckVisibility"]["benchmark"]
+        self.assertEqual(proof["companion"], result)
+        self.assertTrue(proof["observedResult"])
+        self.assertEqual(labels["outcome"], "Benchmark did not complete")
+        self.assertEqual(labels["duration"], "CLI-reported duration: 37 ms.")
+        self.assertEqual(labels["exit"], "This operation did not install or update software. Exit code: 1.")
+
+    def test_core_retains_genuine_receipt_even_if_exact_visible_fact_is_missing(self):
+        result = HOST.check_receipt("core", {"kind": "core", "mode": "full", "items": 6,
+                                    "detected": 0, "missing": 6, "exitCode": 1, "notAnEvidenceField": "raw"},
+                                    "same-sha")
+        window, labels = self.covered_result("Core checks", absent="counts")
+        stage = Mock()
+        with patch.object(HOST, "wait_for", self.bounded_wait):
+            with self.assertRaisesRegex(HOST.Unverified, "^host-check-required-visible-fact-not-proved$"):
+                HOST.verify_visible_result(window, "Core checks", "core", result, stage)
+        proof = window.evidence["hostCheckVisibility"]["core"]
+        self.assertFalse(proof["observedResult"])
+        self.assertEqual(proof["companion"]["exitCode"], 1)
+        self.assertNotIn("notAnEvidenceField", proof["companion"])
+        self.assertEqual(proof["facts"]["counts"]["projection"], "none")
+        self.assertEqual(labels["counts"], "0 detected · 6 not detected")
+        stage.assert_called_with("host-check-core-visible-counts")
+
+    def test_wrong_target_and_inconsistent_receipt_never_become_success(self):
+        raw = {"kind": "core", "mode": "full", "items": 6, "detected": 0, "missing": 6, "exitCode": 0}
+        with self.assertRaisesRegex(HOST.Unverified, "^host-check-companion-verify-shape$"):
+            HOST.check_receipt("core", raw, "same-sha")
+        raw["exitCode"] = 1
+        window, _ = self.covered_result("Core checks", conflict="unknownTarget")
+        with patch.object(HOST, "wait_for", self.bounded_wait):
+            with self.assertRaisesRegex(HOST.Unverified, "^host-check-result-conflicting-terminal-state$"):
+                HOST.verify_visible_result(window, "Core checks", "core", raw, Mock())
+        self.assertFalse(window.evidence["hostCheckVisibility"]["core"]["observedResult"])
+
+    def test_exact_text_outside_the_named_result_ancestor_is_not_evidence(self):
+        window, _ = self.covered_result("Core checks")
+        window.find_control.return_value.get_parent.return_value = None
+        result = {"kind": "core", "mode": "full", "items": 6, "detected": 0, "missing": 6, "exitCode": 1}
+        with patch.object(HOST, "wait_for", self.bounded_wait):
+            with self.assertRaisesRegex(HOST.Unverified, "^host-check-result-section-missing$"):
+                HOST.verify_visible_result(window, "Core checks", "core", result, Mock())
+        window.fixed_text_witnesses.assert_not_called()
+        self.assertFalse(window.evidence["hostCheckVisibility"]["core"]["observedResult"])
+
+    def test_inference_status_uses_explicit_fixed_status_not_a_plain_name_lookup(self):
+        from inference_installed import NO_VERIFIED_RUNTIME, expect_inventory_missing
+        window = Mock(evidence={}, assert_target=Mock())
+        window.atspi.Role = types.SimpleNamespace(STATUS_BAR="status", TEXT="text")
+        evidence = {"projection": "statusText", "showing": True, "inViewport": True}
+        window.fixed_text_witnesses.return_value = {"settled": evidence}
+        expect_inventory_missing(window, "reopened", self.bounded_wait)
+        window.fixed_text_witnesses.assert_called_once_with({"settled": (NO_VERIFIED_RUNTIME, ("status",), True)})
+        window.find_control.assert_not_called()
+        self.assertEqual(window.evidence["inferenceInventoryStatus"]["reopened"], evidence)
+        window.fixed_text_witnesses.return_value["settled"] = {**evidence, "inViewport": False}
+        with self.assertRaisesRegex(HOST.Unverified, "^inference-inventory-not-stable$"):
+            expect_inventory_missing(window, "first", self.bounded_wait)
 
     def test_same_dynamic_object_uses_text_interface_not_legacy_method(self):
         roles = types.SimpleNamespace(TEXT=1, STATIC=2, LABEL=3, PARAGRAPH=4)

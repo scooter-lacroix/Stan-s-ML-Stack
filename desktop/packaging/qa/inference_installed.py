@@ -16,6 +16,7 @@ NO_BASELINE = ("Start a managed Rusty Llama service with an installed model and 
 FLATPAK_OFFLINE = ("This Flatpak does not start inference services here or on the Linux host. "
                    "You can still verify models in its private library.")
 PROBE_TEXT = "rusty-local-smoke"
+NO_VERIFIED_RUNTIME = "No verified runtimes were found on this target."
 
 
 def selected_source(requested, package_source):
@@ -36,6 +37,19 @@ def paths_without_runtime_or_models(workspace, stage, mode, env, require):
                 for path in paths), "inference-private-state-scope")
     require(not any(os.path.lexists(path) for path in paths), "inference-unexpected-local-assets")
     return paths
+
+
+def expect_inventory_missing(window, phase, wait_for):
+    status = role_set(window.atspi.Role, "STATUS_BAR")
+    expected = {"settled": (NO_VERIFIED_RUNTIME, status, True)}
+    receipt = window.evidence.setdefault("inferenceInventoryStatus", {})[phase] = {}
+
+    def settled():
+        fact = window.fixed_text_witnesses(expected)["settled"]
+        receipt.update(fact)
+        return fact["showing"] and fact["inViewport"]
+
+    wait_for(settled, "inference-inventory-not-stable", timeout=12)
 
 
 def operate(window, workspace, stage, mode, env, checkpoint, require, wait_for):
@@ -88,13 +102,13 @@ def operate(window, workspace, stage, mode, env, checkpoint, require, wait_for):
         visible(title, heading, "inference-route-heading-missing")
         wait_for(lambda: not link_name(), "inference-menu-did-not-close", timeout=5)
 
-    def services():
+    def services(phase):
         visible(target, heading, "inference-service-target-missing")
         visible("No service running", heading, "inference-service-state-not-empty")
         if mode == "appimage":
             visible("Runtime inventory", heading, "inference-native-inventory-missing")
             visible(MISSING_RUNTIME, text, "inference-pinned-local-runtime-proof-missing")
-            visible("No verified runtimes were found on this target.", text, "inference-inventory-not-stable")
+            expect_inventory_missing(window, phase, wait_for)
             review = visible("Review service launch", button, "inference-service-review-control-missing")
             disabled(review, "inference-unverified-service-review-enabled")
         else:
@@ -112,7 +126,7 @@ def operate(window, workspace, stage, mode, env, checkpoint, require, wait_for):
     paths = paths_without_runtime_or_models(workspace, stage, mode, env, require)
     checkpoint("inference-services-native-keyboard")
     menu_route("services")
-    services()
+    services("first")
 
     checkpoint("inference-playground-no-ready-service")
     menu_route("playground")
@@ -153,7 +167,7 @@ def operate(window, workspace, stage, mode, env, checkpoint, require, wait_for):
 
     checkpoint("inference-services-native-reopen")
     menu_route("services")
-    services()
+    services("reopened")
     require(not any(os.path.lexists(path) for path in paths), "inference-read-only-route-created-assets")
     require(not (stage / "unexpected-invocation.json").exists(), "inference-routes-invoked-companion")
     return {"schema": 1, "status": "verified", "nativeMenuRoutes": ["services", "playground", "tuning", "services"],

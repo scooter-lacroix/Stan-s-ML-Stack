@@ -43,3 +43,44 @@ export function validateNativeStoreSnapshots(snapshots) {
   assert.deepEqual(snapshots.beforeActions,snapshots.beforeLaunch,"Native startup/measurement changed the production store or PATH.");
   assert.deepEqual(snapshots.afterActions,snapshots.beforeActions,"Discovery or canceled native review changed the observed store or PATH.");
 }
+
+const modelWitnessMoments=["initial","retry","return"];
+const modelWitnessParts=["owned-route","native-storage","installed-index","empty-copy","zero-status","paired-empty"];
+const modelMatchMethods=["unseen","exact-name","readonly-text"];
+const modelShellStages=["hosted-private-account","native-known-folder","disposable-known-folder-challenge",
+  "installed-inference-menu","installed-model-link","installed-model-library-route",
+  "real-private-store-error","real-private-empty-retry","installed-model-marketplace-route",
+  "native-marketplace-no-search","complete"];
+export function projectNativeModelLibrary(receipt) {
+  assert.equal(receipt.schema,1);
+  assert.equal(receipt.route,"ModelsOnly");
+  assert.ok(["blocked","verified"].includes(receipt.status));
+  const stage=receipt.stage;
+  assert.ok(modelShellStages.includes(stage)||modelWitnessMoments.some(moment=>modelWitnessParts.some(part=>stage===moment+"-"+part)),
+    "Unknown installed Models observation stage.");
+  // Never spread a native receipt or persist provider strings/paths.
+  const emptyWitness=Object.fromEntries(modelWitnessMoments.flatMap(moment=>{
+    const view=receipt.emptyWitness?.[moment];
+    if(!view)return [];
+    const method=key=>modelMatchMethods.includes(view[key])?view[key]:"unseen";
+    return [[moment,{route:view.route===true,index:view.index===true,storage:method("storage"),
+      empty:method("empty"),zero:method("zero"),paired:view.paired===true}]];
+  }));
+  const common={schema:1,route:"ModelsOnly",status:receipt.status,stage,
+    modelDownload:false,selectedWslTested:false,inference:false,emptyWitness};
+  if(receipt.status==="blocked")return common;
+  assert.ok(stage==="complete"&&receipt.menu==="owned-native-input"&&
+    receipt.storageScope==="known-folder-windows-local-app-data"&&
+    receipt.initialEmptyBeforeMarker===true&&["app-directory","model-directory"].includes(receipt.challengeLeaf)&&
+    receipt.expectedStoreReadRefused===true&&receipt.recoveredEmptyCount===0&&receipt.storeCreatedOnRead===false&&
+    receipt.marketplace==="form-present-no-search-submitted"&&receipt.modelDownload===false&&
+    receipt.selectedWslTested===false&&receipt.inference===false);
+  for(const moment of modelWitnessMoments){
+    const view=emptyWitness[moment];
+    assert.ok(view?.route&&view.index&&view.paired&&["storage","empty","zero"].every(key=>view[key]!=="unseen"),
+      "Missing simultaneous owned empty-state evidence for "+moment+".");
+  }
+  return {...common,menu:"owned-native-input",storageScope:"known-folder-windows-local-app-data",initialEmptyBeforeMarker:true,
+    challengeLeaf:receipt.challengeLeaf,expectedStoreReadRefused:true,recoveredEmptyCount:0,storeCreatedOnRead:false,
+    marketplace:"form-present-no-search-submitted"};
+}

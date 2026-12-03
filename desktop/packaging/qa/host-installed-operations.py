@@ -453,8 +453,8 @@ class NativeWindow:
     def visible_text(self, node):
         return self.text_projection(node)[0]
 
-    def owned_nodes(self):
-        queue, seen = [self.application], 0
+    def owned_nodes(self, subtree=None):
+        queue, seen = [self.application if subtree is None else subtree], 0
         while queue:
             node = queue.pop()
             if node is None:
@@ -473,7 +473,7 @@ class NativeWindow:
         require(len(matches) <= 1, "ambiguous-owned-control")
         return matches[0] if matches else None
 
-    def fixed_text_witnesses(self, expected):
+    def fixed_text_witnesses(self, expected, *, subtree=None):
         """Allowlisted facts for known fixed text, under the already-owned AT-SPI app."""
         self.assert_target()
         matches = {key: [] for key in expected}
@@ -481,7 +481,8 @@ class NativeWindow:
         status_role = getattr(role, "STATUS_BAR", None)
         allowed = {kind for _, roles, _ in expected.values() for kind in roles}
         allow_status = status_role is not None and status_role in allowed
-        for node in self.owned_nodes():
+        nodes = self.owned_nodes() if subtree is None else self.owned_nodes(subtree)
+        for node in nodes:
             kind = node.get_role()
             if kind not in allowed:
                 continue
@@ -633,6 +634,119 @@ def no_install(stage):
     require(not (stage / "unexpected-invocation.json").exists(), "unexpected-companion-invocation")
 
 
+def check_receipt(operation, raw, companion_mode):
+    """Retain only the closed, already independently checked CLI facts."""
+    require(isinstance(raw, dict) and raw.get("kind") == operation, "host-check-companion-kind")
+    if operation == "benchmark":
+        succeed, elapsed = raw.get("success"), raw.get("durationMs")
+        require(type(succeed) is bool and type(elapsed) is int and 0 <= elapsed < 2**53
+                and raw.get("name") == "gpu-capability" and type(raw.get("exitCode")) is int
+                and raw["exitCode"] == (0 if succeed else 1), "host-check-companion-benchmark-shape")
+        return {key: raw[key] for key in ("kind", "name", "success", "exitCode", "durationMs")}
+    expected = {
+        "core": ("full", 6),
+        "enhanced": ("enhanced", 24 if companion_mode == "combined" else 23),
+        "build": ("build", 9),
+    }
+    mode, items = expected[operation]
+    detected, missing, code = (raw.get(key) for key in ("detected", "missing", "exitCode"))
+    require(raw.get("mode") == mode and type(raw.get("items")) is int and raw["items"] == items
+            and type(detected) is int and type(missing) is int
+            and 0 <= detected <= items and 0 <= missing <= items and detected + missing == items
+            and type(code) is int and code == (1 if missing else 0), "host-check-companion-verify-shape")
+    return {key: raw[key] for key in ("kind", "mode", "items", "detected", "missing", "exitCode")}
+
+
+def verify_visible_result(window, heading, operation, result, checkpoint):
+    from models_installed import role_set
+
+    roles = window.atspi.Role
+    text = role_set(roles, "TEXT", "STATIC", "LABEL", "PARAGRAPH", "STATUS_BAR")
+    heading_roles = role_set(roles, "HEADING")
+    section_roles = role_set(roles, "LANDMARK", "SECTION")
+    buttons = role_set(roles, "PUSH_BUTTON")
+    step = "host-check-" + operation + "-visible-"
+    report = window.evidence.setdefault("hostCheckVisibility", {})[operation] = {
+        "companion": result, "heading": False, "resultSection": False, "observedResult": False,
+    }
+    checkpoint(step + "heading")
+
+    def owned_heading():
+        return window.find_control(heading, heading_roles)
+
+    wait_for(owned_heading, "host-check-result-heading-missing")
+    report["heading"] = True
+    checkpoint(step + "section")
+
+    def owned_result_section():
+        parent = owned_heading()
+        for _ in range(6):
+            if parent is None:
+                return None
+            if (parent.get_role() in section_roles and window.visible_text(parent) == heading):
+                return parent
+            parent = parent.get_parent()
+        return None
+
+    wait_for(owned_result_section, "host-check-result-section-missing")
+    report["resultSection"] = True
+    if operation == "benchmark":
+        outcome = "Command finished" if result["success"] else "Benchmark did not complete"
+        count = f"CLI-reported duration: {result['durationMs']} ms."
+    else:
+        outcome = "Components not detected" if result["missing"] else "Command finished"
+        count = f"{result['detected']} detected · {result['missing']} not detected"
+    expected = {
+        "settled": ("Run this check again", buttons, False),
+        "heading": (heading, heading_roles, False),
+        "outcome": (outcome, text, True),
+        "counts" if operation != "benchmark" else "duration": (count, text, True),
+        "exit": (f"This operation did not install or update software. Exit code: {result['exitCode']}.", text, True),
+        "genericFailure": ("Check failed", text, True),
+        "unknownTarget": ("The execution target could not be identified. Refresh the connection.", text, True),
+    }
+    required = [key for key in expected if key not in ("genericFailure", "unknownTarget")]
+    checkpoint(step + "settled")
+    scrolled = False
+
+    def settled():
+        nonlocal scrolled
+        current = owned_result_section()
+        if current is None:
+            checkpoint(step + "section")
+            return False
+        # The same named section may be repainted by the running → settled
+        # transition. Scope each fresh sample; never search another region.
+        facts = window.fixed_text_witnesses(expected, subtree=current)
+        report["facts"] = facts
+        # The Retry button can be physically below a long component list.
+        # It anchors the settled result but does not have to fit on screen.
+        if facts["settled"]["projection"] == "none":
+            checkpoint(step + "settled")
+            return False
+        if not scrolled:
+            title = owned_heading()
+            if title is None:
+                checkpoint(step + "heading")
+                return False
+            window.assert_target()
+            component = require(title.get_component_iface(), "host-check-result-no-owned-component")
+            component.scroll_to(window.atspi.ScrollType.TOP_EDGE)
+            scrolled = True
+            return False
+        require(not facts["genericFailure"]["showing"] and not facts["unknownTarget"]["showing"],
+                "host-check-result-conflicting-terminal-state")
+        for key in required[1:]:
+            fact = facts[key]
+            if not fact["showing"] or not fact["inViewport"]:
+                checkpoint(step + key)
+                return False
+        return True
+
+    wait_for(settled, "host-check-required-visible-fact-not-proved")
+    report["observedResult"] = True
+
+
 def operate(win, stage, companion_mode, checkpoint):
     roles = win.atspi.Role
     text_roles = (roles.TEXT, roles.STATIC, roles.LABEL, roles.PARAGRAPH, roles.STATUS_BAR)
@@ -647,19 +761,9 @@ def operate(win, stage, companion_mode, checkpoint):
         checkpoint(step + "-invoke")
         win.click(launch, roles.PUSH_BUTTON)
         checkpoint(step + "-receipt")
-        result = wait_for(lambda: read_receipt(stage, operation), "genuine-companion-unverified", 95)
-        checkpoint(step + "-visible-result")
-        win.control(heading, roles.HEADING)
-        if operation == "benchmark":
-            summary = "Command finished" if result["success"] else "Benchmark did not complete"
-        else:
-            summary = "Components not detected" if result["missing"] else "Command finished"
-        win.control(summary, *text_roles)
-        if operation == "benchmark":
-            win.control(f"CLI-reported duration: {result['durationMs']} ms.", *text_roles)
-        else:
-            win.control(f"{result['detected']} detected · {result['missing']} not detected", *text_roles)
-        win.control(f"This operation did not install or update software. Exit code: {result['exitCode']}.", *text_roles)
+        raw = wait_for(lambda: read_receipt(stage, operation), "genuine-companion-unverified", 95)
+        result = check_receipt(operation, raw, companion_mode)
+        verify_visible_result(win, heading, operation, result, checkpoint)
         results[operation] = {**result, "observedResult": True}
     checkpoint("named-environment-input")
     win.select("Installer environment", 1)

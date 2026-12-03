@@ -1,26 +1,165 @@
 # Sourced only by the exact owned-HWND installed product QA. No network is
 # used, no existing model root is accepted, and raw account paths stay local.
-function Wait-ModelNamed {
-    param ([string[]]$Names, [string[]]$Kinds)
-    Wait-AppState {
-        param($ExpectedNames,$ExpectedKinds)
-        $matches = @()
-        foreach ($name in $ExpectedNames) {
-            $condition = [System.Windows.Automation.PropertyCondition]::new(
-                [System.Windows.Automation.AutomationElement]::NameProperty,$name)
-            foreach ($control in $automation.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
-                if (-not $control.Current.IsOffscreen -and
-                    $ExpectedKinds -ccontains $control.Current.ControlType.ProgrammaticName) { $matches += $control }
-            }
+function Find-ModelNamed {
+    param ($ModelScope,[string[]]$Names,[string[]]$Kinds)
+    $matches = @()
+    foreach ($name in $Names) {
+        $condition = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::NameProperty,$name)
+        foreach ($control in $ModelScope.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
+            $state=$control.Current
+            if ($state.Name -ceq $name -and -not $state.IsOffscreen -and
+                $Kinds -ccontains $state.ControlType.ProgrammaticName) { $matches += $control }
         }
-        if ($matches.Count -gt 1) { throw 'The expected visible owned Models control was ambiguous.' }
-        if ($matches.Count -eq 1) { $matches[0] }
-    } 'unique visible Models control' -AppStateArguments @($Names,$Kinds)
+    }
+    if ($matches.Count -gt 1) { throw 'The expected visible owned Models control was ambiguous.' }
+    if ($matches.Count -eq 1) { $matches[0] }
+}
+
+function Wait-ModelNamed {
+    param ([string[]]$Names,[string[]]$Kinds,[string]$CurrentModelRoute)
+    Wait-AppState {
+        param($ExpectedNames,$ExpectedKinds,$ExpectedModelRoute)
+        [RustyQaKeys]::AssertForeground($window)
+        $checkedScope=if($ExpectedModelRoute){Find-OwnedRouteTitle $ExpectedModelRoute}else{$automation}
+        if($null -ne $checkedScope){Find-ModelNamed $checkedScope $ExpectedNames $ExpectedKinds}
+        [RustyQaKeys]::AssertForeground($window)
+    } 'unique visible Models control' -AppStateArguments @($Names,$Kinds,$CurrentModelRoute)
+}
+
+# A rendered paragraph may be exposed as an exact Text name, or grouped
+# with an unnamed readonly text range. Never read the Main or document.
+$script:ModelTextRoles=@('ControlType.Text','ControlType.StatusBar','ControlType.Group','ControlType.Custom')
+function ConvertTo-ModelLine([string] $Text) {
+    return ($Text -creplace '[ \t\r\n]+',' ').Trim([char]32)
+}
+
+function Test-ModelDescendant {
+    param ($Control,$ModelScope)
+    $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
+    for($depth=0;$depth -lt 10 -and $null -ne $Control;$depth++){
+        $Control=$walker.GetParent($Control)
+        if($null -ne $Control -and $Control.Equals($ModelScope)){return $true}
+    }
+    return $false
+}
+
+function Test-ModelTextCandidate {
+    param ($Control,$ModelScope,[string]$ExpectedLine)
+    if (-not (Test-ModelDescendant $Control $ModelScope)) { return }
+    $state=$Control.Current
+    if ($state.IsOffscreen -or $state.IsPassword -or
+        $script:ModelTextRoles -cnotcontains $state.ControlType.ProgrammaticName) { return }
+    if ((ConvertTo-ModelLine $state.Name) -ceq $ExpectedLine) { return 'exact-name' }
+    # Only a prequalified adjacent/ID-matched readonly candidate can reach
+    # this path. Reject truncation, longer text, edits, and writable ranges.
+    $provider=$null
+    if (-not $Control.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern,[ref]$provider)) { return }
+    $range=$provider.DocumentRange
+    if ($null -eq $range) { return }
+    $readOnly=$range.GetAttributeValue([System.Windows.Automation.TextPattern]::IsReadOnlyAttribute)
+    if ($readOnly -isnot [bool] -or -not $readOnly) { return }
+    $value=$range.GetText(192)
+    if ($null -ne $value -and $value.Length -lt 192 -and (ConvertTo-ModelLine $value) -ceq $ExpectedLine) {
+        return 'readonly-text'
+    }
+}
+
+function Find-ModelNeighborLine {
+    param ($ModelScope,$Anchor,[bool]$Before,[string]$ExpectedLine)
+    $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
+    # Browser providers may keep or flatten surrounding divs. Inspect only
+    # the immediately adjacent node across at most three wrapper levels.
+    for($depth=0;$depth -lt 3 -and (Test-ModelDescendant $Anchor $ModelScope);$depth++){
+        $near=if($Before){$walker.GetPreviousSibling($Anchor)}else{$walker.GetNextSibling($Anchor)}
+        $match=Test-ModelTextCandidate $near $ModelScope $ExpectedLine
+        if ($match) { return $match }
+        $Anchor=$walker.GetParent($Anchor)
+    }
+}
+
+function Find-ModelStatusLine {
+    param ($Index,$Heading,[string]$ExpectedLine)
+    $exact=Find-ModelNamed $Index @($ExpectedLine) $script:ModelTextRoles
+    if($exact){return 'exact-name'}
+    $id=[System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::AutomationIdProperty,'model-store-status')
+    $candidates=$Index.FindAll([System.Windows.Automation.TreeScope]::Descendants,$id)
+    if($candidates.Count -gt 1){throw 'The owned model status ID was ambiguous.'}
+    if($candidates.Count -eq 1){
+        return Test-ModelTextCandidate $candidates[0] $Index $ExpectedLine
+    }
+    return Find-ModelNeighborLine $Index $Heading $false $ExpectedLine
+}
+
+function Find-ModelIndex {
+    param ($Route,$Action)
+    $walker=[System.Windows.Automation.TreeWalker]::RawViewWalker
+    $ancestor=$walker.GetParent($Action)
+    $index=$null
+    for($depth=0;$depth -lt 8 -and $null -ne $ancestor;$depth++){
+        if($ancestor.Equals($Route)){return $index}
+        $state=$ancestor.Current
+        if($state.Name -ceq 'Installed models' -and -not $state.IsOffscreen -and
+            $state.ControlType.ProgrammaticName -cin @('ControlType.Group','ControlType.Pane','ControlType.Custom')){
+            if($null -ne $index){throw 'The installed model index was ambiguous.'}
+            $index=$ancestor
+        }
+        $ancestor=$walker.GetParent($ancestor)
+    }
+}
+
+function Read-ModelEmptyWitness {
+    param ([System.Collections.IDictionary]$ModelProof,[string]$Moment)
+    $found=[ordered]@{route=$false;storage='unseen';index=$false;empty='unseen';zero='unseen';paired=$false}
+    $ModelProof.emptyWitness[$Moment]=$found
+    $ModelProof.stage=$Moment+'-owned-route'
+    $route=Find-OwnedRouteTitle 'Model library'
+    if($null -eq $route){return}
+    $found.route=$true
+    $ModelProof.stage=$Moment+'-native-storage'
+    $storageText='Model files belong to this Windows app, not to a WSL distribution.'
+    $knownNote=Find-ModelNamed $route @($storageText) $script:ModelTextRoles
+    if($knownNote){$found.storage='exact-name'}
+    else{
+        $tabs=Find-ModelNamed $route @('Library views') @('ControlType.Group','ControlType.Custom')
+        $method=Find-ModelNeighborLine $route $tabs $true $storageText
+        if($method){$found.storage=$method}
+    }
+    if($found.storage -ceq 'unseen'){return}
+    $ModelProof.stage=$Moment+'-installed-index'
+    $refresh=Find-ModelNamed $route @('Refresh library') @('ControlType.Button')
+    if($null -eq $refresh -or -not $refresh.Current.IsEnabled){return}
+    $index=Find-ModelIndex $route $refresh
+    if($null -eq $index){return}
+    $found.index=$true
+    $emptyText='No managed model files are recorded here. Start by finding a model in the marketplace.'
+    $separator=[char]0x00b7
+    $zeroText="Page 1 $separator 0 models shown $separator 0 B in listed files"
+    $named=Find-ModelNamed $index @($emptyText) $script:ModelTextRoles
+    $method=if($named){'exact-name'}else{Find-ModelNeighborLine $index $refresh $true $emptyText}
+    if($method){$found.empty=$method}
+    $heading=Find-ModelNamed $index @('Installed models') @('ControlType.Text')
+    $method=Find-ModelStatusLine $index $heading $zeroText
+    if($method){$found.zero=$method}
+    if($found.empty -ceq 'unseen'){$ModelProof.stage=$Moment+'-empty-copy';return}
+    if($found.zero -ceq 'unseen'){$ModelProof.stage=$Moment+'-zero-status';return}
+    $ModelProof.stage=$Moment+'-paired-empty'
+    # Keep both readings in a single foreground/current-route sample. If
+    # the results subtree was replaced during the read, no state is proved.
+    $stillRoute=Find-OwnedRouteTitle 'Model library'
+    if($null -eq $stillRoute -or -not $stillRoute.Equals($route)){return}
+    $stillRefresh=Find-ModelNamed $stillRoute @('Refresh library') @('ControlType.Button')
+    if($null -eq $stillRefresh -or -not $stillRefresh.Equals($refresh)){return}
+    $stillIndex=Find-ModelIndex $stillRoute $stillRefresh
+    if($null -eq $stillIndex -or -not $stillIndex.Equals($index)){return}
+    $found.paired=$true
+    return $true
 }
 
 function Invoke-ModelNativeClick {
-    param ([string[]]$Names,[string[]]$Kinds)
-    $target = Wait-ModelNamed $Names $Kinds
+    param ([string[]]$Names,[string[]]$Kinds,[string]$CurrentModelRoute)
+    $target = Wait-ModelNamed $Names $Kinds $CurrentModelRoute
     $point = Find-VerifiedControlPoint $target $target.Current.Name
     [RustyQaKeys]::ClickOwnedPoint($window,$point.x,$point.y)
 }
@@ -38,14 +177,19 @@ function Assert-PlainModelParent {
 }
 
 function Assert-ModelEmpty {
-    $null = Wait-ModelNamed @('No managed model files are recorded here. Start by finding a model in the marketplace.') @('ControlType.Text')
-    $separator = [char]0x00b7
-    $null = Wait-ModelNamed @("Page 1 $separator 0 models shown $separator 0 B in listed files") @('ControlType.Text','ControlType.StatusBar')
+    param ([System.Collections.IDictionary]$Proof,[string]$Moment)
+    $null=Wait-AppState {
+        param($currentProof,$emptyMoment)
+        [RustyQaKeys]::AssertForeground($window)
+        $witness=Read-ModelEmptyWitness $currentProof $emptyMoment
+        [RustyQaKeys]::AssertForeground($window)
+        $witness
+    } 'paired current owned Models empty state' -AppStateArguments @($Proof,$Moment)
 }
 
 function Invoke-InstalledModelLibrary {
     $proof = [ordered]@{schema=1;route='ModelsOnly';status='blocked';stage='hosted-private-account';
-        modelDownload=$false;selectedWslTested=$false;inference=$false}
+        modelDownload=$false;selectedWslTested=$false;inference=$false;emptyWitness=[ordered]@{}}
     $fixture=$null
     try {
         if ($env:GITHUB_ACTIONS -cne 'true' -or -not [IO.Directory]::Exists($env:RUNNER_TEMP) -or
@@ -70,9 +214,7 @@ function Invoke-InstalledModelLibrary {
             [RustyQaKeys]::AssertForeground($window)
             $route
         } 'real Models page heading'
-        $proof.stage='initial-empty-native'
-        $null=Wait-ModelNamed @('Model files belong to this Windows app, not to a WSL distribution.') @('ControlType.Text')
-        Assert-ModelEmpty
+        Assert-ModelEmpty $proof 'initial'
         $proof.initialEmptyBeforeMarker=$true
         $proof.stage='disposable-known-folder-challenge'
         $challenge=$appData
@@ -90,16 +232,29 @@ function Invoke-InstalledModelLibrary {
         $fixture.WriteByte(0x52)
         $fixture.Flush()
         $proof.stage='real-private-store-error'
-        Invoke-ModelNativeClick @('Refresh library') @('ControlType.Button')
-        $null=Wait-ModelNamed @('The local model library could not be read.') @('ControlType.Text')
+        Invoke-ModelNativeClick @('Refresh library') @('ControlType.Button') 'Model library'
+        $null=Wait-AppState {
+            [RustyQaKeys]::AssertForeground($window)
+            $errorRoute=Find-OwnedRouteTitle 'Model library'
+            if($null -eq $errorRoute){return}
+            $retry=Find-ModelNamed $errorRoute @('Retry local library') @('ControlType.Button')
+            if($null -eq $retry -or -not $retry.Current.IsEnabled){return}
+            $index=Find-ModelIndex $errorRoute $retry
+            if($null -eq $index){return}
+            $errorLine='The local model library could not be read.'
+            $actualError=Find-ModelNamed $index @($errorLine) $script:ModelTextRoles
+            if($null -eq $actualError){$actualError=Find-ModelNeighborLine $index $retry $true $errorLine}
+            [RustyQaKeys]::AssertForeground($window)
+            $actualError
+        } 'current owned Models error and retry'
         $fixture.Dispose()
         $fixture=$null
         if ([IO.File]::Exists($challenge) -or [IO.Directory]::Exists($challenge)) {return $proof}
         $proof.stage='real-private-empty-retry'
-        Invoke-ModelNativeClick @('Retry local library') @('ControlType.Button')
-        Assert-ModelEmpty
+        Invoke-ModelNativeClick @('Retry local library') @('ControlType.Button') 'Model library'
+        Assert-ModelEmpty $proof 'retry'
         $proof.stage='native-marketplace-no-search'
-        Invoke-ModelNativeClick @('Browse marketplace') @('ControlType.Hyperlink')
+        Invoke-ModelNativeClick @('Browse marketplace') @('ControlType.Hyperlink') 'Model library'
         $proof.stage='installed-model-marketplace-route'
         $null=Wait-AppState {
             [RustyQaKeys]::AssertForeground($window)
@@ -108,9 +263,9 @@ function Invoke-InstalledModelLibrary {
             $route
         } 'real Marketplace page heading'
         $proof.stage='native-marketplace-no-search'
-        $null=Wait-ModelNamed @('Find models') @('ControlType.Button')
-        Invoke-ModelNativeClick @('Open model library') @('ControlType.Hyperlink')
-        Assert-ModelEmpty
+        $null=Wait-ModelNamed @('Find models') @('ControlType.Button') 'Model marketplace'
+        Invoke-ModelNativeClick @('Open model library') @('ControlType.Hyperlink') 'Model marketplace'
+        Assert-ModelEmpty $proof 'return'
         if ([IO.File]::Exists($modelRoot) -or [IO.Directory]::Exists($modelRoot)) {return $proof}
         $proof.status='verified'
         $proof.stage='complete'
