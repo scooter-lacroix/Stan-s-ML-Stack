@@ -103,6 +103,7 @@ namespace System.Windows.Automation {
         public ControlType ControlType { get; private set; }
         public string Name { get; set; }
         public string AutomationId { get; set; }
+        public string ClassName { get; set; }
         public bool IsEnabled { get; set; } = true;
         public bool IsKeyboardFocusable { get; set; } = true;
         public bool HasKeyboardFocus { get; set; }
@@ -732,6 +733,7 @@ try {
     ModelTestText $note $noteText.Replace('not to a',("not"+[char]13+[char]10+"to a"))
     $installed=New-Node 'Installed models' $group
     $heading=New-Node 'Installed models' $text
+    $heading.AutomationId='model-library-title'
     $status=New-Node '' $group
     $status.AutomationId='model-store-status'
     $separator=[char]0x00b7
@@ -762,6 +764,56 @@ try {
     }
     Assert-ModelEmpty $proof 'initial'
     $first=$proof.emptyWitness.initial
+    $installed.Name=''
+    $installed.ClassName='model-index'
+    if(-not (Read-ModelEmptyWitness $proof 'return') -or $proof.emptyWitness.return.indexMethod -cne 'source-class-title'){
+        throw 'An unnamed real index with its source class and exact accessible title must still qualify.'
+    }
+    $heading.AutomationId='unrelated-heading'
+    if((Read-ModelEmptyWitness $proof 'return') -or $proof.stage -cne 'return-installed-index'){
+        throw 'Source class or visible words alone cannot qualify an unnamed region.'
+    }
+    $heading.AutomationId='model-library-title'
+    $installed.ClassName='other-panel'
+    if((Read-ModelEmptyWitness $proof 'return') -or $proof.stage -cne 'return-installed-index'){
+        throw 'An exact title in an unrelated unnamed container cannot qualify as the index.'
+    }
+    $installed.ClassName='model-index'
+    $heading.IsOffscreen=$true
+    if(Read-ModelEmptyWitness $proof 'return'){throw 'A hidden index title cannot qualify the unnamed panel.'}
+    $heading.IsOffscreen=$false
+    $installed.Name='Wrong panel name'
+    if(Read-ModelEmptyWitness $proof 'return'){throw 'Source identity cannot override a conflicting accessible scope name.'}
+    $installed.Name='Installed models'
+    $refresh.IsOffscreen=$true
+    if((Read-ModelEmptyWitness $proof 'initial') -or $proof.stage -cne 'initial-refresh-action' -or $proof.emptyWitness.initial.refresh -cne 'offscreen'){
+        throw 'Offscreen Refresh must remain unqualified, with a specific reason.'
+    }
+    $refresh.IsOffscreen=$false
+    $refresh.IsEnabled=$false
+    if((Read-ModelEmptyWitness $proof 'initial') -or $proof.stage -cne 'initial-refresh-action' -or $proof.emptyWitness.initial.refresh -cne 'disabled'){
+        throw 'Disabled Refresh must remain unqualified, with a specific reason.'
+    }
+    $refresh.IsEnabled=$true
+    $refresh.Name='Retry local library'
+    # An error message without a matching current Retry control cannot become
+    # paired ready evidence, and Retry alone does not prove a storage rejection.
+    if((Read-ModelEmptyWitness $proof 'initial') -or $proof.stage -cne 'initial-unpaired-retry' -or $proof.emptyWitness.initial.refresh -cne 'missing'){
+        throw 'An unpaired Retry cannot classify the current store result.'
+    }
+    $empty.Document.Text='The local model library could not be read.'
+    if((Read-ModelEmptyWitness $proof 'initial') -or $proof.stage -cne 'initial-store-read-error' -or $proof.emptyWitness.initial.paired){
+        throw 'A real owned native read error must not be classified as an accessibility miss or pass.'
+    }
+    $empty.Name='Checking your local model library'+[char]0x2026
+    Set-ModelTestChildren $results @($empty)
+    if((Read-ModelEmptyWitness $proof 'initial') -or $proof.stage -cne 'initial-store-loading' -or $proof.emptyWitness.initial.paired){
+        throw 'A real owned loading view may not qualify as empty or error.'
+    }
+    Set-ModelTestChildren $results @($empty,$actions)
+    $refresh.Name='Refresh library'
+    $empty.Name=''
+    $empty.Document.Text=$emptyText
     if($first.storage -cne 'readonly-text' -or $first.empty -cne 'readonly-text' -or
         $first.zero -cne 'readonly-text' -or -not $first.paired -or $status.Document.LastTextLimit -ne 192){
         throw 'The real empty/zero pair was not independently proved through the bounded owned text surfaces.'

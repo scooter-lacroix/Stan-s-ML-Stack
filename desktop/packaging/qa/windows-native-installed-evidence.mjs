@@ -45,8 +45,10 @@ export function validateNativeStoreSnapshots(snapshots) {
 }
 
 const modelWitnessMoments=["initial","retry","return"];
-const modelWitnessParts=["owned-route","native-storage","installed-index","empty-copy","zero-status","paired-empty"];
-const modelMatchMethods=["unseen","exact-name","readonly-text"];
+const modelWitnessParts=["owned-route","native-storage","refresh-action","unpaired-retry","store-loading","store-read-error","installed-index","empty-copy","zero-status","paired-empty"];
+const modelMatchMethods=["exact-name","readonly-text"];
+const modelIndexMethods=["named-region","source-class-title"];
+const modelRefreshStates=["missing","offscreen","disabled","ready"];
 const modelShellStages=["hosted-private-account","native-known-folder","disposable-known-folder-challenge",
   "installed-inference-menu","installed-model-link","installed-model-library-route",
   "real-private-store-error","real-private-empty-retry","installed-model-marketplace-route",
@@ -62,9 +64,10 @@ export function projectNativeModelLibrary(receipt) {
   const emptyWitness=Object.fromEntries(modelWitnessMoments.flatMap(moment=>{
     const view=receipt.emptyWitness?.[moment];
     if(!view)return [];
-    const method=key=>modelMatchMethods.includes(view[key])?view[key]:"unseen";
-    return [[moment,{route:view.route===true,index:view.index===true,storage:method("storage"),
-      empty:method("empty"),zero:method("zero"),paired:view.paired===true}]];
+    const allowed=(key,values=modelMatchMethods)=>values.includes(view[key])?view[key]:"unseen";
+    return [[moment,{route:view.route===true,index:view.index===true,storage:allowed("storage"),
+      indexMethod:allowed("indexMethod",modelIndexMethods),refresh:allowed("refresh",modelRefreshStates),
+      empty:allowed("empty"),zero:allowed("zero"),paired:view.paired===true}]];
   }));
   const common={schema:1,route:"ModelsOnly",status:receipt.status,stage,
     modelDownload:false,selectedWslTested:false,inference:false,emptyWitness};
@@ -77,7 +80,8 @@ export function projectNativeModelLibrary(receipt) {
     receipt.selectedWslTested===false&&receipt.inference===false);
   for(const moment of modelWitnessMoments){
     const view=emptyWitness[moment];
-    assert.ok(view?.route&&view.index&&view.paired&&["storage","empty","zero"].every(key=>view[key]!=="unseen"),
+    assert.ok(view?.route&&view.index&&view.paired&&view.refresh==="ready"&&
+      ["storage","indexMethod","empty","zero"].every(key=>view[key]!=="unseen"),
       "Missing simultaneous owned empty-state evidence for "+moment+".");
   }
   return {...common,menu:"owned-native-input",storageScope:"known-folder-windows-local-app-data",initialEmptyBeforeMarker:true,

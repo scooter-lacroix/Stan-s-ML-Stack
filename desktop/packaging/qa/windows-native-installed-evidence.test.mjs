@@ -48,7 +48,7 @@ test("compares hashed user/machine PATH and refuses pre-existing or modified man
   }
 });
 
-const emptyModelView=()=>({route:true,index:true,storage:"exact-name",empty:"exact-name",zero:"readonly-text",paired:true});
+const emptyModelView=()=>({route:true,index:true,indexMethod:"named-region",refresh:"ready",storage:"exact-name",empty:"exact-name",zero:"readonly-text",paired:true});
 const modelReceipt=()=>({schema:1,route:"ModelsOnly",status:"verified",stage:"complete",menu:"owned-native-input",
   storageScope:"known-folder-windows-local-app-data",initialEmptyBeforeMarker:true,challengeLeaf:"model-directory",
   expectedStoreReadRefused:true,recoveredEmptyCount:0,storeCreatedOnRead:false,
@@ -58,6 +58,7 @@ test("installed model qualification requires simultaneous real empty and zero on
   assert.equal(projectNativeModelLibrary(modelReceipt()).status,"verified");
   for(const edit of [
     x=>{delete x.emptyWitness.return;},x=>{x.emptyWitness.retry.paired=false;},x=>{x.emptyWitness.initial.route=false;},
+    x=>{x.emptyWitness.retry.refresh="offscreen";},x=>{x.emptyWitness.return.indexMethod="generic-ancestor";},
     x=>{x.emptyWitness.retry.empty="unseen";},x=>{x.emptyWitness.return.zero="unseen";},
     x=>{x.emptyWitness.initial.storage="unseen";},x=>{x.emptyWitness.initial.zero="guessed";},
     x=>{x.modelDownload=true;},x=>{x.selectedWslTested=true;},x=>{x.inference=true;}
@@ -69,12 +70,17 @@ test("installed model qualification requires simultaneous real empty and zero on
 test("blocked Models output retains only fixed phase and scoped witness flags, never raw status or paths",()=>{
   const candidate=modelReceipt();
   candidate.status="blocked"; candidate.stage="initial-zero-status";candidate.raw="private path";
-  candidate.emptyWitness={initial:{...emptyModelView(),zero:"private path",paired:false,raw:"private path"},arbitrary:"private path"};
+  candidate.emptyWitness={initial:{...emptyModelView(),zero:"private path",indexMethod:"private path",refresh:"private path",paired:false,raw:"private path"},arbitrary:"private path"};
   const report=projectNativeModelLibrary(candidate);
   assert.equal(report.status,"blocked");
   assert.equal(report.stage,"initial-zero-status");
-  assert.deepEqual(report.emptyWitness,{initial:{...emptyModelView(),zero:"unseen",paired:false}});
+  assert.deepEqual(report.emptyWitness,{initial:{...emptyModelView(),zero:"unseen",indexMethod:"unseen",refresh:"unseen",paired:false}});
   assert.doesNotMatch(JSON.stringify(report),/private path/);
+  for(const [stage,refresh] of [["initial-refresh-action","offscreen"],["initial-store-read-error","missing"],
+    ["initial-store-loading","missing"],["initial-unpaired-retry","missing"]]) {
+    candidate.stage=stage; candidate.emptyWitness.initial.refresh=refresh;
+    assert.equal(projectNativeModelLibrary(candidate).emptyWitness.initial.refresh,refresh);
+  }
   candidate.stage="private path";
   assert.throws(()=>projectNativeModelLibrary(candidate));
 });

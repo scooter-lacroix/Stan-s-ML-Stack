@@ -1,14 +1,14 @@
 # Sourced only by the exact owned-HWND installed product QA. No network is
 # used, no existing model root is accepted, and raw account paths stay local.
 function Find-ModelNamed {
-    param ($ModelScope,[string[]]$Names,[string[]]$Kinds)
+    param ($ModelScope,[string[]]$Names,[string[]]$Kinds,[switch]$IncludeOffscreen)
     $matches = @()
     foreach ($name in $Names) {
         $condition = [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::NameProperty,$name)
         foreach ($control in $ModelScope.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
             $state=$control.Current
-            if ($state.Name -ceq $name -and -not $state.IsOffscreen -and
+            if ($state.Name -ceq $name -and ($IncludeOffscreen -or -not $state.IsOffscreen) -and
                 $Kinds -ccontains $state.ControlType.ProgrammaticName) { $matches += $control }
         }
     }
@@ -100,18 +100,39 @@ function Find-ModelIndex {
     for($depth=0;$depth -lt 8 -and $null -ne $ancestor;$depth++){
         if($ancestor.Equals($Route)){return $index}
         $state=$ancestor.Current
-        if($state.Name -ceq 'Installed models' -and -not $state.IsOffscreen -and
+        if(-not $state.IsOffscreen -and
             $state.ControlType.ProgrammaticName -cin @('ControlType.Group','ControlType.Pane','ControlType.Custom')){
-            if($null -ne $index){throw 'The installed model index was ambiguous.'}
-            $index=$ancestor
+            $named=$state.Name -ceq 'Installed models'
+            # The real section is .model-index aria-labelledby=model-library-title.
+            # The HTML class and heading AutomationId together retain that scope
+            # if the provider supplies the section but not its computed Name.
+            $sourceBacked=[string]::IsNullOrEmpty($state.Name) -and $state.ClassName -ceq 'model-index'
+            if($named -or $sourceBacked){
+                $heading=Find-ModelNamed $ancestor @('Installed models') @('ControlType.Text')
+                if($null -ne $heading -and ($named -or $heading.Current.AutomationId -ceq 'model-library-title')){
+                    if($null -ne $index){throw 'The installed model index was ambiguous.'}
+                    $index=@{scope=$ancestor;heading=$heading;method=if($named){'named-region'}else{'source-class-title'}}
+                }
+            }
         }
         $ancestor=$walker.GetParent($ancestor)
     }
 }
 
+function Find-ModelReadError {
+    param ($Route,$Retry)
+    if($null -eq $Retry -or -not $Retry.Current.IsEnabled){return}
+    $index=Find-ModelIndex $Route $retry
+    if($null -eq $index){return}
+    $errorLine='The local model library could not be read.'
+    $exact=Find-ModelNamed $index.scope @($errorLine) $script:ModelTextRoles
+    if($exact -or (Find-ModelNeighborLine $index.scope $retry $true $errorLine)){return $retry}
+}
+
 function Read-ModelEmptyWitness {
     param ([System.Collections.IDictionary]$ModelProof,[string]$Moment)
-    $found=[ordered]@{route=$false;storage='unseen';index=$false;empty='unseen';zero='unseen';paired=$false}
+    $found=[ordered]@{route=$false;storage='unseen';index=$false;indexMethod='unseen';
+        refresh='unseen';empty='unseen';zero='unseen';paired=$false}
     $ModelProof.emptyWitness[$Moment]=$found
     $ModelProof.stage=$Moment+'-owned-route'
     $route=Find-OwnedRouteTitle 'Model library'
@@ -127,20 +148,36 @@ function Read-ModelEmptyWitness {
         if($method){$found.storage=$method}
     }
     if($found.storage -ceq 'unseen'){return}
+    $ModelProof.stage=$Moment+'-refresh-action'
+    $refresh=Find-ModelNamed $route @('Refresh library') @('ControlType.Button') -IncludeOffscreen
+    if($null -eq $refresh){
+        $found.refresh='missing'
+        $retry=Find-ModelNamed $route @('Retry local library') @('ControlType.Button')
+        if($retry){
+            $ModelProof.stage=$Moment+'-unpaired-retry'
+            if(Find-ModelReadError $route $retry){$ModelProof.stage=$Moment+'-store-read-error'}
+        }else{
+            $loadingText='Checking your local model library'+[char]0x2026
+            $loading=Find-ModelNamed $route @($loadingText) $script:ModelTextRoles
+            if($loading -and (Find-ModelIndex $route $loading)){$ModelProof.stage=$Moment+'-store-loading'}
+        }
+        return
+    }
+    if($refresh.Current.IsOffscreen){$found.refresh='offscreen';return}
+    if(-not $refresh.Current.IsEnabled){$found.refresh='disabled';return}
+    $found.refresh='ready'
     $ModelProof.stage=$Moment+'-installed-index'
-    $refresh=Find-ModelNamed $route @('Refresh library') @('ControlType.Button')
-    if($null -eq $refresh -or -not $refresh.Current.IsEnabled){return}
     $index=Find-ModelIndex $route $refresh
     if($null -eq $index){return}
     $found.index=$true
+    $found.indexMethod=$index.method
     $emptyText='No managed model files are recorded here. Start by finding a model in the marketplace.'
     $separator=[char]0x00b7
     $zeroText="Page 1 $separator 0 models shown $separator 0 B in listed files"
-    $named=Find-ModelNamed $index @($emptyText) $script:ModelTextRoles
-    $method=if($named){'exact-name'}else{Find-ModelNeighborLine $index $refresh $true $emptyText}
+    $named=Find-ModelNamed $index.scope @($emptyText) $script:ModelTextRoles
+    $method=if($named){'exact-name'}else{Find-ModelNeighborLine $index.scope $refresh $true $emptyText}
     if($method){$found.empty=$method}
-    $heading=Find-ModelNamed $index @('Installed models') @('ControlType.Text')
-    $method=Find-ModelStatusLine $index $heading $zeroText
+    $method=Find-ModelStatusLine $index.scope $index.heading $zeroText
     if($method){$found.zero=$method}
     if($found.empty -ceq 'unseen'){$ModelProof.stage=$Moment+'-empty-copy';return}
     if($found.zero -ceq 'unseen'){$ModelProof.stage=$Moment+'-zero-status';return}
@@ -150,9 +187,10 @@ function Read-ModelEmptyWitness {
     $stillRoute=Find-OwnedRouteTitle 'Model library'
     if($null -eq $stillRoute -or -not $stillRoute.Equals($route)){return}
     $stillRefresh=Find-ModelNamed $stillRoute @('Refresh library') @('ControlType.Button')
-    if($null -eq $stillRefresh -or -not $stillRefresh.Equals($refresh)){return}
+    if($null -eq $stillRefresh -or -not $stillRefresh.Equals($refresh) -or -not $stillRefresh.Current.IsEnabled){return}
     $stillIndex=Find-ModelIndex $stillRoute $stillRefresh
-    if($null -eq $stillIndex -or -not $stillIndex.Equals($index)){return}
+    if($null -eq $stillIndex -or -not $stillIndex.scope.Equals($index.scope) -or
+        -not $stillIndex.heading.Equals($index.heading) -or $stillIndex.method -cne $index.method){return}
     $found.paired=$true
     return $true
 }
@@ -238,12 +276,7 @@ function Invoke-InstalledModelLibrary {
             $errorRoute=Find-OwnedRouteTitle 'Model library'
             if($null -eq $errorRoute){return}
             $retry=Find-ModelNamed $errorRoute @('Retry local library') @('ControlType.Button')
-            if($null -eq $retry -or -not $retry.Current.IsEnabled){return}
-            $index=Find-ModelIndex $errorRoute $retry
-            if($null -eq $index){return}
-            $errorLine='The local model library could not be read.'
-            $actualError=Find-ModelNamed $index @($errorLine) $script:ModelTextRoles
-            if($null -eq $actualError){$actualError=Find-ModelNeighborLine $index $retry $true $errorLine}
+            $actualError=Find-ModelReadError $errorRoute $retry
             [RustyQaKeys]::AssertForeground($window)
             $actualError
         } 'current owned Models error and retry'
