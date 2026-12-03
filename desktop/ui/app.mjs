@@ -835,10 +835,9 @@ document.addEventListener("click", event => {
   if (!control || control.disabled) return;
   if (control.matches(".skip-link")) {
     event.preventDefault();
-    if (fixedChrome.matches) {
-      workbenchScroll.scrollTop = 0;
-      view.focus({preventScroll:true});
-    } else view.focus();
+    if (fixedChrome.matches) workbenchScroll.scrollTop = 0;
+    else view.scrollIntoView({block:"start"});
+    view.focus({preventScroll:true});
     return;
   }
   const {go, action, check, terminal, step, dialog, nativeAction, nativeId} = control.dataset;

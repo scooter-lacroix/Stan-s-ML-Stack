@@ -22,7 +22,12 @@ code{color:var(--gold);word-break:break-word}svg.icon{display:block;flex:none;wi
 .connection{display:inline-flex;align-items:center;gap:.4rem;min-height:2.35rem;border:1px solid var(--line);border-radius:4px;padding:.35rem .6rem;background:transparent;color:var(--ink);font-weight:575;font-size:.78rem;text-align:left;line-height:1.25}
 .connection:hover{background:var(--raised);border-color:#696762}.lamp{width:6px;height:6px;flex:none;border-radius:50%;background:var(--subtle)}[data-state=available] .lamp{background:var(--okay)}[data-state=unavailable] .lamp{background:var(--gold)}
 .workbench,.workbench-scroll,.view{min-width:0}.view,.desk-footer{max-width:102rem;margin:0 auto}
-.view{padding:clamp(1.5rem,3.3vw,3.25rem) var(--gutter) 2.35rem;outline:none}.view:focus-visible{outline:2px solid var(--focus);outline-offset:-3px}
+.view{padding:clamp(1.5rem,3.3vw,3.25rem) var(--gutter) 2.35rem;outline:none}
+/* Mark the main landmark in its gutter, even when focus is restored below
+   the heading. The bracket takes no layout space or pointer events. */
+.view:focus-visible::before{content:"";display:block;position:sticky;inset-block-start:.5rem;
+  inline-size:.42rem;block-size:2rem;margin-inline-start:-.58rem;margin-block-end:-2rem;
+  border:2px solid var(--focus);border-inline-end:0;pointer-events:none}
 .desk-footer{display:flex;justify-content:space-between;gap:1rem;align-items:center;padding:1rem var(--gutter) 1.5rem;color:var(--subtle);border-top:1px solid #2b2d2e;font-size:.68rem;letter-spacing:.04em}.word-seal{color:var(--muted);text-transform:uppercase;letter-spacing:.16em}
 .page-head{margin:0 0 clamp(1.35rem,2.3vw,2.35rem);max-width:67rem}.eyebrow,.instrument-label{color:var(--subtle);text-transform:uppercase;font-weight:610;letter-spacing:.14em;font-size:.68rem;line-height:1.5}.eyebrow span,.step-no{color:var(--red)}
 .page-head h1{font-weight:620;font-size:clamp(2.6rem,4.2vw,4.65rem);line-height:1.04;letter-spacing:-.064em;margin:.54rem 0 .62rem}
