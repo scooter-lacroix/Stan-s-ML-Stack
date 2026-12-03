@@ -30,7 +30,7 @@ const fixtureNav=base.includes('data-route="models"')?"":'<a href="#models" data
 const template=base.replace('<script src="./app.mjs" type="module"></script>',
   '<link rel="stylesheet" href="/model-catalog.css"><script src="/fixture.mjs" type="module"></script>')
   .replace("</nav>",fixtureNav+"</nav>");
-const localFiles=new Set(["app.css","model-catalog.css","model-catalog.mjs","workbench.mjs","text.mjs","reports.mjs",
+const localFiles=new Set(["app.css","model-catalog.css","model-catalog.mjs","model-compare.mjs","workbench.mjs","text.mjs","reports.mjs",
   "library.css","preferences.css","advanced-install.css","operations.css","mark.svg","services.css"]);
 const driver=`
 import {createModelCatalog} from "/model-catalog.mjs";
@@ -66,7 +66,7 @@ const app=createModelCatalog({
         :{...d.bundled,repo:d.legacy,publisher:"other",access:"unverified",license:null,variants:[]};
       case "model_recommend":return {
         contextTokens:args.request.contextTokens,modelContextLimit:8192,weightsBytes:d.bundled.variants[0].bytes,
-        estimatedRamFloorBytes:6442450944,estimatedFullOffloadVramFloorBytes:4294967296,availableRamBytes:17179869184,
+        estimatedRamFloorBytes:6442450944,estimatedFullOffloadVramFloorBytes:4294967296,availableRamBytes:17179869184,planningBasis:"hostAvailable",
         dedicatedVramBytes:8589934592,ram:"aboveEstimate",vram:"aboveEstimate",runtime:"rustyLlamaCandidate",
         notes:["Actual context and offload can change this estimate."]
       };
@@ -136,7 +136,14 @@ async function open(width,height,prefs={},route="marketplace",localRows=[]) {
   return page;
 }
 async function audit(page) {
-  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
+  const overflow=await page.evaluate(()=>{
+    if(document.documentElement.scrollWidth<=innerWidth)return null;
+    // Hosted disposable UI only. Report bounded geometry, no field values.
+    return {viewport:innerWidth,document:document.documentElement.scrollWidth,scrollX,nodes:[...document.body.querySelectorAll("*")]
+      .filter(el=>el.getBoundingClientRect().right+scrollX>innerWidth+1)
+      .slice(0,16).map(el=>[el.tagName,el.id,Math.round(el.getBoundingClientRect().right+scrollX)])};
+  });
+  assert.equal(overflow,null,"No horizontal scroll in this real model route: "+JSON.stringify(overflow));
   if(process.env.AXE_CORE) assert.deepEqual(await page.evaluate(async()=>(
     await axe.run()).violations.map(item=>[item.id,item.nodes.map(node=>node.target)])),[]);
 }

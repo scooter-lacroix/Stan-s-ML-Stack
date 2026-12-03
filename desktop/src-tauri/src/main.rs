@@ -363,6 +363,7 @@ fn main() {
             models::model_search,
             models::model_inspect,
             models::model_recommend,
+            models::model_compare_variants,
             models::model_review_download,
             models::model_download,
             models::model_cancel_download,

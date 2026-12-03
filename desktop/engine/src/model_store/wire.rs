@@ -337,6 +337,7 @@ pub struct RuntimeFacts {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Recommendation {
+    pub planning_basis: super::compare::PlanningBasis,
     pub context_tokens: u32,
     pub model_context_limit: Option<u32>,
     pub weights_bytes: u64,

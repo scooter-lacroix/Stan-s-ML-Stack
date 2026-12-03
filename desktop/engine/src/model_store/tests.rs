@@ -404,6 +404,7 @@ async fn review_is_exact_expiring_and_never_downloads_without_explicit_consent()
                 rusty_llama_verified: false,
             },
         )
+        .await
         .unwrap();
     assert!(
         desktop.inner.hub.get().is_none(),
@@ -662,4 +663,112 @@ fn model_verify_budget_scales_with_local_bytes_not_interactive_workload() {
         model_verify_budget(512 * 1024 * 1024 * 1024),
         Duration::from_secs(32_858)
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn comparison_uses_only_the_cached_revision_and_never_creates_a_store_or_ticket() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = plan(&[g(b"llama", 0, 1)]);
+    let app = ModelStore::new(tmp.path()).unwrap();
+    let request = || CompareRequest {
+        variant_id: p.variant.id.clone(),
+    };
+    assert_eq!(
+        app.compare_variants(request()).await.unwrap_err().code,
+        "reviewRequired"
+    );
+    let mut other = p.variant.clone();
+    other.id = VariantId::from_digest(&"2".repeat(64));
+    other.bytes = p.variant.bytes + 8;
+    other.downloadable = false;
+    let inspected = ModelDetails {
+        repo: p.repo.clone(),
+        revision: p.revision.clone(),
+        publisher: Publisher::Unsloth,
+        license: Some("apache-2.0".to_owned()),
+        access: Access::Public,
+        format: Format::Gguf,
+        base_model: None,
+        variants: vec![p.variant.clone(), other],
+        truncated: false,
+    };
+    app.inner.session().unwrap().details.push_back(inspected);
+    let observed = app.compare_variants(request()).await.unwrap();
+    assert_eq!(observed.repo, p.repo);
+    assert_eq!(observed.revision, p.revision);
+    assert_eq!(observed.variants.len(), 2);
+    assert!(observed.variants[0].downloadable);
+    assert!(!observed.variants[1].downloadable);
+    assert_eq!(
+        observed.variants[0].ram_floor_bytes,
+        compare::planning_floor(p.variant.bytes)
+    );
+    let unknown = || compare::ComparisonCapacity {
+        basis: compare::PlanningBasis::Unavailable,
+        planning_bytes: None,
+    };
+    // Simulate a new inspection of the SAME content SHA during the one OS
+    // snapshot. Hub permissions are not content-addressed.
+    let change = app.clone();
+    let changed = app
+        .compare_snapshot(request(), move || {
+            let mut session = change.inner.session().unwrap();
+            session.details.front_mut().unwrap().access = Access::Gated;
+            unknown()
+        })
+        .await
+        .unwrap();
+    assert!(changed.variants.iter().all(|v| !v.downloadable));
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (finish, release) = std::sync::mpsc::channel();
+    let held = app.clone();
+    let anchor = p.variant.id.clone();
+    let waiter = tokio::spawn(async move {
+        held.capacity_snapshot(&anchor, move || {
+            entered.send(()).unwrap();
+            release.recv().unwrap();
+            unknown()
+        })
+        .await
+    });
+    started.await.unwrap();
+    waiter.abort(); // Unmount/call abandonment must not release the OS worker.
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        app.compare_variants(request()).await.unwrap_err().code,
+        "busy"
+    );
+    let individual = RecommendRequest {
+        variant_id: p.variant.id.clone(),
+        context_tokens: 4096,
+    };
+    assert_eq!(
+        app.recommend(individual, RuntimeFacts::default())
+            .await
+            .unwrap_err()
+            .code,
+        "busy"
+    );
+    finish.send(()).unwrap();
+    drop(
+        app.inner
+            .capacity_slot
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap(),
+    );
+    let retire = app.clone();
+    let retired = app
+        .compare_snapshot(request(), move || {
+            retire.inner.session().unwrap().details.clear();
+            unknown()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(retired.code, "reviewRequired");
+    assert!(app.inner.hub.get().is_none());
+    assert!(app.inner.session().unwrap().review.is_none());
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
 }

@@ -10,6 +10,7 @@ use ureq::{
 const ORIGIN: &str = "https://huggingface.co";
 const PAGE: usize = 30;
 const MAX_TREE: usize = 2_000;
+const MAX_VARIANTS: usize = 128;
 const MAX_BYTES: u64 = 512 * 1024 * 1024 * 1024;
 const MAX_SHARDS: usize = 64;
 const META_LIMIT: u64 = 3 * 1024 * 1024;
@@ -284,14 +285,13 @@ impl Hub {
             let (tree, more): (Vec<TreeFile>, bool) = self.json(&format!(
                 "/api/models/{repo}/tree/{revision}?recursive=true"
             ))?;
-            truncated = more || tree.len() > MAX_TREE;
             let state = VariantContext {
                 repo,
                 revision: &revision,
                 license: license.as_deref(),
                 row: &row,
             };
-            variants = variants_from(tree.into_iter().take(MAX_TREE), &state);
+            (variants, truncated) = variant_page(tree, more, &state);
         }
         Ok(ModelDetails {
             repo: repo.into(),
@@ -543,12 +543,14 @@ fn quantization(label: &str) -> Option<String> {
     .find(|q| upper.ends_with(q) && upper.as_bytes().get(upper.len() - q.len()).is_some())
     .map(str::to_owned)
 }
-fn variants_from(
-    tree: impl Iterator<Item = TreeFile>,
+fn variant_page(
+    tree: Vec<TreeFile>,
+    more: bool,
     ctx: &VariantContext<'_>,
-) -> Vec<ModelVariant> {
+) -> (Vec<ModelVariant>, bool) {
+    let partial_tree = more || tree.len() > MAX_TREE;
     let mut groups: BTreeMap<String, Vec<(usize, usize, ModelFile)>> = BTreeMap::new();
-    for file in tree {
+    for file in tree.into_iter().take(MAX_TREE) {
         if file.kind != "file"
             || !artifact_ok(&file.path)
             || file.path.to_ascii_lowercase().contains("mmproj")
@@ -574,7 +576,8 @@ fn variants_from(
             },
         ));
     }
-    groups.into_iter().take(128).map(|(key,mut entries)| {
+    let truncated = partial_tree || groups.len() > MAX_VARIANTS;
+    let variants = groups.into_iter().take(MAX_VARIANTS).map(|(key,mut entries)| {
         entries.sort_by_key(|row|row.0);
         let ordered=entries.len()<=MAX_SHARDS && entries.iter().enumerate().all(|(i,(part,total,_))|*part==i+1 && *total==entries.len());
         let files=entries.into_iter().map(|(_,_,file)|file).collect::<Vec<_>>();
@@ -593,7 +596,8 @@ fn variants_from(
         let id=variant_id(ctx.repo,ctx.revision,ctx.license,&architecture,&files);
         ModelVariant {id,quantization:quantization(&label),label,format:Format::Gguf,bytes,files,
             downloadable:reason.is_none(),reason:reason.map(str::to_owned),architecture,context_length,parameters}
-    }).collect()
+    }).collect();
+    (variants, truncated)
 }
 pub(crate) fn variant_id(
     repo: &str,
@@ -659,18 +663,66 @@ mod tests {
                 size: 10000,
             }),
         };
-        let valid = variants_from(
-            [
+        let (valid, truncated) = variant_page(
+            vec![
                 file("Q4_K_M-00002-of-00002.gguf"),
                 file("Q4_K_M-00001-of-00002.gguf"),
-            ]
-            .into_iter(),
+            ],
+            false,
             &c,
         );
+        assert!(!truncated);
         assert!(valid[0].downloadable);
         assert_eq!(valid[0].quantization.as_deref(), Some("Q4_K_M"));
         assert!(valid[0].files[0].name.contains("00001"));
-        let incomplete = variants_from([file("Q4_K_M-00002-of-00002.gguf")].into_iter(), &c);
+        let (incomplete, _) = variant_page(vec![file("Q4_K_M-00002-of-00002.gguf")], false, &c);
         assert!(!incomplete[0].downloadable);
+    }
+    #[test]
+    fn linked_tree_and_each_local_bound_are_reported_as_partial() {
+        let info: Info = serde_json::from_str(r#"{"tags":["gguf"],"gguf":{"architecture":"llama"}}"#)
+            .unwrap();
+        let ctx = VariantContext {
+            repo: "unsloth/model",
+            revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            license: Some("apache-2.0"),
+            row: &info,
+        };
+        let file = |path: String| TreeFile {
+            kind: "file".into(),
+            path,
+            size: Some(1024),
+            lfs: Some(Lfs {
+                oid: "a".repeat(64),
+                size: 1024,
+            }),
+        };
+        let variants = |count| {
+            (0..count)
+                .rev()
+                .map(|index| file(format!("variants/model-{index:03}.gguf")))
+                .collect()
+        };
+        let (linked, partial) = variant_page(variants(1), true, &ctx);
+        assert!(partial);
+        assert_eq!(linked.len(), 1);
+
+        let (complete, partial) = variant_page(variants(MAX_VARIANTS), false, &ctx);
+        assert!(!partial);
+        assert_eq!(complete.len(), MAX_VARIANTS);
+        let (capped, partial) = variant_page(variants(MAX_VARIANTS + 1), false, &ctx);
+        assert!(partial);
+        assert!(capped
+            .iter()
+            .map(|v| &v.id)
+            .eq(complete.iter().map(|v| &v.id)));
+
+        let mut tree: Vec<_> = (0..MAX_TREE - 1).map(|_| file("README.md".into())).collect();
+        tree.push(file("visible.gguf".into()));
+        tree.push(file("not-fetched.gguf".into()));
+        let (capped_tree, partial) = variant_page(tree, false, &ctx);
+        assert!(partial);
+        assert_eq!(capped_tree.len(), 1);
+        assert_eq!(capped_tree[0].label, "visible");
     }
 }

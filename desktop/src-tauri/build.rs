@@ -10,6 +10,7 @@ const COMMANDS: &[&str] = &[
     "model_search",
     "model_inspect",
     "model_recommend",
+    "model_compare_variants",
     "model_review_download",
     "model_download",
     "model_cancel_download",

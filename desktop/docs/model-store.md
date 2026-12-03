@@ -97,3 +97,31 @@ Existing directories are validated without rewriting their ACLs. See
 [Windows native qualification](../tests/windows-acl-native-coverage.md) and
 [installed GUI receipts](../packaging/qa/models-installed.md) for what each
 test can and cannot establish.
+
+### Comparing variants for this system
+
+The runtime-format selector filters the Hub results already displayed. A GGUF tag selects listings to inspect, not verified executable models. SafeTensors listings remain browse-only. The filter does not search again, run a backend, or change which download operations are permitted.
+
+On an inspected multi-variant revision, **Compare variants for this system**
+reads one local capacity snapshot for the variants shown. Native Linux uses
+estimated available host RAM and, when accessible, visible cgroup headroom. This
+is neither free physical RAM nor a complete limit for the inference process.
+Unknown or inconsistent readings produce no capacity recommendation. An
+observed host RAM value on another package does not qualify an inference
+adapter or measure VRAM. The planning floor matches the individual file view:
+quantized file bytes plus 20% and 512 MiB, excluding context and offload costs.
+The optional filter shows managed candidates within that estimate; it does not
+block above-estimate files from inspection or a separately consented download.
+
+The Hub tree listing uses the first metadata page, up to 2,000 entries, and
+shows up to 128 lexical file groups. The UI reports when the listing was
+partial. “Smallest listed file size” compares complete listed file sizes only,
+not the bytes still to download after local files or resumable data. It applies
+only to shown managed candidates within the estimate on eligible native Linux
+packages; ties do not name a preferred file. It does not rank quality, speed,
+or likelihood of successful execution.
+
+**Inspect** selects a variant and returns focus to it. It does not prepare or
+confirm a download, start a service, accept license terms, or change the
+execution target. The comparison module and first snapshot load only after
+an explicit request.

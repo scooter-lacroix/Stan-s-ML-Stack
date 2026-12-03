@@ -1,6 +1,8 @@
 //! Public Hugging Face model metadata and opt-in app-owned model data.
 //! No renderer-provided filesystem paths, network endpoints, tokens, or code.
 pub(crate) mod chat_metadata;
+mod compare;
+pub use compare::{CompareRequest, VariantComparison};
 mod download;
 mod gguf;
 mod hub;
@@ -40,6 +42,7 @@ struct Inner {
     session: Mutex<Session>,
     metadata_active: AtomicBool,
     hash_slot: Arc<Semaphore>,
+    capacity_slot: Arc<Semaphore>,
 }
 impl Inner {
     fn hub(&self) -> &hub::Hub {
@@ -72,6 +75,7 @@ impl ModelStore {
                 session: Mutex::default(),
                 metadata_active: AtomicBool::new(false),
                 hash_slot: Arc::new(Semaphore::new(1)),
+                capacity_slot: Arc::new(Semaphore::new(1)),
             }),
         })
     }
@@ -357,17 +361,27 @@ impl ModelStore {
         self.inner.storage.check_sweep_current(model)
     }
 
-    pub fn recommend(
+    pub async fn recommend(
         &self,
         request: RecommendRequest,
-        mut facts: RuntimeFacts,
+        facts: RuntimeFacts,
     ) -> Result<Recommendation> {
         if ![512, 1024, 2048, 4096, 8192, 16384, 32768].contains(&request.context_tokens) {
             return Err(err("context", "Choose one of the listed context sizes."));
         }
-        if facts.available_ram_bytes.is_none() {
-            facts.available_ram_bytes = available_ram();
-        }
+        let capacity = match facts.available_ram_bytes {
+            Some(bytes) => compare::ComparisonCapacity {
+                basis: compare::PlanningBasis::HostAvailable,
+                planning_bytes: Some(bytes),
+            },
+            None => {
+                self.capacity_snapshot(
+                    &request.variant_id,
+                    compare::ComparisonCapacity::on_blocking_worker,
+                )
+                .await?
+            }
+        };
         let state = self.inner.session()?;
         let variant = state
             .details
@@ -376,9 +390,7 @@ impl ModelStore {
             .find(|v| v.id == request.variant_id)
             .ok_or_else(stale)?;
         let weights = variant.bytes;
-        let floor = weights
-            .saturating_add(weights / 5)
-            .saturating_add(512 * 1024 * 1024);
+        let floor = compare::planning_floor(weights);
         let compare = |bytes: Option<u64>| match bytes {
             None => "unverified",
             Some(n) if n < floor => "belowEstimate",
@@ -408,9 +420,10 @@ impl ModelStore {
             weights_bytes: weights,
             estimated_ram_floor_bytes: floor,
             estimated_full_offload_vram_floor_bytes: floor,
-            available_ram_bytes: facts.available_ram_bytes,
+            planning_basis: capacity.basis,
+            available_ram_bytes: capacity.planning_bytes,
             dedicated_vram_bytes: facts.dedicated_vram_bytes,
-            ram: compare(facts.available_ram_bytes),
+            ram: compare(capacity.planning_bytes),
             vram: compare(facts.dedicated_vram_bytes),
             runtime,
             notes,
@@ -426,6 +439,7 @@ fn permit_network() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn available_ram() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {

@@ -9,6 +9,7 @@
     "allow-model-search",
     "allow-model-inspect",
     "allow-model-recommend",
+    "allow-model-compare-variants",
     "allow-model-review-download",
     "allow-model-download",
     "allow-model-cancel-download",

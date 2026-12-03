@@ -72,11 +72,20 @@ impl MemoryReview {
         ]
     }
 
+    /// Synchronous read for native callers that already own a bounded blocking
+    /// worker. Do not perform filesystem access on the async/UI thread.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn on_blocking_worker(model_file_bytes: u64) -> Self {
+        read(model_file_bytes)
+    }
+
     /// A single off-main-thread observation from kernel-owned sources. The
     /// byte count at review is from the owned receipt (no full model read).
     pub async fn observe(model_file_bytes: u64) -> Self {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if let Ok(observed) = tokio::task::spawn_blocking(move || read(model_file_bytes)).await {
+        if let Ok(observed) =
+            tokio::task::spawn_blocking(move || Self::on_blocking_worker(model_file_bytes)).await
+        {
             return observed;
         }
         Self {

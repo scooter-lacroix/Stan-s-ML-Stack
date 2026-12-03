@@ -51,6 +51,15 @@ pub(crate) async fn model_recommend(
         .store(&app)
         .await?
         .recommend(request, store::RuntimeFacts::default())
+        .await
+}
+#[tauri::command]
+pub(crate) async fn model_compare_variants(
+    request: store::CompareRequest,
+    app: AppHandle,
+    models: State<'_, Models>,
+) -> Result<store::VariantComparison> {
+    models.store(&app).await?.compare_variants(request).await
 }
 #[tauri::command]
 pub(crate) async fn model_review_download(

@@ -34,7 +34,7 @@ if(!bootOnly) {
   assert.equal(acl.local,true);
   assert.equal(acl.remote,undefined);
   const permissions=new Set(acl.permissions);
-  const names=["search","inspect","recommend","review-download","download","cancel-download","list-owned","verify","cancel-verify"];
+  const names=["search","inspect","recommend","compare-variants","review-download","download","cancel-download","list-owned","verify","cancel-verify"];
   assert.deepEqual([...permissions].sort(),names.map(name=>"allow-model-"+name).sort());
 }
 
@@ -107,6 +107,12 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
   await page.addInitScript(({catalog,platform,sandbox,detail,list,owned,library,failLibrary,paging})=>{
     const qa=window.modelQa={calls:[],violations:[],consent:"normal",mode:"normal",rows:library,failLibrary,wrongPage:false};
     let download;
+    // Renderer-only metadata. No gigabyte payload is allocated or transferred.
+    const sample=(template,id,label,quant,bytes)=>({...template,id,label,bytes,quantization:quant,
+      files:[{name:quant+".gguf",bytes,sha256:"a".repeat(64)}]});
+    const larger=sample(detail.variants[0],detail.variants[0].id,"Q4_K_M sample","Q4_K_M",8*1024**3);
+    const smaller=sample(detail.variants[0],"variant-"+"d".repeat(64),"Q3 sample","Q3",3*1024**3);
+    const capacity=6*1024**3, floor=bytes=>bytes+Math.floor(bytes/5)+512*1024**2;
     window.addEventListener("securitypolicyviolation",event=>{qa.violations.push({directive:event.effectiveDirective,origin:event.blockedURI});});
     const target={kind:sandbox==="flatpak"?"flatpakHost":"linux"};
     const runtime={available:true,detail:"Discovered the fixture CLI on the selected target."};
@@ -121,14 +127,27 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
           if(args.request.query==="offline")throw {code:"network"};
           return {items:list,truncated:args.request.query==="many"};
         case "model_inspect":
-          if(args.request.repo===detail.repo)return detail;
+          if(args.request.repo===detail.repo)return qa.compareFixture?{...detail,variants:[larger,smaller]}:detail;
           if(args.request.repo===list[1].repo)return {...detail,...list[1]};
           break;
+        case "model_compare_variants": {
+          if(!qa.compareFixture||!(args.request.variantId===smaller.id||args.request.variantId===detail.variants[0].id))break;
+          if(qa.pauseCompare)await new Promise(resolve=>qa.releaseCompare=resolve);
+          if(qa.badCompare)throw {code:qa.badCompare==="busy"?"busy":"stale"};
+          return {repo:detail.repo,revision:detail.revision,packaging:platform==="windows"?"noManagedLlamaAdapter":"nativeLinux",
+            capacity:qa.noCapacity?{basis:"unavailable",planningBytes:null}:{basis:"systemAndProcessLimit",planningBytes:capacity},
+            variants:[larger,smaller].map(v=>({variantId:v.id,weightBytes:v.bytes,ramFloorBytes:floor(v.bytes),downloadable:true}))};
+        }
         case "model_recommend":
+          if(qa.compareFixture){
+            const v=[smaller,larger].find(v=>v.id===args.request.variantId);if(!v)break;
+            return {weightsBytes:v.bytes,contextTokens:args.request.contextTokens,estimatedRamFloorBytes:floor(v.bytes),estimatedFullOffloadVramFloorBytes:floor(v.bytes),
+              availableRamBytes:qa.noCapacity?null:capacity,planningBasis:qa.noCapacity?"unavailable":"systemAndProcessLimit",dedicatedVramBytes:null,ram:qa.noCapacity?"unverified":floor(v.bytes)<=capacity?"aboveEstimate":"belowEstimate",vram:"unverified",runtime:"rustyLlamaNotVerified",notes:[]};
+          }
           if(args.request.variantId!==detail.variants[0].id||args.request.contextTokens!==4096)break;
           return {contextTokens:4096,modelContextLimit:null,weightsBytes:detail.variants[0].bytes,
             estimatedRamFloorBytes:4*1024**3,estimatedFullOffloadVramFloorBytes:3*1024**3,
-            availableRamBytes:2*1024**3,dedicatedVramBytes:null,ram:"belowEstimate",vram:"unverified",
+            availableRamBytes:2*1024**3,planningBasis:"systemAndProcessLimit",dedicatedVramBytes:null,ram:"belowEstimate",vram:"unverified",
             runtime:"rustyLlamaNotVerified",notes:["Planning fixture only; this model was not run."]};
         case "model_review_download": {
           if(args.request.repo!==detail.repo||args.request.variantId!==detail.variants[0].id||args.request.revision!==detail.revision)break;
@@ -370,6 +389,64 @@ try {
     });
   }
 
+  for(const [name,width,height,forcedColors] of [["wide",1440,900,"none"],["compact",600,480,"none"],["narrow-contrast",300,480,"active"]]) {
+    await test("system-comparison-"+name,{width,height,forcedColors,route:"marketplace"},async({page})=>{
+      if(name==="narrow-contrast")await page.evaluate(()=>document.documentElement.style.fontSize="200%");
+      await control(page,"compareFixture",true);
+      await search(page,"fixtures");
+      const filter=page.getByLabel("Runtime file format",{exact:true});
+      await fit(page,"format-filter-"+name);
+      await filter.press("End");await page.getByText("0 of 2 returned listings match this format.").waitFor();
+      assert.equal((await calls(page,"model_inspect")).length,0);
+      await filter.press("Home");await modelResult(page,repo).press("Enter");
+      const variant=page.getByLabel("File variant",{exact:true});
+      await variant.waitFor();const original=await variant.inputValue();
+      const trigger=role(page,"Compare variants for this system");
+      assert.equal((await calls(page,"model_compare_variants")).length,0);
+      assert.ok(!(await resourceSet(page)).includes("/model-compare.mjs"));
+      await trigger.press("Enter");const budget=page.getByLabel("Show only managed variants within the estimate");
+      await budget.waitFor();assert.equal(await variant.inputValue(),original);
+      assert.equal(await page.getByRole("list",{name:"Compared file variants"}).getByRole("listitem").count(),2);
+      await budget.press("Space");assert.equal(await budget.isChecked(),true);
+      assert.equal(await page.getByRole("list",{name:"Compared file variants"}).getByRole("listitem").count(),1);
+      await role(page,"Inspect Q3 sample").waitFor();await fit(page,"capacity-filter-"+name);await evidence(page,"market-system-comparison-"+name);
+      await role(page,"Inspect Q3 sample").press("Enter");
+      assert.equal(await variant.inputValue(),"variant-"+"d".repeat(64));
+      assert.equal(await variant.evaluate(node=>node===document.activeElement),true);
+      const assumptions=page.getByText("Context, memory assumptions and runtime",{exact:true});
+      await assumptions.press("Enter");
+      const planning=page.getByText("Estimated available RAM within visible cgroup limits",{exact:true});
+      await planning.waitFor();
+      assert.match(await planning.evaluate(el=>el.nextElementSibling.textContent),/6.00 GiB.*meets the estimated floor/);
+      await assumptions.press("Enter");
+      assert.equal((await calls(page,"model_download")).length,0);
+      assert.equal((await calls(page,"model_review_download")).length,0);
+      assert.equal((await calls(page,"inference_service_start")).length,0);
+      await control(page,"noCapacity",true);await trigger.press("Enter");
+      await page.getByText(/A reliable local memory allowance was not available/).waitFor();
+      assert.ok(await budget.isDisabled());
+      const stable=role(page,"Close variant comparison");
+      await control(page,"badCompare",true);
+      await role(page,"Refresh capacity snapshot").press("Enter");
+      await page.getByText(/The comparison could not be verified/).waitFor();
+      assert.equal(await stable.evaluate(el=>el===document.activeElement),true);
+      await control(page,"badCompare","busy");
+      await role(page,"Refresh capacity snapshot").press("Enter");
+      await page.getByText(/Another local memory check is still running/).waitFor();
+      assert.equal(await stable.evaluate(el=>el===document.activeElement),true);
+      await control(page,"badCompare",false);
+      await role(page,"Refresh capacity snapshot").press("Enter");
+      await page.getByText(/A reliable local memory allowance was not available/).waitFor();
+      assert.equal(await stable.evaluate(el=>el===document.activeElement),true);
+      await stable.press("Enter");
+      await control(page,"pauseCompare",true);await trigger.press("Enter");
+      await page.waitForFunction(()=>typeof window.modelQa.releaseCompare==="function");
+      await role(page,"Close variant comparison").press("Enter");
+      await page.evaluate(()=>window.modelQa.releaseCompare());await settle(page);
+      assert.equal(await page.getByRole("list",{name:"Compared file variants"}).count(),0);
+      assert.equal((await calls(page,"model_search")).length,1);
+    });
+  }
   await test("typed-market-flow",{width:600,height:480},async ({page})=>{
     await keyboardChooser(page,"marketplace");await page.keyboard.press("Enter");
     await rendered(page).waitFor();

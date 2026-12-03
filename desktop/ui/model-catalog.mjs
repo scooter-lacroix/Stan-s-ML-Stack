@@ -1,6 +1,7 @@
 import {chapter} from "./workbench.mjs";
 import {esc} from "./text.mjs";
 
+export const matchesFormat=(item,filter)=>filter==="all"||item.format===filter;
 const publishers = Object.freeze({any:"All publishers",unsloth:"Unsloth",bartowski:"bartowski"});
 const routes = new Set(["models","marketplace"]);
 const tabs = new Set(["installed","downloads"]);
@@ -29,6 +30,7 @@ const failures = Object.freeze({
   busy:"Finish or cancel the active model operation first.",
   storage:"The private model store could not be read safely. No existing model was overwritten."
 });
+const planningLabels=Object.freeze({hostAvailable:"Estimated available host RAM",systemAndProcessLimit:"Estimated available RAM within visible cgroup limits",unavailable:"Planning RAM (limits not measured)"});
 const memoryComparisons = Object.freeze({unverified:"No capacity measurement",
   belowEstimate:"Reported capacity is below the estimated floor",
   aboveEstimate:"Reported capacity meets the estimated floor; fit is still unverified"});
@@ -174,7 +176,7 @@ function shell(route) {
       +'</select></div><button class="button primary" type="submit">Find models</button></form>'
       +'<div class="model-cross"><a href="#models">Open model library</a><span>Browsing does not download model files.</span></div>'
       +'<section class="model-columns" aria-label="Marketplace results and model details">'
-      +'<div class="model-index"><header><h2>Search results</h2><p id="model-search-status" role="status"></p></header><div id="model-results"></div></div>'
+      +'<div class="model-index"><header><h2>Search results</h2><div id="model-format-controls" hidden><label for="model-format-filter">Runtime file format</label><select id="model-format-filter"><option value="all">All formats</option><option value="gguf">GGUF</option><option value="safetensors">SafeTensors</option><option value="unknown">Not reported</option></select><small>Filters these results only. GGUF is the Rusty Llama format; SafeTensors is browse only. A Hub tag does not prove that a model runs.</small></div><p id="model-search-status" role="status"></p></header><div id="model-results"></div></div>'
       +'<section class="model-inspector" aria-labelledby="model-details-title" id="model-inspector"></section></section>'
       :'<div class="model-tabs" role="group" aria-label="Library views">'
       +action("Installed","installed","secondary")+action("Downloads","downloads","secondary")
@@ -196,6 +198,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
   let query="",publisher="any",tab="installed",results=null,searchError="",table=[],store="idle",storeAttempt=null;
   let libraryPage={cursor:null,history:[],next:null,legacyLimit:false},libraryRetry=null;
   let selected=null,details=null,variantId="",estimate=null,estimateAttempt=null;
+  let formatFilter="all",comparison=null,capacityFilter="all",compareTools=null;
   const safeCall = (name,args)=>Promise.resolve().then(()=>invoke(name,args));
   const find = selector=>mounted?.node.querySelector(selector);
   const isMarketplace=()=>mounted?.route==="marketplace";
@@ -206,22 +209,28 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
   function setHidden(selector,value) { const node=find(selector); if (node&&node.hidden!==value) node.hidden=value; }
   function setDisabled(selector,value) { const node=find(selector); if (node&&node.disabled!==value) node.disabled=value; }
 
-  function resultsMarkup() {
+  function resultsMarkup(shown) {
     if (search) return '<p class="model-empty">Searching the Hugging Face catalog…</p>';
     if (searchError) return '<p class="model-empty model-warn">'+esc(searchError)+'</p>';
     if (!results) return '<p class="model-empty">Search by model name or choose a publisher. Inspect a result to compare formats, download size, and access.</p>';
     if (!results.items.length) return '<p class="model-empty">No models matched. Try a shorter name or another publisher.</p>';
-    return '<ul class="model-results">'+results.items.map(item=>'<li><button class="model-result" type="button" data-model-action="inspect" data-model-id="'+esc(item.repo)
+    if(!shown.length)return '<p class="model-empty">None of these results has that reported format. Choose all formats to see the original list.</p>';
+    return '<ul class="model-results">'+shown.map(item=>'<li><button class="model-result" type="button" data-model-action="inspect" data-model-id="'+esc(item.repo)
       +'" aria-controls="model-inspector" aria-expanded="'+(selected===item.repo)+'"><strong>'+esc(item.repo)
       +'</strong><span>'+publisherLabel(item)+' · '+formats[item.format]+'</span><span>'+esc(accessLabels[item.access])
       +(item.downloads===null?'':' · '+item.downloads.toLocaleString()+' downloads')+'</span></button></li>').join("")+'</ul>';
   }
   function renderResults() {
     if (!isMarketplace()) return;
-    const status=search?"Searching…":searchError?"Search unavailable.":results
+    const shown=results?.items.filter(item=>matchesFormat(item,formatFilter))??[];
+    setHidden("#model-format-controls",!results?.items.length);
+    const selector=find("#model-format-filter");
+    if(selector&&selector.value!==formatFilter)selector.value=formatFilter;
+    const status=search?"Searching…":searchError?"Search unavailable.":results&&formatFilter!=="all"
+      ? shown.length+" of "+results.items.length+" returned listings match this format.":results
       ? results.items.length+" model"+(results.items.length===1?"":"s")+(results.truncated?" shown · refine your search":" found"):"";
     note("#model-search-status",status);
-    write("#model-results",resultsMarkup());
+    write("#model-results",resultsMarkup(shown));
   }
   function detailHead(label,eyebrow="Model files") {
     return '<header class="model-inspector-head"><p class="eyebrow">'+esc(eyebrow)+'</p>'
@@ -237,7 +246,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     return detailHead(d.repo,"Hugging Face")
       +(d.variants.length?'<div class="model-variant-control"><label for="model-variant">File variant</label><select id="model-variant">'
         +d.variants.map(v=>'<option value="'+esc(v.id)+'"'+(variantId===v.id?' selected':'')+'>'+esc(v.label)+' · '+size(v.bytes)+'</option>').join("")
-        +'</select></div><div id="model-variant-detail"></div>':
+        +'</select></div>'+(d.variants.length>1?'<section class="model-comparison" aria-label="Variant comparison"><button class="button secondary" type="button" data-model-action="compare" aria-expanded="false" aria-controls="model-comparison-result">Compare variants for this system</button><div id="model-comparison-result"></div></section>':"")+'<div id="model-variant-detail"></div>':
         '<p class="model-warn">This repository has no managed GGUF variant with known files in this view.</p>')
       +'<details class="model-file-list model-source"><summary>Publisher, license and pinned source</summary>'
       +facts([["Publisher",publisherLabel(d)],["Declared license",esc(d.license||"Not declared")],
@@ -278,6 +287,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     if (!isMarketplace()) return;
     write("#model-inspector",detailMarkup());
     renderVariant();
+    updateComparison();
     for (const node of find("#model-results")?.querySelectorAll("[data-model-id]")??[]) {
       node.setAttribute("aria-expanded",String(node.dataset.modelId===selected));
     }
@@ -296,10 +306,50 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     if(report?.ram==="belowEstimate"||report?.vram==="belowEstimate")message="Reported capacity is below at least one estimate. You can still review this download. "+message;
     write("#model-estimate-result",'<dl class="model-fit-grid">'+fit+'</dl><p class="model-fit-caption">'+esc(message)+'</p>');
     if(!report){write("#model-estimate-explained","");return;}
-    write("#model-estimate-explained",facts([["Available RAM",size(report.availableRamBytes)+" · "+esc(memoryComparisons[report.ram])],
+    write("#model-estimate-explained",facts([[planningLabels[report.planningBasis],size(report.availableRamBytes)+" · "+esc(memoryComparisons[report.ram])],
       ["Dedicated VRAM",size(report.dedicatedVramBytes)+" · "+esc(memoryComparisons[report.vram])]])
       +'<details class="model-file-list"><summary>How this estimate was made</summary><ul>'
       +report.notes.map(note=>'<li><p>'+esc(note)+'</p></li>').join("")+'</ul></details>');
+  }
+
+  function updateComparison() {
+    if(!isMarketplace())return;
+    const panel=find("#model-comparison-result");
+    if(panel){
+      if(compareTools)panel.innerHTML=compareTools.renderComparison(comparison,size,capacityFilter,exactSize);
+      else if(comparison?.pending)panel.textContent="Opening the local comparison…";
+      else if(comparison?.error)panel.innerHTML='<p role="status">The comparison view could not open. No file was selected.</p>'+action("Retry comparison","compare-refresh","secondary");
+      else panel.replaceChildren();
+    }
+    const trigger=find('[data-model-action="compare"]');
+    if(trigger){trigger.setAttribute("aria-expanded",String(Boolean(comparison)));trigger.textContent=comparison?"Close variant comparison":"Compare variants for this system";}
+  }
+  async function compareVariants() {
+    const model=details,anchor=currentAsset();
+    if(!isMarketplace()||!model||model.variants.length<2||!anchor||comparison?.pending)return;
+    const ticket={pending:true};
+    comparison=ticket;capacityFilter="all";updateComparison();
+    try {
+      // Opening Models or Marketplace does not fetch or retain the comparison
+      // module. A departed or superseded view never starts a late native read.
+      compareTools??=await import("./model-compare.mjs");
+      if(comparison!==ticket||details!==model||!isMarketplace())return;
+      const raw=await safeCall("model_compare_variants",{request:{variantId:anchor.id}});
+      if(comparison!==ticket||details!==model||!isMarketplace())return;
+      comparison={facts:compareTools.comparisonFacts(raw,model)};
+    } catch(reason) {
+      if(comparison!==ticket)return;
+      comparison={error:reason?.code==="busy"?"busy":"unavailable"};
+    }
+    updateComparison();
+  }
+  function chooseCompared(id) {
+    const rows=comparison?.facts?.rows;
+    if(!rows?.some(row=>row.id===id)||!details?.variants.some(v=>v.id===id))return;
+    const select=find("#model-variant");
+    if(!select)return;
+    if(variantId!==id){select.value=id;variantId=id;estimate=null;estimateAttempt=null;renderVariant();void readEstimate();}
+    comparison=null;capacityFilter="all";updateComparison();select.focus();
   }
 
   function localBytes() {
@@ -444,6 +494,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     const started={};
     search=started;
     results=null; searchError=""; selected=null; details=null; inspect=null; estimate=null; estimateAttempt=null;
+    comparison=null;capacityFilter="all";
     renderResults(); renderDetails();
     const form=find("[data-model-search]");
     setDisabled('[data-model-search] button[type="submit"]',true);
@@ -469,6 +520,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     if (!results?.items.some(item=>item.repo===repo)) return;
     const started={};
     selected=repo; inspect=started; details=null; variantId=""; estimate=null; estimateAttempt=null;
+    comparison=null;capacityFilter="all";
     renderDetails();
     find("#model-details-title")?.focus();
     try {
@@ -497,11 +549,13 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       if (estimateAttempt!==started) return;
       requireFacts(value?.contextTokens===contextTokens&&value.weightsBytes===variant.bytes
         &&byteCount(value.estimatedRamFloorBytes)&&byteCount(value.estimatedFullOffloadVramFloorBytes)
+        &&Object.hasOwn(planningLabels,value.planningBasis)
+        &&(value.planningBasis==="unavailable"?value.availableRamBytes===null:byteCount(value.availableRamBytes))
         &&Object.hasOwn(memoryComparisons,value.ram)&&Object.hasOwn(memoryComparisons,value.vram)
         &&Object.hasOwn(runtimeLabels,value.runtime)&&Array.isArray(value.notes)&&value.notes.length<=12);
       estimate={value:{...value,notes:value.notes.map(note=>cleanText(note,420)).filter(Boolean)}};
-    } catch {
-      if (estimateAttempt===started) estimate={error:"A hardware estimate could not be obtained. You can still compare file size."};
+    } catch(failure) {
+      if (estimateAttempt===started) estimate={error:failure?.code==="busy"?"Another local memory check is still running. Choose Estimate memory to retry.":"A hardware estimate could not be obtained. You can still compare file size."};
     } finally {
       if (estimateAttempt===started) {estimateAttempt=null;renderEstimate();}
     }
@@ -683,6 +737,15 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     }
     switch (action) {
       case "inspect":void seeModel(id);break;
+      case "compare":
+        if(comparison){comparison=null;capacityFilter="all";updateComparison();}else void compareVariants();
+        break;
+      case "compare-refresh":
+        // The result panel is replaced while reading. Keep keyboard focus on
+        // its persistent disclosure; do not reclaim focus after an async reply.
+        if(document.activeElement===button)find('[data-model-action="compare"]')?.focus({preventScroll:true});
+        void compareVariants();break;
+      case "compare-select":chooseCompared(id);break;
       case "back": {
         const result=[...find("#model-results").querySelectorAll("[data-model-id]")]
           .find(button=>button.dataset.modelId===selected);
@@ -720,6 +783,20 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
   }
   function onChange(event) {
     if (!event.isTrusted) return;
+    if(event.target.id==="model-format-filter") {
+      const next=event.target.value;
+      if(!["all","gguf","safetensors","unknown"].includes(next))return;
+      formatFilter=next;
+      if(selected&&!results?.items.some(item=>item.repo===selected&&matchesFormat(item,next))) {
+        selected=null;details=null;inspect=null;variantId="";estimate=null;estimateAttempt=null;comparison=null;
+        renderDetails();
+      }
+      renderResults();return;
+    }
+    if(event.target.id==="model-within-budget"&&comparison?.facts?.capacity!=null) {
+      capacityFilter=event.target.checked?"within":"all";updateComparison();
+      find("#model-within-budget")?.focus({preventScroll:true});return;
+    }
     if (event.target.id==="model-download-consent") {
       setDisabled('[data-model-action="approve-download"]',!approval?.canDownload||!event.target.checked);
     } else if (event.target.id==="model-variant"&&details?.variants.some(variant=>variant.id===event.target.value)) {
@@ -748,6 +825,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     const prior=mounted;
     leaveVerifiedView();
     closeApproval();
+    comparison=null;capacityFilter="all";
     mounted=null;
     prior.events.abort();
   }
