@@ -21,7 +21,7 @@ automatically from files in the requested run. Reviewed manifest digest:
 
 Use a free, no-AMD-device `ubuntu-24.04` hosted runner with its already
 available local Docker daemon, Rust toolchain, stock system libs and ordinary
-non-root token. The draft PR workflow accepts only the reviewed transition from `93709e85` to a full SHA explicitly approved in its description. It will run once on that synchronize event, after Linux engine/desktop and Windows build controls pass; later unrelated pushes, reopens, dispatches and retries do not re-run it. Pass a fresh evidence name outside the checkout:
+non-root token. The [earlier gated job](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/47049765265/job/144061103304) was skipped without a runner or any steps after an unrelated integrity check failed. No qualification, model transfer or vendor download started. The one still-unused attempt is bound to the reviewed transition from `cc4f235d` to a full SHA explicitly approved in the draft description. It will run once on that synchronize event, after Linux engine/desktop and Windows build controls pass; later unrelated pushes, reopens, dispatches and retries do not re-run it. Pass a fresh evidence name outside the checkout:
 
 ```sh
 python3 desktop/packaging/qa/owner-cpu-run.py \
