@@ -1,20 +1,18 @@
 use super::{
     archive,
-    install_lifecycle::{check_install_request, hex, run_download, PreparationError},
-    os, paths, store, ComponentRecipe, Context, Discovery, InstallAvailability, InstallProgress,
-    Observer, Operation, Outcome, Status,
+    install_lifecycle::{check_install_request, run_blocking, run_download, PreparationError},
+    os, store, ComponentRecipe, Context, Discovery, InstallAvailability, InstallProgress, Observer,
+    Operation, Outcome, Status,
 };
 use crate::windows_python;
-use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs,
-    io::{Read, Seek, Write},
+    io::Write,
     os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::{Duration, Instant},
 };
 use tokio::{process::Command, sync::watch};
 
@@ -145,32 +143,7 @@ pub(crate) fn hash_file(
     expected: &str,
     cancel: &watch::Receiver<bool>,
 ) -> Result<(), String> {
-    paths::regular(path, false)?;
-    let mut input = fs::File::open(path).map_err(|e| e.to_string())?;
-    hash_stream(&mut input, expected, cancel)
-}
-
-fn hash_stream(
-    input: &mut fs::File,
-    expected: &str,
-    cancel: &watch::Receiver<bool>,
-) -> Result<(), String> {
-    let mut b = vec![0; 256 * 1024];
-    let mut sha = Sha256::new();
-    loop {
-        canceled(cancel)?;
-        let n = input.read(&mut b).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        sha.update(&b[..n])
-    }
-    if hex(&sha.finalize()) != expected {
-        return Err(
-            "The selected file does not match the pinned SHA-256. Nothing will execute.".into(),
-        );
-    }
-    Ok(())
+    archive::hash_file(path, expected, || canceled(cancel))
 }
 
 // Use Microsoft's shipped Schannel-enabled curl, never PATH or an executable
@@ -315,13 +288,6 @@ $env:Path = (Join-Path $PSScriptRoot 'bin') + ';' + (Join-Path $PSScriptRoot 'li
     }
     Ok(())
 }
-async fn blocking<T: Send + 'static>(
-    op: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    tokio::task::spawn_blocking(op)
-        .await
-        .map_err(|_| "The component worker stopped unexpectedly.")?
-}
 fn validate_key_files(
     r: &ComponentRecipe,
     p: &Path,
@@ -329,12 +295,7 @@ fn validate_key_files(
 ) -> Result<(), String> {
     match r.id {
         "amd-nr-launcher" => hash_file(&p.join(LAUNCHER_NAME), LAUNCHER_SHA, cancel),
-        "rocm" => {
-            for (path, sha) in CRITICAL {
-                hash_file(&p.join(path), sha, cancel)?;
-            }
-            Ok(())
-        }
+        "rocm" => archive::validate_files(p, CRITICAL, || canceled(cancel)),
         _ => Err("Unknown native package verification.".into()),
     }
 }
@@ -434,7 +395,7 @@ pub(super) async fn apply(
         } else {
             let p = payload.clone();
             let c = cancel.clone();
-            blocking(move || validate_key_files(r, &p, &c)).await?;
+            run_blocking(move || validate_key_files(r, &p, &c)).await?;
             match id{
                 "rocm"=>super::hip::verify_device(&payload,cancel).await?,
                 _=>"Exact publisher launcher SHA-256 verified. No launcher or game was started and no neural runtime was tested.".into()
@@ -493,37 +454,28 @@ async fn prepare_rocm(
         None,
         observer.as_ref(),
     );
-    blocking(move || {
+    run_blocking(move || -> Result<(), PreparationError> {
+        check_install_request(&c)?;
         os::check_attachment(&temp, ROCM_URL)?;
-        let mut source = archive::lease_tar(&temp, r.download_bytes)?;
-        pulse("Rechecking the approved bytes", 0, None, &*prog);
-        hash_stream(&mut source, ROCM_SHA, &c)?;
-        source
-            .rewind()
-            .map_err(|e| format!("Could not rewind the verified SDK archive: {e}"))?;
-
-        let mut last = Instant::now();
-        pulse("Unpacking AMD SDK", 0, Some(ROCM_EXPANDED), &*prog);
-        archive::extract_tar(
+        let source = archive::lease_tar(&temp, r.download_bytes)?;
+        archive::prepare_reviewed_tar(
             source,
             &payload,
-            ROCM_EXPANDED,
-            ROCM_COUNT,
-            |n| {
-                canceled(&c)?;
-                if last.elapsed() >= Duration::from_millis(250) {
-                    pulse("Unpacking AMD SDK", n, Some(ROCM_EXPANDED), &*prog);
-                    last = Instant::now()
-                }
-                Ok(())
+            archive::ReviewedArchive {
+                sha256: ROCM_SHA,
+                expanded_bytes: ROCM_EXPANDED,
+                members: ROCM_COUNT,
+                critical_files: CRITICAL,
             },
+            &c,
+            prog.as_ref(),
             mark_code,
         )?;
-        validate_key_files(r, &payload, &c)?;
-        activation(&payload)
+        check_install_request(&c)?;
+        activation(&payload)?;
+        Ok(())
     })
-    .await?;
-    Ok(())
+    .await
 }
 
 async fn prepare_install(
@@ -568,7 +520,7 @@ async fn install_stage(
         "Cleaning temporary installation files"
     };
     pulse(phase, 0, None, &*observer);
-    let publish = blocking(move || {
+    let publish = run_blocking(move || {
         let _lease = lease;
         stage.finish(&root, r.id, r.version, prepared, || {
             check_install_request(&cancel)

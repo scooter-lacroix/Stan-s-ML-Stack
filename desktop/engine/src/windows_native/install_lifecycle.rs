@@ -63,6 +63,18 @@ pub(crate) fn check_install_request(
     }
 }
 
+pub(super) async fn run_blocking<T, E>(
+    worker: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<&'static str> + Send + 'static,
+{
+    tokio::task::spawn_blocking(worker)
+        .await
+        .map_err(|_| E::from("The component worker stopped unexpectedly."))?
+}
+
 pub(super) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);

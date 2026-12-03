@@ -1,13 +1,20 @@
 //! Reject every entry type except files and directories. Write bytes through
 //! create_new rather than tar's extract API; never materialize an archive link.
-use super::paths::{normal_member, regular};
+use super::{
+    install_lifecycle::{check_install_request, hex, PreparationError},
+    paths::{normal_member, regular},
+    InstallProgress, Observer,
+};
 use flate2::read::MultiGzDecoder;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{BufReader, Read, Write},
+    io::{BufReader, Read, Seek, Write},
     path::Path,
+    time::{Duration, Instant},
 };
+use tokio::sync::watch;
 
 #[cfg(windows)]
 pub(super) fn lease_tar(path: &Path, expected_bytes: u64) -> Result<File, String> {
@@ -37,15 +44,111 @@ pub(super) fn lease_tar(path: &Path, expected_bytes: u64) -> Result<File, String
     Ok(file)
 }
 
-pub(super) fn extract_tar(
+pub(super) struct ReviewedArchive<'a> {
+    pub sha256: &'a str,
+    pub expanded_bytes: u64,
+    pub members: usize,
+    pub critical_files: &'a [(&'a str, &'a str)],
+}
+
+fn hash_stream<E: From<String>>(
+    input: &mut impl Read,
+    expected: &str,
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    let mut buf = vec![0; 256 * 1024];
+    let mut sha = Sha256::new();
+    loop {
+        check()?;
+        let n = input.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+    }
+    if hex(&sha.finalize()) != expected {
+        return Err(
+            "The selected file does not match the pinned SHA-256. Nothing will execute."
+                .to_owned()
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn hash_file<E: From<String>>(
+    path: &Path,
+    expected: &str,
+    check: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    regular(path, false)?;
+    let mut input = File::open(path).map_err(|e| e.to_string())?;
+    hash_stream(&mut input, expected, check)
+}
+
+pub(super) fn validate_files<E: From<String>>(
+    payload: &Path,
+    files: &[(&str, &str)],
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    for (path, sha) in files {
+        hash_file(&payload.join(path), sha, &mut check)?;
+    }
+    Ok(())
+}
+
+// The caller owns the reviewed input handle. Rehash, rewind, and extract
+// that same handle; no pathname reopen or change to attachment policy.
+pub(super) fn prepare_reviewed_tar(
+    mut source: impl Read + Seek,
+    dest: &Path,
+    reviewed: ReviewedArchive<'_>,
+    cancel: &watch::Receiver<bool>,
+    observer: &Observer,
+    mark_file: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<(), PreparationError> {
+    let pulse = |stage, done, total| observer(InstallProgress { stage, done, total });
+    let check = || check_install_request(cancel);
+    check()?;
+    pulse("Rechecking the approved bytes", 0, None);
+    hash_stream(&mut source, reviewed.sha256, check)?;
+    source
+        .rewind()
+        .map_err(|e| format!("Could not rewind the verified SDK archive: {e}"))?;
+    check()?;
+
+    let mut last = Instant::now();
+    pulse("Unpacking AMD SDK", 0, Some(reviewed.expanded_bytes));
+    extract_tar(
+        source,
+        dest,
+        reviewed.expanded_bytes,
+        reviewed.members,
+        check,
+        |n| {
+            if last.elapsed() >= Duration::from_millis(250) {
+                pulse("Unpacking AMD SDK", n, Some(reviewed.expanded_bytes));
+                last = Instant::now();
+            }
+        },
+        mark_file,
+    )?;
+    check()?;
+    pulse("Verifying extracted SDK files", 0, None);
+    validate_files(dest, reviewed.critical_files, check)
+}
+
+fn extract_tar(
     source: impl Read,
     dest: &Path,
     expect_bytes: u64,
     expect_members: usize,
-    mut on_bytes: impl FnMut(u64) -> Result<(), String>,
+    mut check: impl FnMut() -> Result<(), PreparationError>,
+    mut on_bytes: impl FnMut(u64),
     mut after_file: impl FnMut(&Path) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<(), PreparationError> {
     let error = |e: std::io::Error| format!("Could not unpack the verified component: {e}");
+    check()?;
     regular(dest, true)?;
     let mut arc = tar::Archive::new(MultiGzDecoder::new(BufReader::new(source)));
     let mut seen = HashSet::new();
@@ -53,6 +156,8 @@ pub(super) fn extract_tar(
     let mut buf = vec![0u8; 128 * 1024];
     for e in arc.entries().map_err(error)? {
         let mut e = e.map_err(error)?;
+        // Preserve errors from an already parsed header before the next
+        // cancellation checkpoint; no more staging I/O is admitted yet.
         let ty = e.header().entry_type();
         if !ty.is_file() && !ty.is_dir() {
             return Err("The archive contains an unsupported link or special object.".into());
@@ -62,7 +167,10 @@ pub(super) fn extract_tar(
             return Err("The archive entry count exceeds the reviewed package.".into());
         }
         let name = match normal_member(&e.path_bytes())? {
-            None if ty.is_dir() => continue,
+            None if ty.is_dir() => {
+                check()?;
+                continue;
+            }
             None => return Err("A file has no name in the reviewed package.".into()),
             Some(n) => n,
         };
@@ -71,6 +179,7 @@ pub(super) fn extract_tar(
         }
         let full = dest.join(&name);
         if ty.is_dir() {
+            check()?;
             fs::create_dir_all(&full).map_err(error)?;
             continue;
         }
@@ -79,6 +188,7 @@ pub(super) fn extract_tar(
             return Err("Archive expansion exceeds the reviewed package.".into());
         }
         let parent = full.parent().ok_or("Unexpected archive root.")?;
+        check()?;
         fs::create_dir_all(parent).map_err(error)?;
         let mut out = File::create_new(&full).map_err(error)?;
         let mut actual = 0;
@@ -89,13 +199,15 @@ pub(super) fn extract_tar(
             }
             out.write_all(&buf[..n]).map_err(error)?;
             actual += n as u64;
-            on_bytes(total + actual)?;
+            check()?;
+            on_bytes(total + actual);
         }
         if actual != size {
             return Err("Truncated file in component archive.".into());
         }
         drop(out);
         after_file(&full)?;
+        check()?;
         total += size;
     }
     if (count, total) != (expect_members, expect_bytes) {
@@ -107,25 +219,35 @@ pub(super) fn extract_tar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Seek;
 
     fn fixture(link: bool) -> tempfile::TempDir {
+        archive_fixture(link, false)
+    }
+
+    fn archive_fixture(link: bool, two_files: bool) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         fs::create_dir(d.path().join("payload")).unwrap();
         let out = File::create(d.path().join("sdk.gz")).unwrap();
         let gz = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
         let mut tar = tar::Builder::new(gz);
-        let mut h = tar::Header::new_gnu();
-        h.set_mode(0o644);
-        h.set_size(3);
-        tar.append_data(&mut h, "bin/test.exe", &b"abc"[..])
-            .unwrap();
         if link {
             let mut h = tar::Header::new_gnu();
             h.set_entry_type(tar::EntryType::Symlink);
             h.set_mode(0o644);
             h.set_size(0);
             tar.append_link(&mut h, "extra", "outside").unwrap();
+        }
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(0o644);
+        h.set_size(3);
+        tar.append_data(&mut h, "bin/test.exe", &b"abc"[..])
+            .unwrap();
+        if two_files {
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(0o644);
+            h.set_size(3);
+            tar.append_data(&mut h, "bin/extra.txt", &b"xyz"[..])
+                .unwrap();
         }
         tar.into_inner().unwrap().finish().unwrap();
         d
@@ -159,10 +281,10 @@ mod tests {
             &path,
             3,
             1,
+            || Ok(()),
             |n| {
                 assert!(n > last);
                 last = n;
-                Ok(())
             },
             |file| {
                 marked.push(file.to_owned());
@@ -221,13 +343,14 @@ mod tests {
                 &path,
                 bytes,
                 count,
-                |_| {
+                || {
                     if cancel {
-                        Err("Canceled".into())
+                        Err(PreparationError::Canceled)
                     } else {
                         Ok(())
                     }
                 },
+                |_| (),
                 |_| Ok(()),
             );
             assert_eq!(r.is_ok(), expect);
@@ -235,6 +358,219 @@ mod tests {
                 assert_eq!(fs::read(path.join("bin/test.exe")).unwrap(), b"abc");
             }
             assert!(!path.join("extra").exists());
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PreparationCase {
+        CancelRehash,
+        CancelUnpack,
+        CancelCritical,
+        OwnerLost,
+        ReadErrorRacingCancel,
+        InvalidHeaderRacingCancel,
+        Ready,
+    }
+
+    struct ObservedArchive {
+        input: File,
+        missing: std::path::PathBuf,
+        request: Option<watch::Sender<bool>>,
+        rewound: bool,
+        case: PreparationCase,
+    }
+
+    impl Read for ObservedArchive {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            use PreparationCase::*;
+            if self.rewound && self.case == ReadErrorRacingCancel {
+                // Run genuine filesystem I/O while cancellation races this
+                // exact extractor read, not a separate error-inference check.
+                self.request.as_ref().unwrap().send(true).unwrap();
+                return File::open(&self.missing).map(|_| 0);
+            }
+            let n = self.input.read(buf)?;
+            if n != 0 && self.rewound && self.case == InvalidHeaderRacingCancel {
+                self.request.as_ref().unwrap().send(true).unwrap();
+            } else if n != 0 && !self.rewound {
+                match self.case {
+                    CancelRehash => self.request.as_ref().unwrap().send(true).unwrap(),
+                    OwnerLost => drop(self.request.take()),
+                    _ => (),
+                }
+            }
+            Ok(n)
+        }
+    }
+
+    impl Seek for ObservedArchive {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            let result = self.input.seek(pos)?;
+            if pos == std::io::SeekFrom::Start(0) {
+                self.rewound = true;
+            }
+            Ok(result)
+        }
+    }
+
+    #[tokio::test]
+    async fn reviewed_archive_worker_keeps_real_failures_and_cancels_only_clean_staging() {
+        use super::super::{install_lifecycle::run_blocking, store};
+        use PreparationCase::*;
+        for case in [
+            CancelRehash,
+            CancelUnpack,
+            CancelCritical,
+            OwnerLost,
+            ReadErrorRacingCancel,
+            InvalidHeaderRacingCancel,
+            Ready,
+        ] {
+            let invalid_header = case == InvalidHeaderRacingCancel;
+            let input = archive_fixture(invalid_header, true);
+            let input_path = input.path().join("sdk.gz");
+            let archive_digest = hex(&Sha256::digest(fs::read(&input_path).unwrap()));
+            let critical_digest = hex(&Sha256::digest(b"abc"));
+
+            let home = tempfile::tempdir().unwrap();
+            let root = store::directory(home.path(), "rocm", "10.2.0", true)
+                .unwrap()
+                .unwrap();
+            let _lease = store::lease(&root, true).unwrap();
+            let previous = store::Stage::new(&root)
+                .unwrap()
+                .publish(&root, "rocm", "10.2.0")
+                .unwrap();
+            fs::write(previous.join("prior.txt"), b"previous installation").unwrap();
+            let pointer = fs::read(root.join("current.json")).unwrap();
+            let stage = store::Stage::new(&root).unwrap();
+            let generation = stage.dir.path().to_owned();
+            let payload = stage.payload.clone();
+            fs::write(stage.work.join("owned.tmp"), b"inactive stage").unwrap();
+            let missing = stage.work.join("does-not-exist");
+            let io_error = File::open(&missing).unwrap_err().to_string();
+
+            let (request, cancel) = watch::channel(false);
+            let _request_lifetime = (case != OwnerLost).then(|| request.clone());
+            let mark_request = (case == CancelUnpack).then(|| request.clone());
+            let check_request = (case == CancelCritical).then(|| request.clone());
+            let source = ObservedArchive {
+                input: File::open(&input_path).unwrap(),
+                missing,
+                request: Some(request),
+                rewound: false,
+                case,
+            };
+            let token = cancel.clone();
+            let placed = payload.clone();
+            let prepared = run_blocking(move || {
+                prepare_reviewed_tar(
+                    source,
+                    &payload,
+                    ReviewedArchive {
+                        sha256: &archive_digest,
+                        expanded_bytes: 6,
+                        members: if invalid_header { 3 } else { 2 },
+                        critical_files: &[("bin/test.exe", &critical_digest)],
+                    },
+                    &token,
+                    &move |progress| {
+                        if progress.stage == "Verifying extracted SDK files" {
+                            if let Some(request) = &check_request {
+                                assert_eq!(fs::read(placed.join("bin/test.exe")).unwrap(), b"abc");
+                                assert_eq!(fs::read(placed.join("bin/extra.txt")).unwrap(), b"xyz");
+                                request.send(true).unwrap();
+                            }
+                        }
+                    },
+                    |path| {
+                        if let Some(request) = &mark_request {
+                            assert_eq!(fs::read(path).unwrap(), b"abc");
+                            assert!(!payload.join("bin/extra.txt").exists());
+                            request.send(true).unwrap();
+                        }
+                        Ok(())
+                    },
+                )
+            })
+            .await;
+
+            // The exact worker has joined and released its files; only the
+            // real stage transaction can turn a typed cancel into a receipt.
+            if case == Ready {
+                assert_eq!(prepared, Ok(()));
+                let next = stage
+                    .finish(&root, "rocm", "10.2.0", prepared, || {
+                        check_install_request(&cancel)
+                    })
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(fs::read(next.join("bin/extra.txt")).unwrap(), b"xyz");
+                assert_eq!(store::current(&root, "rocm", "10.2.0").unwrap(), Some(next));
+                continue;
+            }
+            let payload = &stage.payload;
+            match case {
+                CancelRehash => {
+                    assert!(!payload.join("bin").exists());
+                    assert_eq!(prepared, Err(PreparationError::Canceled));
+                }
+                CancelUnpack => {
+                    assert_eq!(fs::read(payload.join("bin/test.exe")).unwrap(), b"abc");
+                    assert!(!payload.join("bin/extra.txt").exists());
+                    assert_eq!(prepared, Err(PreparationError::Canceled));
+                }
+                CancelCritical => assert_eq!(prepared, Err(PreparationError::Canceled)),
+                OwnerLost => {
+                    assert!(!*cancel.borrow());
+                    assert!(
+                        matches!(&prepared, Err(PreparationError::Failed(reason)) if reason.contains("request closed"))
+                    );
+                }
+                ReadErrorRacingCancel => {
+                    assert!(*cancel.borrow());
+                    assert!(
+                        matches!(&prepared, Err(PreparationError::Failed(reason)) if reason.contains(&io_error))
+                    );
+                }
+                InvalidHeaderRacingCancel => {
+                    assert!(*cancel.borrow());
+                    assert!(!payload.join("bin").exists());
+                    assert!(
+                        matches!(&prepared, Err(PreparationError::Failed(reason)) if reason.contains("unsupported link or special object"))
+                    );
+                }
+                Ready => unreachable!(),
+            }
+            let outcome = stage.finish(&root, "rocm", "10.2.0", prepared, || {
+                panic!("interrupted preparation must not reach the publication guard")
+            });
+            match case {
+                OwnerLost => {
+                    assert!(matches!(outcome, Err(reason) if reason.contains("request closed")))
+                }
+                ReadErrorRacingCancel => {
+                    assert!(matches!(outcome, Err(reason) if reason.contains(&io_error)))
+                }
+                InvalidHeaderRacingCancel => assert!(
+                    matches!(outcome, Err(reason) if reason.contains("unsupported link or special object"))
+                ),
+                _ => assert_eq!(outcome, Ok(None), "{case:?}"),
+            }
+            assert!(!generation.exists());
+            assert_eq!(fs::read(root.join("current.json")).unwrap(), pointer);
+            assert_eq!(
+                fs::read(previous.join("prior.txt")).unwrap(),
+                b"previous installation"
+            );
+            assert_eq!(
+                store::current(&root, "rocm", "10.2.0").unwrap(),
+                Some(previous)
+            );
+            assert!(
+                store::lease(&root, false).is_err(),
+                "the original operation still holds its lease"
+            );
         }
     }
 }
