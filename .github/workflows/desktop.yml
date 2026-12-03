@@ -82,6 +82,7 @@ jobs:
           python3 -B desktop/packaging/qa/host-installed-operations.test.py
           python3 -B desktop/packaging/qa/owned-disclosure.test.py
           python3 -B desktop/packaging/qa/private-x11-owner.test.py
+          python3 -B desktop/packaging/qa/owner-cpu-test.py
           pwsh -NoLogo -NoProfile -File desktop/packaging/qa/confinement-windows.test.ps1
       - name: Verify opt-in installer options do not mutate saved defaults
         working-directory: rusty-stack
@@ -183,6 +184,41 @@ jobs:
             dist/appimage-abi.json
           if-no-files-found: error
           compression-level: 0
+          retention-days: 3
+
+  owner-cpu-once:
+    name: Pinned Rusty Llama CPU backend only (exact owner opt-in; no retries)
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == '1' &&
+      github.event.before == '93709e85cfbb49fc19b7fb83de075f7c9e170dcf' &&
+      github.event.pull_request.number == 50 && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      contains(github.event.pull_request.body, format('Qualify one CPU-only owner runtime at {0}.', github.event.pull_request.head.sha))
+    needs: [quality, appimage, nsis]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Prepare the same Rust release toolchain as the engine controls
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Verify exact fixture, signed dependencies, owner binary, stream and cleanup
+        id: qualification
+        env:
+          QUALIFIED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -B desktop/packaging/qa/owner-cpu-run.py \
+            --approval 1a02bc5960a8074d77e2037e76888682ded942a83b801c60bdf2e67f7b921138 \
+            --head "$QUALIFIED_HEAD" --checkout "$GITHUB_WORKSPACE" --work-parent "$RUNNER_TEMP" \
+            --evidence "$RUNNER_TEMP/owner-cpu-result.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.qualification.conclusion != 'skipped'
+        with:
+          name: owner-runtime-cpu-only-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/owner-cpu-result.json
+          if-no-files-found: warn
           retention-days: 3
 
   native-linux-ui:
