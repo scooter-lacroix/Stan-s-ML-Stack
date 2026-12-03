@@ -1,7 +1,10 @@
 //! Versioned, private install generations. A venv contains absolute launchers,
 //! so its generation keeps the same path from creation through use. Only the
 //! small current.json pointer changes. An interrupted install is never current.
-use super::paths::{child_dir, regular};
+use super::{
+    install_lifecycle::PreparationError,
+    paths::{child_dir, regular},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -170,7 +173,42 @@ impl Stage {
         let work = child_dir(dir.path(), "work")?;
         Ok(Self { dir, payload, work })
     }
+    fn abort(self, error: PreparationError) -> Result<Option<PathBuf>, String> {
+        // The exact TempDir is owned by this unregistered attempt, never a
+        // selected generation. Check close explicitly rather than trusting Drop.
+        let path = self.dir.path().to_owned();
+        let failure = match self.dir.close() {
+            Ok(()) => error,
+            Err(cleanup) => error.cleanup_failed(format!(
+                "Could not remove temporary installation files at {}: {cleanup}.",
+                path.display()
+            )),
+        };
+        match failure {
+            PreparationError::Canceled => Ok(None),
+            PreparationError::Failed(error) => Err(error),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn publish(self, root: &Path, id: &str, version: &str) -> Result<PathBuf, String> {
+        self.finish(root, id, version, Ok(()), || Ok(()))?
+            .ok_or_else(|| "Unexpected test publication cancellation.".into())
+    }
+
+    /// None is a confirmed pre-publication cancellation, never best-effort
+    /// cleanup. The caller keeps the component lease across finish.
+    pub(super) fn finish(
+        self,
+        root: &Path,
+        id: &str,
+        version: &str,
+        prepared: Result<(), PreparationError>,
+        check: impl Fn() -> Result<(), PreparationError>,
+    ) -> Result<Option<PathBuf>, String> {
+        if let Err(error) = prepared.and_then(|()| check()) {
+            return self.abort(error);
+        }
         let name = self
             .dir
             .path()
@@ -201,12 +239,23 @@ impl Stage {
         )?;
         let mut pointer = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
         save(pointer.as_file_mut())?;
+        if let Err(error) = check() {
+            let error = match pointer.close() {
+                Ok(()) => error,
+                Err(cleanup) => error.cleanup_failed(format!(
+                    "Could not remove the pending installation receipt: {cleanup}."
+                )),
+            };
+            return self.abort(error);
+        }
+        // This replacement commits the prepared generation. Cancellation
+        // after the decision cannot turn a committed result into canceled.
         // If commit fails, the TempDir is dropped and old current remains.
         pointer
             .persist(root.join("current.json"))
             .map_err(|e| format!("Could not select the verified installation: {e}"))?;
         let _kept = self.dir.keep();
-        Ok(self.payload)
+        Ok(Some(self.payload))
     }
 }
 #[cfg(test)]
@@ -292,6 +341,90 @@ mod tests {
             drop(key);
         }
     }
+    #[test]
+    fn last_precommit_cancel_keeps_old_selection_and_cleans_all_staging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = directory(tmp.path(), "rocm", "10.2.0", true)
+            .unwrap()
+            .unwrap();
+        let _lease = lease(&root, true).unwrap();
+        let old = Stage::new(&root)
+            .unwrap()
+            .publish(&root, "rocm", "10.2.0")
+            .unwrap();
+        let old_pointer = fs::read(root.join("current.json")).unwrap();
+        let baseline_count = fs::read_dir(&root).unwrap().count();
+        let staged = Stage::new(&root).unwrap();
+        let path = staged.dir.path().to_owned();
+        fs::write(staged.work.join("partial"), b"owned").unwrap();
+        let checks = std::cell::Cell::new(0);
+        let result = staged
+            .finish(&root, "rocm", "10.2.0", Ok(()), || {
+                let before = checks.get();
+                checks.set(before + 1);
+                if before == 0 {
+                    Ok(())
+                } else {
+                    assert!(path.join("installed.json").exists());
+                    assert_eq!(fs::read(root.join("current.json")).unwrap(), old_pointer);
+                    Err(PreparationError::Canceled)
+                }
+            })
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(checks.get(), 2);
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), baseline_count);
+        assert_eq!(current(&root, "rocm", "10.2.0").unwrap(), Some(old.clone()));
+        assert_eq!(fs::read(root.join("current.json")).unwrap(), old_pointer);
+
+        let (cancel, receiver) = tokio::sync::watch::channel(false);
+        let calls = std::cell::Cell::new(0);
+        let committed = Stage::new(&root)
+            .unwrap()
+            .finish(&root, "rocm", "10.2.0", Ok(()), || {
+                let decision = super::super::install_lifecycle::check_install_request(&receiver);
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    // A request after the final admission decision must not
+                    // relabel the generation that this attempt commits.
+                    cancel.send(true).unwrap();
+                }
+                decision
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_ne!(old, committed);
+        assert_eq!(current(&root, "rocm", "10.2.0").unwrap(), Some(committed));
+    }
+
+    #[test]
+    fn uncertain_stage_cleanup_is_not_reported_as_canceled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = directory(tmp.path(), "rocm", "10.2.0", true)
+            .unwrap()
+            .unwrap();
+        let _lease = lease(&root, true).unwrap();
+        let staged = Stage::new(&root).unwrap();
+        let path = staged.dir.path().to_owned();
+        fs::rename(&path, root.join("retained-fixture")).unwrap();
+        fs::write(&path, b"unexpected file at former stage").unwrap();
+        let error = staged
+            .finish(
+                &root,
+                "rocm",
+                "10.2.0",
+                Err(PreparationError::Canceled),
+                || panic!("failed stage cannot reach publication"),
+            )
+            .unwrap_err();
+        assert!(error.contains("Cancellation cleanup could not be confirmed"));
+        assert!(error.contains("Could not remove temporary installation files"));
+        assert!(!root.join("current.json").exists());
+        assert_eq!(fs::read(path).unwrap(), b"unexpected file at former stage");
+    }
+
     #[test]
     fn discovery_never_creates_and_failure_never_displaces_a_generation() {
         let root = tempfile::tempdir().unwrap();

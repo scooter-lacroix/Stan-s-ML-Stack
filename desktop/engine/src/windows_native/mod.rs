@@ -11,6 +11,8 @@ mod archive;
 pub mod graphics;
 #[cfg(windows)]
 mod hip;
+#[cfg(any(windows, test))]
+mod install_lifecycle;
 #[cfg(windows)]
 mod installer;
 #[cfg(windows)]
@@ -21,6 +23,8 @@ mod paths;
 mod store;
 #[cfg(windows)]
 pub use hip::run_probe_mode;
+#[cfg(windows)]
+pub(crate) use install_lifecycle::{check_install_request, PreparationError};
 #[cfg(windows)]
 pub(crate) use installer::download;
 #[cfg(windows)]

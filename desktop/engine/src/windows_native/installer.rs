@@ -1,6 +1,8 @@
 use super::{
-    archive, os, paths, store, ComponentRecipe, Context, Discovery, InstallAvailability,
-    InstallProgress, Observer, Operation, Outcome, Status,
+    archive,
+    install_lifecycle::{check_install_request, hex, run_download, PreparationError},
+    os, paths, store, ComponentRecipe, Context, Discovery, InstallAvailability, InstallProgress,
+    Observer, Operation, Outcome, Status,
 };
 use crate::windows_python;
 use sha2::{Digest, Sha256};
@@ -14,7 +16,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{io::AsyncReadExt, process::Command, sync::watch};
+use tokio::{process::Command, sync::watch};
 
 pub(super) const ROCM_URL: &str =
     "https://stable.repo.amd.com/rocm/core/tarball/therock-dist-windows-multiarch-10.2.0.tar.gz";
@@ -117,20 +119,14 @@ pub(super) fn discover() -> Result<Discovery, String> {
             .collect(),
     })
 }
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        write!(&mut out, "{b:02x}").expect("writing String");
-    }
-    out
-}
 fn display(path: &Path) -> String {
     path.display().to_string()
 }
 pub(super) fn canceled(rx: &watch::Receiver<bool>) -> Result<(), String> {
     if *rx.borrow() {
         Err("Canceled. The previously selected component was not changed.".into())
+    } else if rx.has_changed().is_err() {
+        Err("The Windows component request closed before completion.".into())
     } else {
         Ok(())
     }
@@ -187,8 +183,8 @@ pub(crate) async fn download(
     dest: &Path,
     cancel: &watch::Receiver<bool>,
     observer: &(dyn Fn(InstallProgress) + Send + Sync),
-) -> Result<(), String> {
-    use tokio::io::{AsyncWriteExt, BufWriter};
+) -> Result<(), PreparationError> {
+    check_install_request(cancel)?;
     let allowed = [
         "https://stable.repo.amd.com/rocm/",
         "https://files.pythonhosted.org/packages/",
@@ -203,7 +199,6 @@ pub(crate) async fn download(
     {
         return Err("This component does not have a valid reviewed download.".into());
     }
-    canceled(cancel)?;
     let system = os::system_directory()?;
     let mut cmd = std::process::Command::new(system.join("curl.exe"));
     cmd.creation_flags(0x08000000).current_dir(&system).args([
@@ -228,68 +223,19 @@ pub(crate) async fn download(
         "--url",
         url,
     ]);
-    let mut child = Command::from(cmd)
+    // Complete all fallible staging setup before creating an owned process.
+    let output = tokio::fs::File::create_new(dest)
+        .await
+        .map_err(|e| format!("Could not create the temporary download file: {e}"))?;
+    check_install_request(cancel)?;
+    let child = Command::from(cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("The native Windows HTTPS downloader could not start: {e}"))?;
-    let mut stream = child
-        .stdout
-        .take()
-        .ok_or("Could not read the component download.")?;
-    let mut dest = BufWriter::with_capacity(
-        128 * 1024,
-        tokio::fs::File::create_new(dest)
-            .await
-            .map_err(|e| e.to_string())?,
-    );
-    let mut data = vec![0; 128 * 1024];
-    let mut done = 0;
-    let mut sha = Sha256::new();
-    let mut last = Instant::now();
-    pulse("Downloading verified release", 0, Some(bytes), observer);
-    let mut rx = cancel.clone();
-    let result = async {
-        loop {
-            let n = stream.read(&mut data).await.map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            if n as u64 > bytes - done {
-                return Err("The download exceeds the pinned release size.".into());
-            }
-            sha.update(&data[..n]);
-            dest.write_all(&data[..n])
-                .await
-                .map_err(|e| e.to_string())?;
-            done += n as u64;
-            if last.elapsed() >= Duration::from_millis(250) {
-                pulse("Downloading verified release", done, Some(bytes), observer);
-                last = Instant::now()
-            }
-        }
-        dest.flush().await.map_err(|e| e.to_string())?;
-        let status = child.wait().await.map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err(format!("The publisher download failed (Windows curl exit {}). Check the connection and organization policy, then retry.",status.code().map_or("unknown".into(),|n|n.to_string())));
-        }
-        if done != bytes || hex(&sha.finalize()) != sha256 {
-            return Err(
-                "The download does not match the pinned size and SHA-256. Nothing was installed."
-                    .into(),
-            );
-        }
-        pulse("Download integrity verified", done, Some(bytes), observer);
-        Ok(())
-    };
-    let result = tokio::select! {biased; _=rx.wait_for(|v|*v)=>Err("Download canceled. The previous installation was not changed.".into()), r=result=>r};
-    if result.is_err() {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-    }
-    result
+    run_download(child, output, bytes, sha256, cancel, observer).await
 }
 fn free_space(path: &Path, minimum: u64) -> Result<(), String> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -392,11 +338,11 @@ fn validate_key_files(
         _ => Err("Unknown native package verification.".into()),
     }
 }
-fn canceled_before_publication() -> Outcome {
+fn canceled_before_publication(detail: &'static str) -> Outcome {
     Outcome {
         ok: false,
         summary: "Native operation canceled.".into(),
-        detail: "The operation stopped before changing an active installation.".into(),
+        detail: detail.into(),
         location: None,
         cancelled: Some(true),
         managed_generation: None,
@@ -427,7 +373,9 @@ pub(super) async fn apply(
         None
     };
     if *cancel.borrow() {
-        return Ok(canceled_before_publication());
+        return Ok(canceled_before_publication(
+            "The operation stopped before changing an active installation.",
+        ));
     }
     if !matches!(op, Operation::Remove) {
         os::require_native_x64()?;
@@ -435,9 +383,11 @@ pub(super) async fn apply(
     let base = os::local_app_data()?;
     let root = store::directory(&base, r.id, r.version, matches!(op, Operation::Install))?
         .ok_or("No registered installation exists for this native component.")?;
-    let _lock = store::lease(&root, matches!(op, Operation::Install))?;
+    let lease = store::lease(&root, matches!(op, Operation::Install))?;
     if *cancel.borrow() {
-        return Ok(canceled_before_publication());
+        return Ok(canceled_before_publication(
+            "The operation stopped before changing an active installation.",
+        ));
     }
     if matches!(op, Operation::Remove) {
         let kept = store::remove(
@@ -510,88 +460,127 @@ pub(super) async fn apply(
             managed_generation: Some(existing),
         });
     }
-    let stage = store::Stage::new(&root)?;
+    // Own the lease through staging/settlement even if the command waiter
+    // goes away. The watch then closes; that is not a user cancellation.
+    tokio::spawn(install_stage(r, root, lease, cancel, observer))
+        .await
+        .map_err(|_| "The native install worker stopped unexpectedly.")?
+}
+
+async fn prepare_rocm(
+    r: &'static ComponentRecipe,
+    stage: &store::Stage,
+    cancel: &watch::Receiver<bool>,
+    observer: &Arc<Observer>,
+) -> Result<(), PreparationError> {
+    let temp = stage.work.join("sdk.tar.gz");
+    download(
+        ROCM_URL,
+        r.download_bytes,
+        ROCM_SHA,
+        &temp,
+        cancel,
+        observer.as_ref(),
+    )
+    .await?;
+    check_install_request(cancel)?;
+    let payload = stage.payload.clone();
+    let c = cancel.clone();
+    let prog = Arc::clone(observer);
+    pulse(
+        "Checking Windows attachment policy",
+        0,
+        None,
+        observer.as_ref(),
+    );
+    blocking(move || {
+        os::check_attachment(&temp, ROCM_URL)?;
+        let mut source = archive::lease_tar(&temp, r.download_bytes)?;
+        pulse("Rechecking the approved bytes", 0, None, &*prog);
+        hash_stream(&mut source, ROCM_SHA, &c)?;
+        source
+            .rewind()
+            .map_err(|e| format!("Could not rewind the verified SDK archive: {e}"))?;
+
+        let mut last = Instant::now();
+        pulse("Unpacking AMD SDK", 0, Some(ROCM_EXPANDED), &*prog);
+        archive::extract_tar(
+            source,
+            &payload,
+            ROCM_EXPANDED,
+            ROCM_COUNT,
+            |n| {
+                canceled(&c)?;
+                if last.elapsed() >= Duration::from_millis(250) {
+                    pulse("Unpacking AMD SDK", n, Some(ROCM_EXPANDED), &*prog);
+                    last = Instant::now()
+                }
+                Ok(())
+            },
+            mark_code,
+        )?;
+        validate_key_files(r, &payload, &c)?;
+        activation(&payload)
+    })
+    .await?;
+    Ok(())
+}
+
+async fn prepare_install(
+    r: &'static ComponentRecipe,
+    stage: &store::Stage,
+    cancel: &watch::Receiver<bool>,
+    observer: &Arc<Observer>,
+) -> Result<(), PreparationError> {
+    check_install_request(cancel)?;
     let required = if r.id == "rocm" {
         r.download_bytes + ROCM_EXPANDED
     } else {
         r.download_bytes
     };
     free_space(&stage.work, required)?;
-    if id == "amd-nr-stage" || windows_python::handles(id) {
-        let ctx = Context {
-            work: &stage.work,
-            payload: &stage.payload,
-            cancel: cancel.clone(),
-            progress: &*observer,
-        };
-        if id == "amd-nr-stage" {
-            super::graphics::install(&ctx).await?
-        } else {
-            windows_python::install(id, &ctx).await?
-        }
-    } else if id == "rocm" {
-        let temp = stage.work.join("sdk.tar.gz");
-        download(
-            ROCM_URL,
-            r.download_bytes,
-            ROCM_SHA,
-            &temp,
-            &cancel,
-            &*observer,
-        )
-        .await?;
-        let payload = stage.payload.clone();
-        let c = cancel.clone();
-        let prog = observer.clone();
-        pulse("Checking Windows attachment policy", 0, None, &*observer);
-        blocking(move || {
-            os::check_attachment(&temp, ROCM_URL)?;
-            let mut source = archive::lease_tar(&temp, r.download_bytes)?;
-            pulse("Rechecking the approved bytes", 0, None, &*prog);
-            hash_stream(&mut source, ROCM_SHA, &c)?;
-            source
-                .rewind()
-                .map_err(|e| format!("Could not rewind the verified SDK archive: {e}"))?;
+    let ctx = Context {
+        work: &stage.work,
+        payload: &stage.payload,
+        cancel: cancel.clone(),
+        progress: observer.as_ref(),
+    };
+    match r.id {
+        "amd-nr-stage" => super::graphics::install(&ctx).await.map_err(Into::into),
+        "rocm" => prepare_rocm(r, stage, cancel, observer).await,
+        id if windows_python::handles(id) => windows_python::install(id, &ctx).await,
+        _ => Err("This native Windows recipe does not have an installer.".into()),
+    }
+}
 
-            let mut last = Instant::now();
-            pulse("Unpacking AMD SDK", 0, Some(ROCM_EXPANDED), &*prog);
-            archive::extract_tar(
-                source,
-                &payload,
-                ROCM_EXPANDED,
-                ROCM_COUNT,
-                |n| {
-                    canceled(&c)?;
-                    if last.elapsed() >= Duration::from_millis(250) {
-                        pulse("Unpacking AMD SDK", n, Some(ROCM_EXPANDED), &*prog);
-                        last = Instant::now()
-                    }
-                    Ok(())
-                },
-                mark_code,
-            )?;
-            validate_key_files(r, &payload, &c)?;
-            activation(&payload)
-        })
-        .await?;
+async fn install_stage(
+    r: &'static ComponentRecipe,
+    root: PathBuf,
+    lease: fs::File,
+    cancel: watch::Receiver<bool>,
+    observer: Arc<Observer>,
+) -> Result<Outcome, String> {
+    let stage = store::Stage::new(&root)?;
+    let prepared = prepare_install(r, &stage, &cancel, &observer).await;
+    let phase = if prepared.is_ok() {
+        "Finishing the per-user installation"
     } else {
-        return Err("This native Windows recipe does not have an installer.".into());
-    }
-    if *cancel.borrow() {
-        return Ok(canceled_before_publication());
-    }
-    pulse("Finishing the per-user installation", 0, None, &*observer);
+        "Cleaning temporary installation files"
+    };
+    pulse(phase, 0, None, &*observer);
     let publish = blocking(move || {
-        if *cancel.borrow() {
-            return Ok(None);
-        }
-        stage.publish(&root, r.id, r.version).map(Some)
+        let _lease = lease;
+        stage.finish(&root, r.id, r.version, prepared, || {
+            check_install_request(&cancel)
+        })
     })
     .await?;
     let Some(payload) = publish else {
-        return Ok(canceled_before_publication());
+        return Ok(canceled_before_publication(
+            "The temporary installation files were removed. This attempt did not change an active installation.",
+        ));
     };
-    let detail=match id{
+    let detail=match r.id{
         "amd-nr-stage"=>"The independent local AMD NR graphics-stage port is installed with source and license notices. Verify it before processing your own images. It includes no neural model or game runtime.",
         "rocm"=>"The native AMD 10.2.0 SDK is installed. To configure an existing Command Prompt, CALL activate.cmd in the displayed folder; in PowerShell, dot-source Activate-RustyRocm.ps1 when your existing policy permits it. Only that shell changes. Use Verify to check your device; no driver, machine PATH or security settings were changed.",
         _=>"Installed into a private component environment in the displayed folder. Existing Python environments and system settings were not changed.",

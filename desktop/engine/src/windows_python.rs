@@ -5,7 +5,8 @@ mod platform;
 
 use crate::{
     windows_native::{
-        download, os::system_directory, run_owned, ComponentRecipe, Context, InstallProgress,
+        check_install_request, download, os::system_directory, run_owned, ComponentRecipe, Context,
+        InstallProgress, PreparationError,
     },
     Report,
 };
@@ -154,6 +155,8 @@ fn locked_wheels(locked: &'static str) -> Result<Vec<Wheel>, String> {
 fn checked_cancel(cancel: &watch::Receiver<bool>) -> Result<(), String> {
     if *cancel.borrow() {
         Err("Windows component operation canceled.".into())
+    } else if cancel.has_changed().is_err() {
+        Err("The Windows component request closed before completion.".into())
     } else {
         Ok(())
     }
@@ -515,7 +518,7 @@ async fn required_mpi(
     result.map(Some)
 }
 
-pub(super) async fn install(id: &str, ctx: &Context<'_>) -> Result<(), String> {
+pub(super) async fn install(id: &str, ctx: &Context<'_>) -> Result<(), PreparationError> {
     let locked = lock(id)?;
     let wheels = locked_wheels(locked)?;
     platform::plain_path(ctx.work, true)?;
@@ -560,6 +563,7 @@ pub(super) async fn install(id: &str, ctx: &Context<'_>) -> Result<(), String> {
             &progress,
         )
         .await?;
+        check_install_request(&ctx.cancel)?;
         let token = ctx.cancel.clone();
         let (source, digest) = (wheel.url, wheel.digest);
         tokio::task::spawn_blocking(move || {
