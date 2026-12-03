@@ -174,6 +174,75 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     assert.equal(await countCalls(cancel,"probe_runtime"),0);
   } finally { await cancel.close(); }
 
+
+  // Cancel after confirming installation, not just at the consent dialog.
+  // Invalidate the affected observation without presenting the remaining
+  // records as a complete inventory or dropping unrelated recipe evidence.
+  const interruptedInstall=await newPage({viewport:{width:1000,height:700}},{
+    platform:"windows",native:catalog,deferNativeApply:true,nativeFindings:[
+      {id:"hip-fixture",status:"notInstalled",detail:"Fixture: no SDK generation."},
+      {id:"launcher-fixture",status:"present",detail:"Fixture: launcher detected.",
+        location:"C:/Fixture/RustyStack/Launcher",managedGeneration:"generation-Q9z0V1q2KsA6xp7L"},
+    ],
+  });
+  try {
+    const page=interruptedInstall;
+    const check=page.getByRole("button",{name:"Check this PC",exact:true});
+    const meter=page.locator('meter[aria-label="Detected out of checked items"]');
+    await page.goto(origin+"/");
+    await check.click();
+    await meter.waitFor();
+    assert.equal(await meter.getAttribute("aria-valuetext"),"1 of 2 checked items detected");
+    await route(page,"Components");
+    const sdk=await inspectComponent(page,"Windows HIP SDK fixture");
+    await sdk.getByRole("button",{name:"Install Windows HIP SDK fixture",exact:true}).click();
+    const review=page.getByRole("dialog",{name:"Review native install",exact:true});
+    await review.getByRole("button",{name:"Confirm install",exact:true}).click();
+    const activeCancel=page.getByRole("button",{name:"Cancel native operation",exact:true});
+    await activeCancel.focus();
+    await page.evaluate(()=>window.emitNativeProgress({stage:"Fixture is downloading",done:1,total:3}));
+    await page.getByText(/Fixture is downloading/).waitFor();
+    await activeCancel.click();
+    const report=page.getByRole("region",{name:"Last native operation",exact:true});
+    await report.getByText("Native operation canceled",{exact:true}).waitFor();
+    assert.equal(await report.evaluate(node=>node===document.activeElement),true);
+    await route(page,"Workspace");
+    await page.getByRole("heading",{name:"Component inventory",exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>({
+      status:document.getElementById("overview-runtime-state").textContent,
+      meter:document.querySelector("#overview-inventory-items meter")?.getAttribute("aria-valuetext") ?? null,
+    })),{status:"Native inventory needs a refresh",meter:null},
+      "An interrupted install must not present the remaining observations as a complete inventory");
+    await audit(page,"Windows native inventory after interrupted installation");
+    await route(page,"Checks");
+    await page.locator("#native-checks-content").getByText("Native inventory needs a refresh",{exact:true}).waitFor();
+    await route(page,"Components");
+    await inspectComponent(page,"Windows HIP SDK fixture");
+    await sdk.getByText("Refresh required",{exact:true}).waitFor();
+    assert.equal(await sdk.getByRole("button",{name:"Verify Windows HIP SDK fixture",exact:true}).isDisabled(),true);
+    const launcher=await inspectComponent(page,"Standalone launcher fixture");
+    await launcher.getByText("Detected",{exact:true}).waitFor();
+    assert.equal(await launcher.getByRole("button",{name:"Verify Standalone launcher fixture",exact:true}).isEnabled(),true);
+    assert.equal(await countCalls(page,"windows_native_discover"),1,"No implicit rescan after cancellation");
+    await route(page,"Workspace");
+    await check.click();
+    await meter.waitFor();
+    assert.equal(await meter.getAttribute("aria-valuetext"),"1 of 2 checked items detected");
+    await route(page,"Components");
+    await inspectComponent(page,"Windows HIP SDK fixture");
+    await sdk.getByText("Not installed",{exact:true}).waitFor();
+    await sdk.getByRole("button",{name:"Install Windows HIP SDK fixture",exact:true}).click();
+    await review.waitFor();
+    await page.keyboard.press("Escape");
+    await review.waitFor({state:"hidden"});
+    assert.deepEqual(await page.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="windows_native_apply")),[
+      ["windows_native_apply",{id:"hip-fixture",operation:"install"}],
+    ],"Retry still requires a new review and confirmation");
+    assert.equal(await countCalls(page,"windows_native_cancel"),1);
+    assert.equal(await countCalls(page,"windows_native_discover"),2);
+    assert.equal(await countCalls(page,"probe_runtime"),0);
+  } finally { await interruptedInstall.close(); }
+
   const cancelOutcomes=[
     {result:{ok:false,summary:"Attachment check refused."},headline:"Verification did not pass",unconfirmed:true},
     {result:{ok:true,summary:"Verification completed before the cancellation took effect.",managedGeneration:hipGeneration},

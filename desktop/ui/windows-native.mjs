@@ -118,6 +118,9 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   let discovery=new Map(),query="",loadState="idle",loadError="",revision=0;
   let job=null,latest=null,confirmation=null,mountedRoute=null,stageCreditsOpen=false;
   let nativeLibrary=null,nativeCategory="",libraryAction="",libraryContext="";
+  // A successful scan reports every recipe. Install/deactivation can then
+  // invalidate a single observation without invalidating the other recipes.
+  const inventoryNeedsRefresh = () => loadState==="ready" && discovery.size!==recipes.size;
 
   function saveGuide() {
     try { localStorage.setItem(guideKey,JSON.stringify(guide)); }
@@ -132,6 +135,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (!available) return {title:"Native setup unavailable",detail:"This build does not expose native Windows setup. Existing WSL 2 remains a separate optional target.",tone:"gold"};
     if (loadState==="loading") return {title:"Checking this PC…",detail:"Looking for the approved native components. This does not install anything.",tone:"neutral"};
     if (loadState==="error") return {title:"Native discovery failed",detail:loadError,tone:"gold"};
+    if (inventoryNeedsRefresh()) return {title:"Native inventory needs a refresh",detail:"An install or deactivation request invalidated part of the last check. Other observations are still available in Components.",tone:"gold"};
     if (loadState==="ready") return {title:"Native discovery complete",detail:"Detected components are not necessarily verified. Run an individual verification where available.",tone:"ok"};
     return {title:"Ready to check this PC",detail:"This looks only at Windows (this PC). WSL packages do not count as Windows installations.",tone:"neutral"};
   }
@@ -215,6 +219,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     const finding=discovery.get(recipe.id);
     if (!finding && latest?.recipe===recipe && latest.operation==="install" && latest.result.ok) return [{label:"Install reported",tone:"gold"}];
     if (!finding && latest?.recipe===recipe && latest.operation==="remove" && latest.result.ok) return [{label:"Inactive",tone:"neutral"}];
+    if (!finding && loadState==="ready") return [{label:"Refresh required",tone:"gold"}];
     const state=finding?.status ?? "notChecked";
     return [{label:observedLabels[state],tone:state==="present"?"ok":state==="incomplete"?"gold":"neutral"}];
   }
@@ -387,7 +392,9 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     const status=info();
     const guideLabel=guide.finished?"Reopen the guide":guide.skipped||guide.step?"Resume guided setup":"Open guided setup";
     let inventory={label:"Not checked yet",detail:"Check this PC to see the state of the native recipes. Discovery does not install or run them."};
-    if (loadState==="ready") {
+    if (inventoryNeedsRefresh()) {
+      inventory={label:"Refresh required",detail:"Use Check this PC to see the complete component inventory again."};
+    } else if (loadState==="ready") {
       let detected=0,incomplete=0,absent=0;
       for (const finding of discovery.values()) {
         if (finding.status==="present") detected++; else if (finding.status==="incomplete") incomplete++; else if (finding.status==="notInstalled") absent++;
@@ -396,7 +403,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       inventory={items,total:items.length,detected,label:detected+" detected",detail:incomplete+" need attention · "+absent+" not installed. Runtime verification is separate from discovery."};
     } else if (loadState==="error") inventory={label:"Discovery unavailable",detail:"The last scan did not complete. Check this PC again before relying on local component state."};
     const activity=latest?{label:outcomeTitle(latest.operation,latest.result,latest.kind),detail:latest.recipe.name+". See the result below for its reported outcome."}
-      :loadState==="ready"?{label:"Native discovery completed",detail:"Read-only inspection of "+discovery.size+" native recipe records."}:undefined;
+      :loadState==="ready"?{label:"Native discovery completed",detail:"The last full scan inspected "+recipes.size+" native recipe records."}:undefined;
     return controlRoom({target:"Windows (this PC)",runtime:status.title,detail:status.detail,tone:"status-tone "+status.tone,
       source:"Windows native recipes",count:recipes.size+" available recipes",guideLabel,guideStep:guide.step+1,guideTotal:steps.length,
       guideTitle:steps[guide.step],native:true,guideFinished:guide.finished,showWelcome:!guide.finished&&!guide.skipped&&!guide.step,inventory,activity,primaryMarkup:checkButton(),browseMarkup:go("Browse native components","components","secondary"),targetMarkup:targetPicker()})
