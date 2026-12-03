@@ -242,7 +242,9 @@ try {
   await waitCall(page,"preview_host_action",6);
   await complete(page,installPlan("manualOnly","qa-lab"));
   await dialog.getByRole("heading",{name:"Manual install with this CLI",exact:true}).waitFor();
-  await dialog.getByText("rusty-stack install --env qa-lab",{exact:true}).waitFor();
+  const commandList=dialog.getByRole("list",{name:"Exact command",exact:true});
+  assert.equal(await commandList.locator("code").count(),1);
+  assert.equal(await commandList.locator("code").textContent(),"rusty-stack install --env qa-lab");
   assert.equal(await dialog.getByRole("alert").count(),0);
   assert.equal(await button(page,"Open terminal").isVisible(),false);
   await button(page,"Close").click();

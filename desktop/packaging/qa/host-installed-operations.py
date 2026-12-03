@@ -579,7 +579,7 @@ class NativeWindow:
     def click(self, text, *roles):
         self.click_node(self.control(text, *roles))
 
-    def click_node(self, node):
+    def click_node(self, node, *, recheck=None):
         self.assert_target()
         component = require(node.get_component_iface(), "accessible-control-position-unavailable")
         # Standard accessibility scroll brings the real control onscreen; it
@@ -591,6 +591,8 @@ class NativeWindow:
         left, top, width, height = require(self.geometry(), "workbench-viewport-lost")
         require(rect.width > 0 and rect.height > 0 and left < x < left + width and top < y < top + height,
                 "accessible-control-not-in-owned-window")
+        if recheck is not None:
+            recheck((rect.x, rect.y, rect.width, rect.height))
         self.x("mousemove", str(x), str(y), "click", "1")
 
     def keys(self, *keys):
@@ -747,6 +749,170 @@ def verify_visible_result(window, heading, operation, result, checkpoint):
     report["observedResult"] = True
 
 
+MANUAL_ADVANCED_NOTE = "Your advanced choices remain in Desktop. The manual command does not pass them."
+
+
+def webkit_element(node, tag, *, element_id=None):
+    attrs = node.get_attributes()
+    return (attrs.get("toolkit") == "WebKitGTK" and attrs.get("tag") == tag
+            and (element_id is None or attrs.get("id") == element_id))
+
+
+def named_review_dialog(window):
+    window.assert_target()
+    return window.find_control("", (), predicate=lambda node: (
+        node.get_role() == window.atspi.Role.DIALOG and webkit_element(node, "dialog")
+        and node.get_state_set().contains(window.atspi.StateType.SHOWING)
+        and window.visible_text(node) == "Review installation"
+    ))
+
+
+def named_review_control(window, text, roles, *, dialog=None):
+    if dialog is None:
+        dialog = named_review_dialog(window)
+    if dialog is None:
+        return None
+    matches = [node for node in window.owned_nodes(dialog)
+               if node.get_role() in roles and window.visible_text(node) == text]
+    require(len(matches) <= 1, "ambiguous-owned-review-control")
+    return matches[0] if matches else None
+
+
+def read_review_command(window, dialog, expected):
+    """Read only the exact, single source-bound code node in the owned list."""
+    roles = window.atspi.Role
+    lists = [node for node in window.owned_nodes(dialog) if node.get_role() == roles.LIST
+             and webkit_element(node, "ol", element_id="host-op-command-list")
+             and window.visible_text(node) == "Exact command"]
+    require(len(lists) <= 1, "ambiguous-owned-review-command-list")
+    if not lists:
+        return None
+    ordered = lists[0]
+    children = ordered.get_child_count()
+    if children == 0:  # The engine can register a newly rendered list before its contents.
+        return None
+    require(children == 1, "expected-single-owned-review-command")
+    item = ordered.get_child_at_index(0)
+    if item is None:
+        return None
+    require(item.get_role() == roles.LIST_ITEM and webkit_element(item, "li")
+            and item.get_parent() == ordered, "expected-owned-review-command-item")
+    # WebKitGTK's Code semantic maps to Section, not a generic text role.
+    # Only that role with actual HTML <code> and the exact list ancestry is
+    # given a bounded Text read. No Section elsewhere is treated as a command.
+    nodes = [node for node in window.owned_nodes(item) if webkit_element(node, "code")]
+    require(len(nodes) <= 1, "ambiguous-owned-review-command")
+    if not nodes:
+        return None
+    code = nodes[0]
+    require(code.get_role() == roles.SECTION and code.get_parent() == item,
+            "expected-owned-review-code")
+    text_node = code
+    text = text_node.get_text_iface()
+    if not text:
+        # A renderer can project a single text child rather than Text on Code.
+        child = code.get_child_at_index(0) if code.get_child_count() == 1 else None
+        if (child and child.get_parent() == code
+                and child.get_role() in (roles.STATIC, roles.TEXT)):
+            text_node = child
+            text = text_node.get_text_iface()
+    if not text:
+        return None
+    count = text.get_character_count()
+    require(0 < count <= 180, "owned-review-command-bound")
+    line = window.atspi.Text.get_text(text, 0, count) or ""
+    require(line == expected, "wrong-owned-review-command")
+    return code, text_node, text, count
+
+
+def require_same_review(window, dialog):
+    require(named_review_dialog(window) == dialog, "owned-install-review-changed")
+
+
+def review_rect(window, node):
+    component = node.get_component_iface()
+    if component is None:
+        return None
+    box = component.get_extents(window.atspi.CoordType.SCREEN)
+    return box.x, box.y, box.width, box.height
+
+
+def inside_review(window, dialog, box):
+    if box is None:
+        return False
+    x, y, width, height = box
+    viewport = require(window.geometry(), "workbench-viewport-lost")
+    clip = review_rect(window, dialog)
+    # This specific source-bound dialog is itself the scrolling container.
+    # Filter the range against both its reported bounds and the owned window.
+    return width > 0 and height > 0 and clip is not None and all(
+        left <= x and top <= y and x + width <= left + w and y + height <= top + h
+        for left, top, w, h in (viewport, clip)
+    )
+
+
+def exact_review_command(window, expected, *, dialog=None):
+    """Report exact accessible text with native text-range bounds, not glyph pixels."""
+    if dialog is None:
+        dialog = named_review_dialog(window)
+        if dialog is None:
+            return None
+    else:
+        require_same_review(window, dialog)
+    command = read_review_command(window, dialog, expected)
+    if command is None:
+        return None
+    code, text_node, text, count = command
+    api = window.atspi
+    component = require(code.get_component_iface(), "owned-review-command-position-unavailable")
+
+    def visible():
+        require_same_review(window, dialog)
+        states = text_node.get_state_set()
+        if not states.contains(api.StateType.VISIBLE) or not states.contains(api.StateType.SHOWING):
+            return False
+        # A range can span wrapped lines. Do not infer visible characters
+        # from the component box or aria name, and do not assume one line.
+        box = api.Text.get_range_extents(text, 0, count, api.CoordType.SCREEN)
+        return box is not None and inside_review(window, dialog, (box.x, box.y, box.width, box.height))
+
+    if not visible():
+        component.scroll_to(api.ScrollType.ANYWHERE)
+        if not visible():
+            return None
+    return code
+
+
+def review_action(window, dialog, label, *, showing=False):
+    require_same_review(window, dialog)
+    node = named_review_control(window, label, (window.atspi.Role.PUSH_BUTTON,), dialog=dialog)
+    if node is None or not webkit_element(node, "button"):
+        return None
+    state = node.get_state_set()
+    flags = window.atspi.StateType
+    return node if (all(state.contains(flag) for flag in (flags.VISIBLE, flags.ENABLED, flags.SENSITIVE))
+                    and (not showing or state.contains(flags.SHOWING))) else None
+
+
+def use_review_action(window, review, label, *, before_click=None):
+    dialog, expected, code = review
+    node = wait_for(lambda: review_action(window, dialog, label), "owned-review-action-not-ready")
+
+    def recheck(click_box):
+        # Initial review saw the command range; scrolling to the action can
+        # clip that range. Re-read the same Code identity and literal now,
+        # without scrolling away from the button or trusting another modal.
+        require_same_review(window, dialog)
+        command = read_review_command(window, dialog, expected)
+        require(command is not None and command[0] == code, "owned-install-review-command-changed")
+        require(review_action(window, dialog, label, showing=True) == node and review_rect(window, node) == click_box
+                and inside_review(window, dialog, click_box), "owned-review-action-moved-or-unavailable")
+        if before_click is not None:
+            before_click()
+
+    window.click_node(node, recheck=recheck)
+
+
 def operate(win, stage, companion_mode, checkpoint):
     roles = win.atspi.Role
     text_roles = (roles.TEXT, roles.STATIC, roles.LABEL, roles.PARAGRAPH, roles.STATUS_BAR)
@@ -783,37 +949,62 @@ def operate(win, stage, companion_mode, checkpoint):
     supported = companion_mode == "combined"
 
     def preview(index):
-        checkpoint(f"named-review-{index}")
-        win.control("Review install plan", roles.PUSH_BUTTON)
+        step = f"named-review-{index}-"
+        facts = win.evidence.setdefault("namedReviewVisibility", {})[str(index)] = {}
+        checkpoint(step + "trigger")
+        trigger = win.control("Review install plan", roles.PUSH_BUTTON)
         (stage / f"preview-{index}-expected").touch(exist_ok=False)
-        win.click("Review install plan", roles.PUSH_BUTTON)
-        win.control("Review installation", roles.HEADING)
+        checkpoint(step + "activate")
+        win.click_node(trigger)
+        checkpoint(step + "dialog")
+        dialog = wait_for(lambda: named_review_dialog(win), "expected-owned-install-review")
+        wait_for(lambda: named_review_control(win, "Review installation", (roles.HEADING,), dialog=dialog),
+                 "expected-owned-install-review-heading")
+        facts["dialog"] = True
+        checkpoint(step + "target-schema")
         require_schema(stage, "target", f"preview-{index}", supported)
+        facts["targetSchemaSupported"] = supported
         if supported:
+            checkpoint(step + "options-schema")
             require_schema(stage, "options", f"preview-{index}", True)
-            win.control(ADVANCED_COMMAND, *text_roles)
+            facts["optionsSchemaSupported"] = True
         else:
-            win.control("Manual install with this CLI", roles.HEADING)
-            win.control(MANUAL_COMMAND, *text_roles)
-            win.control("Close", roles.PUSH_BUTTON)
-            require(not win.find_control("Open terminal", (roles.PUSH_BUTTON,)),
+            checkpoint(step + "manual-guidance")
+            wait_for(lambda: named_review_control(win, "Manual install with this CLI", (roles.HEADING,)),
+                     "owned-manual-install-guidance-missing")
+            facts["manualGuidance"] = True
+            leaves_options = named_review_control(win, MANUAL_ADVANCED_NOTE, text_roles)
+            if index == 2 and not leaves_options:
+                leaves_options = wait_for(lambda: named_review_control(win, MANUAL_ADVANCED_NOTE, text_roles),
+                                          "owned-advanced-manual-warning-missing")
+            require(bool(leaves_options) == (index == 2), "wrong-owned-manual-advanced-state")
+            facts["advancedOptionsNotApplied"] = bool(leaves_options)
+        checkpoint(step + "command")
+        expected = ADVANCED_COMMAND if supported else MANUAL_COMMAND
+        code = wait_for(lambda: exact_review_command(win, expected, dialog=dialog),
+                        "expected-owned-visible-exact-install-command")
+        facts["exactCommand"] = True
+        facts["commandWitness"] = "exact-atspi-text-range-within-dialog"
+        checkpoint(step + "actions")
+        if not supported:
+            require(not named_review_control(win, "Open terminal", (roles.PUSH_BUTTON,), dialog=dialog),
                     "unattested-plan-exposed-terminal")
-            require(not win.find_control(ADVANCED_COMMAND, text_roles), "unattested-plan-exposed-advanced-command")
+            facts["terminalOffered"] = False
         no_install(stage)
+        return dialog, expected, code
 
-    def close(button):
-        win.click(button, roles.PUSH_BUTTON)
-        wait_for(lambda: not win.find_control("Review installation", (roles.HEADING,)), "review-did-not-close")
+    def close(review, button, index):
+        checkpoint(f"named-review-{index}-close")
+        use_review_action(win, review, button)
+        wait_for(lambda: not named_review_dialog(win), "review-did-not-close")
         no_install(stage)
 
     if not supported:
         # Check both ordinary omission and real advanced choices against the
         # same locked CLI. Manual plans are useful but never terminal authority.
-        preview(1)
-        close("Close")
+        close(preview(1), "Close", 1)
         select_advanced()
-        preview(2)
-        close("Close")
+        close(preview(2), "Close", 2)
         require(not list(stage.glob("schema-options-*.json"))
                 and not list(stage.glob("schema-*-terminal.json")), "unexpected-unattested-install-probe")
         return {"checks": results, "named": {"kind": "named", "mode": "manualOnly",
@@ -822,13 +1013,11 @@ def operate(win, stage, companion_mode, checkpoint):
                 "terminalHandoff": False, "createdEnvironment": False, "settingsWritten": False}}
 
     select_advanced()
-    preview(1)
-    close("Cancel")
-    preview(2)
+    close(preview(1), "Cancel", 1)
+    review = preview(2)
     checkpoint("approved-terminal")
-    win.control("Open terminal", roles.PUSH_BUTTON)
-    (stage / "confirm-input-expected").touch(exist_ok=False)
-    win.click("Open terminal", roles.PUSH_BUTTON)
+    use_review_action(win, review, "Open terminal",
+                      before_click=lambda: (stage / "confirm-input-expected").touch(exist_ok=False))
     require_schema(stage, "target", "launch-gate", True)
     require_schema(stage, "options", "launch-gate", True)
     require_schema(stage, "target", "terminal", True)

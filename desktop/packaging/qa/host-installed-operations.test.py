@@ -238,5 +238,192 @@ class HostOperationsTest(unittest.TestCase):
         self.win.owned_nodes.assert_not_called()
 
 
+class NamedReviewProjectionTest(unittest.TestCase):
+    def setUp(self):
+        self.win = HOST.NativeWindow.__new__(HOST.NativeWindow)
+        self.win.assert_target = Mock()
+        self.win.geometry = Mock(return_value=(16, 16, 1600, 1000))
+        self.roles = types.SimpleNamespace(**{role: role for role in (
+            "DIALOG", "SECTION", "LIST", "LIST_ITEM", "TEXT", "STATIC", "LABEL", "PARAGRAPH",
+            "HEADING", "STATUS_BAR", "PUSH_BUTTON")})
+        self.win.atspi = types.SimpleNamespace(Role=self.roles,
+            StateType=types.SimpleNamespace(SHOWING="showing", VISIBLE="visible", ENABLED="enabled", SENSITIVE="sensitive"),
+            CoordType=types.SimpleNamespace(SCREEN="screen"),
+            ScrollType=types.SimpleNamespace(ANYWHERE="anywhere"),
+            Text=types.SimpleNamespace(get_text=Mock(side_effect=lambda node, start, end: node.value[start:end]),
+                get_range_extents=Mock(side_effect=lambda node, _start, _end, _coord: node.range)))
+        self.win.x = Mock()
+        self.root = self.node("SECTION", "main")
+        self.win.application = self.root
+        self.review = self.append(self.root, self.node("DIALOG", "dialog", "Review installation"))
+        self.set_rect(self.review, 30, 40, 550, 300)
+        self.list = self.append(self.review, self.node("LIST", "ol", "Exact command", "host-op-command-list"))
+        self.item = self.append(self.list, self.node("LIST_ITEM", "li"))
+        self.code = self.append(self.item, self.node("SECTION", "code", value=HOST.MANUAL_COMMAND))
+        self.close = self.append(self.review, self.node("PUSH_BUTTON", "button", "Close"))
+
+    def node(self, role, tag, name="", element_id=None, *, value=None, source="WebKitGTK"):
+        child = Mock(children=[], value=value)
+        child.get_role.return_value = getattr(self.roles, role)
+        child.get_name.return_value = name
+        child.get_attributes.return_value = {"toolkit": source, "tag": tag, "id": element_id}
+        child.states = {"showing", "visible", "enabled", "sensitive"}
+        child.get_state_set.return_value.contains.side_effect = lambda flag: flag in child.states
+        child.get_child_count.side_effect = lambda: len(child.children)
+        child.get_child_at_index.side_effect = lambda i: child.children[i]
+        child.get_parent.return_value = None
+        child.get_text_iface.return_value = child if value is not None else None
+        child.get_character_count.side_effect = lambda: len(child.value)
+        self.set_rect(child, 45, 60, 300, 20)
+        child.range = types.SimpleNamespace(x=45, y=60, width=260, height=20)
+        return child
+
+    @staticmethod
+    def set_rect(node, x, y, width, height):
+        node.get_component_iface.return_value.get_extents.return_value = types.SimpleNamespace(
+            x=x, y=y, width=width, height=height)
+
+    @staticmethod
+    def append(parent, node):
+        parent.children.append(node)
+        node.get_parent.return_value = parent
+        return node
+
+    def test_literal_code_read_is_only_inside_exact_named_owned_review(self):
+        foreign = self.append(self.root, self.node("DIALOG", "dialog", "Other"))
+        self.append(foreign, self.node("PUSH_BUTTON", "button", "Open terminal"))
+        self.assertTrue(HOST.exact_review_command(self.win, HOST.MANUAL_COMMAND))
+        self.win.atspi.Text.get_text.assert_called_once_with(self.code, 0, len(HOST.MANUAL_COMMAND))
+        labels = (self.roles.PUSH_BUTTON,)
+        self.assertIs(HOST.named_review_control(self.win, "Close", labels), self.close)
+        self.assertIsNone(HOST.named_review_control(self.win, "Open terminal", labels))
+        terminal = self.append(self.review, self.node("PUSH_BUTTON", "button", "Open terminal"))
+        self.assertIs(HOST.named_review_control(self.win, "Open terminal", labels), terminal)
+
+    def test_nested_foreign_and_generic_lookalikes_do_not_supply_the_review(self):
+        self.code.get_attributes.return_value["tag"] = "div"
+        self.assertIsNone(HOST.exact_review_command(self.win, HOST.MANUAL_COMMAND))
+        self.code.get_attributes.return_value["tag"] = "code"
+        self.list.get_attributes.return_value["id"] = "unrelated-list"
+        self.assertIsNone(HOST.exact_review_command(self.win, HOST.MANUAL_COMMAND))
+        self.list.get_attributes.return_value["id"] = "host-op-command-list"
+        self.code.get_attributes.return_value["toolkit"] = "other"
+        self.assertIsNone(HOST.exact_review_command(self.win, HOST.MANUAL_COMMAND))
+        self.code.get_attributes.return_value["toolkit"] = "WebKitGTK"
+        self.code.get_parent.return_value = self.review
+        with self.assertRaisesRegex(HOST.Unverified, "^expected-owned-review-code$"):
+            HOST.exact_review_command(self.win, HOST.MANUAL_COMMAND)
+        self.win.atspi.Text.get_text.assert_not_called()
+
+    def test_noncanonical_or_ambiguous_displayed_argv_never_qualifies(self):
+        for line in [HOST.MANUAL_COMMAND + " --reviewed-target", HOST.MANUAL_COMMAND.replace(HOST.ENV_NAME, "Other"),
+                     HOST.MANUAL_COMMAND.replace(" --env", "  --env")]:
+            self.code.value = line
+            with self.assertRaisesRegex(HOST.Unverified, "^wrong-owned-review-command$"):
+                HOST.exact_review_command(self.win, HOST.MANUAL_COMMAND)
+        self.append(self.item, self.node("SECTION", "code", value=HOST.MANUAL_COMMAND))
+        with self.assertRaisesRegex(HOST.Unverified, "^ambiguous-owned-review-command$"):
+            HOST.exact_review_command(self.win, HOST.MANUAL_COMMAND)
+
+    def test_single_static_provider_child_and_bounded_visible_geometry(self):
+        self.code.get_text_iface.return_value = None
+        # Accessible-name-only lookalike is intentionally not a visible command.
+        self.code.get_name.return_value = HOST.MANUAL_COMMAND
+        self.assertIsNone(HOST.exact_review_command(self.win, HOST.MANUAL_COMMAND))
+        text = self.append(self.code, self.node("STATIC", "", value=HOST.MANUAL_COMMAND))
+        self.assertTrue(HOST.exact_review_command(self.win, HOST.MANUAL_COMMAND))
+        self.win.atspi.Text.get_text.assert_called_once_with(text, 0, len(HOST.MANUAL_COMMAND))
+        component = self.code.get_component_iface.return_value
+        text.range.x = 1600
+        self.assertIsNone(HOST.exact_review_command(self.win, HOST.MANUAL_COMMAND))
+        component.scroll_to.assert_called_once_with("anywhere")
+        text.range.x = 50
+        text.states.remove("visible")
+        self.assertIsNone(HOST.exact_review_command(self.win, HOST.MANUAL_COMMAND))
+        text.value = "x" * 181
+        with self.assertRaisesRegex(HOST.Unverified, "^owned-review-command-bound$"):
+            HOST.exact_review_command(self.win, HOST.MANUAL_COMMAND)
+
+    def test_wrapped_text_range_checks_dialog_scroll_clip_not_just_window(self):
+        self.code.value = HOST.ADVANCED_COMMAND
+        self.code.range = types.SimpleNamespace(x=45, y=170, width=460, height=60)
+        self.assertIs(HOST.exact_review_command(self.win, HOST.ADVANCED_COMMAND), self.code)
+        self.win.atspi.Text.get_range_extents.assert_called_once_with(
+            self.code, 0, len(HOST.ADVANCED_COMMAND), "screen")
+
+        # UIA component box remains fully inside. Each part of the real text
+        # range below clips the dialog while at least intersecting the window.
+        for x, y in ((24, 170), (45, 31), (124, 170), (45, 291)):
+            with self.subTest(x=x, y=y):
+                self.code.range.x, self.code.range.y = x, y
+                self.assertIsNone(HOST.exact_review_command(self.win, HOST.ADVANCED_COMMAND))
+        self.code.range = None
+        self.assertIsNone(HOST.exact_review_command(self.win, HOST.ADVANCED_COMMAND))
+
+    def test_scroll_can_reveal_text_range_without_changing_literal_or_owner(self):
+        self.code.range.y = 335
+        component = self.code.get_component_iface.return_value
+        component.scroll_to.side_effect = lambda _: setattr(self.code.range, "y", 150)
+        self.assertIs(HOST.exact_review_command(self.win, HOST.MANUAL_COMMAND), self.code)
+        component.scroll_to.assert_called_once_with("anywhere")
+
+    def test_reveal_action_rechecks_same_command_even_when_scrolled_out(self):
+        terminal = self.append(self.review, self.node("PUSH_BUTTON", "button", "Open terminal"))
+        terminal.states.remove("showing")
+        scope = self.review, HOST.MANUAL_COMMAND, self.code
+        log = []
+
+        def on_scroll(_):
+            terminal.states.add("showing")
+            self.code.range.y = 20  # scrolling to button clips, literal stays intact.
+            log.append("scroll")
+
+        terminal.get_component_iface.return_value.scroll_to.side_effect = on_scroll
+        self.win.x.side_effect = lambda *_: log.append("input")
+        HOST.use_review_action(self.win, scope, "Open terminal", before_click=lambda: log.append("marker"))
+        self.assertEqual(log, ["scroll", "marker", "input"])
+        self.win.atspi.Text.get_text.assert_called_once_with(self.code, 0, len(HOST.MANUAL_COMMAND))
+
+    def test_unready_or_changed_confirmation_never_requests_input(self):
+        scope = self.review, HOST.MANUAL_COMMAND, self.code
+        for flag in ("enabled", "sensitive", "visible"):
+            self.close.states.remove(flag)
+            self.assertIsNone(HOST.review_action(self.win, self.review, "Close"))
+            self.close.states.add(flag)
+        component = self.close.get_component_iface.return_value
+        updates = (
+            ("owned-review-action-moved-or-unavailable", lambda: self.close.states.remove("showing")),
+            ("owned-review-action-moved-or-unavailable", lambda: self.set_rect(self.close, 45, 335, 300, 20)),
+            ("wrong-owned-review-command", lambda: setattr(self.code, "value", HOST.ADVANCED_COMMAND)),
+            ("owned-install-review-command-changed", lambda: self.item.children.__setitem__(
+                slice(None), [self.node("SECTION", "code", value=HOST.MANUAL_COMMAND)])),
+            ("owned-install-review-changed", lambda: self.root.children.remove(self.review)),
+        )
+        for reason, update in updates:
+            with self.subTest(reason=reason):
+                def mutate(_):
+                    update()
+                    self.item.children[0].get_parent.return_value = self.item
+
+                component.scroll_to.side_effect = mutate
+                marker = Mock()
+                with self.assertRaisesRegex(HOST.Unverified, "^" + reason + "$"):
+                    HOST.use_review_action(self.win, scope, "Close", before_click=marker)
+                marker.assert_not_called()
+                self.win.x.assert_not_called()
+                self.close.states.add("showing")
+                self.set_rect(self.close, 45, 60, 300, 20)
+                self.code.value = HOST.MANUAL_COMMAND
+                self.item.children[:] = [self.code]
+                self.root.children[:] = [self.review]
+
+    def test_scope_rejects_unfocused_or_unowned_window_before_projection(self):
+        self.win.assert_target.side_effect = HOST.Unverified("owned-window-input-boundary")
+        with self.assertRaisesRegex(HOST.Unverified, "^owned-window-input-boundary$"):
+            HOST.exact_review_command(self.win, HOST.MANUAL_COMMAND)
+        self.win.atspi.Text.get_text.assert_not_called()
+        self.review.get_role.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

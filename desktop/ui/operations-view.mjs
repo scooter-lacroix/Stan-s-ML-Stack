@@ -458,8 +458,8 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
 
   function showPlan(plan) {
     const {nodes}=mount;
-    nodes.planBody.innerHTML=plan ? `<div class="host-op-plan-commands"><h3>Exact command${plan.commands.length===1 ? "" : "s"}</h3>
-      <ol>${plan.commands.map(line=>"<li><code>"+esc(line)+"</code></li>").join("")}</ol></div>
+    nodes.planBody.innerHTML=plan ? `<div class="host-op-plan-commands"><h3 id="host-op-command-title">Exact command${plan.commands.length===1 ? "" : "s"}</h3>
+      <ol id="host-op-command-list" aria-labelledby="host-op-command-title">${plan.commands.map(line=>"<li><code>"+esc(line)+"</code></li>").join("")}</ol></div>
       <h3>What it does</h3><ul>${plan.effects.map(effect=>"<li>"+esc(effect)+"</li>").join("")}</ul>
       <h3>Before proceeding</h3><ul>${plan.cautions.map(caution=>"<li>"+esc(caution)+"</li>").join("")}</ul>
       ${plan.disposition==="manualOnly" && review?.request.kind==="install" ? manualInstallHelp(review.request) : ""}` : "";
