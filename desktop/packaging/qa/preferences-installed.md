@@ -24,10 +24,20 @@ disposable HOME and XDG profile, clears the inherited app/tool environment,
 extracts once, and launches only the exact AppRun. WebDriver reads existing
 DOM/viewport data; real X11 keys target the exact owned packaged process only.
 No renderer action is injected, no storage APIs are directly called, no
-benchmark/installation/terminal is launched. The private CLI shim permits a
-read-only --version call to the actual binary and fails/audits any attempted
-workload; it does not intercept or fake the Tauri plan. An operation review
-must show exact argv and close by Escape with focus back on its owner.
+benchmark/installation/terminal is launched. The private CLI shim forwards only
+the exact standalone `--version` and `install --target-schema` invocations to
+the real, same-source CLI. On this revision the latter is rejected by the CLI
+parser before reaching installation. The shim relays both original streams
+and preserves the exit status. Its fresh private audit records only a finite
+verdict: legacy rejection requires empty stdout, exit 2, and the complete
+bounded expected diagnostic, not merely a matching fragment. The shim refuses
+any other argv without running it or disclosing its arguments. After each
+packaged process closes, the audit must be readable and writable, show one
+additional legacy rejection with no rejected call observed, and the private
+home's `~/.mlstack` and `~/.mlstack_env` must still be absent. Audit evidence
+does not claim to observe all attempted calls during an I/O fault. An operation
+review must show exact manual argv without an available terminal button,
+then close by Escape with focus restored.
 
 Exact checks: clean defaults; trusted safe changes, invalid named input; actual
 Operations prefills and no-answer install review; complete AppImage process

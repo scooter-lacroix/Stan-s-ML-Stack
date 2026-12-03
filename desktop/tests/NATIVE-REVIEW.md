@@ -2,7 +2,15 @@
 
 An artifact is not a release. The job that creates each package installs or expands it on its target OS, opens the installed WebView, and waits for the renderer to round-trip the manifest count through native IPC. A missing CLI does not prevent browsing. Linux AppImage UI QA is an additional job, not a substitute for an actual installed launch on Windows and Flatpak.
 
-See [the 0cf8efaf installed qualification](installed-0cf8-evidence.md) for the later inference workbench, platform boundaries and open gates.
+## Installed qualification: e5ed981e
+
+The [exact package workflow](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/47076442440) verified the NSIS, AppImage and Flatpak build/launch jobs. The [AppImage](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/47076442440/job/144151770691) and [Flatpak](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/47076442440/job/144151770782) each showed both ordinary and advanced named-install manual commands in the actual owned review dialog, and performed two real capability probes without opening a terminal, creating an environment or persisting settings. That is **not** a successful named installation. Both validated local model storage refusal, Retry and recovery to zero, and the visible core, enhanced, build and benchmark CLI results.
+
+The [stock Windows UI job](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/47076442440/job/144152987997) verified the first default-profile app directory was protected and owned by the current account even though the elevated hosted token’s default owner was Administrators. The real Models screen refused a wrong-type namespace marker, preserved its byte and returned to an empty library with no namespace left behind. The eight navigation pairs (179 active WebView callbacks) measured 15.7 ms p95/p99. No non-elevated GPU or physical frame result is inferred.
+
+The [Linux native job](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/47076442440/job/144151490964) **did not meet the navigation target**: active p50/p95/p99/max was 16/28/30/30 ms over 52 intervals, against 16/17/17/17 ms over 53 in the matched minimal software WebKit. Scrolling was 16/17/17/17 ms in both. The separate Preferences test observed the required saved settings across the installed process restart and successful reset/Undo, but its final CLI audit failed. Its old sentinel did not retain argv; the same real companion’s two legitimate target-capability probes conflict with that old audit. A corrected assertion needs its own installed run.
+
+[Internal Windows Gaming](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/47076442440/job/144148808820) verified seven asset hashes and 282 WARP samples, then stopped **before** file selection: nothing conclusively identified the filename control. No image output, temporal workflow, physical GPU or uninstall result was demonstrated there. Stock Ubuntu 24 AppImage still refused to start under its renderer policy; the separately verified Flatpak remains available. No public model search, real inference, or bulk vendor qualification ran. [Previous installed comparison: 0cf8efaf](installed-0cf8-evidence.md).
 
 ## Findings that changed the implementation
 

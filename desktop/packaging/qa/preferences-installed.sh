@@ -16,24 +16,16 @@ read -r expected listed < "$archive.sha256"
 read -r actual _ < <(sha256sum -- "$archive")
 [[ "$actual" == "$expected" ]] || { printf '%s\n' 'Package identity check failed.' >&2; exit 2; }
 mkdir -p -- "$(dirname -- "$output")"
-runner="$(realpath -- "$(dirname -- "${BASH_SOURCE[0]}")/preferences-installed.mjs")"
+script_dir="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")"
+runner="$script_dir/preferences-installed.mjs"
 node="$(realpath -- "$(command -v node)")"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -m700 "$tmp"/{home,data,config,cache,runtime,tmp,bin,cargo}
 mkdir -m700 "$tmp/cargo/bin"
 ln -s -- "$cli" "$tmp/cargo/bin/rusty-stack-real"
-cat > "$tmp/cargo/bin/rusty-stack" <<'CLI'
-#!/bin/sh
-# Keep the real binary available for informational probing only. An accidental
-# action must be recorded and refused rather than running it on a runner.
-bin=${0%/*}
-if [ "$#" -eq 1 ] && [ "$1" = --version ]; then
-    exec "$bin/rusty-stack-real" --version
-fi
-printf '%s\n' 'unexpected-operation' > "$bin/unexpected-operation"
-exit 192
-CLI
+: > "$tmp/cargo/bin/cli-audit"
+cp -- "$script_dir/preferences-cli-guard.py" "$tmp/cargo/bin/rusty-stack"
 chmod 700 "$tmp/cargo/bin/rusty-stack"
 for dependency in dbus-run-session xvfb-run Xvfb xauth tauri-driver WebKitWebDriver xdotool; do
     command -v "$dependency" >/dev/null || { printf 'Missing native QA dependency: %s\n' "$dependency" >&2; exit 2; }

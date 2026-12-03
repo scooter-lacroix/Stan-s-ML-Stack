@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import {spawn,execFileSync} from "node:child_process";
 import {createServer} from "node:net";
-import {lstat,mkdir,readFile,readlink,realpath,writeFile} from "node:fs/promises";
+import {mkdir,readFile,readlink,realpath,writeFile} from "node:fs/promises";
 import path from "node:path";
 import {setTimeout as sleep} from "node:timers/promises";
+import {assertOnlyReadOnlyProbes} from "./preferences-cli-evidence.mjs";
 
 const [input,profile,artifactSha256,output]=process.argv.slice(2);
 const evidence={schemaVersion:1,status:"unverified",artifactSha256,
@@ -153,6 +154,7 @@ async function actualDefaults() {
     return result?.length?result:null;
   },"typed native Install review");
   assert.deepEqual(commands,["rusty-stack install --env QA_Lab2"]);
+  assert.equal(await has('dialog[open] [data-host-op="launch"]:not([hidden])'),false);
   assert.equal(await focused('dialog[open] [data-host-op="close-plan"]'),true);
   await key("Escape");
   await delayUntil(async()=>!await has("dialog[open]"),"read-only review dismissed");
@@ -211,6 +213,9 @@ try {
     evidence.beforeRestart=await actualDefaults();
     stage="restart-owned-app-same-private-profile";
     await close();
+    stage="verify-first-read-only-cli-probe";
+    await assertOnlyReadOnlyProbes(profile,1);
+    stage="reopen-owned-app-same-private-profile";
     const gtk=path.join(profile,"config","gtk-3.0");
     await mkdir(gtk,{recursive:true,mode:0o700});
     await writeFile(path.join(gtk,"settings.ini"),"[Settings]\ngtk-enable-animations=0\ngtk-theme-name=HighContrast\n",{flag:"wx",mode:0o600});
@@ -257,14 +262,13 @@ try {
       appReducedMotion:"verified",systemReducedMotion:accessibility.hostReduced?"verified":"not exposed by runner GTK/WebKit",
       forcedColors:accessibility.hostForcedColors?"media query observed; contrast not certified":"not exposed by runner GTK/WebKit",
       rtl:accessibility.dir==="rtl"?"direction observed; localization not certified":"not a generated RTL interface"};
-    stage="verify-no-cli-action-attempted";
-    try {
-      await lstat(path.join(profile,"cargo/bin/unexpected-operation"));
-      assert.fail("An unexpected host action was attempted.");
-    } catch (error) {
-      if (error.code!=="ENOENT") throw error;
-    }
-    evidence.noHostActionAttempted=true;
+    stage="close-owned-session";
+    await close();
+    stage="verify-only-read-only-cli-probes";
+    await assertOnlyReadOnlyProbes(profile,2);
+    evidence.cli={targetSchemaProbeBeforeRestart:1,targetSchemaProbesTotal:2,
+      targetSchemaSupported:false,noForbiddenWorkloadExecuted:true,noRejectedInvocationObserved:true,
+      checkedManagedCliPathsAbsent:true};
     evidence.status="verified";
   }
 } catch { safeOutput(); } finally {
