@@ -176,7 +176,9 @@ function shell(route) {
       +'</select></div><button class="button primary" type="submit">Find models</button></form>'
       +'<div class="model-cross"><a href="#models">Open model library</a><span>Browsing does not download model files.</span></div>'
       +'<section class="model-columns" aria-label="Marketplace results and model details">'
-      +'<div class="model-index"><header><h2>Search results</h2><div id="model-format-controls" hidden><label for="model-format-filter">Runtime file format</label><select id="model-format-filter"><option value="all">All formats</option><option value="gguf">GGUF</option><option value="safetensors">SafeTensors</option><option value="unknown">Not reported</option></select><small>Filters these results only. GGUF is the Rusty Llama format; SafeTensors is browse only. A Hub tag does not prove that a model runs.</small></div><p id="model-search-status" role="status"></p></header><div id="model-results"></div></div>'
+      +'<div class="model-index" id="model-search-results-region" role="region" aria-labelledby="model-search-heading"><header><h2 id="model-search-heading">Search results</h2>'
+      +'<p id="model-search-scope" hidden>Submitted search: <bdi id="model-submitted-query"></bdi> · <span id="model-submitted-publisher"></span></p>'
+      +'<div id="model-format-controls" hidden><label for="model-format-filter">Runtime file format</label><select id="model-format-filter"><option value="all">All formats</option><option value="gguf">GGUF</option><option value="safetensors">SafeTensors</option><option value="unknown">Not reported</option></select><small>Filters these results only. GGUF is the Rusty Llama format; SafeTensors is browse only. A Hub tag does not prove that a model runs.</small></div><p id="model-search-status" role="status"></p></header><div id="model-results"></div></div>'
       +'<section class="model-inspector" aria-labelledby="model-details-title" id="model-inspector">'
       +'<header class="model-inspector-head"><p class="eyebrow" id="model-inspector-eyebrow">Model files</p>'
       +'<h2 id="model-details-title" tabindex="-1">Compare a model</h2></header>'
@@ -227,6 +229,14 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
   function renderResults() {
     if (!isMarketplace()) return;
     const shown=results?.items.filter(item=>matchesFormat(item,formatFilter))??[];
+    const submitted=Boolean(search||searchError||results);
+    setHidden("#model-search-scope",!submitted);
+    const area=find("#model-search-results-region");
+    if(submitted){
+      note("#model-submitted-query",query?"“"+query+"”":"Any model name");
+      note("#model-submitted-publisher",publishers[publisher]);
+      if (area&&!area.hasAttribute("aria-describedby")) area.setAttribute("aria-describedby","model-search-scope");
+    } else if (area?.hasAttribute("aria-describedby")) area.removeAttribute("aria-describedby");
     setHidden("#model-format-controls",!results?.items.length);
     const selector=find("#model-format-filter");
     if(selector&&selector.value!==formatFilter)selector.value=formatFilter;
@@ -500,6 +510,10 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       }
     }
   }
+  function syncSearchAction() {
+    const button=find('[data-model-search] button[type="submit"]'), disabled=String(Boolean(search));
+    if (button&&button.getAttribute("aria-disabled")!==disabled) button.setAttribute("aria-disabled",disabled);
+  }
   async function searchMarket(request) {
     if (search) return;
     query=request.query;
@@ -509,8 +523,9 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     results=null; searchError=""; selected=null; details=null; inspect=null; estimate=null; estimateAttempt=null;
     comparison=null;capacityFilter="all";
     renderResults(); renderDetails();
-    const form=find("[data-model-search]");
-    setDisabled('[data-model-search] button[type="submit"]',true);
+    // Pending is not a disabled native control: keyboard users can stay on
+    // the action and retry without finding it again. Submission stays gated.
+    syncSearchAction();
     try {
       const found=await safeCall("model_search",{request});
       if (search!==started) return;
@@ -524,8 +539,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       if (search===started) {
         search=null;
         renderResults();
-        if (form?.isConnected) setDisabled('[data-model-search] button[type="submit"]',false);
-        else if (isMarketplace()) setDisabled('[data-model-search] button[type="submit"]',false);
+        syncSearchAction();
       }
     }
   }
@@ -840,7 +854,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
   function onSubmit(event) {
     if (!event.target.matches("[data-model-search]")) return;
     event.preventDefault();
-    if (!event.isTrusted) return;
+    if (!event.isTrusted||search||event.target!==find("[data-model-search]")) return;
     const values=new FormData(event.target);
     const candidate=values.get("query");
     const normalized=cleanText(candidate,96);
@@ -876,7 +890,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       if (route==="marketplace") {
         find("#model-search-query").value=query;
         find("#model-publisher").value=publisher;
-        setDisabled('[data-model-search] button[type="submit"]',Boolean(search));
+        syncSearchAction();
         renderResults();renderDetails();
       } else {
         renderLibrary();

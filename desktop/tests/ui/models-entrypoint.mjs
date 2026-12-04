@@ -121,10 +121,17 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
         case "startup": return {platform,sandbox,version:"0.1.0",catalog,runtime:{available:null,detail:"Not checked yet"},capabilities:{},smokeRequired:true};
         case "probe_runtime":return {runtime,target,capabilities:{cargo:true,terminal:true}};
         case "ui_ready":if(args.componentCount===catalog.length)return null;break;
-        case "model_search":
+        case "model_search": {
           if(sandbox==="flatpak")throw {code:"offlineSandbox"};
+          if(qa.failNextSearch){qa.failNextSearch=false;throw {code:"network"};}
           if(args.request.query==="offline")throw {code:"network"};
-          return {items:list,truncated:args.request.query==="many"};
+          if(qa.holdSearch)await new Promise(resolve=>{
+            if(qa.releaseSearch)throw Error("Duplicate held Marketplace request.");
+            qa.releaseSearch=()=>{delete qa.releaseSearch;qa.holdSearch=false;resolve();};
+          });
+          const items=args.request.publisher==="any"?list:list.filter(row=>row.publisher===args.request.publisher);
+          return {items,truncated:args.request.query==="many"};
+        }
         case "model_inspect":
           if(args.request.repo===detail.repo)return qa.compareFixture?{...detail,variants:[larger,smaller]}:detail;
           if(args.request.repo===list[1].repo)return {...detail,...list[1]};
@@ -446,6 +453,50 @@ try {
       assert.equal((await calls(page,"model_search")).length,1);
     });
   }
+  await test("submitted-market-search-identity-and-keyboard-retry",{width:600,height:480,forcedColors:"active",route:"marketplace"},async({page})=>{
+    await rendered(page).waitFor();
+    const query=role(page,"Search models","searchbox"), submit=role(page,"Find models");
+    const publisher=page.getByLabel("Publisher",{exact:true});
+    const status=page.locator("#model-search-status"), scope=page.locator("#model-search-scope");
+    assert.equal(await scope.isVisible(),false);
+    assert.equal(await page.getByRole("region",{name:"Search results",exact:true}).getAttribute("aria-describedby"),null);
+    await control(page,"holdSearch",true);
+    await query.fill("fixture A");await publisher.press("Home");await publisher.press("ArrowDown");
+    assert.equal(await publisher.inputValue(),"unsloth");
+    await submit.focus();await page.keyboard.press("Enter");
+    await page.waitForFunction(()=>typeof window.modelQa.releaseSearch==="function");
+    assert.equal(await submit.getAttribute("aria-disabled"),"true");
+    assert.equal(await submit.evaluate(node=>node===document.activeElement&&!node.disabled),true);
+    await page.keyboard.press("Enter");
+    await query.fill("é".repeat(49));await publisher.press("End");
+    assert.equal(await publisher.inputValue(),"bartowski");
+    await query.press("Enter");
+    assert.equal(await status.textContent(),"Searching…","Repeated submits do not validate future drafts or overwrite the current request.");
+    assert.equal((await calls(page,"model_search")).length,1);
+    assert.equal(await scope.textContent(),"Submitted search: “fixture A” · Unsloth");
+    await query.fill("fixture B");await query.focus();
+    await page.evaluate(()=>window.modelQa.releaseSearch());
+    await modelResult(page,repo).waitFor();
+    assert.equal(await query.evaluate(node=>node===document.activeElement),true);
+    assert.equal(await query.inputValue(),"fixture B");
+    assert.equal(await scope.textContent(),"Submitted search: “fixture A” · Unsloth");
+    assert.equal(await page.getByRole("region",{name:"Search results",exact:true}).getAttribute("aria-describedby"),"model-search-scope");
+    await query.press("Enter");await modelResult(page,gate).waitFor();
+    assert.equal(await modelResult(page,repo).count(),0);
+    assert.equal(await scope.textContent(),"Submitted search: “fixture B” · bartowski");
+    await control(page,"failNextSearch",true);await query.fill("retry");
+    await submit.focus();await page.keyboard.press("Enter");
+    await page.getByText("Search unavailable.",{exact:true}).waitFor();
+    assert.equal(await submit.evaluate(node=>node===document.activeElement&&node.getAttribute("aria-disabled")==="false"),true);
+    await page.keyboard.press("Enter"); // Retry the same request with the existing focused action.
+    await modelResult(page,gate).waitFor();
+    assert.deepEqual((await calls(page,"model_search")).map(([,value])=>value.request),[
+      {query:"fixture A",publisher:"unsloth"},{query:"fixture B",publisher:"bartowski"},
+      {query:"retry",publisher:"bartowski"},{query:"retry",publisher:"bartowski"}
+    ]);
+    assert.equal((await calls(page)).filter(([name])=>name.startsWith("model_")&&name!=="model_search").length,0);
+    await fit(page,"market-submitted-scope-600");
+  });
   await test("typed-market-flow",{width:600,height:480},async ({page})=>{
     await keyboardChooser(page,"marketplace");await page.keyboard.press("Enter");
     await rendered(page).waitFor();

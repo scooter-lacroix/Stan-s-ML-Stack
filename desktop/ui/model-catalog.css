@@ -10,6 +10,7 @@
 .model-columns{grid-template-columns:minmax(0,1.03fr) minmax(0,1fr);align-items:start}
 .model-search{grid-template-columns:minmax(0,2fr) minmax(10rem,1fr) auto;align-items:end}
 .model-search>div,.model-variant-control,.model-estimate>div{min-inline-size:0}
+.model-search .button[aria-disabled=true]{background:var(--model-panel);color:var(--model-muted);border-color:var(--model-line);cursor:wait;transform:none}
 .model-search label,.model-variant-control label,.model-estimate label{
   display:block; color:var(--model-muted); font-size:.83rem; margin-block-end:.24rem
 }
@@ -36,6 +37,7 @@
 }
 .model-index>header h2{font-size:.94rem;line-height:1.3}
 .model-index>header p{color:var(--model-muted);font-size:.79rem}
+#model-search-scope{flex-basis:100%}
 .model-page-actions{padding:.6rem .85rem;border-block-end:1px solid var(--model-line)}
 .model-results,.model-file-list ul{list-style:none;padding:0;margin:0}
 .model-results>li+li,.model-file-list li+li{border-block-start:1px solid var(--model-line)}
@@ -113,6 +115,7 @@
   .model-catalog :is(input[type="search"],select){background:Field;color:FieldText;border-color:FieldText}
   .model-transfer{border-inline-start-color:Highlight}
   .model-transfer .button[aria-disabled=true]{color:GrayText}
+  .model-search .button[aria-disabled=true]{color:GrayText;border-color:GrayText}
 }
 .model-target-note{border-inline-start:2px solid var(--gold);padding:.4rem .62rem;margin:0 0 .65rem;color:var(--model-muted);font-size:.83rem}
 .model-fit{border-block:1px solid var(--model-line);margin:.48rem 0 .4rem;padding:.53rem 0}
