@@ -47,7 +47,7 @@ export function inventoryEvidence(inventory) {
     +items.map(item=>'<li><span>'+esc(item.label)+'</span><strong>'+esc(item.status??(item.installed?"Detected":"Not detected"))+'</strong></li>').join("")+'</ul></details>';
 }
 export function controlRoom({target,runtime,detail,tone,source,count,guideLabel,guideStep,guideTotal,guideFinished,guideTitle,
-  showWelcome=false,native=false,inventory=noInventory(),activity=noActivity(),primaryMarkup,browseMarkup,refreshMarkup="",targetMarkup=""}) {
+  guideStorageNotice="",showWelcome=false,native=false,inventory=noInventory(),activity=noActivity(),primaryMarkup,browseMarkup,refreshMarkup="",targetMarkup=""}) {
   const followActivity=overviewActivityAction(activity.route);
   return '<header class="page-head control-room-head"><div><p class="eyebrow"><span>01</span> / Workspace</p><h1 id="page-title">Control room</h1></div>'
     +'<div class="target-stamp"><span class="instrument-label">Execution target</span><strong id="signal-target" data-signal-target>'+esc(target)+'</strong></div></header>'
@@ -61,7 +61,8 @@ export function controlRoom({target,runtime,detail,tone,source,count,guideLabel,
     +'<div class="receipt-record"><span class="instrument-label" id="overview-activity-kicker">'+followActivity.kicker+'</span><h3 id="overview-activity-label">'+esc(activity.label)+'</h3><p id="overview-activity-detail" class="quiet">'+esc(activity.detail)+'</p><a class="text-action" id="overview-activity-link" href="'+followActivity.href+'">'+esc(followActivity.label)+'</a></div>'
     +'<div class="source-line"><span>'+esc(source)+'</span><strong id="overview-catalog-count">'+esc(count)+'</strong></div></section>'
     +'<section class="guide-checkpoint" aria-labelledby="checkpoint-title"><div class="section-rule"><h2 id="checkpoint-title">Setup checkpoint</h2><span id="session-guide-position">'+esc(guideFinished?"Guide complete":guideStep+" of "+guideTotal+" steps")+'</span></div>'
-    +'<p class="instrument-label">Next lesson</p><h3 id="overview-guide-title">'+esc(guideFinished?"Verify what’s installed":guideTitle)+'</h3><a class="task-row" id="overview-guide-row" href="#guide" aria-labelledby="overview-guide-action" aria-describedby="session-guide-position"><strong id="overview-guide-action">'+esc(guideLabel)+'</strong><span class="task-detail" aria-hidden="true">'+esc(guideFinished?"Reopen":"Step "+guideStep+" of "+guideTotal)+'</span></a>'
+    +'<p class="instrument-label">Next lesson</p><h3 id="overview-guide-title">'+esc(guideFinished?"Verify what’s installed":guideTitle)+'</h3><a class="task-row" id="overview-guide-row" href="#guide" aria-labelledby="overview-guide-action" aria-describedby="session-guide-position'+(guideStorageNotice?' overview-guide-storage':'')+'"><strong id="overview-guide-action">'+esc(guideLabel)+'</strong><span class="task-detail" aria-hidden="true">'+esc(guideFinished?"Reopen":"Step "+guideStep+" of "+guideTotal)+'</span></a>'
+    +(guideStorageNotice?'<p id="overview-guide-storage" class="quiet">'+esc(guideStorageNotice)+'</p>':"")
     +'<p id="completed-guide-note" class="quiet"'+(guideFinished?'':' hidden')+'>Finishing the guide does not install the stack. <a href="#checks">Check this target</a> before drawing conclusions.</p></section></div>'
     +'<aside class="orientation" aria-label="New to Rusty Stack"'+(showWelcome?'':' hidden')+'><span class="orientation-code">FIRST RUN</span><p><strong>New to this stack?</strong> Learn what runs on this machine before installing anything.</p><a href="#guide">Start guided setup</a><button type="button" class="orientation-dismiss" '+(native?'data-native-action="pause-intro"':'data-action="pause-intro"')+'>Not now</button></aside>';
 }

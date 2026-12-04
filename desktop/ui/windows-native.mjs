@@ -45,6 +45,8 @@ function outcomeTitle(operation,result,kind) {
   return copy.failed;
 }
 const steps = ["Choose where to run","Check this PC","Review native setup","Verify and discover software"];
+const guideSessionNotice = "Rusty Stack couldn’t save this guide checkpoint. You can continue, but reopening may return to the last saved step.";
+const guideRecoveryNotice = "Guide progress is saved on this device again.";
 const observedLabels = Object.freeze({
   notChecked:"Not checked",notInstalled:"Not installed",present:"Detected",incomplete:"Needs attention"
 });
@@ -126,13 +128,21 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   let discovery=new Map(),query="",loadState="idle",loadError="",revision=0;
   let job=null,latest=null,confirmation=null,mountedRoute=null,stageCreditsOpen=false;
   let nativeLibrary=null,nativeCategory="",libraryAction="",libraryContext="",mountedGuide=null;
+  let guideSessionOnly=false;
   // A successful scan reports every recipe. Install/deactivation can then
   // invalidate a single observation without invalidating the other recipes.
   const inventoryNeedsRefresh = () => loadState==="ready" && discovery.size!==recipes.size;
 
   function saveGuide() {
-    try { localStorage.setItem(guideKey,JSON.stringify(guide)); return true; }
-    catch { return false; } // The in-session checkpoint still works.
+    const wasSessionOnly=guideSessionOnly;
+    try { localStorage.setItem(guideKey,JSON.stringify(guide)); guideSessionOnly=false; }
+    catch { guideSessionOnly=true; } // The in-session checkpoint still works.
+    if(wasSessionOnly===guideSessionOnly)return "";
+    return guideSessionOnly?guideSessionNotice:guideRecoveryNotice;
+  }
+  function guideActionReceipt(outcome,transition) {
+    const storage=guideSessionOnly?guideSessionNotice:transition;
+    return storage?outcome+" "+storage:outcome;
   }
   function changed(message="") {
     if (!active()) return;
@@ -435,7 +445,8 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       :loadState==="ready"?{label:"Native discovery completed",detail:"The last full scan inspected "+recipes.size+" native recipe records."}:undefined;
     return controlRoom({target:"Windows (this PC)",runtime:status.title,detail:status.detail,tone:"status-tone "+status.tone,
       source:"Windows native recipes",count:recipes.size+" available recipes",guideLabel,guideStep:guide.step+1,guideTotal:steps.length,
-      guideTitle:steps[guide.step],native:true,guideFinished:guide.finished,showWelcome:!guide.finished&&!guide.skipped&&!guide.step,inventory,activity,primaryMarkup:checkButton(),browseMarkup:go("Browse native components","components","secondary"),targetMarkup:targetPicker()})
+      guideTitle:steps[guide.step],guideStorageNotice:guideSessionOnly?guideSessionNotice:"",
+      native:true,guideFinished:guide.finished,showWelcome:!guide.finished&&!guide.skipped&&!guide.step,inventory,activity,primaryMarkup:checkButton(),browseMarkup:go("Browse native components","components","secondary"),targetMarkup:targetPicker()})
       +'<div id="native-operation"></div>';
   }
   function guideFoundationActions(operation) {
@@ -471,6 +482,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         +evidence+'<div class="actions">'+go("Go to native checks","checks","primary")+'</div>';
     }
   }
+  const guideStorageMarkup=()=>'<p id="native-guide-storage" class="quiet">'+guideSessionNotice+'</p>';
   function guideMarkup(evidence) {
     return chapter("04","Field guide","Guided setup","Set up tools on this Windows PC. You can pause and return anytime.")
       +guideControls(steps,guide.step,"native-guide-step",action("Pause guide","skip"))
@@ -478,7 +490,8 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       +steps.map((step,i) => '<li><button class="step-link" type="button" data-native-action="step" data-native-id="'+i+'"'
         +(i===guide.step?' aria-current="step"':'')+'><span class="step-no">0'+(i+1)+'</span><span>'+step+'</span></button></li>').join("")
       +'</ol><section class="surface guide-card" aria-labelledby="guide-step-title"'+(guide.step===0?' data-guide-first':'')+'><p class="step-label">STEP 0'+(guide.step+1)+' / 04</p>'
-      +'<h2 id="guide-step-title" tabindex="-1">'+steps[guide.step]+'</h2>'+guideBody(evidence)
+      +'<h2 id="guide-step-title" tabindex="-1">'+steps[guide.step]+'</h2>'
+      +(guideSessionOnly?guideStorageMarkup():"")+guideBody(evidence)
       +'<div id="native-operation"></div><div class="actions">'
       +(guide.step?action("Back","step","ghost",String(guide.step-1)):"")
       +(guide.step<steps.length-1?action("Continue","step","primary",String(guide.step+1)):action("Finish guide","finish","primary"))
@@ -491,8 +504,13 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (mountedGuide?.step!==step) {
       const evidence=guideEvidence(step);
       view.innerHTML=guideMarkup(evidence);
-      mountedGuide={step,evidence};
+      mountedGuide={step,evidence,sessionOnly:guideSessionOnly};
       return;
+    }
+    if(mountedGuide.sessionOnly!==guideSessionOnly) {
+      if(guideSessionOnly)view.querySelector("#guide-step-title").insertAdjacentHTML("afterend",guideStorageMarkup());
+      else view.querySelector("#native-guide-storage")?.remove();
+      mountedGuide.sessionOnly=guideSessionOnly;
     }
     // Background receipts must not replace the current lesson's navigation
     // or native picker. Only the observation and target availability can change.
@@ -768,14 +786,23 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         apply(recipe,operation,generation);
       }
     }
-    if (verb==="pause-intro" && route==="overview") {guide.skipped=true;saveGuide();changed("Welcome dismissed. Guided setup remains in navigation.");view.focus({preventScroll:true});}
+    if (verb==="pause-intro" && route==="overview") {
+      guide.skipped=true;
+      const transition=saveGuide();
+      changed(guideActionReceipt("Welcome dismissed. Guided setup remains in navigation.",transition));
+      view.focus({preventScroll:true});
+    }
     if (verb==="step" && route==="guide" && /^[0-3]$/.test(id)) {
-      guide.step=Number(id); guide.skipped=false; saveGuide(); changed();
+      guide.step=Number(id); guide.skipped=false;
+      changed(saveGuide());
       document.getElementById("guide-step-title").focus();
     }
     if (route==="guide" && (verb==="finish" || verb==="skip")) {
       guide.finished=verb==="finish" || guide.finished; guide.skipped=verb==="skip";
-      saveGuide(); navigate("overview"); announce(guide.skipped?"Native guide paused.":"Native guide finished. Installation is separate.");
+      const transition=saveGuide();
+      navigate("overview");
+      const outcome=guide.skipped?"Native guide paused.":"Native guide finished. Installation is separate.";
+      announce(guideActionReceipt(outcome,transition));
     }
   }
   // Preferences adapters: these only change the native walkthrough, never an install.
@@ -784,7 +811,8 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (!next || !Number.isInteger(next.step) || next.step<0 || next.step>=steps.length ||
         typeof next.skipped!=="boolean" || typeof next.finished!=="boolean") return "refused";
     Object.assign(guide,{step:next.step,skipped:next.skipped,finished:next.finished});
-    return saveGuide()?"saved":"sessionOnly";
+    saveGuide();
+    return guideSessionOnly?"sessionOnly":"saved";
   }
   return {mount,checksShell,handle,deactivate,info,checksButtonInfo,guideState,setGuide,leaveRoute,blocksSwitch:()=>Boolean(confirmation||job),
     input(value) { query=value.slice(0,100); filter(); },

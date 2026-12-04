@@ -164,6 +164,12 @@ function routeFromLocation() {
   return routes.includes(requested) ? requested : "overview";
 }
 
+function nativeControlRoute(control) {
+  // The hash changes before the old view is unmounted by hashchange.
+  // A retained Guide control cannot save or announce from a departing view.
+  return view.contains(control) && routeFromLocation()===state.view ? state.view : null;
+}
+
 function focusIdentity(node = document.activeElement) {
   if (!view.contains(node) || node === view) return null;
   if (node.dataset.nativeAction && (node.dataset.nativeAction!=="step" || !node.dataset.nativeId)) {
@@ -224,7 +230,7 @@ const terminalReview=createTerminalReview({state,view,modal,invoke,announce,rend
   reviewHost,receiptCurrent:(target,ticket)=>sameHost(state.observedTarget,target)&&(target?.kind!=="wsl2"||ticket===state.evidenceRevision),scope:activeScope,focusIdentity,refocus,channel:()=>new window.__TAURI__.core.Channel(),
   installTarget:savedInstallTarget});
 for (const type of ["change","input","submit","keydown","click"]) view.addEventListener(type,event=>{
-  if (state.view==="preferences" && event.isTrusted) preferences.handle(event);
+  if (state.view==="preferences" && event.isTrusted && routeFromLocation()==="preferences") preferences.handle(event);
 });
 const checksView = createChecksView(view,() => state.view);
 const rail = {
@@ -1078,7 +1084,10 @@ document.addEventListener("click", event => {
     return;
   }
   const {go, action, check, terminal, step, dialog, nativeAction, nativeId} = control.dataset;
-  if (nativeAction) { if (event.isTrusted && nativeSelected()) windowsView?.handle(nativeAction,nativeId,control,state.view); return; }
+  if (nativeAction) {
+    if (event.isTrusted && nativeSelected()) windowsView?.handle(nativeAction,nativeId,control,nativeControlRoute(control));
+    return;
+  }
   if (go && routes.includes(go)) navigate(go);
   if (action) handleAction(action,event.isTrusted,control);
   if (check && event.isTrusted && !nativeSelected()) void runCheck(check,control);
@@ -1103,7 +1112,7 @@ view.addEventListener("change", event => {
   const target = event.target;
   if (target.id === "host-guide-step") { if (event.isTrusted) selectGuideStep(target.value); return; }
   if (target.id === "native-guide-step") {
-    if (event.isTrusted && nativeSelected()) windowsView?.handle("step",target.value,target,state.view);
+    if (event.isTrusted && nativeSelected()) windowsView?.handle("step",target.value,target,nativeControlRoute(target));
     return;
   }
   if (target.id === "windows-execution-target") { selectWindowsTarget(target.value,target); return; }
