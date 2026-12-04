@@ -93,10 +93,26 @@ jobs:
           cargo test --locked --lib install_options::tests::actual_tui_prefills_after_load_without_persisting_reviewed_values
       - name: Exercise Chromium UI interactions and axe accessibility
         run: |
-          qa="$RUNNER_TEMP/rusty-desktop-browser-tools"
+          qa="$(mktemp -d "$RUNNER_TEMP/rusty-desktop-browser-tools.XXXXXXXX")"
           npm install --prefix "$qa" --ignore-scripts --no-audit --no-fund --no-package-lock \
             playwright@1.57.0 axe-core@4.10.3
-          node "$qa/node_modules/playwright/cli.js" install --with-deps --only-shell chromium
+          # The stock hosted Jammy image already has the Chromium runtime libraries.
+          # Do not let an unrelated Apt index refresh consume the browser gate.
+          export PLAYWRIGHT_BROWSERS_PATH="$qa/browsers"
+          node "$qa/node_modules/playwright/cli.js" install --only-shell chromium
+          # Playwright 1.57's Linux x64 shell uses chrome-headless-shell-linux64,
+          # not the chrome-linux directory its dependency probe scans.
+          shell="$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-1200/chrome-headless-shell-linux64/chrome-headless-shell"
+          if [[ ! -f "$shell" || ! -x "$shell" ]]; then
+            echo "Pinned Playwright 1.57 Chromium Headless Shell revision 1200 is missing." >&2
+            exit 1
+          fi
+          if ! loader="$(LC_ALL=C /usr/bin/timeout -k 2s 10s /usr/bin/ldd "$shell" 2>&1)" ||
+            [[ "$loader" != *"ld-linux-x86-64.so.2"* || "$loader" == *"not found"* ]]; then
+            printf '%s\n' "Stock Jammy cannot load the pinned Chromium Headless Shell:" "$loader" >&2
+            exit 1
+          fi
+          unset CHROMIUM_BIN
           export PLAYWRIGHT_MODULE="$qa/node_modules/playwright" AXE_CORE="$qa/node_modules/axe-core/axe.min.js"
           node desktop/tests/ui/smoke.mjs
           node desktop/tests/ui/operations-smoke.mjs
