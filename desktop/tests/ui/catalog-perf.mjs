@@ -5,6 +5,7 @@ import {execFileSync} from "node:child_process";
 import {readFile,readdir} from "node:fs/promises";
 import {createServer} from "node:http";
 import {createRequire} from "node:module";
+import {fixtureBrowserOptions,verifyLinuxChromiumSandbox} from "./chromium-sandbox.mjs";
 
 const [baselineRef,...extra] = process.argv.slice(2);
 if (!baselineRef || !/^[A-Za-z0-9][A-Za-z0-9.-]*(?:\/[A-Za-z0-9._-]+)*$/.test(baselineRef) || extra.length) {
@@ -31,7 +32,7 @@ const server = createServer((req,res) => {
   res.writeHead(200,{"Content-Type":mime[asset.split(".").at(-1)],"Content-Security-Policy":"default-src 'self'"}).end(bytes);
 });
 const {chromium} = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || "playwright");
-const browser = await chromium.launch({executablePath:process.env.CHROMIUM_BIN || undefined,args:["--disable-dev-shm-usage"]});
+const browser = await chromium.launch(fixtureBrowserOptions());
 try {
   await new Promise((resolve,reject) => server.listen(0,"127.0.0.1",resolve).once("error",reject));
   const pages = new Map();
@@ -57,6 +58,11 @@ try {
     },catalog);
     await page.goto("http://127.0.0.1:" + server.address().port + "/" + variant + "/#components");
     await page.getByRole("button",{name:"CLI detected"}).waitFor();
+  }
+  // Verify this fixture browser's owned renderers before keyboard work. This
+  // is not a witness for an installed WebView or another browser launch.
+  const sandbox=process.platform==="linux"?await verifyLinuxChromiumSandbox(browser):null;
+  for (const page of pages.values()) {
     await page.getByRole("searchbox",{name:"Search components"}).focus();
     await exercise(page,4);
     await page.evaluate(() => {
@@ -100,7 +106,7 @@ try {
   assert.ok(results.baseline.removedNodes > 0,"baseline must reproduce the original tree rebuild");
   assert.equal(results.candidate.removedNodes,0,"filtering must not detach mounted cards");
   assert.equal(results.candidate.insertedNodes,0,"filtering must not recreate mounted cards");
-  console.log(JSON.stringify({baselineRef,engine:browser.version(),workload:"16 × ROCm then Ctrl+A, Backspace, per block; 2 blocks per variant",results,
+  console.log(JSON.stringify({baselineRef,engine:browser.version(),sandbox,workload:"16 × ROCm then Ctrl+A, Backspace, per block; 2 blocks per variant",results,
     scope:"Headless Chromium input capture-to-bubble only, no layout/paint/compositor or native frame-rate claim"},null,2));
 } finally {
   await browser.close();

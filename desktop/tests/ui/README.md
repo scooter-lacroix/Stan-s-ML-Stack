@@ -36,6 +36,11 @@ keyboard. A host that cannot provide this evidence is not a passing smoke run.
 The witness does not certify separate browser processes or the installed
 AppImage, Flatpak, or WebView2 runtime.
 
+The separate manual comparison `node desktop/tests/ui/catalog-perf.mjs <owned-baseline-ref>`
+also requires Chromium's sandbox and verifies its own fixture renderer processes
+on Linux before recording the alternating input blocks. Its output describes
+event-handler timing and DOM edits, not native frame presentation.
+
 ## Implementation acceptance and coverage
 
 | Area | Acceptance | Browser evidence |
