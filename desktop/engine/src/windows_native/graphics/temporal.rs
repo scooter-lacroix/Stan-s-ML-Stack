@@ -1,8 +1,9 @@
 //! Offline temporal file transaction. The renderer provides only bounded
 //! settings; native dialogs own every input and the new output folder name.
 use super::{
-    adapter_revocation, cancelled_outcome, dialogs, files, fixed_exe, image_progress, os, paths,
-    receipt, ImageOutcome, ImageSelection, Observer, Outcome, IMAGE_LIMIT,
+    adapter_revocation, cancel_unpublished, cancelled_outcome, dialogs, files, fixed_exe,
+    image_cancel_requested, image_progress, os, paths, receipt, ImageOutcome, ImageSelection,
+    Observer, Outcome, IMAGE_LIMIT,
 };
 use serde::Deserialize;
 use std::{
@@ -216,23 +217,26 @@ pub(super) async fn image(
         dialogs::choose_temporal_paths(owner, settings.carry(), &choice_cancel, &*choice_progress)
     })
     .await
-    .map_err(|_| "Windows temporal file selection did not finish.")?;
-    if *cancel.borrow() {
-        return Ok(finish_canceled());
-    }
-    let Some(choice) = choice? else {
+    .map_err(|_| "Windows temporal file selection did not finish.")??;
+    let Some(choice) = choice else {
         return Ok(finish_canceled());
     };
+    // An invalid save path is a file-selection error, even if cancellation
+    // arrives after the dialog returns. Pin the generation before its assets.
     let output = NewResultFolder::select(choice.output)?;
-    let lease = selected.take_lease()?;
-    let scratch = files::OutputStage::new(output.parent()?)?;
-    let staged = scratch.path().join("result");
-    image_progress(&*progress, "Checking the installed temporal image stage");
-    let checked = fixed_exe(&selected.payload, &cancel, false).await;
-    if *cancel.borrow() {
+    if image_cancel_requested(&cancel)? {
         return Ok(finish_canceled());
     }
-    let (exe, _exe_lease) = checked?;
+    let lease = selected.take_lease()?;
+    image_progress(&*progress, "Checking the installed temporal image stage");
+    let Some((exe, _exe_lease)) = fixed_exe(&selected.payload, &cancel, false).await? else {
+        return Ok(finish_canceled());
+    };
+    if image_cancel_requested(&cancel)? {
+        return Ok(finish_canceled());
+    }
+    let scratch = files::OutputStage::new(output.parent()?)?;
+    let staged = scratch.path().join("result");
     let mut command = Command::new(exe);
     command
         .current_dir(scratch.path())
@@ -251,11 +255,13 @@ pub(super) async fn image(
         &*progress,
         "Running the temporal stage on the selected PFM frames",
     );
-    let report = os::run_owned(command, IMAGE_LIMIT, cancel.clone()).await;
-    if *cancel.borrow() {
-        return Ok(finish_canceled());
-    }
-    let report = report?;
+    let report = match os::run_owned_checked(command, IMAGE_LIMIT, cancel.clone()).await {
+        Ok(report) => report,
+        Err(os::OwnedRunError::Canceled(_)) => {
+            return cancel_unpublished(scratch, selected.generation, false);
+        }
+        Err(os::OwnedRunError::Failed(detail)) => return Err(detail),
+    };
     if let Some(revoked) = adapter_revocation(&report, selected, expected_adapter)? {
         return Ok(revoked);
     }
@@ -263,16 +269,14 @@ pub(super) async fn image(
     let shape = completion.check(settings, lease.proof)?;
     image_progress(&*progress, "Checking both staged temporal PFM files");
     let checked = CheckedFolder::open(&staged, &shape)?;
-    if *cancel.borrow() {
-        return Ok(finish_canceled());
-    }
     image_progress(
         &*progress,
         "Saving the new folder with colour.pfm and history.pfm",
     );
     selected.revalidate_publication(&lease)?;
-    if *cancel.borrow() {
-        return Ok(finish_canceled());
+    if image_cancel_requested(&cancel)? {
+        drop(checked);
+        return cancel_unpublished(scratch, selected.generation, true);
     }
     output.publish(&scratch, checked)?;
     let (width, height) = shape.dimensions();

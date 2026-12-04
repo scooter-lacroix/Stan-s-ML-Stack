@@ -446,7 +446,7 @@ fn child_fixture() {
             io::stderr().flush().unwrap();
             std::process::exit(9);
         }
-        "tree" => {
+        "tree" | "tree-failure" => {
             let mut child = fixture(&dir.join("child"));
             child.creation_flags(CREATE_NO_WINDOW);
             let child = child.spawn().unwrap();
@@ -461,7 +461,7 @@ fn child_fixture() {
                 std::thread::sleep(Duration::from_millis(10));
             }
             // Parent exits while its descendant still holds the pipes.
-            std::process::exit(0);
+            std::process::exit(if mode == "tree-failure" { 9 } else { 0 });
         }
         "hang" => std::thread::sleep(Duration::from_secs(120)),
         other => panic!("Unknown test mode: {other}"),
@@ -562,12 +562,36 @@ async fn hold_live_descendant_after_root_exit(dir: &Path) -> OwnedHandle {
     child
 }
 
+#[test]
+fn confirmation_requires_an_explicit_request_and_proven_worker_stop() {
+    let (owner, cancel) = watch::channel(false);
+    assert_eq!(stop_intent(&cancel), None);
+    drop(owner);
+    assert_eq!(stop_intent(&cancel), Some(StopIntent::OwnerClosed));
+    let (owner, requested) = watch::channel(false);
+    owner.send(true).unwrap();
+    drop(owner);
+    assert_eq!(stop_intent(&requested), Some(StopIntent::Explicit));
+    assert!(matches!(
+        interrupted(StopIntent::OwnerClosed, "not explicit", Ok(())),
+        OwnedRunError::Failed(detail) if detail == "The Windows operation owner closed."
+    ));
+    assert!(matches!(
+        interrupted(StopIntent::Explicit, "cancel requested", Err("owned job still active".into())),
+        OwnedRunError::Failed(detail) if detail.starts_with("Could not confirm") && detail.contains("owned job still active")
+    ));
+    assert!(matches!(
+        interrupted(StopIntent::Explicit, "canceled", Ok(())),
+        OwnedRunError::Canceled(detail) if detail == "canceled"
+    ));
+}
+
 #[tokio::test]
 async fn cancellation_kills_descendant_after_root_exit() {
     let dir = tempfile::tempdir().unwrap();
     tree(dir.path());
     let (ctl, cancel) = watch::channel(false);
-    let operation = tokio::spawn(run_owned(
+    let operation = tokio::spawn(run_owned_checked(
         fixture(dir.path()),
         Duration::from_secs(10),
         cancel,
@@ -579,7 +603,38 @@ async fn cancellation_kills_descendant_after_root_exit() {
     );
     ctl.send(true).unwrap();
     let result = operation.await.unwrap().unwrap_err();
-    assert_eq!(result, "Windows executable canceled.");
+    assert!(matches!(
+        result,
+        OwnedRunError::Canceled(detail) if detail == "Windows executable canceled."
+    ));
+    assert_eq!(
+        unsafe { WaitForSingleObject(child.as_raw_handle(), 1000) },
+        WAIT_OBJECT_0
+    );
+}
+
+#[tokio::test]
+async fn known_root_failure_outranks_requested_stop_while_descendant_is_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    tree(dir.path());
+    fs::write(
+        dir.path().join("native-process-fixture-mode"),
+        "tree-failure",
+    )
+    .unwrap();
+    let (ctl, cancel) = watch::channel(false);
+    let operation = tokio::spawn(run_owned_checked(
+        fixture(dir.path()),
+        Duration::from_secs(10),
+        cancel,
+    ));
+    let child = hold_live_descendant_after_root_exit(dir.path()).await;
+    ctl.send(true).unwrap();
+    let result = operation.await.unwrap().unwrap_err();
+    assert!(matches!(
+        result,
+        OwnedRunError::Failed(detail) if detail.contains("already exited with status 9")
+    ));
     assert_eq!(
         unsafe { WaitForSingleObject(child.as_raw_handle(), 1000) },
         WAIT_OBJECT_0

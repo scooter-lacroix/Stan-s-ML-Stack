@@ -672,6 +672,10 @@ impl OwnedProcess {
         if self.job.active()? {
             return Ok(false);
         }
+        self.signaled()
+    }
+
+    fn signaled(&self) -> Result<bool, String> {
         // SAFETY: live process handle, nonblocking check. Windows code 259 may
         // also be a real exit code; process completion is based on signaling.
         match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
@@ -681,12 +685,18 @@ impl OwnedProcess {
         }
     }
 
-    fn finish(self) -> Result<Report, String> {
+    fn exit_code(&self) -> Result<u32, String> {
         let mut code = 0;
-        // SAFETY: root is owned and signaled; code points to a writable slot.
+        // SAFETY: callers first observe the owned handle is signaled; code
+        // points to a writable slot for this live process handle.
         if unsafe { GetExitCodeProcess(self.process.as_raw_handle(), &mut code) } == 0 {
             return Err(os_error("Could not read the Windows exit status"));
         }
+        Ok(code)
+    }
+
+    fn finish(self) -> Result<Report, String> {
+        let code = self.exit_code()?;
         let (output, output_truncated) = self.stdout.finish()?;
         let (diagnostics, diagnostics_truncated) = self.stderr.finish()?;
         Ok(Report {
@@ -700,14 +710,87 @@ impl OwnedProcess {
     }
 }
 
-fn canceled(cancel: &watch::Receiver<bool>) -> bool {
-    *cancel.borrow() || cancel.has_changed().is_err()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StopIntent {
+    Explicit,
+    OwnerClosed,
 }
 
-async fn stop(job: &Job, reason: String) -> String {
-    match job.terminate().await {
+pub(super) fn stop_intent(cancel: &watch::Receiver<bool>) -> Option<StopIntent> {
+    if *cancel.borrow() {
+        Some(StopIntent::Explicit)
+    } else if cancel.has_changed().is_err() {
+        Some(StopIntent::OwnerClosed)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum OwnedRunError {
+    Canceled(String),
+    Failed(String),
+}
+
+impl From<String> for OwnedRunError {
+    fn from(detail: String) -> Self {
+        Self::Failed(detail)
+    }
+}
+
+impl OwnedRunError {
+    fn detail(self) -> String {
+        match self {
+            Self::Canceled(detail) | Self::Failed(detail) => detail,
+        }
+    }
+}
+
+fn stopped_detail(reason: String, terminated: Result<(), String>) -> String {
+    match terminated {
         Ok(()) => reason,
         Err(error) => format!("{reason} {error} Windows kill-on-close remains active."),
+    }
+}
+
+fn interrupted(
+    intent: StopIntent,
+    requested: &str,
+    terminated: Result<(), String>,
+) -> OwnedRunError {
+    if intent == StopIntent::Explicit && terminated.is_ok() {
+        return OwnedRunError::Canceled(requested.into());
+    }
+    let reason = match intent {
+        StopIntent::Explicit => "Could not confirm Windows executable cancellation.",
+        StopIntent::OwnerClosed => "The Windows operation owner closed.",
+    };
+    OwnedRunError::Failed(stopped_detail(reason.into(), terminated))
+}
+
+async fn stop(job: &Job, reason: String) -> OwnedRunError {
+    OwnedRunError::Failed(stopped_detail(reason, job.terminate().await))
+}
+
+async fn stop_owned(owned: &OwnedProcess, intent: StopIntent) -> OwnedRunError {
+    // A root process can already have failed while a descendant still holds
+    // the job open. Preserve only status witnessed before killing the job;
+    // the exit code produced by our own termination is not such evidence.
+    let root = owned.signaled().and_then(|done| {
+        if done {
+            owned.exit_code().map(Some)
+        } else {
+            Ok(None)
+        }
+    });
+    let terminated = owned.job.terminate().await;
+    match root {
+        Ok(Some(code)) if code != 0 => OwnedRunError::Failed(stopped_detail(
+            format!("The Windows executable had already exited with status {code}."),
+            terminated,
+        )),
+        Err(error) => OwnedRunError::Failed(stopped_detail(error, terminated)),
+        _ => interrupted(intent, "Windows executable canceled.", terminated),
     }
 }
 
@@ -717,8 +800,18 @@ async fn stop(job: &Job, reason: String) -> String {
 pub(crate) async fn run_owned(
     command: Command,
     timeout: Duration,
-    mut cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
 ) -> Result<Report, String> {
+    run_owned_checked(command, timeout, cancel)
+        .await
+        .map_err(OwnedRunError::detail)
+}
+
+pub(super) async fn run_owned_checked(
+    command: Command,
+    timeout: Duration,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<Report, OwnedRunError> {
     let expired = || {
         format!(
             "Windows executable timed out after {} ms.",
@@ -727,20 +820,25 @@ pub(crate) async fn run_owned(
     };
     let deadline = Instant::now()
         .checked_add(timeout)
-        .ok_or("Invalid Windows process timeout.")?;
-    if canceled(&cancel) {
-        return Err("Windows executable canceled before launch.".into());
+        .ok_or_else(|| "Invalid Windows process timeout.".to_owned())?;
+    if let Some(intent) = stop_intent(&cancel) {
+        // No owned child or staging from this runner exists yet.
+        return Err(interrupted(
+            intent,
+            "Windows executable canceled before launch.",
+            Ok(()),
+        ));
     }
     if Instant::now() >= deadline {
-        return Err(expired());
+        return Err(expired().into());
     }
     let (mut owned, thread) = OwnedProcess::launch(command)?;
-    if canceled(&cancel) {
-        return Err(stop(
-            &owned.job,
-            "Windows executable canceled before it ran.".into(),
-        )
-        .await);
+    if let Some(intent) = stop_intent(&cancel) {
+        return Err(interrupted(
+            intent,
+            "Windows executable canceled before it ran.",
+            owned.job.terminate().await,
+        ));
     }
     if Instant::now() >= deadline {
         return Err(stop(&owned.job, expired()).await);
@@ -775,10 +873,10 @@ pub(crate) async fn run_owned(
             Err(error) => return Err(stop(&owned.job, error).await),
         };
         if done {
-            return owned.finish();
+            return owned.finish().map_err(OwnedRunError::from);
         }
-        if canceled(&cancel) {
-            return Err(stop(&owned.job, "Windows executable canceled.".into()).await);
+        if let Some(intent) = stop_intent(&cancel) {
+            return Err(stop_owned(&owned, intent).await);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {

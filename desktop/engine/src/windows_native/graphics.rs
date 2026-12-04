@@ -140,12 +140,38 @@ fn checked_asset(root: &Path, name: &str, prepare: bool) -> Result<PathBuf, Stri
     Err("The bundled graphics resource has an empty path.".into())
 }
 
+enum AssetReadError {
+    Interrupted,
+    Failed(String),
+}
+
+impl From<String> for AssetReadError {
+    fn from(detail: String) -> Self {
+        Self::Failed(detail)
+    }
+}
+
+impl From<&str> for AssetReadError {
+    fn from(detail: &str) -> Self {
+        Self::Failed(detail.into())
+    }
+}
+
+impl From<AssetReadError> for String {
+    fn from(error: AssetReadError) -> Self {
+        match error {
+            AssetReadError::Interrupted => "Native operation canceled.".into(),
+            AssetReadError::Failed(detail) => detail,
+        }
+    }
+}
+
 fn transfer_asset(
     source: &Path,
     asset: &Asset,
     destination: Option<&Path>,
-    cancel: impl Fn() -> Result<(), String>,
-) -> Result<File, String> {
+    cancel: impl Fn() -> Result<(), AssetReadError>,
+) -> Result<File, AssetReadError> {
     let input_path = checked_asset(source, asset.relative, false)?;
     let mut input = read_locked(&input_path)?;
     let mut out = if let Some(dir) = destination {
@@ -205,7 +231,9 @@ pub(super) async fn install(ctx: &Context<'_>) -> Result<(), String> {
     let token = ctx.cancel.clone();
     tokio::task::spawn_blocking(move || {
         for asset in ASSETS {
-            transfer_asset(asset_dir, asset, Some(&payload), || canceled(&token))?;
+            transfer_asset(asset_dir, asset, Some(&payload), || {
+                canceled(&token).map_err(AssetReadError::from)
+            })?;
         }
         canceled(&token)
     })
@@ -338,29 +366,46 @@ impl ImageSettings {
     }
 }
 
+fn image_cancel_requested(cancel: &watch::Receiver<bool>) -> Result<bool, String> {
+    match os::stop_intent(cancel) {
+        None => Ok(false),
+        Some(os::StopIntent::Explicit) => Ok(true),
+        Some(os::StopIntent::OwnerClosed) => Err("The Windows operation owner closed.".into()),
+    }
+}
+
 async fn fixed_exe(
     payload: &Path,
     token: &watch::Receiver<bool>,
     verify_all: bool,
-) -> Result<(PathBuf, File), String> {
+) -> Result<Option<(PathBuf, File)>, String> {
     recipe().ok_or("The internal AMDNR image stages are not available in this desktop build.")?;
     let payload = payload.to_owned();
     let token = token.clone();
-    tokio::task::spawn_blocking(move || {
+    let inspected = tokio::task::spawn_blocking(move || {
+        let checkpoint = || match image_cancel_requested(&token)? {
+            true => Err(AssetReadError::Interrupted),
+            false => Ok(()),
+        };
         if verify_all {
             for asset in ASSETS.iter().filter(|asset| asset.relative != EXE) {
-                transfer_asset(&payload, asset, None, || canceled(&token))?;
+                transfer_asset(&payload, asset, None, checkpoint)?;
             }
         }
         let asset = ASSETS
             .iter()
             .find(|asset| asset.relative == EXE)
             .ok_or("No executable is registered for this build.")?;
-        let handle = transfer_asset(&payload, asset, None, || canceled(&token))?;
+        let handle = transfer_asset(&payload, asset, None, checkpoint)?;
         Ok((payload.join(EXE), handle))
     })
     .await
-    .map_err(|_| "Could not check the installed graphics program.")?
+    .map_err(|_| "Could not check the installed graphics program.")?;
+    match inspected {
+        Ok(exe) => Ok(Some(exe)),
+        Err(AssetReadError::Interrupted) => Ok(None),
+        Err(AssetReadError::Failed(detail)) => Err(detail),
+    }
 }
 
 pub(super) async fn verify(
@@ -386,7 +431,9 @@ pub(super) async fn verify_backend(
             }
         }
     }
-    let (exe, _lease) = fixed_exe(payload, &cancel, true).await?;
+    let (exe, _lease) = fixed_exe(payload, &cancel, true)
+        .await?
+        .ok_or("Native operation canceled.")?;
     let scratch = private_dir(&os::local_app_data()?)?;
     let mut command = Command::new(exe);
     command
@@ -581,7 +628,7 @@ pub async fn image(
             "The selected image operation is not present in this verified internal build.".into(),
         );
     }
-    if *cancel.borrow() {
+    if image_cancel_requested(&cancel)? {
         return Ok(cancelled_outcome(generation).into());
     }
     if window_owner == 0 {
@@ -597,17 +644,23 @@ pub async fn image(
         dialogs::choose_paths(window_owner, kind, &choice_cancel, &*choice_progress)
     })
     .await
-    .map_err(|_| "Windows file selection did not finish.")?;
-    if *cancel.borrow() {
-        return Ok(cancelled_outcome(generation).into());
-    }
-    let Some(chosen) = chosen? else {
+    .map_err(|_| "Windows file selection did not finish.")??;
+    let Some(chosen) = chosen else {
         return Ok(cancelled_outcome(generation).into());
     };
-    if *cancel.borrow() {
+    if image_cancel_requested(&cancel)? {
         return Ok(cancelled_outcome(generation).into());
     }
+    // Hold the generation lease before pinning any installed asset. The
+    // executable handle drops before this lease can admit another operation.
     let lease = selected.take_lease()?;
+    image_progress(&*progress, "Checking the installed image-stage executable");
+    let Some((exe, _asset_lock)) = fixed_exe(&selected.payload, &cancel, false).await? else {
+        return Ok(cancelled_outcome(generation).into());
+    };
+    if image_cancel_requested(&cancel)? {
+        return Ok(cancelled_outcome(generation).into());
+    }
     let proof = lease.proof;
     let parent = chosen
         .output
@@ -616,12 +669,6 @@ pub async fn image(
         .ok_or("The selected output does not have a parent directory.")?;
     let temporary = files::OutputStage::new(parent)?;
     let staged = temporary.path().join("result.pfm");
-    image_progress(&*progress, "Checking the installed image-stage executable");
-    let checked_exe = fixed_exe(&selected.payload, &cancel, false).await;
-    if *cancel.borrow() {
-        return Ok(cancelled_outcome(generation).into());
-    }
-    let (exe, _asset_lock) = checked_exe?;
     let mut command = Command::new(exe);
     command
         .current_dir(temporary.path())
@@ -671,11 +718,13 @@ pub async fn image(
         }
     };
     image_progress(&*progress, working);
-    let result = os::run_owned(command, IMAGE_LIMIT, cancel.clone()).await;
-    if *cancel.borrow() {
-        return Ok(cancelled_outcome(generation).into());
-    }
-    let result = result?;
+    let result = match os::run_owned_checked(command, IMAGE_LIMIT, cancel.clone()).await {
+        Ok(report) => report,
+        Err(os::OwnedRunError::Canceled(_)) => {
+            return cancel_unpublished(temporary, generation, false);
+        }
+        Err(os::OwnedRunError::Failed(detail)) => return Err(detail),
+    };
     if let Some(revoked) = adapter_revocation(&result, &selected, expected_adapter)? {
         return Ok(revoked);
     }
@@ -683,16 +732,11 @@ pub async fn image(
     image_progress(&*progress, "Checking the new PFM before saving");
     let product = result.check(kind, proof, settings)?;
     let staged = product.shape.check_file(&staged)?;
-    if *cancel.borrow() {
-        return Ok(cancelled_outcome(generation).into());
-    }
     image_progress(&*progress, "Saving the selected new PFM filename");
-    if *cancel.borrow() {
-        return Ok(cancelled_outcome(generation).into());
-    }
     selected.revalidate_publication(&lease)?;
-    if *cancel.borrow() {
-        return Ok(cancelled_outcome(generation).into());
+    if image_cancel_requested(&cancel)? {
+        drop(staged);
+        return cancel_unpublished(temporary, generation, true);
     }
     chosen.output.publish(&temporary, staged)?;
     let detail = if product.dispatched {
@@ -723,6 +767,19 @@ fn image_progress(observer: &Observer, stage: &'static str) {
     });
 }
 
+fn cancel_unpublished(
+    stage: files::OutputStage,
+    generation: &str,
+    completed: bool,
+) -> Result<ImageOutcome, String> {
+    stage.discard()?;
+    let mut outcome = cancelled_outcome(generation);
+    if completed {
+        outcome.detail = "Image processing finished, but the new output was not saved.".into();
+    }
+    Ok(outcome.into())
+}
+
 fn cancelled_outcome(generation: &str) -> Outcome {
     Outcome {
         ok: false,
@@ -737,6 +794,34 @@ fn cancelled_outcome(generation: &str) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asset_read_stop_cannot_mask_a_file_failure_or_match_error_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let asset = Asset {
+            relative: "fixture.pfm",
+            bytes: 3,
+            digest: Sha256::digest(b"pfm").into(),
+        };
+        assert!(matches!(
+            transfer_asset(home.path(), &asset, None, || Err(
+                AssetReadError::Interrupted
+            )),
+            Err(AssetReadError::Failed(_))
+        ));
+        std::fs::write(home.path().join(asset.relative), b"pfm").unwrap();
+        assert!(matches!(
+            transfer_asset(home.path(), &asset, None, || Err(
+                AssetReadError::Interrupted
+            )),
+            Err(AssetReadError::Interrupted)
+        ));
+        assert!(matches!(
+            transfer_asset(home.path(), &asset, None, || Err("Native operation canceled.".into())),
+            Err(AssetReadError::Failed(detail)) if detail == "Native operation canceled."
+        ));
+        assert!(transfer_asset(home.path(), &asset, None, || Ok(())).is_ok());
+    }
 
     #[test]
     fn renderer_can_only_pass_the_exact_named_controls() {

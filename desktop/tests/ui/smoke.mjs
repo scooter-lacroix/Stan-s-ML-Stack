@@ -99,6 +99,7 @@ const runAll = async () => {
         let largeRuns = 0;
         let probeRuns = 0;
         let nativeScans=0, nativeOperation=null, nativeImageRuns=0, wslApproved=false, wslView=23;
+        let nativeImageOperation=null;
         const nativeFindings=new Map((config.native?.components ?? []).map(({id})=>[id,
           {id,status:"notInstalled",detail:"Fixture: no local generation was detected."}]));
         for (const finding of config.nativeFindings ?? []) nativeFindings.set(finding.id,finding);
@@ -164,11 +165,28 @@ const runAll = async () => {
               if (typeof args.progress?.onmessage!=="function" ||
                 nativeFindings.get("amd-nr-stage")?.managedGeneration!==args.generation) throw "Invalid image request.";
               const result=config.nativeImageResults?.[nativeImageRuns++];
-              if (result?.error) throw result.error;
-              if (!result) throw "Unexpected fixture image request.";
+              if (!result || nativeImageOperation) throw "Unexpected fixture image request.";
+              if (result.defer) return new Promise((resolve,reject)=>{
+                const pendingImage={requested:false};
+                nativeImageOperation=pendingImage;
+                window.finishNativeImage=()=>{
+                  if (nativeImageOperation!==pendingImage || !pendingImage.requested)
+                    throw Error("The fixture requires a pending acknowledged image cancellation.");
+                  nativeImageOperation=null;
+                  delete window.finishNativeImage;
+                  const {defer,error,...outcome}=result;
+                  if (error) reject(error);
+                  else resolve({...outcome,managedGeneration:outcome.managedGeneration ?? args.generation});
+                };
+              });
+              if (result.error) throw result.error;
               return {...result,managedGeneration:result.managedGeneration ?? args.generation};
             }
             case "windows_native_cancel": {
+              if (nativeImageOperation) {
+                nativeImageOperation.requested=true;
+                return true;
+              }
               if (!nativeOperation) return false;
               const result=config.nativeCancelResult ?? {ok:false,cancelled:true,summary:"Native fixture canceled."};
               nativeOperation(result);

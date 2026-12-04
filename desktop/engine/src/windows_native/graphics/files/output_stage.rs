@@ -251,7 +251,7 @@ fn final_local_directory(file: &File) -> Result<PathBuf, String> {
 
 pub(in crate::windows_native::graphics) struct OutputStage {
     path: PathBuf,
-    directory: File,
+    directory: Option<File>,
     parent: Parent,
 }
 
@@ -284,7 +284,7 @@ impl OutputStage {
                     }
                     return Ok(Self {
                         path,
-                        directory,
+                        directory: Some(directory),
                         parent,
                     });
                 }
@@ -307,6 +307,24 @@ impl OutputStage {
 
     pub(in crate::windows_native::graphics) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Confirm that an unpublished same-volume stage was removed, while
+    /// keeping the destination parent and all its ancestors pinned.
+    pub(in crate::windows_native::graphics) fn discard(mut self) -> Result<(), String> {
+        let uncertain = || {
+            "Could not confirm removal of the private temporary image files. The selected output was not changed.".to_owned()
+        };
+        let directory = self.directory.as_ref().ok_or_else(uncertain)?;
+        for child in fs::read_dir(&self.path).map_err(|_| uncertain())? {
+            remove_stage_child(child.map_err(|_| uncertain())?).map_err(|_| uncertain())?;
+        }
+        mark_stage_for_deletion(directory).map_err(|_| uncertain())?;
+        drop(self.directory.take());
+        match self.path.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            _ => Err(uncertain()),
+        }
     }
 
     pub(in crate::windows_native::graphics) fn rename(
@@ -397,31 +415,46 @@ fn rename_without_replacement(
     }
 }
 
+fn remove_stage_child(child: fs::DirEntry) -> io::Result<()> {
+    // Standard removal does not recurse through directory symlinks.
+    if child.file_type()?.is_dir() {
+        fs::remove_dir_all(child.path())
+    } else {
+        fs::remove_file(child.path())
+    }
+}
+
+fn mark_stage_for_deletion(directory: &File) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: a live DELETE-capable handle, exact fixed struct. Mark this
+    // opened object, not whichever pathname could exist after it is released.
+    if unsafe {
+        SetFileInformationByHandle(
+            directory.as_raw_handle(),
+            FileDispositionInfo,
+            ptr::addr_of!(info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl Drop for OutputStage {
     fn drop(&mut self) {
-        // Leave the staging root pinned while removing its private contents.
-        // Standard removal does not recurse through directory symlinks.
+        let Some(directory) = self.directory.as_ref() else {
+            return;
+        };
+        // A failure or unwind still gets best-effort cleanup. Unlike discard,
+        // this does not warrant a claim that the private files are gone.
         if let Ok(children) = fs::read_dir(&self.path) {
             for child in children.flatten() {
-                if child.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    let _ = fs::remove_dir_all(child.path());
-                } else {
-                    let _ = fs::remove_file(child.path());
-                }
+                let _ = remove_stage_child(child);
             }
         }
-        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-        // SAFETY: a live DELETE-capable handle, exact fixed struct. Mark
-        // this opened object instead of removing whichever path is present
-        // after its name lease has been released.
-        unsafe {
-            SetFileInformationByHandle(
-                self.directory.as_raw_handle(),
-                FileDispositionInfo,
-                ptr::addr_of!(info).cast(),
-                size_of::<FILE_DISPOSITION_INFO>() as u32,
-            )
-        };
+        let _ = mark_stage_for_deletion(directory);
     }
 }
 
@@ -462,7 +495,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let stage = OutputStage::new(home.path()).unwrap();
         assert!(is_owner_only(
-            &stage.directory,
+            stage.directory.as_ref().unwrap(),
             &CurrentUser::query().unwrap()
         ));
         let scratch = stage.path().to_owned();
@@ -489,6 +522,41 @@ mod tests {
         drop(stage);
         assert!(!scratch.exists());
         assert_eq!(fs::read(&selected).unwrap(), b"known private bytes");
+    }
+
+    #[test]
+    fn discard_confirms_removal_and_preserves_the_selected_output_sibling() {
+        let home = tempfile::tempdir().unwrap();
+        let selected = home.path().join("keep.pfm");
+        fs::write(&selected, b"untouched output sibling").unwrap();
+        let stage = OutputStage::new(home.path()).unwrap();
+        let scratch = stage.path().to_owned();
+        let subfolder = scratch.join("result");
+        fs::create_dir(&subfolder).unwrap();
+        fs::write(subfolder.join("history.pfm"), b"temporary image").unwrap();
+        stage.discard().unwrap();
+        assert_eq!(
+            scratch.symlink_metadata().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(fs::read(selected).unwrap(), b"untouched output sibling");
+    }
+
+    #[test]
+    fn discard_does_not_confirm_removal_when_its_inert_file_is_held_without_delete_sharing() {
+        let home = tempfile::tempdir().unwrap();
+        let stage = OutputStage::new(home.path()).unwrap();
+        let scratch = stage.path().to_owned();
+        let path = scratch.join("result.pfm");
+        fs::write(&path, b"temporary image").unwrap();
+        let locked = staged_file(&path).unwrap();
+        assert!(stage
+            .discard()
+            .unwrap_err()
+            .contains("Could not confirm removal"));
+        assert_eq!(fs::read(&path).unwrap(), b"temporary image");
+        drop(locked);
+        fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]

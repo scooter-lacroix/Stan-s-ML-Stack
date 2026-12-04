@@ -438,12 +438,14 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
   const calls=(page,command)=>page.evaluate(command=>window.fixtureCalls.filter(([name])=>name===command),command);
   const unrelated=findings.map(entry=>entry.id==="hip-fixture"?{id:entry.id,status:"incomplete"}:entry);
   const config={platform:"windows",native:graphicsCatalog,nativeFindings:[...unrelated,graphicsFinding]};
+  const cleanupFailure="Could not confirm removal of the private temporary image files. The selected output was not changed.";
   const page=await newPage({viewport:{width:940,height:670}},{
     ...config,nativeWarpFixtureDetail:proof.warpProof,nativeImageResults:[
       {ok:false,cancelled:true,summary:"Windows file selection was dismissed."},
       {error:proof.collisionBeforeWrite},
-      {ok:true,summary:"New PFM saved.",detail:proof.mixSummary,location:"C:/Fixture/新規 image.pfm"},
-      {error:proof.collisionAtPublish}
+      {defer:true,ok:true,summary:"New PFM saved.",detail:proof.mixSummary,location:"C:/Fixture/新規 image.pfm"},
+      {error:proof.collisionAtPublish},
+      {defer:true,error:cleanupFailure}
     ]
   });
   try {
@@ -457,6 +459,15 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     const removal=page.getByRole("dialog",{name:retire.title,exact:true});
     const image=page.getByRole("dialog",{name:spec.use,exact:true});
     const choose=image.getByRole("button",{name:spec.approve,exact:true});
+    const acknowledgeImageCancellation=async()=>{
+      const progress=page.getByRole("region",{name:"Native operation",exact:true});
+      await progress.getByRole("button",{name:"Cancel native operation",exact:true}).click();
+      const acknowledged=progress.getByRole("button",{name:"Cancellation requested",exact:true});
+      await acknowledged.waitFor();
+      assert.equal(await acknowledged.isDisabled(),true);
+      assert.equal(await report.count(),0,"An acknowledged request is not an operation receipt.");
+      await page.evaluate(()=>window.finishNativeImage());
+    };
     await stage.waitFor();
     assert.equal(await verify.isDisabled(),true);
     assert.equal(await verifyHardware.isDisabled(),true);
@@ -559,7 +570,10 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     assert.equal(await report.getByText(/New output/).count(),0);
     await use.click();
     await choose.click();
+    await acknowledgeImageCancellation();
     await exact(report,proof.saved);
+    assert.equal(await report.getByText(/did not confirm cancellation/).count(),0,
+      "A real completed save remains success after a late cancellation request.");
     await exact(report,graphicsRecipe.name+": New PFM saved.");
     await exact(report,proof.mixSummary);
     await report.getByText("C:/Fixture/新規 image.pfm",{exact:true}).waitFor();
@@ -595,6 +609,17 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     await exact(report,graphicsRecipe.name+": "+proof.collisionAtPublish);
     assert.equal(await report.getByText(/New output/).count(),0);
     assert.deepEqual(await calls(page,"windows_native_image"),[...imageCalls,imageCalls[0]]);
+
+    await use.click();
+    await choose.click();
+    await acknowledgeImageCancellation();
+    await exact(report,proof.imageFailed);
+    await exact(report,graphicsRecipe.name+": "+cleanupFailure);
+    await report.getByText(/did not confirm cancellation/).waitFor();
+    assert.equal(await report.getByText("Image operation canceled",{exact:true}).count(),0);
+    assert.equal(await report.getByText(/New output/).count(),0);
+    assert.equal((await calls(page,"windows_native_cancel")).length,2);
+    assert.deepEqual(await calls(page,"windows_native_image"),[...imageCalls,imageCalls[0],imageCalls[0]]);
 
     await remove.click();
     await page.evaluate(()=>document.querySelector("dialog [data-native-action=apply]").click());
