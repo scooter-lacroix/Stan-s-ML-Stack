@@ -252,7 +252,7 @@ function syncRail() {
   writeText(rail.platform,state.platform === "windows" ? (nativeSelected()?"Windows (this PC)":"Windows / WSL")
     : state.platform === "linux" ? (state.sandbox === "flatpak" ? "Linux / Flatpak" : "Linux workstation") : "Workstation");
   writeText(rail.version,state.version ? "Desktop " + state.version : "Rusty Stack");
-  const native=nativeSelected()?windowsView?.checksButtonInfo():null;
+  const native=nativeSelected()?windowsView?.checksButtonInfo(state.view):null;
   const connection = native ? (native.tone==="ok"?"available":native.tone==="gold"?"unavailable":"loading")
     : state.probing ? "loading" : state.runtime.available === true ? "available" : state.runtime.available === false ? "unavailable" : "loading";
   if (rail.connection.dataset.state !== connection) rail.connection.dataset.state = connection;

@@ -31,11 +31,12 @@ const imageCurves = Object.freeze({
   "srgb-encode":"Linear to sRGB (encode)","srgb-decode":"sRGB to linear (decode)",
   "gamma22-encode":"Linear to gamma 2.2 (encode)","gamma22-decode":"Gamma 2.2 to linear (decode)",
 });
+const nativeOperationSurfaces = new Set(["overview","components","checks","guide"]);
 const nativeOperationCopy = Object.freeze({
-  install:{start:"Installing ",wait:"Requesting the approved install…",success:"Installer reported success",failed:"Install did not finish"},
-  verify:{start:"Verifying ",wait:"Running native verification…",success:"Verification passed",failed:"Verification did not pass"},
-  remove:{start:"Deactivating ",wait:"Deactivating the selected managed generation…",success:"Managed installation deactivated",failed:"Deactivation did not finish"},
-  image:{start:"Starting the file-only operation for ",wait:"Choose your input and new output in the Windows file dialogs…",success:"New PFM image saved",failed:"Image operation did not finish"},
+  install:{start:"Installing ",wait:"Requesting the approved install…",success:"Installer reported success",failed:"Install did not finish",runningLink:"Installing",resultLink:"Install result"},
+  verify:{start:"Verifying ",wait:"Running native verification…",success:"Verification passed",failed:"Verification did not pass",runningLink:"Verifying",resultLink:"Verification result"},
+  remove:{start:"Deactivating ",wait:"Deactivating the selected managed generation…",success:"Managed installation deactivated",failed:"Deactivation did not finish",runningLink:"Deactivating",resultLink:"Deactivation result"},
+  image:{start:"Starting the file-only operation for ",wait:"Choose your input and new output in the Windows file dialogs…",success:"New PFM image saved",failed:"Image operation did not finish",runningLink:"Image operation",resultLink:"Image result"},
 });
 function outcomeTitle(operation,result,kind) {
   const copy=nativeOperationCopy[operation];
@@ -146,13 +147,25 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (loadState==="ready") return {title:"Native discovery complete",detail:"Detected components are not necessarily verified. Run an individual verification where available.",tone:"ok"};
     return {title:"Ready to check this PC",detail:"This looks only at Windows (this PC). WSL packages do not count as Windows installations.",tone:"neutral"};
   }
-  // This header button always opens Checks, even when the current route has
-  // no native operation panel. Keep discovery status independent in the body.
-  function checksButtonInfo() {
-    const status=info();
-    if (job?.operation==="image") return {...status,title:"Image operation · Checks"};
-    if (latest?.operation==="image" && loadState!=="loading" && loadState!=="error") {
-      return {...status,title:"Image result · Checks"};
+  // This button always opens Checks. Don't lose the running operation and
+  // its last receipt on Preferences or the inference routes, where there
+  // is no native operation panel. Keep the body discovery status separate.
+  function checksButtonInfo(route) {
+    const status=info(),offPanel=!nativeOperationSurfaces.has(route);
+    let shortcut;
+    if (job && (offPanel||job.operation==="image")) {
+      shortcut=nativeOperationCopy[job.operation].runningLink;
+    } else if (latest && (offPanel||latest.operation==="image") && loadState!=="loading" &&
+        (loadState!=="error"||latest.discoveryRevision===revision)) {
+      // Preserve a newer scan failure, not a stale one that predates the
+      // latest outcome. The native inventory still reports it in the body.
+      shortcut=nativeOperationCopy[latest.operation].resultLink;
+    }
+    if (shortcut) {
+      status.title=shortcut+" · Checks";
+      // The link identifies progress or a receipt, not a successful result.
+      // Leave the discovered inventory's colour on its actual body status.
+      status.tone="neutral";
     }
     return status;
   }
@@ -642,6 +655,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     } catch (err) {
       latest={recipe,operation,kind:pending.kind,result:{ok:false,detail:displayError(err),cancellationRequested:pending.canceling}};
     } finally {
+      latest.discoveryRevision=revision;
       if (operation==="verify" && managed(recipe)?.generation===args.generation) verified.set(proofKey(recipe,args.backend),latest.result);
       if (operation==="install" || operation==="remove") {
         clearVerification(recipe);

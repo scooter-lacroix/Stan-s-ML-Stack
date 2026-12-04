@@ -168,8 +168,31 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     const meter=cancel.getByRole("progressbar",{name:"Native operation progress"});
     assert.equal(await meter.getAttribute("value"),"1");
     assert.equal(await meter.getAttribute("max"),"3");
+    // Preferences unmounts the native operation panel. The existing global
+    // Checks button still leads to both the running verification and its outcome.
+    await route(cancel,"Preferences");
+    const preferences=cancel.getByRole("heading",{name:"Preferences",exact:true});
+    const checks=cancel.getByRole("heading",{name:"System checks",exact:true});
+    await preferences.waitFor();
+    assert.equal(await cancelButton.count(),0);
+    await noOverflow(cancel,"Windows native background verification");
+    await cancel.getByRole("button",{name:"Verifying · Checks",exact:true}).click();
+    await checks.waitFor();
+    await cancel.getByText("Windows HIP SDK fixture: Fixture is checking",{exact:true}).waitFor();
     await cancelButton.click();
     await cancel.getByText("Native operation canceled",{exact:true}).waitFor();
+    await route(cancel,"Preferences");
+    await preferences.waitFor();
+    const verificationShortcut=cancel.getByRole("button",{name:"Verification result · Checks",exact:true});
+    await verificationShortcut.waitFor();
+    assert.equal(await verificationShortcut.getAttribute("data-state"),"loading",
+      "A shortcut to a canceled operation must not borrow the green discovery tone.");
+    await verificationShortcut.click();
+    await checks.waitFor();
+    await cancel.getByRole("region",{name:"Last native operation",exact:true})
+      .getByText("Native operation canceled",{exact:true}).waitFor();
+    assert.equal(await countCalls(cancel,"windows_native_apply"),1);
+    assert.equal(await countCalls(cancel,"windows_native_discover"),1);
     assert.equal(await countCalls(cancel,"windows_native_cancel"),1);
     assert.equal(await countCalls(cancel,"probe_runtime"),0);
   } finally { await cancel.close(); }
