@@ -490,8 +490,10 @@ impl RocmInstaller {
         // Stage the key in a root-owned private directory under the destination
         // keyring. The checked file cannot be replaced by another local user,
         // and the final rename is atomic because it stays on the same filesystem.
+        // APT must be able to traverse a newly created keyring directory. Leave
+        // an existing directory's permissions alone and keep staging private.
         let key_script = format!(
-            "set -e; umask 077; mkdir -p /etc/apt/keyrings; \
+            "set -e; umask 077; mkdir -p -m 0755 /etc/apt/keyrings; \
              key_dir=$(mktemp -d /etc/apt/keyrings/.rocm-key.XXXXXX); \
              trap 'rm -rf \"$key_dir\"' EXIT HUP INT TERM; \
              chmod 0700 \"$key_dir\"; \
@@ -1225,6 +1227,7 @@ mod tests {
         let script = &key_command.args[2];
 
         assert_eq!(key_command.program, "sudo");
+        assert!(script.contains("umask 077; mkdir -p -m 0755 /etc/apt/keyrings;"));
         assert!(script.contains("mktemp -d /etc/apt/keyrings/.rocm-key.XXXXXX"));
         assert!(script.contains("chmod 0700 \"$key_dir\""));
         assert!(script.contains("mktemp \"$key_dir/rocm.gpg.XXXXXX\""));
