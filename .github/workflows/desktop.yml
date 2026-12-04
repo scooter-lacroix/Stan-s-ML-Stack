@@ -53,10 +53,12 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: desktop_source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - id: desktop_node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           package-manager-cache: false
@@ -92,6 +94,8 @@ jobs:
           cargo test --locked --test install_options_cli
           cargo test --locked --lib install_options::tests::actual_tui_prefills_after_load_without_persisting_reviewed_values
       - name: Exercise Chromium UI interactions and axe accessibility
+        # Earlier independent failures still fail this required job.
+        if: ${{ !cancelled() && steps.desktop_source.outcome == 'success' && steps.desktop_node.outcome == 'success' }}
         run: |
           qa="$(mktemp -d "$RUNNER_TEMP/rusty-desktop-browser-tools.XXXXXXXX")"
           npm install --prefix "$qa" --ignore-scripts --no-audit --no-fund --no-package-lock \
