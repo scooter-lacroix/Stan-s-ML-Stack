@@ -10,6 +10,14 @@ const slot = Math.ceil(1_000 / 60); // WebKit returns millisecond-quantized rAF 
 function activeTrace(sample, label) {
   const raw = sample?.phaseTrace?.fullWorkload;
   assert.ok(Number.isInteger(raw?.count) && raw.count >= 2, label + ": missing active frame samples");
+  const b = sample.phaseTrace.activeFrameBoundariesMs;
+  assert.ok(b && [b.first,b.workloadStart,b.workloadEnd,b.last].every(Number.isFinite)
+    && b.first < b.workloadStart && b.workloadStart < b.workloadEnd && b.workloadEnd <= b.last,
+    label + ": actual frames do not bracket the complete navigation and typing workload");
+  const events = sample.observedEvents ?? [];
+  assert.ok(events[0]?.at === b.workloadStart && events.every(({at},index) =>
+    Number.isFinite(at) && at <= b.workloadEnd && (index===0 || at>=events[index-1].at)),
+    label + ": observed inputs do not match the recorded active frame boundaries");
   for (const name of ["p50","p95","p99","max"]) {
     assert.ok(Number.isFinite(raw.percentilesMs?.[name]) && raw.percentilesMs[name] >= 0, label + ": invalid " + name);
   }
@@ -19,7 +27,7 @@ function activeTrace(sample, label) {
     label + ": missing count of long frames");
   assert.equal(raw.above34Ms > 0, max > 2 * slot, label + ": inconsistent long-frame count");
   const counts = new Map();
-  for (const {phase} of sample.observedEvents ?? []) counts.set(phase,(counts.get(phase) ?? 0) + 1);
+  for (const {phase} of events) counts.set(phase,(counts.get(phase) ?? 0) + 1);
   for (const phase of ["navigation-click:components","navigation-click:overview","overview-reentry","beforeinput","input"]) {
     assert.ok(counts.get(phase) >= 4, label + ": incomplete navigation or typing workload (" + phase + ")");
   }

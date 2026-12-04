@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {assess} from "./frame-budget.mjs";
-import {frameStats} from "./phase-trace.mjs";
+import {associateTrace,frameStats,startRecorder} from "./phase-trace.mjs";
+import vm from "node:vm";
 import {wheelNotches} from "./scroll-trace.mjs";
 
 const trace = (p95=17,p99=17,max=24) => ({
-  observedEvents:Array.from({length:4},() => ["navigation-click:components","navigation-click:overview","overview-reentry","beforeinput","input"].map(phase => ({phase}))).flat(),
+  observedEvents:Array.from({length:4},() => ["navigation-click:components","navigation-click:overview","overview-reentry","beforeinput","input"]).flat()
+    .map((phase,index)=>({phase,at:64+index*24})),
   percentilesMs:{p95:16,p99:16},
-  phaseTrace:{fullWorkload:{count:100,percentilesMs:{p50:16,p95,p99,max},above34Ms:Number(max>34)}}
+  phaseTrace:{activeFrameBoundariesMs:{first:32,workloadStart:64,workloadEnd:600,last:624},
+    fullWorkload:{count:100,percentilesMs:{p50:16,p95,p99,max},above34Ms:Number(max>34)}}
 });
 function actualScroll(interval=16) {
   const before = {width:1200,height:640,clientWidth:980,clientHeight:580,maximum:256,top:0,rootY:0,
@@ -82,4 +85,44 @@ test("diagnostic scroll control errors do not overwrite actual product evidence"
   assert.equal(reportedControlError.scrollControlError,"Unmatched geometry");
   const productError = {...evidence(trace(),trace()),scrollErrors:{product:"Unchanged scroll position"}};
   assert.throws(()=>assess(productError),/actual X11 wheel observation failed: Unchanged scroll position/);
+});
+
+test("live recorder is not ready until its own first actual, complete interval",()=>{
+  const callbacks=[],states=[];
+  const window={addEventListener(){}};
+  const context=vm.createContext({window, document:{addEventListener(){}},
+    requestAnimationFrame(fn){ callbacks.push(fn); return callbacks.length; },
+    performance:{now:()=>0}});
+  vm.runInContext("(function(){"+startRecorder+"})",context)(value=>states.push(value));
+  assert.equal(callbacks.length,1);
+  callbacks.shift()(20);
+  assert.equal(states.length,0);
+  assert.equal(window.__rustyQaTrace.frames.length,0);
+  callbacks.shift()(37);
+  assert.deepEqual(states,[true]);
+  assert.deepEqual(JSON.parse(JSON.stringify(window.__rustyQaTrace.frames)),[{at:37,delta:17}]);
+  callbacks.shift()(53);
+  assert.deepEqual(states,[true],"No per-frame readiness callback");
+  assert.equal(window.__rustyQaTrace.frames[1].delta,16);
+});
+
+test("archive the exact frame clock bounds without switching to the 180-frame prefix",()=>{
+  const t={start:10,finish:2865,events:[{phase:"input",at:40}],
+    frames:Array.from({length:182},(_,index)=>({delta:16,at:32+16*index}))};
+  const details=associateTrace(t);
+  assert.deepEqual(details.activeFrameBoundariesMs,{first:16,workloadStart:40,workloadEnd:2865,last:2928});
+  assert.equal(details.first180FrameMs,2880);
+  assert.equal(details.fullWorkload.count,178);
+});
+
+test("plausible numbers cannot clear a cropped or unbound native sample",()=>{
+  for(const [field,value] of [["first",65],["first",64],["last",599],["workloadEnd",Infinity]]){
+    const corrupted=trace();corrupted.phaseTrace.activeFrameBoundariesMs[field]=value;
+    assert.throws(()=>assess(evidence(corrupted)),/actual frames do not bracket/);
+    assert.throws(()=>assess(evidence(trace(),corrupted)),/actual frames do not bracket/);
+  }
+  const future=trace();future.observedEvents.at(-1).at=601;
+  assert.throws(()=>assess(evidence(future)),/observed inputs do not match/);
+  const mismatched=trace();mismatched.observedEvents[0].at=66;
+  assert.throws(()=>assess(evidence(mismatched)),/observed inputs do not match/);
 });

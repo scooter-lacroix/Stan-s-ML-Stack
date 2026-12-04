@@ -283,7 +283,7 @@ jobs:
           path: linux-engine-evidence/
           if-no-files-found: error
           retention-days: 14
-      - name: Upload the smoke-verified AppImage, checksum and provenance
+      - name: Upload the Ubuntu 26.04 extract-and-run QA AppImage and provenance
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rusty-stack-desktop-appimage-${{ github.run_attempt }}
@@ -293,6 +293,7 @@ jobs:
             dist/appimage-abi.json
             dist/debian-security-webkit.txt
             linux-engine-evidence/runtime-map.json
+            linux-engine-evidence/appimage-qa-scope.json
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

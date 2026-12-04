@@ -3,6 +3,165 @@ import assert from "node:assert/strict";
 import {readFile,writeFile} from "node:fs/promises";
 import path from "node:path";
 
+const catalogRoute="#components";
+const libraryTitle="Component library";
+const noMatches="No components match this search or category.";
+
+// Evaluated read-only against the ordinary packaged document. No focus,
+// event, live region, reload or navigation is manufactured by this projection.
+function componentKeyboardState() {
+  const active=document.activeElement;
+  const main=document.querySelector("main#view"), heading=main?.querySelector("h1#page-title");
+  const search=main?.querySelector("#catalog-search"), category=main?.querySelector("#catalog-category");
+  const tally=main?.querySelector("#library-results-count"), empty=main?.querySelector("#catalog-empty");
+  const focus=active===main ? "main" : search && active===search ? "search" : category && active===category ? "category"
+    : active?.matches('nav a[data-route="components"][href="#components"]') ? "route"
+    : active?.matches('a.skip-link[href="#view"]') ? "skip" : "other";
+  const label=node=>node?.labels?.[0]?.textContent.trim() ?? "";
+  const text=node=>node?.textContent.trim() ?? "";
+  const inView=node=>{
+    if (!node) return false;
+    const r=node.getBoundingClientRect(), style=getComputedStyle(node);
+    const pane=main?.parentElement, scroll=pane && ["auto","scroll"].includes(getComputedStyle(pane).overflowY);
+        const clip=scroll && pane.contains(node) ? pane.getBoundingClientRect() : null;
+    const top=clip ? Math.max(0,clip.top) : 0, bottom=clip ? Math.min(innerHeight,clip.bottom) : innerHeight;
+    return style.visibility==="visible" && Number(style.opacity)>0 && r.width>0 && r.height>0
+      && r.left>=0 && r.right<=innerWidth && r.top>=top && r.bottom<=bottom;
+  };
+  const marker=main && getComputedStyle(main,"::before");
+  return {
+    foreground:document.hasFocus(), modal:Boolean(document.querySelector("dialog[open]")),
+    route:location.hash, focus, activeLabel:text(active),
+    focusOrder:Array.prototype.indexOf.call(document.querySelectorAll("a[href],button,input,select,summary,textarea,[tabindex]"),active),
+    skipVisible:focus==="skip" && inView(active) && getComputedStyle(active).clipPath==="none",
+    heading:text(heading), headingVisible:inView(heading), mainName:main?.getAttribute("aria-label"),
+    focusVisible:main?.matches(":focus-visible")===true, outline:main && getComputedStyle(main).outlineStyle,
+    marker:Boolean(marker && !["none","normal"].includes(marker.content) && marker.display==="block"
+      && marker.position==="sticky" && marker.visibility==="visible" && parseFloat(marker.width)>0
+      && parseFloat(marker.height)>0 && marker.borderInlineStartStyle==="solid" && parseFloat(marker.borderInlineStartWidth)>=2
+      && !["transparent","rgba(0, 0, 0, 0)"].includes(marker.borderInlineStartColor)),
+    search:search && {label:label(search),value:search.value,type:search.type,controls:search.getAttribute("aria-controls")},
+    category:category && {label:label(category),value:category.value, type:category.type,
+      controls:category.getAttribute("aria-controls"),
+      firstOptions:Array.from(category.options).slice(0,2).map(option=>[option.value,text(option)])},
+    tally:tally && {text:text(tally),role:tally.getAttribute("role"),atomic:tally.getAttribute("aria-atomic"),
+      live:tally.getAttribute("aria-live"),visible:inView(tally)},
+    duplicates:tally ? [...document.querySelectorAll('[role="status"]')].filter(node=>text(node)===text(tally)).length : 0,
+    otherStatus:tally ? [...document.querySelectorAll('[role="status"]')].filter(node=>node!==tally).map(text) : [],
+    rows:[...document.querySelectorAll("#catalog-list > li[data-library-row]:not([hidden])")].map(row=>row.dataset.libraryRow),
+    empty:empty && !empty.hidden ? text(empty) : null
+  };
+}
+
+/** Exact keyboard transitions; desktop adapters provide an owned foreground read and actual X11 keys. */
+export async function verifyComponentKeyboard({read,sendKey,checkOwner,until,total,foundation}) {
+  assert.ok(Number.isInteger(total) && total>1 && foundation.length>0 && foundation.length<total);
+  const snapshot=async()=>{
+    checkOwner();
+    const s=await read();
+    assert.equal(s.foreground,true,"Packaged document lost keyboard focus.");
+    assert.equal(s.modal,false,"Unexpected native workbench dialog; no keyboard input sent.");
+    return s;
+  };
+  const dispatch=key=>{checkOwner();sendKey(key);};
+  const wait=async(predicate,label)=>until(async()=>{
+    const s=await snapshot();
+    return predicate(s) ? s : null;
+  },label,3000);
+  const tabTo=async(focus,route,back=false)=>{
+    let state=await snapshot();
+    for (let step=0;step<=14;step++) {
+      assert.equal(state.route,route,"Route changed during native Tab traversal.");
+      if (state.focus===focus) return state;
+      if (step===14) break;
+      dispatch(back?"shift+Tab":"Tab");
+      const previous=state.focusOrder;
+      state=await wait(s=>s.focusOrder!==previous,"native Tab focus changed");
+    }
+    assert.fail("Native Tab traversal did not reach "+focus);
+  };
+  const press=async({focus,route},key)=>{
+    const s=await snapshot();
+    assert.equal(s.route,route,"Wrong packaged route; no activation or edit sent.");
+    assert.equal(s.focus,focus,"Wrong native focus; no activation or edit sent.");
+    dispatch(key);
+  };
+  const assertLandmark=s=>{
+    assert.equal(s.route,catalogRoute);
+    assert.equal(s.focus,"main");
+    assert.equal(s.mainName,libraryTitle);
+    assert.equal(s.heading,libraryTitle);
+    assert.equal(s.headingVisible,true);
+    assert.equal(s.focusVisible,true);
+    assert.equal(s.outline,"none","Native keyboard focus should not outline the whole workbench.");
+    assert.equal(s.marker,true,"Named main must have its visible gutter focus marker.");
+  };
+  const overview=await snapshot();
+  assert.equal(overview.heading,"Control room","Start in the freshly opened Workspace.");
+  assert.ok(["","#overview"].includes(overview.route));
+  const routeLink=await tabTo("route",overview.route);
+  assert.equal(routeLink.activeLabel,"Components");
+  await press({focus:"route",route:overview.route},"Return");
+  const routed=await wait(s=>s.route===catalogRoute && s.heading===libraryTitle,"keyboard enters the Component library");
+  assertLandmark(routed);
+
+  const skip=await tabTo("skip",catalogRoute,true);
+  assert.equal(skip.activeLabel,"Skip to main content");
+  assert.equal(skip.skipVisible,true);
+  await press({focus:"skip",route:catalogRoute},"Return");
+  assertLandmark(await wait(s=>s.focus==="main","Skip moves focus to main")); // Skip must preserve the route hash.
+
+  const search={focus:"search",route:catalogRoute}, category={focus:"category",route:catalogRoute};
+  await press({focus:"main",route:catalogRoute},"Tab");
+  const initial=await wait(s=>s.focus==="search","next Tab reaches Search components");
+  const controls="catalog-list library-results-count";
+  assert.equal(initial.search?.label,"Search components");
+  assert.equal(initial.search?.type,"search");
+  assert.equal(initial.search?.controls,controls);
+  assert.equal(initial.category?.label,"Category");
+  assert.equal(initial.category?.type,"select-one");
+  assert.equal(initial.category?.controls,controls);
+  assert.deepEqual(initial.category.firstOptions,[["","All categories"],["Foundation","Foundation"]]);
+
+  const tallies=[];
+  const assertResults=async({focus,route},query,chosen,visible,ids)=>{
+    const s=await wait(observed=>observed.search?.value===query && observed.category?.value===chosen,
+      "native filter control reflects the exact input");
+    assert.equal(s.route,route);
+    assert.equal(s.focus,focus,"The input must retain native keyboard focus.");
+    assert.equal(s.marker,false,"Focused controls must not keep the main gutter marker.");
+    assert.equal(s.search?.value,query);
+    assert.equal(s.category?.value,chosen);
+    assert.deepEqual(s.tally && {...s.tally,live:s.tally.live??"polite"},
+      {text:visible+" of "+total+" shown",role:"status",atomic:"true",live:"polite",visible:true},
+      "The visible tally must be the atomic status (implicit polite).");
+    assert.equal(s.duplicates,1,"Only one status may publish the filter count.");
+    assert.deepEqual(s.otherStatus,initial.otherStatus,"Filtering must not modify another status message.");
+    assert.equal(s.rows.length,visible);
+    if (ids) assert.deepEqual([...s.rows].sort(),[...ids].sort());
+    assert.equal(s.empty,visible===0?noMatches:null);
+    tallies.push({search:query,category:chosen,visible,total});
+  };
+
+  await assertResults(search,"","",total);
+  for (const key of "pytorch") await press(search,key);
+  await assertResults(search,"pytorch","",1,["pytorch"]);
+  await press(search,"z");
+  await assertResults(search,"pytorchz","",0,[]);
+  await press(search,"ctrl+a");
+  await press(search,"BackSpace");
+  await assertResults(search,"","",total);
+
+  await press(search,"Tab");
+  await wait(s=>s.focus==="category","next Tab reaches Category");
+  await press(category,"Down");
+  await assertResults(category,"","Foundation",foundation.length,foundation);
+  await press(category,"Up");
+  await assertResults(category,"","",total);
+  return {status:"verified",scope:"Owned X11 keyboard and packaged WebKit DOM semantics; no AT-SPI event or screen-reader speech proof.",
+    routeMain:true,skipMain:true,nextAfterSkip:"Search components",nextAfterSearch:"Category",tallies};
+}
+
 export async function captureOrdinaryVisuals({out,bundle,head,open,close,resize,navigate,
   dimensions,assertFits,execution,click,screenshot,xdo,until,hashBundle}) {
   const artifactName="rusty-stack-desktop-linux-x86_64.AppImage";
@@ -64,6 +223,17 @@ export async function captureOrdinaryVisuals({out,bundle,head,open,close,resize,
   try {
     owner=await open();
     assert.equal(await execution("return location.protocol;"),"tauri:","Native packaged origin required.");
+    stage="native-components-keyboard";
+    const manifest=JSON.parse(await readFile(new URL("../../../rusty-stack/src/core/fixtures/baseline_manifest.json",import.meta.url),"utf8"));
+    const componentViewport=await resize(owner.win,1600,960);
+    assertFits(componentViewport,stage);
+    report.componentKeyboard=await verifyComponentKeyboard({
+      read:()=>execution("return ("+componentKeyboardState.toString()+")()"),
+      sendKey:key=>xdo("key","--clearmodifiers",key),
+      checkOwner,until,total:manifest.components.length,
+      foundation:manifest.components.filter(item=>item.category==="Foundation").map(item=>item.id)
+    });
+    report.componentKeyboard.viewport={width:componentViewport.width,height:componentViewport.height};
     for (const [size,width,height] of [["compact",600,480],["wide",1600,960]]) {
       await resize(owner.win,width,height);
       stage=size+"-first-run-guide";

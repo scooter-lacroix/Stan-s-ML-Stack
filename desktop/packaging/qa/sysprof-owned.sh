@@ -96,6 +96,8 @@ if timeout --signal=TERM --kill-after=4s 95s bwrap \
     --ro-bind "$qa/sysprof-owned.mjs" /qa/probe.mjs \
     --ro-bind "$qa/sysprof-owned-visual.mjs" /qa/sysprof-owned-visual.mjs \
     --ro-bind "$qa/sysprof-webprocess.mjs" /qa/sysprof-webprocess.mjs \
+    --ro-bind "$qa/sysprof-phase-summary.mjs" /qa/sysprof-phase-summary.mjs \
+    --ro-bind "$qa/sysprof-owned-launch.mjs" /qa/sysprof-owned-launch.mjs \
     --chdir /work /bin/sh -ec '
         printf "%s\n" namespace-entered
         umask 077
@@ -113,7 +115,7 @@ first, second, payload = source.read_bytes().split(b"\n", 2)
 assert first == b"namespace-entered" and second == b"namespace-verified"
 report = json.loads(payload)
 assert report["schema"] == 1 and report["status"] in (
-    "observed", "incomplete-marks", "no-allowed-marks", "unsupported-phase-map", "probe-blocked")
+    "observed", "incomplete-marks", "untimed-markers-only", "no-allowed-marks", "unsupported-phase-map", "probe-blocked")
 output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
 PY
 else

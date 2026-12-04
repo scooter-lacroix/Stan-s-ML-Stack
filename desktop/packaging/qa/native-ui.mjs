@@ -282,20 +282,20 @@ async function optionalCssAblations() {
   }
 }
 
-async function nativeFrameSample(pid,{observeMemory=true,anchorActiveStart=false} = {}) {
-  await execution(startRecorder);
-  const samples = observeMemory ? [sampleProcessTree(pid)] : [];
-  let sampleError;
-  const peak = observeMemory ? setInterval(() => {
-    try { samples.push(sampleProcessTree(pid)); }
-    catch (err) { sampleError ??= err; clearInterval(peak); }
-  },250) : null;
+async function nativeFrameSample(pid,{observeMemory=true} = {}) {
+  const samples = [];
+  let sampleError, peak;
   try {
-    if (anchorActiveStart) {
-      // Attribution only: bracket the first trusted event with a real
-      // preceding interval. The ordinary cadence sample is unmodified.
-      await api("POST","/session/"+id+"/execute/async",
-        {script:"const done=arguments[0]; requestAnimationFrame(() => requestAnimationFrame(() => done()));",args:[]});
+    // Do not start the unchanged native inputs until the recorder itself
+    // has seen a complete interval. This avoids censoring initial route work.
+    assert.equal(await api("POST","/session/"+id+"/execute/async",{script:startRecorder,args:[]}),true,
+      "The native frame recorder did not bracket the first interaction");
+    if (observeMemory) {
+      samples.push(sampleProcessTree(pid));
+      peak=setInterval(()=>{
+        try { samples.push(sampleProcessTree(pid)); }
+        catch (err) { sampleError ??= err; clearInterval(peak); }
+      },250);
     }
     await runNavigationTyping({navigate,element,api,xdo});
     await execution(finishWorkload);
@@ -530,7 +530,7 @@ try {
         open:openPackagedSession,close:closePackagedSession,execute:execution,navigate,
         catalogSize:manifest.components.length,
         prepare:async ({win})=>{ await resize(win,1600,960); parkPointer(); },
-        sample:({pid})=>nativeFrameSample(pid,{observeMemory:false,anchorActiveStart:true})
+        sample:({pid})=>nativeFrameSample(pid,{observeMemory:false})
       });
       await writeFile(path.join(out,"native-linux-render-isolation.json"),JSON.stringify(report,null,2)+"\n");
       console.log("Optional native render isolation: "+report.status+" (does not feed the frame gate).");

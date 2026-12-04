@@ -1,5 +1,6 @@
 // Injected only by the disposable WebDriver harness; never bundled with the UI.
 export const startRecorder = String.raw`
+const ready=arguments[0];
 const t = {frames:[],events:[],listeners:[],previous:null,handle:null,start:performance.now(),finish:null,done:false};
 const listen=(target,type,labelFor)=>{
   const record=event=>{
@@ -26,7 +27,14 @@ function next(at) {
   }
   t.handle=requestAnimationFrame(next);
 }
-t.handle=requestAnimationFrame(next);
+// Start the same trusted workload only after one actual complete interval.
+t.handle=requestAnimationFrame(firstAt=>{
+  t.previous=firstAt;
+  t.handle=requestAnimationFrame(secondAt=>{
+    next(secondAt);
+    ready(true);
+  });
+});
 window.__rustyQaTrace=t;
 `;
 export const finishWorkload = "window.__rustyQaTrace.finish=performance.now();";
@@ -84,6 +92,9 @@ export function associateTrace(t) {
     }
   }
   return {
+    // Relative to the WebView's performance clock, not host wall time.
+    activeFrameBoundariesMs:{first:fixedStart,workloadStart:activeStart,
+      workloadEnd:activeEnd,last:t.frames.at(-1).at},
     observedWorkloadMs:activeEnd-activeStart, first180FrameMs:fixedEnd-fixedStart,
     first180TimeCoverage:covered/(activeEnd-activeStart),
     first180EventCoverage:t.events.length ? t.events.filter(event => event.at>=fixedStart && event.at<=fixedEnd).length/t.events.length : null,

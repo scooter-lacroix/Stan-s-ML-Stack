@@ -6,6 +6,8 @@ import {access,mkdir,readFile,readdir,readlink,realpath,stat,unlink} from "node:
 import {promisify} from "node:util";
 import {setTimeout as sleep} from "node:timers/promises";
 import {inspectWebProcess,verifyOnlyPackagedWebHelper} from "./sysprof-webprocess.mjs";
+import {summarizeRendererPhases,timedProfileStatus} from "./sysprof-phase-summary.mjs";
+import {appProfilePaths,watchOwnedStartup} from "./sysprof-owned-launch.mjs";
 import {nativeWindowDiagnostic,openOwnedWindow,VisibleProbeError} from "./sysprof-owned-visual.mjs";
 
 const execute=promisify(execFile);
@@ -65,7 +67,8 @@ async function sha256(file) {
 }
 
 function start(executable,args,options={}) {
-  const child=spawn(executable,args,{cwd:"/work",stdio:"ignore",...options});
+  const child=spawn(executable,args,{cwd:"/work",stdio:["ignore","ignore","pipe"],...options});
+  const startup=watchOwnedStartup(child);
   let state="starting";
   child.once("spawn",()=>{state="running";});
   const result=new Promise(resolve=> {
@@ -75,7 +78,7 @@ function start(executable,args,options={}) {
       resolve({code,signal});
     });
   });
-  return {child,result,state:()=>state};
+  return {child,result,state:()=>state,startup};
 }
 
 async function stop(process,signal="SIGTERM") {
@@ -104,25 +107,7 @@ function clock() {
   return execFileSync("/qa/read-marks",["--clock"],{encoding:"utf8",timeout:1500}).trim();
 }
 
-function summarizeMarks(tsv) {
-  const groups=new Map();
-  for(const line of tsv.trim().split("\n").filter(Boolean)) {
-    const [group,phase,raw]=line.split("\t");
-    assert.match(group,/^WebKit \((Web|UI|GPU)\)$/);
-    assert.match(phase,/^[A-Za-z]+$/);
-    assert.match(raw,/^\d+$/);
-    const key=group+"/"+phase;
-    if(!groups.has(key))groups.set(key,[]);
-    groups.get(key).push(Number(raw)/1e6);
-  }
-  return Object.fromEntries(Array.from(groups,([key,values])=>{
-    values.sort((a,b)=>a-b);
-    const q=p=>+values[Math.ceil(values.length*p)-1].toFixed(3);
-    return [key,{count:values.length,p50Ms:q(.5),p95Ms:q(.95),p99Ms:q(.99),maxMs:q(1)}];
-  }));
-}
-
-let stage="isolation", identityDiagnostic=null, windowDiagnostic=null, launchDiagnostic=null;
+let stage="isolation", identityDiagnostic=null, windowDiagnostic=null, launchDiagnostic=null, ownedStartupDiagnostic=null;
 const partial=[];
 let onlyBundledHelper=false;
 
@@ -134,9 +119,14 @@ async function ownedWebProcess(pid,runtime) {
 async function run(index,profiled) {
   const receipt="/work/child-"+index+".pid";
   const capture="/work/private-"+index+".syscap";
-  const runtime="/run/user/sample-"+index;
-  await mkdir(runtime,{mode:0o700});
-  const appEnv={...process.env,XDG_RUNTIME_DIR:runtime};
+  // Keep the immutable package and display fixed, but not writable
+  // WebKit caches, cookies or app preferences from an earlier arm.
+  const {root,environment}=appProfilePaths(index);
+  // No recursive reuse: an unexpected preexisting arm is not a fresh trial.
+  await mkdir(root,{mode:0o700});
+  await Promise.all(Object.values(environment).map(dir=>mkdir(dir,{mode:0o700})));
+  const runtime=environment.XDG_RUNTIME_DIR;
+  const appEnv={...process.env,...environment};
   const launch=["/bin/sh","-c",'printf "%s\\n" "$$" > "$1"; exec "$2"',"rusty-probe",receipt,appdir+"/AppRun"];
   const host=profiled?start("sysprof-cli",[...opts,capture,"--",...launch],{env:appEnv}):
     start(launch[0],launch.slice(1),{env:appEnv});
@@ -171,6 +161,7 @@ async function run(index,profiled) {
       return null;
     });
     if (rendererNetwork!==null) assert.notEqual(rendererNetwork,outerNetwork);
+    host.startup.finish();
 
     stage="owned-visible-nav-and-search";
     const begin=clock();
@@ -190,14 +181,17 @@ async function run(index,profiled) {
       const stopped=await Promise.race([host.result,sleep(5000,false)]);
       assert.ok(stopped&&stopped.code===0);
     }
-    const marks=profiled?summarizeMarks((await execute("/qa/read-marks",
-      [capture,begin,end,String(webProcess.collectorPid)],{timeout:3000,maxBuffer:1024*1024})).stdout):null;
+    const phaseSummary=profiled?summarizeRendererPhases((await execute("/qa/read-marks",
+      [capture,begin,end,String(webProcess.collectorPid)],{timeout:3000,maxBuffer:1024*1024})).stdout):
+      {marks:null,zeroDurationMarks:null};
     const {startTicks,...identity}=webProcess;
     return {mode:"product",profiled,dimensions:window.dimensions,input,
       webProcess:{...identity,nestedRendererNetwork:rendererNetwork===null?"link-unavailable":"distinct"},
       observationWallMs:+(Number(BigInt(end)-BigInt(begin))/1e6).toFixed(2),
-      marks};
+      ...phaseSummary};
   } catch (error) {
+    if (["collector-app-launch","sandboxed-app-launch","owned-native-window","owned-visible-initial-state",
+      "sandboxed-WebProcess-identity"].includes(stage)) ownedStartupDiagnostic=await host.startup.evidence();
     if (stage==="collector-app-launch"||stage==="sandboxed-app-launch") {
       launchDiagnostic={launcher,launcherProcess:host.state(),appReceipt};
     } else if (stage==="owned-native-window"||stage==="owned-visible-initial-state"||
@@ -234,17 +228,16 @@ async function probe() {
     identityDiagnostic=null;
     windowDiagnostic=null;
     launchDiagnostic=null;
+    ownedStartupDiagnostic=null;
     samples.push(await run(i,profiled));
   }
   assert.ok(samples.every(sample=>JSON.stringify(sample.dimensions)===JSON.stringify(samples[0].dimensions)));
-  const profiles=samples.filter(x=>x.profiled);
-  const populated=profiles.filter(x=>Object.keys(x.marks).some(key=>key.startsWith("WebKit (Web)/")));
   const supportedSeries=/^2\.54\./.test(process.env.EXPECTED_WEBKIT_VERSION);
-  const status=populated.length===profiles.length?"observed":populated.length?"incomplete-marks":
-    supportedSeries?"no-allowed-marks":"unsupported-phase-map";
-  return {schema:1,status,phaseAllowlistVersion:1,
+  const status=timedProfileStatus(samples,supportedSeries);
+  return {schema:1,status,phaseAllowlistVersion:1,phaseTimingSchema:2,
     workload:"isolated ordinary packaged app with observed native X11 input",
-    limitations:"No inspector, injected DOM or minimal-page control. Window observation adds workload; no causal phase, rAF, display or 60 Hz claim.",
+    state:"fresh private app profile for each arm",
+    limitations:"No inspector, injected DOM or minimal-page control. Window observation adds workload; only positive durations are timing evidence. No causal phase, rAF, display or 60 Hz claim.",
     expectedAppimageSha256:process.env.EXPECTED_APPIMAGE_SHA,
     expectedWebkitPackage:process.env.EXPECTED_WEBKIT_VERSION,samples};
 }
@@ -257,6 +250,7 @@ else {
       ...(identityDiagnostic?{identityDiagnostic}:{}),
       ...(windowDiagnostic?{windowDiagnostic}:{}),
       ...(launchDiagnostic?{launchDiagnostic}:{}),
+      ...(ownedStartupDiagnostic?{ownedStartupDiagnostic}:{}),
       ...(error instanceof VisibleProbeError?{visualReason:error.reason,unobservedMarkers:error.missing}:{}),
       ...(partial.length?{completedSamples:partial}:{})}));
   }
