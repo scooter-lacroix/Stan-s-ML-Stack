@@ -1252,6 +1252,45 @@ try{
     await layout(page,"benchmark error recovery");
     assert.equal(await text(page,"Benchmark results").count(),0);
   });
+  await test("reviewed-workload-correction-survives-same-inventory-refresh",{route:"tuning",width:600,height:480,tuneReady:true},async ({page})=>{
+    const submit=role(page,"Review benchmark"),refresh=role(page,"Refresh eligible models");
+    const prompt=role(page,"Prompt length (tokens)","spinbutton"),output=role(page,"Generated length (tokens)","spinbutton");
+    const alert=page.locator("#tuning-error"),message="Prompt and output exceed the verified model context limit.";
+    const inventory="inference_tuning_inventory",preview="inference_tuning_preview";
+    await prompt.fill("4096");
+    await output.fill("2");
+    await submit.press("Enter");
+    await alert.filter({hasText:message}).waitFor();
+    assert.deepEqual(await calls(page,preview),[]);
+    await alert.evaluate(node=>{
+      const changes=window.inferenceQa.contextAlertChanges=[];
+      new MutationObserver(records=>changes.push(...records.map(record=>record.type))).observe(node,
+        {attributes:true,attributeFilter:["hidden"],childList:true});
+    });
+    const reads=(await calls(page,inventory)).length;
+    await refresh.press("Enter");
+    await expectCalls(page,inventory,reads+1);
+    await page.locator('[data-tuning-action="refresh"]:enabled').waitFor();
+    assert.equal(await alert.textContent(),message,"The same verified limit still requires correction.");
+    assert.equal(await alert.isVisible(),true);
+    assert.deepEqual(await page.evaluate(()=>window.inferenceQa.contextAlertChanges),[],"Do not re-announce an unchanged error.");
+    assert.deepEqual([await prompt.inputValue(),await output.inputValue()],["4096","2"]);
+    await prompt.fill("");
+    assert.equal(await prompt.evaluate(node=>node.validity.valueMissing),true);
+    await alert.waitFor({state:"hidden"});
+    await submit.press("Enter");
+    assert.deepEqual(await calls(page,preview),[]);
+    await prompt.fill("4095");
+    await alert.filter({hasText:message}).waitFor();
+    await prompt.fill("4094");
+    await alert.waitFor({state:"hidden"});
+    assert.deepEqual(await calls(page,preview),[]);
+    await submit.press("Enter");
+    await page.locator("#tuning-review-title").waitFor();
+    assert.deepEqual(await calls(page,preview),[[preview,{request:{targetId:"owned-inference-benchmark",
+      workload:{pattern:"prose",promptTokens:4094,generateTokens:2,repeats:3},search:{kind:"baseline"}}}]]);
+    assert.deepEqual(await calls(page,"inference_tuning_run"),[]);
+  });
   await test("workload-correction-and-delayed-review-focus",{route:"tuning",width:600,height:480,forced:"active",tuneReady:true},async ({page})=>{
     const submit=role(page,"Review benchmark"), prompt=role(page,"Prompt length (tokens)","spinbutton");
     const output=role(page,"Generated length (tokens)","spinbutton"), alert=page.locator("#tuning-error");

@@ -228,6 +228,15 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   const error = (message,fromContext=false)=>{
     contextCorrection=fromContext;errorMessage=message??"";syncError();
   };
+  function reconcileContextCorrection(){
+    if(!contextCorrection)return;
+    const current=target(),prompt=get("promptTokens")?.valueAsNumber,output=get("generateTokens")?.valueAsNumber;
+    // Missing or invalid fields belong to native validation. Resume the
+    // known correction when the displayed workload can be compared again.
+    if(!current||!inRange(prompt,limit.promptTokens)||!inRange(output,limit.generateTokens))error(null,true);
+    else if(prompt+output>current.maxContextTokens)error(overflowMessage,true);
+    else error(null);
+  }
   function write(name,value){
     const box=get(name);if(box&&box.textContent!==value)box.textContent=value;
   }
@@ -391,21 +400,29 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   async function load(){
     if(busy()||review)return;
     const reading=pending={kind:"inventory",view:mount};
-    sync();get("status").textContent="Checking eligible models…";error(null);
+    const currentRead=()=>pending===reading&&sameVisit(reading.view);
+    let accepted=false;
+    sync();status("Checking eligible models…");
+    // Do not withdraw a still-true alert for the currently displayed form.
+    if(!contextCorrection||errorMessage!==overflowMessage)error(null,contextCorrection);
     try {
       const response=await invoke("inference_tuning_inventory");
-      if(pending!==reading)return;
+      if(!currentRead())return;
       if(!Array.isArray(response?.targets)||response.targets.length>32||!response.targets.every(usableTarget))
         throw new Error("The local runtime did not return verified benchmark targets.");
       inventory=response.targets;unavailable=response.unavailable;
       profiles=Array.isArray(response.profiles)?response.profiles.slice(0,32):[];
       if(!target()) selected=inventory[0]?.id??"";
-      setParameter();
-    } catch(cause){if(pending===reading){inventory=[];profiles=[];unavailable="invalidEvidence";error(text(cause));}}
+      setParameter();accepted=true;
+    } catch(cause){if(currentRead()){inventory=[];profiles=[];unavailable="invalidEvidence";error(text(cause),contextCorrection);}}
     finally {
-      if(pending===reading){
-        pending=null;loaded=true;if(get("status"))get("status").textContent="";
-        updateForm();showReport();
+      const deliver=currentRead();
+      if(pending===reading)pending=null;
+      if(deliver){
+        loaded=true;status("");
+        updateForm();
+        if(accepted)reconcileContextCorrection();
+        showReport();
       }
     }
   }
@@ -586,14 +603,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     const field=event.target,key=field.id.slice("tuning-".length),value=field.value;
     if(Object.hasOwn(limit,key)){
       editWorkload(key,value);
-      if(contextCorrection&&(key==="promptTokens"||key==="generateTokens")){
-        const prompt=get("promptTokens")?.valueAsNumber, output=get("generateTokens")?.valueAsNumber;
-        // Native validity owns incomplete or invalid fields. Keep the
-        // reviewed correction active until both lengths parse and fit.
-        if(!inRange(prompt,limit.promptTokens)||!inRange(output,limit.generateTokens))error(null,true);
-        else if(prompt+output>target()?.maxContextTokens)error(overflowMessage,true);
-        else error(null);
-      }
+      if(key==="promptTokens"||key==="generateTokens")reconcileContextCorrection();
       return;
     }
     if(key==="pattern"){if(["prose","code","table"].includes(value))editWorkload(key,value);return;}
@@ -632,6 +642,9 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       root.addEventListener("click",click,{signal:events.signal});
       root.addEventListener("input",input,{signal:events.signal});
       root.addEventListener("keydown",event=>{if(event.isTrusted&&event.key==="Escape"&&get("review")?.contains(event.target)){event.preventDefault();dismiss();}},{signal:events.signal});
+      // A remount must accept its own inventory before showing an earlier
+      // visit's context correction. Retain only the need to recheck it.
+      if(contextCorrection)error(null,true);
       updateForm();showReview();showReport();sync();syncError();
       if(pending?.kind==="apply")presentProfile(pending.target,pending.message);
       if(!busy()&&!review)void load();
