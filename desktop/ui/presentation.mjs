@@ -111,11 +111,12 @@ export function overviewActivity(state) {
   if (Object.hasOwn(inferenceActivities,state.inferenceActivity)) return inferenceActivities[state.inferenceActivity];
   return state.workspaceActivity??noActivity();
 }
-export function overview(state, targetMarkup="", activity=overviewActivity(state)) {
+export function overview(state, targetMarkup="", activity=overviewActivity(state), {guideStorageNotice="",welcomeDismissDisabled=false}={}) {
   const guideLabel=state.guide.finished?"Reopen the guide":state.guide.skipped||state.guide.step?"Resume guided setup":"Open guided setup";
   return controlRoom({target:scopeName(state),runtime:runtimeTitle(state),detail:state.runtime.detail,tone:runtimeBadgeClass(state),
     source:"Bundled manifest",count:overviewCatalogLabel(state),guideLabel,guideStep:state.guide.step+1,guideTotal:guideSteps.length,
-    guideTitle:guideSteps[state.guide.step],guideFinished:state.guide.finished,showWelcome:!state.guide.finished&&!state.guide.skipped&&!state.guide.step,inventory:overviewInventory(state)??undefined,activity,
+    guideTitle:guideSteps[state.guide.step],guideFinished:state.guide.finished,showWelcome:!state.guide.finished&&!state.guide.skipped&&!state.guide.step,
+    guideStorageNotice,welcomeDismissDisabled,inventory:overviewInventory(state)??undefined,activity,
     primaryMarkup:button("Check installed components","check","verify","primary","shield",!canRunChecks(state))
       +'<button type="button" class="button ghost" data-action="cancel" id="overview-cancel-check"'+(state.job?'':' hidden')+(state.job?.cancelPending||state.job?.cancelRequested?' disabled':'')+'>Cancel check</button>',
     browseMarkup:go("Browse components","components","ghost","arrow"),refreshMarkup:refresh(state),targetMarkup});

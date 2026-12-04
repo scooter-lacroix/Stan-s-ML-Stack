@@ -38,6 +38,7 @@ const retryButton=page=>button(page,"Retry desktop connection");
 const calls=page=>page.evaluate(()=>window.runtimeFixtureCalls);
 const storedCheckpoint=(page,scope)=>page.evaluate(scope=>JSON.parse(localStorage.getItem("rusty-stack.guide.v2."+scope)),scope);
 const lesson=(page,name)=>page.getByRole("heading",{name,exact:true});
+const guideSaveFailure="Rusty Stack couldn’t save this guide checkpoint. You can continue, but reopening may return to the last saved step.";
 
 async function captureRoots(page) {
   return page.locator("#view").evaluateHandle(view=>Array.from(view.children));
@@ -173,7 +174,7 @@ async function verifyGuideStartup(newPage,origin,catalog) {
     await page.evaluate(()=>{window.denyGuideWrites=true;});
     await button(page,"Pause guide").press("Enter");
     await lesson(page,"Control room").waitFor();
-    assert.equal(await page.locator("#announcement").textContent(),"Guide paused. Progress is kept for this session only.");
+    assert.equal(await page.locator("#announcement").textContent(),"Guide paused. "+guideSaveFailure);
     await page.locator("#overview-guide-row").press("Enter");
     await lesson(page,"Install the stack").waitFor();
     assert.deepEqual(await storedCheckpoint(page,"linux"),{step:3,skipped:false,finished:false});
@@ -338,8 +339,102 @@ async function verifyRetryOwnership(newPage,origin,catalog) {
   }
 }
 
+async function verifyHostGuideWelcomeStorage(newPage,origin,catalog) {
+  for (const [platform,sandbox,scope,targetLabel,width] of [
+    ["linux","native","linux","This Linux machine",600],
+    ["linux","flatpak","flatpak-host","Linux host",1000],
+    ["windows","native","wsl2","Default WSL distribution",600]
+  ]) {
+    const page=await runtimePage(newPage,catalog,platform,{width,height:600},sandbox);
+    const opened={step:0,skipped:true,finished:false};
+    try {
+      await page.addInitScript(({scope,platform})=>{
+        if(platform==="windows")localStorage.setItem("rusty-stack.windows-target.v1","wsl2");
+        const write=Storage.prototype.setItem;
+        Storage.prototype.setItem=function(key,value){
+          if(window.denyWelcomeWrite&&key==="rusty-stack.guide.v2."+scope)throw Error("Welcome fixture write denied.");
+          return write.call(this,key,value);
+        };
+      },{scope,platform});
+      const target=page.locator("#signal-target").filter({hasText:targetLabel});
+      const dismiss=button(page,"Not now").and(page.locator('button[data-action="pause-intro"]'));
+      const checkpointLink=page.locator("#overview-guide-row");
+      const notice=page.locator("#overview-guide-storage");
+      const land=async()=>{
+        await page.evaluate(()=>window.completeStartup());
+        await target.waitFor();
+      };
+      const completeProbe=async()=>{
+        if(platform!=="windows") {
+          await button(page,"Detecting…").waitFor();
+          await page.evaluate(()=>window.completeProbe());
+          await button(page,"CLI detected").waitFor();
+        }
+      };
+      await page.goto(origin+"/#overview");
+      await dismiss.waitFor();
+      assert.equal(await dismiss.isDisabled(),true);
+      if(scope==="linux"){
+        await page.emulateMedia({forcedColors:"active",reducedMotion:"reduce"});
+        assert.deepEqual(await dismiss.evaluate(node=>{
+          const reference=document.createElement("button");
+          reference.className="button";
+          reference.disabled=true;
+          document.body.append(reference);
+          try {
+            const {color,borderTopColor,textDecorationLine}=getComputedStyle(node);
+            return [color===getComputedStyle(reference).color,borderTopColor===color,textDecorationLine];
+          } finally {reference.remove();}
+        }),[true,true,"none"]);
+        await page.emulateMedia({forcedColors:"none",reducedMotion:"reduce"});
+      }
+      assert.equal(await storedCheckpoint(page,scope),null);
+      await land();
+      assert.equal(await dismiss.isEnabled(),true);
+      await page.evaluate(()=>{window.denyWelcomeWrite=true;});
+      await dismiss.press("Enter");
+      await dismiss.waitFor({state:"hidden"});
+      assert.equal(await focused(page.locator("#view")),true);
+      assert.match(await checkpointLink.getAttribute("aria-describedby"),/\boverview-guide-storage\b/);
+      assert.equal(await notice.textContent(),guideSaveFailure);
+      assert.equal(await notice.getAttribute("role"),null);
+      assert.equal(await page.locator("#announcement").textContent(),
+        "Welcome dismissed. Guided setup is always in navigation. "+guideSaveFailure);
+      assert.equal(await storedCheckpoint(page,scope),null);
+      await completeProbe();
+      assert.equal(await notice.textContent(),guideSaveFailure);
+      await link(page,"Guided setup").press("Enter");
+      await lesson(page,"Choose where your tools run").waitFor();
+      await link(page,"Workspace").press("Enter");
+      await notice.waitFor();
+      assert.equal(await notice.textContent(),guideSaveFailure);
+      assert.deepEqual(await calls(page),platform==="windows"?["startup"]:["startup","probe_runtime"]);
+
+      await page.reload();
+      await land();
+      await dismiss.waitFor();
+      assert.equal(await notice.count(),0);
+      await dismiss.press("Enter");
+      await dismiss.waitFor({state:"hidden"});
+      assert.deepEqual(await storedCheckpoint(page,scope),opened);
+      assert.equal(await notice.count(),0);
+      await completeProbe();
+      await page.reload();
+      await land();
+      await link(page,"Resume guided setup").waitFor();
+      assert.equal(await dismiss.isVisible(),false);
+      assert.equal(await notice.count(),0);
+      assert.deepEqual(await storedCheckpoint(page,scope),opened);
+      await completeProbe();
+      assert.deepEqual(await calls(page),platform==="windows"?["startup"]:["startup","probe_runtime"]);
+    } finally {await page.close();}
+  }
+  console.log("Host Welcome keyboard storage and scope checks passed in Linux, Flatpak, and consentless WSL fixtures");
+}
+
 export async function verifyStableRuntimeViews(newPage,origin,catalog) {
   await verifyGuideStartup(newPage,origin,catalog);
+  await verifyHostGuideWelcomeStorage(newPage,origin,catalog);
   await verifyRetryOwnership(newPage,origin,catalog);
   await verifyFlatpakGuideStartup(newPage,origin,catalog);
   await verifyGuideStartupFocus(newPage,origin,catalog);

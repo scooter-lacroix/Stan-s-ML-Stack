@@ -1,6 +1,6 @@
 import {createModelRoutes} from "./model-routes.mjs";
 import {scopeTarget,sameHost} from "./host-plan.mjs";
-import {chapter,observedCheck,noInventory,inventoryEvidence,overviewActivityAction} from "./workbench.mjs";
+import {chapter,observedCheck,noInventory,inventoryEvidence,overviewActivityAction,guideSaveFailure,overviewGuideStorage} from "./workbench.mjs";
 import {createOperations} from "./operations-view.mjs";
 import {createPreferences,scopeFor} from "./preferences.mjs";
 import {createTerminalReview} from "./terminal-review.mjs";
@@ -103,7 +103,8 @@ function validGuide(saved) {
 }
 function readGuide(scope) {
   if (!scope || scope==="windows-native") return emptyGuide();
-  if (sessionGuides.has(scope)) return {...sessionGuides.get(scope)};
+  const session=sessionGuides.get(scope);
+  if (session) return {...session.checkpoint};
   try {
     const scoped="rusty-stack.guide.v2."+scope;
     let raw=localStorage.getItem(scoped);
@@ -125,9 +126,12 @@ function readGuide(scope) {
 function saveGuide() {
   const scope=activeScope();
   if (!scope||scope==="windows-native") return false;
-  sessionGuides.set(scope,{...state.guide});
-  try { localStorage.setItem("rusty-stack.guide.v2."+scope,JSON.stringify(state.guide)); return true; }
-  catch { return false; } // The session checkpoint remains usable.
+  const checkpoint={...state.guide};
+  let saved=false;
+  try { localStorage.setItem("rusty-stack.guide.v2."+scope,JSON.stringify(checkpoint)); saved=true; }
+  catch { /* The session checkpoint remains usable. */ }
+  sessionGuides.set(scope,{checkpoint,saved});
+  return saved;
 }
 
 const state = {
@@ -164,11 +168,11 @@ function routeFromLocation() {
   return routes.includes(requested) ? requested : "overview";
 }
 
-function nativeControlRoute(control) {
-  // The hash changes before the old view is unmounted by hashchange.
-  // A retained Guide control cannot save or announce from a departing view.
-  return view.contains(control) && routeFromLocation()===state.view ? state.view : null;
+function ownsCurrentControl(control,route) {
+  // A hash change precedes unmounting this view and all of its actions.
+  return state.view===route && view.contains(control) && routeFromLocation()===route;
 }
+const nativeControlRoute=control=>ownsCurrentControl(control,state.view)?state.view:null;
 
 function focusIdentity(node = document.activeElement) {
   if (!view.contains(node) || node === view) return null;
@@ -294,12 +298,17 @@ function syncRefresh(button) {
   setDisabled(button,refreshDisabled(state));
 }
 
-let renderedInventory=null, renderedActivityRoute;
+let renderedInventory=null, renderedActivityRoute, renderedGuideSaveFailed, renderedWelcomeReady;
 function syncOverview() {
   const activity=overviewActivity(state);
+  const guideSaveFailed=sessionGuides.get(activeScope())?.saved===false;
+  const welcomeReady=guideCheckpointState()==="ready";
   if (renderedRoute !== "overview") {
-    // Guide progress changes only while that route is open.
-    view.innerHTML = overview(state,state.platform==="windows"?targetPicker():"",activity);
+    view.innerHTML = overview(state,state.platform==="windows"?targetPicker():"",activity,{
+      guideStorageNotice:guideSaveFailed?guideSaveFailure:"",welcomeDismissDisabled:!welcomeReady
+    });
+    renderedGuideSaveFailed=guideSaveFailed;
+    renderedWelcomeReady=welcomeReady;
     renderedInventory=overviewInventory(state);
     renderedActivityRoute=activity.route;
     return;
@@ -315,6 +324,16 @@ function syncOverview() {
   writeText(view.querySelector("#session-guide-position"),finished?"Guide complete":(step+1)+" of "+guideSteps.length+" steps");
   const welcome=view.querySelector(".orientation");
   if (welcome.hidden!==Boolean(finished||skipped||step)) welcome.hidden=Boolean(finished||skipped||step);
+  if (renderedWelcomeReady!==welcomeReady) {
+    welcome.querySelector('[data-action="pause-intro"]').disabled=!welcomeReady;
+    renderedWelcomeReady=welcomeReady;
+  }
+  if (renderedGuideSaveFailed!==guideSaveFailed) {
+    if (guideSaveFailed) row.insertAdjacentHTML("afterend",overviewGuideStorage(guideSaveFailure));
+    else view.querySelector("#overview-guide-storage")?.remove();
+    row.setAttribute("aria-describedby",guideSaveFailed?"session-guide-position overview-guide-storage":"session-guide-position");
+    renderedGuideSaveFailed=guideSaveFailed;
+  }
   const visibleInventory=overviewInventory(state),inventory=visibleInventory??noInventory();
   if (visibleInventory!==renderedInventory) {
     const panel=view.querySelector("#overview-inventory-items"),wasOpen=panel.querySelector("details")?.open;
@@ -1036,27 +1055,35 @@ function handleAction(action,trusted,control) {
     renderSelection();
     document.getElementById("catalog-search")?.focus();
   }
-  if (state.view==="overview" && action==="pause-intro") {state.guide.skipped=true;saveGuide();render();view.focus({preventScroll:true});announce("Welcome dismissed. Guided setup is always in navigation.");}
+  if (action==="pause-intro" && trusted && ownsCurrentControl(control,"overview") &&
+      !control.closest("[hidden]") && guideCheckpointState()==="ready") {
+    state.guide.skipped=true;
+    const saved=saveGuide();
+    render();
+    view.focus({preventScroll:true});
+    const outcome="Welcome dismissed. Guided setup is always in navigation.";
+    announce(saved?outcome:outcome+" "+guideSaveFailure);
+  }
   if (state.view === "guide" && (action === "finish" || action === "skip")) {
-    if (!trusted || !canChangeGuideCheckpoint() || (action==="finish" && state.guide.step!==finalStep)) return;
+    if (!trusted || !ownsCurrentControl(control,"guide") || !canChangeGuideCheckpoint() || (action==="finish" && state.guide.step!==finalStep)) return;
     state.guide.finished = action === "finish" || state.guide.finished;
     state.guide.skipped = action === "skip";
     const saved=saveGuide();
     navigate("overview");
-    if (!saved) announce((action==="finish"?"Guide finished.":"Guide paused.")+" Progress is kept for this session only.");
+    if (!saved) announce((action==="finish"?"Guide finished.":"Guide paused.")+" "+guideSaveFailure);
     else announce(action === "finish" ? "Guide finished. You can reopen it anytime." : "Guide paused. Your place is saved on this device.");
   }
 }
 
-function selectGuideStep(value) {
+function selectGuideStep(value,control) {
   const step=Number(value);
-  if (state.view!=="guide" || !canChangeGuideCheckpoint() || !/^[0-9]+$/.test(value) || step>finalStep) return;
+  if (!ownsCurrentControl(control,"guide") || !canChangeGuideCheckpoint() || !/^[0-9]+$/.test(value) || step>finalStep) return;
   state.guide.step=step;
   state.guide.skipped=false;
   const saved=saveGuide();
   render();
   document.getElementById("guide-step-title").focus();
-  if (!saved) announce("Guide progress is kept for this session only.");
+  if (!saved) announce(guideSaveFailure);
 }
 
 document.addEventListener("click", event => {
@@ -1095,7 +1122,7 @@ document.addEventListener("click", event => {
     const ids=terminal==="update"?state.catalog.map(item=>item.id).filter(id=>state.selected.has(id)):[];
     if (terminal!=="update" || (ids.length && !catalogMount?.conflicted)) void terminalReview.open(terminal,ids,control);
   }
-  if (event.isTrusted && step !== undefined) selectGuideStep(step);
+  if (event.isTrusted && step !== undefined) selectGuideStep(step,control);
   if (event.isTrusted && dialog === "close") terminalReview.close();
   if (event.isTrusted && dialog === "launch") void terminalReview.launch();
 });
@@ -1110,7 +1137,7 @@ view.addEventListener("input", event => {
 });
 view.addEventListener("change", event => {
   const target = event.target;
-  if (target.id === "host-guide-step") { if (event.isTrusted) selectGuideStep(target.value); return; }
+  if (target.id === "host-guide-step") { if (event.isTrusted) selectGuideStep(target.value,target); return; }
   if (target.id === "native-guide-step") {
     if (event.isTrusted && nativeSelected()) windowsView?.handle("step",target.value,target,nativeControlRoute(target));
     return;

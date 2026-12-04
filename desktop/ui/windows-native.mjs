@@ -1,4 +1,4 @@
-import {chapter,controlRoom,guideControls,firstAnswerLink} from "./workbench.mjs";
+import {chapter,controlRoom,guideControls,firstAnswerLink,guideSaveFailure as guideSessionNotice} from "./workbench.mjs";
 // Loaded only by the Windows workbench. Recipe IDs are backend verbs, not
 // commands, paths or URLs; the Windows engine revalidates every operation.
 import {banner,esc,frameDiagnosticsPanel} from "./presentation.mjs";
@@ -45,7 +45,6 @@ function outcomeTitle(operation,result,kind) {
   return copy.failed;
 }
 const steps = ["Choose where to run","Check this PC","Review native setup","Verify and discover software"];
-const guideSessionNotice = "Rusty Stack couldn’t save this guide checkpoint. You can continue, but reopening may return to the last saved step.";
 const guideRecoveryNotice = "Guide progress is saved on this device again.";
 const observedLabels = Object.freeze({
   notChecked:"Not checked",notInstalled:"Not installed",present:"Detected",incomplete:"Needs attention"
