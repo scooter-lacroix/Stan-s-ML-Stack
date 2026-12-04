@@ -643,7 +643,7 @@ async function runNativeQa() {
     await recordOrdinaryModelsAfterTiming();
     evidence.completed = true;
     await save();
-    console.log("Installed Windows functional QA passed using stock UIA; Windows 60-Hz evidence is assessed separately.");
+    console.log("Installed Windows basic keyboard routes and owned window captures verified with stock UIA. Idle process counters sampled; independent native product and frame gates are reported separately.");
     const parts = evidence.uiaFrame?.partsAccessibility;
     if (parts?.status === "failed") {
       console.error("Windows readonly report parts accessibility failed independently: " + parts.reason);
@@ -754,7 +754,7 @@ async function runNativeQa() {
   await recordOrdinaryModelsAfterTiming();
   evidence.completed = true;
   await save();
-  console.log("Installed Windows functional QA passed with native WebView2. The active Windows frame evidence is assessed separately.");
+  console.log("Installed Windows basic routes, keyboard navigation, and layout verified with the owned WebView2. Independent native product and frame gates are reported separately.");
 }
 
 try { await runNativeQa(); }
