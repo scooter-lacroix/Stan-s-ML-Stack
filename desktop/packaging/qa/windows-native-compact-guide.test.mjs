@@ -5,7 +5,8 @@ import {compactGuideEvidence,isCompactGuideClient} from "./windows-native-compac
 const windowSample=()=>({identity:{pid:18,hwnd:"0xAB",title:"Rusty Stack"},withinWorkArea:true,
   clientX:-115,clientY:30,clientWidth:750,clientHeight:600,dpi:120});
 const owned=()=>({route:"CompactGuide",schema:1,status:"verified-native-client",stage:"complete",
-  viewport:{width:750,height:600,dpi:120},targetSelection:"SelectionPattern",stepNavigation:true,pauseResume:"verified",
+  viewport:{width:750,height:600,dpi:120},targetSelection:"SelectionPattern",stepNavigation:true,
+  pauseResume:"verified",pauseResumeStage:"complete",
   controls:Object.fromEntries(["title","body","stepPicker","executionTarget","continueButton"].map((name,i)=>
     [name,{left:14,top:i*32+40,right:286,bottom:i*32+68}]))});
 
@@ -19,6 +20,7 @@ test("a matching physical client and exact UIA bounds verify independently of CS
   assert.deepEqual(ordinary.nativeClient,{physicalWidth:750,physicalHeight:600,dpi:120,widthDip:600,heightDip:480});
   assert.equal(ordinary.cssLayoutViewport,null);
   assert.equal(ordinary.pauseResume,"verified");
+  assert.equal(ordinary.pauseResumeStage,"complete");
   assert.equal(ordinary.stepSelectedByKeyboard,true);
   assert.doesNotMatch(JSON.stringify(ordinary),/0xAB|private|extra|-115/);
   const css=compactGuideEvidence(raw,before,before,18,{clientWidth:585,clientHeight:480,private:"discard"});
@@ -50,11 +52,45 @@ test("reports bounded missing-provider evidence without changing timing or claim
   const failed=compactGuideEvidence(raw,before,before,18);
   assert.equal(failed.stage,"first-step");
   assert.equal(failed.stepSelectedByKeyboard,false);
+  assert.equal(failed.pauseResume,"not-attempted");
+  assert.equal(failed.pauseResumeStage,"not-attempted");
   assert.equal(failed.controls,null);
   assert.doesNotMatch(JSON.stringify(failed),/private/);
   raw.stage="C:/private";
   assert.equal(compactGuideEvidence(raw,before,before,18).stage,"owned-uia-unavailable");
-  assert.equal(compactGuideEvidence({...owned(),pauseResume:"unverified"},before,before,18).status,"verified-native-client");
+});
+
+test("keeps each allowlisted Pause/Resume failure independent of the verified compact gate",()=>{
+  const before=windowSample();
+  for (const stage of ["pause-control","pause-activation","workspace-route",
+    "checkpoint-scope","resume-link","resume-activation","resumed-lesson"]) {
+    const raw={...owned(),pauseResume:"unverified",pauseResumeStage:stage};
+    const report=compactGuideEvidence(raw,before,before,18);
+    assert.equal(report.status,"verified-native-client");
+    assert.equal(report.stepSelectedByKeyboard,true);
+    assert.deepEqual(report.controls,raw.controls);
+    assert.equal(report.pauseResume,"unverified");
+    assert.equal(report.pauseResumeStage,stage);
+  }
+});
+
+test("missing, conflicting and unbounded Pause/Resume stages cannot claim a roundtrip or export raw text",()=>{
+  const before=windowSample();
+  for (const [status,stage] of [
+    ["verified",undefined],["verified","checkpoint-scope"],["unverified","complete"],
+    ["unverified","not-attempted"],["unverified","C:/private/provider-message"],
+    ["verified",{stage:"complete",private:"do not copy"}]
+  ]) {
+    const raw={...owned(),pauseResume:status,pauseResumeStage:stage};
+    const report=compactGuideEvidence(raw,before,before,18);
+    assert.equal(report.status,"verified-native-client");
+    assert.equal(report.pauseResume,"unverified");
+    assert.equal(report.pauseResumeStage,"invalid-uia-receipt");
+    assert.doesNotMatch(JSON.stringify(report),/private|provider-message/);
+  }
+  const mismatched=compactGuideEvidence(owned(),before,{...before,clientY:31},18);
+  assert.equal(mismatched.pauseResume,"not-attempted");
+  assert.equal(mismatched.pauseResumeStage,"not-attempted");
 });
 
 test("keeps observed clipping separate from absent or mismatched provider data",()=>{

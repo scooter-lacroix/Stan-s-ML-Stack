@@ -575,7 +575,9 @@ async function recordCompactGuideAfterTiming() {
     }
   } catch { /* Geometry or UIA is independently unverified. */ }
   evidence.compactGuide=compactGuideEvidence(report,before,after,app.pid,layout);
-  console.log("Installed Windows compact Guide: "+evidence.compactGuide.status+" ("+evidence.compactGuide.stage+").");
+  const guide=evidence.compactGuide;
+  console.log("Installed Windows compact Guide: "+guide.status+" ("+guide.stage+"); Pause/Resume: "+
+    guide.pauseResume+" ("+guide.pauseResumeStage+").");
 }
 
 async function runNativeQa() {

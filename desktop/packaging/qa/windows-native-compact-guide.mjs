@@ -2,6 +2,8 @@
 const dimensions = Object.freeze({width:600,height:480});
 const stages = new Set(["open-guide","first-step","compact-controls","client-geometry",
   "native-target-selection","trusted-step-selection","complete"]);
+const pauseResumeFailureStages = new Set(["pause-control","pause-activation","workspace-route",
+  "checkpoint-scope","resume-link","resume-activation","resumed-lesson"]);
 const controls = ["title","body","stepPicker","executionTarget","continueButton"];
 const integer = value => Number.isSafeInteger(value) && value>=0 && value<=32_768;
 
@@ -15,7 +17,8 @@ export function isCompactGuideClient(sample,ownerPid) {
 
 export function compactGuideEvidence(raw,before,after,ownerPid,layout) {
   const result={schema:1,status:"unverified",stage:"resize-or-owned-geometry",
-    nativeClient:null,controls:null,stepSelectedByKeyboard:false,pauseResume:"not-attempted",cssLayoutViewport:null};
+    nativeClient:null,controls:null,stepSelectedByKeyboard:false,
+    pauseResume:"not-attempted",pauseResumeStage:"not-attempted",cssLayoutViewport:null};
   if (!isCompactGuideClient(before,ownerPid) || !isCompactGuideClient(after,ownerPid) ||
       before.identity.hwnd!==after.identity.hwnd ||
       !["clientX","clientY","clientWidth","clientHeight","dpi"].every(key=>Number.isSafeInteger(before[key])&&before[key]===after[key])) {
@@ -52,7 +55,16 @@ export function compactGuideEvidence(raw,before,after,ownerPid,layout) {
   result.controls=boxes;
   result.targetSelection=raw.targetSelection;
   result.stepSelectedByKeyboard=true;
-  result.pauseResume=raw.pauseResume;
+  // An unsupported or inconsistent optional witness does not erase real
+  // compact geometry and step navigation, or become a positive resume result.
+  if (raw.pauseResume==="verified" && raw.pauseResumeStage==="complete") {
+    result.pauseResume="verified";
+    result.pauseResumeStage="complete";
+  } else {
+    result.pauseResume="unverified";
+    result.pauseResumeStage=raw.pauseResume==="unverified" && pauseResumeFailureStages.has(raw.pauseResumeStage)
+      ? raw.pauseResumeStage : "invalid-uia-receipt";
+  }
   // Keep CDP's actual value distinct from window DIPs; a scrollbar can make
   // these dimensions differ. No page evaluation, emulation or CSS claim if absent.
   if (integer(layout?.clientWidth) && layout.clientWidth>0 && integer(layout?.clientHeight) && layout.clientHeight>0) {

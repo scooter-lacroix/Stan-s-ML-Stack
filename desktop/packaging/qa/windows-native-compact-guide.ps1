@@ -75,32 +75,41 @@ function Read-CompactGuideWindowsTarget {
 }
 
 function Invoke-CompactGuideResume {
-    param ($Second,[string] $SecondInstruction)
+    param ($Second,[string] $SecondInstruction,[hashtable] $Result)
+    $Result.pauseResumeStage = 'pause-control'
     $pause = Find-CompactGuideControl $Second.main 'Pause guide' 'Button'
     if ($null -eq $pause -or -not $pause.Current.IsEnabled -or -not $pause.Current.IsKeyboardFocusable) {
         throw 'The exact Guide pause control is not available.'
     }
+    $Result.pauseResumeStage = 'pause-activation'
     Focus-AndPressEnter $pause 'Pause guide'
+    $Result.pauseResumeStage = 'workspace-route'
     $overview = Wait-WhileForeground { Find-OwnedRouteTitle 'Control room' } 'Guide pause returns to the Workspace'
     $resume = Wait-WhileForeground {
+        # The scope and link remain one owned observation on each poll.
+        $Result.pauseResumeStage = 'checkpoint-scope'
         $checkpoint = Find-ExactNamedScope 'Setup checkpoint' 'Check this PC'
         if (Test-CompactGuideDescendant $overview $checkpoint) {
+            $Result.pauseResumeStage = 'resume-link'
             Find-CompactGuideControl $checkpoint @('Resume guided setup Step 2 of 4','Resume guided setup') 'Hyperlink'
         }
     } 'the exact owned Guide checkpoint link'
     if (-not $resume.Current.IsEnabled -or -not $resume.Current.IsKeyboardFocusable) {
         throw 'The exact Guide resume control is not available.'
     }
+    $Result.pauseResumeStage = 'resume-activation'
     Focus-AndPressEnter $resume 'Resume guided setup'
+    $Result.pauseResumeStage = 'resumed-lesson'
     $null = Wait-WhileForeground {
         $lesson = Find-CompactGuideLesson 'Check this PC' 'Back' $SecondInstruction
         if ($lesson) { Find-CompactGuideControl $lesson.main 'Guide step 2 of 4' 'ComboBox' }
     } 'the saved second native Guide step'
+    $Result.pauseResumeStage = 'complete'
 }
 
 function Invoke-CompactGuide {
     $result = @{route='CompactGuide';schema=1;status='unverified';stage='open-guide';
-        viewport=$null;controls=$null;targetSelection=$null;stepNavigation=$false;pauseResume='not-attempted'}
+        viewport=$null;controls=$null;targetSelection=$null;stepNavigation=$false;pauseResume='not-attempted';pauseResumeStage='not-attempted'}
     $firstInstruction = 'Choose Windows (this PC) to run tools directly in Windows. Use Existing WSL 2 only for a Linux distribution you already set up.'
     $secondInstruction = 'A read-only scan looks for the approved packages this build knows how to check. It does not install drivers or request administrator approval. An unlisted component is not evidence your hardware is unsupported.'
     try {
@@ -167,7 +176,7 @@ function Invoke-CompactGuide {
         $result.status = 'verified-native-client'
         $result.stage = 'complete'
         try {
-            Invoke-CompactGuideResume $second $secondInstruction
+            Invoke-CompactGuideResume $second $secondInstruction $result
             $result.pauseResume = 'verified'
         } catch { $result.pauseResume = 'unverified' }
     } catch {
