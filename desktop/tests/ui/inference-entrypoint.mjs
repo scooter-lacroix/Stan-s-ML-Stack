@@ -48,6 +48,8 @@ const selectedID="gguf-"+(25).toString(16).padStart(64,"0");
 const verifiedName="unsloth/Inference-Fixture-25";
 const serviceID="a".repeat(32);
 const detached="Finish any install or update you already opened in a terminal before starting. Desktop cannot see when an external terminal finishes.";
+const runtimeFileReceipt="Finished checking the pinned Rusty Llama files. Starting checks the bytes again; no service, GPU, or model was tested.";
+const runtimeFileMismatch="The fixture runtime files did not match the pinned build.";
 // These receipts and replies are illustrative inputs only: no model files,
 // hardware or runtime operated. Keep the literal-HTML regression independent.
 const example=Object.freeze({
@@ -63,7 +65,7 @@ const example=Object.freeze({
   ]
 });
 
-async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,observedTuning=false,staleLookup=false,tuneReady=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,profileFocusFixture=false,storageState}={}) {
+async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,observedTuning=false,staleLookup=false,tuneReady=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,profileFocusFixture=false,runtimeProofFixture=null,storageState}={}) {
   const page=await browser.newPage({viewport:{width,height},deviceScaleFactor:dpr,forcedColors:forced,colorScheme,reducedMotion:"reduce",storageState});
   const observed={page,requests:[],external:[],errors:[],route,system,width,height,dpr,forced,colorScheme,workedExample,textSize};
   page.on("pageerror",error=>observed.errors.push(error.message));
@@ -79,7 +81,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     const body=url.pathname==="/app.css"&&overrides?Buffer.concat([item.body,Buffer.from("\n"+overrides)]):item.body;
     return request.fulfill({...item,body,headers:{"Content-Security-Policy":csp}});
   });
-  await page.addInitScript(({catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example,presetFixture,profileFocusFixture})=>{
+  await page.addInitScript(({catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example,presetFixture,profileFocusFixture,runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch})=>{
     const api=window.inferenceQa={calls:[],csp:[],stream:null,start:null,run:null,watch:null,reviewOrdinal:0};
     window.addEventListener("securitypolicyviolation",event=>api.csp.push([event.effectiveDirective,event.blockedURI]));
     const windows=system==="windows"||system==="wsl2", flatpak=system==="flatpak";
@@ -166,7 +168,8 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       api.run.resolve({id:plan.id,target:plan.target,workload:plan.workload,cancelled:false,cases});
       api.run=null;
     };
-    const summary=(name,args)=>name==="inference_service_watch"?{channel:typeof args.events?.onmessage==="function"}:
+    const summary=(name,args)=>name==="inference_service_watch"||(runtimeProofFixture&&name==="inference_runtime_verify")?
+      {channel:typeof args.events?.onmessage==="function"}:
       name==="model_verify"?{handle:args.handle}:name==="inference_chat_stream"?{requestId:args.requestId}:name==="inference_tuning_run"?{planId:args.planId,confirmed:args.confirmed,memoryAcknowledged:args.memoryAcknowledged}:args??null;
     window.__TAURI__={core:{Channel:class{},async invoke(name,args){
       api.calls.push([name,summary(name,args)]);
@@ -208,11 +211,19 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           return row;
         }
         case "inference_service_inventory":
-          return {nativeLocalSupported:true,backends:[presetFixture?
-            {...artifact,state:"detected",detail:"Managed files present. Their contents have not been checked.",provenance:null}:
-            artifact,other]};
+          return {nativeLocalSupported:true,backends:[runtimeProofFixture==="missing"?
+            {...artifact,state:"missing",detail:"The managed Rusty Llama files are not installed.",provenance:null,options:[]}:
+            presetFixture||runtimeProofFixture==="detected"?
+              {...artifact,state:"detected",detail:"Managed files present. Their contents have not been checked.",provenance:null}:
+              artifact,other]};
         case "inference_runtime_verify":{
-          if(!presetFixture||typeof args.events?.onmessage!=="function")break;
+          if(typeof args.events?.onmessage!=="function")break;
+          if(runtimeProofFixture==="detected"){
+            args.events.onmessage({id:(++api.reviewOrdinal).toString(16).padStart(32,"0")});
+            if(api.runtimeProofMismatch)throw Error(runtimeFileMismatch);
+            return {...artifact,detail:runtimeFileReceipt};
+          }
+          if(!presetFixture)break;
           const id=(api.presetFileOrdinal=(api.presetFileOrdinal??0)+1).toString(16).padStart(32,"0");
           if(api.presetRuntimeUnavailable)throw Error("The test runtime files are no longer available.");
           const verified={...artifact,provenance:{...artifact.provenance,
@@ -324,7 +335,8 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       }
       throw Error("Missing or malformed fixture IPC: "+name);
     }}};
-  },{catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example:workedExample?example:null,presetFixture,profileFocusFixture});
+  },{catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example:workedExample?example:null,presetFixture,profileFocusFixture,
+    runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch});
   if(process.env.AXE_CORE)await page.addInitScript({path:process.env.AXE_CORE});
   await page.goto(origin+"/#"+route);
   try {await page.waitForFunction(()=>window.inferenceQa.calls.some(([key])=>key==="ui_ready"));}
@@ -999,7 +1011,7 @@ try{
       if(width===600)assert.ok(start.buttonTop>=0&&start.buttonBottom<=480,"First real instruction and action fit the desktop minimum.");
       await layout(page,label);
       await snap(page,label);
-      const recovery=text(page,"If the runtime is missing");
+      const recovery=text(page,"If verification is unavailable or fails");
       await recovery.press("Enter");
       const visibleCta=page.locator(".first-answer-steps details[open]").getByRole("link",{name:"Component library"});
       await visibleCta.waitFor();
@@ -1063,6 +1075,83 @@ try{
       await fire(page,"chat","done",undefined,"stop");
       await text(page,"The CPU prepares the prompt; the GPU can accelerate model layers.").waitFor();
       await snap(page,label+"-mock-reply");
+    });
+  }
+  await test("first-answer-discovery-is-not-runtime-file-proof",{route:"first-answer",runtimeProofFixture:"detected"},async ({page})=>{
+    const layer=page.locator(".first-answer-steps > li").first();
+    const lesson=layer.locator(":scope > .first-answer-lesson");
+    const disclosure=layer.locator(":scope > details");
+    const discovery=page.locator("#inference-backend-list");
+    const inventoryCard=page.locator(".inference-backend-panel");
+    const check=role(inventoryCard,"Verify runtime files");
+    const checkReady=inventoryCard.locator('#inference-runtime-check-action[aria-disabled="false"]');
+    const refresh=role(inventoryCard,"Refresh inventory");
+    const note=page.locator("#inference-runtime-check-status"),badge=text(discovery,"Files found, not checked");
+    const command="inference_runtime_verify", inventory="inference_service_inventory";
+    await text(lesson,"Verify runtime files").waitFor();
+    await text(lesson,"Finished checking the pinned Rusty Llama files").waitFor();
+    assert.deepEqual((await calls(page)).filter(([name])=>/^(inference_|model_)/.test(name)),[]);
+    await text(disclosure,"If verification is unavailable or fails").press("Enter");
+    const recovery=layer.locator(":scope > details[open]");
+    await text(recovery,"Refresh inventory").waitFor();
+    await recovery.locator("p").filter({hasText:"does not test your GPU or tell you whether a model fits in memory"}).waitFor();
+    await role(lesson,"Check available runtimes","link").press("Enter");
+    await head(page,"Inference services").waitFor();
+    await badge.waitFor();
+    await inventoryCard.locator("#inference-inventory-refresh:enabled").waitFor();
+    const before=(await calls(page,inventory)).length;
+    await refresh.press("Enter");
+    await expectCalls(page,inventory,before+1);
+    await checkReady.waitFor();
+    await badge.waitFor();
+    assert.equal(await note.textContent(),"");
+    assert.deepEqual(await calls(page,command),[],"Refresh does not verify the contents.");
+
+    await page.evaluate(()=>{window.inferenceQa.runtimeProofMismatch=true;});
+    await check.press("Enter");
+    await note.filter({hasText:runtimeFileMismatch}).waitFor();
+    assert.equal(await note.textContent(),runtimeFileMismatch);
+    assert.deepEqual(await calls(page,command),[[command,{channel:true}]]);
+    await page.evaluate(()=>{window.inferenceQa.runtimeProofMismatch=false;});
+    await checkReady.waitFor();
+    await check.press("Enter");
+    await note.filter({hasText:runtimeFileReceipt}).waitFor();
+    assert.equal(await note.textContent(),runtimeFileReceipt);
+    assert.equal(await focused(check),true);
+    await badge.waitFor();
+    assert.deepEqual(await calls(page,command),[[command,{channel:true}],[command,{channel:true}]]);
+    assert.deepEqual((await calls(page)).filter(([name])=>/^(inference_service_(review|start)|model_(search|download)|open_host_terminal)/.test(name)),[]);
+  });
+  for(const [state,ready] of [["missing",false],["detected",true]]) {
+    await test("first-answer-no-runtime-proof-"+(ready?"busy":state),{route:"first-answer",runtimeProofFixture:state,ready},async ({page})=>{
+      const layer=page.locator(".first-answer-steps > li").first();
+      const disclosure=layer.locator(":scope > details");
+      await text(disclosure,"If verification is unavailable or fails").press("Enter");
+      const recovery=layer.locator(":scope > details[open]");
+      await recovery.locator("p").filter({hasText:"stop this walkthrough without downloading a model"}).waitFor();
+      if(ready) {
+        await recovery.locator("p").filter({hasText:"choose Stop service when you are done using it, then verify"}).waitFor();
+      }
+      await role(layer.locator(":scope > .first-answer-lesson"),"Check available runtimes","link").press("Enter");
+      await head(page,"Inference services").waitFor();
+      const discovery=page.locator("#inference-backend-list");
+      await text(discovery,ready?"Files found, not checked":"Not found").waitFor();
+      const verify=role(page.locator(".inference-backend-panel"),"Verify runtime files");
+      if(ready){
+        await page.locator("#inference-service-state-title").filter({hasText:"Ready for requests"}).waitFor();
+        await role(page,"Stop service").waitFor();
+        await verify.waitFor();
+        assert.equal(await verify.getAttribute("aria-disabled"),"true");
+        await verify.press("Enter");
+        await settle(page);
+      } else {
+        assert.equal(await page.locator("#inference-runtime-check").isHidden(),true);
+        assert.equal(await verify.count(),0);
+      }
+      assert.equal(await page.locator("#inference-runtime-check-status").textContent(),"");
+      assert.deepEqual(await calls(page,"inference_runtime_verify"),[]);
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      assert.deepEqual(await calls(page,"inference_service_stop"),[]);
     });
   }
   for(const [system,reason] of [

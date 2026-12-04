@@ -1,9 +1,11 @@
 import {esc} from "./text.mjs";
 import {chapter,firstAnswerPrompt} from "./workbench.mjs";
 
-function lesson(title,description,action,recoveryTitle="",recovery="") {
+function lesson(title,description,action,recoveryTitle="",recovery=[]) {
   return '<li><div class="first-answer-lesson"><div><h2>'+title+'</h2><p>'+description+'</p></div>'+action+'</div>'
-    +(recovery?'<details><summary>'+recoveryTitle+'</summary><p>'+recovery+'</p></details>':'')+'</li>';
+    +(recovery.length?'<details><summary>'+recoveryTitle+'</summary>'
+      +recovery.map(paragraph=>'<p>'+paragraph+'</p>').join("")
+      +'</details>':'')+'</li>';
 }
 
 export function firstAnswerGuide({scope,unavailableReason}) {
@@ -31,20 +33,23 @@ export function firstAnswerGuide({scope,unavailableReason}) {
   return open+'<p class="first-answer-target"><strong>Native Linux Desktop</strong> · Check availability before installing.</p>'
     +'<ol class="first-answer-steps" aria-label="First answer steps">'
     +lesson("Check the runtime",
-      "A runtime is the program that runs a model. In Inference services, check whether <strong>Rusty llama.cpp</strong> is available. That is Rusty Stack’s verified build. A verified runtime does not guarantee that a model will load.",
-      '<a class="button secondary" href="#services">Check available runtimes</a>',"If the runtime is missing",
-      'Follow <a href="#guide">Guided setup</a> to connect the CLI and review the <strong>llama.cpp</strong> entry in the <a href="#components">Component library</a>. Finish any installer before returning to Inference services and choosing <strong>Refresh inventory</strong>. If Desktop still cannot verify the exact build, read the reason and stop before downloading a model for this walkthrough.')
+      "In Inference services, choose <strong>Verify runtime files</strong> for <strong>Rusty llama.cpp</strong>. Wait for <strong>Finished checking the pinned Rusty Llama files</strong> before downloading a model.",
+      '<a class="button secondary" href="#services">Check available runtimes</a>',"If verification is unavailable or fails",
+      [
+        'Rusty llama.cpp is the program that runs the model. <strong>Refresh inventory</strong> only looks for files. <strong>Files found, not checked</strong> does not prove they match the expected build. Read the result below <strong>Verify runtime files</strong>, not the inventory badge. A file check does not test your GPU or tell you whether a model fits in memory.',
+        'If the button is unavailable, read the status. Wait for an active benchmark or other operation to finish. If a service is running, choose <strong>Stop service</strong> when you are done using it, then verify. For missing files, open <a href="#guide">Guided setup</a> and review <strong>llama.cpp</strong> in the <a href="#components">Component library</a>. Finish the installer, then refresh and verify. If the check fails, fix the problem shown before retrying. If you cannot get a successful check, stop this walkthrough without downloading a model.'
+      ])
     +lesson("Pick a small instruction model",
       "Start with a public model marked <strong>Instruct</strong> by its publisher. Review its license and a smaller <strong>GGUF</strong> variant. GGUF is the format for the local model files. Quantization uses fewer bits to store weights; smaller files cost less disk space but may trade away quality. File size is not the full memory requirement.",
       '<a class="button ghost" href="#marketplace">Browse model marketplace</a>',"If you have a model or the download stops",
-      'In the <a href="#models">Model library</a>, choose <strong>Verify files</strong> before <strong>Choose for Services</strong>. For a new download, use the Marketplace review to check the publisher, available space, and exact files first. If it pauses, use the Downloads tab to review what can resume.')
+      ['In the <a href="#models">Model library</a>, choose <strong>Verify files</strong> before <strong>Choose for Services</strong>. For a new download, use the Marketplace review to check the publisher, available space, and exact files first. If it pauses, use the Downloads tab to review what can resume.'])
     +lesson("Review the local service",
       "Choose the verified runtime and model, leave advanced settings at their defaults, and review the launch. A service holds the model in memory. Wait for <strong>Ready for requests</strong>, not just <strong>Starting</strong>.",
       '<a class="button ghost" href="#services">Go to service launch</a>',"If the model does not become ready",
-      "Read the status and recent logs before retrying. A model’s prompt format is how it expects conversation to be written. If Desktop cannot verify it, check the publisher’s instructions before choosing a built-in format; do not guess. If memory is insufficient, review a smaller verified model.")
+      ["Read the status and recent logs before retrying. A model’s prompt format is how it expects conversation to be written. If Desktop cannot verify it, check the publisher’s instructions before choosing a built-in format; do not guess. If memory is insufficient, review a smaller verified model."])
     +lesson("Send one safe example",
       'In Playground choose <strong>Use example prompt</strong>, read or edit it, then choose <strong>Send prompt</strong>. A reply is the observed result; visiting these pages does not complete the walkthrough. Use a non-sensitive question for this check.',
       '<a class="button ghost" href="#playground">Open Playground</a>',"See the example or recover a stopped response",
-      '<q>'+esc(firstAnswerPrompt)+'</q> If sending is unavailable or a reply fails, check that the same service is still ready. You can cancel a response in Playground without stopping the service. Choose <strong>Stop service</strong> in Inference services when finished to release its resources.')
+      ['<q>'+esc(firstAnswerPrompt)+'</q> If sending is unavailable or a reply fails, check that the same service is still ready. You can cancel a response in Playground without stopping the service. Choose <strong>Stop service</strong> in Inference services when finished to release its resources.'])
     +'</ol><div class="first-answer-return">'+back+'</div></article>';
 }
