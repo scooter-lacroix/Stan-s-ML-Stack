@@ -32,6 +32,9 @@ const button=(page,name)=>page.getByRole("button",{name,exact:true});
 const link=(page,name)=>page.getByRole("link",{name,exact:true});
 const focused=node=>node.evaluate(node=>node.isConnected && node===document.activeElement);
 const checkpoint=page=>page.locator("#guide-checkpoint-status");
+const retrying="Retrying the desktop connection…";
+const startupError=/The desktop connection did not open/;
+const retryButton=page=>button(page,"Retry desktop connection");
 const calls=page=>page.evaluate(()=>window.runtimeFixtureCalls);
 const storedCheckpoint=(page,scope)=>page.evaluate(scope=>JSON.parse(localStorage.getItem("rusty-stack.guide.v2."+scope)),scope);
 const lesson=(page,name)=>page.getByRole("heading",{name,exact:true});
@@ -47,8 +50,10 @@ const guidePaint=node=>node.evaluate(el=>{
   const {color,backgroundColor,borderTopColor,cursor,transform}=getComputedStyle(el);
   return {color,backgroundColor,borderTopColor,cursor,transform};
 });
-async function verifyUnavailableGuidePaint(page,next,pause) {
+async function verifyUnavailableGuidePaint(page,next,pause,retry=null) {
   const step=page.locator('.guide-steps button[data-step="0"]');
+  const controls=retry?[next,pause,step,retry]:[next,pause,step];
+  const keyboardTarget=retry??pause;
   const ordinary={color:"rgb(170, 167, 161)",backgroundColor:"rgb(32, 33, 34)",borderTopColor:"rgb(69, 70, 70)",
     cursor:"not-allowed",transform:"none"};
   for (const forcedColors of ["none","active"]) {
@@ -71,21 +76,23 @@ async function verifyUnavailableGuidePaint(page,next,pause) {
       expected={...ordinary,...system};
     }
     await page.mouse.move(0,0);
-    for (const control of [next,pause,step]) {
+    for (const control of controls) {
       assert.deepEqual(await guidePaint(control),expected);
       await control.hover();
       assert.deepEqual(await guidePaint(control),expected,"An unavailable Guide control must not switch to the active hover colors.");
     }
-    await next.hover();
+    const pressTarget=retry??next;
+    await pressTarget.hover();
     await page.mouse.down();
     try {
-      assert.deepEqual(await guidePaint(next),expected,"An unavailable Continue must not shift when pressed.");
+      assert.deepEqual(await guidePaint(pressTarget),expected,"An unavailable Guide action must not shift when pressed.");
     } finally {await page.mouse.up();}
     await page.mouse.move(0,0);
-    await page.locator("#view").focus();
+    await (retry??page.locator("#view")).focus();
     await page.keyboard.press("Tab");
-    assert.equal(await focused(pause),true,"The unavailable control stays reachable by keyboard.");
-    assert.deepEqual(await pause.evaluate(node=>{
+    if(retry)await page.keyboard.press("Shift+Tab");
+    assert.equal(await focused(keyboardTarget),true,"The unavailable control stays reachable by keyboard.");
+    assert.deepEqual(await keyboardTarget.evaluate(node=>{
       const {outlineWidth,outlineOffset,outlineStyle}=getComputedStyle(node);
       return [node.matches(":focus-visible"),outlineWidth,outlineOffset,outlineStyle];
     }),[true,"2px","3px","solid"]);
@@ -114,6 +121,7 @@ async function verifyGuideStartup(newPage,origin,catalog) {
     assert.equal(await next.getAttribute("aria-disabled"),"true");
     assert.equal(await pause.getAttribute("aria-disabled"),"true");
     assert.equal(await page.locator("#host-guide-step").isDisabled(),true);
+    assert.equal(await retryButton(page).count(),0,"Initial loading must not offer a Retry.");
     await verifyUnavailableGuidePaint(page,next,pause);
     for (const control of [next,pause]) {
       await control.focus();
@@ -128,15 +136,31 @@ async function verifyGuideStartup(newPage,origin,catalog) {
     assert.deepEqual(await calls(page),["startup"]);
 
     await page.evaluate(()=>window.failStartup());
-    await page.getByText(/The desktop connection did not open/).waitFor();
+    await page.getByText(startupError).waitFor();
     assert.equal(await sameRoots(roots),true);
-    const retry=button(page,"Retry desktop connection");
-    await retry.press("Enter");
-    assert.equal(await focused(page.locator("#view")),true,"Retry keeps keyboard focus on the Guide landmark.");
-    await page.getByText("Waiting for Rusty Stack to load your guide progress.",{exact:true}).waitFor();
-    assert.deepEqual(await calls(page),["startup","startup"],"An explicit retry alone requests startup again.");
+    const retry=await retryButton(page).elementHandle();
+    await retry.focus();
+    await page.keyboard.press("Enter");
+    await page.getByText(retrying,{exact:true}).waitFor();
+    assert.equal(await focused(retry),true,"Pending Retry keeps the exact focused button.");
+    assert.equal(await retry.getAttribute("aria-disabled"),"true");
+    assert.equal(await retry.getAttribute("aria-describedby"),"guide-checkpoint-status");
+    await verifyUnavailableGuidePaint(page,next,pause,retry);
+    await page.keyboard.press("Enter");
+    assert.deepEqual(await calls(page),["startup","startup"],"A pending retry cannot request another startup.");
+    await page.evaluate(()=>window.failStartup());
+    await page.getByText(startupError).waitFor();
+    assert.equal(await focused(retry),true,"A repeated failure leaves the same Retry focused and usable.");
+    assert.equal(await retry.getAttribute("aria-disabled"),null);
+    assert.equal(await retry.getAttribute("aria-describedby"),null);
+    assert.deepEqual(await storedCheckpoint(page,"linux"),saved);
+    await page.keyboard.press("Enter");
+    await page.getByText(retrying,{exact:true}).waitFor();
     await page.evaluate(()=>window.completeStartup());
-    await lesson(page,"Check before you change").waitFor();
+    const recovered=lesson(page,"Check before you change");
+    await recovered.waitFor();
+    assert.equal(await focused(recovered),true,"Only the still-focused Retry hands focus to the restored lesson.");
+    assert.equal(await retry.evaluate(node=>node.isConnected),false);
     assert.equal(await checkpoint(page).isHidden(),true);
     assert.equal(await page.locator("#host-guide-step").inputValue(),"2");
     assert.deepEqual(await storedCheckpoint(page,"linux"),saved);
@@ -153,7 +177,7 @@ async function verifyGuideStartup(newPage,origin,catalog) {
     await page.locator("#overview-guide-row").press("Enter");
     await lesson(page,"Install the stack").waitFor();
     assert.deepEqual(await storedCheckpoint(page,"linux"),{step:3,skipped:false,finished:false});
-    assert.deepEqual(await calls(page),["startup","startup","probe_runtime"]);
+    assert.deepEqual(await calls(page),["startup","startup","startup","probe_runtime"]);
   } finally {await page.close();}
 
   const unknown=await runtimePage(newPage,catalog,"unidentified");
@@ -239,8 +263,84 @@ async function verifyFlatpakGuideStartup(newPage,origin,catalog) {
   } finally {await page.close();}
 }
 
+async function verifyRetryOwnership(newPage,origin,catalog) {
+  for (const outcome of ["same lesson","in-Guide control","compact card action","rail","returned","other route"]) {
+    const cardAction=outcome==="compact card action";
+    const differentLesson=outcome==="in-Guide control"||cardAction;
+    const sandbox=differentLesson?"flatpak":"native";
+    const page=await runtimePage(newPage,catalog,"linux",{width:600,height:480},sandbox);
+    try {
+      if(differentLesson)await page.addInitScript(()=>{
+        localStorage.setItem("rusty-stack.guide.v2.flatpak-host",JSON.stringify({step:1,skipped:true,finished:false}));
+      });
+      await page.goto(origin+"/#guide");
+      await page.getByText("Waiting for Rusty Stack to load your guide progress.",{exact:true}).waitFor();
+      await page.evaluate(()=>window.failStartup());
+      await page.getByText(startupError).waitFor();
+      const old=await retryButton(page).elementHandle();
+      await old.focus();
+      await page.keyboard.press("Enter");
+      await page.getByText(retrying,{exact:true}).waitFor();
+      const title=lesson(page,outcome==="other route"?"Control room":"Choose where your tools run");
+      let active=title, oldOther=null;
+      if (differentLesson) {
+        active=cardAction?page.locator(".guide-card > .actions").getByRole("button",{name:"Continue",exact:true})
+          :button(page,"Pause guide");
+        oldOther=await active.elementHandle();
+      }
+      if (outcome==="rail") active=link(page,"Preferences");
+      if (outcome==="returned"||outcome==="other route") {
+        await link(page,"Workspace").press("Enter");
+        await lesson(page,"Control room").waitFor();
+        assert.equal(await old.evaluate(node=>node.isConnected),false);
+        if(outcome==="returned") {
+          await link(page,"Guided setup").press("Enter");
+          await title.waitFor();
+          assert.equal(await retryButton(page).count(),0);
+        }
+        active=page.locator("#view");
+      }
+      let priorScroll;
+      if(cardAction) {
+        // The short first lesson's card Continue is next after the pending Retry.
+        await page.keyboard.press("Tab");
+        assert.equal(await focused(oldOther),true);
+        priorScroll=await page.evaluate(()=>window.scrollY);
+      } else if(outcome!=="same lesson")await active.focus();
+      await page.evaluate(()=>window.completeStartup());
+      await page.waitForFunction(()=>window.runtimeFixtureCalls.includes("probe_runtime"));
+      await page.evaluate(()=>window.completeProbe());
+      assert.equal(await focused(active),true,outcome);
+      if (oldOther) {
+        assert.equal(await oldOther.evaluate(node=>node.isConnected),false);
+        await lesson(page,"Connect the Rusty Stack CLI").waitFor();
+      }
+      if(cardAction) {
+        const visible=await active.evaluate(node=>{
+          const {top,bottom,left,right,width,height}=node.getBoundingClientRect();
+          const viewport=document.documentElement;
+          return {
+            scroll:window.scrollY,
+            inViewport:width>0 && height>0 && top>=0 && bottom<=viewport.clientHeight
+              && left>=0 && right<=viewport.clientWidth,
+            focusVisible:node.matches(":focus-visible")
+          };
+        });
+        assert.ok(visible.scroll>priorScroll,"The real longer lesson must reveal its formerly off-viewport card action.");
+        assert.equal(visible.inViewport,true,"A focused card action outside the compact client is not a pass.");
+        assert.equal(visible.focusVisible,true);
+      }
+      if (outcome==="same lesson") {
+        assert.equal(await old.evaluate(node=>node.isConnected && node.hidden),true);
+      }
+      assert.deepEqual(await calls(page),["startup","startup","probe_runtime"]);
+    } finally {await page.close();}
+  }
+}
+
 export async function verifyStableRuntimeViews(newPage,origin,catalog) {
   await verifyGuideStartup(newPage,origin,catalog);
+  await verifyRetryOwnership(newPage,origin,catalog);
   await verifyFlatpakGuideStartup(newPage,origin,catalog);
   await verifyGuideStartupFocus(newPage,origin,catalog);
   const page=await runtimePage(newPage,catalog,"linux");

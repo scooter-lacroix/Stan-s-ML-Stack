@@ -186,6 +186,7 @@ function refocus(saved) {
 
 let renderedRoute = null;
 let guideStep, guideScope, guideCheckpoint, firstAnswerScope, firstAnswerGuide, firstAnswerLoad;
+let guideRetry=null;
 let catalogMount = null;
 function disposeCatalog() {
   catalogMount?.library.dispose();
@@ -344,6 +345,7 @@ function syncOverview() {
 }
 
 const guideProgressButtons='[data-step],[data-action="skip"],[data-action="finish"]';
+const guideRetrySelector='[data-action="guide-retry"]';
 const guideCheckpointMessages=Object.freeze({
   waiting:"Waiting for Rusty Stack to load your guide progress.",
   changing:"Waiting for the execution target to change. Guide progress stays with its target.",
@@ -383,10 +385,18 @@ function syncGuide() {
     const ready=checkpoint==="ready";
     const status=view.querySelector("#guide-checkpoint-status");
     const box=view.querySelector("#guide-checkpoint");
-    const retry=view.querySelector('[data-action="guide-retry"]');
+    const retry=view.querySelector(guideRetrySelector);
+    const retrying=checkpoint==="waiting" && retry===guideRetry;
     box.hidden=ready;
-    writeText(status,ready?"":guideCheckpointMessages[checkpoint]);
-    retry.hidden=checkpoint!=="error";
+    writeText(status,ready?"":retrying?"Retrying the desktop connection…":guideCheckpointMessages[checkpoint]);
+    retry.hidden=checkpoint!=="error"&&!retrying;
+    if (retrying) {
+      retry.setAttribute("aria-disabled","true");
+      retry.setAttribute("aria-describedby",status.id);
+    } else {
+      retry.removeAttribute("aria-disabled");
+      retry.removeAttribute("aria-describedby");
+    }
     setDisabled(view.querySelector("#host-guide-step"),!ready);
     for (const button of view.querySelectorAll(guideProgressButtons)) {
       // Keep Continue and Pause keyboard-focusable while the same lesson
@@ -467,10 +477,33 @@ function syncFirstAnswer() {
   }
 }
 
+function guideRetrySuccessor(active) {
+  if (!view.contains(active)) return null;
+  const skip=':is([data-action="skip"],[data-native-action="skip"])';
+  if (active.matches('[data-guide-controls] [data-action="skip"]')) return '[data-guide-controls] '+skip;
+  if (active.matches('.guide-card > .actions [data-action="skip"]')) return '.guide-card > .actions '+skip;
+  if (active.matches('.guide-steps [data-step]')) {
+    // A sidebar step keeps its original meaning; never match the card action.
+    return '.guide-steps [data-step="'+CSS.escape(active.dataset.step)+'"]';
+  }
+  if (active.matches('.guide-card > .actions [data-step]')) {
+    // Back and Continue are relative to their lesson, not the sidebar index.
+    const direction=Number(active.dataset.step)-guideStep;
+    if (direction===-1||direction===1) return '.guide-card > .actions [data-step="'+(state.guide.step+direction)+'"]';
+  }
+  return null;
+}
+
 function render() {
   const active = document.activeElement;
   const saved = focusIdentity(active);
   let restoreGuideHeading=false;
+  // Retry belongs to the exact mounted button, never a later Guide visit.
+  if (guideRetry && (state.view!=="guide" || routeFromLocation()!=="guide" || !view.contains(guideRetry))) guideRetry=null;
+  const retryRecovered=guideRetry!==null && state.startup==="ready";
+  const restoreRetryHeading=retryRecovered && active===guideRetry;
+  const successor=retryRecovered && !restoreRetryHeading?guideRetrySuccessor(active):null;
+  if (state.startup!=="loading") guideRetry=null;
   syncRail();
   if (state.view !== "checks") checksView.reset();
   if (state.view!=="checks" || nativeSelected()) operations.unmount();
@@ -521,8 +554,13 @@ function render() {
   syncNotice();
   // A mounted Continue/Back can share a data-step with the guide sidebar.
   // Resolve by selector only if the original can no longer retain focus.
-  if (restoreGuideHeading) view.querySelector("#guide-step-title").focus();
-  else if (saved && (active !== document.activeElement || active.disabled)) refocus(saved);
+  const replacement=successor && !active.isConnected?view.querySelector(successor):null;
+  // A longer restored lesson can put the equivalent control below the fold.
+  if (replacement) replacement.focus();
+  if (!replacement || document.activeElement!==replacement) {
+    if (restoreGuideHeading||restoreRetryHeading) (view.querySelector("#guide-step-title")??view).focus();
+    else if (saved && (active !== document.activeElement || active.disabled)) refocus(saved);
+  }
 }
 
 function announce(text) {
@@ -667,7 +705,9 @@ async function refresh(allowWslReview=false) {
   }
   const review=needsWslReview(state);
   if (review&&!allowWslReview) return;
-  const origin = {route:state.view, focus:focusIdentity()};
+  // Startup binds the Guide once; its subsequent probe cannot restore an
+  // earlier Retry or another control after the user moves focus.
+  const origin = {route:state.view, focus:guideRetry?null:focusIdentity()};
   const request=++legacyProbeRevision;
   if (activeScope()==="wsl2") {
     // A new resolution supersedes in-flight checks even across A → B → A. Fixed Linux hosts need no such barrier.
@@ -943,10 +983,12 @@ function applyWindowsTarget(next) {
   announce(next==="native" ? "Windows (this PC) selected." : "Existing WSL 2 selected. Review the connection before starting a check.");
 }
 
-function handleAction(action,trusted) {
+function handleAction(action,trusted,control) {
   if (action === "refresh") void refresh(trusted);
-  if (action === "guide-retry" && trusted && state.view==="guide" && guideCheckpointState()==="error") {
-    view.focus({preventScroll:true});
+  if (action === "guide-retry" && trusted && state.view==="guide" && routeFromLocation()==="guide"
+      && guideCheckpointState()==="error" && !state.probing && !state.wslSwitching
+      && control===view.querySelector(guideRetrySelector)) {
+    guideRetry=control;
     void refresh();
   }
   if (action === "cancel") cancelCheck();
@@ -1000,7 +1042,7 @@ document.addEventListener("click", event => {
   const {go, action, check, terminal, step, dialog, nativeAction, nativeId} = control.dataset;
   if (nativeAction) { if (event.isTrusted && nativeSelected()) windowsView?.handle(nativeAction,nativeId,control,state.view); return; }
   if (go && routes.includes(go)) navigate(go);
-  if (action) handleAction(action,event.isTrusted);
+  if (action) handleAction(action,event.isTrusted,control);
   if (check && event.isTrusted && !nativeSelected()) void runCheck(check);
   if (terminal && !nativeSelected() && event.isTrusted) {
     const ids=terminal==="update"?state.catalog.map(item=>item.id).filter(id=>state.selected.has(id)):[];
