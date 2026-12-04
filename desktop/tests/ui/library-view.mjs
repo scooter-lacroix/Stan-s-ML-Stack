@@ -21,6 +21,32 @@ export async function verifyLibraryReplacement(newPage,origin) {
       window.applyLibraryFixture=revision=>control.replace(
         revision===1?[core("v1"),second]:revision===2?[core("v3"),second]:[second],chosen);
       window.filterLibraryFixture=value=>control.filter(value,"","No matching components.");
+      window.observeStableInspectorRefresh=()=>{
+        const inspector=root.querySelector("#library-inspector");
+        const dock=root.querySelector(".library-inspector-dock");
+        const active=document.activeElement;
+        let focusReturns=0;
+        const focus=()=>{ focusReturns++; };
+        inspector.addEventListener("focusin",focus);
+        const observer=new MutationObserver(()=>{});
+        observer.observe(dock,{childList:true});
+        observer.observe(inspector,{attributes:true,attributeFilter:["hidden"]});
+        try {
+          window.applyLibraryFixture(1);
+          control.refreshDetail();
+          const records=observer.takeRecords();
+          return {
+            added:records.reduce((sum,r)=>sum+r.addedNodes.length,0),
+            removed:records.reduce((sum,r)=>sum+r.removedNodes.length,0),
+            visibility:records.filter(r=>r.type==="attributes").length,
+            sameFocus:document.activeElement===active,
+            focusReturns
+          };
+        } finally {
+          observer.disconnect();
+          inspector.removeEventListener("focusin",focus);
+        }
+      };
       window.applyLibraryFixture(1);
       window.observeLibraryCategory=()=>{
         const select=root.querySelector("#catalog-category");
@@ -79,6 +105,19 @@ export async function verifyLibraryReplacement(newPage,origin) {
     const selection=await page.evaluate(()=>window.observeLibraryCategory());
     assert.deepEqual(selection,{narrowed:1,selected:"Core",unchanged:1,invalid:2,
       rejectedSelection:"",writes:["Core","unknown category"]});
+
+    const unchanged={added:0,removed:0,visibility:0,sameFocus:true,focusReturns:0};
+    assert.equal(await page.locator("#library-inspector").isHidden(),true);
+    assert.deepEqual(await page.evaluate(()=>window.observeStableInspectorRefresh()),unchanged);
+    await page.setViewportSize({width:1320,height:760});
+    await first.focus();
+    await page.keyboard.press("Enter");
+    const heading=page.getByRole("region",{name:"First",exact:true}).getByRole("heading");
+    await heading.waitFor();
+    assert.equal(await heading.evaluate(el=>el===document.activeElement),true);
+    assert.equal(await detailId.evaluate(el=>el.parentElement.className==="library-inspector-dock"),true);
+    assert.deepEqual(await page.evaluate(()=>window.observeStableInspectorRefresh()),unchanged);
+    assert.equal(await heading.evaluate(el=>el===document.activeElement),true);
   } finally {await page.close();}
 }
 

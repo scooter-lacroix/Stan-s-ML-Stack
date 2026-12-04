@@ -62,7 +62,8 @@ export function createLibrary(root, details) {
       parent.append(inspector);
       if (retained && active.isConnected && document.activeElement!==active) active.focus({preventScroll:true});
     }
-    inspector.hidden=!opened&&!media.matches;
+    const hidden=!opened&&!media.matches;
+    if (inspector.hidden!==hidden) inspector.hidden=hidden;
   }
 
   function paintDetail() {
@@ -119,7 +120,9 @@ export function createLibrary(root, details) {
       const inDetails=inspector.contains(active);
       const focusKey=inDetails?active.id:"";
       const wasCheckbox=previous&&active.hasAttribute("data-component");
-      dock.append(inspector);
+      // Protect the compact inspector from the row swap. Moving it again
+      // when it is already docked would unnecessarily detach focused content.
+      if (inspector.parentNode!==dock) dock.append(inspector);
       list.innerHTML=items.map(item=>rowMarkup(item,selected)).join("");
       rows.clear();
       for (const [position,item] of items.entries()) {
