@@ -142,21 +142,27 @@ bash desktop/packaging/verify-appimage-host.sh rusty-stack-desktop-linux-x86_64.
 Compatibility is reported from actual runner results, not inferred from the
 distribution's release date or its ELF requirements. On Ubuntu 26.04, the
 exact Debian-built AppImage passed standalone launch and [ordinary renderer
-confinement](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/46897687997/job/143521146355)
-with the host security policy unchanged. The native interaction/performance
+confinement](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/47180874276/job/144522698395)
+with the host security policy unchanged. The standalone launch used the
+AppImage runtime's built-in extract-and-run mode, not a FUSE mount. The
+native interaction/performance
 gate is separate; the host WebDriver version is logged separately from the
 mapped AppImage engine version.
 
-On Ubuntu 24.04, the [standalone check](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/46897687997/job/143521146440)
-resolved the audited loader graph, but the host bubblewrap failed to set up
-its UID map and WebKit could not start the sandboxed D-Bus proxy. The
-[ordinary renderer check](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/46897687997/job/143521146208)
-also did not obtain a confinement receipt. This is consistent with Ubuntu's
-[AppArmor user namespace restrictions](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/#apparmor-unprivileged-user-namespace-restrictions).
-Do not change those settings or disable WebKit's sandbox to make the
-AppImage launch. Use the installed Flatpak tested on Ubuntu 24.04 instead.
-Keep the Ubuntu 24.04 AppImage checks independent and report their real
-outcome; a working Flatpak is not a passing AppImage result.
+On Ubuntu 24.04, the [standalone check](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/47180874276/job/144522698457)
+resolved the audited loader graph for the same AppImage, but the host
+bubblewrap failed to set up its UID map and WebKit could not start the
+sandboxed D-Bus proxy. The separate [ordinary renderer check](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/47180874276/job/144522698532)
+also stopped without verifying renderer confinement. Both runner releases had
+[Ubuntu's AppArmor user namespace restrictions](https://documentation.ubuntu.com/security/security-features/privilege-restriction/apparmor/#apparmor-unprivileged-user-namespace-restrictions)
+enabled. Ubuntu 26.04 recorded the owned system bubblewrap helper under
+an enforcing profile. Ubuntu 24.04 did not observe a helper label; the
+failure is consistent with host namespace policy but does not identify
+its exact denial rule. Extract-and-run had already been selected, so it
+cannot fix this startup failure. Leave host and renderer protections
+unchanged and use the [tested installed Flatpak on Ubuntu 24.04](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/47180874276/job/144522650538).
+Keep the AppImage checks independent; Flatpak uses a distinct renderer
+launch path and is not a passing AppImage result.
 
 The Ubuntu 22.04 AppImage at commit
 [`472a728`](https://github.com/scooter-lacroix/Stan-s-ML-Stack/commit/472a728a569be35f4c104ecf87f2a64b2666d66b)
@@ -178,8 +184,8 @@ AppImage inside a Flatpak. A separate Ubuntu 22.04 job downloads
 the exact audited build artifact by ID, installs the current GNOME 51 runtime
 from Flathub, installs the bundle as a user, and tests the live renderer and
 host bridge with the older Flatpak client. Independent ordinary launch checks
-verified kernel renderer confinement on both [Ubuntu 22.04](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/46897687997/job/143521234323)
-and [Ubuntu 24.04](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/46897687997/job/143521234101).
+verified kernel renderer confinement on both [Ubuntu 22.04](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/47180874276/job/144522650300)
+and [Ubuntu 24.04](https://github.com/scooter-lacroix/Stan-s-ML-Stack/actions/runs/47180874276/job/144522650538).
 Neither runner rebuilds the package or turns off its sandbox. Keep the host's
 Flatpak up to date as well as the GNOME runtime; the runtime does not update
 the system client ([Canonical Flatpak security notice](https://ubuntu.com/security/notices/USN-8741-1)).

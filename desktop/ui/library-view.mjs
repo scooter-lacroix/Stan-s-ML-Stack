@@ -10,10 +10,10 @@ export function libraryMarkup({description, searchLabel, query="", extras="", co
   return '<section class="component-library" aria-labelledby="page-title">'
     +'<header class="library-title"><p class="eyebrow">02 / Library</p><h1 id="page-title">Component library</h1><p>'+esc(description)+'</p></header>'
     +'<div class="library-tools"><div><label for="catalog-search">'+esc(searchLabel)+'</label>'
-    +'<input id="catalog-search" aria-controls="catalog-list" type="search" maxlength="100" value="'+esc(query)+'" placeholder="Name, ID or category"></div>'
-    +'<div><label for="catalog-category">Category</label><select id="catalog-category" aria-controls="catalog-list"><option value="">All categories</option></select></div>'
+    +'<input id="catalog-search" aria-controls="catalog-list library-results-count" type="search" maxlength="100" value="'+esc(query)+'" placeholder="Name, ID or category"></div>'
+    +'<div><label for="catalog-category">Category</label><select id="catalog-category" aria-controls="catalog-list library-results-count"><option value="">All categories</option></select></div>'
     +(extras?'<div class="library-tools-extra">'+extras+'</div>':'')+'</div>'+context+selection
-    +'<div class="library-layout"><div class="library-index"><div class="library-index-cap"><h2>Components</h2><span id="library-results-count"></span></div>'
+    +'<div class="library-layout"><div class="library-index"><div class="library-index-cap"><h2>Components</h2><span id="library-results-count" role="status" aria-atomic="true"></span></div>'
     +'<p class="library-read-key">'+(selection?'Catalog version and validation tier below are not installed status.':'Recipe version and the latest local observation are shown below.')+'</p>'
     +'<ul id="catalog-list" class="library-list" role="list" aria-label="Components"></ul>'
     +'<p id="catalog-empty" class="library-empty" hidden></p></div><div class="library-inspector-dock"></div></div></section>';
@@ -110,7 +110,7 @@ export function createLibrary(root, details) {
   paintDetail();
 
   return {
-    rows, empty,
+    rows,
     replace(items, selected) {
       // Restore focus to the same control when it still exists, never to
       // a different component after the manifest removes the active one.
@@ -168,14 +168,16 @@ export function createLibrary(root, details) {
       const found=visible>0;
       if (empty.hidden!==found) empty.hidden=found;
       if (!found && empty.textContent!==emptyMessage) empty.textContent=emptyMessage;
-      const count=visible+" of "+rows.size+" shown";
+      // The visible tally is also the one polite result message. With no
+      // catalog, the separate empty-state guidance is the source of truth.
+      const total=rows.size;
+      const count=total?visible+" of "+total+" shown":"";
       if (tally.textContent!==count) tally.textContent=count;
       if (opened && rows.get(opened).card.hidden) {
         const relocate=inspector.contains(document.activeElement);
         select(null,false);
         if (relocate) search.focus({preventScroll:true});
       }
-      return visible;
     },
     refreshDetail:paintDetail,
     dispose() {

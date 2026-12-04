@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {createServer} from "node:http";
 import {mkdir, readFile} from "node:fs/promises";
 import {createRequire} from "node:module";
+import {fixtureBrowserOptions,verifyLinuxChromiumSandbox} from "./chromium-sandbox.mjs";
 import {desktopSampleHost, frameSample, sampleIdle} from "./perf.mjs";
 import {verifyFirstFrameActivation,verifyFrameLoader} from "./frame-loader.mjs";
 import {monitorReportDigest,verifyReportParts} from "./report-parts.mjs";
@@ -12,7 +13,7 @@ import {verifyHostCheckEvidence} from "./host-check-evidence.mjs";
 import {verifyRouteFocus} from "./route-focus.mjs";
 import {verifyStableRuntimeViews} from "./runtime-view.mjs";
 import {verifyTemporalAdapterRevocation,verifyTemporalStage} from "./temporal-controls.mjs";
-import {verifyLibraryReplacement} from "./library-view.mjs";
+import {hostLibraryFilters,verifyLibraryFilterStatus,verifyLibraryReplacement} from "./library-view.mjs";
 import {verifyNativeManagement,verifyNativeStageCredits,verifyNativeWindows,verifyResidualStage} from "./windows-native-smoke.mjs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
@@ -62,7 +63,7 @@ function contrast(foreground,background) {
 }
 
 const runAll = async () => {
-  const browser = await chromium.launch({executablePath:process.env.CHROMIUM_BIN || undefined, args:["--disable-dev-shm-usage"]});
+  const browser = await chromium.launch(fixtureBrowserOptions());
   try {
     if (outputPath) await mkdir(outputPath,{recursive:true});
     const screenshot = async (page,name) => {
@@ -297,6 +298,8 @@ const runAll = async () => {
       }));
       await scrollPage.goto(origin + "/#components");
       await scrollPage.getByRole("button",{name:"CLI detected"}).waitFor();
+      if (process.platform === "linux")
+        console.log("Owned Chromium renderer sandbox: "+JSON.stringify(await verifyLinuxChromiumSandbox(browser)));
       const chrome = await scrollPage.evaluate(() => {
         const panel = document.querySelector(".workbench-scroll");
         const root = document.scrollingElement;
@@ -392,6 +395,7 @@ const runAll = async () => {
     assert.equal(await wide.locator(".component").count(),catalog.length);
     const libraryList=wide.getByRole("list",{name:"Components",exact:true});
     assert.equal(await libraryList.getByRole("listitem").count(),22);
+    await verifyLibraryFilterStatus(wide,hostLibraryFilters);
     const inspectRocm=libraryList.getByRole("button",{name:"ROCm",exact:true});
     await inspectRocm.focus();
     await wide.keyboard.press("Enter");
@@ -487,13 +491,18 @@ const runAll = async () => {
     await wide.keyboard.press("Tab");
     assert.equal(await wide.evaluate(() => document.activeElement.dataset.component),"migraphx");
     await wide.getByRole("checkbox",{name:"Select MIGraphX Python for review"}).check();
+    const actionAnnouncement=await wide.locator("#announcement").textContent();
     await wide.getByRole("combobox",{name:"Category"}).selectOption("Foundation");
     await wide.locator("#catalog-empty").getByText("No components match this search or category.",{exact:true}).waitFor();
-    assert.equal(await wide.locator("#announcement").textContent(),"No components match this search or category.");
+    assert.equal(await wide.getByRole("status").and(wide.locator("#library-results-count")).textContent(),"0 of 22 shown");
     assert.equal(await wide.getByRole("checkbox",{name:"Select MIGraphX Python for review"}).count(),0);
     await wide.getByText("1 selected across all filters").waitFor();
+    assert.equal(await wide.locator("#library-hidden-selected").textContent(),"1 selection is hidden by filters.");
+    assert.equal(await wide.locator("#announcement").textContent(),actionAnnouncement);
     await wide.getByRole("combobox",{name:"Category"}).selectOption("");
     assert.equal(await wide.getByRole("checkbox",{name:"Select MIGraphX Python for review"}).isChecked(),true);
+    await wide.locator("#library-hidden-selected").waitFor({state:"hidden"});
+    assert.equal(await wide.locator("#announcement").textContent(),actionAnnouncement);
     await wide.getByRole("combobox",{name:"Category"}).selectOption("Foundation");
     await wide.getByRole("searchbox").fill("");
     await wide.getByText("1 selected across all filters").waitFor();
@@ -1104,12 +1113,14 @@ const runAll = async () => {
     await disconnected.getByRole("alert").getByText("Desktop catalog unavailable",{exact:true}).waitFor();
     await disconnected.getByRole("button",{name:"Desktop connection unavailable"}).waitFor();
     assert.equal(await disconnected.locator(".component").count(),0);
+    assert.equal(await disconnected.locator("#library-results-count").textContent(),"");
     const emptyCatalog=await newPage({}, {emptyCatalog:true});
     await emptyCatalog.goto(origin+"/#components");
     await emptyCatalog.getByText("No catalog received from the desktop runtime.",{exact:true}).waitFor();
+    assert.equal(await emptyCatalog.locator("#library-results-count").textContent(),"");
     assert.equal(await emptyCatalog.getByText("Desktop catalog unavailable",{exact:true}).count(),0);
     assert.deepEqual(errors,[]);
-    console.log("UI smoke passed: connected/disconnected/retry, 22 manifest entries, search and category composition, selected terminals, confirmation/focus/Escape, check cancellation, verification failure and structured report, scan summary, raw fallback, diagnostics/truncation, 128 KiB exact lazy streams, stable controls, benchmark output, walkthrough persistence, Windows and Flatpak semantics, 1920/1440/900/600/300 CSS px, reduced motion, no idle IPC.");
+    console.log("UI smoke passed: connected/disconnected/retry, 22 manifest entries, search and category composition, selected terminals, confirmation/focus/Escape, check cancellation, verification failure and structured report, scan summary, raw fallback, diagnostics/truncation, 128 KiB exact lazy streams, stable controls, benchmark output, walkthrough persistence, Windows and Flatpak semantics, one polite Component Library tally across Linux, Windows and consented WSL fixtures, 1920/1440/900/600/300 CSS px, reduced motion, no idle IPC.");
   } finally { await browser.close(); }
 };
 try { await runAll(); }

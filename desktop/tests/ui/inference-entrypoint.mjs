@@ -5,6 +5,7 @@ import {testSavedPresets} from "./inference-presets-cases.mjs";
 import {createHash} from "node:crypto";
 import {mkdir,readdir,readFile,writeFile} from "node:fs/promises";
 import {createRequire} from "node:module";
+import {fixtureBrowserOptions} from "./chromium-sandbox.mjs";
 import {release} from "node:os";
 import {join,resolve} from "node:path";
 import {fileURLToPath} from "node:url";
@@ -13,7 +14,7 @@ const root=fileURLToPath(new URL("../../../",import.meta.url));
 const ui=join(root,"desktop/ui"), out=resolve(process.env.QA_OUTPUT??"inference-entrypoint-evidence");
 const engine=process.env.PLAYWRIGHT_ENGINE||"chromium";
 const browser=await createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||"playwright")[engine].launch(
-  engine==="chromium"?{executablePath:process.env.CHROMIUM_BIN||undefined,args:["--disable-dev-shm-usage"]}:{});
+  fixtureBrowserOptions(engine));
 const cfg=JSON.parse(await readFile(join(root,"desktop/src-tauri/tauri.conf.json")));
 const manifest=JSON.parse(await readFile(join(root,"rusty-stack/src/core/fixtures/baseline_manifest.json")));
 const csp=cfg.app.security.csp;

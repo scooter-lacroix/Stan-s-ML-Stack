@@ -15,7 +15,7 @@ Install QA dependencies into a disposable directory, not into the app:
 ```sh
 qa_dir="$(mktemp -d)"
 npm install --prefix "$qa_dir" --ignore-scripts --no-audit --no-fund --no-package-lock playwright@1.57.0 axe-core@4.10.3
-node "$qa_dir/node_modules/playwright/cli.js" install chromium
+node "$qa_dir/node_modules/playwright/cli.js" install --only-shell chromium
 PLAYWRIGHT_MODULE="$qa_dir/node_modules/playwright" \
 AXE_CORE="$qa_dir/node_modules/axe-core/axe.min.js" \
 QA_OUTPUT="$qa_dir/screenshots" node desktop/tests/ui/smoke.mjs
@@ -28,6 +28,13 @@ Set `CHROMIUM_BIN` to a known compatible Chrome for Testing headless
 executable if the Playwright downloads are blocked. The browser serves the test
 page under a local, restrictive CSP (no inline script or style in the app), and
 can optionally inject the test-only axe engine via Playwright's test setup.
+The Chromium interaction/accessibility fixtures in the quality job require
+the sandbox and never fall back to launching without it. On Linux,
+`smoke.mjs` also verifies the owned first fixture page's renderers have
+nested PID isolation and additional seccomp filters before driving the
+keyboard. A host that cannot provide this evidence is not a passing smoke run.
+The witness does not certify separate browser processes or the installed
+AppImage, Flatpak, or WebView2 runtime.
 
 ## Implementation acceptance and coverage
 
@@ -42,6 +49,23 @@ can optionally inject the test-only axe engine via Playwright's test setup.
 | No native connection | Display an actual status and scope; let user reconnect or read guide, do not invent results or entries. | Startup error/retry and no-bridge mode. |
 
 At source `18657fe`, the complete Chromium fixture suite exercised 31 axe states without automated violations, including the selected catalog, observed inventory and real keyboard focus. That does not clear manual contrast review, OS-renderer behavior, physical devices or real installations. The [current action and evidence matrix](../../docs/signal-desk.md) lists the separate installed gates; [contrast measurement](contrast.md) explains how to sample actual rendered foreground and background.
+
+### Component library filter announcements
+
+The production-entry browser fixture uses trusted keyboard input starting at the
+real Components route. It checks the one polite, atomic visible results status
+on Linux, native Windows, and the separately consented WSL target. A result
+count change writes once; unchanged counts do not write. The journey includes
+nonzero and zero search, keyboard clear, and category changes. Rows and the
+status stay mounted, and focus stays on the keyboard control. The result count
+does not reuse the connection, action or selection announcers and does not
+request host work. The separate message about hidden selections still works.
+
+This verifies live-region semantics, DOM changes and keyboard navigation in the
+fixture, not the words spoken on an installed screen reader. Separately qualify
+the same path on installed packages with Orca/WebKitGTK and NVDA/WebView2,
+including unchanged counts, zero/restore, category changes and an unrelated
+connection/action announcement. Ordinary installed frame gates remain separate.
 
 ## Historical browser performance baseline
 

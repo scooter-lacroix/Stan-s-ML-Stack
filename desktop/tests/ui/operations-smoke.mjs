@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {readFile,mkdir} from "node:fs/promises";
 import {createServer} from "node:http";
 import {createRequire} from "node:module";
+import {fixtureBrowserOptions} from "./chromium-sandbox.mjs";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -55,7 +56,7 @@ const server=createServer((req,res)=>{
 });
 await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
 const url="http://127.0.0.1:"+server.address().port;
-const browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN||undefined,args:["--disable-dev-shm-usage"]});
+const browser=await chromium.launch(fixtureBrowserOptions());
 const button=(page,name)=>page.getByRole("button",{name,exact:true});
 const text=(page,value)=>page.getByText(value,{exact:true});
 // The settled result must expose its exact status as a paragraph in the

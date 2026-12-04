@@ -3,13 +3,14 @@ import assert from "node:assert/strict";
 import {readFile,mkdir} from "node:fs/promises";
 import {createServer} from "node:http";
 import {createRequire} from "node:module";
+import {fixtureBrowserOptions} from "./chromium-sandbox.mjs";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 
 const ui=fileURLToPath(new URL("../../ui/",import.meta.url));
 const engine=process.env.PLAYWRIGHT_ENGINE||"chromium";
 const { [engine]:browserType }=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||"playwright");
-const browser=await browserType.launch(engine==="chromium"?{executablePath:process.env.CHROMIUM_BIN||undefined,args:["--disable-dev-shm-usage"]}:{});
+const browser=await browserType.launch(fixtureBrowserOptions(engine));
 const output=process.env.QA_OUTPUT;
 const revision="a".repeat(40),digest="b".repeat(64),handle="gguf-"+"d".repeat(64);
 const repo="unsloth/QA-GGUF",restricted="bartowski/Requires-Access",legacy="fixture/Metadata-Only";

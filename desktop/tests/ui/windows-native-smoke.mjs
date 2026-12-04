@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {requiredNativeRecipes} from "../../packaging/qa/windows-native-installed-evidence.mjs";
+import {hostLibraryFilters,verifyLibraryFilterStatus} from "./library-view.mjs";
 
 const catalog = {
   schema:1,
@@ -55,16 +56,13 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     assert.equal(await page.locator("[data-native-card]").count(),2);
     assert.equal(await page.getByLabel("Select ROCm for review").count(),0);
     assert.equal(await page.getByText("not-allowlisted",{exact:true}).count(),0);
-    const search=page.getByRole("searchbox",{name:"Search native components"});
-    await search.fill("gaming");
-    assert.equal(await sdk.isVisible(),false);
-    assert.equal(await launcher.isVisible(),true);
-    await search.fill("");
-    const category=page.getByRole("combobox",{name:"Category"});
-    await category.selectOption("Gaming");
-    assert.equal(await sdk.isVisible(),false);
-    assert.equal(await launcher.isVisible(),true);
-    await category.selectOption("");
+    await verifyLibraryFilterStatus(page,{
+      searchName:"Search native components",total:2,
+      emptyText:"No native components match this search or category.",
+      keys:[["s",2],["t",1,["launcher-fixture"]],["x",0,[]],["y",0,[]]],
+      categorySteps:[["ArrowDown","Foundation",["hip-fixture"]],
+        ["ArrowDown","Gaming",["launcher-fixture"]],["ArrowUp","Foundation",["hip-fixture"]],["ArrowUp",""]],
+    });
     await audit(page,"Windows native component inventory");
     await screenshot(page,"windows-native-library");
     await noOverflow(page,"Windows native catalog");
@@ -119,9 +117,11 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     await page.getByRole("button",{name:"Review WSL connection",exact:true}).click();
     await page.getByRole("button",{name:"CLI detected"}).waitFor();
     assert.equal(await countCalls(page,"probe_runtime"),1);
+    await page.setViewportSize({width:600,height:480});
     await route(page,"Components");
     await page.getByLabel("Select ROCm for review").waitFor();
     assert.equal(await page.locator("[data-native-card]").count(),0);
+    await verifyLibraryFilterStatus(page,hostLibraryFilters);
   } finally { await page.close(); }
 
   const malformed=await newPage({viewport:{width:1000,height:700}},{

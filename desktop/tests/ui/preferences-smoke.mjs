@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {createServer} from "node:http";
 import {readFile} from "node:fs/promises";
 import {createRequire} from "node:module";
+import {fixtureBrowserOptions} from "./chromium-sandbox.mjs";
 const require=createRequire(import.meta.url);
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||"playwright");
 const html='<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Preferences fixture</title><link rel="stylesheet" href="/app.css"><link rel="stylesheet" href="/preferences.css"></head><body><main id="view"></main><p id="fixture-announcement" aria-live="polite"></p><section data-report-stream="output" aria-label="Output fixture"><pre class="output">Raw log line</pre></section><script type="module" src="/fixture.mjs"></script></body></html>';
@@ -18,7 +19,7 @@ const server=createServer(async(req,res)=>{
   } catch { res.writeHead(500).end(); }
 });
 await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-const browser=await chromium.launch({executablePath:process.env.CHROMIUM_BIN||undefined,args:["--disable-dev-shm-usage"]});
+const browser=await chromium.launch(fixtureBrowserOptions());
 try {
   const page=await browser.newPage({viewport:{width:1200,height:900}});
   await page.goto("http://127.0.0.1:"+server.address().port+"/#preferences");

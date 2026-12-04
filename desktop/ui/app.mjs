@@ -700,7 +700,7 @@ function syncCatalog() {
     });
     const library=createLibrary(view,legacyComponentDetails);
     catalogMount={
-      library,rows:library.rows,empty:library.empty,source:null,titles:new Map(),notice:"",conflicted:false,
+      library,rows:library.rows,source:null,titles:new Map(),notice:"",conflicted:false,
       status:view.querySelector("#catalog-status"),count:view.querySelector("#selection-count"),
       conflict:view.querySelector("#selection-conflict"),hiddenSelected:view.querySelector("#library-hidden-selected"),
       clear:view.querySelector('[data-action="clear"]'),review:view.querySelector('[data-terminal="update"]'),
@@ -729,18 +729,14 @@ function syncCatalog() {
   mount.library.refreshDetail();
 }
 
-function filterCatalog(feedback=false) {
+function filterCatalog() {
   const mount=catalogMount;
   if (!mount) return;
-  const wasEmpty=!mount.empty.hidden;
   const empty=mount.rows.size?"No components match this search or category."
     :state.startup==="loading"?"Loading the local component catalog…"
     :state.startup==="error"?"The runtime did not load the component library. Select Refresh connection to try again."
     :"No catalog received from the desktop runtime.";
-  const visible=mount.library.filter(state.query,state.category,empty);
-  if (feedback && mount.rows.size && wasEmpty!==(visible===0)) {
-    announce(visible?"Matching components are available.":empty);
-  }
+  mount.library.filter(state.query,state.category,empty);
   renderSelection();
 }
 
@@ -937,7 +933,7 @@ view.addEventListener("input", event => {
   if (target.id === "catalog-search" && nativeSelected()) { windowsView?.input(target.value); return; }
   if (target.id === "catalog-search") {
     state.query = target.value.slice(0,100);
-    filterCatalog(true);
+    filterCatalog();
   }
 });
 view.addEventListener("change", event => {
@@ -951,7 +947,7 @@ view.addEventListener("change", event => {
   if (target.id === "catalog-category") {
     if (nativeSelected()) { windowsView?.category(target.value); return; }
     state.category = target.value;
-    filterCatalog(true);
+    filterCatalog();
   }
   const id = target.dataset.component;
   if (catalogMount?.rows.get(id)?.checkbox === target) {

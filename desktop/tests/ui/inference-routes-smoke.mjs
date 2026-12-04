@@ -2,12 +2,13 @@
 import assert from "node:assert/strict";
 import {mkdir,readFile} from "node:fs/promises";
 import {createRequire} from "node:module";
+import {fixtureBrowserOptions} from "./chromium-sandbox.mjs";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 
 const mode=process.env.BROWSER_ENGINE||"chromium";
 const browser=await createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||"playwright")[mode].launch(
-  mode==="chromium"?{executablePath:process.env.CHROMIUM_BIN||undefined,args:["--disable-dev-shm-usage"]}:{});
+  fixtureBrowserOptions(mode));
 const dir=fileURLToPath(new URL("../../ui/",import.meta.url));
 const assets=new Map();
 for(const file of ["app.css","inference-services.css","inference-playground.css","inference-services.mjs",

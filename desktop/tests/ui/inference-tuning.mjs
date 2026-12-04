@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {createRequire} from "node:module";
+import {fixtureBrowserOptions} from "./chromium-sandbox.mjs";
 
 const {chromium,webkit}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||"playwright");
 const modules=["inference-tuning.mjs","inference-tuning.css","text.mjs"];
@@ -26,7 +27,7 @@ assets.set("/fixture.mjs",{type:"text/javascript",data:
 });
 const origin="http://rusty-tuning.test";
 const browser=process.env.TUNING_TEST_ENGINE==="wpe"?await webkit.launch():
-  await chromium.launch({executablePath:process.env.CHROMIUM_BIN||undefined,args:["--disable-dev-shm-usage"]});
+  await chromium.launch(fixtureBrowserOptions());
 
 async function open(width,empty,resourceState="healthy") {
   const page=await browser.newPage({viewport:{width,height:640},reducedMotion:"reduce"});

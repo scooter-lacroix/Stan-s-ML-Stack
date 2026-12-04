@@ -9,8 +9,24 @@ A local Tauri 2 workbench for discovering the stack, checking an installation, a
 These unsigned packages are for engineering QA. Redistribution is on hold: the repository’s root LICENSE and its existing README/CLI metadata disagree, and the desktop licensing decision is pending. A successful package smoke does not clear the separate native performance gates. For authorized local testing, use the package for the exact revision under test, unpack its CI archive, and verify the SHA-256 sidecar before installing it. Never use an internal AppImage stage as an end-user download.
 
 - **Windows x64:** compare the value from `Get-FileHash .\rusty-stack-desktop-windows-x64-setup.exe -Algorithm SHA256` with the sidecar. Run the per-user installer if you trust its source. WebView2 is used for the interface. Native Windows setup is the default and does not invoke WSL. Choose **Existing WSL 2** explicitly only to work inside that Linux environment.
-- **Linux x86_64, AppImage:** use an artifact that passed the standalone launch and mapped-engine check. The Debian WebKitGTK AppImage passed standalone launch and renderer confinement in Ubuntu 26.04 CI. On Ubuntu 22.04 or 24.04, use the tested Flatpak instead. The AppImage failed on the Ubuntu 24.04 test host when its security policy blocked renderer startup; leave that policy in place. In the extracted directory, run `sha256sum -c rusty-stack-desktop-linux-x86_64.AppImage.sha256`, then `chmod +x rusty-stack-desktop-linux-x86_64.AppImage` and `./rusty-stack-desktop-linux-x86_64.AppImage`.
-- **Linux x86_64, Flatpak:** verify `sha256sum -c rusty-stack-desktop-linux-x86_64.flatpak.sha256`. With an up-to-date Flatpak installation and the Flathub runtime source configured, install using `flatpak install --user ./rusty-stack-desktop-linux-x86_64.flatpak`, then open Rusty Stack from the applications menu. The package requests access to the host Flatpak service expressly to launch host-side tools; this is a significant trust decision, not a read-only sandbox guarantee.
+- **Linux x86_64, AppImage (Ubuntu 26.04 QA):** use the smoke-verified artifact, not the internal build stage. The standalone launch used AppImage's [built-in extract-and-run mode](https://docs.appimage.org/user-guide/troubleshooting/fuse.html#extract-and-run-type-2-appimages). The renderer also passed a separate confinement check; FUSE mounting was not tested. The host needs `bubblewrap` and `xdg-dbus-proxy`. To use the tested launch mode as your normal user, run these commands from the directory containing the artifact and its checksum:
+
+  ```sh
+  sha256sum -c rusty-stack-desktop-linux-x86_64.AppImage.sha256 &&
+    chmod +x rusty-stack-desktop-linux-x86_64.AppImage &&
+    APPIMAGE_EXTRACT_AND_RUN=1 ./rusty-stack-desktop-linux-x86_64.AppImage
+  ```
+
+  On Ubuntu 24.04 the same extract-and-run mode reached the sandbox helper but did not start the renderer. Extracting the file is not a fix for this denial. Leave the security settings in place and use the tested Flatpak on Ubuntu 22.04 or 24.04.
+- **Linux x86_64, Flatpak (Ubuntu 22.04 and 24.04 QA):** with an up-to-date Flatpak client and Flathub configured, check the bundle, install its GNOME 51 runtime from Flathub, and then install the bundle for your account:
+
+  ```sh
+  sha256sum -c rusty-stack-desktop-linux-x86_64.flatpak.sha256 &&
+    flatpak install --user flathub org.gnome.Platform/x86_64/51 &&
+    flatpak install --user --no-deps --bundle ./rusty-stack-desktop-linux-x86_64.flatpak
+  ```
+
+  Open Rusty Stack from the applications menu. The app requests permission to call the host Flatpak service to launch the existing Linux CLI and tools. That's a significant trust decision, separate from renderer confinement. This package neither installs the CLI automatically nor enables the desktop's managed inference service. The Linux CLI remains available independently; see [local inference and package differences](docs/inference-control-center.md).
 
 Open **Guided setup** if this is your first install. The Windows guide reviews the native source, transfer size, per-user destination and effect of a setup action, then asks for consent. See [native Windows setup](WINDOWS.md). It explains where Cargo and Rusty Stack run, offers a read-only first check, and shows the exact command before a terminal opens. You can skip it, resume later, or use the component library without installing anything. No app account is required. For builds, artifact contents, permission rationale, and release-signing limitations, see [Packaging](packaging/README.md). For browser QA, see [UI checks](tests/ui/README.md).
 

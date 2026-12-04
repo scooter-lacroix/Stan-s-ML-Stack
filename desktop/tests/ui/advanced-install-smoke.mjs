@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {createServer} from "node:http";
 import {readFile,mkdir} from "node:fs/promises";
 import {createRequire} from "node:module";
+import {fixtureBrowserOptions} from "./chromium-sandbox.mjs";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -62,7 +63,7 @@ const server = createServer(async (req,res)=>{
 });
 await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
 const url="http://127.0.0.1:"+server.address().port;
-const options=engine==="chromium"?{executablePath:process.env.CHROMIUM_BIN||undefined,args:["--disable-dev-shm-usage"]}:{};
+const options=fixtureBrowserOptions(engine);
 const browser=await playwright[engine].launch(options);
 const evidence=process.env.QA_OUTPUT;
 const advanced=page=>page.locator(".advanced-install");

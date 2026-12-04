@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {createServer} from "node:http";
 import {readFile} from "node:fs/promises";
 import {createRequire} from "node:module";
+import {fixtureBrowserOptions} from "./chromium-sandbox.mjs";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -19,8 +20,7 @@ const server=createServer(async (request,response)=>{
 });
 const engine=process.env.PLAYWRIGHT_ENGINE||"chromium";
 const {[engine]:browserType}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||"playwright");
-const browser=await browserType.launch(engine==="chromium"
-  ? {executablePath:process.env.CHROMIUM_BIN||undefined,args:["--disable-dev-shm-usage"]} : {});
+const browser=await browserType.launch(fixtureBrowserOptions(engine));
 await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
 const origin="http://127.0.0.1:"+server.address().port;
 

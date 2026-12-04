@@ -31,10 +31,14 @@ export async function verifyLibraryReplacement(newPage,origin) {
           descriptor.set.call(this,value);
         }});
         try {
-          const narrowed=control.filter("","Core","No matching components.");
+          const filterVisible=(query,category)=>{
+            control.filter(query,category,"No matching components.");
+            return root.querySelectorAll("#catalog-list .library-row:not([hidden])").length;
+          };
+          const narrowed=filterVisible("","Core");
           const selected=select.value;
-          const unchanged=control.filter("First","Core","No matching components.");
-          const invalid=control.filter("","unknown category","No matching components.");
+          const unchanged=filterVisible("First","Core");
+          const invalid=filterVisible("","unknown category");
           return {narrowed,selected,unchanged,invalid,rejectedSelection:select.value,writes};
         } finally { delete select.value; }
       };
@@ -76,4 +80,110 @@ export async function verifyLibraryReplacement(newPage,origin) {
     assert.deepEqual(selection,{narrowed:1,selected:"Core",unchanged:1,invalid:2,
       rejectedSelection:"",writes:["Core","unknown category"]});
   } finally {await page.close();}
+}
+
+export const hostLibraryFilters = {
+  searchName:"Search components",total:22,
+  categorySteps:[["ArrowDown","Foundation",["rocm","rocm-smi"]],["ArrowUp",""]],
+  emptyText:"No components match this search or category.",
+  keys:[["r",18],["o",4],["c",2,["rocm","rocm-smi"]],["m",2],
+    ["-",1,["rocm-smi"]],["x",0,[]],["y",0,[]]],
+};
+
+export async function verifyLibraryFilterStatus(page,{searchName,total,emptyText,keys,categorySteps}) {
+  const count=page.locator("#library-results-count");
+  assert.equal(await page.getByRole("status").and(count).count(),1,"The visible result count is itself the live region.");
+  assert.equal(await count.getAttribute("aria-atomic"),"true");
+  assert.equal((await count.getAttribute("aria-live"))??"polite","polite");
+  const search=page.getByRole("searchbox",{name:searchName,exact:true});
+  const category=page.getByRole("combobox",{name:"Category",exact:true});
+  for (const input of [search,category])
+    assert.equal(await input.getAttribute("aria-controls"),"catalog-list library-results-count");
+  assert.equal(await search.inputValue(),"");
+  assert.equal(await category.inputValue(),"");
+
+  // Actual app nodes, and a test-only observer instead of assuming that a
+  // textContent match means the app published a single status change.
+  const witness=await page.evaluateHandle(()=>{
+    const get=id=>document.getElementById(id);
+    const list=get("catalog-list"), tally=get("library-results-count");
+    const search=get("catalog-search"), category=get("catalog-category");
+    const rows=[...list.children], selection=get("selection-count")?.closest('[role="status"]');
+    const controller=new AbortController();
+    const opts={signal:controller.signal};
+    let writes=0, other=0, inputs=0, categories=0, untrusted=0;
+    const read=(records)=>{
+      for (const {target} of records) if (tally.contains(target)) writes++; else other++;
+    };
+    const observer=new MutationObserver(read);
+    for (const node of [tally,get("announcement"),selection].filter(Boolean))
+      observer.observe(node,{childList:true,subtree:true,characterData:true});
+    search.addEventListener("input",event=>{inputs++; if (!event.isTrusted) untrusted++;},opts);
+    category.addEventListener("change",event=>{categories++; if (!event.isTrusted) untrusted++;},opts);
+    return {
+      snapshot(){
+        read(observer.takeRecords());
+        const empty=get("catalog-empty");
+        return {text:tally.textContent,items:rows.filter(row=>!row.hidden).map(row=>row.dataset.libraryRow),
+          empty:empty.hidden?null:empty.textContent, active:document.activeElement.id,
+          retained:tally===get("library-results-count") && search===get("catalog-search") &&
+            category===get("catalog-category") && list===get("catalog-list") && list.children.length===rows.length &&
+            rows.every((row,index)=>row===list.children[index]),
+          writes,other,inputs,categories,untrusted,calls:window.fixtureCalls.length,
+          dialog:Boolean(document.querySelector("dialog[open]"))};
+      },
+      stop(){observer.disconnect();controller.abort();},
+    };
+  });
+  const snapshot=()=>witness.evaluate(probe=>probe.snapshot());
+  try {
+    let previous=await snapshot();
+    const calls=previous.calls;
+    let shown=total, inputs=0, categories=0;
+    const verify=(current,visible,active,ids)=>{
+      assert.equal(current.text,visible+" of "+total+" shown");
+      assert.equal(current.items.length,visible);
+      if (ids) assert.deepEqual(current.items,ids);
+      assert.equal(current.empty,visible===0?emptyText:null);
+      assert.equal(current.active,active);
+      assert.equal(current.retained,true,"Filtering must preserve the row, input and live region nodes.");
+      assert.equal(current.other,0,"Filtering must not write to the action or selection live region.");
+      assert.equal(current.untrusted,0);
+      assert.equal(current.calls,calls,"Filtering must not invoke host or installation work.");
+      assert.equal(current.dialog,false);
+    };
+    verify(previous,total,"view");
+    await page.keyboard.press("Tab");
+    const drive=async(key,visible,active,ids)=>{
+      await page.keyboard.press(key);
+      const next=await snapshot();
+      verify(next,visible,active,ids);
+      assert.equal(next.writes-previous.writes,visible===shown?0:1,"Write the one live status only when the visible count changes.");
+      assert.equal(next.inputs,inputs);
+      assert.equal(next.categories,categories);
+      shown=visible;
+      previous=next;
+    };
+
+    assert.equal((await snapshot()).active,"catalog-search","Tab from the real route must reach search.");
+    for (const [key,visible,ids] of keys) {
+      inputs++;
+      await drive(key,visible,"catalog-search",ids);
+    }
+    await drive("ControlOrMeta+a",0,"catalog-search");
+    inputs++;
+    await drive("Backspace",total,"catalog-search");
+    assert.equal(await search.inputValue(),"");
+
+    await drive("Tab",total,"catalog-category");
+    for (const [key,value,ids] of categorySteps) {
+      categories++;
+      await drive(key,ids?.length??total,"catalog-category",ids);
+      assert.equal(await category.inputValue(),value);
+    }
+    assert.equal(await category.inputValue(),"");
+  } finally {
+    await witness.evaluate(probe=>probe.stop());
+    await witness.dispose();
+  }
 }

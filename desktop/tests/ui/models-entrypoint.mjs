@@ -10,15 +10,14 @@ import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
 import {mkdir,readdir,readFile,writeFile} from "node:fs/promises";
 import {createRequire} from "node:module";
+import {fixtureBrowserOptions} from "./chromium-sandbox.mjs";
 import {join,resolve} from "node:path";
 
 const root=resolve(process.argv[2]), output=resolve(process.argv[3]);
 const engine=process.env.PLAYWRIGHT_ENGINE||"chromium", paging=process.env.EXPECT_PAGING==="1";
 const bootOnly=process.env.BOOT_ONLY==="1";
 const module=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||"playwright");
-const browser=await module[engine].launch(engine==="chromium"?{
-  executablePath:process.env.CHROMIUM_BIN||undefined,args:["--disable-dev-shm-usage"]
-}:{});
+const browser=await module[engine].launch(fixtureBrowserOptions(engine));
 await mkdir(output,{recursive:true});
 const config=JSON.parse(await readFile(join(root,"desktop/src-tauri/tauri.conf.json")));
 
