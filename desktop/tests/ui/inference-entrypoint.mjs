@@ -171,6 +171,12 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         case "inference_model_lookup":{
           const row=models.find(item=>item.handle===args.modelId);
           if(staleLookup)throw Error("The selected owned entry is no longer present.");
+          if(row&&api.holdNextModelLookup){
+            api.holdNextModelLookup=false;
+            return new Promise(resolve=>{api.completeModelLookup=()=>{
+              api.completeModelLookup=null;resolve(row);
+            };});
+          }
           if(row)return row;
           break;
         }
@@ -1078,11 +1084,65 @@ try{
     await page.getByText(/does not start managed inference in WSL 2/).waitFor();
     assert.equal((await calls(page)).filter(([id])=>id.startsWith("inference_")).length,0);
   });
-  await test("stale-owned-handoff",{width:600,route:"models",staleLookup:true},async ({page})=>{
+  async function chooseVerifiedFixtureModel(page) {
     await role(page,"Next page").press("Enter");
     const card=page.locator("[data-model-owned]").filter({hasText:verifiedName});
     await role(card,"Verify files").press("Enter");
     await role(card,"Choose for Services").press("Enter");
+  }
+  async function leaveServices(page) {
+    await role(page,"Workspace","link").press("Enter");
+    await head(page,"Control room").waitFor();
+  }
+  async function expectNoPendingModel(page) {
+    await choose(page,"services");
+    await page.waitForFunction(()=>document.getElementById("inference-launch-model")?.options.length>=25);
+    assert.equal(await model(page).locator("option").count(),25,"Placeholder plus 24 current page models; no stale pin.");
+    assert.equal(await model(page).inputValue(),"");
+    assert.equal(await role(page,"Review service launch").isDisabled(),true);
+    assert.equal(await page.locator("#view").evaluate(node=>node===document.activeElement),true);
+    assert.deepEqual(await calls(page,"inference_service_review"),[]);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+  }
+  await test("abandon-library-handoff-before-services-mount",{route:"models",width:600},async ({page})=>{
+    let release;
+    const hold=new Promise(resolve=>{release=resolve;});
+    await page.route("**/inference-services.css",async request=>{await hold;await request.fallback();});
+    try {
+      await chooseVerifiedFixtureModel(page);
+      await text(page,"Loading local controls…").waitFor();
+      await leaveServices(page);
+    } finally {release();}
+    await expectNoPendingModel(page);
+    assert.deepEqual(await calls(page,"inference_model_lookup"),[]);
+  });
+  await test("abandon-library-handoff-during-model-lookup",{route:"models",width:1000,height:700},async ({page})=>{
+    await page.evaluate(()=>{window.inferenceQa.holdNextModelLookup=true;});
+    await chooseVerifiedFixtureModel(page);
+    await page.waitForFunction(()=>!!window.inferenceQa.completeModelLookup);
+    await text(page,"Checking the Model library selection…").waitFor();
+    assert.equal(await role(page,"Review service launch").isDisabled(),true);
+    await leaveServices(page);
+    await fire(page,"completeModelLookup");
+    await expectNoPendingModel(page);
+    assert.deepEqual(await calls(page,"inference_model_lookup"),[["inference_model_lookup",{modelId:selectedID}]]);
+  });
+  await test("in-place-services-load-retry-keeps-reviewed-library-choice",{route:"models",width:600},async ({page})=>{
+    await page.route("**/inference-services.css",request=>request.abort(),{times:1});
+    await chooseVerifiedFixtureModel(page);
+    await text(page,"The local controls could not load. Nothing was started.").waitFor();
+    assert.deepEqual(await calls(page,"inference_model_lookup"),[]);
+    await role(page,"Try again").press("Enter");
+    await page.getByText(/Selected from Model library: unsloth\/Inference-Fixture-25/).waitFor();
+    assert.equal(await model(page).inputValue(),selectedID);
+    assert.deepEqual(await calls(page,"inference_model_lookup"),[["inference_model_lookup",{modelId:selectedID}]]);
+    assert.equal(await page.locator("#view").evaluate(node=>node===document.activeElement),true);
+    assert.deepEqual(await calls(page,"inference_service_review"),[]);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+    await layout(page,"restored library handoff at 600×480");
+  });
+  await test("stale-owned-handoff",{width:600,route:"models",staleLookup:true},async ({page})=>{
+    await chooseVerifiedFixtureModel(page);
     await page.getByText(/Model library selection is not available/).waitFor();
     assert.equal(await model(page).inputValue(),"");
     assert.equal(await role(page,"Review service launch").isDisabled(),true);

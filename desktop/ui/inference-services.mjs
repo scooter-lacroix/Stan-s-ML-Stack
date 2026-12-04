@@ -528,16 +528,17 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     if(!intent||!lookup||!context.enabled||nativeSupported===false||intent.lookupStarted)return;
     intent.lookupStarted=true;
     const expectedScope=scopeVersion;
-    const operation=Promise.resolve().then(()=>lookup(intent.handle)).then(value=>{
-      if(scopeVersion!==expectedScope||modelIntent!==intent)return;
+    const current=()=>scopeVersion===expectedScope&&modelIntent===intent;
+    const operation=Promise.resolve().then(()=>current()?lookup(intent.handle):undefined).then(value=>{
+      if(!current())return;
       const [record]=decodeModels([value])??[];
-      if(record?.id===intent.handle)pin=record;
+      if(record?.id===intent.handle)intent.record=record;
       else intent.unavailable=true;
     },()=>{
-      if(scopeVersion===expectedScope&&modelIntent===intent)intent.unavailable=true;
+      if(current())intent.unavailable=true;
     }).finally(()=>{
       if(lookupPending===operation)lookupPending=null;
-      if(modelIntent===intent){intent.needsRefresh=false;paintSelection();}
+      if(current()){intent.needsRefresh=false;paintSelection();}
     });
     lookupPending=operation;
   }
@@ -545,7 +546,6 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   function selectModel(handle) {
     if(!modelKey(handle))return false;
     closeReview(false);
-    pin=null;
     modelIntent={handle,scope:context.scope,targetLabel:context.targetLabel,
       needsRefresh:!!(context.lookupModel||context.refreshModels)};
     handoffNote="Checking the Model library selection…";
@@ -556,26 +556,28 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     paintSelection();
     return true;
   }
-  function applyModelIntent(chosen,compatible) {
-    if(!modelIntent||inventoryPending||modelsPending)return;
+  function applyModelIntent(chosen) {
+    if(!modelIntent||inventoryPending||modelsPending)return false;
     if(!context.enabled||nativeSupported===false) {
-      if(!context.scope)return;
+      if(!context.scope)return false;
       modelIntent=null;
       handoffNote="Local service control is unavailable for this Model library selection on the current target.";
-      return;
+      return false;
     }
-    if(!modelsLoaded||modelsError||modelIntent.needsRefresh||inventory===null)return;
+    if(!modelsLoaded||modelsError||modelIntent.needsRefresh||inventory===null)return false;
     if(inventory.some(canReviewRuntime)&&!chosen){
       handoffNote="Choose the managed runtime to use the Model library selection.";
-      return;
+      return false;
     }
-    const selected=modelIntent.unavailable?null:compatible.find(item=>item.id===modelIntent.handle);
+    const {handle,record,unavailable}=modelIntent;
+    const selected=unavailable?null:compatibleModels(record?[record]:context.models,chosen).find(item=>item.id===handle);
     modelIntent=null;
+    pin=selected&&record?record:null;
     desiredModel=selected?.id??"";
     requiresModelChoice=!selected;
-    nodes.model.value=desiredModel;
     handoffNote=selected?"Selected from Model library: "+selected.label+" · "+selected.variant+".":
       "That Model library selection is not available for the current runtime or target. Choose another model to continue.";
+    return true;
   }
   function subscribeService(listener) {
     subscribers.add(listener);
@@ -800,15 +802,15 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         item=>item.backend==="rustyLlama"?"Rusty Llama":backendLabels[item.backend],"Select",desiredBackend);
     }
     desiredBackend=nodes.backend.value;
-    const chosen=backend(), compatible=compatibleModels(selectedModels(),chosen);
+    const chosen=backend(), applied=applyModelIntent(chosen), compatible=compatibleModels(selectedModels(),chosen);
     setText(nodes.backendHelp,chosen?.state==="detected"?"Managed files found. Desktop checks them before launch.":
       chosen?"Selected verified build: "+backendLabels[chosen.backend]+".":"Choose a managed runtime on the selected target.");
     if (compatible!==paintedModels) {
       paintedModels=compatible;
       selectOptions(nodes.model,compatible,item=>item.id,modelUI,"Choose a model",desiredModel,!modelIntent&&!requiresModelChoice);
     }
-    if (nodes.model.value) desiredModel=nodes.model.value;
-    applyModelIntent(chosen,compatible);
+    if (applied) nodes.model.value=desiredModel;
+    else if (nodes.model.value) desiredModel=nodes.model.value;
     if(promptModel!==nodes.model.value){promptModel=nodes.model.value;nodes.promptFormat.value="";}
     nodes.promptFormat.disabled=locked||!nodes.model.value;
     setText(nodes.handoffNote,handoffNote);
@@ -1036,6 +1038,8 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         modelIntent.targetLabel=targetLabel;
         modelIntent.needsRefresh=typeof next.lookupModel==="function"||typeof next.refreshModels==="function";
         modelIntent.lookupStarted=false;
+        modelIntent.record=null;
+        modelIntent.unavailable=false;
       } else handoffNote="";
     }
     let models=changed?EMPTY_MODELS:oldModels;
@@ -1142,6 +1146,9 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   function unmount() {
     closeReview(false);
     abandonRuntime();
+    // Discard only an unfinished library handoff for this view. The last
+    // rendered model selection remains available, including off-page models.
+    if(root&&modelIntent){modelIntent=null;lookupPending=null;handoffNote="";}
     presetLoad=null;presetDelete=null;
     listeners?.abort();
     listeners=null;

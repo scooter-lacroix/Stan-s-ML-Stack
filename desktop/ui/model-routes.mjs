@@ -23,10 +23,17 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
     return styles.get(name);
   }
   function choose({handle:value}) {
-    if(!handle(value)) throw Error("An owned model handle is required.");
+    if(!models(active)||!handle(value)) throw Error("An active Model library selection is required.");
     const next=launchContext();
     choice={value,scope:next.scope,targetLabel:next.targetLabel};
     navigate("services");
+  }
+  // Carry one hint across loading and same-view retries, not route departure.
+  function takeChoice() {
+    if(active!=="services"||!choice)return null;
+    const {value}=choice;
+    choice=null;
+    return value;
   }
   function loadModel() {
     catalogLoad??=Promise.all([import("./model-catalog.mjs"),style("model-catalog.css")]).then(([mod])=>
@@ -55,42 +62,44 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
       describeModels();
       return;
     }
-    if(route==="services"&&choice) {
-      if(choice.scope===context.scope&&choice.targetLabel===context.targetLabel)runtime.choose(choice.value,context);
-      else announce("The selected model was not sent to a different execution target.");
-      choice=null;
-    }
     mounted=route;
-    runtime.show(route,context);
+    runtime.show(route,context,route==="services"?takeChoice:null);
   }
-  function leave() {
+  function unmount() {
     if(!active)return;
     if(models(active))catalog?.unmount();
-    else {
-      runtime?.leave();
-      if(active==="services"&&!runtime) choice=null;
-    }
+    else runtime?.leave();
     active=null;mounted=null;note=null;
   }
+  function leave() {choice=null;unmount();}
   function show(route,os,box,settings) {
+    if(choice&&(choice.scope!==settings?.scope||choice.targetLabel!==settings?.targetLabel)) {
+      choice=null;
+      announce("The selected model was not sent to a different execution target.");
+    }
     if(models(active)&&(os!==platform||box!==sandbox||settings?.scope!==context?.scope||settings?.targetLabel!==context?.targetLabel)) {
       catalog?.cancelVerification();
     }
     platform=os;sandbox=box;context=settings;
     if(route===active){if(mounted===route)mount(route);return;}
-    leave();active=route;
+    if(route!=="services")choice=null;
+    unmount();active=route;
     if(models(route)?catalog:runtime){mount(route);return;}
     const section=document.createElement("section");
     const heading=document.createElement("h1"), status=document.createElement("p");
     section.className="page-head";heading.id="page-title";heading.textContent=titles[route];
     status.setAttribute("role","status");status.textContent="Opening "+titles[route].toLowerCase()+"…";
     section.append(heading,status);view.replaceChildren(section);
-    void (models(route)?loadModel():loadRuntime()).then(()=>mount(route),()=>{
-      if(active!==route)return;
+    const current=()=>active===route&&section.parentNode===view;
+    void (models(route)?loadModel():loadRuntime()).then(()=>{if(current())mount(route);},()=>{
+      if(!current())return;
       status.textContent=models(route)?"The model tools could not open. Nothing was downloaded.":
         "The inference route could not open. No service or benchmark was started.";
       const retry=document.createElement("button");retry.className="button secondary";retry.textContent="Try again";
-      retry.addEventListener("click",()=>{view.focus({preventScroll:true});leave();show(route,platform,sandbox,context);},{once:true});
+      retry.addEventListener("click",event=>{
+        if(!event.isTrusted||!current())return;
+        view.focus({preventScroll:true});unmount();show(route,platform,sandbox,context);
+      });
       section.append(retry);
     });
   }

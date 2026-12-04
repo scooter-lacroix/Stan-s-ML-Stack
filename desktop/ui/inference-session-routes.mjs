@@ -11,7 +11,7 @@ const importers=Object.freeze({
 
 export function createInferenceSessionRoutes({view,invoke,announce,channel,changed,style}) {
   const loads=new Map();
-  let services=null,playground=null,tuning=null,current=null,active=null,context=null,stamp=0,selection=null,lastBusy=false;
+  let services=null,playground=null,tuning=null,current=null,active=null,context=null,stamp=0,lastBusy=false;
   const busy=()=>Boolean(services?.blocksHostActions()||tuning?.blocksHostActions());
   function activities() {
     const value=busy();
@@ -32,15 +32,6 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
   }
   const serviceContext=()=>({...context,blocked:context.blocked||!!tuning?.blocksHostActions()});
   const tuningContext=()=>({...context,blocked:context.blocked||!!services?.blocksHostActions()});
-  function choose(value,settings) {
-    selection={value,scope:settings.scope,targetLabel:settings.targetLabel};
-  }
-  function applyChoice() {
-    if(!selection||!services||active!=="services")return;
-    const previous=selection;selection=null;
-    if(previous.scope===context.scope&&previous.targetLabel===context.targetLabel)services.selectModel(previous.value);
-    else announce("The selected model was not sent to a different execution target.");
-  }
   function leave() {
     stamp++;
     active=null;
@@ -53,7 +44,7 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
       esc(context.unavailableReason||"Wait for the app to identify the execution target.")+
       '</p><p><a href="#services">Open Inference services</a> · <a href="#models">Open Model library</a></p></section>';
   }
-  async function enter(route,token) {
+  async function enter(route,token,takeChoice) {
     try {
       if(route==="tuning") {
         const [module]=await Promise.all([load("tuning"),style("inference-tuning.css")]);
@@ -65,7 +56,10 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
         if(token!==stamp)return;
         services.update(serviceContext());
         if(route==="services") {
-          applyChoice();current=services;current.mount(view,serviceContext());
+          current=services;current.mount(view,serviceContext());
+          // Only a mounted Services visit may consume the library's choice.
+          const selected=token===stamp?takeChoice?.():null;
+          if(selected)services.selectModel(selected);
         } else {
           const module=await load("playground");
           if(token!==stamp)return;
@@ -82,17 +76,19 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
       status.textContent="The local controls could not load. Nothing was started.";
       const retry=document.createElement("button");
       retry.type="button";retry.className="button secondary";retry.textContent="Try again";
-      retry.addEventListener("click",()=>{view.focus({preventScroll:true});leave();show(route,context);},{once:true});
+      retry.addEventListener("click",event=>{
+        if(!event.isTrusted||token!==stamp||!view.contains(retry))return;
+        view.focus({preventScroll:true});leave();show(route,context,takeChoice);
+      });
       status.parentElement.append(retry);
     }
   }
-  function show(route,settings) {
+  function show(route,settings,takeChoice) {
     const capabilityChanged=context?.enabled!==settings.enabled||
       (!settings.enabled&&(context?.scope!==settings.scope||context?.unavailableReason!==settings.unavailableReason));
     context=settings;
     if(route===active&&!capabilityChanged){
       services?.update(serviceContext());
-      applyChoice();
       if(playground&&current===playground)playground.update(context);
       if(tuning&&current===tuning)tuning.update(tuningContext());
       return;
@@ -103,7 +99,7 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
     section.className="page-head";heading.id="page-title";heading.textContent=titles[route];
     status.dataset.inferenceLoading="";status.setAttribute("role","status");status.textContent="Loading local controls…";
     section.append(heading,status);view.replaceChildren(section);
-    void enter(route,stamp);
+    void enter(route,stamp,takeChoice);
   }
-  return {show,leave,choose,busy};
+  return {show,leave,busy};
 }
