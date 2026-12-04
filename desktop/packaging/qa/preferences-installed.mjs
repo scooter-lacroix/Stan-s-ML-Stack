@@ -102,8 +102,9 @@ async function typeEnvironment(value) {
   await key("ctrl+a");
   await ownedForeground();
   x("type","--clearmodifiers","--",value);
-  await press("[data-preference-environment] button");
+  await delayUntil(async()=>await cssValue("#pref-environment")===value,"exact owned environment input",4000);
 }
+const applyEnvironment=()=>press("[data-preference-environment] button");
 async function launch() {
   const response=await request("POST","/session",{capabilities:{alwaysMatch:{"tauri:options":{application:input}},firstMatch:[{}]}},45000);
   session=response?.sessionId;
@@ -204,10 +205,27 @@ try {
     await choose("#pref-report-wrap","scroll");
     await choose("#pref-verify-mode","enhanced");
     await choose("#pref-benchmark","gemm");
+    stage="unsubmitted-draft-roundtrip";
     await choose("#pref-install-kind","named");
+    await typeEnvironment("QA_Unsaved");
+    await choose("#pref-benchmark","memory-bandwidth");
+    assert.equal(await has("[data-preference-environment]:not([hidden])"),true,"Uncommitted named form survives another setting's write.");
+    assert.equal(await cssValue("#pref-install-kind"),"named");
+    assert.equal(await cssValue("#pref-environment"),"QA_Unsaved");
+    assert.equal(await focused("#pref-benchmark"),true);
+    const saved=await delayUntil(async()=>{
+      const plan=await read(`return JSON.parse(localStorage.getItem("rusty-stack.desktop-preferences.v1"))?.plans?.linux;`);
+      return plan?.benchmarkName==="memory-bandwidth"?plan:null;
+    },"updated benchmark in the disposable preference store",4000);
+    assert.deepEqual(saved.installTarget,{kind:"managedGlobal"},"The benchmark write must not persist the named draft.");
+    await choose("#pref-benchmark","gemm");
+    evidence.unsubmittedDraftPreserved=true;
+    stage="persist-real-settings";
     await typeEnvironment("global");
+    await applyEnvironment();
     assert.equal(await read("return document.querySelector(\'#pref-environment\').validity.valid;"),false);
     await typeEnvironment("QA_Lab2");
+    await applyEnvironment();
     const committed=await prefValues();
     assert.equal(committed["pref-environment"],"QA_Lab2");
     evidence.beforeRestart=await actualDefaults();

@@ -57,6 +57,12 @@ function select(field,label,copy,value,options,disabled=false) {
     +'<p id="pref-'+field+'-hint">'+esc(copy)+'</p><select id="pref-'+field+'" data-preference-field="'+field+'" aria-describedby="pref-'+field+'-hint"'+(disabled?' disabled':'')+'>'
     +optionList(options,value)+'</select></div>';
 }
+const environmentField=(visible,value)=>'<form class="preferences-field" data-preference-environment'+(visible?'':' hidden')+'>'
+  +'<label for="pref-environment">Default environment name</label>'
+  +'<p id="pref-environment-hint">Use letters, digits, underscores or dashes. Start with a letter or digit. The name global is reserved. The saved default stays in use until you choose Apply. This does not check whether the name exists.</p>'
+  +'<input id="pref-environment" aria-describedby="pref-environment-hint" inputmode="text" maxlength="64" required value="'+esc(value)+'">'
+  +'<button class="button secondary" id="pref-environment-apply" type="submit">Apply environment</button></form>';
+const editableEnvironment=(context,scope)=>CLI_SCOPES.includes(scope)&&context.cli?.install===true;
 const action=(label,verb,kind="ghost")=>'<button type="button" class="button '+kind+'" data-preference-action="'+verb+'">'+esc(label)+'</button>';
 const headings=(title,body)=>'<div class="preferences-copy"><h2>'+esc(title)+'</h2><p>'+esc(body)+'</p></div>';
 const group=(title,body,contents)=>'<section class="surface preferences-group">'+headings(title,body)+'<div class="preferences-fields">'+contents+'</div></section>';
@@ -70,7 +76,9 @@ const group=(title,body,contents)=>'<section class="surface preferences-group">'
 export function createPreferences({storage=defaultStorage,root=document.documentElement,announce=()=>{},
   getContext=()=>({}),setRuntimeTarget=()=>false,getGuide=()=>null,resetGuide=()=>false,restoreGuide=()=>false,openGuide=()=>false}={}) {
   let preferences=defaultPreferences(),persistence="",undo=null,review=null;
-  let mounted=null,currentMarkup="";
+  let mounted=null,currentMarkup="",environmentScope=null;
+  // A pending named choice belongs to this visit and scope, not to defaults or storage.
+  let environmentDraft=null;
   try {
     const raw=storage.getItem(preferencesKey);
     if (raw!==null && raw!==undefined) {
@@ -87,6 +95,12 @@ export function createPreferences({storage=defaultStorage,root=document.document
   function defaultsFor(scope) { return snapshot(CLI_SCOPES.includes(scope)?preferences.plans[scope]??BASE_PLAN:BASE_PLAN); }
   function write(next,message,remember=true) {
     if (remember) undo={kind:"preferences",previous:preferences};
+    if (environmentDraft) {
+      const {scope}=environmentDraft;
+      const before=preferences.plans[scope]?.installTarget??BASE_PLAN.installTarget;
+      const after=next.plans[scope]?.installTarget??BASE_PLAN.installTarget;
+      if (before.kind!==after.kind||before.name!==after.name) environmentDraft=null;
+    }
     preferences=next;
     applyPresentation();
     try {
@@ -99,8 +113,7 @@ export function createPreferences({storage=defaultStorage,root=document.document
     const context=getContext()||{};
     return {context,scope:scopeFor(context.platform,context.sandbox,context.target)};
   }
-  function markup() {
-    const {context,scope}=currentContext();
+  function markup(context,scope) {
     const targetText=SCOPES[scope]??"No runtime target detected";
     const guide=getGuide(scope);
     const canUndo=undo&&(undo.kind==="preferences"||undo.scope===scope);
@@ -117,21 +130,15 @@ export function createPreferences({storage=defaultStorage,root=document.document
     const cli=context.cli;
     if (CLI_SCOPES.includes(scope)&&cli&&(cli.verify||cli.benchmark||cli.install)) {
       const named=defaults.installTarget.kind==="named";
+      const editNamed=named||environmentDraft!==null;
       blocks.push(group("Next operation defaults",starting,
         (cli.verify?select("verify-mode","Verification mode","Core is the existing baseline. Enhanced examines more runtime details.",
           defaults.verifyMode,CHECKS):"")
         +(cli.benchmark?select("benchmark","Benchmark to preselect","This benchmark is preselected in System checks. It starts only when you choose Run benchmark.",
           defaults.benchmarkName,BENCHMARKS):"")
-        +(cli.install?select("install-kind","Install environment","Managed global is the existing CLI scope. Named environments are selected by name, not by path.",
-          named?"named":"managedGlobal",{managedGlobal:"Managed global",named:"Named environment"})
-          +(named?'<form class="preferences-field" data-preference-environment><label for="pref-environment">Default environment name</label>'
-            +'<p id="pref-environment-hint">Only letters, digits, underscores or dashes; start with a letter or digit. Apply to remember the name. This does not check whether it exists.</p>'
-            +'<input id="pref-environment" aria-describedby="pref-environment-hint" inputmode="text" maxlength="64" required value="'+esc(defaults.installTarget.name)+'">'
-            +'<button class="button secondary" type="submit">Apply environment</button></form>'
-            :'<form class="preferences-field" data-preference-environment hidden><label for="pref-environment">Default environment name</label>'
-            +'<p id="pref-environment-hint">Only letters, digits, underscores or dashes; start with a letter or digit. Apply to remember the name. This does not check whether it exists.</p>'
-            +'<input id="pref-environment" aria-describedby="pref-environment-hint" inputmode="text" maxlength="64" required>'
-            +'<button class="button secondary" type="submit">Apply environment</button></form>'):"")));
+        +(editableEnvironment(context,scope)?select("install-kind","Install environment","Managed global is the existing CLI scope. Named environments are selected by name, not by path.",
+          editNamed?"named":"managedGlobal",{managedGlobal:"Managed global",named:"Named environment"})
+          +environmentField(editNamed,named?defaults.installTarget.name:""):"")));
     }
     if (guide) {
       const guideStatus=guide.finished?"Guide completed.":guide.skipped?"Paused at step "+(guide.step+1)+".":"Step "+(guide.step+1)+".";
@@ -153,7 +160,9 @@ export function createPreferences({storage=defaultStorage,root=document.document
   }
   function identify(node) {
     if (!mounted?.contains(node)) return null;
-    if (node.id==="pref-environment") return {id:node.id};
+    if (node.id==="pref-environment") return {id:node.id,value:node.value,
+      selection:[node.selectionStart,node.selectionEnd,node.selectionDirection]};
+    if (node.id==="pref-environment-apply") return {id:node.id};
     if (node.dataset.preferenceField) return {field:node.dataset.preferenceField};
     if (node.dataset.preferenceAction) return {action:node.dataset.preferenceAction};
     return null;
@@ -162,21 +171,23 @@ export function createPreferences({storage=defaultStorage,root=document.document
     if (!previous) return;
     const selector=previous.id?'#'+previous.id:previous.field?'[data-preference-field="'+previous.field+'"]':'[data-preference-action="'+previous.action+'"]';
     const node=mounted?.querySelector(selector);
-    if (node&&!node.disabled&&!node.closest("[hidden]")) node.focus({preventScroll:true});
+    if (!node||node.disabled||node.closest("[hidden]")) return;
+    node.focus({preventScroll:true});
+    if (previous.selection&&node.value===previous.value) node.setSelectionRange(...previous.selection);
   }
   function render(next=mounted) {
     if (!next) return;
-    const html=markup();
+    const {context,scope}=currentContext();
+    const priorEnvironmentScope=environmentScope;
+    environmentScope=editableEnvironment(context,scope)?scope:null;
+    if (environmentDraft?.scope!==environmentScope) environmentDraft=null;
+    const html=markup(context,scope);
     if (mounted===next&&next.firstElementChild&&html===currentMarkup) return;
     const focus=identify(document.activeElement);
-    const draft=mounted?.querySelector('[data-preference-environment]:not([hidden]) input')?.value;
     mounted=next;
     mounted.innerHTML=currentMarkup=html;
-    if (draft!==undefined) {
-      const environment=mounted.querySelector('[data-preference-environment]:not([hidden]) input');
-      if (environment&&focus?.id==="pref-environment") environment.value=draft;
-    }
-    restoreFocus(focus);
+    if (environmentDraft) mounted.querySelector("#pref-environment").value=environmentDraft.value;
+    if (!focus?.id||priorEnvironmentScope===environmentScope) restoreFocus(focus);
   }
   function editPlan(scope,field,value,message) {
     const updated={...defaultsFor(scope),[field]:value};
@@ -195,13 +206,15 @@ export function createPreferences({storage=defaultStorage,root=document.document
     }
     if (field==="verify-mode"&&context.cli?.verify&&has(CHECKS,value)) editPlan(scope,"verifyMode",value,"Verification default applied.");
     if (field==="benchmark"&&context.cli?.benchmark&&has(BENCHMARKS,value)) editPlan(scope,"benchmarkName",value,"Benchmark default applied.");
-    if (field==="install-kind"&&context.cli?.install) {
+    if (field==="install-kind"&&scope===environmentScope&&editableEnvironment(context,scope)) {
+      const target=defaultsFor(scope).installTarget;
       if (value==="managedGlobal") {
-        editPlan(scope,"installTarget",{kind:"managedGlobal"},"Install default applied.");
-        currentMarkup="";
+        environmentDraft=null;
+        if (target.kind!=="managedGlobal") editPlan(scope,"installTarget",{kind:"managedGlobal"},"Install default applied.");
       } else if (value==="named") {
-        const form=mounted.querySelector("[data-preference-environment]");
-        if (form) { form.hidden=false; form.querySelector("input").focus(); }
+        environmentDraft??={scope,value:target.name??""};
+        render();
+        mounted.querySelector("#pref-environment").focus();
         return;
       }
     }
@@ -221,7 +234,10 @@ export function createPreferences({storage=defaultStorage,root=document.document
       const reviewed=review;
       review=null;
       if (verb==="confirm") {
-        if (reviewed.kind==="preferences") write(defaultPreferences(),"Default app preferences restored.");
+        if (reviewed.kind==="preferences") {
+          environmentDraft=null;
+          write(defaultPreferences(),"Default app preferences restored.");
+        }
         else {
           const prior=reviewed.scope===scope?getGuide(scope):null;
           if (prior&&resetGuide(scope)) {
@@ -258,23 +274,30 @@ export function createPreferences({storage=defaultStorage,root=document.document
     }
     if (event.type==="submit"&&event.target.matches("[data-preference-environment]")) {
       event.preventDefault();
-      const input=event.target.querySelector("input");
       const {scope,context}=currentContext();
-      if (!context.cli?.install||!validEnvironmentName(input.value)) {
-        input.setCustomValidity("Enter a name starting with a letter or digit, using only letters, digits, underscores or dashes.");
+      if (scope!==environmentScope||!editableEnvironment(context,scope)||event.target.hidden) return true;
+      const input=event.target.querySelector("input");
+      if (!validEnvironmentName(input.value)) {
+        input.setCustomValidity("Start with a letter or digit; use only letters, digits, underscores or dashes. The name global is reserved.");
         input.reportValidity();
         return true;
       }
+      environmentDraft=null;
       editPlan(scope,"installTarget",{kind:"named",name:input.value},"Named environment default applied.");
       render();
       return true;
     }
     if (event.type==="input"&&event.target.id==="pref-environment") {
-      event.target.setCustomValidity(""); return true;
+      event.target.setCustomValidity("");
+      const {context,scope}=currentContext();
+      if (scope===environmentScope&&editableEnvironment(context,scope)&&!event.target.form.hidden) {
+        environmentDraft={scope,value:event.target.value};
+      }
+      return true;
     }
     const button=event.target.closest("button[data-preference-action]");
     if (event.type==="click"&&button&&!button.disabled) { perform(button.dataset.preferenceAction); return true; }
     return false;
   }
-  return {mount:render,handle,unmount(){mounted=null;currentMarkup="";review=null;},defaultsFor,snapshot:()=>snapshot(preferences)};
+  return {mount:render,handle,unmount(){mounted=null;currentMarkup="";review=null;environmentDraft=null;environmentScope=null;},defaultsFor,snapshot:()=>snapshot(preferences)};
 }
