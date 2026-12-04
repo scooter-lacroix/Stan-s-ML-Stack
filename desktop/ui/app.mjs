@@ -124,10 +124,10 @@ function readGuide(scope) {
 }
 function saveGuide() {
   const scope=activeScope();
-  if (!scope||scope==="windows-native") return;
+  if (!scope||scope==="windows-native") return false;
   sessionGuides.set(scope,{...state.guide});
-  try { localStorage.setItem("rusty-stack.guide.v2."+scope,JSON.stringify(state.guide)); }
-  catch { /* The session checkpoint remains usable. */ }
+  try { localStorage.setItem("rusty-stack.guide.v2."+scope,JSON.stringify(state.guide)); return true; }
+  catch { return false; } // The session checkpoint remains usable.
 }
 
 const state = {
@@ -185,7 +185,7 @@ function refocus(saved) {
 }
 
 let renderedRoute = null;
-let guideStep, guideScope, firstAnswerScope, firstAnswerGuide, firstAnswerLoad;
+let guideStep, guideScope, guideCheckpoint, firstAnswerScope, firstAnswerGuide, firstAnswerLoad;
 let catalogMount = null;
 function disposeCatalog() {
   catalogMount?.library.dispose();
@@ -343,13 +343,63 @@ function syncOverview() {
   syncRefresh(view.querySelector('[data-action="refresh"]'));
 }
 
+const guideProgressButtons='[data-step],[data-action="skip"],[data-action="finish"]';
+const guideCheckpointMessages=Object.freeze({
+  waiting:"Waiting for Rusty Stack to load your guide progress.",
+  changing:"Waiting for the execution target to change. Guide progress stays with its target.",
+  error:"The desktop connection did not open. Retry the connection to continue this guide.",
+  unknown:"Rusty Stack could not identify this guide’s target. Reopen the app to try again."
+});
+function guideCheckpointState() {
+  if (state.startup==="error") return "error";
+  if (state.startup!=="ready") return "waiting";
+  if (state.wslSwitching) return "changing";
+  const scope=activeScope();
+  if (scope==="flatpak-host" || (state.sandbox==="native" && (scope==="linux"||scope==="wsl2"))) return "ready";
+  return "unknown";
+}
+function canChangeGuideCheckpoint() {
+  // The acknowledged scope and the visible lesson must both have caught up.
+  // In particular, the Windows controller may still be loading asynchronously.
+  return guideCheckpoint==="ready" && guideCheckpointState()==="ready";
+}
+
 function syncGuide() {
   const step = state.guide.step;
   const scope = scopeName(state);
+  const checkpoint=guideCheckpointState();
+  // An asynchronously restored checkpoint can replace the focused pending
+  // Continue. A matching data-step on the new sidebar is not that control.
+  const restoreHeading=renderedRoute==="guide" && guideStep!==step &&
+    guideCheckpoint!=="ready" && checkpoint==="ready" &&
+    view.contains(document.activeElement) && document.activeElement.matches(guideProgressButtons);
   if (renderedRoute !== "guide" || guideStep !== step) {
     view.innerHTML = guide(state);
     guideStep = step;
     guideScope = scope;
+    guideCheckpoint = null;
+  }
+  if (guideCheckpoint!==checkpoint) {
+    const ready=checkpoint==="ready";
+    const status=view.querySelector("#guide-checkpoint-status");
+    const box=view.querySelector("#guide-checkpoint");
+    const retry=view.querySelector('[data-action="guide-retry"]');
+    box.hidden=ready;
+    writeText(status,ready?"":guideCheckpointMessages[checkpoint]);
+    retry.hidden=checkpoint!=="error";
+    setDisabled(view.querySelector("#host-guide-step"),!ready);
+    for (const button of view.querySelectorAll(guideProgressButtons)) {
+      // Keep Continue and Pause keyboard-focusable while the same lesson
+      // binds to its target. Only their availability changes, not their nodes.
+      if (ready) {
+        button.removeAttribute("aria-disabled");
+        button.removeAttribute("aria-describedby");
+      } else {
+        button.setAttribute("aria-disabled","true");
+        button.setAttribute("aria-describedby",status.id);
+      }
+    }
+    guideCheckpoint=checkpoint;
   }
   if (step === 0 && guideScope !== scope) {
     document.getElementById("guide-platform-list").innerHTML = guidePlatformList(state);
@@ -362,7 +412,7 @@ function syncGuide() {
     const selector=view.querySelector("#windows-execution-target");
     if (selector) setDisabled(selector,!canSwitchTarget());
   }
-  if (step !== 1 && step !== finalStep) return;
+  if (step !== 1 && step !== finalStep) return restoreHeading;
   const action = step === 1 ? "setup" : "install";
   const terminal = view.querySelector('[data-terminal="' + action + '"]');
   setDisabled(terminal,!canLaunch(state,action));
@@ -378,6 +428,7 @@ function syncGuide() {
   const hidden = !text;
   if (note.hidden !== hidden) note.hidden = hidden;
   writeText(note,text);
+  return restoreHeading;
 }
 
 function syncFirstAnswer() {
@@ -416,6 +467,7 @@ function syncFirstAnswer() {
 function render() {
   const active = document.activeElement;
   const saved = focusIdentity(active);
+  let restoreGuideHeading=false;
   syncRail();
   if (state.view !== "checks") checksView.reset();
   if (state.view!=="checks" || nativeSelected()) operations.unmount();
@@ -460,13 +512,14 @@ function render() {
       }
     }
     else if (state.view === "overview") syncOverview();
-    else syncGuide();
+    else restoreGuideHeading=syncGuide();
   }
   renderedRoute = state.view;
   syncNotice();
   // A mounted Continue/Back can share a data-step with the guide sidebar.
   // Resolve by selector only if the original can no longer retain focus.
-  if (saved && (active !== document.activeElement || active.disabled)) refocus(saved);
+  if (restoreGuideHeading) view.querySelector("#guide-step-title").focus();
+  else if (saved && (active !== document.activeElement || active.disabled)) refocus(saved);
 }
 
 function announce(text) {
@@ -889,6 +942,10 @@ function applyWindowsTarget(next) {
 
 function handleAction(action,trusted) {
   if (action === "refresh") void refresh(trusted);
+  if (action === "guide-retry" && trusted && state.view==="guide" && guideCheckpointState()==="error") {
+    view.focus({preventScroll:true});
+    void refresh();
+  }
   if (action === "cancel") cancelCheck();
   if (action === "dismiss") {
     state.notice = null;
@@ -906,22 +963,25 @@ function handleAction(action,trusted) {
   }
   if (state.view==="overview" && action==="pause-intro") {state.guide.skipped=true;saveGuide();render();view.focus({preventScroll:true});announce("Welcome dismissed. Guided setup is always in navigation.");}
   if (state.view === "guide" && (action === "finish" || action === "skip")) {
+    if (!trusted || !canChangeGuideCheckpoint() || (action==="finish" && state.guide.step!==finalStep)) return;
     state.guide.finished = action === "finish" || state.guide.finished;
     state.guide.skipped = action === "skip";
-    saveGuide();
+    const saved=saveGuide();
     navigate("overview");
-    announce(action === "finish" ? "Guide finished. You can reopen it anytime." : "Guide paused. Your place is saved on this device.");
+    if (!saved) announce((action==="finish"?"Guide finished.":"Guide paused.")+" Progress is kept for this session only.");
+    else announce(action === "finish" ? "Guide finished. You can reopen it anytime." : "Guide paused. Your place is saved on this device.");
   }
 }
 
 function selectGuideStep(value) {
   const step=Number(value);
-  if (state.view!=="guide" || nativeSelected() || !/^[0-9]+$/.test(value) || step>finalStep) return;
+  if (state.view!=="guide" || !canChangeGuideCheckpoint() || !/^[0-9]+$/.test(value) || step>finalStep) return;
   state.guide.step=step;
   state.guide.skipped=false;
-  saveGuide();
+  const saved=saveGuide();
   render();
   document.getElementById("guide-step-title").focus();
+  if (!saved) announce("Guide progress is kept for this session only.");
 }
 
 document.addEventListener("click", event => {

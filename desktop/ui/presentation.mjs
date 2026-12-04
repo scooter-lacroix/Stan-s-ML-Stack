@@ -247,7 +247,6 @@ export const guideSteps = ["Choose where your tools run","Connect the Rusty Stac
 export const finalStep = guideSteps.length - 1;
 
 function platformInstructions(state) {
-  if (!state.platform) return '<li>Rusty Stack could not detect the platform. Refresh the connection from Overview before choosing a target.</li>';
   if (state.platform === "windows") return '<li>Existing WSL 2 uses the default Linux distribution in <strong>Windows Subsystem for Linux</strong>. It does not see native Windows installs, and the app does not enable WSL or install a distribution.</li>'
     + '<li>Open <strong>Start</strong>, search for <strong>PowerShell</strong>, and open it normally. Type <code>wsl --list --verbose</code> and press Enter. Confirm the default distribution is marked with <code>*</code> and its version is <code>2</code>.</li>'
     + '<li>If no WSL 2 distribution is ready, switch the execution target to Windows (this PC) instead.</li>'
@@ -258,6 +257,7 @@ function platformInstructions(state) {
   return '<li>Open your desktop’s applications menu, search for <strong>Terminal</strong>, and open it in the same user account as Rusty Stack.</li><li>Checking or installing software in a different account or environment can return a different result. Use your normal account, not a root shell.</li>';
 }
 export function guidePlatformList(state) {
+  if (state.platform!=="linux" && state.platform!=="windows") return "";
   return platformInstructions(state) + '<li>Try <code>pwd</code> in the Linux terminal. It prints the current folder without changing anything. You will need an internet connection and free disk space for the downloads later, not for this test.</li>';
 }
 
@@ -302,12 +302,14 @@ function guideBody(state, step) {
 }
 export function guide(state) {
   const step = state.guide.step;
-  return chapter("04","Field guide","Guided setup","Start from scratch, or jump to the step you need. Your place in the guide stays on this device.")
+  return chapter("04","Field guide","Guided setup","Start from scratch, or jump to the step you need. Rusty Stack remembers your place for this target.")
     + guideControls(guideSteps,step,"host-guide-step",button("Pause guide","action","skip","ghost"))
     + '<div class="guide-layout"><ol class="surface guide-steps" aria-label="Guide steps">'
     + guideSteps.map((label,index) => '<li><button class="step-link" type="button" data-step="' + index + '"' + (index === step ? ' aria-current="step"' : '') + '><span class="step-no">0' + (index + 1) + '</span><span>' + label + '</span></button></li>').join("")
     + '</ol><section class="surface guide-card" aria-labelledby="guide-step-title"'+(step===0?' data-guide-first':'')+'>'
     + '<p class="step-label">STEP 0' + (step + 1) + ' / 0' + guideSteps.length + '</p><h2 id="guide-step-title" tabindex="-1">' + guideSteps[step] + '</h2>'
+    + '<div id="guide-checkpoint" hidden><p id="guide-checkpoint-status" class="quiet" role="status"></p>'
+    + '<button type="button" class="button ghost" data-action="guide-retry" hidden>Retry desktop connection</button></div>'
     + guideBody(state,step) + '<div class="actions">'
     + (step ? button("Back","step",String(step - 1),"ghost","back") : "")
     + (step < finalStep ? button("Continue","step",String(step + 1),"primary","arrow") : button("Finish guide","action","finish","primary"))

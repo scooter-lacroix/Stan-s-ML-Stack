@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 
-async function runtimePage(newPage,catalog,platform) {
-  const page=await newPage({viewport:{width:900,height:680},reducedMotion:"reduce"},null);
+async function runtimePage(newPage,catalog,platform,viewport={width:900,height:680}) {
+  const page=await newPage({viewport,reducedMotion:"reduce"},null);
   await page.addInitScript(({catalog,platform}) => {
     let startup, probe;
-    window.completeStartup=()=>startup({
+    window.runtimeFixtureCalls=[];
+    window.completeStartup=()=>startup.resolve({
       platform,wslView:platform==="windows"?21:undefined,sandbox:"native",version:"0.1.0",catalog,runtime:{available:null,detail:"Awaiting probe."},
       capabilities:{terminal:false,cargo:false}
     });
+    window.failStartup=()=>startup.reject(new Error("Fixture desktop connection unavailable."));
+
     window.completeProbe=(success=true)=>{
       const pending=probe;
       probe=null;
@@ -15,7 +18,8 @@ async function runtimePage(newPage,catalog,platform) {
       else pending.reject({kind:"host",target:platform==="windows"?{kind:"wsl2",distribution:"Runtime fixture"}:{kind:"linux"},message:"Fixture <runtime> unavailable."});
     };
     window.__TAURI__={core:{invoke(command) {
-      if (command==="startup") return new Promise(resolve=>{startup=resolve;});
+      window.runtimeFixtureCalls.push(command);
+      if (command==="startup") return new Promise((resolve,reject)=>{startup={resolve,reject};});
       if (command==="wsl_request_connection") return Promise.resolve({view:22,approved:true});
       if (command==="probe_runtime") return new Promise((resolve,reject)=>{probe={resolve,reject};});
       throw new Error("Unexpected runtime fixture command "+command);
@@ -26,6 +30,10 @@ async function runtimePage(newPage,catalog,platform) {
 const button=(page,name)=>page.getByRole("button",{name,exact:true});
 const link=(page,name)=>page.getByRole("link",{name,exact:true});
 const focused=node=>node.evaluate(node=>node.isConnected && node===document.activeElement);
+const checkpoint=page=>page.locator("#guide-checkpoint-status");
+const calls=page=>page.evaluate(()=>window.runtimeFixtureCalls);
+const storedCheckpoint=(page,scope)=>page.evaluate(scope=>JSON.parse(localStorage.getItem("rusty-stack.guide.v2."+scope)),scope);
+const lesson=(page,name)=>page.getByRole("heading",{name,exact:true});
 
 async function captureRoots(page) {
   return page.locator("#view").evaluateHandle(view=>Array.from(view.children));
@@ -34,7 +42,115 @@ async function sameRoots(roots) {
   return roots.evaluate(nodes=>nodes.length>0 && nodes.every(node=>node.isConnected && node.parentElement.id==="view"));
 }
 
+async function verifyGuideStartup(newPage,origin,catalog) {
+  const page=await runtimePage(newPage,catalog,"linux");
+  try {
+    const saved={step:2,skipped:true,finished:false}, other={step:1,skipped:false,finished:false};
+    await page.addInitScript(({saved,other})=>{
+      localStorage.setItem("rusty-stack.guide.v2.linux",JSON.stringify(saved));
+      localStorage.setItem("rusty-stack.guide.v2.wsl2",JSON.stringify(other));
+      const write=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(key,value){
+        if(window.denyGuideWrites && key==="rusty-stack.guide.v2.linux") throw Error("Fixture guide storage denied.");
+        return write.call(this,key,value);
+      };
+    },{saved,other});
+    await page.goto(origin+"/#guide");
+    await page.getByText("Waiting for Rusty Stack to load your guide progress.",{exact:true}).waitFor();
+    const next=await button(page,"Continue").elementHandle();
+    const pause=await button(page,"Pause guide").elementHandle();
+    const roots=await captureRoots(page);
+    assert.equal(await next.getAttribute("aria-disabled"),"true");
+    assert.equal(await pause.getAttribute("aria-disabled"),"true");
+    assert.equal(await page.locator("#host-guide-step").isDisabled(),true);
+    for (const control of [next,pause]) {
+      await control.focus();
+      await page.keyboard.press("Enter");
+      assert.equal(await focused(control),true);
+      assert.equal(new URL(page.url()).hash,"#guide");
+      assert.equal(await lesson(page,"Choose where your tools run").isVisible(),true);
+      assert.doesNotMatch(await page.locator("#announcement").textContent(),/Guide paused|saved on this device/);
+      assert.deepEqual(await storedCheckpoint(page,"linux"),saved);
+      assert.deepEqual(await storedCheckpoint(page,"wsl2"),other);
+    }
+    assert.deepEqual(await calls(page),["startup"]);
+
+    await page.evaluate(()=>window.failStartup());
+    await page.getByText(/The desktop connection did not open/).waitFor();
+    assert.equal(await sameRoots(roots),true);
+    const retry=button(page,"Retry desktop connection");
+    await retry.press("Enter");
+    assert.equal(await focused(page.locator("#view")),true,"Retry keeps keyboard focus on the Guide landmark.");
+    await page.getByText("Waiting for Rusty Stack to load your guide progress.",{exact:true}).waitFor();
+    assert.deepEqual(await calls(page),["startup","startup"],"An explicit retry alone requests startup again.");
+    await page.evaluate(()=>window.completeStartup());
+    await lesson(page,"Check before you change").waitFor();
+    assert.equal(await checkpoint(page).isHidden(),true);
+    assert.equal(await page.locator("#host-guide-step").inputValue(),"2");
+    assert.deepEqual(await storedCheckpoint(page,"linux"),saved);
+    await page.evaluate(()=>window.completeProbe());
+    await button(page,"Continue").press("Enter");
+    await lesson(page,"Install the stack").waitFor();
+    assert.deepEqual(await storedCheckpoint(page,"linux"),{step:3,skipped:false,finished:false});
+    assert.deepEqual(await storedCheckpoint(page,"wsl2"),other);
+
+    await page.evaluate(()=>{window.denyGuideWrites=true;});
+    await button(page,"Pause guide").press("Enter");
+    await lesson(page,"Control room").waitFor();
+    assert.equal(await page.locator("#announcement").textContent(),"Guide paused. Progress is kept for this session only.");
+    await page.locator("#overview-guide-row").press("Enter");
+    await lesson(page,"Install the stack").waitFor();
+    assert.deepEqual(await storedCheckpoint(page,"linux"),{step:3,skipped:false,finished:false});
+    assert.deepEqual(await calls(page),["startup","startup","probe_runtime"]);
+  } finally {await page.close();}
+
+  const unknown=await runtimePage(newPage,catalog,"unidentified");
+  try {
+    await unknown.goto(origin+"/#guide");
+    await unknown.evaluate(()=>window.completeStartup());
+    await unknown.getByText(/could not identify this guide’s target/).waitFor();
+    assert.equal(await button(unknown,"Continue").getAttribute("aria-disabled"),"true");
+    await button(unknown,"Continue").focus();
+    await unknown.keyboard.press("Enter");
+    await lesson(unknown,"Choose where your tools run").waitFor();
+    assert.equal(await storedCheckpoint(unknown,"linux"),null);
+    assert.equal(await storedCheckpoint(unknown,"wsl2"),null);
+    await unknown.evaluate(()=>window.completeProbe(false));
+    assert.deepEqual(await calls(unknown),["startup","probe_runtime"],"Guide progress adds no IPC on an unknown target.");
+  } finally {await unknown.close();}
+}
+
+async function verifyGuideStartupFocus(newPage,origin,catalog) {
+  for (const [width,height,inside] of [[600,480,true],[1000,700,true],[600,480,false]]) {
+    const page=await runtimePage(newPage,catalog,"linux",{width,height});
+    try {
+      const saved={step:2,skipped:true,finished:false};
+      await page.addInitScript(saved=>{
+        localStorage.setItem("rusty-stack.guide.v2.linux",JSON.stringify(saved));
+      },saved);
+      await page.goto(origin+"/#guide");
+      await page.getByText("Waiting for Rusty Stack to load your guide progress.",{exact:true}).waitFor();
+      const pending=await button(page,"Continue").elementHandle();
+      const rail=link(page,"Preferences");
+      assert.equal(await pending.getAttribute("aria-disabled"),"true");
+      await (inside?pending:rail).focus();
+      await page.evaluate(()=>window.completeStartup());
+      const title=lesson(page,"Check before you change");
+      await title.waitFor();
+      assert.equal(await pending.evaluate(node=>node.isConnected),false);
+      assert.equal(await page.getByRole("list",{name:"Guide steps",exact:true}).count(),width>=791?1:0);
+      assert.equal(await focused(inside?title:rail),true,
+        inside?"Focus follows the restored chapter, not the sidebar with the old step number.":"Checkpoint binding does not take focus from the rail.");
+      await page.evaluate(()=>window.completeProbe());
+      assert.deepEqual(await storedCheckpoint(page,"linux"),saved);
+      assert.deepEqual(await calls(page),["startup","probe_runtime"]);
+    } finally {await page.close();}
+  }
+}
+
 export async function verifyStableRuntimeViews(newPage,origin,catalog) {
+  await verifyGuideStartup(newPage,origin,catalog);
+  await verifyGuideStartupFocus(newPage,origin,catalog);
   const page=await runtimePage(newPage,catalog,"linux");
   try {
     await page.goto(origin);
@@ -102,13 +218,22 @@ export async function verifyStableRuntimeViews(newPage,origin,catalog) {
     const next=await button(windows,"Continue").elementHandle();
     const guideRoots=await captureRoots(windows);
     await next.focus();
-    await windows.getByText(/Rusty Stack could not detect the platform/).waitFor();
+    await windows.getByText("Waiting for Rusty Stack to load your guide progress.",{exact:true}).waitFor();
+    assert.equal(await next.getAttribute("aria-disabled"),"true");
+    await windows.keyboard.press("Enter");
+    assert.equal(await focused(next),true);
+    assert.deepEqual(await calls(windows),["startup"],"An early Guide input must not start or review WSL.");
+    assert.equal(await storedCheckpoint(windows,"wsl2"),null);
     await windows.evaluate(()=>window.completeStartup());
     await windows.getByText("wsl --list --verbose",{exact:true}).waitFor();
     assert.equal(await focused(next),true);
     assert.equal(await sameRoots(guideRoots),true);
+    assert.equal(await next.getAttribute("aria-disabled"),null,"The same Continue becomes available after the WSL checkpoint is known.");
     assert.equal(await button(windows,"WSL connection not reviewed").count(),1);
     await next.click();
+    await lesson(windows,"Connect the Rusty Stack CLI").waitFor();
+    assert.deepEqual(await storedCheckpoint(windows,"wsl2"),{step:1,skipped:false,finished:false});
+    assert.deepEqual(await calls(windows),["startup"],"Advancing the Guide never requests WSL approval.");
     const wslStep=await captureRoots(windows);
     await button(windows,"Review WSL connection").click();
     await button(windows,"Reviewing…").waitFor();
