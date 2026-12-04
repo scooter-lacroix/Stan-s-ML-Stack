@@ -264,14 +264,26 @@ const runAll = async () => {
                 })};
               }
               if (args.kind === "verify") {
-                if (++verifyRuns === 1) return {ok:false,exitCode:1,output:"Fixture stdout <script>not markup</script>",diagnostics:"Fixture diagnostic <b>not markup</b>"};
+                if (++verifyRuns === 1 && !config.preAdmissionCancel) return {ok:false,exitCode:1,output:"Fixture stdout <script>not markup</script>",diagnostics:"Fixture diagnostic <b>not markup</b>"};
                 const output = JSON.stringify({mode:"full",items:[{component_id:"rocm",label:"ROCm",installed:true},{component_id:"pytorch",label:"PyTorch",installed:false}],passed:1,failed:1,total:2,all_passed:false});
                 return {ok:false,exitCode:1,outputTruncated:verifyRuns === 3, diagnosticsTruncated:verifyRuns === 2,output};
               }
               return {ok:true,exitCode:0,output:"gpu-capability\nmemory-bandwidth"};
             }
+            case "run_host_check": {
+              if (!config.preAdmissionCancel || args.request?.kind!=="verify" || !wslApproved)
+                throw Error("Unexpected or unapproved advanced check fixture.");
+              return new Promise((resolve,reject)=>{pending={resolve,reject};});
+            }
             case "cancel_check": {
               if (!pending) return false;
+              if (config.preAdmissionCancel) {
+                pending.reject({target:null,kind:"canceled",message:"Check canceled before starting the host operation."});
+                pending=undefined;
+                return new Promise(resolve=>{
+                  window.finishAdmissionCancel=()=>{delete window.finishAdmissionCancel;resolve(true);};
+                });
+              }
               if (config.deferQuickCancel) return new Promise((resolve,reject)=>{
                 if (window.finishQuickCancel) throw Error("Only one quick cancel fixture may be pending.");
                 window.finishQuickCancel=accepted=>{
@@ -317,7 +329,10 @@ const runAll = async () => {
           const target=config.platform==="windows"?{kind:"wsl2",distribution:"Fixture WSL distro"}:
             config.sandbox==="flatpak"?{kind:"flatpakHost"}:{kind:"linux"};
           try {return {...await invoke(command,args),target};}
-          catch(e){throw {...(typeof e==="object"?e:{kind:"host",message:String(e)}),target};}
+          catch(e){
+            const failure=e&&typeof e==="object"?e:{kind:"host",message:String(e)};
+            throw {target,...failure}; // Preserve the native, explicitly null pre-admission target.
+          }
         };
       },{catalog,config:bridge});
       return page;
@@ -759,6 +774,32 @@ const runAll = async () => {
     assert.equal(await quickCancel.count(),0);
     await quick.close();
 
+    for (const advanced of [false,true]) {
+      const early = await newPage({viewport:{width:600,height:480},forcedColors:"active"},
+        {platform:"windows",preAdmissionCancel:true,smoke:false});
+      await early.addInitScript(()=>localStorage.setItem("rusty-stack.windows-target.v1","wsl2"));
+      await early.goto(origin + "/#checks");
+      await early.getByRole("button",{name:"Review WSL connection",exact:true}).press("Enter");
+      const quickVerify=early.getByRole("button",{name:"Run installation verification",exact:true});
+      await quickVerify.press("Enter");
+      await early.getByText("1 detected · 1 missing",{exact:true}).waitFor();
+      const start=early.getByRole("button",{name:advanced?"Run verification":"Run update scan",exact:true});
+      await start.press("Enter");
+      const region=early.locator(advanced?"#host-op-result":"#operation");
+      await region.getByRole("button",{name:"Cancel check",exact:true}).press("Enter");
+      await region.getByText("Cancelled",{exact:true}).waitFor(); // Terminal result won the request-ACK race.
+      assert.match(await early.locator("#announcement").textContent(),/cancel/i);
+      assert.equal(await quickVerify.isDisabled(),true,"Do not admit another check while awaiting the exact ACK.");
+      await early.evaluate(()=>window.finishAdmissionCancel());
+      await early.waitForFunction(()=>document.querySelector('[data-check="verify"]').disabled===false);
+      await early.locator('nav a[data-route="overview"]').press("Enter");
+      await early.getByText("1 detected",{exact:true}).waitFor();
+      assert.deepEqual(await early.evaluate(()=>window.fixtureCalls
+        .filter(([name])=>["wsl_request_connection","wsl_disconnect","cancel_check"].includes(name)).map(([name])=>name)),
+      ["wsl_request_connection","cancel_check"]);
+      await early.close();
+    }
+
     const raced = await newPage({viewport:{width:900,height:680}},{completeBeforeCancel:true,smoke:false});
     await raced.goto(origin + "/#checks");
     await raced.getByRole("button",{name:"Run update scan"}).click();
@@ -770,6 +811,59 @@ const runAll = async () => {
     assert.equal(await raced.getByText("Cancelled",{exact:true}).count(),0);
     assert.equal(await raced.evaluate(() => window.fixtureCalls.some(([name]) => name === "ui_ready")),false);
     await raced.close();
+
+    for (const keepFocus of [false,true]) {
+      const stale=await newPage({viewport:{width:600,height:480},forcedColors:"active"},{platform:"windows",smoke:false});
+      await stale.addInitScript(()=>localStorage.setItem("rusty-stack.windows-target.v1","wsl2"));
+      await stale.goto(origin + "/#checks");
+      await stale.getByRole("button",{name:"Review WSL connection",exact:true}).press("Enter");
+      const start=stale.getByRole("button",{name:"Run verification",exact:true});
+      await stale.waitForFunction(()=>{
+        const verify=document.querySelector('[data-host-op="verify"]');
+        return verify && verify.getAttribute("aria-disabled")!=="true";
+      });
+      await stale.evaluate(()=>{
+        const invoke=window.__TAURI__.core.invoke;
+        const reviewed=window.fixtureCalls.findLast(([name])=>name==="probe_runtime")?.[1]?.wslView;
+        // Defer one typed read in this inert fixture, not the real host bridge.
+        window.__TAURI__.core.invoke=(name,args)=>{
+          if (name!=="run_host_check") return invoke(name,args);
+          if (window.finishOwnedAdvancedCheck || args.request?.kind!=="verify" || args.request.mode!=="core" ||
+              !Number.isSafeInteger(reviewed) || args.wslView!==reviewed) throw Error("Unexpected advanced check fixture request.");
+          window.fixtureCalls.push([name,args]);
+          return new Promise(resolve=>{
+            window.finishOwnedAdvancedCheck=()=>{
+              delete window.finishOwnedAdvancedCheck;
+              resolve({target:{kind:"wsl2",distribution:"Fixture WSL distro"},ok:true,exitCode:0,output:"Earlier WSL fixture receipt."});
+            };
+          });
+        };
+      });
+      await start.press("Enter");
+      const receipt=stale.locator("#host-op-result");
+      const cancel=receipt.getByRole("button",{name:"Cancel check",exact:true});
+      await cancel.waitFor();
+      await stale.getByRole("button",{name:"Refresh connection",exact:true}).press("Enter");
+      await stale.waitForFunction(()=>window.fixtureCalls.filter(([name])=>name==="probe_runtime").length===2 &&
+        document.querySelector('[data-action="refresh"]')?.textContent==="Refresh connection");
+      const current=keepFocus?stale.getByRole("button",{name:"Measure frame timing",exact:true}):cancel;
+      await current.focus();
+      assert.equal(await current.evaluate(node=>node===document.activeElement),true);
+      await stale.evaluate(()=>window.finishOwnedAdvancedCheck());
+      await stale.waitForFunction(()=>document.getElementById("announcement").textContent===
+        "The execution target was rechecked. The earlier check result was discarded.");
+      await receipt.waitFor({state:"hidden"});
+      const destination=keepFocus?current:stale.getByRole("heading",{name:"Diagnostics",exact:true});
+      assert.equal(await destination.evaluate(node=>node===document.activeElement),true);
+      if (!keepFocus) {
+        await stale.keyboard.press("Tab");
+        const depth=stale.getByLabel("Check depth",{exact:true});
+        assert.equal(await depth.evaluate(node=>node===document.activeElement),true);
+      }
+      assert.equal(await stale.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="cancel_check").length),0);
+      await stale.close();
+    }
+
     const large = await newPage({viewport:{width:1000,height:720}},{largeStreams:true,smoke:false,deferProbe:true});
     await large.goto(origin + "/#checks");
     await large.getByRole("button",{name:"CLI detected"}).waitFor();

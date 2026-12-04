@@ -212,6 +212,7 @@ const preferences=createPreferences({
 const operations=createOperations({
   invoke,createReceipt:()=>new window.__TAURI__.core.Channel(),announce,defaultsFor:scope=>preferences.defaultsFor(scope),
   requestCancellation:requestCheckCancellation,
+  ownsReceiptFocus:()=>state.view==="checks"&&routeFromLocation()==="checks",
   beginObservation:()=>state.evidenceRevision,
   onObservation:(ticket,label,outcome,mode,structured)=>rememberObservation(ticket,label,outcome,mode,structured),
   reviewHost,receiptCurrent:(target,ticket)=>sameHost(state.observedTarget,target)&&(target?.kind!=="wsl2"||ticket===state.evidenceRevision),
@@ -866,6 +867,12 @@ function updateCatalogFilters() {
 
 function rememberObservation(ticket,label,outcome,mode,structured) {
   if (ticket!==state.evidenceRevision) return "stale";
+  // The native check returns a typed, targetless cancellation if the stop
+  // signal wins before resolving a target. It did not observe or lose a host.
+  if (outcome.target===null && outcome.error?.kind==="canceled") {
+    state.workspaceActivity={label,detail:"Cancelled before running on an execution target."};
+    return "cancelled-before-target";
+  }
   const {target,changed}=adoptHost(outcome.target);
   if (!target) {
     const reason=needsWslReview(state) ? wslReviewDetail : "The check could not identify its execution target. Refresh the connection.";
@@ -905,11 +912,11 @@ async function runCheck(kind,control) {
   if (disposition==="stale") {
     render();announce("The execution target was rechecked. The earlier check result was discarded.");return;
   }
-  state.result=disposition==="observed"?{kind,...result,report}
+  state.result=disposition==="observed"||disposition==="cancelled-before-target"?{kind,...result,report}
     :{kind,ok:false,report:null,output:"",diagnostics:"The execution target could not be identified. Refresh the connection.",exitCode:null};
   render();
   if (job.route!=="checks" && state.view===job.route && document.activeElement===view) refocus(job.focus);
-  announce(checkList[kind].short + (result.cancelled ? " cancelled." : state.result.report || state.result.ok ? " finished." : " failed."));
+  announce(checkList[kind].short + (state.result.cancelled ? " cancelled." : state.result.report || state.result.ok ? " finished." : " failed."));
 }
 
 // The backend cancellation request targets the current workstation slot.

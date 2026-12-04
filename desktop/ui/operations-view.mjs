@@ -43,7 +43,7 @@ function markup() {
     </div>
     <section class="host-op-group" aria-labelledby="host-op-diagnostics">
       <header><p class="host-op-index" aria-hidden="true">01 / Runtime</p>
-        <h2 id="host-op-diagnostics">Diagnostics</h2>
+        <h2 id="host-op-diagnostics" tabindex="-1">Diagnostics</h2>
         <p>Inspect tools in <strong data-host-target></strong> before changing anything.</p>
       </header>
       <div class="host-op-list">
@@ -238,7 +238,7 @@ const outputLimit = 128*1024;
  * discovery and must consult blocksHostActions() before starting another host
  * or native operation. Unmounting a route never cancels an admitted check.
  */
-export function createOperations({invoke,createReceipt,announce=()=>{},onActivityChange=()=>{},requestCancellation=()=>invoke("cancel_check"),beginObservation=()=>null,onObservation=()=>"observed",reviewHost=()=>{},receiptCurrent=()=>true,defaultsFor=()=>null}) {
+export function createOperations({invoke,createReceipt,announce=()=>{},onActivityChange=()=>{},requestCancellation=()=>invoke("cancel_check"),ownsReceiptFocus=()=>true,beginObservation=()=>null,onObservation=()=>"observed",reviewHost=()=>{},receiptCurrent=()=>true,defaultsFor=()=>null}) {
   let context=emptyContext, preferred=defaultsForChoices(), choices=defaultsForChoices(), entries=new Map();
   let mount=null, job=null, result=null, review=null, launch=null, receiptNote=null, pendingCancellation=null;
   const busy=()=>Boolean(job||review||launch||pendingCancellation);
@@ -359,12 +359,22 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       return;
     }
     if (!mount.job && mount.result===result) return;
-    const focusWasInside=section.contains(document.activeElement);
+    const previousFocus=document.activeElement;
+    const focusWasInside=section.contains(previousFocus);
     mount.job=null;
     mount.result=result;
     section.hidden=!result;
     section.removeAttribute("aria-busy");
-    if (!result) { section.replaceChildren(); return; }
+    if (!result) {
+      section.replaceChildren();
+      // A discarded check has no result heading to receive focus. Only the
+      // retiring section's own focus can move to the next heading in Checks.
+      if (focusWasInside && ownsReceiptFocus() &&
+          (document.activeElement===document.body || document.activeElement===previousFocus)) {
+        mount.nodes.diagnostics.focus();
+      }
+      return;
+    }
     const outputMessage=result.outputTruncated ? "CLI output exceeded the capture limit. The partial output has no structured summary."
       : result.structured ? "This operation did not install or update software."
       : result.error ? errorText(result.error,"The check did not finish.")
@@ -379,7 +389,10 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       ${result.output ? '<details class="host-op-raw" data-report-stream="output"><summary>Raw CLI output</summary></details>' : ""}
       ${result.diagnostics ? '<details class="host-op-raw" data-report-stream="diagnostics"><summary>CLI diagnostics</summary></details>' : ""}
       <div class="host-op-buttons">${button("retry","Run this check again")}</div>`;
-    if (focusWasInside) section.querySelector("h2").focus({preventScroll:true});
+    if (focusWasInside && ownsReceiptFocus() &&
+        (document.activeElement===document.body || document.activeElement===previousFocus)) {
+      section.querySelector("h2").focus({preventScroll:true});
+    }
   }
 
   function sync() {
@@ -652,7 +665,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       host.innerHTML=markup();
       const names=["mode","benchmark","environment","name","name-field","target-path","verify-help","verify-argv","benchmark-argv",
         "terminal-help","scan-scope","experimental","component-fields","component-picker","selection-count","selection-info","scan-argv","receipt",
-        "result","plan-title","plan-intro","plan-body","plan-error"];
+        "result","diagnostics","plan-title","plan-intro","plan-body","plan-error"];
       const nodes=Object.fromEntries(names.map(name=>[name.replace(/-([a-z])/g,(_,letter)=>letter.toUpperCase()),host.querySelector("#host-op-"+name)]));
       nodes.dialog=host.querySelector("dialog");
       nodes.closePlan=host.querySelector('[data-host-op="close-plan"]');
