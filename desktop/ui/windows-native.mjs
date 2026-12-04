@@ -117,7 +117,7 @@ function action(label,verb,kind="ghost",id="",disabled=false) {
 const go = (label,route,kind="ghost") => '<button type="button" class="button '+kind+'" data-go="'+route+'">'+label+'</button>';
 function badge(label,tone="neutral") { return '<span class="badge '+tone+'">'+esc(label)+'</span>'; }
 
-export function createWindowsNativeView({startup,invoke,channel,view,modal,active,render,announce,navigate,targetPicker}) {
+export function createWindowsNativeView({startup,invoke,channel,view,modal,active,render,announce,navigate,targetPicker,canSwitchTarget}) {
   const available=startup?.schema===1 && Array.isArray(startup.components);
   const recipes=recipesFrom(startup);
   const foundations=[...recipes.values()].filter(recipe=>recipe.category.toLowerCase()==="foundation");
@@ -125,7 +125,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   const verified=new Map();
   let discovery=new Map(),query="",loadState="idle",loadError="",revision=0;
   let job=null,latest=null,confirmation=null,mountedRoute=null,stageCreditsOpen=false;
-  let nativeLibrary=null,nativeCategory="",libraryAction="",libraryContext="";
+  let nativeLibrary=null,nativeCategory="",libraryAction="",libraryContext="",mountedGuide=null;
   // A successful scan reports every recipe. Install/deactivation can then
   // invalidate a single observation without invalidating the other recipes.
   const inventoryNeedsRefresh = () => loadState==="ready" && discovery.size!==recipes.size;
@@ -227,8 +227,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     revision++;
     loadState="idle"; loadError="";
     discovery.clear(); verified.clear(); latest=null;
-    mountedRoute=null;
-    disposeLibrary();
+    leaveRoute();
   }
   function proofsFor(recipe) {
     if (loadState!=="ready" && discovery.has(recipe.id)) return [{label:"Last checked; refresh required",tone:"gold"}];
@@ -451,28 +450,35 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     });
     return '<ul class="native-setup-items" aria-label="Native foundation recipes">'+choices.join("")+'</ul>';
   }
-  function guideBody() {
-    const status=info();
+  function guideEvidence(step) {
+    if (step===1) {
+      const status=info();
+      return banner(status.title,status.detail,checkButton(),loadState==="error");
+    }
+    if (step===2 || step===3) return guideFoundationActions(step===2?"install":"verify");
+    return "";
+  }
+  function guideBody(evidence) {
     switch (guide.step) {
       case 0: return '<p class="quiet">Choose Windows (this PC) to run tools directly in Windows. Use Existing WSL 2 only for a Linux distribution you already set up.</p>'
         +targetPicker()+'<p class="quiet" data-guide-note>Packages stay in the selected target. Opening the guide does not install drivers, change security settings, or enable Windows features.</p>';
       case 1: return '<p class="quiet">A read-only scan looks for the approved packages this build knows how to check. It does not install drivers or request administrator approval. An unlisted component is not evidence your hardware is unsupported.</p>'
-        +banner(status.title,status.detail,checkButton(),loadState==="error");
+        +evidence;
       case 2: return '<p class="quiet">The native component library lists only recipes this build exposes. Read each recipe’s source, size and install scope before choosing to install. Some ROCm components are separate from framework or driver setup.</p>'
         +'<p class="quiet">An install changes only the per-user location stated in its review. It does not update the system PATH or change security policy. A gaming launcher recipe covers only the publisher’s standalone launcher, not models or games.</p>'
-        +guideFoundationActions("install")+'<div class="actions">'+go("Browse native components","components","primary")+'</div>';
+        +evidence+'<div class="actions">'+go("Browse native components","components","primary")+'</div>';
       default: return '<p class="quiet">After installation, run verification for the component. It shows only what the native check actually exercised. A detected package or a successful installer does not on its own verify native compute.</p>'
-        +guideFoundationActions("verify")+'<div class="actions">'+go("Go to native checks","checks","primary")+'</div>';
+        +evidence+'<div class="actions">'+go("Go to native checks","checks","primary")+'</div>';
     }
   }
-  function guideMarkup() {
+  function guideMarkup(evidence) {
     return chapter("04","Field guide","Guided setup","Set up tools on this Windows PC. You can pause and return anytime.")
       +guideControls(steps,guide.step,"native-guide-step",action("Pause guide","skip"))
       +'<div class="guide-layout"><ol class="surface guide-steps" aria-label="Native Windows guide steps">'
       +steps.map((step,i) => '<li><button class="step-link" type="button" data-native-action="step" data-native-id="'+i+'"'
         +(i===guide.step?' aria-current="step"':'')+'><span class="step-no">0'+(i+1)+'</span><span>'+step+'</span></button></li>').join("")
       +'</ol><section class="surface guide-card" aria-labelledby="guide-step-title"'+(guide.step===0?' data-guide-first':'')+'><p class="step-label">STEP 0'+(guide.step+1)+' / 04</p>'
-      +'<h2 id="guide-step-title" tabindex="-1">'+steps[guide.step]+'</h2>'+guideBody()
+      +'<h2 id="guide-step-title" tabindex="-1">'+steps[guide.step]+'</h2>'+guideBody(evidence)
       +'<div id="native-operation"></div><div class="actions">'
       +(guide.step?action("Back","step","ghost",String(guide.step-1)):"")
       +(guide.step<steps.length-1?action("Continue","step","primary",String(guide.step+1)):action("Finish guide","finish","primary"))
@@ -480,13 +486,44 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       +(guide.step===steps.length-1?'<p class="first-answer-next">Optional next lesson · '+firstAnswerLink+'</p>':'')
       +'</section></div>';
   }
+  function mountGuide() {
+    const step=guide.step;
+    if (mountedGuide?.step!==step) {
+      const evidence=guideEvidence(step);
+      view.innerHTML=guideMarkup(evidence);
+      mountedGuide={step,evidence};
+      return;
+    }
+    // Background receipts must not replace the current lesson's navigation
+    // or native picker. Only the observation and target availability can change.
+    if (step===0) {
+      const picker=view.querySelector("#windows-execution-target");
+      const disabled=!canSwitchTarget();
+      if (picker.disabled!==disabled) picker.disabled=disabled;
+      return;
+    }
+    const evidence=guideEvidence(step);
+    if (mountedGuide.evidence!==evidence) {
+      // Discovery always has a banner. The foundation list is present in
+      // both snapshots or neither, since the startup recipe list is fixed.
+      view.querySelector(step===1?".guide-card > .banner":".guide-card > .native-setup-items").outerHTML=evidence;
+      mountedGuide.evidence=evidence;
+    }
+  }
+  function leaveRoute() {
+    disposeLibrary();
+    mountedRoute=null;
+    mountedGuide=null;
+  }
   function mount(route) {
+    if (route!=="guide") mountedGuide=null;
     if (route==="components") {
       syncNativeCatalog();
     } else {
       disposeLibrary();
       if (route==="checks") view.querySelector("#native-checks-content").innerHTML=checksContent();
-      else view.innerHTML=route==="guide"?guideMarkup():overview();
+      else if (route==="guide") mountGuide();
+      else view.innerHTML=overview();
     }
     mountedRoute=route;
     if (stageCreditsOpen) syncStageCredits(view.querySelector("#native-stage-credits"));
@@ -750,7 +787,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     saveGuide();
     return true;
   }
-  return {mount,checksShell,handle,deactivate,info,checksButtonInfo,guideState,setGuide,leaveRoute(){disposeLibrary();mountedRoute=null;},blocksSwitch:()=>Boolean(confirmation||job),
+  return {mount,checksShell,handle,deactivate,info,checksButtonInfo,guideState,setGuide,leaveRoute,blocksSwitch:()=>Boolean(confirmation||job),
     input(value) { query=value.slice(0,100); filter(); },
     category(value) { nativeCategory=value; filter(); }};
 }

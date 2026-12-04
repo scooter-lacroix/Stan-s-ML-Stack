@@ -434,6 +434,57 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     assert.equal(await countCalls(failedRefresh,"windows_native_apply"),1);
   } finally { await failedRefresh.close(); }
 
+  // The scan is a real Guide entry point, with a held, inert backend result.
+  // Settling it must not replace a focused learner control or change the lesson.
+  for (const scenario of ["compact continue","compact skip after failure","wide advance during scan"]) {
+    const wide=scenario.startsWith("wide"), malformed=scenario.includes("failure");
+    const guide=await newPage({viewport:wide?{width:1000,height:700}:{width:600,height:480},reducedMotion:"reduce"},
+      {platform:"windows",native:catalog,nativeFindings:findings,deferNativeDiscovery:true,
+        malformedNativeDiscoveryAt:malformed?1:undefined});
+    try {
+      await guide.goto(origin+"/#guide");
+      const lesson=guide.locator(".guide-card");
+      await guide.getByLabel("Execution target").waitFor();
+      const advance=lesson.getByRole("button",{name:"Continue",exact:true});
+      await advance.press("Enter");
+      await lesson.getByRole("heading",{name:"Check this PC",exact:true}).waitFor();
+      await lesson.getByRole("button",{name:"Check this PC",exact:true}).press("Enter");
+      await guide.waitForFunction(()=>typeof window.finishNativeDiscovery==="function");
+      const verify=lesson.getByRole("button",{name:"Verify Windows HIP SDK fixture",exact:true});
+      if (wide) {
+        await guide.getByRole("list",{name:"Native Windows guide steps"}).getByRole("button",{name:/Verify and discover software/}).press("Enter");
+        await lesson.getByRole("heading",{name:"Verify and discover software",exact:true}).waitFor();
+        assert.equal(await verify.isDisabled(),true,"A held scan must not grant verification early.");
+      }
+      const control=wide?lesson.getByRole("button",{name:"Back",exact:true})
+        :malformed?lesson.getByRole("button",{name:"Skip for now",exact:true}):advance;
+      await control.focus();
+      const owned=await control.elementHandle();
+      assert.ok(owned);
+      await guide.evaluate(()=>window.finishNativeDiscovery());
+      await guide.waitForFunction(expected=>document.getElementById("announcement").textContent===expected,
+        malformed?"Native Windows discovery failed.":"Native Windows discovery complete.");
+      assert.equal(await owned.evaluate(node=>node.isConnected && node===document.activeElement),true,scenario);
+      await owned.dispose();
+      if (wide) {
+        assert.equal(await verify.isEnabled(),true,"The completed observation still refreshes verification availability.");
+      } else {
+        await lesson.getByText(malformed?"The Windows runtime returned an incomplete discovery report.":"Native discovery complete",{exact:true}).waitFor();
+      }
+      await guide.keyboard.press("Enter");
+      if (malformed) {
+        const checkpoint=guide.getByRole("region",{name:"Setup checkpoint",exact:true});
+        await checkpoint.getByRole("heading",{name:"Check this PC",exact:true}).waitFor();
+        const resume=checkpoint.getByRole("link",{name:"Resume guided setup",exact:true});
+        assert.equal(await resume.getAttribute("aria-describedby"),"session-guide-position");
+        assert.equal(await guide.locator("#session-guide-position").textContent(),"2 of 4 steps");
+      } else await lesson.getByRole("heading",{name:"Review native setup",exact:true}).waitFor();
+      assert.equal(await countCalls(guide,"windows_native_discover"),1);
+      assert.equal(await countCalls(guide,"windows_native_apply"),0);
+      assert.equal(await countCalls(guide,"probe_runtime"),0);
+    } finally { await guide.close(); }
+  }
+
   const small=await newPage({viewport:{width:300,height:660},forcedColors:"active",reducedMotion:"reduce"},
     {platform:"windows",native:catalog});
   try {

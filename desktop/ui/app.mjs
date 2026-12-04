@@ -687,7 +687,7 @@ async function connect() {
         const {createWindowsNativeView}=await import("./windows-native.mjs");
         windowsView=createWindowsNativeView({startup:context.windowsNative,invoke,
           channel:()=>new window.__TAURI__.core.Channel(),view,modal,active:nativeSelected,
-          render,announce,navigate,targetPicker});
+          render,announce,navigate,targetPicker,canSwitchTarget});
       } catch (error) {
         windowsView=null;
         console.error(displayError(error,"The native Windows workspace could not load."));
