@@ -193,7 +193,7 @@ Compile under the GNOME SDK against WebKitGTK 4.1 and GTK 3, then export the
 native compiled executable from `/app/bin`.
 
 ```bash
-flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 flatpak install --user flathub org.gnome.Platform//51 org.gnome.Sdk//51 \
     org.freedesktop.Sdk.Extension.rust-stable//26.08
 bash desktop/packaging/build-flatpak.sh dist

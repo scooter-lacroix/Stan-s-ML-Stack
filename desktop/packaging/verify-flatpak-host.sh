@@ -19,7 +19,7 @@ runtime='org.gnome.Platform/x86_64/51'
     cat /etc/os-release
     uname -srmo
     flatpak --version
-    flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+    flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
     flatpak install --user --noninteractive --assumeyes flathub "$runtime"
     flatpak info --user --show-commit "$runtime"
     flatpak install --user --noninteractive --assumeyes --no-deps --bundle "$bundle"

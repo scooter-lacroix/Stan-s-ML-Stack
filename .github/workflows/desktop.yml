@@ -471,7 +471,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends flatpak flatpak-builder appstream desktop-file-utils xvfb xauth dbus-daemon
-          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user --noninteractive --assumeyes flathub \
             org.gnome.Platform//51 org.gnome.Sdk//51 org.freedesktop.Sdk.Extension.rust-stable//26.08
           flatpak --version
@@ -568,7 +568,7 @@ jobs:
               mkdir -m700 "$scope"/{home,data,config,cache}
               (
                 export HOME="$scope/home" XDG_DATA_HOME="$scope/data" XDG_CONFIG_HOME="$scope/config" XDG_CACHE_HOME="$scope/cache"
-                flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+                flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
                 flatpak install --user --noninteractive --assumeyes flathub org.gnome.Platform/x86_64/51
                 flatpak install --user --noninteractive --assumeyes --no-deps --bundle "dist/$name"
               )
@@ -651,7 +651,7 @@ jobs:
           sudo apt-get install --yes --no-install-recommends flatpak libflatpak0 xvfb xauth dbus-daemon
           package=dist/rusty-stack-desktop-linux-x86_64.flatpak
           (cd dist && sha256sum -c "${package##*/}.sha256")
-          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user --noninteractive --assumeyes flathub org.gnome.Platform/x86_64/51
           flatpak install --user --noninteractive --assumeyes --no-deps --bundle "$package"
       - name: Authenticate the deployed ref and verify its ordinary renderer kernel boundary
