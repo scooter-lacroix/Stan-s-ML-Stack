@@ -3,10 +3,11 @@
 mod first_window;
 mod inference_commands;
 mod models;
+mod native_job;
 #[cfg(any(windows, test))]
 mod wsl_scope;
 use rusty_stack_desktop_engine as engine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, MutexGuard,
@@ -20,7 +21,7 @@ struct Workbench {
     // The app stays in the same host/Flatpak context for this process lifetime.
     host: engine::Host,
     check: Mutex<Option<watch::Sender<bool>>>,
-    native: Mutex<Option<watch::Sender<bool>>>,
+    native: native_job::NativeJob,
     #[cfg(windows)]
     wsl: Mutex<WslReview>,
     probe: Semaphore,
@@ -353,22 +354,19 @@ fn wsl_disconnect(wsl_view: Option<u64>, state: State<'_, Workbench>) -> Option<
 async fn windows_native_discover() -> Result<engine::windows_native::Discovery, String> {
     engine::windows_native::discover().await
 }
-struct PendingNative<'a>(&'a Workbench);
-impl Drop for PendingNative<'_> {
-    fn drop(&mut self) {
-        self.0
-            .native
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-    }
-}
-#[tauri::command]
-async fn windows_native_apply(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeApplyRequest {
+    job_id: native_job::JobId,
     id: String,
     operation: engine::windows_native::Operation,
     generation: Option<String>,
     backend: Option<String>,
+}
+
+#[tauri::command]
+async fn windows_native_apply(
+    request: NativeApplyRequest,
     progress: tauri::ipc::Channel<engine::windows_native::InstallProgress>,
     state: State<'_, Workbench>,
 ) -> Result<engine::windows_native::Outcome, String> {
@@ -376,17 +374,12 @@ async fn windows_native_apply(
         .operation
         .try_acquire()
         .map_err(|_| "Wait for the current workstation operation to finish.")?;
-    let (tx, rx) = watch::channel(false);
-    *state
-        .native
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
-    let _pending = PendingNative(&state);
+    let (_pending, rx) = state.native.begin(request.job_id)?;
     engine::windows_native::apply(
-        id,
-        operation,
-        generation,
-        backend,
+        request.id,
+        request.operation,
+        request.generation,
+        request.backend,
         rx,
         std::sync::Arc::new(move |p| {
             let _ = progress.send(p);
@@ -395,23 +388,26 @@ async fn windows_native_apply(
     .await
 }
 #[tauri::command]
-fn windows_native_cancel(state: State<'_, Workbench>) -> bool {
-    state
-        .native
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .is_some_and(|tx| tx.send(true).is_ok())
+fn windows_native_cancel(job_id: native_job::JobId, state: State<'_, Workbench>) -> bool {
+    state.native.cancel(job_id)
+}
+
+#[cfg(windows)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeImageRequest {
+    job_id: native_job::JobId,
+    generation: String,
+    kind: engine::windows_native::graphics::ImageKind,
+    settings: engine::windows_native::graphics::ImageSettings,
+    backend: engine::windows_native::graphics::ImageBackend,
 }
 
 #[cfg(windows)]
 #[tauri::command]
 async fn windows_native_image(
     window: tauri::WebviewWindow,
-    generation: String,
-    kind: engine::windows_native::graphics::ImageKind,
-    settings: engine::windows_native::graphics::ImageSettings,
-    backend: engine::windows_native::graphics::ImageBackend,
+    request: NativeImageRequest,
     progress: tauri::ipc::Channel<engine::windows_native::InstallProgress>,
     state: State<'_, Workbench>,
 ) -> Result<engine::windows_native::graphics::ImageOutcome, String> {
@@ -423,18 +419,13 @@ async fn windows_native_image(
         .hwnd()
         .map_err(|_| "Could not identify the owned native window.")?
         .0 as isize;
-    let (tx, rx) = watch::channel(false);
-    *state
-        .native
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
-    let _pending = PendingNative(&state);
+    let (_pending, rx) = state.native.begin(request.job_id)?;
     engine::windows_native::graphics::image(
         hwnd,
-        &generation,
-        kind,
-        settings,
-        backend,
+        &request.generation,
+        request.kind,
+        request.settings,
+        request.backend,
         rx,
         std::sync::Arc::new(move |p| {
             let _ = progress.send(p);
@@ -508,7 +499,7 @@ fn main() {
             host: engine::Host::current(),
             check: Mutex::new(None),
             probe: Semaphore::new(1),
-            native: Mutex::new(None),
+            native: native_job::NativeJob::default(),
             #[cfg(windows)]
             wsl: Mutex::new(WslReview::default()),
             operation: Arc::new(Semaphore::new(1)),
@@ -589,7 +580,7 @@ mod lease_tests {
         let workbench = Workbench {
             host: engine::Host::Linux,
             check: Mutex::new(None),
-            native: Mutex::new(None),
+            native: native_job::NativeJob::default(),
             #[cfg(windows)]
             wsl: Mutex::new(WslReview::default()),
             probe: Semaphore::new(1),

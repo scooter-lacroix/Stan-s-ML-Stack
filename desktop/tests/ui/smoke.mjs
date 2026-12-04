@@ -106,6 +106,9 @@ const runAll = async () => {
         let startFails = config.startFails ?? 0;
         let launchFails = config.launchFails ?? 0;
         window.fixtureCalls = calls;
+        const nativeJobCalls = [];
+        window.fixtureNativeJobCalls = nativeJobCalls;
+        const knownNativeJobs = new Set();
         let terminalReceipt;
         window.finishTerminalReceipt = detail => {
           if (!terminalReceipt) throw Error("No terminal launch request is pending.");
@@ -114,9 +117,18 @@ const runAll = async () => {
           receipt.onmessage({detail});
         };
         window.__TAURI__ = {core:{Channel:class {}, invoke: async (command,args) => {
+          const nativeStart=command==="windows_native_apply"||command==="windows_native_image";
+          const request=nativeStart?args?.request:args;
+          if (nativeStart||command==="windows_native_cancel") {
+            if (typeof request?.jobId!=="string" || !/^[0-9a-f]{32}$/.test(request.jobId))
+              throw Error("Native request has no exact operation ID.");
+            if (nativeStart && (knownNativeJobs.has(request.jobId)||nativeOperation||nativeImageOperation))
+              throw Error("Native fixture requires one newly identified operation at a time.");
+            if (nativeStart) knownNativeJobs.add(request.jobId);
+            nativeJobCalls.push([command,request.jobId]);
+          }
           calls.push([command, command === "open_host_terminal" ? {request:args.request,confirmed:args.confirmed,target:args.target}
-            : command === "windows_native_apply" || command === "windows_native_image"
-              ? Object.fromEntries(Object.entries(args).filter(([key])=>key!=="progress")) : args]);
+            : nativeStart ? Object.fromEntries(Object.entries(request).filter(([key])=>key!=="jobId")) : args]);
           switch (command) {
             case "startup": {
               if (startFails-- > 0) throw "Fixture startup was unavailable.";
@@ -137,37 +149,45 @@ const runAll = async () => {
             }
             case "windows_native_apply": {
               if (typeof args.progress?.onmessage!=="function" ||
-                !config.native?.components.some(item=>item.id===args.id) ||
-                !["install","verify","remove"].includes(args.operation)) throw "Invalid native request.";
-              const selected=nativeFindings.get(args.id);
-              if (args.operation!=="install" && (selected?.status!=="present" || selected.managedGeneration!==args.generation)) {
+                !config.native?.components.some(item=>item.id===request.id) ||
+                !["install","verify","remove"].includes(request.operation)) throw "Invalid native request.";
+              const selected=nativeFindings.get(request.id);
+              if (request.operation!=="install" && (selected?.status!=="present" || selected.managedGeneration!==request.generation)) {
                 throw "Fixture generation changed since review.";
               }
               if (config.deferNativeApply) return new Promise(resolve => {
-                nativeOperation=resolve;
+                nativeOperation={id:request.jobId,finish:outcome=>{
+                  nativeOperation=null;
+                  delete window.finishNativeApply;
+                  delete window.emitNativeProgress;
+                  resolve(outcome);
+                }};
                 window.emitNativeProgress=stage=>args.progress.onmessage(stage);
+                window.finishNativeApply=()=>nativeOperation.finish({
+                  ok:true,summary:"Fixture loaded the native runtime.",managedGeneration:request.generation,
+                });
               });
-              if (args.operation==="remove") {
-                if (selected?.status!=="present" || !selected.managedGeneration || selected.managedGeneration!==args.generation)
+              if (request.operation==="remove") {
+                if (selected?.status!=="present" || !selected.managedGeneration || selected.managedGeneration!==request.generation)
                   throw "Fixture generation changed since review.";
-                nativeFindings.set(args.id,{id:args.id,status:"notInstalled",detail:"No selected managed generation."});
+                nativeFindings.set(request.id,{id:request.id,status:"notInstalled",detail:"No selected managed generation."});
                 return {ok:true,summary:"Fixture deactivated just the selected installation.",
-                  location:"C:/Users/Fixture/AppData/Local/Rusty Stack/components/"+args.id+"/removed-J9z0V1q2KsA6xp7L"};
+                  location:"C:/Users/Fixture/AppData/Local/Rusty Stack/components/"+request.id+"/removed-J9z0V1q2KsA6xp7L"};
               }
-              return {ok:true,summary:args.operation==="install"?"Fixture wrote approved per-user files.":"Fixture loaded the native runtime.",
-                detail:(args.id==="amd-nr-stage" && args.operation==="verify" && args.backend==="warp" && config.nativeWarpFixtureDetail)
+              return {ok:true,summary:request.operation==="install"?"Fixture wrote approved per-user files.":"Fixture loaded the native runtime.",
+                detail:(request.id==="amd-nr-stage" && request.operation==="verify" && request.backend==="warp" && config.nativeWarpFixtureDetail)
                   || "Fixture only; no real installer or GPU was used.",
                 location:selected?.location ?? "C:/Users/Fixture/AppData/Local/Rusty Stack",
-                managedGeneration:config.nativeVerifyGenerationByBackend?.[args.backend] ??
+                managedGeneration:config.nativeVerifyGenerationByBackend?.[request.backend] ??
                   config.nativeVerifyGeneration ?? selected?.managedGeneration};
             }
             case "windows_native_image": {
               if (typeof args.progress?.onmessage!=="function" ||
-                nativeFindings.get("amd-nr-stage")?.managedGeneration!==args.generation) throw "Invalid image request.";
+                nativeFindings.get("amd-nr-stage")?.managedGeneration!==request.generation) throw "Invalid image request.";
               const result=config.nativeImageResults?.[nativeImageRuns++];
               if (!result || nativeImageOperation) throw "Unexpected fixture image request.";
               if (result.defer) return new Promise((resolve,reject)=>{
-                const pendingImage={requested:false};
+                const pendingImage={id:request.jobId,requested:false};
                 nativeImageOperation=pendingImage;
                 window.finishNativeImage=()=>{
                   if (nativeImageOperation!==pendingImage || !pendingImage.requested)
@@ -176,22 +196,32 @@ const runAll = async () => {
                   delete window.finishNativeImage;
                   const {defer,error,...outcome}=result;
                   if (error) reject(error);
-                  else resolve({...outcome,managedGeneration:outcome.managedGeneration ?? args.generation});
+                  else resolve({...outcome,managedGeneration:outcome.managedGeneration ?? request.generation});
                 };
               });
               if (result.error) throw result.error;
-              return {...result,managedGeneration:result.managedGeneration ?? args.generation};
+              return {...result,managedGeneration:result.managedGeneration ?? request.generation};
             }
             case "windows_native_cancel": {
-              if (nativeImageOperation) {
-                nativeImageOperation.requested=true;
+              const deliver=()=>{
+                if (nativeImageOperation?.id===args.jobId) {
+                  nativeImageOperation.requested=true;
+                  return true;
+                }
+                if (nativeOperation?.id!==args.jobId) return false;
+                nativeOperation.finish(config.nativeCancelResult ?? {ok:false,cancelled:true,summary:"Native fixture canceled."});
                 return true;
-              }
-              if (!nativeOperation) return false;
-              const result=config.nativeCancelResult ?? {ok:false,cancelled:true,summary:"Native fixture canceled."};
-              nativeOperation(result);
-              nativeOperation=null;
-              return true;
+              };
+              if (config.deferNativeCancel) return new Promise(resolve=>{
+                if (window.finishNativeCancel) throw Error("Only one deferred fixture cancellation at a time.");
+                window.finishNativeCancel=()=>{
+                  delete window.finishNativeCancel;
+                  const accepted=deliver();
+                  resolve(accepted);
+                  return accepted;
+                };
+              });
+              return deliver();
             }
             case "wsl_request_connection": {
               if (config.platform!=="windows") throw Error("A Linux view cannot review WSL.");

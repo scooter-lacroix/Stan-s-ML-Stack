@@ -175,6 +175,44 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
   } finally { await cancel.close(); }
 
 
+  // The first operation can finish before its separate cancellation IPC
+  // reaches the runtime. Two runs of the same recipe/generation are distinct.
+  const delayed=await newPage({viewport:{width:1000,height:700}},
+    {platform:"windows",native:catalog,nativeFindings:findings,deferNativeApply:true,deferNativeCancel:true});
+  try {
+    await delayed.goto(origin+"/#components");
+    await delayed.getByRole("button",{name:"Check this PC",exact:true}).click();
+    const details=await inspectComponent(delayed,"Windows HIP SDK fixture");
+    const verify=details.getByRole("button",{name:"Verify Windows HIP SDK fixture"});
+    const cancelButton=delayed.getByRole("button",{name:"Cancel native operation"});
+    await verify.click();
+    await cancelButton.click();
+    await delayed.waitForFunction(()=>typeof window.finishNativeCancel==="function");
+    await delayed.evaluate(()=>window.finishNativeApply());
+    const result=delayed.getByRole("region",{name:"Last native operation",exact:true});
+    await result.getByText("Windows HIP SDK fixture: Fixture loaded the native runtime.",{exact:true}).waitFor();
+    await verify.click();
+    await delayed.waitForFunction(()=>typeof window.finishNativeApply==="function");
+    await delayed.evaluate(()=>window.emitNativeProgress({stage:"Second generation check",done:1,total:3}));
+    await delayed.getByRole("region",{name:"Native operation",exact:true})
+      .getByText("Windows HIP SDK fixture: Second generation check",{exact:true}).waitFor();
+    assert.equal(await delayed.evaluate(()=>window.finishNativeCancel()),false,"A's delayed cancellation must not reach B.");
+    assert.equal(await cancelButton.isEnabled(),true);
+    assert.equal(await result.getByText("Native operation canceled",{exact:true}).count(),0);
+    await cancelButton.click();
+    await delayed.waitForFunction(()=>typeof window.finishNativeCancel==="function");
+    assert.equal(await delayed.evaluate(()=>window.finishNativeCancel()),true);
+    await result.getByText("Native operation canceled",{exact:true}).waitFor();
+    const jobs=await delayed.evaluate(()=>window.fixtureNativeJobCalls);
+    assert.equal(jobs.length,4);
+    const [first,second]=[jobs[0][1],jobs[2][1]];
+    assert.match(first,/^[0-9a-f]{32}$/);
+    assert.match(second,/^[0-9a-f]{32}$/);
+    assert.notEqual(first,second);
+    assert.deepEqual(jobs,[["windows_native_apply",first],["windows_native_cancel",first],
+      ["windows_native_apply",second],["windows_native_cancel",second]]);
+  } finally { await delayed.close(); }
+
   // Cancel after confirming installation, not just at the consent dialog.
   // Invalidate the affected observation without presenting the remaining
   // records as a complete inventory or dropping unrelated recipe evidence.

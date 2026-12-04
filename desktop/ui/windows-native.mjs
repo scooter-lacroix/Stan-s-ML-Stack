@@ -55,6 +55,13 @@ function fileLocation(value) {
 const isId = value => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(value);
 const managedGeneration = value => typeof value === "string" && /^generation-[a-zA-Z0-9]{16}$/.test(value) ? value : "";
 
+function newNativeJobId() {
+  // Use a per-operation ID that remains distinct even after renderer reload.
+  let id="";
+  for (const byte of crypto.getRandomValues(new Uint8Array(16))) id+=byte.toString(16).padStart(2,"0");
+  return id;
+}
+
 function readGuide() {
   const defaults={step:0,skipped:false,finished:false};
   try {
@@ -579,7 +586,13 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
 
   async function runNative(recipe,operation,args,command) {
     if (!active() || !available || !recipe || checking()) return;
-    const pending={recipe,operation,kind:args.kind,canceling:false,cancelAcknowledged:false,progress:null};
+    let id;
+    try { id=newNativeJobId(); }
+    catch {
+      announce("The Windows operation could not be identified. Reopen Rusty Stack and try again.");
+      return;
+    }
+    const pending={id,recipe,operation,kind:args.kind,canceling:false,cancelAcknowledged:false,progress:null};
     job=pending; latest=null;
     changed(nativeOperationCopy[operation].start+recipe.name+".");
     if (document.activeElement===document.body || document.activeElement===view || modal.contains(document.activeElement)) {
@@ -595,7 +608,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         job.progress=next;
         if (active() && mountedRoute) updateProgress();
       };
-      const response=await invoke(command,{...args,progress});
+      const response=await invoke(command,{request:{...args,jobId:pending.id},progress});
       if (typeof response?.ok!=="boolean") throw Error("The Windows runtime returned an incomplete operation report.");
       const location=fileLocation(response.location);
       const generation=managedGeneration(response.managedGeneration);
@@ -654,7 +667,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     const pending=job;
     job.canceling=true; updateProgress(); announce("Requesting cancellation.");
     try {
-      if (await invoke("windows_native_cancel")!==true) throw Error("The Windows runtime could not request cancellation.");
+      if (await invoke("windows_native_cancel",{jobId:pending.id})!==true) throw Error("The Windows runtime could not request cancellation.");
       if (job!==pending) return;
       job.cancelAcknowledged=true;
       updateProgress();

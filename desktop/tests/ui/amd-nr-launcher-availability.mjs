@@ -55,7 +55,8 @@ async function exercise(width,managed) {
           return {components:[managed?{id:launcher.id,status:"present",detail:"Managed original release fixture.",
             location,managedGeneration:generation}:{id:launcher.id,status:"notInstalled"},{id:sdk.id,status:"notInstalled"}]};
         case "windows_native_apply": {
-          const {id,operation,generation:reviewed}=args;
+          const {id,operation,generation:reviewed,jobId}=args.request;
+          if (!/^[0-9a-f]{32}$/.test(jobId ?? "")) throw Error("Missing native operation ID");
           calls.push({id,operation,generation:reviewed});
           if (!managed||id!==launcher.id||reviewed!==generation||!["verify","remove"].includes(operation))
             throw Error("No installer or unrelated operation may run");
