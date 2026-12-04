@@ -1,5 +1,5 @@
 import {esc} from "./text.mjs";
-import {chapter,guideControls,controlRoom,noActivity,firstAnswerLink} from "./workbench.mjs";
+import {chapter,guideControls,controlRoom,noActivity,firstAnswerLink,hostGuideStorage} from "./workbench.mjs";
 export {esc};
 export const routes = ["overview", "components", "checks", "guide", "first-answer", "preferences", "models", "marketplace", "services", "playground", "tuning"];
 
@@ -321,7 +321,7 @@ function guideBody(state, step, installDefault) {
     }
   }
 }
-export function guide(state,installDefault=null) {
+export function guide(state,installDefault=null,saveFailed=false) {
   const step = state.guide.step;
   return chapter("04","Field guide","Guided setup","Start from scratch, or jump to the step you need. Rusty Stack remembers your place for this target.")
     + guideControls(guideSteps,step,"host-guide-step",button("Pause guide","action","skip","ghost"))
@@ -329,6 +329,7 @@ export function guide(state,installDefault=null) {
     + guideSteps.map((label,index) => '<li><button class="step-link" type="button" data-step="' + index + '"' + (index === step ? ' aria-current="step"' : '') + '><span class="step-no">0' + (index + 1) + '</span><span>' + label + '</span></button></li>').join("")
     + '</ol><section class="surface guide-card" aria-labelledby="guide-step-title"'+(step===0?' data-guide-first':'')+'>'
     + '<p class="step-label">STEP 0' + (step + 1) + ' / 0' + guideSteps.length + '</p><h2 id="guide-step-title" tabindex="-1">' + guideSteps[step] + '</h2>'
+    + (saveFailed?hostGuideStorage():"")
     + '<div id="guide-checkpoint" hidden><p id="guide-checkpoint-status" class="quiet" role="status"></p>'
     + '<button type="button" class="button ghost" data-action="guide-retry" hidden>Retry desktop connection</button></div>'
     + guideBody(state,step,installDefault) + '<div class="actions">'

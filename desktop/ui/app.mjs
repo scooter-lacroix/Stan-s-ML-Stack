@@ -1,6 +1,6 @@
 import {createModelRoutes} from "./model-routes.mjs";
 import {scopeTarget,sameHost} from "./host-plan.mjs";
-import {chapter,observedCheck,noInventory,inventoryEvidence,overviewActivityAction,guideSaveFailure,overviewGuideStorage} from "./workbench.mjs";
+import {chapter,observedCheck,noInventory,inventoryEvidence,overviewActivityAction,guideSaveFailure,guideSaveRecovery,hostGuideStorage,overviewGuideStorage} from "./workbench.mjs";
 import {createOperations} from "./operations-view.mjs";
 import {createPreferences,scopeFor} from "./preferences.mjs";
 import {createTerminalReview} from "./terminal-review.mjs";
@@ -97,6 +97,7 @@ inferenceNav.addEventListener("click",event=>{const link=event.target.closest?.(
 
 const emptyGuide=()=>({step:0,skipped:false,finished:false});
 const activeScope=()=>scopeFor(state.platform,state.sandbox,state.windowsTarget);
+const hostGuideSaveFailed=()=>sessionGuides.get(activeScope())?.saved===false;
 function validGuide(saved) {
   return saved && Number.isInteger(saved.step) && saved.step>=0 && saved.step<=finalStep
     && typeof saved.skipped==="boolean" && typeof saved.finished==="boolean";
@@ -195,7 +196,7 @@ function refocus(saved) {
 }
 
 let renderedRoute = null;
-let guideStep, guideScope, guideCheckpoint, firstAnswerScope, firstAnswerGuide, firstAnswerLoad;
+let guideStep, guideScope, guideCheckpoint, guideLessonSaveFailed, firstAnswerScope, firstAnswerGuide, firstAnswerLoad;
 let guideRetry=null;
 let catalogMount = null;
 function disposeCatalog() {
@@ -301,7 +302,7 @@ function syncRefresh(button) {
 let renderedInventory=null, renderedActivityRoute, renderedGuideSaveFailed, renderedWelcomeReady;
 function syncOverview() {
   const activity=overviewActivity(state);
-  const guideSaveFailed=sessionGuides.get(activeScope())?.saved===false;
+  const guideSaveFailed=hostGuideSaveFailed();
   const welcomeReady=guideCheckpointState()==="ready";
   if (renderedRoute !== "overview") {
     view.innerHTML = overview(state,state.platform==="windows"?targetPicker():"",activity,{
@@ -398,16 +399,22 @@ function syncGuide() {
   const step = state.guide.step;
   const scope = scopeName(state);
   const checkpoint=guideCheckpointState();
+  const saveFailed=hostGuideSaveFailed();
   // An asynchronously restored checkpoint can replace the focused pending
   // Continue. A matching data-step on the new sidebar is not that control.
   const restoreHeading=renderedRoute==="guide" && guideStep!==step &&
     guideCheckpoint!=="ready" && checkpoint==="ready" &&
     view.contains(document.activeElement) && document.activeElement.matches(guideProgressButtons);
   if (renderedRoute !== "guide" || guideStep !== step) {
-    view.innerHTML = guide(state,step===finalStep&&checkpoint==="ready"?savedInstallTarget():null);
+    view.innerHTML = guide(state,step===finalStep&&checkpoint==="ready"?savedInstallTarget():null,saveFailed);
     guideStep = step;
     guideScope = scope;
     guideCheckpoint = null;
+    guideLessonSaveFailed=saveFailed;
+  } else if (guideLessonSaveFailed!==saveFailed) {
+    if (saveFailed) view.querySelector("#guide-step-title").insertAdjacentHTML("afterend",hostGuideStorage());
+    else view.querySelector("#host-guide-storage")?.remove();
+    guideLessonSaveFailed=saveFailed;
   }
   if (guideCheckpoint!==checkpoint) {
     const ready=checkpoint==="ready";
@@ -1078,12 +1085,14 @@ function handleAction(action,trusted,control) {
 function selectGuideStep(value,control) {
   const step=Number(value);
   if (!ownsCurrentControl(control,"guide") || !canChangeGuideCheckpoint() || !/^[0-9]+$/.test(value) || step>finalStep) return;
+  const saveFailed=hostGuideSaveFailed();
   state.guide.step=step;
   state.guide.skipped=false;
   const saved=saveGuide();
   render();
-  document.getElementById("guide-step-title").focus();
-  if (!saved) announce(guideSaveFailure);
+  view.querySelector("#guide-step-title").focus();
+  if (saved&&saveFailed) announce(guideSaveRecovery);
+  else if (!saved&&!saveFailed) announce(guideSaveFailure);
 }
 
 document.addEventListener("click", event => {

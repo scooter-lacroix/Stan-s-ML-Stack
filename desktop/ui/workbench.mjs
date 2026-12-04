@@ -47,6 +47,8 @@ export function inventoryEvidence(inventory) {
     +items.map(item=>'<li><span>'+esc(item.label)+'</span><strong>'+esc(item.status??(item.installed?"Detected":"Not detected"))+'</strong></li>').join("")+'</ul></details>';
 }
 export const guideSaveFailure="Rusty Stack couldn’t save this guide checkpoint. You can continue, but reopening may return to the last saved step.";
+export const guideSaveRecovery="Guide progress is saved on this device again.";
+export const hostGuideStorage=()=>'<p id="host-guide-storage" class="quiet">'+guideSaveFailure+'</p>';
 export const overviewGuideStorage=notice=>'<p id="overview-guide-storage" class="quiet">'+esc(notice)+'</p>';
 
 export function controlRoom({target,runtime,detail,tone,source,count,guideLabel,guideStep,guideTotal,guideFinished,guideTitle,

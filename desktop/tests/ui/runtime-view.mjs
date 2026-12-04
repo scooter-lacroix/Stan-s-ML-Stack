@@ -432,9 +432,110 @@ async function verifyHostGuideWelcomeStorage(newPage,origin,catalog) {
   console.log("Host Welcome keyboard storage and scope checks passed in Linux, Flatpak, and consentless WSL fixtures");
 }
 
+async function verifyHostGuideLessonStorage(newPage,origin,catalog) {
+  for (const [platform,sandbox,scope,width] of [
+    ["linux","native","linux",600],
+    ["linux","flatpak","flatpak-host",1000],
+    ["windows","native","wsl2",600]
+  ]) {
+    const page=await runtimePage(newPage,catalog,platform,{width,height:width<791?480:680},sandbox);
+    const first={step:0,skipped:false,finished:false};
+    try {
+      await page.addInitScript(({scope,platform,first})=>{
+        if(platform==="windows")localStorage.setItem("rusty-stack.windows-target.v1","wsl2");
+        const key="rusty-stack.guide.v2."+scope;
+        if(localStorage.getItem(key)===null)localStorage.setItem(key,JSON.stringify(first));
+        const set=Storage.prototype.setItem;
+        Storage.prototype.setItem=function(name,bytes){
+          if(window.denyLessonSave&&name===key)throw Error("Lesson fixture write denied.");
+          return set.call(this,name,bytes);
+        };
+      },{scope,platform,first});
+      const notice=page.locator("#host-guide-storage");
+      const recovered="Guide progress is saved on this device again.";
+      const messages=()=>page.evaluate(()=>window.lessonSaveMessages);
+      const land=async()=>{
+        await page.evaluate(()=>window.completeStartup());
+        await page.locator("#guide-checkpoint").waitFor({state:"hidden"});
+      };
+      const finishOrdinaryProbe=async()=>{
+        if(platform==="windows")return;
+        await button(page,"Detecting…").waitFor();
+        await page.evaluate(()=>window.completeProbe());
+        await button(page,"CLI detected").waitFor();
+      };
+      await page.goto(origin+"/#guide");
+      await land();
+      await page.evaluate(({failure,recovered})=>{
+        window.denyLessonSave=true;
+        const events=window.lessonSaveMessages=[];
+        new MutationObserver(records=>{
+          for(const record of records)for(const added of record.addedNodes) {
+            if(added.textContent===failure||added.textContent===recovered)events.push(added.textContent);
+          }
+        }).observe(document.getElementById("announcement"),{childList:true});
+      },{failure:guideSaveFailure,recovered});
+      await button(page,"Continue").press("Enter");
+      const second=lesson(page,"Connect the Rusty Stack CLI");
+      await second.waitFor();
+      assert.equal(await focused(second),true);
+      assert.equal(await notice.textContent(),guideSaveFailure);
+      assert.equal(await notice.getAttribute("role"),null);
+      assert.equal(await notice.evaluate(node=>node.getBoundingClientRect().width>0&&document.documentElement.scrollWidth<=innerWidth),true);
+      const noteBeforeProbe=await notice.elementHandle();
+      await finishOrdinaryProbe();
+      assert.equal(await noteBeforeProbe.evaluate(node=>node.isConnected&&node===document.querySelector("#host-guide-storage")),true);
+      await noteBeforeProbe.dispose();
+      assert.equal(await focused(second),true);
+      await button(page,"Continue").press("Enter");
+      const third=lesson(page,"Check before you change");
+      await third.waitFor();
+      assert.equal(await focused(third),true);
+      assert.equal(await notice.textContent(),guideSaveFailure);
+      assert.deepEqual(await messages(),[guideSaveFailure]);
+      assert.deepEqual(await storedCheckpoint(page,scope),first);
+      await link(page,"Workspace").press("Enter");
+      await page.locator("#overview-guide-storage").waitFor();
+      await link(page,"Resume guided setup").press("Enter");
+      await third.waitFor();
+      assert.equal(await notice.textContent(),guideSaveFailure);
+      assert.deepEqual(await messages(),[guideSaveFailure]);
+
+      await page.evaluate(()=>{window.denyLessonSave=false;});
+      const resultStep=width>=791?2:3;
+      if(width>=791) {
+        const heading=await third.elementHandle();
+        const rail=page.locator('.guide-steps button[data-step="2"]');
+        const node=await rail.elementHandle();
+        await rail.press("Enter");
+        await notice.waitFor({state:"detached"});
+        assert.equal(await heading.evaluate(el=>el.isConnected&&el===document.activeElement),true);
+        assert.equal(await node.evaluate(el=>el.isConnected),true);
+        await heading.dispose();await node.dispose();
+      } else {
+        await button(page,"Continue").press("Enter");
+        await lesson(page,"Install the stack").waitFor();
+        assert.equal(await focused(lesson(page,"Install the stack")),true);
+        assert.equal(await notice.count(),0);
+      }
+      assert.equal(await page.locator("#announcement").textContent(),recovered);
+      assert.deepEqual(await messages(),[guideSaveFailure,recovered]);
+      assert.deepEqual(await storedCheckpoint(page,scope),{...first,step:resultStep});
+      assert.deepEqual(await calls(page),platform==="windows"?["startup"]:["startup","probe_runtime"]);
+      await page.reload();await land();
+      await lesson(page,resultStep===2?"Check before you change":"Install the stack").waitFor();
+      assert.equal(await notice.count(),0);
+      assert.deepEqual(await storedCheckpoint(page,scope),{...first,step:resultStep});
+      if(platform!=="windows")await page.evaluate(()=>window.completeProbe());
+    } finally {await page.close();}
+  }
+  console.log("Host Guide lesson storage warnings and trusted recovery passed in Linux, Flatpak, and consentless WSL fixtures");
+}
+
 export async function verifyStableRuntimeViews(newPage,origin,catalog) {
   await verifyGuideStartup(newPage,origin,catalog);
   await verifyHostGuideWelcomeStorage(newPage,origin,catalog);
+  await verifyHostGuideLessonStorage(newPage,origin,catalog);
   await verifyRetryOwnership(newPage,origin,catalog);
   await verifyFlatpakGuideStartup(newPage,origin,catalog);
   await verifyGuideStartupFocus(newPage,origin,catalog);
