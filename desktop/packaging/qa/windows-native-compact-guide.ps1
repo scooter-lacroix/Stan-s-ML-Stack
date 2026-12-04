@@ -89,7 +89,14 @@ function Invoke-CompactGuideResume {
         throw 'The exact Guide pause control is not available.'
     }
     $Result.pauseResumeStage = 'pause-activation'
-    Focus-AndPressEnter $pause 'Pause guide'
+    $activation = @{}
+    try {
+        Focus-AndPressEnter $pause 'Pause guide' -Activation $activation
+    } catch {
+        # A phase records what was being attempted, not which underlying check failed.
+        if ($activation.ContainsKey('phase')) { $Result.pauseActivationPhase = $activation.phase }
+        throw
+    }
     $Result.pauseResumeStage = 'workspace-route'
     $overview = Wait-WhileForeground { Find-OwnedRouteTitle 'Control room' } 'Guide pause returns to the Workspace'
     $probe = @{lookup='unknown'}

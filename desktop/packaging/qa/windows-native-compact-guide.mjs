@@ -5,6 +5,7 @@ const stages = new Set(["open-guide","first-step","compact-controls","client-geo
 const pauseResumeFailureStages = new Set(["pause-control","pause-activation","workspace-route",
   "checkpoint-scope","resume-link","resume-activation","resumed-lesson"]);
 const controls = ["title","body","stepPicker","executionTarget","continueButton"];
+const pauseActivationPhases = new Set(["foreground-check","request-focus","observe-focus","dispatch-enter"]);
 const resumeLinkLookups = new Set(["zero","one","ambiguous","unknown"]);
 
 function resumeLinkEvidence(value) {
@@ -74,6 +75,9 @@ export function compactGuideEvidence(raw,before,after,ownerPid,layout) {
     result.pauseResume="unverified";
     result.pauseResumeStage=raw.pauseResume==="unverified" && pauseResumeFailureStages.has(raw.pauseResumeStage)
       ? raw.pauseResumeStage : "invalid-uia-receipt";
+    if (result.pauseResumeStage==="pause-activation" && pauseActivationPhases.has(raw.pauseActivationPhase)) {
+      result.pauseActivationPhase=raw.pauseActivationPhase;
+    }
     if (result.pauseResumeStage==="resume-link") {
       result.pauseResumeLink=resumeLinkEvidence(raw.pauseResumeLink);
     }

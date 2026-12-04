@@ -577,7 +577,8 @@ async function recordCompactGuideAfterTiming() {
   evidence.compactGuide=compactGuideEvidence(report,before,after,app.pid,layout);
   const guide=evidence.compactGuide;
   console.log("Installed Windows compact Guide: "+guide.status+" ("+guide.stage+"); Pause/Resume: "+
-    guide.pauseResume+" ("+guide.pauseResumeStage+").");
+    guide.pauseResume+" ("+guide.pauseResumeStage+")."+
+    (guide.pauseActivationPhase ? " Pause activation phase: "+guide.pauseActivationPhase+"." : ""));
 }
 
 async function runNativeQa() {

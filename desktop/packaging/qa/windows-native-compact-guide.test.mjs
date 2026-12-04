@@ -150,3 +150,52 @@ test("does not project Resume lookup diagnostics out of their failure phase or w
     assert.equal(Object.hasOwn(compactGuideEvidence(raw,before,after,18),"pauseResumeLink"),false);
   }
 });
+
+test("projects only the attempted phase of a verified compact client's unverified Pause activation",()=>{
+  const before=windowSample();
+  for (const phase of ["foreground-check","request-focus","observe-focus","dispatch-enter"]) {
+    const raw={...owned(),pauseResume:"unverified",pauseResumeStage:"pause-activation",
+      pauseActivationPhase:phase,providerError:"private-data",runtimeId:"private-data"};
+    const report=compactGuideEvidence(raw,before,before,18);
+    assert.equal(report.status,"verified-native-client");
+    assert.equal(report.stepSelectedByKeyboard,true);
+    assert.equal(report.pauseResume,"unverified");
+    assert.equal(report.pauseResumeStage,"pause-activation");
+    assert.equal(report.pauseActivationPhase,phase);
+    assert.doesNotMatch(JSON.stringify(report),/private-data|providerError|runtimeId/);
+  }
+});
+
+test("does not project malformed or unsupported Pause activation phases",()=>{
+  const before=windowSample();
+  for (const phase of [undefined,null,["observe-focus"],{phase:"observe-focus",private:"raw-data"},
+    "raw-data","focus-timeout","foreground-lost","dispatch-accepted","observe-focus\n","OBSERVE-FOCUS"]) {
+    const raw={...owned(),pauseResume:"unverified",pauseResumeStage:"pause-activation",pauseActivationPhase:phase};
+    const report=compactGuideEvidence(raw,before,before,18);
+    assert.equal(report.stage,"complete");
+    assert.equal(report.pauseResume,"unverified");
+    assert.equal(report.pauseResumeStage,"pause-activation");
+    assert.equal(Object.hasOwn(report,"pauseActivationPhase"),false);
+    assert.doesNotMatch(JSON.stringify(report),/raw-data/);
+  }
+});
+
+test("does not export an activation phase outside a valid failed Pause activation",()=>{
+  const before=windowSample();
+  const raw={...owned(),pauseResume:"unverified",pauseResumeStage:"pause-activation",pauseActivationPhase:"dispatch-enter"};
+  for (const [partial,after] of [
+    [{pauseResume:"verified",pauseResumeStage:"complete"},before],
+    [{pauseResume:"verified"},before],
+    ...["pause-control","workspace-route","checkpoint-scope","resume-link","resume-activation","resumed-lesson"].map(
+      pauseResumeStage=>[{pauseResumeStage},before]),
+    [{status:"unverified",stage:"first-step"},before],
+    [{status:"observed-clipping",stage:"client-geometry",clippedControl:"continueButton"},before],
+    [{viewport:{...raw.viewport,dpi:96}},before],
+    [{schema:2},before],
+    [{route:"Guide"},before],
+    [{}, {...before,clientX:before.clientX+1}],
+    [{}, {...before,identity:{...before.identity,pid:19}}],
+    [{}, {...before,identity:{...before.identity,hwnd:"0xBA"}}],
+    [{}, {...before,withinWorkArea:false}],
+  ]) assert.equal(Object.hasOwn(compactGuideEvidence({...raw,...partial},before,after,18),"pauseActivationPhase"),false);
+});

@@ -77,13 +77,18 @@ function Wait-WhileForeground {
 }
 
 function Focus-AndPressEnter {
-    param ([System.Windows.Automation.AutomationElement] $Control, [string] $Label)
+    param ([System.Windows.Automation.AutomationElement] $Control, [string] $Label, [hashtable] $Activation)
+    if ($null -ne $Activation) { $Activation.phase = 'foreground-check' }
     [RustyQaKeys]::AssertForeground($window)
+    if ($null -ne $Activation) { $Activation.phase = 'request-focus' }
     $Control.SetFocus()
+    # This wait observes focus and foreground together; the phase doesn't attribute failure to either.
+    if ($null -ne $Activation) { $Activation.phase = 'observe-focus' }
     $null = Wait-WhileForeground {
         param($expectedFocusControl)
         $expectedFocusControl.Current.HasKeyboardFocus
     } "keyboard focus on '$Label'" -ForegroundArguments @($Control)
+    if ($null -ne $Activation) { $Activation.phase = 'dispatch-enter' }
     [RustyQaKeys]::Press($window, 13)
 }
 
