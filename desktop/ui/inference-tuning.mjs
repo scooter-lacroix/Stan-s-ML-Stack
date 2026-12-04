@@ -312,7 +312,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   function sync(){
     if(!mount)return;
     const primary=get("form-slot"),localLock=busy()||review!==null;
-    const checking=pending?.kind==="preview"?pending.origin:null;
+    const checking=pending?.kind==="preview"||pending?.kind==="inventory"?pending.origin:null;
     // Keep the exact action keyboard-reachable while its read is pending.
     // The existing pending guard still rejects all duplicate activations.
     primary.querySelectorAll("input,select,button").forEach(node=>disabled(node,node!==checking&&
@@ -397,11 +397,12 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
         +(usable&&entry.kind==="candidate"&&complete?action("apply","Review this measured profile","ghost",index):"")+'</article>';}).join("");
     sync();
   }
-  async function load(){
-    if(busy()||review)return;
-    const reading=pending={kind:"inventory",view:mount};
+  async function load(origin=null){
+    if(busy()||review||!sameVisit(mount))return;
+    const reading=pending={kind:"inventory",view:mount,origin};
     const currentRead=()=>pending===reading&&sameVisit(reading.view);
     let accepted=false;
+    origin?.setAttribute("aria-disabled","true");
     sync();status("Checking eligible models…");
     // Do not withdraw a still-true alert for the currently displayed form.
     if(!contextCorrection||errorMessage!==overflowMessage)error(null,contextCorrection);
@@ -419,10 +420,19 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       const deliver=currentRead();
       if(pending===reading)pending=null;
       if(deliver){
+        const owned=origin!==null&&document.activeElement===origin&&document.hasFocus();
         loaded=true;status("");
         updateForm();
         if(accepted)reconcileContextCorrection();
         showReport();
+        // Replacing the form may dispose the focused Refresh button even
+        // after an empty result or a failure. Only its owner gets a handoff.
+        if(origin?.isConnected)origin.removeAttribute("aria-disabled");
+        if(owned&&!origin.isConnected&&document.activeElement===document.body&&sameVisit(reading.view)){
+          const next=get("form-slot")?.querySelector('[data-tuning-action="refresh"]:enabled:not([aria-disabled="true"])');
+          next?.focus({preventScroll:true});
+          revealFocus(next);
+        }
       }
     }
   }
@@ -579,7 +589,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     if(name==="dismiss"){dismiss();return;}
     if(name==="confirm"){void confirm();return;}
     if(busy()||review)return;
-    if(name==="refresh")void load();
+    if(name==="refresh")void load(button);
     else if(name==="defaults"&&target()){
       draft=null;error(null);setParameter();updateForm();
       get("form-slot")?.querySelector('[data-tuning-action="defaults"]')?.focus();

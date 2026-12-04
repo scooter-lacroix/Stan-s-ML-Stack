@@ -43,6 +43,7 @@ const next=process.env.SNAPSHOTS==="1";
 result.geometry={};
 async function snap(page,label){if(next)await page.screenshot({path:join(out,engine+"-"+label+".png"),caret:"initial"});}
 const expectCalls=(page,name,n)=>page.waitForFunction(([name,n])=>window.inferenceQa.calls.filter(v=>v[0]===name).length===n,[name,n]);
+const settledTuningRefresh=page=>page.locator('button[data-tuning-action="refresh"]:enabled:not([aria-disabled="true"])');
 const slot=page=>page.locator("#inference-nav > summary");
 const selectedID="gguf-"+(25).toString(16).padStart(64,"0");
 const verifiedName="unsloth/Inference-Fixture-25";
@@ -264,7 +265,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           if(args.requestId!==chatId||api.stream||typeof args.events?.onmessage!=="function")break;
           return new Promise(resolve=>{api.stream={resolve,events:args.events};});
         case "inference_chat_cancel":return args.requestId===chatId;
-        case "inference_tuning_inventory":
+        case "inference_tuning_inventory": {
           if(current?.phase==="ready"||current?.phase==="stopping")return {targets:[],profiles:[],unavailable:"activeService"};
           if(current?.phase==="stopped")baseline=true;
           if(!baseline)return {targets:[],profiles:[],unavailable:"readyBaselineRequired"};
@@ -277,7 +278,19 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
             parameters:example||profileFocusFixture?[{parameter:"cpuThreads",values:[4,6,8]}]:[]};
           if(profileFocusFixture&&profileState===undefined)profileState={targetId:tuningTarget.id,
             fingerprint:tuningTarget.fingerprint,active:threadProfile(6),canRevert:true};
-          return {targets:[tuningTarget],profiles:profileState?.active?[profileState]:[],unavailable:null};
+          const receipt={targets:[tuningTarget],profiles:profileState?.active?[profileState]:[],unavailable:null};
+          if(!api.holdTuningInventory)return receipt;
+          api.holdTuningInventory=false;
+          return new Promise((resolve,reject)=>{
+            api.finishTuningInventory=outcome=>{
+              api.finishTuningInventory=null;
+              if(outcome==="failed")reject(Error("Fixture inventory could not be read."));
+              else if(outcome==="empty")resolve({targets:[],profiles:[],unavailable:"readyBaselineRequired"});
+              else if(outcome==="same")resolve(receipt);
+              else reject(Error("Unexpected fixture inventory outcome."));
+            };
+          });
+        }
         case "inference_tuning_preview": {
           const {targetId,search,workload}=args.request;
           if(!tuningTarget||targetId!==tuningTarget.id)break;
@@ -1252,6 +1265,77 @@ try{
     await layout(page,"benchmark error recovery");
     assert.equal(await text(page,"Benchmark results").count(),0);
   });
+  await test("eligible-model-refresh-keeps-keyboard-owner-through-all-receipts",{route:"tuning",width:600,height:480,forced:"active",tuneReady:true},async ({page})=>{
+    const refresh=role(page,"Refresh eligible models"),inventory="inference_tuning_inventory";
+    const settled=settledTuningRefresh(page);
+    const error=page.locator("#tuning-error");
+    await settled.waitFor();
+    let reads=(await calls(page,inventory)).length;
+    const begin=async()=>{
+      await page.evaluate(()=>{window.inferenceQa.holdTuningInventory=true;});
+      const origin=await refresh.elementHandle();
+      await refresh.press("Enter");
+      await page.waitForFunction(()=>typeof window.inferenceQa.finishTuningInventory==="function");
+      assert.equal(await origin.evaluate(node=>node===document.activeElement&&!node.disabled&&
+        node.getAttribute("aria-disabled")==="true"),true);
+      await page.locator("#tuning-status").filter({hasText:"Checking eligible models…"}).waitFor();
+      await page.keyboard.press("Enter");
+      assert.equal((await calls(page,inventory)).length,++reads,"Pending activation sends exactly one inventory read.");
+      return origin;
+    };
+    const finish=async outcome=>{
+      await fire(page,"finishTuningInventory",outcome);
+      await settled.waitFor();
+      assert.equal(await page.locator("#tuning-status").textContent(),"");
+    };
+
+    const moved=await begin();
+    for(const forcedColors of ["none","active"]) {
+      await page.emulateMedia({forcedColors});
+      const paint=await moved.evaluate(node=>{
+        const reference=node.closest("#tuning-form-slot").querySelector('[data-tuning-action="preview"]:disabled');
+        const actual=getComputedStyle(node),disabled=getComputedStyle(reference);
+        return {forced:matchMedia("(forced-colors: active)").matches,focus:node.matches(":focus-visible"),
+          outline:actual.outlineStyle,outlineWidth:actual.outlineWidth,
+          cursor:actual.cursor,pointerEvents:actual.pointerEvents,
+          disabledColors:["backgroundColor","color","borderTopColor"].every(key=>actual[key]===disabled[key])};
+      });
+      assert.deepEqual(paint,{forced:forcedColors==="active",focus:true,outline:"solid",outlineWidth:"2px",
+        cursor:"not-allowed",pointerEvents:"auto",disabledColors:true});
+    }
+    await moved.scrollIntoViewIfNeeded();
+    const bounds=await moved.boundingBox();
+    assert.ok(bounds,"The pending button remains present for pointer inspection.");
+    await page.mouse.move(bounds.x+bounds.width/2,bounds.y+bounds.height/2);
+    await page.mouse.down();
+    try {
+      assert.deepEqual(await moved.evaluate(node=>[node.matches(":active"),getComputedStyle(node).transform]),[true,"none"],
+        "A real pointer press must not depress the pending action.");
+    } finally {await page.mouse.up();}
+    assert.equal((await calls(page,inventory)).length,reads,"Pointer release still cannot admit a duplicate read.");
+    const rail=await focusRailFromTuning(page);
+    await finish("same");
+    assert.equal(await moved.evaluate(node=>node.isConnected),false);
+    assert.equal(await focused(rail),true,"Completion cannot reclaim focus from the global rail.");
+    await moved.dispose();
+
+    for(const outcome of ["same","failed","empty"]) {
+      const origin=await begin();
+      await finish(outcome);
+      assert.equal(await origin.evaluate(node=>node.isConnected),false);
+      assert.equal(await settled.evaluate(node=>{
+        const {top,bottom}=node.getBoundingClientRect();
+        return node===document.activeElement&&top>=0&&bottom<=innerHeight;
+      }),true,"The equivalent admitted Refresh owns focus and is revealed after "+outcome+".");
+      await origin.dispose();
+      if(outcome==="failed")assert.equal(await error.textContent(),"Fixture inventory could not be read.");
+      else assert.equal(await error.isHidden(),true);
+      if(outcome!=="same")await page.getByRole("heading",{name:"No eligible local benchmark",exact:true}).waitFor();
+    }
+    assert.deepEqual((await calls(page,inventory)).slice(-4),Array.from({length:4},()=>[inventory,null]));
+    assert.deepEqual(await calls(page,"inference_tuning_preview"),[]);
+    assert.deepEqual(await calls(page,"inference_tuning_run"),[]);
+  });
   await test("reviewed-workload-correction-survives-same-inventory-refresh",{route:"tuning",width:600,height:480,tuneReady:true},async ({page})=>{
     const submit=role(page,"Review benchmark"),refresh=role(page,"Refresh eligible models");
     const prompt=role(page,"Prompt length (tokens)","spinbutton"),output=role(page,"Generated length (tokens)","spinbutton");
@@ -1270,7 +1354,7 @@ try{
     const reads=(await calls(page,inventory)).length;
     await refresh.press("Enter");
     await expectCalls(page,inventory,reads+1);
-    await page.locator('[data-tuning-action="refresh"]:enabled').waitFor();
+    await settledTuningRefresh(page).waitFor();
     assert.equal(await alert.textContent(),message,"The same verified limit still requires correction.");
     assert.equal(await alert.isVisible(),true);
     assert.deepEqual(await page.evaluate(()=>window.inferenceQa.contextAlertChanges),[],"Do not re-announce an unchanged error.");

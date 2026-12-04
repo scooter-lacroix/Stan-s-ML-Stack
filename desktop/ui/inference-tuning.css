@@ -21,6 +21,16 @@
 .tuning-panel>.actions {margin-block:.65rem}
 .tuning-panel>.actions+h3 {border-block-start:1px solid var(--line);padding-block-start:.7rem}
 
+/* The pending Refresh stays focusable, but cannot admit another read. */
+.tuning .button[data-tuning-action="refresh"][aria-disabled="true"] {
+  cursor:not-allowed;background:#202122;color:#aaa7a1;border-color:#454646;transform:none
+}
+@media (forced-colors:active) {
+  .tuning .button[data-tuning-action="refresh"][aria-disabled="true"] {
+    background:Canvas;color:GrayText;border-color:GrayText
+  }
+}
+
 .tuning-tradeoffs {margin-block:.8rem 1rem}
 .tuning-tradeoffs>p {margin-block:.25rem .6rem}
 .tuning-tradeoffs>ul {
