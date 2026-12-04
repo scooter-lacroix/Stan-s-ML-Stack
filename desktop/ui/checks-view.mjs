@@ -1,4 +1,4 @@
-import {canRunChecks,checks,checkStatus,operation} from "./presentation.mjs";
+import {canRunChecks,checks,checkStatus,operation,quickCheckProgress} from "./presentation.mjs";
 
 const streams = {output:"CLI output", diagnostics:"CLI diagnostics"};
 
@@ -73,9 +73,9 @@ export function createChecksView(view,route) {
           buttons:view.querySelectorAll("[data-check]"),
           operation:view.querySelector("#operation"),
           statusMarkup:"",
-          operationMarkup:"",
           job:null,
-          result:null
+          result:null,
+          progress:null
         };
         if (frameDiagnostics) frameDiagnostics.mount(frameSection);
         else {
@@ -94,17 +94,26 @@ export function createChecksView(view,route) {
       for (const button of mount.buttons) {
         if (button.disabled !== disabled) button.disabled = disabled;
       }
-      // A job can mutate its cancellation state in place; a settled result
-      // is immutable and need not allocate its summary again on status updates.
-      if (state.job || mount.job !== state.job || mount.result !== state.result) {
-        const markup = operation(state);
-        if (mount.operationMarkup !== markup || mount.result !== state.result) {
-          mount.operation.innerHTML = markup;
-          mount.operationMarkup = markup;
-        }
-        mount.job = state.job;
-        mount.result = state.result;
+      let focusedResult=null;
+      // Build the in-flight shell once; keep the focused Cancel action mounted
+      // across acknowledgement and retry, without touching an expanded result.
+      if (mount.job!==state.job||mount.result!==state.result) {
+        const focusWasInJob=mount.job&&mount.operation.contains(document.activeElement);
+        mount.operation.innerHTML=operation(state);
+        mount.job=state.job;
+        mount.result=state.result;
+        const cancel=state.job?mount.operation.querySelector('[data-action="cancel"]'):null;
+        mount.progress=cancel?{cancel,label:cancel.querySelector("span"),detail:mount.operation.querySelector("#quick-check-detail")}:null;
+        if (focusWasInJob&&state.result) focusedResult=mount.operation.querySelector("#operation-title");
       }
+      if (mount.progress) {
+        const {pending,label,detail}=quickCheckProgress(state.job);
+        const fields=mount.progress, disabled=String(pending);
+        if (fields.cancel.getAttribute("aria-disabled")!==disabled) fields.cancel.setAttribute("aria-disabled",disabled);
+        if (fields.label.textContent!==label) fields.label.textContent=label;
+        if (fields.detail.textContent!==detail) fields.detail.textContent=detail;
+      }
+      return focusedResult;
     },
     reset() {
       if (!mount) return;

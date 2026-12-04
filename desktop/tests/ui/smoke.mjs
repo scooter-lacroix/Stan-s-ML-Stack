@@ -247,7 +247,16 @@ const runAll = async () => {
                   diagnostics:text("stderr " + largeRuns + " <b>not markup</b>\r\n","y")};
               }
               if (args.kind === "scan") {
-                if (++scanRuns === 1) return new Promise((resolve,reject) => {pending = {resolve,reject};});
+                if (++scanRuns === 1) return new Promise((resolve,reject) => {
+                  pending={resolve,reject};
+                  if (config.deferQuickCancel) window.finishQuickScan=()=>{
+                    const active=pending;
+                    if (!active) throw Error("No pending quick scan fixture.");
+                    pending=undefined;
+                    delete window.finishQuickScan;
+                    active.reject({kind:"canceled",message:"Check canceled."});
+                  };
+                });
                 return {ok:true,diagnostics:"Fixture manifest warning.",exitCode:0,output:JSON.stringify({
                   apply:null,summary:{status:"scan_only",scan_only:true},plan:{summary:{total:2,safe:1,guarded:0,candidate:1,experimental:0,blocked:0},
                     plan:[{component_id:"pytorch",current_version:"2.11.0",proposed_version:"2.13.0",rationale:"Fixture safely upgradeable output",classification:"safe",visible:true},
@@ -263,6 +272,14 @@ const runAll = async () => {
             }
             case "cancel_check": {
               if (!pending) return false;
+              if (config.deferQuickCancel) return new Promise((resolve,reject)=>{
+                if (window.finishQuickCancel) throw Error("Only one quick cancel fixture may be pending.");
+                window.finishQuickCancel=accepted=>{
+                  delete window.finishQuickCancel;
+                  if (accepted) resolve(true);
+                  else reject({message:"Fixture cancellation was refused."});
+                };
+              });
               if (config.completeBeforeCancel) pending.resolve({ok:true,exitCode:0,output:"Actual result won cancellation race"});
               else pending.reject({kind:"canceled",message:"Check canceled."});
               pending = undefined;
@@ -699,10 +716,55 @@ const runAll = async () => {
     assert.equal(await failureDiagnostic.textContent(),spawnError);
     await failedSpawn.close();
 
+    const quick = await newPage({viewport:{width:600,height:480},forcedColors:"active"},{deferQuickCancel:true,smoke:false});
+    await quick.goto(origin + "/#checks");
+    const quickStart=quick.getByRole("button",{name:"Run update scan",exact:true});
+    await quick.waitForFunction(()=>document.querySelector('[data-check="scan"]')?.disabled===false);
+    await quickStart.focus();
+    await quick.evaluate(()=>{
+      window.quickCheckFocusOrder=[];
+      document.addEventListener("focusin",event=>{
+        if(window.quickCheckFocusOrder.length<3) window.quickCheckFocusOrder.push(event.target.id);
+      });
+    });
+    await quick.keyboard.press("Enter");
+    const quickTitle=quick.locator("#operation-title");
+    await quickTitle.waitFor();
+    assert.equal(await quickTitle.evaluate(node=>node===document.activeElement),true);
+    assert.deepEqual(await quick.evaluate(()=>window.quickCheckFocusOrder),["operation-title"]);
+    await quick.keyboard.press("Tab");
+    const quickCancel=quick.locator('#operation [data-action="cancel"]');
+    assert.equal(await quickCancel.evaluate(node=>node===document.activeElement),true);
+    await quickCancel.evaluate(node=>{window.originalQuickCancel=node;});
+    const requests=()=>quick.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="cancel_check").length);
+    await quick.keyboard.press("Enter");
+    assert.equal(await quickCancel.getAttribute("aria-disabled"),"true");
+    assert.equal(await quickCancel.textContent(),"Requesting cancellation…");
+    assert.equal(await quickCancel.evaluate(node=>node===window.originalQuickCancel&&node===document.activeElement),true);
+    await quick.keyboard.press("Enter");
+    assert.equal(await requests(),1,"A pending keyboard request cannot be duplicated.");
+    await quick.evaluate(()=>window.finishQuickCancel(false));
+    await quick.getByText("Fixture cancellation was refused.",{exact:true}).first().waitFor();
+    assert.equal(await quickCancel.getAttribute("aria-disabled"),"false");
+    assert.equal(await quickCancel.evaluate(node=>node===window.originalQuickCancel&&node===document.activeElement),true);
+    await quick.keyboard.press("Enter");
+    await quick.evaluate(()=>window.finishQuickCancel(true));
+    await quick.getByText("Cancellation requested. Waiting for the check to stop.",{exact:true}).waitFor({state:"attached"});
+    assert.equal(await quickCancel.textContent(),"Stopping…");
+    assert.equal(await quick.getByText("Cancelled",{exact:true}).count(),0,"Acknowledgement is not an actual canceled result.");
+    assert.equal(await requests(),2);
+    await quick.evaluate(()=>window.finishQuickScan());
+    await quick.getByText("Cancelled",{exact:true}).waitFor();
+    assert.equal(await quickTitle.evaluate(node=>node===document.activeElement),true);
+    assert.equal(await quickCancel.count(),0);
+    await quick.close();
+
     const raced = await newPage({viewport:{width:900,height:680}},{completeBeforeCancel:true,smoke:false});
     await raced.goto(origin + "/#checks");
     await raced.getByRole("button",{name:"Run update scan"}).click();
-    await raced.getByRole("button",{name:"Cancel check"}).click();
+    await raced.getByRole("button",{name:"Cancel check"}).press("Enter");
+    await raced.getByText("Command finished",{exact:true}).waitFor();
+    assert.equal(await raced.locator("#operation-title").evaluate(node=>node===document.activeElement),true);
     await raced.getByText("Raw CLI output",{exact:true}).click();
     await raced.getByText("Actual result won cancellation race").waitFor();
     assert.equal(await raced.getByText("Cancelled",{exact:true}).count(),0);

@@ -199,15 +199,25 @@ function resultGuidance(result, hasMissing) {
     + " Refresh the runtime or try again.";
 }
 
+export function quickCheckProgress(job) {
+  const pending=job.cancelPending||job.cancelRequested;
+  return {pending,label:job.cancelRequested?"Stopping…":job.cancelPending?"Requesting cancellation…":"Cancel check",
+    detail:job.cancelError||(job.cancelRequested?"Waiting for the check to stop.":job.cancelPending
+      ?"Waiting for the cancellation request to be accepted.":"Waiting for the CLI to finish. You can use the other views while it runs.")};
+}
+
 export function operation(state) {
   const {job, result} = state;
   if (!job && !result) return "";
-  if (job) return '<section class="surface operation" aria-labelledby="operation-title" aria-busy="true"><div class="operation-head"><h2 id="operation-title">' + esc(checkList[job.kind].short)
-      + '</h2>' + button(job.cancelPending ? "Stopping…" : "Cancel check","action","cancel","ghost","stop",job.cancelPending || job.cancelRequested) + '</div><progress aria-label="Check in progress"></progress>'
-      + '<p class="quiet">' + esc(job.cancelError || (job.cancelPending || job.cancelRequested ? "Waiting for the check to stop." : "Waiting for the CLI to finish. You can use the other views while it runs.")) + '</p></section>';
+  if (job) {
+    const {pending,label,detail}=quickCheckProgress(job);
+    return '<section class="surface operation" aria-labelledby="operation-title" aria-busy="true"><div class="operation-head"><h2 id="operation-title" tabindex="-1">' + esc(checkList[job.kind].short)
+      + '</h2><button type="button" class="button ghost" data-action="cancel" aria-disabled="'+pending+'">'+icon("stop")+'<span>'+label+'</span></button>'
+      + '</div><progress aria-label="Check in progress"></progress><p class="quiet" id="quick-check-detail">'+esc(detail)+'</p></section>';
+  }
   const hasMissing = result.report?.kind === "verify" && result.report.missing > 0;
   const outcome = result.cancelled ? "Cancelled" : hasMissing ? "Components not detected" : result.ok ? "Command finished" : "Check failed";
-  return '<section class="surface operation" aria-labelledby="operation-title"><div class="operation-head"><h2 id="operation-title">' + esc(checkList[result.kind].short) + '</h2>' + badge(outcome,result.ok && !hasMissing ? "ok" : "gold") + '</div>'
+  return '<section class="surface operation" aria-labelledby="operation-title"><div class="operation-head"><h2 id="operation-title" tabindex="-1">' + esc(checkList[result.kind].short) + '</h2>' + badge(outcome,result.ok && !hasMissing ? "ok" : "gold") + '</div>'
     + '<p class="quiet">' + resultGuidance(result,hasMissing)
     + (Number.isInteger(result.exitCode) ? " Exit code: " + result.exitCode + "." : "") + '</p>'
     + (result.outputTruncated ? '<p class="quiet">The CLI output exceeded the capture limit. Partial output is shown without a structured summary.</p>' : '')

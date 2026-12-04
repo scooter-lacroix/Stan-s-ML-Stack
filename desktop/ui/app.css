@@ -63,6 +63,8 @@ code{color:var(--gold);word-break:break-word}svg.icon{display:block;flex:none;wi
 .operation{margin-top:.8rem; padding:1rem}
 .operation h2{font-size:1.12rem}
 .operation-head{display:flex; flex-wrap:wrap; gap:.6rem; justify-content:space-between; align-items:center}
+#operation .button[data-action="cancel"][aria-disabled="true"]{cursor:not-allowed;background:#202122;color:#aaa7a1;border-color:#454646;transform:none}
+@media(forced-colors:active){#operation .button[data-action="cancel"][aria-disabled="true"]{background:Canvas;color:GrayText;border-color:GrayText}}
 .operation progress{width:100%; height:.6rem; border:none; accent-color:var(--red); margin-top:.8rem}
 .operation progress:not([value]){-webkit-appearance:none; appearance:none; border-radius:1rem; background:linear-gradient(90deg,var(--red) 0 20%,#43303d 20% 100%)}
 .operation progress:not([value])::-webkit-progress-bar{background:none}

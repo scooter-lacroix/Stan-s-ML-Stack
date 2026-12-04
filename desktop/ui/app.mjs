@@ -494,10 +494,10 @@ function guideRetrySuccessor(active) {
   return null;
 }
 
-function render() {
+function render(quickCheckLauncher=null) {
   const active = document.activeElement;
   const saved = focusIdentity(active);
-  let restoreGuideHeading=false;
+  let restoreGuideHeading=false, quickCheckFocus=null;
   // Retry belongs to the exact mounted button, never a later Guide visit.
   if (guideRetry && (state.view!=="guide" || routeFromLocation()!=="guide" || !view.contains(guideRetry))) guideRetry=null;
   const retryRecovered=guideRetry!==null && state.startup==="ready";
@@ -535,7 +535,10 @@ function render() {
   else {
     disposeCatalog();
     if (state.view === "checks") {
-      checksView.update(state);
+      quickCheckFocus=checksView.update(state);
+      if (state.job&&quickCheckLauncher===active&&view.contains(quickCheckLauncher)) {
+        quickCheckFocus=view.querySelector("#operation-title");
+      }
       const slot=view.querySelector("#host-operations-slot");
       const scope=activeScope();
       if (slot && scope) {
@@ -559,7 +562,12 @@ function render() {
   if (replacement) replacement.focus();
   if (!replacement || document.activeElement!==replacement) {
     if (restoreGuideHeading||restoreRetryHeading) (view.querySelector("#guide-step-title")??view).focus();
-    else if (saved && (active !== document.activeElement || active.disabled)) refocus(saved);
+    // A completion can run between changing the hash and handling hashchange.
+    // Neither a Quick Checks result nor fallback focus belongs to the departing route.
+    else if (state.view!=="checks"||routeFromLocation()==="checks") {
+      if (quickCheckFocus) quickCheckFocus.focus();
+      else if (saved && (active !== document.activeElement || active.disabled)) refocus(saved);
+    }
   }
 }
 
@@ -875,12 +883,12 @@ function rememberObservation(ticket,label,outcome,mode,structured) {
   return "observed";
 }
 
-async function runCheck(kind) {
+async function runCheck(kind,control) {
   if (!Object.hasOwn(checkList,kind) || !canRunChecks(state)) return;
   const job = {kind,evidence:state.evidenceRevision,route:state.view,focus:focusIdentity(),cancelPending:false,cancelRequested:false,cancelError:""};
   state.job = job;
   state.result = null;
-  render();
+  render(state.view==="checks"?control:null);
   announce(checkList[kind].short + " started.");
   let result;
   try {
@@ -900,7 +908,7 @@ async function runCheck(kind) {
   state.result=disposition==="observed"?{kind,...result,report}
     :{kind,ok:false,report:null,output:"",diagnostics:"The execution target could not be identified. Refresh the connection.",exitCode:null};
   render();
-  if (state.view === job.route && document.activeElement === view) refocus(job.focus);
+  if (job.route!=="checks" && state.view===job.route && document.activeElement===view) refocus(job.focus);
   announce(checkList[kind].short + (result.cancelled ? " cancelled." : state.result.report || state.result.ok ? " finished." : " failed."));
 }
 
@@ -922,6 +930,7 @@ function cancelCheck() {
   render();
   void reply.then(accepted => {
     job.cancelRequested = accepted === true;
+    if (job.cancelRequested && state.job===job) announce("Cancellation requested. Waiting for the check to stop.");
     if (!job.cancelRequested) job.cancelError = "The check may already be finishing.";
   }, err => {
     job.cancelError = displayError(err,"The check could not be cancelled.");
@@ -991,7 +1000,7 @@ function handleAction(action,trusted,control) {
     guideRetry=control;
     void refresh();
   }
-  if (action === "cancel") cancelCheck();
+  if (action === "cancel" && trusted) cancelCheck();
   if (action === "dismiss") {
     state.notice = null;
     render();
@@ -1043,7 +1052,7 @@ document.addEventListener("click", event => {
   if (nativeAction) { if (event.isTrusted && nativeSelected()) windowsView?.handle(nativeAction,nativeId,control,state.view); return; }
   if (go && routes.includes(go)) navigate(go);
   if (action) handleAction(action,event.isTrusted,control);
-  if (check && event.isTrusted && !nativeSelected()) void runCheck(check);
+  if (check && event.isTrusted && !nativeSelected()) void runCheck(check,control);
   if (terminal && !nativeSelected() && event.isTrusted) {
     const ids=terminal==="update"?state.catalog.map(item=>item.id).filter(id=>state.selected.has(id)):[];
     if (terminal!=="update" || (ids.length && !catalogMount?.conflicted)) void terminalReview.open(terminal,ids,control);
