@@ -2,7 +2,8 @@
 # All strings compared with UIA are public, fixed product copy. The report
 # never serializes UIA objects, absolute screen coordinates, or error text.
 function Find-CompactGuideControl {
-    param ($Scope,[string[]] $Names,[string] $Kind)
+    param ($Scope,[string[]] $Names,[string] $Kind,[hashtable] $Observation)
+    if ($null -ne $Observation) { $Observation.lookup = 'unknown' }
     if ($null -eq $Scope) { return }
     $element = [System.Windows.Automation.AutomationElement]
     $type = [System.Windows.Automation.ControlType].GetField($Kind).GetValue($null)
@@ -14,9 +15,15 @@ function Find-CompactGuideControl {
         ))
         foreach ($match in $Scope.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)) {
             if ($match.Current.Name -cne $name) { continue }
-            if ($null -ne $found) { throw 'Ambiguous exact Guide control.' }
+            if ($null -ne $found) {
+                if ($null -ne $Observation) { $Observation.lookup = 'ambiguous' }
+                throw 'Ambiguous exact Guide control.'
+            }
             $found = $match
         }
+    }
+    if ($null -ne $Observation) {
+        $Observation.lookup = if ($null -eq $found) { 'zero' } else { 'one' }
     }
     return $found
 }
@@ -85,16 +92,41 @@ function Invoke-CompactGuideResume {
     Focus-AndPressEnter $pause 'Pause guide'
     $Result.pauseResumeStage = 'workspace-route'
     $overview = Wait-WhileForeground { Find-OwnedRouteTitle 'Control room' } 'Guide pause returns to the Workspace'
-    $resume = Wait-WhileForeground {
-        # The scope and link remain one owned observation on each poll.
-        $Result.pauseResumeStage = 'checkpoint-scope'
-        $checkpoint = Find-ExactNamedScope 'Setup checkpoint' 'Check this PC'
-        if (Test-CompactGuideDescendant $overview $checkpoint) {
-            $Result.pauseResumeStage = 'resume-link'
-            Find-CompactGuideControl $checkpoint @('Resume guided setup Step 2 of 4','Resume guided setup') 'Hyperlink'
+    $probe = @{lookup='unknown'}
+    $link = @{lookup='unknown';eligibility='unknown'}
+    $Result['pauseResumeLink'] = $link
+    try {
+        $resume = Wait-WhileForeground {
+            # Reset this diagnostic on every entered poll; old observations
+            # cannot stand in for an interrupted/stale provider lookup.
+            $probe.lookup = 'unknown'
+            # The scope and link remain one owned observation on each poll.
+            $Result.pauseResumeStage = 'checkpoint-scope'
+            $checkpoint = Find-ExactNamedScope 'Setup checkpoint' 'Check this PC'
+            if (Test-CompactGuideDescendant $overview $checkpoint) {
+                $Result.pauseResumeStage = 'resume-link'
+                Find-CompactGuideControl $checkpoint @('Resume guided setup Step 2 of 4','Resume guided setup') 'Hyperlink' -Observation $probe
+            }
+        } 'the exact owned Guide checkpoint link'
+    } catch {
+        # Keep only an observed cardinality on the same foreground endpoint.
+        # No exception text, guessed eligibility, or new input on refusal.
+        if ($probe.lookup -cin @('zero','ambiguous')) {
+            try {
+                if ([RustyQaKeys]::IsForeground($window)) { $link.lookup = $probe.lookup }
+            } catch { }
         }
-    } 'the exact owned Guide checkpoint link'
-    if (-not $resume.Current.IsEnabled -or -not $resume.Current.IsKeyboardFocusable) {
+        throw
+    }
+    # Only an actual return through the unchanged wait's foreground check
+    # confirms a unique matched link. Property failures leave eligibility unknown.
+    if ($probe.lookup -ceq 'one') { $link.lookup = 'one' }
+    if (-not $resume.Current.IsEnabled) {
+        $link.eligibility = 'disabled'
+        throw 'The exact Guide resume control is not available.'
+    }
+    if (-not $resume.Current.IsKeyboardFocusable) {
+        $link.eligibility = 'not-focusable'
         throw 'The exact Guide resume control is not available.'
     }
     $Result.pauseResumeStage = 'resume-activation'

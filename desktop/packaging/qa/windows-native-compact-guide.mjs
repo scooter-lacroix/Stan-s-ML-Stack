@@ -5,6 +5,16 @@ const stages = new Set(["open-guide","first-step","compact-controls","client-geo
 const pauseResumeFailureStages = new Set(["pause-control","pause-activation","workspace-route",
   "checkpoint-scope","resume-link","resume-activation","resumed-lesson"]);
 const controls = ["title","body","stepPicker","executionTarget","continueButton"];
+const resumeLinkLookups = new Set(["zero","one","ambiguous","unknown"]);
+
+function resumeLinkEvidence(value) {
+  const {lookup,eligibility}=value??{};
+  if (!resumeLinkLookups.has(lookup) ||
+      (eligibility!=="unknown" && (lookup!=="one" || !["disabled","not-focusable"].includes(eligibility)))) {
+    return {lookup:"unknown",eligibility:"unknown"};
+  }
+  return {lookup,eligibility};
+}
 const integer = value => Number.isSafeInteger(value) && value>=0 && value<=32_768;
 
 export function isCompactGuideClient(sample,ownerPid) {
@@ -64,6 +74,9 @@ export function compactGuideEvidence(raw,before,after,ownerPid,layout) {
     result.pauseResume="unverified";
     result.pauseResumeStage=raw.pauseResume==="unverified" && pauseResumeFailureStages.has(raw.pauseResumeStage)
       ? raw.pauseResumeStage : "invalid-uia-receipt";
+    if (result.pauseResumeStage==="resume-link") {
+      result.pauseResumeLink=resumeLinkEvidence(raw.pauseResumeLink);
+    }
   }
   // Keep CDP's actual value distinct from window DIPs; a scrollbar can make
   // these dimensions differ. No page evaluation, emulation or CSS claim if absent.

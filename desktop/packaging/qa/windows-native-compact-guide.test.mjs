@@ -103,3 +103,50 @@ test("keeps observed clipping separate from absent or mismatched provider data",
   raw.clippedControl="C:/private";
   assert.equal(compactGuideEvidence(raw,before,before,18).stage,"invalid-uia-receipt");
 });
+
+test("projects only the scoped Resume lookup and observed unique-link eligibility",()=>{
+  const before=windowSample();
+  for (const [lookup,eligibility] of [
+    ["zero","unknown"],["one","unknown"],["ambiguous","unknown"],["unknown","unknown"],
+    ["one","disabled"],["one","not-focusable"]
+  ]) {
+    const raw={...owned(),pauseResume:"unverified",pauseResumeStage:"resume-link",
+      pauseResumeLink:{lookup,eligibility,providerName:"private fixture",runtimeId:"private ID"}};
+    const report=compactGuideEvidence(raw,before,before,18);
+    assert.equal(report.status,"verified-native-client");
+    assert.equal(report.stepSelectedByKeyboard,true);
+    assert.equal(report.pauseResume,"unverified");
+    assert.equal(report.pauseResumeStage,"resume-link");
+    assert.deepEqual(report.pauseResumeLink,{lookup,eligibility});
+    assert.doesNotMatch(JSON.stringify(report),/private|providerName|runtimeId/);
+  }
+});
+
+test("ambiguous, stale, legacy or malformed evidence never invents eligibility or changes gate status",()=>{
+  const before=windowSample();
+  for (const pauseResumeLink of [undefined,null,[],{},
+    {lookup:"provider-stale",eligibility:"foreground-lost"},
+    {lookup:"zero",eligibility:"disabled"},
+    {lookup:"ambiguous",eligibility:"not-focusable"},
+    {lookup:"one",eligibility:"eligible"},
+    {lookup:{private:"do not copy"},eligibility:"not-focusable"}
+  ]) {
+    const report=compactGuideEvidence({...owned(),pauseResume:"unverified",pauseResumeStage:"resume-link",
+      pauseResumeLink},before,before,18);
+    assert.equal(report.status,"verified-native-client");
+    assert.equal(report.pauseResume,"unverified");
+    assert.deepEqual(report.pauseResumeLink,{lookup:"unknown",eligibility:"unknown"});
+  }
+});
+
+test("does not project Resume lookup diagnostics out of their failure phase or without owned geometry",()=>{
+  const before=windowSample(), pauseResumeLink={lookup:"one",eligibility:"disabled"};
+  for (const [raw,after] of [
+    [{...owned(),pauseResumeLink},before],
+    [{...owned(),pauseResume:"unverified",pauseResumeStage:"resume-activation",pauseResumeLink},before],
+    [{...owned(),pauseResume:"unverified",pauseResumeStage:"resume-link",pauseResumeLink},{...before,clientY:31}],
+    [{...owned(),status:"unverified",stage:"first-step",pauseResumeLink},before],
+  ]) {
+    assert.equal(Object.hasOwn(compactGuideEvidence(raw,before,after,18),"pauseResumeLink"),false);
+  }
+});
