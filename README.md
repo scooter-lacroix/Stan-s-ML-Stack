@@ -299,21 +299,7 @@ For direct use, prefer `cargo install rusty-stack --locked`.
 
 > **Migrating from a legacy installer?** See [MIGRATION.md](MIGRATION.md) for the complete migration guide, including command mappings, architecture changes, and rollback instructions.
 
-<details>
-<summary>Python Curses Installer (Deprecated)</summary>
-
-The Python curses-based installer is deprecated. Use the unified `rusty` CLI instead:
-
-```bash
-cd rusty-stack && cargo build --release
-./target/release/rusty
-```
-
-The deprecated script is still available at `scripts/install_ml_stack_curses.py` for backward compatibility.
-
-**Note**: This installer is deprecated. Please use the `rusty` CLI instead.
-
-</details>
+The archived Python installers are disabled. For new installations, use the [Rusty Stack TUI](#rusty-stack-tui-primary-installer) or the [current PyPI wrapper](#pypi-installation).
 
 <details>
 <summary>Go Installer (Deprecated)</summary>

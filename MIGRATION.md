@@ -285,17 +285,9 @@ The following scripts have been archived to `archive/scripts/` and are no longer
 
 **The old separate binaries no longer exist.** If you have scripts or aliases referencing `rusty-stack-update`, `rusty-stack-upgrade`, or `rusty-stack-bench`, update them to use the unified `rusty` CLI.
 
-### Deprecated Python UIs
+### Retired Python Installers
 
-The following Python-based installers are deprecated and will not receive further updates:
-
-| File | Status | Replacement |
-|---|---|---|
-| `scripts/install_ml_stack_curses.py` | **Deprecated** | `rusty` (TUI) or `rusty-stack` |
-| `scripts/install_ml_stack_ui.py` | **Deprecated** | `rusty` (TUI) or `rusty-stack` |
-| `stans_ml_stack/cli/install.py` | **Deprecated** | `rusty` CLI |
-
-These files remain in the repository with deprecation headers but should not be used for new installations.
+The archived curses and Textual UIs and the legacy Python package's install entry point are disabled. They fail on direct execution; their old implementation is available in Git history. Use the supported Rusty Stack TUI or the current Python wrapper instead.
 
 ### Deprecated Shell Scripts
 
@@ -312,37 +304,11 @@ All installer shell scripts have been archived to `archive/scripts/`. They are n
 
 ### Python Package
 
-| Before | After |
-|---|---|
-| `pip install stans-ml-stack` | Still works for backward compatibility |
-| `stans_ml_stack` Python package | Archived to `archive/legacy-ml-stack/stans_ml_stack/` |
-
-The Python package is archived but remains installable for backward compatibility. New installations should use the Rust CLI.
+The supported Python package is the `Rusty-Stack` compatibility wrapper. Its `ml-stack-install` command invokes the maintained Rust binary. The old `stans_ml_stack` package in the archive is not a supported installer.
 
 ---
 
 ## 5. Installation Differences
-
-### Before: Shell Script Installation
-
-```bash
-# Clone the repository
-git clone https://github.com/scooter-lacroix/Stan-s-ML-Stack.git
-cd Stan-s-ML-Stack
-
-# Run the installer script
-chmod +x scripts/install.sh
-./scripts/install.sh
-
-# Or use the curses UI
-python3 scripts/install_ml_stack_curses.py
-
-# Or use the Textual UI
-python3 scripts/install_ml_stack_ui.py
-
-# Verify
-./scripts/verify_installation.sh
-```
 
 ### After: Rusty Stack Installation
 
@@ -386,6 +352,8 @@ cargo build --release
 ## 6. Environment Setup Changes
 
 ### Before: Shell-Managed Environment
+
+Historical examples only. Do not run the archived scripts shown here.
 
 ```bash
 # Environment was set up by shell scripts
@@ -608,6 +576,8 @@ RUST
 
 ### Before: Shell Script Testing
 
+Historical examples only. Do not run the archived scripts shown here.
+
 ```bash
 # Tests were shell scripts
 ./scripts/run_tests.sh
@@ -658,6 +628,8 @@ cargo test -- --skip test_package_manager_rhel_family --skip test_package_manage
 | Windows/WSL | `tests/windows_wsl.rs` | 5+ | Built-in |
 
 ### Before/After Test Comparison
+
+Historical examples only. Do not run the archived scripts shown here.
 
 ```bash
 # BEFORE: Shell script testing
@@ -725,68 +697,13 @@ fn test_rusty_update_scan_only() {
 
 ## 10. Rollback Instructions
 
-If you need to revert to the legacy shell-based installation:
+Archived shell and Python installers are not supported rollback entry points. Do not execute them, including from pre-migration commits. The archive and Git history are available for reference only.
 
-### Option 1: Inspect the Archive
+### Recover Using a Supported Installation
 
-All legacy scripts are preserved in the `archive/` directory for source reference and migration troubleshooting:
-
-```bash
-# Archived installer scripts
-ls archive/scripts/install_*.sh
-
-# Archived shared libraries
-ls archive/scripts/lib/
-
-# Archived Python UIs
-ls archive/scripts/install_ml_stack_curses.py
-ls archive/scripts/install_ml_stack_ui.py
-
-# Archived Python package
-ls archive/legacy-ml-stack/stans_ml_stack/
-```
-
-Archived installers are not maintained installation or rollback entrypoints. Do not execute them directly; they may not enforce current package-authenticity and archive-safety requirements. Use the current Rusty Stack installer or a vendor-supported installation method instead.
-
-### Option 2: Use an Older Git Commit
-
-```bash
-# View commit history
-git log --oneline -20
-
-# Find the last commit before the migration (pre-Milestone 1)
-# Commits with "feat(m1)" or later are part of the migration
-# Commits before "refactor(m1)" are pre-migration
-
-# Checkout a pre-migration commit
-git checkout <pre-migration-commit>
-
-# Use the old shell scripts
-cd scripts
-./install.sh
-```
-
-### Option 3: Keep Both Systems
-
-Since Rusty Stack and the shell scripts can coexist:
-
-```bash
-# Build Rusty Stack
-cd rusty-stack && cargo build --release
-
-# Use Rusty Stack for new installations
-./target/release/rusty
-
-# Fall back to archived scripts for specific components
-bash archive/scripts/install_vllm.sh
-```
-
-### What Cannot Be Rolled Back
-
-- **Configuration files** (`~/.mlstack/`) are format-compatible between old and new systems
-- **Environment file** (`~/.mlstack_env`) is format-compatible
-- **Installed components** (ROCm, PyTorch, etc.) are identical regardless of installer
-- **The old separate binaries** (`rusty-stack-update`, `rusty-stack-upgrade`, `rusty-stack-bench`) are removed from the build — you would need to build from a pre-migration commit
+1. Record the Rusty Stack version, OS and installed component versions. Make a backup of any configuration you plan to change.
+2. Follow the Rusty Stack release instructions for your platform or the component vendor's supported rollback procedure. If neither documents a rollback for your setup, stop and ask for help rather than mixing archived installers with a current installation.
+3. Verify the recovered installation before attempting another update.
 
 ### Rolling Forward
 
@@ -800,6 +717,8 @@ If you encounter issues with the new system:
 ---
 
 ## Quick Reference Card
+
+The old commands below are listed for identification only. Do not run them.
 
 ```
 ┌──────────────────────────────────────────────────────────────┐

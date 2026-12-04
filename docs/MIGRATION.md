@@ -29,12 +29,7 @@ Rusty Stack (formerly "Stan's ML Stack") is the same AMD GPU-focused machine lea
 
 ### If You Used the Python Curses Installer
 
-The Python curses installer (`install_ml_stack_curses.py`) is now deprecated.
-
-**Old way:**
-```bash
-./scripts/install_ml_stack_curses.py
-```
+The archived Python installer is disabled. Use the Rusty Stack TUI instead.
 
 **New way:**
 ```bash
@@ -52,7 +47,7 @@ The PyPI package is maintained for backward compatibility.
 pip install Rusty-Stack  # Renamed from stans-ml-stack
 ```
 
-The package now installs the matching crates.io `rusty` binary and exposes compatibility entrypoints.
+The package now installs the matching crates.io `rusty-stack` binary and exposes compatibility entry points.
 
 ### If You Used the Go Installer
 
@@ -66,13 +61,7 @@ rusty-stack
 
 ## Component Installation
 
-Your existing component installations remain functional. The shell scripts in `scripts/` haven't changed:
-
-```bash
-./scripts/install_rocm.sh          # Same as before
-./scripts/install_pytorch.sh       # Same as before
-./scripts/install_vllm.sh          # Same as before
-```
+Use the maintained Rusty Stack TUI to manage components. Do not use archived shell scripts as installation or rollback steps. See the [current migration guide](../MIGRATION.md#10-rollback-instructions) for recovery options.
 
 ## Environment Configuration
 
@@ -98,7 +87,7 @@ The `Rusty-Stack` Python package (formerly `stans-ml-stack`) provides backward-c
 
 - **Phase 1** (Current): Documentation and visible branding updates
 - **Phase 2** (Future): Optional new PyPI package (`rusty-stack`)
-- **Phase 3** (Future): Evaluate deprecation of legacy installers
+- Legacy Python installer entry points are disabled.
 
 ## FAQ
 
@@ -112,11 +101,11 @@ The `Rusty-Stack` Python package (formerly `stans-ml-stack`) provides backward-c
 
 ### Should I switch to Rusty-Stack TUI?
 
-**Yes.** Rusty-Stack TUI is the primary installer and receives active development. The Python curses and Go installers are deprecated.
+**Yes.** Rusty-Stack TUI is the primary installer and receives active development. The archived Python installer is disabled; the Go installer is no longer maintained.
 
 ### What about my existing scripts?
 
-**They continue to work.** The backend shell scripts haven't changed, and the PyPI package is maintained for compatibility.
+Replace old installer invocations with the maintained Rusty Stack commands. The `Rusty-Stack` PyPI wrapper supplies supported Python entry points.
 
 ### Is the repository URL changing?
 
@@ -127,7 +116,7 @@ The `Rusty-Stack` Python package (formerly `stans-ml-stack`) provides backward-c
 If you encounter any issues during the transition:
 
 1. **Check the documentation**: See [docs/index.md](index.md) and [docs/INSTALLER_STATUS.md](INSTALLER_STATUS.md)
-2. **Run verification**: `./scripts/enhanced_verify_installation.sh`
+2. **Run verification** in the supported Rusty Stack installation.
 3. **Report issues**: https://github.com/scooter-lacroix/Stan-s-ML-Stack/issues
 
 ## Summary
