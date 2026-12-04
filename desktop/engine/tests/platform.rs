@@ -28,36 +28,28 @@ fn shell(home: &Path, script: &str, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-fn terminal_paths() -> impl Iterator<Item = &'static str> {
+fn terminal_list() -> &'static str {
     HOST.lines()
         .find_map(|line| line.trim().strip_prefix("for term in "))
         .unwrap()
         .split_once(';')
         .unwrap()
         .0
-        .split_whitespace()
 }
 
-fn terminal_wrapper(home: &Path, name: &str) -> String {
+fn terminal_paths() -> impl Iterator<Item = &'static str> {
+    terminal_list().split_whitespace()
+}
+
+fn terminal_wrapper(home: &Path, name: &str, body: &str) -> String {
+    assert!(terminal_paths().any(|path| path.rsplit('/').next() == Some(name)));
     let launcher = home.join(name);
-    executable(&launcher, "printf '%s\\0' \"$@\"");
-    // Replace the terminal's one fixed path, disable earlier system defaults,
-    // and leave later candidates alone. Tests do not need an installed desktop.
-    let paths: Vec<&str> = terminal_paths().collect();
-    let path = *paths
-        .iter()
-        .find(|p| p.ends_with(&format!("/{name}")))
-        .unwrap();
-    // Escape whitespace and quotes in the shell 'for … in' list while
-    // retaining the genuine terminal basename for the dispatcher.
-    let launcher = launcher.to_str().unwrap().replace('\'', "'\\''");
-    let configured = HOST.replace(path, &format!("'{launcher}'"));
-    paths
-        .into_iter()
-        .take_while(|p| *p != path)
-        .fold(configured, |script, p| {
-            script.replace(p, "/nonexistent/rusty-desktop-terminal")
-        })
+    executable(&launcher, body);
+    // Use only the owned fixture terminal, never an installed fallback if
+    // the fixture is unavailable. Its basename still selects the real
+    // dispatcher's terminal-specific quoting.
+    let quoted = launcher.to_str().unwrap().replace('\'', "'\\''");
+    HOST.replacen(terminal_list(), &format!("'{quoted}'"), 1)
 }
 
 #[test]
@@ -69,7 +61,7 @@ fn console_uses_literal_argv_and_ptyxis_preserves_apostrophes_in_home_paths() {
     executable(&cli, "exit 0");
 
     for terminal in ["kgx", "ptyxis"] {
-        let script = terminal_wrapper(&home, terminal);
+        let script = terminal_wrapper(&home, terminal, "printf '%s\\0' \"$@\"");
         for (args, guard, argv) in [
             (
                 &["launch", "linux", "update", "llama-cpp"][..],
@@ -121,21 +113,41 @@ fn all_jobs_see_the_host_home_not_the_gui_working_directory() {
     let home = tempfile::tempdir().unwrap();
     let cli = home.path().join(".cargo/bin/rusty-stack");
     executable(&cli, "exit 0");
-    let script = terminal_wrapper(home.path(), "kgx");
     // Read the working directory received by the real dispatcher, not the
     // wrapper shell's PWD from Command::current_dir or a simulated API reply.
-    executable(&home.path().join("kgx"), "printf '%s\\n' \"$PWD\"");
+    let script = terminal_wrapper(home.path(), "kgx", "printf '%s\\n' \"$PWD\"");
     let args = &["launch", "linux", "install", "--reviewed-target"];
     let result = shell(home.path(), &script, args);
-    assert!(result.status.success());
-    let output = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        result.status.success(),
+        "temporary HOME dispatch exited {}: {}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr[..result.stderr.len().min(512)])
+    );
     assert_eq!(
-        output.lines().next().unwrap(),
-        home.path().to_str().unwrap()
+        String::from_utf8(result.stdout).unwrap(),
+        format!("{}\n", home.path().display())
     );
     let missing = shell(&home.path().join("missing"), HOST, args);
     assert_eq!(missing.status.code(), Some(126));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("host home directory"));
+}
+
+#[test]
+fn unavailable_fixture_cannot_launch_an_installed_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    executable(&home.path().join(".cargo/bin/rusty-stack"), "exit 0");
+    let script = terminal_wrapper(home.path(), "kgx", "exit 0");
+    fs::remove_file(home.path().join("kgx")).unwrap();
+
+    let result = shell(
+        home.path(),
+        &script,
+        &["launch", "linux", "install", "--reviewed-target"],
+    );
+    assert_eq!(result.status.code(), Some(126));
+    assert!(result.stdout.is_empty());
+    assert_eq!(result.stderr.as_slice(), b"No compatible host terminal was found.\n");
 }
 
 #[test]
