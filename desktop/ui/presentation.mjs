@@ -287,7 +287,7 @@ function guideNote(state,action) {
   return '<p id="guide-terminal-note" class="small-copy"' + (text ? '' : ' hidden') + '>' + esc(text) + '</p>';
 }
 
-function guideBody(state, step) {
+function guideBody(state, step, installDefault) {
   switch (step) {
     case 0: {
       const tips=guidePlatformList(state);
@@ -305,15 +305,22 @@ function guideBody(state, step) {
       + '<li>Use <strong>Verify installed tools</strong> to check what is already present. Missing components can be normal on a fresh machine. Read the actual result before you install.</li>'
       + '<li>If detection fails, confirm the CLI works in the target terminal, then refresh the result. On Windows, check the default WSL distribution; on Flatpak, use the Linux host.</li></ul>'
       + '<div class="actions">' + go("Go to checks","checks","ghost","pulse") + '</div>';
-    default: return '<p class="quiet">When you are ready, review how to start Rusty Stack’s interactive installer. Its prompts explain what will be installed and can request administrator approval for host tools.</p>'
-      + '<ul><li>Choose a per-user environment. “Managed default” is a Python environment under your account, not a system-wide Python installation. Use <strong>Choose install environment</strong> to name a separate one. The command review shows which destination will be used.</li>'
-      + '<li>Use the terminal to review choices before proceeding. If it fails or you close it, reopen it to see whether setup still needs to run. Run verification afterward to check the result.</li>'
-      + '<li>To update later, browse components, select what you want to review, and confirm the final choices in the terminal.</li></ul>'
-      + '<div class="actions">' + launch(state,"install","Open stack installer") + go("Choose install environment","checks","secondary","arrow") + '</div>'
-      + guideNote(state,"install");
+    default: {
+      const destination=installDefault?.kind==="named"?"named environment <code>"+esc(installDefault.name)+"</code>"
+        :installDefault?.kind==="managedGlobal"?"Rusty-managed default":null;
+      return '<p class="quiet">When you are ready, review how to start Rusty Stack’s interactive installer. Its prompts explain what will be installed and can request administrator approval for host tools.</p>'
+        + '<ul><li>To use a different environment without changing the default in Preferences, open <strong>Choose install environment</strong>. In System checks, select the environment and choose <strong>Review install plan</strong> on that page.</li>'
+        + '<li><strong>Open stack installer</strong> here uses the install default from Preferences'
+        + (destination?': <strong>'+destination+'</strong>':"")
+        + '. The Rusty-managed default is a Python environment under your account, not a system-wide Python install.</li>'
+        + '<li>Review the choices in the terminal before proceeding. If it fails or closes, reopen the review and check what remains. Run verification after installation. For later updates, select components in the library and review the final choices in the terminal.</li></ul>'
+        + '<div class="actions">' + launch(state,"install","Open stack installer")
+        + '<a class="button secondary" href="#checks" data-guide-install-target>'+icon("arrow")+'Choose install environment</a></div>'
+        + guideNote(state,"install");
+    }
   }
 }
-export function guide(state) {
+export function guide(state,installDefault=null) {
   const step = state.guide.step;
   return chapter("04","Field guide","Guided setup","Start from scratch, or jump to the step you need. Rusty Stack remembers your place for this target.")
     + guideControls(guideSteps,step,"host-guide-step",button("Pause guide","action","skip","ghost"))
@@ -323,7 +330,7 @@ export function guide(state) {
     + '<p class="step-label">STEP 0' + (step + 1) + ' / 0' + guideSteps.length + '</p><h2 id="guide-step-title" tabindex="-1">' + guideSteps[step] + '</h2>'
     + '<div id="guide-checkpoint" hidden><p id="guide-checkpoint-status" class="quiet" role="status"></p>'
     + '<button type="button" class="button ghost" data-action="guide-retry" hidden>Retry desktop connection</button></div>'
-    + guideBody(state,step) + '<div class="actions">'
+    + guideBody(state,step,installDefault) + '<div class="actions">'
     + (step ? button("Back","step",String(step - 1),"ghost","back") : "")
     + (step < finalStep ? button("Continue","step",String(step + 1),"primary","arrow") : button("Finish guide","action","finish","primary"))
     + button("Skip for now","action","skip","ghost") + '</div>'

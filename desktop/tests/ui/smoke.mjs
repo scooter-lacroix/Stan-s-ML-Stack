@@ -453,6 +453,72 @@ const runAll = async () => {
 
     await verifyLibraryReplacement(newPage,origin);
 
+    const guideHandoff=await newPage({viewport:{width:600,height:480},forcedColors:"active"},{smoke:false});
+    try {
+      const route=name=>guideHandoff.getByRole("navigation",{name:"Workspace",exact:true}).getByRole("link",{name,exact:true});
+      const action=name=>guideHandoff.getByRole("button",{name,exact:true});
+      const chooser=guideHandoff.getByRole("link",{name:"Choose install environment",exact:true});
+      const select=guideHandoff.getByLabel("Installer environment",{exact:true});
+      const previewTargets=()=>guideHandoff.evaluate(()=>window.fixtureCalls
+        .filter(([name])=>name==="preview_host_action").map(([,args])=>args.request.target));
+      const hasDefault=async expected=>{
+        const guidance=guideHandoff.locator(".guide-card li").filter({hasText:"uses the install default from Preferences"});
+        await guidance.getByText(expected,{exact:true}).waitFor({state:"visible"});
+      };
+      await guideHandoff.goto(origin + "/#guide");
+      await action("CLI detected").waitFor();
+      const steps=guideHandoff.getByRole("combobox",{name:/^Guide step [1-4] of 4$/});
+      await steps.press("End");
+      await hasDefault("Rusty-managed default");
+      await chooser.press("Enter");
+      await select.waitFor();
+      assert.equal(await select.evaluate(node=>{
+        const bounds=node.getBoundingClientRect();
+        return node===document.activeElement && bounds.top>=0 && bounds.bottom<=innerHeight;
+      }),true,"Explicit compact Guide action brings the actual environment control fully into view.");
+      assert.deepEqual(await previewTargets(),[],"The Guide link neither previews nor installs anything.");
+      await guideHandoff.keyboard.press("End");
+      await guideHandoff.getByLabel("Environment name",{exact:true}).fill("Vision_Lab");
+      await action("Review install plan").press("Enter");
+      const checkReview=guideHandoff.getByRole("dialog",{name:"Review installation",exact:true});
+      await checkReview.getByText("rusty-stack install --env Vision_Lab --reviewed-target",{exact:true}).waitFor();
+      await checkReview.getByRole("button",{name:"Cancel",exact:true}).press("Enter");
+      await route("Guided setup").press("Enter");
+      await hasDefault("Rusty-managed default");
+      await action("Open stack installer").press("Enter");
+      const guideReview=guideHandoff.getByRole("dialog",{name:"Start the stack installer",exact:true});
+      await guideReview.getByText("rusty-stack install --global --reviewed-target",{exact:true}).waitFor();
+      await guideReview.getByRole("button",{name:"Cancel",exact:true}).press("Enter");
+      assert.equal(await guideHandoff.evaluate(()=>localStorage.getItem("rusty-stack.desktop-preferences.v1")),null);
+      await route("Preferences").press("Enter");
+      await guideHandoff.getByLabel("Install environment",{exact:true}).press("End");
+      await guideHandoff.getByLabel("Default environment name",{exact:true}).fill("Vision_Lab");
+      await action("Apply environment").press("Enter");
+      await route("Guided setup").press("Enter");
+      await hasDefault("Vision_Lab");
+      await action("Open stack installer").press("Enter");
+      await guideReview.getByText("rusty-stack install --env Vision_Lab --reviewed-target",{exact:true}).waitFor();
+      await guideReview.getByRole("button",{name:"Cancel",exact:true}).press("Enter");
+      assert.deepEqual(await previewTargets(),[{kind:"named",name:"Vision_Lab"},{kind:"managedGlobal"},
+        {kind:"named",name:"Vision_Lab"}]);
+      assert.equal(await guideHandoff.evaluate(()=>window.fixtureCalls.some(([name])=>name==="open_host_terminal")),false);
+      // The true link remains navigable without granting the specialized focus intent.
+      await chooser.evaluate(node=>node.click());
+      await select.waitFor();
+      assert.equal(await guideHandoff.evaluate(()=>document.activeElement.id),"view");
+      await guideHandoff.goBack();
+      await chooser.waitFor();
+      await chooser.press("Enter");
+      await select.waitFor();
+      assert.equal(await select.evaluate(node=>node===document.activeElement),true);
+      await guideHandoff.goBack();
+      await chooser.waitFor();
+      assert.equal(await guideHandoff.evaluate(()=>document.activeElement.id),"view");
+      await guideHandoff.goForward();
+      await select.waitFor();
+      assert.equal(await guideHandoff.evaluate(()=>document.activeElement.id),"view");
+    } finally {await guideHandoff.close();}
+
     const wide = await newPage({viewport:{width:1440,height:900}},{launchFails:1,deferTerminalReceipt:true});
     let baselineIdle, appIdle;
     if (process.env.FRAME_SAMPLE) baselineIdle = await sampleIdle(browser,wide,2500);

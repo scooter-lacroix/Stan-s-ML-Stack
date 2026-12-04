@@ -218,9 +218,10 @@ const operations=createOperations({
   reviewHost,receiptCurrent:(target,ticket)=>sameHost(state.observedTarget,target)&&(target?.kind!=="wsl2"||ticket===state.evidenceRevision),
   onActivityChange:()=>{state.hostBusy=operations.blocksHostActions();state.hostCheckEvidence=operations.runningEvidence();render();}
 });
+const savedInstallTarget=()=>preferences.defaultsFor(activeScope()).installTarget;
 const terminalReview=createTerminalReview({state,view,modal,invoke,announce,render,canLaunch,scopeName,
   reviewHost,receiptCurrent:(target,ticket)=>sameHost(state.observedTarget,target)&&(target?.kind!=="wsl2"||ticket===state.evidenceRevision),scope:activeScope,focusIdentity,refocus,channel:()=>new window.__TAURI__.core.Channel(),
-  installTarget:()=>preferences.defaultsFor(activeScope()).installTarget});
+  installTarget:savedInstallTarget});
 for (const type of ["change","input","submit","keydown","click"]) view.addEventListener(type,event=>{
   if (state.view==="preferences" && event.isTrusted) preferences.handle(event);
 });
@@ -377,7 +378,7 @@ function syncGuide() {
     guideCheckpoint!=="ready" && checkpoint==="ready" &&
     view.contains(document.activeElement) && document.activeElement.matches(guideProgressButtons);
   if (renderedRoute !== "guide" || guideStep !== step) {
-    view.innerHTML = guide(state);
+    view.innerHTML = guide(state,step===finalStep&&checkpoint==="ready"?savedInstallTarget():null);
     guideStep = step;
     guideScope = scope;
     guideCheckpoint = null;
@@ -583,7 +584,7 @@ function navigate(target) {
     location.hash = target;
   }
 }
-window.addEventListener("hashchange", () => {
+function syncRoute(guideInstall=null) {
   const next = routeFromLocation();
   if (next === state.view) return;
   const from = state.view;
@@ -597,9 +598,15 @@ window.addEventListener("hashchange", () => {
   view.focus({preventScroll:true});
   render();
   if (!desktop) window.scrollTo(0,0);
-  if (document.activeElement!==view && !modal.open) view.focus({preventScroll:true});
+  if (!guideInstall && document.activeElement!==view && !modal.open) view.focus({preventScroll:true});
   checksView.routeArrived(from,next,document.activeElement===view);
-});
+  if (guideInstall && from==="guide" && next==="checks" && !modal.open && document.activeElement===view &&
+      routeFromLocation()===next && activeScope()===guideInstall.scope && state.evidenceRevision===guideInstall.evidence) {
+    const destination=view.querySelector("#host-op-environment");
+    if (destination && !destination.disabled && !destination.closest("[hidden]")) destination.focus();
+  }
+}
+window.addEventListener("hashchange", () => syncRoute());
 
 function displayError(err, fallback) {
   const text = typeof err === "string" ? err : typeof err?.message === "string" ? err.message : "";
@@ -1046,6 +1053,20 @@ function selectGuideStep(value) {
 }
 
 document.addEventListener("click", event => {
+  if (state.view==="guide" && state.guide.step===finalStep && event.isTrusted &&
+      event.button===0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey &&
+      !event.defaultPrevented && !modal.open && routeFromLocation()==="guide" && canChangeGuideCheckpoint()) {
+    const link=event.target.closest("a[data-guide-install-target]");
+    if (link && view.contains(link) && link.hash==="#checks") {
+      // Commit this explicit in-app visit now. The ordinary queued hashchange
+      // sees the same route, and Back/Forward cannot replay special focus.
+      const visit={scope:activeScope(),evidence:state.evidenceRevision};
+      event.preventDefault();
+      navigate("checks");
+      syncRoute(visit);
+      return;
+    }
+  }
   const control = event.target.closest("button,.skip-link");
   if (!control || control.disabled) return;
   if (control.matches(".skip-link")) {
