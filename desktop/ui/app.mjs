@@ -1,6 +1,6 @@
 import {createModelRoutes} from "./model-routes.mjs";
 import {scopeTarget,sameHost} from "./host-plan.mjs";
-import {chapter,observedCheck,noInventory,inventoryEvidence} from "./workbench.mjs";
+import {chapter,observedCheck,noInventory,inventoryEvidence,overviewActivityAction} from "./workbench.mjs";
 import {createOperations} from "./operations-view.mjs";
 import {createPreferences,scopeFor} from "./preferences.mjs";
 import {createTerminalReview} from "./terminal-review.mjs";
@@ -81,8 +81,8 @@ function inferenceContext() {
     listModels:enabled?listInferenceModels:null,lookupModel:enabled?lookupInferenceModel:null};
 }
 const modelRoutes=createModelRoutes({view,invoke,announce,navigate,launchContext:inferenceContext,
-  channel:()=>new window.__TAURI__.core.Channel(),changed:busy=>{
-    if(state.inferenceBusy!==busy){state.inferenceBusy=busy;render();}
+  channel:()=>new window.__TAURI__.core.Channel(),changed:activity=>{
+    if(state.inferenceActivity!==activity){state.inferenceActivity=activity;state.inferenceBusy=activity!==null;render();}
   }});
 const inferenceNav=document.getElementById("inference-nav");
 function dismissInference(restore=false){
@@ -146,7 +146,7 @@ const state = {
   query: "",
   category: "",
   guide: emptyGuide(),
-  hostBusy:false,inferenceBusy:false,checkCancellationPending:false,hostCheckEvidence:null,evidenceRevision:0,
+  hostBusy:false,inferenceBusy:false,inferenceActivity:null,checkCancellationPending:false,hostCheckEvidence:null,evidenceRevision:0,
   workspaceInventory:null,workspaceActivity:null,observedTarget:null,
   probing: false,
   job: null,
@@ -284,12 +284,14 @@ function syncRefresh(button) {
   setDisabled(button,refreshDisabled(state));
 }
 
-let renderedInventory=null;
+let renderedInventory=null, renderedActivityRoute;
 function syncOverview() {
+  const activity=overviewActivity(state);
   if (renderedRoute !== "overview") {
     // Guide progress changes only while that route is open.
-    view.innerHTML = overview(state,state.platform==="windows"?targetPicker():"");
+    view.innerHTML = overview(state,state.platform==="windows"?targetPicker():"",activity);
     renderedInventory=overviewInventory(state);
+    renderedActivityRoute=activity.route;
     return;
   }
   const target=scopeName(state);
@@ -303,7 +305,7 @@ function syncOverview() {
   writeText(view.querySelector("#session-guide-position"),finished?"Guide complete":(step+1)+" of "+guideSteps.length+" steps");
   const welcome=view.querySelector(".orientation");
   if (welcome.hidden!==Boolean(finished||skipped||step)) welcome.hidden=Boolean(finished||skipped||step);
-  const visibleInventory=overviewInventory(state),inventory=visibleInventory??noInventory(),activity=overviewActivity(state);
+  const visibleInventory=overviewInventory(state),inventory=visibleInventory??noInventory();
   if (visibleInventory!==renderedInventory) {
     const panel=view.querySelector("#overview-inventory-items"),wasOpen=panel.querySelector("details")?.open;
     renderedInventory=overviewInventory(state);
@@ -314,6 +316,13 @@ function syncOverview() {
   writeText(view.querySelector("#overview-inventory-description"),inventory.detail);
   writeText(view.querySelector("#overview-activity-label"),activity.label);
   writeText(view.querySelector("#overview-activity-detail"),activity.detail);
+  if (renderedActivityRoute!==activity.route) {
+    const action=overviewActivityAction(activity.route), link=view.querySelector("#overview-activity-link");
+    link.setAttribute("href",action.href);
+    writeText(link,action.label);
+    writeText(view.querySelector("#overview-activity-kicker"),action.kicker);
+    renderedActivityRoute=activity.route;
+  }
   setDisabled(view.querySelector('[data-check="verify"]'),!canRunChecks(state));
   const cancel=view.querySelector("#overview-cancel-check");
   if (cancel.hidden===Boolean(state.job)) cancel.hidden=!state.job;

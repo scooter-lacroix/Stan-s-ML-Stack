@@ -187,6 +187,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   let loaded=false,pending=null,run=null,report=null,review=null,unavailable=null,errorMessage="",context={};
   const target=()=>inventory.find(entry=>entry.id===selected);
   const busy=()=>pending!==null||run!==null;
+  const activity=()=>run?"benchmark":pending?.kind==="apply"?"profile":null;
   const refresh=()=>action("refresh","Refresh eligible models");
   const get = name=>mount?.root.querySelector("#tuning-"+name);
   function syncError(){
@@ -481,7 +482,8 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     if(wasBlocked&&!next.blocked&&mount&&!busy()&&!review)void load();
   }
   return {
-    blocksHostActions:()=>run!==null||pending?.kind==="apply",
+    activity,
+    blocksHostActions:()=>activity()!==null,
     update,
     mount(next={}){
       context=next;

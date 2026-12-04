@@ -63,7 +63,7 @@ const example=Object.freeze({
   ]
 });
 
-async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,staleLookup=false,tuneReady=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,storageState}={}) {
+async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,observedTuning=false,staleLookup=false,tuneReady=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,storageState}={}) {
   const page=await browser.newPage({viewport:{width,height},deviceScaleFactor:dpr,forcedColors:forced,colorScheme,reducedMotion:"reduce",storageState});
   const observed={page,requests:[],external:[],errors:[],route,system,width,height,dpr,forced,colorScheme,workedExample,textSize};
   page.on("pageerror",error=>observed.errors.push(error.message));
@@ -79,7 +79,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     const body=url.pathname==="/app.css"&&overrides?Buffer.concat([item.body,Buffer.from("\n"+overrides)]):item.body;
     return request.fulfill({...item,body,headers:{"Content-Security-Policy":csp}});
   });
-  await page.addInitScript(({catalog,system,serviceID,ready,staleLookup,tuneReady,example,presetFixture})=>{
+  await page.addInitScript(({catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example,presetFixture})=>{
     const api=window.inferenceQa={calls:[],csp:[],stream:null,start:null,run:null,watch:null,reviewOrdinal:0};
     window.addEventListener("securitypolicyviolation",event=>api.csp.push([event.effectiveDirective,event.blockedURI]));
     const windows=system==="windows"||system==="wsl2", flatpak=system==="flatpak";
@@ -105,9 +105,11 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     const other={backend:"vllm",state:"unverified",detail:"No qualified managed vLLM runtime or model bundle.",provenance:null,options:[]};
     const service=(phase,revision,modelId=activeModel.handle,logs=[])=>({id:serviceID,phase,revision,modelId,
       detail:"",backend:"rustyLlama",purpose:"interactive",promptFormat:{format:"chatMl",provenance:"matchedModelMetadata"},logs,logsTruncated:false});
-    let current=ready?service("ready",2):null,plan=null,baseline=tuneReady,chatOrdinal=0,chatId=null,tuningTarget;
+    let current=observedTuning?{...service("ready",2),purpose:"tuning"}:ready?service("ready",2):null;
+    let plan=null,baseline=tuneReady,chatOrdinal=0,chatId=null,tuningTarget;
     api.service=(phase,revision,logs=[])=>{
-      current=service(phase,revision,current?.modelId,logs);api.watch.onmessage(current);
+      current={...service(phase,revision,current?.modelId,logs),purpose:current?.purpose??"interactive"};
+      api.watch.onmessage(current);
     };
     api.stale=()=>api.watch.onmessage(service("starting",1));
     api.resolveLaunch=()=>{
@@ -273,7 +275,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       }
       throw Error("Missing or malformed fixture IPC: "+name);
     }}};
-  },{catalog,system,serviceID,ready,staleLookup,tuneReady,example:workedExample?example:null,presetFixture});
+  },{catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example:workedExample?example:null,presetFixture});
   if(process.env.AXE_CORE)await page.addInitScript({path:process.env.AXE_CORE});
   await page.goto(origin+"/#"+route);
   try {await page.waitForFunction(()=>window.inferenceQa.calls.some(([key])=>key==="ui_ready"));}
@@ -1072,6 +1074,13 @@ try{
     // Once explicitly confirmed, only actual completion releases other tools.
     await submit.press("Enter");await role(page,"Start reviewed benchmark").press("Enter");
     await expectCalls(page,"inference_tuning_run",1);
+    await openWorkspace(page);
+    await text(page,"Benchmark in progress").waitFor();
+    const follow=role(page,"Open Benchmark & Tune →","link");
+    await follow.press("Enter");
+    await role(page,"Cancel benchmark").waitFor();
+    assert.deepEqual(await calls(page,"inference_tuning_cancel"),[]);
+    assert.equal((await calls(page,"inference_tuning_run")).length,1);
     await openChecks();assert.equal(await check.isDisabled(),true);
     await fire(page,"measure");
     await page.waitForFunction(()=>document.querySelector('button[data-check="verify"]')?.disabled===false);
@@ -1090,10 +1099,51 @@ try{
     await role(card,"Verify files").press("Enter");
     await role(card,"Choose for Services").press("Enter");
   }
-  async function leaveServices(page) {
+  async function openWorkspace(page) {
     await role(page,"Workspace","link").press("Enter");
     await head(page,"Control room").waitFor();
   }
+  await test("workspace-follows-managed-inference-without-another-launch",{route:"services",width:600,ready:true},async ({page})=>{
+    await text(page,"Ready for requests").waitFor();
+    await openWorkspace(page);
+    await text(page,"Local inference activity").waitFor();
+    const follow=page.locator("#overview-activity-link");
+    assert.equal(await follow.getAttribute("href"),"#services");
+    await follow.press("Enter");
+    await text(page,"Ready for requests").waitFor();
+    assert.equal((await calls(page,"inference_service_watch")).length,1);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+    await role(page,"Stop service").press("Enter");
+    await text(page,"Stopping").waitFor();
+    await openWorkspace(page);
+    await follow.focus();
+    await fire(page,"service","stopped",6);
+    await text(page,"No checks yet").waitFor();
+    assert.equal(await follow.getAttribute("href"),"#checks");
+    assert.equal(await follow.evaluate(node=>node===document.activeElement),true);
+    await layout(page,"workspace activity returns to Checks at 600×480");
+  });
+  await test("workspace-does-not-offer-control-of-an-observed-only-benchmark",{route:"services",observedTuning:true,width:600},async ({page})=>{
+    await text(page,"Benchmark worker active").waitFor();
+    const worker=page.locator("#inference-benchmark-announcement");
+    assert.equal(await worker.getAttribute("role"),"status");
+    assert.equal(await worker.getAttribute("aria-atomic"),"true");
+    assert.equal(await worker.textContent(),"A benchmark worker is active. It does not accept Playground prompts.");
+    await openWorkspace(page);
+    await text(page,"Local inference activity").waitFor();
+    assert.equal(await text(page,"Benchmark in progress").count(),0);
+    await role(page,"Open Inference services →","link").press("Enter");
+    await text(page,"Benchmark worker active").waitFor();
+    assert.equal(await role(page,"Stop service").count(),0);
+    assert.equal(await role(page,"Cancel benchmark").count(),0);
+    assert.equal(await worker.textContent(),"","Remount must not announce the already-observed worker again.");
+    await fire(page,"service","stopping",3);
+    assert.equal(await worker.textContent(),"");
+    await fire(page,"service","stopped",4);
+    assert.equal(await worker.textContent(),"The benchmark worker is no longer active.");
+    assert.deepEqual(await calls(page,"inference_service_stop"),[]);
+    assert.deepEqual(await calls(page,"inference_tuning_cancel"),[]);
+  });
   async function expectNoPendingModel(page) {
     await choose(page,"services");
     await page.waitForFunction(()=>document.getElementById("inference-launch-model")?.options.length>=25);
@@ -1111,7 +1161,7 @@ try{
     try {
       await chooseVerifiedFixtureModel(page);
       await text(page,"Loading local controls…").waitFor();
-      await leaveServices(page);
+      await openWorkspace(page);
     } finally {release();}
     await expectNoPendingModel(page);
     assert.deepEqual(await calls(page,"inference_model_lookup"),[]);
@@ -1122,7 +1172,7 @@ try{
     await page.waitForFunction(()=>!!window.inferenceQa.completeModelLookup);
     await text(page,"Checking the Model library selection…").waitFor();
     assert.equal(await role(page,"Review service launch").isDisabled(),true);
-    await leaveServices(page);
+    await openWorkspace(page);
     await fire(page,"completeModelLookup");
     await expectNoPendingModel(page);
     assert.deepEqual(await calls(page,"inference_model_lookup"),[["inference_model_lookup",{modelId:selectedID}]]);

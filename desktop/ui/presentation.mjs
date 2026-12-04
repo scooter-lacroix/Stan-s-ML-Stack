@@ -96,6 +96,11 @@ const launch = (state, action, label, kind = "primary", blocked = false) => butt
 export const overviewCatalogLabel = state => state.catalog.length ? state.catalog.length+" catalog entries" : "Awaiting catalog";
 export const runtimeBadgeClass = state => "status-tone "+(state.runtime.available===true?"ok":state.runtime.available===false?"gold":"neutral");
 const checkingTarget=Object.freeze({label:"Checking execution target…",detail:"Previous results stay hidden until the current Windows Subsystem for Linux distribution is identified."});
+const inferenceActivities=Object.freeze({
+  benchmark:{label:"Benchmark in progress",detail:"Follow the isolated worker or request cancellation in Benchmark & Tune.",route:"tuning"},
+  profile:{label:"Session profile change in progress",detail:"See whether the change completed in Benchmark & Tune.",route:"tuning"},
+  service:{label:"Local inference activity",detail:"See the managed runtime’s state and available controls in Inference services.",route:"services"}
+});
 export const overviewInventory=state=>state.probing&&state.windowsTarget==="wsl2"&&state.platform==="windows"?checkingTarget:state.workspaceInventory;
 export function overviewActivity(state) {
   if (state.probing&&state.windowsTarget==="wsl2"&&state.platform==="windows") return checkingTarget;
@@ -103,13 +108,14 @@ export function overviewActivity(state) {
   if (state.job) return {label:checkList[state.job.kind].short+" in progress",detail:state.job.cancelRequested?"Cancellation requested. Waiting for the host result.":"The host is checking this target. You can stop the check."};
   if (state.checkCancellationPending) return {label:"Finishing a cancellation request",detail:"Wait for the host to acknowledge the request before starting another operation."};
   if (state.hostBusy) return {label:"Host operation in progress",detail:"Open System checks to follow the active operation."};
+  if (Object.hasOwn(inferenceActivities,state.inferenceActivity)) return inferenceActivities[state.inferenceActivity];
   return state.workspaceActivity??noActivity();
 }
-export function overview(state, targetMarkup="") {
+export function overview(state, targetMarkup="", activity=overviewActivity(state)) {
   const guideLabel=state.guide.finished?"Reopen the guide":state.guide.skipped||state.guide.step?"Resume guided setup":"Open guided setup";
   return controlRoom({target:scopeName(state),runtime:runtimeTitle(state),detail:state.runtime.detail,tone:runtimeBadgeClass(state),
     source:"Bundled manifest",count:overviewCatalogLabel(state),guideLabel,guideStep:state.guide.step+1,guideTotal:guideSteps.length,
-    guideTitle:guideSteps[state.guide.step],guideFinished:state.guide.finished,showWelcome:!state.guide.finished&&!state.guide.skipped&&!state.guide.step,inventory:overviewInventory(state)??undefined,activity:overviewActivity(state),
+    guideTitle:guideSteps[state.guide.step],guideFinished:state.guide.finished,showWelcome:!state.guide.finished&&!state.guide.skipped&&!state.guide.step,inventory:overviewInventory(state)??undefined,activity,
     primaryMarkup:button("Check installed components","check","verify","primary","shield",!canRunChecks(state))
       +'<button type="button" class="button ghost" data-action="cancel" id="overview-cancel-check"'+(state.job?'':' hidden')+(state.job?.cancelPending||state.job?.cancelRequested?' disabled':'')+'>Cancel check</button>',
     browseMarkup:go("Browse components","components","ghost","arrow"),refreshMarkup:refresh(state),targetMarkup});

@@ -32,6 +32,7 @@ const serviceKey=value=>typeof value==="string"&&/^[a-f0-9]{32}$/.test(value);
 const scopes=["linux","flatpak","wsl2","windows-native"];
 const EMPTY_MODELS=Object.freeze([]);
 const activeSnapshot=snapshot=>snapshot!==null&&["starting","ready","stopping"].includes(snapshot.phase);
+const activeBenchmark=snapshot=>snapshot?.purpose==="tuning"&&activeSnapshot(snapshot);
 const modelLabel=(id,models)=>{
   const model=models.find(item=>item.id===id);
   return model?model.label+" · "+model.variant:"Owned model "+id.slice(-12);
@@ -211,6 +212,7 @@ const base=()=>chapter("06","Local inference","Inference services",
     <section class="inference-service-live" aria-labelledby="inference-service-state-title">
       <p class="eyebrow">Service console</p><h2 id="inference-service-state-title" tabindex="-1">No service running</h2>
       <p class="quiet" id="inference-service-status"></p>
+      <p class="announcer" role="status" aria-atomic="true" id="inference-benchmark-announcement"></p>
       <dl id="inference-service-identity" class="inference-service-receipt" hidden>
         <div><dt>Runtime</dt><dd id="inference-service-runtime"></dd></div>
         <div><dt>Prompt format</dt><dd id="inference-service-format"></dd></div>
@@ -283,6 +285,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   const subscribers=new Set();
   const safeDraft=new Map();
   let promptModel="";
+  let observedBenchmarkActive=false;
   let presetData={records:[],error:""},presetChoice="",presetList=null,presetLoad=null,presetDelete=null,presetMessage="";
   const presetsAvailable=()=>context.scope==="linux"&&context.enabled&&nativeSupported===true;
   const notice=()=>{
@@ -346,9 +349,12 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const phaseChanged=next.id!==prior?.id||next.phase!==prior?.phase;
     if(phaseChanged||next.detail!==prior?.detail)paintStatus();else logPaint();
     if (phaseChanged) {
-      if(next.purpose==="interactive")refreshModelReceipt(next);
+      const interactive=next.purpose==="interactive";
+      if(interactive)refreshModelReceipt(next);
       notice();
-      announce(phaseLabels[next.phase]+". "+phaseCopy[next.phase]);
+      // Tuning owns its progress and result announcements. This observer
+      // still reports the worker but must not describe it as a chat service.
+      if(interactive)announce(phaseLabels[next.phase]+". "+phaseCopy[next.phase]);
     }
     return true;
   }
@@ -841,7 +847,12 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   }
   function paintStatus() {
     if (!nodes) return;
-    const tuning=activeSnapshot(snapshot)&&snapshot.purpose==="tuning";
+    const tuning=activeBenchmark(snapshot);
+    if(tuning!==observedBenchmarkActive){
+      observedBenchmarkActive=tuning;
+      setText(nodes.benchmarkAnnouncement,tuning?"A benchmark worker is active. It does not accept Playground prompts.":
+        "The benchmark worker is no longer active.");
+    }
     const interactive=snapshot?.purpose==="interactive"?snapshot:null;
     setText(nodes.serviceTitle,tuning?"Benchmark worker active":interactive?phaseLabels[interactive.phase]:launch?.pending?"Launch requested":
       statusRead||watchPending?"Checking service status…":statusError?"Service status unavailable":"No service running");
@@ -1075,6 +1086,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       presetSave:get("preset-save"),presetName:get("preset-name"),presetSaveButton:get("preset-save-button"),presetSaveStatus:get("preset-save-status"),
       settings:get("service-settings"),options:get("service-options"),error:get("launch-error"),review:get("launch-review"),
       serviceTitle:get("service-state-title"),serviceStatus:get("service-status"),identity:get("service-identity"),
+      benchmarkAnnouncement:get("benchmark-announcement"),
       serviceRuntime:get("service-runtime"),serviceFormat:get("service-format"),serviceModel:get("service-model"),serviceError:get("service-error"),
       stop:get("service-stop"),statusRefresh:get("status-refresh"),play:get("service-play"),logs:get("service-logs"),logNote:get("service-log-note"),
       logTail:get("service-log-tail"),refresh:get("inventory-refresh"),backendList:get("backend-list"),
@@ -1085,6 +1097,9 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       memoryAck:get("memory-ack"),memoryAcknowledgement:get("memory-acknowledgement"),memoryAdvisory:get("memory-advisory")
     };
     selectionKey="";settingsKey="";rowsKey="";paintedModels=null;logReceipt=null;
+    // The visible console describes an already-observed worker on arrival.
+    // Announce only active/settled transitions seen while this view is mounted.
+    observedBenchmarkActive=activeBenchmark(snapshot);
     presetData=presetStorage.read();
     presetList=null;
     listeners=new AbortController();

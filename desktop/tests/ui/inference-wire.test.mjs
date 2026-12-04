@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {decodeLaunchReview,decodeServiceInventory,decodeServiceSnapshot} from "../../ui/inference-services.mjs";
+import {createInferenceServices,decodeLaunchReview,decodeServiceInventory,decodeServiceSnapshot} from "../../ui/inference-services.mjs";
 import {utf8Length} from "../../ui/inference-playground.mjs";
 
 const model="gguf-"+"a".repeat(64);
@@ -30,6 +30,35 @@ test("renderer requires owned identity, purpose, revision and bounded logs",()=>
     {...receipt,logs:[{stream:"remote",text:"rejected"}]}, {...receipt,logs:[{stream:"stderr",text:"a".repeat(16385)}]},
     {...receipt,logs:Array.from({length:5},()=>({stream:"stdout",text:"b".repeat(16000)}))}
   ]) assert.equal(decodeServiceSnapshot(candidate),null);
+});
+
+test("benchmark snapshots lock host work without announcing chat-service readiness",async()=>{
+  const spoken=[], busy=[], subscription={};
+  const bench={...receipt,purpose:"tuning",phase:"starting"};
+  const services=createInferenceServices({
+    createChannel:()=>subscription,
+    announce:message=>spoken.push(message),
+    onBusyChange:()=>busy.push(services.blocksHostActions()),
+    invoke(name,args){
+      assert.equal(name,"inference_service_watch");
+      assert.equal(args.events,subscription);
+      return bench;
+    },
+  });
+  services.update({scope:"linux",targetLabel:"Fixture",enabled:true});
+  await services.ensureWatch();
+  assert.equal(services.blocksHostActions(),true);
+  subscription.onmessage({...bench,phase:"ready",revision:1});
+  assert.equal(services.currentService(),null);
+  subscription.onmessage({...bench,phase:"stopping",revision:2});
+  subscription.onmessage({...bench,phase:"stopped",revision:3});
+  assert.equal(services.blocksHostActions(),false);
+  assert.deepEqual(spoken,[],"The owned tuning route owns benchmark announcements, not the chat service observer.");
+  subscription.onmessage({...receipt,id:"c".repeat(32)});
+  assert.equal(services.currentService()?.usable,true);
+  assert.deepEqual(busy,[true,false,true]);
+  assert.equal(spoken.length,1);
+  assert.match(spoken[0],/^Ready for requests\./);
 });
 
 test("UTF-8 counts match the actual wire, including whitespace and supplementary scalars",()=>{

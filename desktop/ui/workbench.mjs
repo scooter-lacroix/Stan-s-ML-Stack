@@ -26,6 +26,12 @@ export function observedCheck(label, outcome, mode, parsed) {
 }
 export const noInventory=()=>({label:"Not checked yet",detail:"The catalog lists available software, not what is installed. Run a read-only check to see what this machine reports."});
 export const noActivity=()=>({label:"No checks yet",detail:"Completed check results appear here for this target during this session."});
+const activityLinks=Object.freeze({
+  checks:{href:"#checks",label:"Open system checks →",kicker:"Last result"},
+  services:{href:"#services",label:"Open Inference services →",kicker:"Current operation"},
+  tuning:{href:"#tuning",label:"Open Benchmark & Tune →",kicker:"Current operation"}
+});
+export const overviewActivityAction=route=>Object.hasOwn(activityLinks,route)?activityLinks[route]:activityLinks.checks;
 export function inventoryEvidence(inventory) {
   if (!Array.isArray(inventory?.items)||!inventory.items.length) return "";
   const {detected,items}=inventory,total=items.length;
@@ -42,6 +48,7 @@ export function inventoryEvidence(inventory) {
 }
 export function controlRoom({target,runtime,detail,tone,source,count,guideLabel,guideStep,guideTotal,guideFinished,guideTitle,
   showWelcome=false,native=false,inventory=noInventory(),activity=noActivity(),primaryMarkup,browseMarkup,refreshMarkup="",targetMarkup=""}) {
+  const followActivity=overviewActivityAction(activity.route);
   return '<header class="page-head control-room-head"><div><p class="eyebrow"><span>01</span> / Workspace</p><h1 id="page-title">Control room</h1></div>'
     +'<div class="target-stamp"><span class="instrument-label">Execution target</span><strong id="signal-target" data-signal-target>'+esc(target)+'</strong></div></header>'
     +'<section class="signal-console" aria-labelledby="inventory-title"><div class="signal-context"><p class="instrument-label">Installation evidence</p>'
@@ -51,7 +58,7 @@ export function controlRoom({target,runtime,detail,tone,source,count,guideLabel,
     +'<p id="overview-runtime-description" class="quiet">'+esc(detail)+'</p>'+(refreshMarkup?'<div class="actions">'+refreshMarkup+'</div>':'')
     +'<div id="session-target"'+(targetMarkup?' class="target-control"':'')+'>'+targetMarkup+'</div></div></section>'
     +'<div class="workspace-rack"><section class="receipt-rack" aria-labelledby="receipt-title"><div class="section-rule"><h2 id="receipt-title">Latest activity</h2><span>This session</span></div>'
-    +'<div class="receipt-record"><span class="instrument-label">Last result</span><h3 id="overview-activity-label">'+esc(activity.label)+'</h3><p id="overview-activity-detail" class="quiet">'+esc(activity.detail)+'</p><a class="text-action" href="#checks">Open system checks →</a></div>'
+    +'<div class="receipt-record"><span class="instrument-label" id="overview-activity-kicker">'+followActivity.kicker+'</span><h3 id="overview-activity-label">'+esc(activity.label)+'</h3><p id="overview-activity-detail" class="quiet">'+esc(activity.detail)+'</p><a class="text-action" id="overview-activity-link" href="'+followActivity.href+'">'+esc(followActivity.label)+'</a></div>'
     +'<div class="source-line"><span>'+esc(source)+'</span><strong id="overview-catalog-count">'+esc(count)+'</strong></div></section>'
     +'<section class="guide-checkpoint" aria-labelledby="checkpoint-title"><div class="section-rule"><h2 id="checkpoint-title">Setup checkpoint</h2><span id="session-guide-position">'+esc(guideFinished?"Guide complete":guideStep+" of "+guideTotal+" steps")+'</span></div>'
     +'<p class="instrument-label">Next lesson</p><h3 id="overview-guide-title">'+esc(guideFinished?"Verify what’s installed":guideTitle)+'</h3><a class="task-row" id="overview-guide-row" href="#guide"><strong>'+esc(guideLabel)+'</strong><span class="task-detail">'+esc(guideFinished?"Reopen":"Step "+guideStep+" of "+guideTotal)+'</span></a>'

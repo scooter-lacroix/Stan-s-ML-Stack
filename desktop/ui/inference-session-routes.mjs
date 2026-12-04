@@ -11,11 +11,12 @@ const importers=Object.freeze({
 
 export function createInferenceSessionRoutes({view,invoke,announce,channel,changed,style}) {
   const loads=new Map();
-  let services=null,playground=null,tuning=null,current=null,active=null,context=null,stamp=0,lastBusy=false;
-  const busy=()=>Boolean(services?.blocksHostActions()||tuning?.blocksHostActions());
+  let services=null,playground=null,tuning=null,current=null,active=null,context=null,stamp=0,lastActivity=null;
+  const activity=()=>tuning?.activity()??(services?.blocksHostActions()?"service":null);
+  const busy=()=>activity()!==null;
   function activities() {
-    const value=busy();
-    if(value!==lastBusy){lastBusy=value;changed(value);}
+    const value=activity();
+    if(value!==lastActivity){lastActivity=value;changed(value);}
   }
   function load(key) {
     if(!loads.has(key)) {
