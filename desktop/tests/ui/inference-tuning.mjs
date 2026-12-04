@@ -210,9 +210,42 @@ async function verifyContextPresets() {
   } finally {await page.close();}
 }
 
+async function verifyContextCorrection() {
+  const page=await open(600,false,"healthy",[["eligible",192]]);
+  try {
+    await model(page).waitFor();
+    const prompt=page.getByLabel("Prompt length (tokens)",{exact:true});
+    const output=page.getByLabel("Generated length (tokens)",{exact:true});
+    const alert=page.getByRole("alert").getByText("Prompt and output exceed the verified model context limit.",{exact:true});
+    await prompt.fill("191");
+    await button(page,"Review benchmark").press("Enter");
+    await alert.waitFor();
+    assert.deepEqual(await requested(page),[]);
+    await output.fill("");
+    await alert.waitFor({state:"hidden"});
+    assert.equal(await output.evaluate(input=>input.validity.valueMissing),true);
+    await button(page,"Review benchmark").press("Enter");
+    assert.deepEqual(await requested(page),[]);
+    await output.fill("0");
+    assert.equal(await output.evaluate(input=>input.validity.rangeUnderflow),true);
+    assert.equal(await alert.count(),0);
+    await output.fill("2");
+    await alert.waitFor();
+    assert.equal(await output.evaluate(input=>input===document.activeElement),true);
+    assert.equal(await output.inputValue(),"2");
+    assert.deepEqual(await requested(page),[]);
+    await output.fill("1");
+    await alert.waitFor({state:"hidden"});
+    const expected=workloadRequest("eligible",191,1);
+    await reviewWorkload(page,expected);
+    assert.deepEqual(await requested(page),[expected]);
+  } finally {await page.close();}
+}
+
 let empty;
 try {
   await verifyContextPresets();
+  await verifyContextCorrection();
   empty=await open(360,true);
   await empty.getByText("No verified runtime and model can start an isolated benchmark yet.",{exact:true}).waitFor();
   assert.deepEqual(await empty.evaluate(()=>window.tuningFixture.calls),["inference_tuning_inventory"]);

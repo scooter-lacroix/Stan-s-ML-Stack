@@ -3,6 +3,7 @@ import {esc} from "./text.mjs";
 const limit = {promptTokens:[16,8192],generateTokens:[1,512],repeats:[2,5]};
 const standardWorkload = Object.freeze({pattern:"prose",promptTokens:128,generateTokens:64,repeats:3});
 const standardContext = standardWorkload.promptTokens + standardWorkload.generateTokens;
+const overflowMessage = "Prompt and output exceed the verified model context limit.";
 const inRange = (value,[min,max])=>Number.isInteger(value)&&value>=min&&value<=max;
 function quickWorkload(contextTokens) {
   if(contextTokens>=standardContext)return standardWorkload;
@@ -209,7 +210,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   // A null draft follows the selected target's quick preset. The first
   // workload edit keeps the whole draft until the user explicitly resets it.
   let mount=null,inventory=[],profiles=[],selected="",draft=null,mode="baseline",param="",values=new Set();
-  let loaded=false,pending=null,run=null,report=null,review=null,unavailable=null,errorMessage="",contextError=false,context={};
+  let loaded=false,pending=null,run=null,report=null,review=null,unavailable=null,errorMessage="",contextCorrection=false,context={};
   const target=()=>inventory.find(entry=>entry.id===selected);
   const busy=()=>pending!==null||run!==null;
   const activity=()=>run?"benchmark":pending?.kind==="apply"?"profile":null;
@@ -220,10 +221,12 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   const ownsReviewFocus=()=>get("review")?.contains(document.activeElement)===true;
   function syncError(){
     const box=get("error");if (!box) return;
-    box.hidden=!errorMessage;box.textContent=errorMessage;
+    const hidden=!errorMessage;
+    if(box.hidden!==hidden)box.hidden=hidden;
+    if(box.textContent!==errorMessage)box.textContent=errorMessage;
   }
   const error = (message,fromContext=false)=>{
-    contextError=fromContext;errorMessage=message??"";syncError();
+    contextCorrection=fromContext;errorMessage=message??"";syncError();
   };
   function write(name,value){
     const box=get(name);if(box&&box.textContent!==value)box.textContent=value;
@@ -417,7 +420,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       result[key]=value;
     }
     if(result.promptTokens+result.generateTokens>target().maxContextTokens) {
-      error("Prompt and output exceed the verified model context limit.",true);return null;
+      error(overflowMessage,true);return null;
     }
     return result;
   }
@@ -583,9 +586,13 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     const field=event.target,key=field.id.slice("tuning-".length),value=field.value;
     if(Object.hasOwn(limit,key)){
       editWorkload(key,value);
-      if(contextError&&(key==="promptTokens"||key==="generateTokens")){
+      if(contextCorrection&&(key==="promptTokens"||key==="generateTokens")){
         const prompt=get("promptTokens")?.valueAsNumber, output=get("generateTokens")?.valueAsNumber;
-        if(!inRange(prompt,limit.promptTokens)||!inRange(output,limit.generateTokens)||prompt+output<=target()?.maxContextTokens)error(null);
+        // Native validity owns incomplete or invalid fields. Keep the
+        // reviewed correction active until both lengths parse and fit.
+        if(!inRange(prompt,limit.promptTokens)||!inRange(output,limit.generateTokens))error(null,true);
+        else if(prompt+output>target()?.maxContextTokens)error(overflowMessage,true);
+        else error(null);
       }
       return;
     }
