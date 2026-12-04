@@ -157,9 +157,18 @@ try {
     assert.equal(targetCalls.filter(call=>call==="wsl_disconnect").length,1);
     assert.equal(targetCalls.some(call=>call==="wsl_request_connection"||call==="probe_runtime"),false,
       "Browsing either target must not start or review a guest.");
-    await button(compact,"Pause guide").click();
-    await compact.getByRole("link",{name:/^Resume guided setup/}).waitFor();
-    assert.equal((await calls(compact)).includes("windows_native_apply"),false);
+    // Same second-lesson pause as the installed compact UIA qualification.
+    await expectJump(compact,"ArrowDown",1);
+    await button(compact,"Pause guide").press("Enter");
+    const resume=compact.getByRole("link",{name:"Resume guided setup",exact:true});
+    await resume.waitFor();
+    assert.equal(await resume.evaluate(link => link.getAttribute("aria-describedby").split(/\s+/).map(
+      id=>document.getElementById(id)?.textContent).join(" ")),"2 of 4 steps");
+    await resume.focus();
+    await compact.keyboard.press("Enter");
+    await heading(compact,titles[1]).waitFor();
+    assert.equal(await step(compact).inputValue(),"1");
+    assert.deepEqual(await calls(compact),targetCalls,"Pausing and resuming only change local Guide progress.");
     await compact.close();
 
     const narrow=await open(300,480,{deviceScaleFactor:2,...(engine==="chromium"?{forcedColors:"active"}:{})});
