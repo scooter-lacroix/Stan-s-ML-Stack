@@ -504,7 +504,6 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
       await acknowledged.waitFor();
       assert.equal(await acknowledged.isDisabled(),true);
       assert.equal(await report.count(),0,"An acknowledged request is not an operation receipt.");
-      await page.evaluate(()=>window.finishNativeImage());
     };
     await stage.waitFor();
     assert.equal(await verify.isDisabled(),true);
@@ -608,13 +607,47 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     assert.equal(await report.getByText(/New output/).count(),0);
     await use.click();
     await choose.click();
+    const workspaceNav=page.getByRole("navigation",{name:"Workspace",exact:true});
+    const preferencesLink=workspaceNav.getByRole("link",{name:"Preferences",exact:true});
+    const preferencesHeading=page.getByRole("heading",{name:"Preferences",exact:true});
+    const checksHeading=page.getByRole("heading",{name:"System checks",exact:true});
+    const header=page.locator("header.chrome");
+    const pendingShortcut=header.getByRole("button",{name:"Image operation · Checks",exact:true});
+    const resultShortcut=header.getByRole("button",{name:"Image result · Checks",exact:true});
+    const progress=page.getByRole("region",{name:"Native operation",exact:true});
+    const handoffImages=await calls(page,"windows_native_image");
+    const handoffScans=await calls(page,"windows_native_discover");
+    assert.equal(handoffImages.length,3);
+
+    await preferencesLink.click();
+    await preferencesHeading.waitFor();
+    assert.equal(await progress.count(),0,"Preferences does not mount the native operation panel.");
+    await pendingShortcut.click();
+    await checksHeading.waitFor();
     await acknowledgeImageCancellation();
+
+    await preferencesLink.click();
+    await preferencesHeading.waitFor();
+    assert.equal(await report.count(),0);
+    const motion=page.getByRole("combobox",{name:"Motion",exact:true});
+    await motion.focus();
+    await page.evaluate(()=>window.finishNativeImage());
+    await resultShortcut.waitFor();
+    assert.equal(new URL(page.url()).hash,"#preferences","A background result must not navigate away.");
+    assert.equal(await motion.evaluate(node=>node===document.activeElement),true,"A background result must not steal focus.");
+    await resultShortcut.click();
+    await checksHeading.waitFor();
     await exact(report,proof.saved);
     assert.equal(await report.getByText(/did not confirm cancellation/).count(),0,
       "A real completed save remains success after a late cancellation request.");
     await exact(report,graphicsRecipe.name+": New PFM saved.");
     await exact(report,proof.mixSummary);
     await report.getByText("C:/Fixture/新規 image.pfm",{exact:true}).waitFor();
+    assert.deepEqual(await calls(page,"windows_native_image"),handoffImages);
+    assert.deepEqual(await calls(page,"windows_native_discover"),handoffScans);
+    assert.equal((await calls(page,"windows_native_cancel")).length,1);
+    await workspaceNav.getByRole("link",{name:"Components",exact:true}).click();
+    await inspectComponent(page,graphicsRecipe.name);
     const imageCalls=[
       ["windows_native_image",{generation,kind:"mix",backend:"warp",settings:{detail:0.65,colour:0.25}}],
       ["windows_native_image",{generation,kind:"transfer",backend:"hardware",settings:{curve:"gamma22-decode"}}],
@@ -651,6 +684,7 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     await use.click();
     await choose.click();
     await acknowledgeImageCancellation();
+    await page.evaluate(()=>window.finishNativeImage());
     await exact(report,proof.imageFailed);
     await exact(report,graphicsRecipe.name+": "+cleanupFailure);
     await report.getByText(/did not confirm cancellation/).waitFor();

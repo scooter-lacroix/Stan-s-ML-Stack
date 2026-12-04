@@ -146,6 +146,16 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (loadState==="ready") return {title:"Native discovery complete",detail:"Detected components are not necessarily verified. Run an individual verification where available.",tone:"ok"};
     return {title:"Ready to check this PC",detail:"This looks only at Windows (this PC). WSL packages do not count as Windows installations.",tone:"neutral"};
   }
+  // This header button always opens Checks, even when the current route has
+  // no native operation panel. Keep discovery status independent in the body.
+  function checksButtonInfo() {
+    const status=info();
+    if (job?.operation==="image") return {...status,title:"Image operation · Checks"};
+    if (latest?.operation==="image" && loadState!=="loading" && loadState!=="error") {
+      return {...status,title:"Image result · Checks"};
+    }
+    return status;
+  }
   const mayInstall = recipe => available && Boolean(recipe?.installLabel && !recipe.installUnavailable && recipe.source && recipe.scope);
   const checking = () => loadState==="loading" || Boolean(job);
   function managed(recipe) {
@@ -726,7 +736,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     saveGuide();
     return true;
   }
-  return {mount,checksShell,handle,deactivate,info,guideState,setGuide,leaveRoute(){disposeLibrary();mountedRoute=null;},blocksSwitch:()=>Boolean(confirmation||job),
+  return {mount,checksShell,handle,deactivate,info,checksButtonInfo,guideState,setGuide,leaveRoute(){disposeLibrary();mountedRoute=null;},blocksSwitch:()=>Boolean(confirmation||job),
     input(value) { query=value.slice(0,100); filter(); },
     category(value) { nativeCategory=value; filter(); }};
 }
