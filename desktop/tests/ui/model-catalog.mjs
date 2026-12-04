@@ -37,7 +37,7 @@ const driver=`
 import {createModelCatalog} from "/model-catalog.mjs";
 const view=document.getElementById("view"),announcer=document.getElementById("announcement");
 window.calls=[]; window.launches=[];window.reviewMode="normal";window.resumeBytes=0;window.localRows=[]; window.pageMode=false; window.badPage=false;
-let review=0,transfer,verifyPending;
+let review=0,transfer,verifyPending,verifyCancelPending;
 const inspections=[];
 window.holdInspect=false;
 window.finishInspect=(fail,at=0,revision)=>{
@@ -59,6 +59,12 @@ window.completeVerify=(valid)=>{
   if (!current) throw Error("No test verification");
   if (valid===true)current.resolve(window.data.saved);
   else current.reject({code:valid==="cancel"?"verifyCancelled":"integrity"});
+};
+window.completeVerifyCancel=(result)=>{
+  const current=verifyCancelPending;verifyCancelPending=null;
+  if (!current) throw Error("No test cancellation response");
+  if (result==="transport") current.reject(Error("Synthetic cancellation response lost"));
+  else current.resolve(result);
 };
 window.emitTransfer=(value)=>transfer?.progress.onmessage({reviewId:transfer.reviewId,...value});
 const app=createModelCatalog({
@@ -106,7 +112,13 @@ const app=createModelCatalog({
           verifyPending={resolve,reject,events:args.events};
           if(!window.delayVerifyId)window.deliverVerifyId();
         });
-      case "model_cancel_verify":return args.id===verifyId;
+      case "model_cancel_verify":
+        if(args.id!==verifyId)return false;
+        if(!window.holdVerifyCancel)return true;
+        return new Promise((resolve,reject)=>{
+          if(verifyCancelPending)throw Error("Duplicate pending verification cancellation");
+          verifyCancelPending={resolve,reject};
+        });
     }
     throw Error("Unexpected command");
   }
@@ -280,6 +292,80 @@ async function verifyInspectionAfterLeaving() {
   } finally {await page.close();}
 }
 
+async function verifyCancellationReplies() {
+  const otherDigest="e".repeat(64),other={...saved,repo:"unsloth/Other-owned-model",handle:"gguf-"+otherDigest,
+    variant:{...saved.variant,id:"variant-"+otherDigest},integrity:"notChecked"};
+  const page=await open(600,480,{},"models",[{...saved,integrity:"notChecked"},other]);
+  const row=page.locator('[data-model-owned="'+saved.handle+'"]');
+  const unaffected=page.locator('[data-model-owned="'+other.handle+'"]');
+  const status=row.locator("[data-model-integrity]");
+  const start=button(row,"Verify files"),cancel=button(row,"Cancel file check"),choose=button(row,"Choose for Services");
+  const requestCancel=async(count)=>{
+    await cancel.press("Enter");
+    await expectCall(page,"model_cancel_verify",count);
+    assert.deepEqual((await calls(page)).at(-1),["model_cancel_verify",{id:"3".repeat(32)}]);
+    await status.getByText("Requesting cancellation…",{exact:true}).waitFor();
+    assert.equal(await button(page,"Requesting cancellation…").isDisabled(),true);
+    assert.equal(await choose.count(),0);
+  };
+  try {
+    await page.evaluate(()=>window.holdVerifyCancel=true);
+    await start.press("Enter");
+    await cancel.waitFor();
+    const witness=await unaffected.evaluateHandle(element=>{
+      let count=0;
+      const watch=new MutationObserver(records=>{count+=records.length;});
+      watch.observe(element,{subtree:true,attributes:true,attributeFilter:["data-model-action","aria-disabled","hidden","disabled"]});
+      return {read:()=>count+watch.takeRecords().length,stop:()=>watch.disconnect()};
+    });
+    try {
+      await requestCancel(1);
+      await page.evaluate(()=>window.completeVerifyCancel(false));
+      await status.getByText("The runtime did not accept cancellation. The file check may already be finishing.",{exact:true}).waitFor();
+      assert.equal(await witness.evaluate(observer=>observer.read()),0,"Cancel progress cannot rewrite unchanged controls on other rows.");
+    } finally {
+      await witness.evaluate(observer=>observer.stop());await witness.dispose();
+    }
+    assert.equal(await cancel.isEnabled(),true);
+    assert.equal(await cancel.evaluate(node=>node===document.activeElement),true);
+    await page.evaluate(()=>window.completeVerify(true));
+    await status.getByText("Files verified this session.",{exact:true}).waitFor();
+    assert.equal(await choose.isVisible(),true);
+    assert.equal(await start.evaluate(node=>node===document.activeElement),true);
+
+    await start.press("Enter");
+    await requestCancel(2);
+    await page.evaluate(()=>window.completeVerifyCancel("transport"));
+    await status.getByText("The cancellation request could not be confirmed. Try Cancel again.",{exact:true}).waitFor();
+    assert.equal(await cancel.isEnabled(),true);
+    await requestCancel(3);
+    await page.evaluate(()=>window.completeVerifyCancel(true));
+    await status.getByText("Cancel requested. Waiting for the file check to finish.",{exact:true}).waitFor();
+    assert.equal(await button(page,"Cancel requested…").isDisabled(),true);
+    await page.evaluate(()=>window.completeVerify("cancel"));
+    await status.getByText("File check canceled. No new verification was recorded.",{exact:true}).waitFor();
+    assert.equal(await choose.count(),0);
+
+    await start.press("Enter");
+    await requestCancel(4);
+    await page.evaluate(()=>window.completeVerifyCancel("transport"));
+    await status.getByText("The cancellation request could not be confirmed. Try Cancel again.",{exact:true}).waitFor();
+    await requestCancel(5);
+    await page.evaluate(()=>window.completeVerifyCancel(false));
+    await status.getByText("The runtime did not accept this retry. The earlier cancellation request could not be confirmed.",{exact:true}).waitFor();
+    await page.evaluate(()=>window.completeVerify(true));
+    await status.getByText("The file check finished, but cancellation could not be confirmed. Verify again to use its result.",{exact:true}).waitFor();
+    assert.equal(await choose.count(),0);
+    await start.press("Enter");
+    await expectCall(page,"model_verify",4);
+    await page.evaluate(()=>window.completeVerify(true));
+    await status.getByText("Files verified this session.",{exact:true}).waitFor();
+    assert.equal(await choose.isVisible(),true);
+    assert.deepEqual(await page.evaluate(()=>window.launches),[]);
+    await audit(page);
+  } finally {await page.close();}
+}
+
 const tick=(stage,count,resumedBytes=0)=>({stage,bytes:count,totalBytes:bytes,resumedBytes});
 try {
   if(output) await mkdir(output,{recursive:true});
@@ -291,6 +377,7 @@ try {
   await verifyPendingInspector(600,false,"other-result");
   await verifyLatestInspectorOnly();
   await verifyInspectionAfterLeaving();
+  await verifyCancellationReplies();
   const page=await open(600,480);
   const buttonEdge=await button(page,"Find models").evaluate(node=>node.getBoundingClientRect().bottom);
   assert.ok(buttonEdge<=480,"primary search action above fold at 600×480: "+buttonEdge);

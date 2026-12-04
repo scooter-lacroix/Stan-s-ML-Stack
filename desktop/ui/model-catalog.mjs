@@ -371,25 +371,32 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       +(launchModel?action("Choose for Services","choose","primary",item.handle):"")+'</div></li>';
   }
   function renderProofs() {
+    const locked=transferBusy();
     for (const row of find("#model-library-results")?.querySelectorAll("[data-model-owned]")??[]) {
       const handle=row.dataset.modelOwned;
       const proof=proofs.get(handle);
       const status=row.querySelector("[data-model-integrity]");
       const checking=verification?.handle===handle;
+      const cancel=checking?verification.cancel:null;
       const message=checking?(verification.cancelError
-        ||(verification.cancelling?"Cancel requested. Waiting for the file check to finish.":"Checking every stored file…"))
+        ||(cancel==="accepted"?"Cancel requested. Waiting for the file check to finish."
+          :cancel==="pending"?"Requesting cancellation…":"Checking every stored file…"))
         :proof?.status==="verified"?"Files verified this session."
         :proof?.status==="error"?proof.message:"Files not checked this session.";
       if (status.textContent!==message) status.textContent=message;
       const button=row.querySelector('[data-model-action="verify"],[data-model-action="cancel-verify"]');
-      button.dataset.modelAction=checking?"cancel-verify":"verify";
-      const label=checking?(verification.cancelling?"Cancel requested…":"Cancel file check"):"Verify files";
+      const actionName=checking?"cancel-verify":"verify";
+      if(button.dataset.modelAction!==actionName)button.dataset.modelAction=actionName;
+      const label=checking?(cancel==="accepted"?"Cancel requested…"
+        :cancel==="pending"?"Requesting cancellation…":"Cancel file check"):"Verify files";
       if(button.textContent!==label)button.textContent=label;
-      button.setAttribute("aria-disabled",String(checking?verification.cancelling:transferBusy()));
+      const ariaDisabled=String(checking?Boolean(cancel):locked);
+      if(button.getAttribute("aria-disabled")!==ariaDisabled)button.setAttribute("aria-disabled",ariaDisabled);
       const choose=row.querySelector('[data-model-action="choose"]');
       if (choose) {
-        choose.hidden=proof?.status!=="verified";
-        choose.disabled=transferBusy();
+        const hidden=proof?.status!=="verified";
+        if(choose.hidden!==hidden)choose.hidden=hidden;
+        if(choose.disabled!==locked)choose.disabled=locked;
       }
     }
   }
@@ -672,44 +679,62 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       if (operation===job) {job.cancelPending=false;renderProgress(job);}
     }
   }
-  function cancelVerification(run=verification,abandon=false) {
-    if(!run)return;
+  async function requestVerificationCancel(run) {
+    const accepted=await safeCall("model_cancel_verify",{id:run.id}).catch(()=>null);
+    if(verification!==run)return;
+    if(accepted===true)run.cancel="accepted";
+    else {
+      run.cancel=null;
+      if(accepted===false) {
+        run.cancelError=run.cancelUncertain?"The runtime did not accept this retry. The earlier cancellation request could not be confirmed."
+          :"The runtime did not accept cancellation. The file check may already be finishing.";
+      } else {
+        // A retry can reject its own request, not disprove an earlier stop.
+        run.cancelUncertain=true;
+        run.cancelError="The cancellation request could not be confirmed. Try Cancel again.";
+      }
+    }
+    renderProofs();
+  }
+  function cancelVerification(abandon=false) {
+    const run=verification;
+    if(!run||(abandon&&run.abandoned))return;
     run.abandoned||=abandon;
-    run.cancelling=true;run.cancelError="";
-    if(verification===run)renderProofs();
-    if(!run.id||run.cancelSent)return;
-    run.cancelSent=true;
-    void safeCall("model_cancel_verify",{id:run.id}).catch(()=>{
-      if(verification!==run||run.abandoned)return;
-      run.cancelling=false;run.cancelSent=false;
-      run.cancelError="The cancellation request could not be confirmed. Try Cancel again.";
-      renderProofs();
-    });
+    if(run.cancel)return;
+    run.cancel="pending";run.cancelError="";
+    renderProofs();
+    // Pressing Cancel and receiving the ID can happen in either order.
+    // Only the second event dispatches this pending request.
+    if(run.id)void requestVerificationCancel(run);
   }
   function leaveVerifiedView() {
-    cancelVerification(verification,true);
+    cancelVerification(true);
   }
   async function verifyFiles(handle) {
     const item=table.find(model=>model.handle===handle);
     if (!item||store!=="ready"||transferBusy()) return;
-    const run={handle,id:null,cancelling:false,cancelSent:false,cancelError:"",abandoned:false};
+    const run={handle,id:null,cancel:null,cancelUncertain:false,cancelError:"",abandoned:false};
     verification=run;
     proofs.delete(handle);
     renderProofs();renderTransfer();
     try {
       const events=channel();
       events.onmessage=value=>{
-        if(run.id||typeof value?.id!=="string"||!verifyIdPattern.test(value.id))return;
+        if(verification!==run||run.id||typeof value?.id!=="string"||!verifyIdPattern.test(value.id))return;
         run.id=value.id;
-        if(run.cancelling)cancelVerification(run,run.abandoned);
+        if(run.cancel==="pending")void requestVerificationCancel(run);
       };
       const raw=await safeCall("model_verify",{handle,events});
       if(run.abandoned)return;
       const checked=owned(raw);
       requireFacts(run.id&&checked.handle===handle&&checked.repo===item.repo&&checked.revision===item.revision
         &&checked.license===item.license&&checked.integrity==="verified"&&sameAsset(checked.variant,item.variant));
-      if(run.cancelling) {
-        const message="The file check finished before cancellation. Verify again to use its result.";
+      if(run.cancel||run.cancelUncertain) {
+        // Only a definite refusal with no earlier uncertainty permits this
+        // run's exact success to unlock Services after a stop request.
+        const message=run.cancel==="accepted"?"The file check finished before cancellation took effect. Verify again to use its result."
+          :run.cancelUncertain?"The file check finished, but cancellation could not be confirmed. Verify again to use its result."
+          :"The file check finished before cancellation was confirmed. Verify again to use its result.";
         proofs.set(handle,{status:"error",variant:item.variant,message});
         announce(message);
       } else {
