@@ -133,7 +133,8 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
           return {items,truncated:args.request.query==="many"};
         }
         case "model_inspect":
-          if(args.request.repo===detail.repo)return qa.compareFixture?{...detail,variants:[larger,smaller]}:detail;
+          if(args.request.repo===detail.repo)return qa.compareFixture?{...detail,variants:qa.contextFixture
+            ?[larger,smaller].map(variant=>({...variant,contextLength:8192})):[larger,smaller]}:detail;
           if(args.request.repo===list[1].repo)return {...detail,...list[1]};
           break;
         case "model_compare_variants": {
@@ -147,8 +148,10 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
         case "model_recommend":
           if(qa.compareFixture){
             const v=[smaller,larger].find(v=>v.id===args.request.variantId);if(!v)break;
-            return {weightsBytes:v.bytes,contextTokens:args.request.contextTokens,estimatedRamFloorBytes:floor(v.bytes),estimatedFullOffloadVramFloorBytes:floor(v.bytes),
-              availableRamBytes:qa.noCapacity?null:capacity,planningBasis:qa.noCapacity?"unavailable":"systemAndProcessLimit",dedicatedVramBytes:null,ram:qa.noCapacity?"unverified":floor(v.bytes)<=capacity?"aboveEstimate":"belowEstimate",vram:"unverified",runtime:"rustyLlamaNotVerified",notes:[]};
+            const modelContextLimit=qa.contextFixture?8192:null;
+            return {weightsBytes:v.bytes,contextTokens:args.request.contextTokens,modelContextLimit,estimatedRamFloorBytes:floor(v.bytes),estimatedFullOffloadVramFloorBytes:floor(v.bytes),
+              availableRamBytes:qa.noCapacity?null:capacity,planningBasis:qa.noCapacity?"unavailable":"systemAndProcessLimit",dedicatedVramBytes:null,ram:qa.noCapacity?"unverified":floor(v.bytes)<=capacity?"aboveEstimate":"belowEstimate",vram:"unverified",runtime:"rustyLlamaNotVerified",notes:modelContextLimit&&args.request.contextTokens>modelContextLimit
+                ?["The requested context exceeds the model card’s reported training context."]:[]};
           }
           if(args.request.variantId!==detail.variants[0].id||args.request.contextTokens!==4096)break;
           return {contextTokens:4096,modelContextLimit:null,weightsBytes:detail.variants[0].bytes,
@@ -496,6 +499,50 @@ try {
     ]);
     assert.equal((await calls(page)).filter(([name])=>name.startsWith("model_")&&name!=="model_search").length,0);
     await fit(page,"market-submitted-scope-600");
+  });
+  await test("context-receipt-matches-restored-model-variant-and-choice",{width:600,height:480,forcedColors:"active",route:"marketplace"},async({page})=>{
+    await rendered(page).waitFor();
+    await control(page,"compareFixture",true);await control(page,"contextFixture",true);
+    await search(page,"context fixture");await modelResult(page,repo).press("Enter");
+    const variant=page.getByLabel("File variant",{exact:true}), field=page.getByLabel("Context length",{exact:true});
+    await variant.waitFor();
+    const contextTools=page.getByText("Context, memory assumptions and runtime",{exact:true});
+    const warning=page.getByText("The requested context exceeds the model card’s reported training context.",{exact:true});
+    const revealWarning=async()=>{
+      const notes=page.getByText("How this estimate was made",{exact:true});
+      await notes.waitFor();await notes.press("Enter");await warning.waitFor();
+    };
+    const expectEstimate=(id,tokens)=>page.waitForFunction(([id,tokens])=>{
+      const last=window.modelQa.calls.filter(([name])=>name==="model_recommend").at(-1)?.[1]?.request;
+      return last?.variantId===id&&last.contextTokens===tokens;
+    },[id,tokens]);
+    await expectEstimate(detail.variants[0].id,4096);
+    await contextTools.press("Enter");
+    await field.press("ArrowDown");await field.press("ArrowDown");
+    await expectEstimate(detail.variants[0].id,16384);await revealWarning();
+    assert.equal(await field.inputValue(),"16384");
+    const requests=(await calls(page,"model_recommend")).length;
+    await role(page,"Open model library","link").click();await heading(page,"Installed models").waitFor();
+    await role(page,"Browse marketplace","link").click();await variant.waitFor();
+    assert.equal(await field.inputValue(),"16384");
+    assert.match(await page.locator("#model-fit-context").textContent(),/16[^0-9]?384 tokens/);
+    await contextTools.press("Enter");await revealWarning();
+    assert.equal((await calls(page,"model_recommend")).length,requests,"Remount must not rerequest a matching recommendation.");
+    await variant.press("End");
+    const alternate="variant-"+"d".repeat(64);
+    await expectEstimate(alternate,16384);
+    assert.equal(await field.inputValue(),"16384");
+    assert.equal(await field.evaluate(node=>node.closest("details").open),true);
+    await role(page,"Compare variants for this system").press("Enter");
+    await role(page,"Inspect Q4_K_M sample").press("Enter");
+    await expectEstimate(detail.variants[0].id,16384);
+    assert.equal(await field.inputValue(),"16384");
+    assert.equal(await variant.evaluate(node=>node===document.activeElement),true);
+    await revealWarning();
+    assert.equal((await calls(page,"model_download")).length,0);
+    assert.equal((await calls(page,"model_review_download")).length,0);
+    assert.equal((await calls(page,"inference_service_start")).length,0);
+    await fit(page,"market-context-600");
   });
   await test("typed-market-flow",{width:600,height:480},async ({page})=>{
     await keyboardChooser(page,"marketplace");await page.keyboard.press("Enter");

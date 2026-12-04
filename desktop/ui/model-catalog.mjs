@@ -50,6 +50,7 @@ const handlePattern = /^gguf-[a-f0-9]{64}$/u;
 const reviewPattern = /^review-[a-f0-9]{64}$/u;
 const variantPattern = /^variant-[a-f0-9]{64}$/u;
 const contexts = Object.freeze([512,1024,2048,4096,8192,16384,32768]);
+const defaultContextTokens=4096;
 const byteCount = value=>Number.isSafeInteger(value)&&value>=0;
 const cleanText = (value,max=160) => typeof value==="string" && value.length<=max
   && !/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(value) ? value.trim() : "";
@@ -203,7 +204,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
   const proofs=new Map();
   let query="",publisher="any",tab="installed",results=null,searchError="",table=[],store="idle",storeAttempt=null;
   let libraryPage={cursor:null,history:[],next:null,legacyLimit:false},libraryRetry=null;
-  let selected=null,details=null,variantId="",estimate=null,estimateAttempt=null;
+  let selected=null,details=null,variantId="",estimate=null,contextChoice=null;
   let formatFilter="all",comparison=null,capacityFilter="all",compareTools=null;
   const safeCall = (name,args)=>Promise.resolve().then(()=>invoke(name,args));
   const find = selector=>mounted?.node.querySelector(selector);
@@ -265,9 +266,27 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
   function canReview(model,variant) {
     return model?.access==="public"&&Boolean(model.license&&variant?.downloadable);
   }
+  // User intent follows one verified repository revision, not the current
+  // dropdown instance or any particular quantized file in that revision.
+  function contextBelongsTo(model) {
+    return Boolean(contextChoice&&model&&contextChoice.repo===model.repo&&contextChoice.revision===model.revision);
+  }
+  function preferredContext() {
+    return contextBelongsTo(details)?contextChoice.tokens:defaultContextTokens;
+  }
+  function estimateSelection() {
+    if (!isMarketplace()) return null;
+    const variant=currentAsset(), contextTokens=preferredContext();
+    if (!variant||find("#model-variant")?.value!==variant.id||find("#model-context")?.value!==String(contextTokens)) return null;
+    return {model:details,variant,contextTokens};
+  }
+  function sameEstimate(old,current) {
+    return Boolean(old&&current&&old.model===current.model&&old.variant===current.variant&&old.contextTokens===current.contextTokens);
+  }
   function renderVariant() {
     const variant=currentAsset();
     if (!variant) return;
+    const contextTokens=preferredContext(), keepContextOpen=find("#model-context-tools")?.open===true;
     const available=canReview(details,variant);
     const reason=details.access==="gated"?failures.gated
       : details.access!=="public"?"Public file access could not be confirmed."
@@ -275,14 +294,14 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       : !variant.pinned?"Not every file has an exact size and SHA-256 digest. This download is not available here."
       : variant.reason||"This variant cannot be downloaded through Desktop.";
     write("#model-variant-detail",
-      '<section class="model-fit" aria-labelledby="model-fit-heading"><header><h3 id="model-fit-heading">Hardware fit</h3><span>Estimate · not tested</span></header>'
+      '<section class="model-fit" aria-labelledby="model-fit-heading"><header><h3 id="model-fit-heading">Hardware fit</h3><span id="model-fit-context"></span></header>'
       +'<div id="model-estimate-result" role="status"></div></section>'
       +(available?'<div class="actions model-detail-actions">'+action("Review download","review","primary")
         +'<span>Public · '+esc(details.license)+'</span></div>':'<p class="model-warn">'+esc(reason)+'</p>')
-      +'<details class="model-file-list" id="model-context-tools"><summary>Context, memory assumptions and runtime</summary>'
+      +'<details class="model-file-list" id="model-context-tools"'+(keepContextOpen?' open':'')+'><summary>Context, memory assumptions and runtime</summary>'
       +'<p>Estimates are not compatibility checks. Choose a context length to update this planning view.</p>'
       +'<div class="model-estimate"><div><label for="model-context">Context length</label><select id="model-context">'
-      +contexts.map(count=>'<option value="'+count+'"'+(count===4096?" selected":"")+'>'+count.toLocaleString()+" tokens</option>").join("")
+      +contexts.map(count=>'<option value="'+count+'"'+(count===contextTokens?" selected":"")+'>'+count.toLocaleString()+" tokens</option>").join("")
       +'</select></div>'+action("Estimate memory","estimate","secondary")+'</div><div id="model-estimate-explained"></div>'
       +facts([["Format","GGUF"],...(variant.architecture?[["Architecture",esc(variant.architecture)]]:[]),
         ...(variant.parameters?[["Declared parameters",variant.parameters.toLocaleString()]]:[]),
@@ -309,16 +328,19 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     }
   }
   function renderEstimate() {
+    if (!isMarketplace()) return;
     const variant=currentAsset();
-    if(!variant)return;
-    const report=estimate?.value;
-    const suffix=estimate?.pending?"Checking…":"Unknown";
+    if (!variant) return;
+    const shown=estimateSelection(), receipt=sameEstimate(estimate,shown)?estimate:null;
+    const report=receipt?.value;
+    const suffix=receipt?.pending?"Checking…":"Unknown";
+    note("#model-fit-context",shown?shown.contextTokens.toLocaleString()+" tokens · Estimate, not tested":"Estimate · not tested");
     const label=(key,value)=>'<div><dt>'+esc(key)+'</dt><dd>'+esc(value)+'</dd></div>';
     const quant=variant.quantization||"Not reported";
     const fit=label("Quantization",quant)+label("Model storage",size(variant.bytes))
       +label("CPU RAM estimate",report?size(report.estimatedRamFloorBytes):suffix)
       +label("Full GPU offload estimate",report?size(report.estimatedFullOffloadVramFloorBytes):suffix);
-    let message=report?runtimeLabels[report.runtime]:estimate?.error||"No runtime or GPU capability is inferred from file size.";
+    let message=report?runtimeLabels[report.runtime]:receipt?.error||"No runtime or GPU capability is inferred from file size.";
     if(report?.ram==="belowEstimate"||report?.vram==="belowEstimate")message="Reported capacity is below at least one estimate. You can still review this download. "+message;
     write("#model-estimate-result",'<dl class="model-fit-grid">'+fit+'</dl><p class="model-fit-caption">'+esc(message)+'</p>');
     if(!report){write("#model-estimate-explained","");return;}
@@ -359,12 +381,18 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     }
     updateComparison();
   }
+  function selectVariant(id,select) {
+    if (id===variantId||!details?.variants.some(v=>v.id===id)) return;
+    select.value=id;
+    variantId=id;estimate=null;
+    renderVariant();void readEstimate();
+  }
   function chooseCompared(id) {
     const rows=comparison?.facts?.rows;
     if(!rows?.some(row=>row.id===id)||!details?.variants.some(v=>v.id===id))return;
     const select=find("#model-variant");
     if(!select)return;
-    if(variantId!==id){select.value=id;variantId=id;estimate=null;estimateAttempt=null;renderVariant();void readEstimate();}
+    selectVariant(id,select);
     comparison=null;capacityFilter="all";updateComparison();select.focus();
   }
 
@@ -520,7 +548,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     publisher=request.publisher;
     const started={};
     search=started;
-    results=null; searchError=""; selected=null; details=null; inspect=null; estimate=null; estimateAttempt=null;
+    results=null; searchError=""; selected=null; details=null; inspect=null; estimate=null; contextChoice=null;
     comparison=null;capacityFilter="all";
     renderResults(); renderDetails();
     // Pending is not a disabled native control: keyboard users can stay on
@@ -547,7 +575,8 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     if (!results?.items.some(item=>item.repo===repo)) return;
     const started={};
     const selectionChanged=selected!==repo;
-    selected=repo; inspect=started; details=null; variantId=""; estimate=null; estimateAttempt=null;
+    selected=repo; inspect=started; details=null; variantId=""; estimate=null;
+    if (selectionChanged) contextChoice=null;
     comparison=null;capacityFilter="all";
     if (selectionChanged) updateSelectedResult();
     renderDetails();
@@ -556,6 +585,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       const raw=await safeCall("model_inspect",{request:{repo}});
       if (inspect!==started) return;
       details=inspected(raw,repo);
+      if (!contextBelongsTo(details)) contextChoice=null;
       variantId=(details.variants.find(v=>canReview(details,v))??details.variants[0])?.id??"";
     } catch { /* A malformed or inaccessible source is unavailable. */ }
     finally {
@@ -566,25 +596,27 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     }
   }
   async function readEstimate() {
-    const variant=currentAsset(), contextTokens=Number(find("#model-context")?.value);
-    if (!variant||!contexts.includes(contextTokens)||estimate?.pending) return;
-    const started={};
-    estimateAttempt=started;
-    estimate={pending:true};renderEstimate();
+    const selection=estimateSelection();
+    if (!selection||estimate?.pending&&sameEstimate(estimate,selection)) return;
+    const {variant,contextTokens}=selection;
+    // Distinct attempts stay distinct even after A → B → A. The receipt
+    // also carries the exact inspected objects for projection on remount.
+    const started={...selection,pending:true};
+    estimate=started;renderEstimate();
     try {
       const value=await safeCall("model_recommend",{request:{variantId:variant.id,contextTokens}});
-      if (estimateAttempt!==started) return;
+      if (estimate!==started) return;
       requireFacts(value?.contextTokens===contextTokens&&value.weightsBytes===variant.bytes
         &&byteCount(value.estimatedRamFloorBytes)&&byteCount(value.estimatedFullOffloadVramFloorBytes)
         &&Object.hasOwn(planningLabels,value.planningBasis)
         &&(value.planningBasis==="unavailable"?value.availableRamBytes===null:byteCount(value.availableRamBytes))
         &&Object.hasOwn(memoryComparisons,value.ram)&&Object.hasOwn(memoryComparisons,value.vram)
         &&Object.hasOwn(runtimeLabels,value.runtime)&&Array.isArray(value.notes)&&value.notes.length<=12);
-      estimate={value:{...value,notes:value.notes.map(note=>cleanText(note,420)).filter(Boolean)}};
+      started.value={...value,notes:value.notes.map(note=>cleanText(note,420)).filter(Boolean)};
     } catch(failure) {
-      if (estimateAttempt===started) estimate={error:failure?.code==="busy"?"Another local memory check is still running. Choose Estimate memory to retry.":"A hardware estimate could not be obtained. You can still compare file size."};
+      if (estimate===started) started.error=failure?.code==="busy"?"Another local memory check is still running. Choose Estimate memory to retry.":"A hardware estimate could not be obtained. You can still compare file size.";
     } finally {
-      if (estimateAttempt===started) {estimateAttempt=null;renderEstimate();}
+      if (estimate===started) {started.pending=false;renderEstimate();}
     }
   }
 
@@ -833,7 +865,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       if(!["all","gguf","safetensors","unknown"].includes(next))return;
       formatFilter=next;
       if(selected&&!results?.items.some(item=>item.repo===selected&&matchesFormat(item,next))) {
-        selected=null;details=null;inspect=null;variantId="";estimate=null;estimateAttempt=null;comparison=null;
+        selected=null;details=null;inspect=null;variantId="";estimate=null;contextChoice=null;comparison=null;
         renderDetails();
       }
       renderResults();return;
@@ -844,11 +876,13 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     }
     if (event.target.id==="model-download-consent") {
       setDisabled('[data-model-action="approve-download"]',!approval?.canDownload||!event.target.checked);
-    } else if (event.target.id==="model-variant"&&details?.variants.some(variant=>variant.id===event.target.value)) {
-      variantId=event.target.value;
-      estimate=null;estimateAttempt=null;renderVariant();void readEstimate();
-    } else if (event.target.id==="model-context") {
-      estimate=null;estimateAttempt=null;renderEstimate();void readEstimate();
+    } else if (event.target===find("#model-variant")) {
+      selectVariant(event.target.value,event.target);
+    } else if (event.target===find("#model-context")&&details) {
+      const tokens=Number(event.target.value);
+      if (!contexts.includes(tokens)||tokens===preferredContext()) return;
+      contextChoice={repo:details.repo,revision:details.revision,tokens};
+      estimate=null;void readEstimate();
     }
   }
   function onSubmit(event) {
