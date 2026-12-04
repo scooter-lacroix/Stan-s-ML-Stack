@@ -147,7 +147,10 @@ fn unavailable_fixture_cannot_launch_an_installed_terminal() {
     );
     assert_eq!(result.status.code(), Some(126));
     assert!(result.stdout.is_empty());
-    assert_eq!(result.stderr.as_slice(), b"No compatible host terminal was found.\n");
+    assert_eq!(
+        result.stderr.as_slice(),
+        b"No compatible host terminal was found.\n"
+    );
 }
 
 #[test]
