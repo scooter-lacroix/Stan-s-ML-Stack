@@ -63,7 +63,7 @@ const example=Object.freeze({
   ]
 });
 
-async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,observedTuning=false,staleLookup=false,tuneReady=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,storageState}={}) {
+async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,observedTuning=false,staleLookup=false,tuneReady=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,profileFocusFixture=false,storageState}={}) {
   const page=await browser.newPage({viewport:{width,height},deviceScaleFactor:dpr,forcedColors:forced,colorScheme,reducedMotion:"reduce",storageState});
   const observed={page,requests:[],external:[],errors:[],route,system,width,height,dpr,forced,colorScheme,workedExample,textSize};
   page.on("pageerror",error=>observed.errors.push(error.message));
@@ -79,7 +79,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     const body=url.pathname==="/app.css"&&overrides?Buffer.concat([item.body,Buffer.from("\n"+overrides)]):item.body;
     return request.fulfill({...item,body,headers:{"Content-Security-Policy":csp}});
   });
-  await page.addInitScript(({catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example,presetFixture})=>{
+  await page.addInitScript(({catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example,presetFixture,profileFocusFixture})=>{
     const api=window.inferenceQa={calls:[],csp:[],stream:null,start:null,run:null,watch:null,reviewOrdinal:0};
     window.addEventListener("securitypolicyviolation",event=>api.csp.push([event.effectiveDirective,event.blockedURI]));
     const windows=system==="windows"||system==="wsl2", flatpak=system==="flatpak";
@@ -107,6 +107,25 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       detail:"",backend:"rustyLlama",purpose:"interactive",promptFormat:{format:"chatMl",provenance:"matchedModelMetadata"},logs,logsTruncated:false});
     let current=observedTuning?{...service("ready",2),purpose:"tuning"}:ready?service("ready",2):null;
     let plan=null,baseline=tuneReady,chatOrdinal=0,chatId=null,tuningTarget;
+    let profileOrdinal=0,profileState,profilePlan=null;
+    const pendingProfileReads=new Map();
+    const threadProfile=value=>({settings:[{parameter:"cpuThreads",value}]});
+    if(profileFocusFixture) {
+      api.hasProfileRead=id=>pendingProfileReads.has(id);
+      api.finishProfileRead=id=>{
+        const finish=pendingProfileReads.get(id);
+        if(!finish)throw Error("Missing held fixture profile preview");
+        pendingProfileReads.delete(id);
+        finish();
+      };
+      api.replaceProfileGeneration=()=>{
+        if(!tuningTarget)throw Error("Missing verified fixture benchmark target");
+        // Retain the same ID so the refresh tests the fingerprint boundary,
+        // not a route change or a different selected target.
+        tuningTarget={...tuningTarget,runtime:"Pinned replacement runtime fixture",
+          fingerprint:{...tuningTarget.fingerprint,runtimeSha256:"8".repeat(64)}};
+      };
+    }
     api.service=(phase,revision,logs=[])=>{
       current={...service(phase,revision,current?.modelId,logs),purpose:current?.purpose??"interactive"};
       api.watch.onmessage(current);
@@ -243,15 +262,17 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
             device:example?"Example local workstation":"Observed fixture device",maxContextTokens:4096,modelFileBytes:128*1048576,
             fingerprint:{modelReceiptSha256:example?"3f41baf303e966c48d451568bd38c2653315f84687ab2674af7b7f642ce17410":"4".repeat(64),
               runtimeSha256:"5".repeat(64),hardwareSha256:"6".repeat(64),environmentSha256:"7".repeat(64)},
-            baseline:{settings:example?[{parameter:"cpuThreads",value:8}]:[]},
-            parameters:example?[{parameter:"cpuThreads",values:[4,6,8]}]:[]};
-          return {targets:[tuningTarget],profiles:[],unavailable:null};
+            baseline:example||profileFocusFixture?threadProfile(8):{settings:[]},
+            parameters:example||profileFocusFixture?[{parameter:"cpuThreads",values:[4,6,8]}]:[]};
+          if(profileFocusFixture&&profileState===undefined)profileState={targetId:tuningTarget.id,
+            fingerprint:tuningTarget.fingerprint,active:threadProfile(6),canRevert:true};
+          return {targets:[tuningTarget],profiles:profileState?.active?[profileState]:[],unavailable:null};
         case "inference_tuning_preview": {
           const {targetId,search,workload}=args.request;
           if(!tuningTarget||targetId!==tuningTarget.id)break;
           const cases=[{kind:"baseline",profile:tuningTarget.baseline}];
           if(search.kind!=="baseline") {
-            if(!example||search.kind!=="sweep"||search.parameter!=="cpuThreads"||search.alternatives.length!==1||
+            if(!(example||profileFocusFixture)||search.kind!=="sweep"||search.parameter!=="cpuThreads"||search.alternatives.length!==1||
               search.alternatives[0]!==4||workload.repeats!==3)break;
             cases.push({kind:"candidate",profile:{settings:[{parameter:"cpuThreads",value:4}]}},
               {kind:"baselineRepeat",profile:tuningTarget.baseline});
@@ -266,16 +287,44 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           }
           return plan;
         }
-        case "inference_tuning_profile_preview":
-          if(!example||args.request.kind!=="useCandidate"||args.request.runId!==plan?.id||args.request.caseIndex!==1)break;
-          return {id:"sample-profile-review",target:tuningTarget,before:tuningTarget.baseline,after:plan.cases[1].profile};
+        case "inference_tuning_profile_preview": {
+          const request=args.request;
+          const measured=request?.kind==="useCandidate"&&request.runId===plan?.id&&request.caseIndex===1&&
+            plan?.cases[1]?.kind==="candidate";
+          if(!profileFocusFixture) {
+            if(!example||!measured)break;
+            return {id:"sample-profile-review",target:tuningTarget,before:tuningTarget.baseline,after:plan.cases[1].profile};
+          }
+          const revert=request?.kind==="revert"&&request.targetId===tuningTarget?.id&&profileState?.canRevert===true;
+          if(!(measured||revert))break;
+          const reviewed={id:"fixture-profile-"+(++profileOrdinal),target:tuningTarget,before:profileState?.active??null,
+            after:revert?null:plan.cases[1].profile};
+          return new Promise(resolve=>pendingProfileReads.set(reviewed.id,()=>{
+            profilePlan=reviewed;
+            resolve(reviewed);
+          }));
+        }
+        case "inference_tuning_profile_apply": {
+          if(!profileFocusFixture||!profilePlan||args.planId!==profilePlan.id||args.confirmed!==true||
+            Object.keys(args).length!==2||api.finishProfileApply)break;
+          const approved=profilePlan;
+          profilePlan=null;
+          return new Promise(resolve=>{
+            api.finishProfileApply=()=>{
+              api.finishProfileApply=null;
+              const active=approved.after;
+              profileState={targetId:approved.target.id,fingerprint:approved.target.fingerprint,active,canRevert:active!==null};
+              resolve(profileState);
+            };
+          });
+        }
         case "inference_tuning_run":
           if(!plan||args.planId!==plan.id||args.confirmed!==true||args.memoryAcknowledged!==false||typeof args.progress?.onmessage!=="function")break;
           return new Promise((resolve,reject)=>{api.run={resolve,reject,progress:args.progress};});
       }
       throw Error("Missing or malformed fixture IPC: "+name);
     }}};
-  },{catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example:workedExample?example:null,presetFixture});
+  },{catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example:workedExample?example:null,presetFixture,profileFocusFixture});
   if(process.env.AXE_CORE)await page.addInitScript({path:process.env.AXE_CORE});
   await page.goto(origin+"/#"+route);
   try {await page.waitForFunction(()=>window.inferenceQa.calls.some(([key])=>key==="ui_ready"));}
@@ -299,6 +348,67 @@ async function choose(page,route){
   await page.keyboard.press("Enter");
   await page.waitForFunction(route=>location.hash==="#"+route,route);
   assert.equal(await picker.evaluate(node=>node.parentElement.open),false);
+}
+const profileRead="inference_tuning_profile_preview",profileWrite="inference_tuning_profile_apply";
+const revertRequest={kind:"revert",targetId:"owned-inference-benchmark"};
+const candidateRequest={kind:"useCandidate",runId:"approved-fixture-plan",caseIndex:1};
+const profileFixtures={route:"tuning",tuneReady:true,profileFocusFixture:true};
+const focused=locator=>locator.evaluate(node=>document.activeElement===node);
+async function focusRailFromTuning(page) {
+  const rail=role(page,"Preferences","link");
+  // Use trusted sequential navigation, not a locator that silently refocuses
+  // after the delayed result. Cap traversal so changed tab order fails clearly.
+  for(let index=0;index<18&&!await focused(rail);index++)await page.keyboard.press("Shift+Tab");
+  assert.equal(await focused(rail),true,"Keyboard focus reached the real global navigation.");
+  return rail;
+}
+async function traceFocus(page) {
+  await page.evaluate(()=>{
+    const api=window.inferenceQa;
+    if(!api.focusTrace){
+      const key=node=>node?.id||node?.dataset?.tuningAction||node?.dataset?.route||null;
+      document.addEventListener("focusin",event=>api.focusTrace.push(["in",key(event.target)]));
+      document.addEventListener("focusout",event=>api.focusTrace.push(["out",key(event.target),key(event.relatedTarget)]));
+    }
+    api.focusTrace=[];
+  });
+}
+const focusTrace=page=>page.evaluate(()=>window.inferenceQa.focusTrace);
+async function beginProfileRead(page,origin,ordinal,request) {
+  await origin.press("Enter");
+  const id="fixture-profile-"+ordinal;
+  await page.waitForFunction(id=>window.inferenceQa.hasProfileRead(id),id);
+  await text(page,"Preparing profile review…").waitFor();
+  assert.equal(await origin.evaluate(node=>node===document.activeElement&&!node.disabled&&
+    node.getAttribute("aria-disabled")==="true"),true);
+  assert.deepEqual((await calls(page,profileRead)).at(-1),[profileRead,{request}]);
+  await page.keyboard.press("Enter");
+  assert.equal((await calls(page,profileRead)).length,ordinal,"Pending key repetition sends no second preview.");
+  return id;
+}
+async function dismissProfileReview(page,origin,action) {
+  await traceFocus(page);
+  await page.keyboard.press("Escape");
+  await page.locator("#tuning-review").waitFor({state:"hidden"});
+  assert.equal(await focused(origin),true);
+  assert.deepEqual(await focusTrace(page),[["out","tuning-review-title",action],["in",action]],
+    "Removing the review transfers focus directly to the exact originating action.");
+}
+async function beginProfileApply(page,confirm,id,expected) {
+  const result=page.locator("#tuning-profile-result");
+  await confirm.focus();
+  await traceFocus(page);
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(()=>typeof window.inferenceQa.finishProfileApply==="function");
+  assert.equal(await result.getAttribute("role"),"status");
+  assert.equal(await result.getAttribute("tabindex"),"-1");
+  assert.equal(await result.textContent(),expected);
+  assert.equal(await focused(result),true);
+  assert.deepEqual(await focusTrace(page),[["out","confirm","tuning-profile-result"],["in","tuning-profile-result"]],
+    "Move directly to the persistent status before removing the focused Confirm button.");
+  await page.keyboard.press("Enter");
+  assert.deepEqual((await calls(page,profileWrite)).at(-1),[profileWrite,{planId:id,confirmed:true}]);
+  return result;
 }
 async function layout(page,label){
   const sizes=await page.evaluate(()=>{
@@ -1052,6 +1162,204 @@ try{
     assert.equal(await role(page,"Verified model","combobox").evaluate(node=>node===document.activeElement),true);
     await layout(page,"benchmark error recovery");
     assert.equal(await text(page,"Benchmark results").count(),0);
+  });
+  await test("workload-correction-and-delayed-review-focus",{route:"tuning",width:600,height:480,forced:"active",tuneReady:true},async ({page})=>{
+    const submit=role(page,"Review benchmark"), prompt=role(page,"Prompt length (tokens)","spinbutton");
+    const output=role(page,"Generated length (tokens)","spinbutton"), alert=page.locator("#tuning-error");
+    const title=page.locator("#tuning-review-title");
+    const reviewCalls=()=>calls(page,"inference_tuning_preview");
+    const held=()=>page.evaluate(()=>{window.inferenceQa.pauseNextPreview=true;});
+    const waitHeld=()=>page.waitForFunction(()=>typeof window.inferenceQa.finishRead==="function");
+    await prompt.fill("4096");await output.fill("512");await submit.press("Enter");
+    await text(page,"Prompt and output exceed the verified model context limit.").waitFor();
+    await prompt.fill("4000");assert.equal(await alert.isVisible(),true);
+    await prompt.fill("3584");await alert.waitFor({state:"hidden"});
+    assert.equal(await prompt.inputValue(),"3584");assert.equal(await output.inputValue(),"512");
+    assert.deepEqual(await reviewCalls(),[],"Fixing the draft neither clamps it nor starts a review.");
+
+    await held();await submit.press("Enter");await waitHeld();
+    await text(page,"Preparing benchmark review…").waitFor();
+    assert.equal(await submit.evaluate(node=>node===document.activeElement&&!node.disabled&&node.matches(":focus-visible")
+      &&node.getAttribute("aria-disabled")==="true"),true);
+    await page.keyboard.press("Enter");assert.equal((await reviewCalls()).length,1);
+    await page.keyboard.press("Shift+Tab");
+    const external=await page.evaluateHandle(()=>document.activeElement);
+    assert.equal(await external.evaluate(node=>node.isConnected&&!node.closest(".tuning")&&node!==document.body),true);
+    await fire(page,"finishRead");await title.waitFor();
+    assert.equal(await external.evaluate(node=>node===document.activeElement),true);
+    await text(page,"Review ready. Continue to the review below.").waitFor();
+    await role(page,"Cancel review").press("Enter");
+    assert.equal(await submit.evaluate(node=>node===document.activeElement),true);
+
+    await held();await page.keyboard.press("Enter");await waitHeld();
+    await page.evaluate(()=>{
+      window.inferenceQa.reviewFocus=[];
+      document.addEventListener("focusin",event=>{
+        const sequence=window.inferenceQa.reviewFocus;
+        if(sequence.length<3)sequence.push(event.target.id);
+      });
+    });
+    await fire(page,"finishRead");await title.waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.inferenceQa.reviewFocus),["tuning-review-title"]);
+    await page.keyboard.press("Escape");assert.equal(await submit.evaluate(node=>node===document.activeElement),true);
+
+    await held();await page.keyboard.press("Enter");await waitHeld();
+    await page.evaluate(()=>{
+      window.inferenceQa.reviewFocus.length=0;
+      location.hash="#checks";
+      window.inferenceQa.finishRead();
+    });
+    await page.locator('button[data-check="verify"]').waitFor();
+    assert.equal((await page.evaluate(()=>window.inferenceQa.reviewFocus)).includes("tuning-review-title"),false);
+    await choose(page,"tuning");await submit.waitFor();
+    assert.equal(await page.locator("#tuning-review").isHidden(),true);
+    assert.equal(await prompt.inputValue(),"3584");assert.equal(await output.inputValue(),"512");
+    assert.deepEqual(await reviewCalls(),Array.from({length:3},()=>["inference_tuning_preview",{request:{
+      targetId:"owned-inference-benchmark",workload:{pattern:"prose",promptTokens:3584,generateTokens:512,repeats:3},search:{kind:"baseline"}}}]));
+    assert.deepEqual(await calls(page,"inference_tuning_run"),[]);
+    assert.deepEqual(await calls(page,"inference_tuning_profile_apply"),[]);
+  });
+  await test("deferred-revert-review-retains-keyboard-ownership",{...profileFixtures,forced:"active"},async ({page})=>{
+    const origin=role(page,"Review profile revert"),title=page.locator("#tuning-review-title");
+    const id=await beginProfileRead(page,origin,1,revertRequest);
+    await traceFocus(page);
+    await fire(page,"finishProfileRead",id);
+    await title.waitFor();
+    assert.equal(await title.textContent(),"Review profile revert");
+    assert.equal(await focused(title),true);
+    assert.deepEqual(await focusTrace(page),[["out","revert","tuning-review-title"],["in","tuning-review-title"]]);
+    await dismissProfileReview(page,origin,"revert");
+
+    const moved=await beginProfileRead(page,origin,2,revertRequest);
+    const rail=await focusRailFromTuning(page);
+    await traceFocus(page);
+    await fire(page,"finishProfileRead",moved);
+    await text(page,"Review ready. Continue to the review below.").waitFor();
+    assert.equal(await focused(rail),true);
+    assert.deepEqual(await focusTrace(page),[]);
+    await role(page,"Cancel review").press("Enter");
+    assert.equal(await focused(origin),true);
+
+    const stale=await beginProfileRead(page,origin,3,revertRequest);
+    await role(page,"Checks","link").press("Enter");
+    await page.locator('button[data-check="verify"]').waitFor();
+    await choose(page,"tuning");
+    await origin.waitFor();
+    const fresh=await beginProfileRead(page,origin,4,revertRequest);
+    await traceFocus(page);
+    await fire(page,"finishProfileRead",stale);
+    await settle(page);
+    assert.equal(await page.locator("#tuning-review").isHidden(),true);
+    assert.equal(await focused(origin),true);
+    assert.equal(await origin.getAttribute("aria-disabled"),"true");
+    assert.deepEqual(await focusTrace(page),[]);
+    await fire(page,"finishProfileRead",fresh);
+    await title.waitFor();
+    assert.equal(await focused(title),true);
+    await dismissProfileReview(page,origin,"revert");
+    assert.deepEqual(await calls(page,profileWrite),[]);
+    assert.deepEqual(await calls(page,"inference_tuning_run"),[]);
+  });
+  for(const keepFocus of [true,false])await test(keepFocus?"confirmed-revert-keeps-its-keyboard-result":"confirmed-revert-respects-global-navigation-focus",
+    profileFixtures,async ({page})=>{
+    const origin=role(page,"Review profile revert"),title=page.locator("#tuning-review-title");
+    const id=await beginProfileRead(page,origin,1,revertRequest);
+    await fire(page,"finishProfileRead",id);
+    await title.waitFor();
+    assert.equal(await focused(title),true);
+    const result=await beginProfileApply(page,role(page,"Revert for future launch"),id,"Reverting the session profile…");
+    const anchor=keepFocus?await result.elementHandle():await (await focusRailFromTuning(page)).elementHandle();
+    await traceFocus(page);
+    await fire(page,"finishProfileApply");
+    await result.filter({hasText:"Reverted the session profile."}).waitFor();
+    await page.locator('button[data-tuning-action="revert"]').waitFor({state:"detached"});
+    assert.equal(await anchor.evaluate(node=>node.isConnected&&document.activeElement===node),true);
+    await anchor.dispose();
+    assert.deepEqual(await focusTrace(page),[],"Completion must not refocus Review benchmark.");
+    if(keepFocus) {
+      const inventory="inference_tuning_inventory",reads=(await calls(page,inventory)).length;
+      const previewBefore=await calls(page,profileRead);
+      await fire(page,"replaceProfileGeneration");
+      await role(page,"Refresh eligible models").press("Enter");
+      await page.getByText(/Pinned replacement runtime fixture · Observed fixture device/).waitFor();
+      assert.equal(await role(page,"Verified model","combobox").inputValue(),revertRequest.targetId);
+      assert.equal(await result.textContent(),"","A success from the previous fingerprint cannot describe its replacement.");
+      assert.equal(await text(page,"Reverted the session profile.").count(),0);
+      assert.deepEqual((await calls(page,inventory)).slice(reads),[[inventory,null]]);
+      assert.deepEqual(await calls(page,profileRead),previewBefore);
+      assert.deepEqual(await calls(page,"inference_tuning_run"),[]);
+    }
+    assert.deepEqual(await calls(page,profileWrite),[[profileWrite,{planId:id,confirmed:true}]]);
+  });
+  await test("measured-profile-focus-survives-rail-and-a-new-tuning-visit",{...profileFixtures,width:1070,height:720},async ({page})=>{
+    const submit=role(page,"Review benchmark"),type=role(page,"Test type","combobox");
+    await type.press("End");
+    const threads=page.getByRole("checkbox",{name:"4",exact:true});
+    await threads.press("Space");
+    assert.equal(await threads.isChecked(),true);
+    await submit.press("Enter");
+    await role(page,"Start reviewed benchmark").press("Enter");
+    await expectCalls(page,"inference_tuning_run",1);
+    await fire(page,"measure");
+    const origin=role(page,"Review this measured profile"),title=page.locator("#tuning-review-title");
+    await origin.waitFor();
+    const id=await beginProfileRead(page,origin,1,candidateRequest);
+    await traceFocus(page);
+    await fire(page,"finishProfileRead",id);
+    await title.waitFor();
+    assert.equal(await title.textContent(),"Review measured profile");
+    assert.equal(await focused(title),true);
+    assert.deepEqual(await focusTrace(page),[["out","apply","tuning-review-title"],["in","tuning-review-title"]]);
+    await dismissProfileReview(page,origin,"apply");
+
+    const moved=await beginProfileRead(page,origin,2,candidateRequest);
+    const rail=await focusRailFromTuning(page);
+    await traceFocus(page);
+    await fire(page,"finishProfileRead",moved);
+    await title.waitFor();
+    assert.equal(await focused(rail),true);
+    assert.deepEqual(await focusTrace(page),[]);
+    const result=await beginProfileApply(page,role(page,"Apply for future launch"),moved,"Applying the session profile…");
+    const reportDisclosure=page.locator("#tuning-results > details > summary");
+    for(let index=0;index<8&&!await focused(reportDisclosure);index++)await page.keyboard.press("Tab");
+    assert.equal(await focused(reportDisclosure),true);
+    await page.keyboard.press("Enter");
+    assert.equal(await reportDisclosure.evaluate(node=>node.parentElement.open),true);
+    const viewed=await reportDisclosure.elementHandle();
+    await traceFocus(page);
+    await fire(page,"finishProfileApply");
+    await result.filter({hasText:"Applied the profile for the next matching app-owned launch."}).waitFor();
+    assert.equal(await viewed.evaluate(node=>node.isConnected&&document.activeElement===node&&node.parentElement.open),true,
+      "Updating the profile must not replace or collapse the focused benchmark evidence.");
+    await viewed.dispose();
+    assert.deepEqual(await focusTrace(page),[]);
+    await text(page.locator("#tuning-form-slot"),"CPU threads: 4").waitFor();
+
+    const revert=role(page,"Review profile revert");
+    const leaving=await beginProfileRead(page,revert,3,revertRequest);
+    await fire(page,"finishProfileRead",leaving);
+    await title.waitFor();
+    await beginProfileApply(page,role(page,"Revert for future launch"),leaving,"Reverting the session profile…");
+    await role(page,"Checks","link").press("Enter");
+    const check=page.locator('button[data-check="verify"]');
+    await check.waitFor();
+    assert.equal(await check.isDisabled(),true,"Confirmed profile mutation stays exclusive during navigation.");
+    await choose(page,"tuning");
+    await submit.waitFor();
+    const returned=await page.evaluateHandle(()=>document.activeElement);
+    assert.equal(await returned.evaluate(node=>node===document.querySelector("#view")),true);
+    await traceFocus(page);
+    await fire(page,"finishProfileApply");
+    await result.filter({hasText:"Reverted the session profile."}).waitFor();
+    await page.locator('button[data-tuning-action="revert"]').waitFor({state:"detached"});
+    assert.equal(await returned.evaluate(node=>node.isConnected&&node===document.activeElement),true);
+    await returned.dispose();
+    assert.equal(await page.locator("#tuning-review").isHidden(),true);
+    assert.deepEqual(await focusTrace(page),[],"The old confirmation never claims the new visit's focus.");
+    assert.deepEqual(await calls(page,profileWrite),[
+      [profileWrite,{planId:moved,confirmed:true}],[profileWrite,{planId:leaving,confirmed:true}]
+    ]);
+    assert.equal((await calls(page,"inference_tuning_run")).length,1,"Only the isolated fixture measurement ran.");
   });
   await test("navigation-never-leaves-an-unapproved-benchmark-lock",{route:"tuning",width:1070,height:720,tuneReady:true},async ({page})=>{
     const submit=role(page,"Review benchmark"),check=page.locator('button[data-check="verify"]');

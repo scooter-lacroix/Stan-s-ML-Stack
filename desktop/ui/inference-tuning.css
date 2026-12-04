@@ -16,7 +16,8 @@
 .tuning-panel progress{inline-size:min(100%,22rem)}
 @media(max-width:460px){.tuning-fields,.tuning-metrics,.tuning-fingerprint{grid-template-columns:minmax(0,1fr)}}
 
-.tuning-panel>h2[tabindex],#tuning-error {scroll-margin-block-start:.85rem}
+.tuning-panel>h2[tabindex],#tuning-error,#tuning-profile-result {scroll-margin-block-start:.85rem}
+#tuning-profile-result {overflow-wrap:anywhere}
 .tuning-panel>.actions {margin-block:.65rem}
 .tuning-panel>.actions+h3 {border-block-start:1px solid var(--line);padding-block-start:.7rem}
 

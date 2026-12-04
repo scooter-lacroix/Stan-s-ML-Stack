@@ -3,6 +3,7 @@ import {esc} from "./text.mjs";
 const limit = {promptTokens:[16,8192],generateTokens:[1,512],repeats:[2,5]};
 const standardWorkload = Object.freeze({pattern:"prose",promptTokens:128,generateTokens:64,repeats:3});
 const standardContext = standardWorkload.promptTokens + standardWorkload.generateTokens;
+const inRange = (value,[min,max])=>Number.isInteger(value)&&value>=min&&value<=max;
 function quickWorkload(contextTokens) {
   if(contextTokens>=standardContext)return standardWorkload;
   // Only the preset adapts: use the standard 2:1 split where possible,
@@ -45,6 +46,19 @@ const fingerprintLabels = Object.freeze({
 });
 const fingerprints = Object.keys(fingerprintLabels);
 const same = (a,b) => Boolean(a&&b&&fingerprints.every(key=>digest(a[key])&&a[key]===b[key]));
+function sameProfile(actual,expected) {
+  if(actual===null||expected===null)return actual===expected;
+  const received=actual?.settings,reviewed=expected?.settings;
+  if(!Array.isArray(received)||!Array.isArray(reviewed)||received.length!==reviewed.length||
+      received.length>Object.keys(parameters).length)return false;
+  const seen=new Set();
+  return received.every(row=>{
+    const key=row?.parameter;
+    if(!Object.hasOwn(parameters,key)||!Number.isSafeInteger(row.value)||seen.has(key)||
+        !reviewed.some(item=>item?.parameter===key&&item.value===row.value))return false;
+    seen.add(key);return true;
+  });
+}
 const text = error => typeof error==="string"?error.slice(0,480):typeof error?.message==="string"?error.message.slice(0,480):"The benchmark runtime did not return a usable response.";
 const option = (value,name,current) => '<option value="'+esc(String(value))+'"'+(value===current?' selected':'')+'>'+esc(String(name))+'</option>';
 const action = (name,label,style="ghost",data="") => '<button type="button" class="button '+style+'" data-tuning-action="'+name+'"'+(data!==""?' data-index="'+data+'"':'')+'>'+label+'</button>';
@@ -178,11 +192,12 @@ function comparison(reading,baseline) {
 
 function initial() {
   return '<section class="tuning" aria-labelledby="page-title">'
-    +'<header class="page-head"><p class="eyebrow">Inference performance</p><h1 id="page-title">Benchmark &amp; Tune</h1>'
+    +'<header class="page-head"><p class="eyebrow">Inference performance</p><h1 id="page-title" tabindex="-1">Benchmark &amp; Tune</h1>'
     +'<p>Measure one verified local model on your workstation. Compare actual results before choosing a profile.</p></header>'
     +'<p id="tuning-target-scope" class="quiet"></p><p id="tuning-workstation-busy" class="quiet" hidden>Finish the active managed host operation or stop the local service before reviewing another benchmark.</p>'
     +'<p id="tuning-status" class="quiet" role="status"></p><p id="tuning-error" tabindex="-1" class="quiet" role="alert" hidden></p>'
-    +'<div id="tuning-form-slot"></div><section id="tuning-review" class="surface tuning-panel" aria-labelledby="tuning-review-title" hidden></section>'
+    +'<div id="tuning-form-slot"></div><p id="tuning-profile-result" class="quiet" role="status" tabindex="-1"></p>'
+    +'<section id="tuning-review" class="surface tuning-panel" aria-labelledby="tuning-review-title" hidden></section>'
     +'<section id="tuning-progress" class="surface tuning-panel" aria-labelledby="tuning-progress-title" hidden>'
     +'<h2 id="tuning-progress-title" tabindex="-1">Benchmark in progress</h2><p id="tuning-progress-text" role="status"></p>'
     +'<progress id="tuning-progress-count" aria-label="Recorded measurement samples"></progress><div class="actions">'
@@ -194,24 +209,44 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   // A null draft follows the selected target's quick preset. The first
   // workload edit keeps the whole draft until the user explicitly resets it.
   let mount=null,inventory=[],profiles=[],selected="",draft=null,mode="baseline",param="",values=new Set();
-  let loaded=false,pending=null,run=null,report=null,review=null,unavailable=null,errorMessage="",context={};
+  let loaded=false,pending=null,run=null,report=null,review=null,unavailable=null,errorMessage="",contextError=false,context={};
   const target=()=>inventory.find(entry=>entry.id===selected);
   const busy=()=>pending!==null||run!==null;
   const activity=()=>run?"benchmark":pending?.kind==="apply"?"profile":null;
   const refresh=()=>action("refresh","Refresh eligible models");
   const get = name=>mount?.root.querySelector("#tuning-"+name);
+  const sameVisit=visit=>visit!==null&&mount===visit&&visit.hash===location.hash;
+  const sameTarget=expected=>{const current=target();return current?.id===expected.id&&same(current?.fingerprint,expected.fingerprint);};
+  const ownsReviewFocus=()=>get("review")?.contains(document.activeElement)===true;
   function syncError(){
     const box=get("error");if (!box) return;
     box.hidden=!errorMessage;box.textContent=errorMessage;
   }
-  const error = message =>{
-    errorMessage=message??"";syncError();
+  const error = (message,fromContext=false)=>{
+    contextError=fromContext;errorMessage=message??"";syncError();
   };
+  function write(name,value){
+    const box=get(name);if(box&&box.textContent!==value)box.textContent=value;
+  }
+  const status=message=>write("status",message);
+  function presentProfile(target,message){
+    if(!sameVisit(mount)||!sameTarget(target))return false;
+    mount.profileResult=target;
+    write("profile-result",message);
+    return true;
+  }
+  function reconcileProfileResult(){
+    if(!mount.profileResult||sameTarget(mount.profileResult))return;
+    mount.profileResult=null;
+    write("profile-result",document.activeElement===get("profile-result")
+      ?"The verified benchmark setup changed. Review the current target before changing a profile.":"");
+  }
   const disabled=(node,value)=>{if(node && node.disabled!==value)node.disabled=value;};
   function supported() {return target()?.parameters.find(entry=>entry.parameter===param);}
   function updateForm() {
     const node=get("form-slot");
     if (!node) return;
+    reconcileProfileResult();
     const current=target();
     const place=document.activeElement;
     const focusKey=node.contains(place)?place.id:null;
@@ -223,7 +258,6 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       sync();return;
     }
     const quick=quickWorkload(current.maxContextTokens),workload=draft??quick;
-    const profile=profiles.find(entry=>entry.targetId===current.id&&same(entry.fingerprint,current.fingerprint));
     const declaration=supported();
     const listed=s=>current.baseline.settings.find(entry=>entry.parameter===s)?.value;
     const available=declaration?.values.filter(value=>value!==listed(param))??[];
@@ -246,18 +280,33 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
         +'</fieldset></div>':current.parameters.length?"":'<p class="quiet">This setup has no supported settings to compare. A baseline run is still available.</p>')
       +'<p class="quiet">One isolated worker at a time. One warmup per case. Tests stop admitting work after seven minutes, followed by bounded cleanup.</p>'
       +'<div class="actions">'+action("preview","Review benchmark","primary")+action("defaults","Reset to quick baseline")+refresh()+'</div>'
-      +'<h3>Session profile</h3><p>'+esc(settings(profile?.active))+'</p><p class="quiet">A confirmed profile is for the next matching app-owned launch from this stopped setup. Different launch settings do not use it; a new stopped setup or an app restart invalidates it. It cannot change a running service.</p>'
-      +(profile?.canRevert?action("revert","Review profile revert"):"")+'</section>';
+      +'<h3>Session profile</h3><p id="tuning-profile-settings"></p><p class="quiet">A confirmed profile is for the next matching app-owned launch from this stopped setup. Different launch settings do not use it; a new stopped setup or an app restart invalidates it. It cannot change a running service.</p>'
+      +'<div id="tuning-profile-action"></div></section>';
+    syncProfile();
     if(focusKey) get(focusKey.slice("tuning-".length))?.focus({preventScroll:true});
     sync();
+  }
+  function syncProfile() {
+    const current=target(), slot=get("profile-action");
+    if(!current||!slot)return;
+    const profile=profiles.find(entry=>entry?.targetId===current.id&&same(entry.fingerprint,current.fingerprint));
+    write("profile-settings",settings(profile?.active));
+    // A confirmed change only revises these profile facts. Neither the
+    // Workload form nor the existing benchmark report has changed.
+    if(profile?.canRevert===true){
+      if(!slot.firstElementChild)slot.innerHTML=action("revert","Review profile revert");
+    } else if(slot.firstElementChild)slot.replaceChildren();
   }
   function sync(){
     if(!mount)return;
     const primary=get("form-slot"),localLock=busy()||review!==null;
-    primary.querySelectorAll("input,select,button").forEach(node=>disabled(node,
-      localLock||Boolean(context.blocked&&node.dataset.tuningAction!=="refresh")));
+    const checking=pending?.kind==="preview"?pending.origin:null;
+    // Keep the exact action keyboard-reachable while its read is pending.
+    // The existing pending guard still rejects all duplicate activations.
+    primary.querySelectorAll("input,select,button").forEach(node=>disabled(node,node!==checking&&
+      (localLock||Boolean(context.blocked&&node.dataset.tuningAction!=="refresh"))));
     const results=get("results");
-    results.querySelectorAll("button").forEach(node=>disabled(node,localLock||Boolean(context.blocked)));
+    results.querySelectorAll("button").forEach(node=>disabled(node,node!==checking&&(localLock||Boolean(context.blocked))));
     get("workstation-busy").hidden=!context.blocked;
     const confirm=get("review")?.querySelector('[data-tuning-action="confirm"]');
     disabled(confirm,Boolean(context.blocked||review?.memory?.requiresAcknowledgement&&!review.memoryAcknowledged));
@@ -278,16 +327,18 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     }
   }
 
+  function revealFocus(node,block="nearest"){
+    if(node&&node===document.activeElement)node.scrollIntoView({block,inline:"nearest"});
+  }
   function revealHeading(heading) {
-    if (!heading) return;
-    heading.focus({preventScroll:true});
-    heading.scrollIntoView({block:"start",inline:"nearest"});
+    heading?.focus({preventScroll:true});
+    revealFocus(heading,"start");
   }
 
-  function showReview() {
+  function showReview(moveFocus=false) {
     const node=get("review");if(!node)return;
     node.hidden=!review;
-    if(!review){node.replaceChildren();sync();return;}
+    if(!review){node.replaceChildren();status("");sync();return;}
     const {plan,kind,memory}=review;
     const title=kind==="run"?"Review isolated benchmark":kind==="revert"?"Review profile revert":"Review measured profile";
     const body=kind==="run"
@@ -302,8 +353,10 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       +(kind==="run"?renderMemoryReview(memory):"")
       +(kind==="run"?'<p class="quiet">Finish any install or update you already opened in a terminal before starting. Desktop cannot see when an external terminal finishes.</p>':"")
       +'<div class="actions">'+action("dismiss","Cancel review")+action("confirm",kind==="run"?"Start reviewed benchmark":kind==="revert"?"Revert for future launch":"Apply for future launch","primary")+'</div>';
+    // Move directly from an owned trigger, before locking it for review.
+    if(moveFocus)revealHeading(node.querySelector("#tuning-review-title"));
+    status(moveFocus?"":"Review ready. Continue to the review below.");
     sync();
-    revealHeading(node.querySelector("#tuning-review-title"));
   }
   function showReport(){
     const node=get("results");if(!node)return;
@@ -358,19 +411,18 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   }
   function readWorkload(){
     const result={pattern:draft?.pattern??standardWorkload.pattern};
-    for(const [key,[min,max]] of Object.entries(limit)){
+    for(const [key,range] of Object.entries(limit)){
       const field=get(key),value=field?.valueAsNumber;
-      if(!field?.reportValidity()||!Number.isInteger(value)||value<min||value>max)return null;
+      if(!field?.reportValidity()||!inRange(value,range))return null;
       result[key]=value;
     }
     if(result.promptTokens+result.generateTokens>target().maxContextTokens) {
-      error("Prompt and output exceed the verified model context limit."); return null;
+      error("Prompt and output exceed the verified model context limit.",true);return null;
     }
     return result;
   }
-  function restore(origin){if(origin?.isConnected&&!origin.disabled)origin.focus();}
   async function preview(kind,button){
-    if(busy()||review||context.blocked||!target())return;
+    if(busy()||review||context.blocked||!target()||!sameVisit(mount))return;
     let request;const current=target();
     if(kind==="run"){
       const measured=readWorkload();if(!measured)return;
@@ -381,10 +433,13 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     else request={kind:"useCandidate",runId:report.id,caseIndex:Number(button.dataset.index)};
     // Merely looking at a plan neither owns a worker nor locks other tools.
     // Navigation discards this route's review, even if it returns later.
-    const reading=pending={kind:"preview",view:mount};sync();error(null);
+    const reading=pending={kind:"preview",view:mount,origin:button};
+    const currentRead=()=>pending===reading&&sameVisit(reading.view);
+    button.setAttribute("aria-disabled","true");
+    status(kind==="run"?"Preparing benchmark review…":"Preparing profile review…");sync();error(null);
     try {
       const plan=await invoke(kind==="run"?"inference_tuning_preview":"inference_tuning_profile_preview",{request});
-      if(pending!==reading)return;
+      if(!currentRead())return;
       if(!id(plan?.id)||!usableTarget(plan?.target)||!same(plan.target.fingerprint,current.fingerprint)||plan.target.id!==current.id||
         (kind==="run"&&(!Array.isArray(plan.cases)||!(plan.cases.length>=1&&plan.cases.length<=5)||!workloadMatches(plan.workload,request.workload)))) {
         throw new Error("The benchmark preview was not for this verified model and runtime.");
@@ -393,17 +448,28 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       if(kind==="run"&&(!memory||plan.target.modelFileBytes!==current.modelFileBytes))
         throw new Error("The benchmark review did not contain valid memory readings for this model receipt.");
       review={plan,kind,memory,memoryAcknowledged:false,origin:button};
-    } catch(cause){if(pending===reading)error(text(cause));}
-    finally {if(pending===reading){pending=null;showReview();}}
+    } catch(cause){if(currentRead())error(text(cause));}
+    finally {
+      const deliver=currentRead();
+      if(pending===reading)pending=null;
+      if(deliver){
+        button.removeAttribute("aria-disabled");
+        showReview(document.activeElement===button);
+      }
+    }
   }
   async function confirm(){
-    if(!review||busy()||context.blocked)return;
+    if(!review||busy()||context.blocked||!sameVisit(mount))return;
     const {plan,kind,memory,memoryAcknowledged}=review;
-    if(memory?.requiresAcknowledgement&&!memoryAcknowledged)return;
+    if(!sameTarget(plan.target)||memory?.requiresAcknowledgement&&!memoryAcknowledged)return;
+    const transfer=ownsReviewFocus();
     review=null;error(null);
     if(kind==="run"){
       const active=run={id:plan.id,progress:null,cancelling:false};
-      showReview();sync();revealHeading(get("progress-title"));changed();
+      sync();
+      const progressTitle=transfer?get("progress-title"):null;
+      progressTitle?.focus({preventScroll:true});
+      showReview();revealFocus(progressTitle);changed();
       let completed=false;
       try {
         const progress=channel();
@@ -422,25 +488,44 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
         report=response;completed=true;announce(response.cancelled?"Benchmark canceled.":"Benchmark report is ready.");
       } catch(cause){error(text(cause));}
       finally {
-        const focus=get("progress")?.contains(document.activeElement);
-        run=null;sync();showReport();
-        if (focus) {if(completed)revealHeading(get("results-title")); else revealHeading(get("error"));}
+        let destination=null;
+        if(sameVisit(mount)){
+          const focus=get("progress")?.contains(document.activeElement);
+          showReport();
+          if(focus){
+            destination=get(completed?"results-title":"error");
+            destination?.focus({preventScroll:true});
+          }
+        }
+        run=null;
+        if(sameVisit(mount)){sync();revealFocus(destination);}
         changed();
       }
     } else {
-      // A confirmed profile mutation remains exclusive across navigation.
-      const applying=pending={kind:"apply",view:mount};showReview();changed();
+      // The explicit mutation remains exclusive across navigation, but its
+      // receipt never takes focus on a later visit or from another control.
+      const message=kind==="revert"?"Reverting the session profile…":"Applying the session profile…";
+      const applying=pending={kind:"apply",target:plan.target,message};
+      presentProfile(applying.target,message);
+      const destination=transfer?get("profile-result"):null;
+      destination?.focus({preventScroll:true});
+      showReview();revealFocus(destination);changed();
+      let outcome;
       try {
         const applied=await invoke("inference_tuning_profile_apply",{planId:plan.id,confirmed:true});
         if(applied?.targetId!==plan.target.id||!same(applied.fingerprint,plan.target.fingerprint))
           throw new Error("The runtime did not confirm a profile change on this fingerprint.");
-        profiles=profiles.filter(entry=>entry.targetId!==applied.targetId);
+        if(applied.canRevert!==(kind==="apply")||!sameProfile(applied.active,plan.after))
+          throw new Error("The runtime did not confirm the reviewed profile settings.");
+        profiles=profiles.filter(entry=>entry?.targetId!==applied.targetId);
         if(applied.active)profiles.push(applied);
-        announce(kind==="revert"?"Reverted the session profile.":"Applied the profile for the next matching app-owned launch.");
-      } catch(cause){error(text(cause));}
+        outcome=kind==="revert"?"Reverted the session profile.":"Applied the profile for the next matching app-owned launch.";
+      } catch(cause){outcome="Could not change the profile. "+text(cause);}
       finally {
-        pending=null;updateForm();showReport();
-        if(mount===applying.view)get("form-slot")?.querySelector("button")?.focus({preventScroll:true});
+        pending=null;
+        if(presentProfile(applying.target,outcome))syncProfile();
+        else announce(outcome);
+        if(sameVisit(mount))sync();
         changed();
       }
     }
@@ -453,8 +538,17 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     catch(cause){if(run===active){active.cancelling=false;sync();error(text(cause));}}
   }
   function dismiss(){
-    if(!review)return;
-    const {origin}=review;review=null;showReview();restore(origin);changed();
+    if(!review||!sameVisit(mount))return;
+    const transfer=ownsReviewFocus(),{origin}=review;
+    review=null;
+    let destination=null;
+    if(transfer){
+      // Move before hiding the review, then reveal in the resulting layout.
+      sync();
+      destination=origin.isConnected&&!origin.disabled?origin:mount.root.querySelector("#page-title");
+      destination?.focus({preventScroll:true});
+    }
+    showReview();revealFocus(destination);changed();
   }
   function click(event){
     if(!event.isTrusted)return;
@@ -487,7 +581,14 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       return;
     }
     const field=event.target,key=field.id.slice("tuning-".length),value=field.value;
-    if(Object.hasOwn(limit,key)){editWorkload(key,value);return;}
+    if(Object.hasOwn(limit,key)){
+      editWorkload(key,value);
+      if(contextError&&(key==="promptTokens"||key==="generateTokens")){
+        const prompt=get("promptTokens")?.valueAsNumber, output=get("generateTokens")?.valueAsNumber;
+        if(!inRange(prompt,limit.promptTokens)||!inRange(output,limit.generateTokens)||prompt+output<=target()?.maxContextTokens)error(null);
+      }
+      return;
+    }
     if(key==="pattern"){if(["prose","code","table"].includes(value))editWorkload(key,value);return;}
     if(key==="target"&&inventory.some(entry=>entry.id===value)){selected=value;error(null);setParameter();}
     else if (key==="mode"&&(value==="baseline"||value==="sweep")) {mode=value;values.clear();}
@@ -504,9 +605,10 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     const wasBlocked=context.blocked===true;
     const changedScope=context.targetLabel!==next.targetLabel;
     context=next;
-    if(changedScope&&mount)get("target-scope").textContent=next.targetLabel??"";
+    if(!sameVisit(mount))return;
+    if(changedScope)get("target-scope").textContent=next.targetLabel??"";
     sync();
-    if(wasBlocked&&!next.blocked&&mount&&!busy()&&!review)void load();
+    if(wasBlocked&&!next.blocked&&!busy()&&!review)void load();
   }
   return {
     activity,
@@ -518,12 +620,13 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       const events=new AbortController();
       view.innerHTML=initial();
       const root=view.querySelector(".tuning");
-      mount={root,events};
+      mount={root,events,hash:location.hash};
       get("target-scope").textContent=context.targetLabel??"";
       root.addEventListener("click",click,{signal:events.signal});
       root.addEventListener("input",input,{signal:events.signal});
       root.addEventListener("keydown",event=>{if(event.isTrusted&&event.key==="Escape"&&get("review")?.contains(event.target)){event.preventDefault();dismiss();}},{signal:events.signal});
       updateForm();showReview();showReport();sync();syncError();
+      if(pending?.kind==="apply")presentProfile(pending.target,pending.message);
       if(!busy()&&!review)void load();
     },
     unmount(){
