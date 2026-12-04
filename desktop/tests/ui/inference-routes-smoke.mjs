@@ -27,16 +27,18 @@ assets.set("/fixture.mjs",{contentType:"text/javascript",body:`
 import {createInferenceServices} from "/inference-services.mjs";
 import {createInferencePlayground} from "/inference-playground.mjs";
 const fixture=window.fixture={calls:[],id:"a".repeat(32),model:"gguf-"+"c".repeat(64)};
-const model={handle:fixture.model,repo:"fixture/owned-model",revision:"0".repeat(40),integrity:"notChecked",variant:{format:"gguf",quantization:"Q4_K_M"}};
+const presetCancel=location.search.includes("preset-cancel");
+const model={handle:fixture.model,repo:"fixture/owned-model",revision:"0".repeat(40),integrity:"notChecked",
+  variant:{format:"gguf",quantization:"Q4_K_M",...(presetCancel?{id:"variant-"+"c".repeat(64)}:{})}};
 const second={...model,handle:"gguf-"+"d".repeat(64),repo:"fixture/second-model",revision:"2".repeat(40)};
 let completeModelRead;
 const detected=location.search.includes("detected");
 const checkId="2".repeat(32);
-let checking;
+let checking,cancelReply=true;
 const verified={backend:"rustyLlama",state:"available",detail:"Pinned runtime files checked. No service started.",
   provenance:{version:"fixture fork",revision:"abc123",artifactSha256:"a".repeat(64),verification:"pinnedArtifact"},
   options:[{key:"contextSize",label:"Context size",min:128,max:32768,defaultValue:4096}]};
-const inventory={backends:[
+const inventory={...(presetCancel?{nativeLocalSupported:true}:{}),backends:[
   detected?{...verified,state:"detected",detail:"Managed files present. Their contents have not been checked.",provenance:null}:verified,
   {backend:"vllm",state:"unverified",detail:"Managed vLLM was not verified.",provenance:null,options:[]}]};
 let context={scope:"linux",targetLabel:"This Linux machine",enabled:!location.search.includes("unavailable"),
@@ -50,7 +52,11 @@ async function invoke(command,args) {
   if(command==="inference_runtime_verify")return new Promise((resolve,reject)=>{
     checking={events:args.events,resolve,reject};
   });
-  if(command==="inference_runtime_cancel")return args.id===checkId;
+  if(command==="inference_runtime_cancel"){
+    if(args.id!==checkId)return false;
+    if(cancelReply==="error")throw Error("Fixture cancellation receipt unavailable.");
+    return cancelReply;
+  }
   if(command==="inference_service_status")return snapshot;
   if(command==="inference_service_watch"){serviceEvent=args.events.onmessage;return snapshot;}
   if(command==="inference_service_review")return {reviewId:"1".repeat(32),effectiveSettings:args.request.settings,memory:{
@@ -102,6 +108,7 @@ fixture.setupHandoff=()=>{
 };
 fixture.completeModels=found=>{const reply=completeModelRead;completeModelRead=null;reply(found?[model,second]:[model]);};
 fixture.checkId=()=>checking.events.onmessage({id:checkId});
+fixture.cancelReply=value=>{cancelReply=value;};
 fixture.verifyResult=(result)=>{
   if(result==="invalid")checking.resolve({...verified,provenance:{...verified.provenance,artifactSha256:undefined}});
   else if(result==="pass")checking.resolve(verified);
@@ -228,8 +235,56 @@ try{
     await check.click();
     await expectCalls(page,"inference_runtime_verify",4);
     await call(page,"checkId");
+    await call(page,"cancelReply",false);
+    await role(page,"Cancel runtime check").press("Enter");
+    await expectCalls(page,"inference_runtime_cancel",3);
+    await byText(page,"No active check matched this cancellation. Waiting for the original result.").waitFor();
+    const waiting=role(page,"Waiting for result…");
+    assert.equal(await waiting.getAttribute("aria-disabled"),"true");
+    assert.equal(await waiting.evaluate(node=>node===document.activeElement),true);
+    await waiting.press("Enter");
+    assert.equal((await calls(page,"inference_runtime_cancel")).length,3);
+    await call(page,"verifyResult","pass");
+    await byText(page,"The files matched before cancellation took effect. No service was started.").waitFor();
+    await check.click();
+    await expectCalls(page,"inference_runtime_verify",5);
+    await call(page,"checkId");
     await call(page,"verifyResult","invalid");
     await byText(page,"The runtime did not return a verified file receipt.").waitFor();
+    assert.deepEqual(errors,[]);
+    await page.close();
+  }
+  {
+    const {page,errors}=await open("services",{query:"?preset-cancel&detected"});
+    await page.waitForFunction(()=>!document.querySelector("#inference-launch-review").disabled);
+    await role(page,"Review service launch").press("Enter");
+    const dialog=role(page,"Review service launch","dialog");
+    await byText(dialog,"Save these launch choices as a preset").press("Enter");
+    await role(dialog,"Preset name","textbox").fill("Do not save");
+    await role(dialog,"Save preset").press("Enter");
+    await expectCalls(page,"inference_runtime_verify",1);
+    await call(page,"checkId");
+    await call(page,"cancelReply","error");
+    const button=dialog.locator("#inference-preset-save-button");
+    assert.equal(await button.evaluate(node=>node===document.activeElement),true);
+    await page.keyboard.press("Enter");
+    await expectCalls(page,"inference_runtime_cancel",1);
+    await byText(dialog,"The cancellation request could not be confirmed. Try Cancel again.").waitFor();
+    assert.equal(await button.evaluate(node=>node===document.activeElement),true);
+    await call(page,"cancelReply",false);
+    await page.keyboard.press("Enter");
+    await expectCalls(page,"inference_runtime_cancel",2);
+    await byText(dialog,"No active check matched this cancellation. Waiting for the original result.").waitFor();
+    assert.equal(await button.getAttribute("aria-disabled"),"true");
+    assert.equal(await button.evaluate(node=>node===document.activeElement),true);
+    await page.keyboard.press("Enter"); // Still focused, but the guarded action cannot repeat.
+    await call(page,"verifyResult","pass");
+    await byText(dialog,"The files matched before cancellation took effect. No preset was saved.").waitFor();
+    assert.equal(await button.getAttribute("aria-disabled"),"false");
+    assert.equal(await button.evaluate(node=>node===document.activeElement),true);
+    assert.deepEqual(await calls(page,"inference_runtime_cancel"),[{id:"2".repeat(32)},{id:"2".repeat(32)}]);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+    assert.equal(await page.evaluate(()=>localStorage.getItem("rusty-stack.inference-presets.v1")),null);
     assert.deepEqual(errors,[]);
     await page.close();
   }

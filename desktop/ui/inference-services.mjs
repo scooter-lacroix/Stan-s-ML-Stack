@@ -33,6 +33,7 @@ const scopes=["linux","flatpak","wsl2","windows-native"];
 const EMPTY_MODELS=Object.freeze([]);
 const activeSnapshot=snapshot=>snapshot!==null&&["starting","ready","stopping"].includes(snapshot.phase);
 const activeBenchmark=snapshot=>snapshot?.purpose==="tuning"&&activeSnapshot(snapshot);
+const runtimeCancelNoMatch="No active check matched this cancellation. Waiting for the original result.";
 const modelLabel=(id,models)=>{
   const model=models.find(item=>item.id===id);
   return model?model.label+" · "+model.variant:"Owned model "+id.slice(-12);
@@ -436,21 +437,36 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     paint();
     await operation;
   }
+  function showRuntimeCancellation(check,message) {
+    if(check!==runtimeCheck)return;
+    if(check.kind==="preset-save"&&review?.presetSaving) review.presetMessage=message;
+    else runtimeNote=message;
+    paintSelection();
+  }
   function cancelRuntime(check) {
     if(!check)return;
+    if(check.awaitingResult){
+      // Closing a pending Save review moves the same exact check's feedback
+      // to the inventory. It never retries a rejected cancellation.
+      showRuntimeCancellation(check,runtimeCancelNoMatch);
+      return;
+    }
     check.cancelling=true;
     check.discard=true;
-    if(check===runtimeCheck) {
-      runtimeNote="Cancel requested. Waiting for the file check to finish.";
-      paintSelection();
-    }
+    showRuntimeCancellation(check,"Cancel requested. Waiting for the file check to finish.");
     if(!check.id||check.cancelSent)return;
     check.cancelSent=true;
-    void Promise.resolve().then(()=>invoke("inference_runtime_cancel",{id:check.id})).catch(()=>{
+    void Promise.resolve().then(()=>invoke("inference_runtime_cancel",{id:check.id})).then(accepted=>{
+      if(check!==runtimeCheck||accepted===true)return;
+      if(accepted!==false)throw new Error("Unrecognized runtime cancellation reply");
+      // No eligible active check matched the exact ID. Its original command
+      // can still report success, failure, or cancellation; never retry it.
+      check.awaitingResult=true;
+      showRuntimeCancellation(check,runtimeCancelNoMatch);
+    }).catch(()=>{
       if(check!==runtimeCheck)return;
       check.cancelling=false;check.cancelSent=false;
-      runtimeNote="The cancellation request could not be confirmed. Try Cancel again.";
-      paintSelection();
+      showRuntimeCancellation(check,"The cancellation request could not be confirmed. Try Cancel again.");
     });
   }
   function abandonRuntime() {
@@ -465,7 +481,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   }
   async function readVerifiedRuntime(kind) {
     if(runtimeCheck)return {error:"A runtime file check is already in progress."};
-    const check={kind,id:null,cancelling:false,cancelSent:false,discard:false};
+    const check={kind,id:null,cancelling:false,cancelSent:false,discard:false,awaitingResult:false};
     runtimeCheck=check;
     runtimeNote="Checking the exact installed files…";
     paintSelection();
@@ -485,8 +501,10 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         return {error:runtimeNote};
       }
       if(check.discard){
-        runtimeNote="The files matched before cancellation took effect. No service was started.";
-        return {error:"The runtime file check was canceled. No preset was changed."};
+        const matched="The files matched before cancellation took effect.";
+        runtimeNote=matched+" No service was started.";
+        return {error:kind==="preset-save"?matched+" No preset was saved.":
+          kind==="preset-load"?matched+" No preset was loaded.":runtimeNote};
       }
       runtimeNote=verified.detail;
       return {verified};
@@ -645,16 +663,18 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     if(nodes.presetSave.hidden)return;
     const saving=review.presetSaving;
     nodes.presetName.disabled=!!saving;
-    nodes.presetSaveButton.disabled=saving?runtimeCheck?.cancelling===true:
+    const saveLocked=saving?runtimeCheck?.cancelling===true:
       !!runtimeCheck||!!presetData.error||presetData.records.length>=presetCapacity;
-    setText(nodes.presetSaveButton,saving?(runtimeCheck?.cancelling?"Cancel requested…":"Cancel preset file check"):"Save preset");
+    nodes.presetSaveButton.setAttribute("aria-disabled",String(saveLocked));
+    setText(nodes.presetSaveButton,saving?(runtimeCheck?.awaitingResult?"Waiting for result…":
+      runtimeCheck?.cancelling?"Cancel requested…":"Cancel preset file check"):"Save preset");
     if(!nodes.presetSave.hidden)setText(nodes.presetSaveStatus,review.presetMessage||
       presetData.error||presetData.records.length+" of "+presetCapacity+" presets saved. "+
       (presetData.records.length>=presetCapacity?"Remove a preset before saving another.":"Use 1–40 letters, numbers, spaces, periods, underscores or hyphens."));
   }
 
   async function savePreset() {
-    if(nodes?.presetSave.hidden||nodes?.presetSaveButton.disabled||!review?.evidence)return;
+    if(nodes?.presetSave.hidden||nodes?.presetSaveButton.getAttribute("aria-disabled")==="true"||!review?.evidence)return;
     const pending=review;
     if(pending.presetSaving){
       if(runtimeCheck?.kind==="preset-save")cancelRuntime(runtimeCheck);
@@ -799,7 +819,8 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const backends=inventory?.filter(canReviewRuntime)??[];
     nodes.runtimeCheck.hidden=!enabled||!backends.some(item=>item.backend==="rustyLlama");
     nodes.runtimeAction.setAttribute("aria-disabled",String(runtimeCheck?runtimeCheck.cancelling:locked||!!inventoryPending));
-    setText(nodes.runtimeAction,runtimeCheck?(runtimeCheck.cancelling?"Cancel requested…":"Cancel runtime check"):"Verify runtime files");
+    setText(nodes.runtimeAction,runtimeCheck?(runtimeCheck.awaitingResult?"Waiting for result…":
+      runtimeCheck.cancelling?"Cancel requested…":"Cancel runtime check"):"Verify runtime files");
     setText(nodes.runtimeStatus,runtimeNote);
     const nextSelection=JSON.stringify(backends.map(item=>item.backend));
     if (nextSelection!==selectionKey) {
@@ -961,8 +982,8 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     if (!review) return;
     const saving=review.presetSaving&&runtimeCheck?.kind==="preset-save";
     review=null;
-    if(saving)cancelRuntime(runtimeCheck);
     if (nodes?.dialog.open) nodes.dialog.close();
+    if(saving)cancelRuntime(runtimeCheck);
     paintPresets();
     if (restore&&nodes) {
       const target=[nodes.review,nodes.model,nodes.refresh].find(node=>!node.disabled&&!node.closest("[hidden]"));
