@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 
-async function runtimePage(newPage,catalog,platform,viewport={width:900,height:680}) {
+async function runtimePage(newPage,catalog,platform,viewport={width:900,height:680},sandbox="native") {
   const page=await newPage({viewport,reducedMotion:"reduce"},null);
-  await page.addInitScript(({catalog,platform}) => {
+  await page.addInitScript(({catalog,platform,sandbox}) => {
     let startup, probe;
     window.runtimeFixtureCalls=[];
     window.completeStartup=()=>startup.resolve({
-      platform,wslView:platform==="windows"?21:undefined,sandbox:"native",version:"0.1.0",catalog,runtime:{available:null,detail:"Awaiting probe."},
+      platform,wslView:platform==="windows"?21:undefined,sandbox,version:"0.1.0",catalog,runtime:{available:null,detail:"Awaiting probe."},
       capabilities:{terminal:false,cargo:false}
     });
     window.failStartup=()=>startup.reject(new Error("Fixture desktop connection unavailable."));
@@ -14,8 +14,9 @@ async function runtimePage(newPage,catalog,platform,viewport={width:900,height:6
     window.completeProbe=(success=true)=>{
       const pending=probe;
       probe=null;
-      if (success) pending.resolve({target:platform==="windows"?{kind:"wsl2",distribution:"Runtime fixture"}:{kind:"linux"},runtime:{available:true,detail:"Fixture probe ready."},capabilities:{terminal:true,cargo:true}});
-      else pending.reject({kind:"host",target:platform==="windows"?{kind:"wsl2",distribution:"Runtime fixture"}:{kind:"linux"},message:"Fixture <runtime> unavailable."});
+      const target=platform==="windows"?{kind:"wsl2",distribution:"Runtime fixture"}:{kind:sandbox==="flatpak"?"flatpakHost":"linux"};
+      if (success) pending.resolve({target,runtime:{available:true,detail:"Fixture probe ready."},capabilities:{terminal:true,cargo:true}});
+      else pending.reject({kind:"host",target,message:"Fixture <runtime> unavailable."});
     };
     window.__TAURI__={core:{invoke(command) {
       window.runtimeFixtureCalls.push(command);
@@ -24,7 +25,7 @@ async function runtimePage(newPage,catalog,platform,viewport={width:900,height:6
       if (command==="probe_runtime") return new Promise((resolve,reject)=>{probe={resolve,reject};});
       throw new Error("Unexpected runtime fixture command "+command);
     }}};
-  },{catalog,platform});
+  },{catalog,platform,sandbox});
   return page;
 }
 const button=(page,name)=>page.getByRole("button",{name,exact:true});
@@ -40,6 +41,56 @@ async function captureRoots(page) {
 }
 async function sameRoots(roots) {
   return roots.evaluate(nodes=>nodes.length>0 && nodes.every(node=>node.isConnected && node.parentElement.id==="view"));
+}
+
+const guidePaint=node=>node.evaluate(el=>{
+  const {color,backgroundColor,borderTopColor,cursor,transform}=getComputedStyle(el);
+  return {color,backgroundColor,borderTopColor,cursor,transform};
+});
+async function verifyUnavailableGuidePaint(page,next,pause) {
+  const step=page.locator('.guide-steps button[data-step="0"]');
+  const ordinary={color:"rgb(170, 167, 161)",backgroundColor:"rgb(32, 33, 34)",borderTopColor:"rgb(69, 70, 70)",
+    cursor:"not-allowed",transform:"none"};
+  for (const forcedColors of ["none","active"]) {
+    await page.emulateMedia({forcedColors,reducedMotion:"reduce"});
+    let expected=ordinary;
+    if (forcedColors==="active") {
+      assert.equal(await page.evaluate(()=>matchMedia("(forced-colors: active)").matches),true);
+      // Let Chromium resolve the system palette rather than guessing RGB.
+      const system=await page.evaluate(()=>{
+        const reference=document.createElement("button");
+        reference.className="button";
+        reference.disabled=true;
+        document.body.append(reference);
+        try {
+          const {color,borderTopColor}=getComputedStyle(reference);
+          const {backgroundColor}=getComputedStyle(document.documentElement);
+          return {color,backgroundColor,borderTopColor};
+        } finally {reference.remove();}
+      });
+      expected={...ordinary,...system};
+    }
+    await page.mouse.move(0,0);
+    for (const control of [next,pause,step]) {
+      assert.deepEqual(await guidePaint(control),expected);
+      await control.hover();
+      assert.deepEqual(await guidePaint(control),expected,"An unavailable Guide control must not switch to the active hover colors.");
+    }
+    await next.hover();
+    await page.mouse.down();
+    try {
+      assert.deepEqual(await guidePaint(next),expected,"An unavailable Continue must not shift when pressed.");
+    } finally {await page.mouse.up();}
+    await page.mouse.move(0,0);
+    await page.locator("#view").focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await focused(pause),true,"The unavailable control stays reachable by keyboard.");
+    assert.deepEqual(await pause.evaluate(node=>{
+      const {outlineWidth,outlineOffset,outlineStyle}=getComputedStyle(node);
+      return [node.matches(":focus-visible"),outlineWidth,outlineOffset,outlineStyle];
+    }),[true,"2px","3px","solid"]);
+  }
+  await page.emulateMedia({forcedColors:"none",reducedMotion:"reduce"});
 }
 
 async function verifyGuideStartup(newPage,origin,catalog) {
@@ -63,6 +114,7 @@ async function verifyGuideStartup(newPage,origin,catalog) {
     assert.equal(await next.getAttribute("aria-disabled"),"true");
     assert.equal(await pause.getAttribute("aria-disabled"),"true");
     assert.equal(await page.locator("#host-guide-step").isDisabled(),true);
+    await verifyUnavailableGuidePaint(page,next,pause);
     for (const control of [next,pause]) {
       await control.focus();
       await page.keyboard.press("Enter");
@@ -109,6 +161,7 @@ async function verifyGuideStartup(newPage,origin,catalog) {
     await unknown.goto(origin+"/#guide");
     await unknown.evaluate(()=>window.completeStartup());
     await unknown.getByText(/could not identify this guide’s target/).waitFor();
+    assert.equal(await unknown.locator("#guide-platform-list").evaluate(list=>list.hidden && list.childElementCount===0),true);
     assert.equal(await button(unknown,"Continue").getAttribute("aria-disabled"),"true");
     await button(unknown,"Continue").focus();
     await unknown.keyboard.press("Enter");
@@ -148,8 +201,47 @@ async function verifyGuideStartupFocus(newPage,origin,catalog) {
   }
 }
 
+async function verifyFlatpakGuideStartup(newPage,origin,catalog) {
+  const page=await runtimePage(newPage,catalog,"linux",{width:600,height:480},"flatpak");
+  try {
+    const host={step:0,skipped:true,finished:false}, linux={step:3,skipped:false,finished:true};
+    await page.addInitScript(({host,linux})=>{
+      localStorage.setItem("rusty-stack.guide.v2.flatpak-host",JSON.stringify(host));
+      localStorage.setItem("rusty-stack.guide.v2.linux",JSON.stringify(linux));
+    },{host,linux});
+    await page.goto(origin+"/#guide");
+    await page.getByText("Waiting for Rusty Stack to load your guide progress.",{exact:true}).waitFor();
+    const list=await page.locator("#guide-platform-list").elementHandle();
+    const pending=await button(page,"Continue").elementHandle();
+    assert.equal(await list.evaluate(node=>node.hidden && node.childElementCount===0),true);
+    assert.equal(await pending.getAttribute("aria-disabled"),"true");
+    await pending.focus();
+    await page.keyboard.press("Enter");
+    assert.equal(await focused(pending),true);
+    assert.deepEqual(await storedCheckpoint(page,"flatpak-host"),host);
+    assert.deepEqual(await calls(page),["startup"]);
+
+    await page.evaluate(()=>window.completeStartup());
+    await page.getByText(/The Flatpak is the desktop interface/).waitFor();
+    assert.equal(await list.evaluate(node=>node.isConnected && !node.hidden && node.childElementCount>0),true);
+    assert.equal(await focused(pending),true);
+    assert.equal(await pending.getAttribute("aria-disabled"),null);
+    assert.equal(await page.getByRole("list",{name:"Guide steps",exact:true}).count(),0);
+    assert.equal(await page.locator("#windows-execution-target").count(),0);
+    await page.evaluate(()=>window.completeProbe());
+    await page.keyboard.press("Enter");
+    await lesson(page,"Connect the Rusty Stack CLI").waitFor();
+    assert.deepEqual(await storedCheckpoint(page,"flatpak-host"),{step:1,skipped:false,finished:false});
+    assert.deepEqual(await storedCheckpoint(page,"linux"),linux);
+    assert.equal(await storedCheckpoint(page,"flatpak"),null);
+    assert.equal(await storedCheckpoint(page,"wsl2"),null);
+    assert.deepEqual(await calls(page),["startup","probe_runtime"],"Advancing the Flatpak Guide must not start another probe, approve a WSL guest, or start an install.");
+  } finally {await page.close();}
+}
+
 export async function verifyStableRuntimeViews(newPage,origin,catalog) {
   await verifyGuideStartup(newPage,origin,catalog);
+  await verifyFlatpakGuideStartup(newPage,origin,catalog);
   await verifyGuideStartupFocus(newPage,origin,catalog);
   const page=await runtimePage(newPage,catalog,"linux");
   try {
@@ -229,6 +321,7 @@ export async function verifyStableRuntimeViews(newPage,origin,catalog) {
     assert.equal(await focused(next),true);
     assert.equal(await sameRoots(guideRoots),true);
     assert.equal(await next.getAttribute("aria-disabled"),null,"The same Continue becomes available after the WSL checkpoint is known.");
+    assert.equal((await guidePaint(next)).cursor,"pointer","Ready Guide actions keep the normal affordance.");
     assert.equal(await button(windows,"WSL connection not reviewed").count(),1);
     await next.click();
     await lesson(windows,"Connect the Rusty Stack CLI").waitFor();

@@ -177,6 +177,16 @@ dialog h2{font-size:1.55rem;line-height:1.13;letter-spacing:-.04em}
 @media(max-width:450px){.temporal-controls-grid{grid-template-columns:1fr}}
 @media(forced-colors:active){.native-target-picker select{background:Field;color:FieldText;border-color:FieldText}.orientation-dismiss{color:CanvasText;background:Canvas;border:1px solid CanvasText}.orientation-code{color:CanvasText}}
 @media(forced-colors:active){.step-link[aria-current=step]{background:Canvas;color:CanvasText;border-inline-start-color:Highlight;text-decoration:underline}.step-link .step-no{color:inherit}}
+/* Host checkpoint buttons stay focusable while awaiting their target. */
+#view > :is([data-guide-controls],.guide-layout) button:is([data-step],[data-action="skip"],[data-action="finish"])[aria-disabled="true"]{
+  cursor:not-allowed;background:#202122;color:#aaa7a1;border-color:#454646;transform:none
+}
+#view > .guide-layout .step-link[data-step][aria-disabled="true"] .step-no{color:inherit}
+@media(forced-colors:active){
+  #view > :is([data-guide-controls],.guide-layout) button:is([data-step],[data-action="skip"],[data-action="finish"])[aria-disabled="true"]{
+    background:Canvas;color:GrayText;border-color:GrayText
+  }
+}
 .guide-intro-actions{margin:-.3rem 0 .7rem;display:flex;align-items:center;justify-content:space-between;gap:.55rem;color:var(--subtle);font-size:.78rem}.guide-intro-actions .button{min-height:2.1rem;font-size:.78rem}
 .control-room-head{display:flex;justify-content:space-between;align-items:flex-end;gap:1rem;max-width:none;margin-bottom:1.12rem}
 .control-room-head h1{font-size:clamp(2.1rem,3vw,3.1rem);margin-bottom:0}.target-stamp{text-align:end;min-width:0}.target-stamp .instrument-label{justify-content:flex-end}

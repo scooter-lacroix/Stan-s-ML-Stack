@@ -402,9 +402,12 @@ function syncGuide() {
     guideCheckpoint=checkpoint;
   }
   if (step === 0 && guideScope !== scope) {
-    document.getElementById("guide-platform-list").innerHTML = guidePlatformList(state);
+    const list=view.querySelector("#guide-platform-list");
+    const tips=guidePlatformList(state);
+    list.innerHTML=tips;
+    if (list.hidden!==!tips) list.hidden=!tips;
     if (state.platform==="windows" && !view.querySelector("#windows-execution-target")) {
-      document.getElementById("guide-platform-list").insertAdjacentHTML("beforebegin",targetPicker());
+      list.insertAdjacentHTML("beforebegin",targetPicker());
     }
     guideScope = scope;
   }

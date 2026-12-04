@@ -279,8 +279,11 @@ function guideNote(state,action) {
 
 function guideBody(state, step) {
   switch (step) {
-    case 0: return (state.platform==="windows"?windowsTargetPicker(state.windowsTarget):'')+'<p class="quiet">A terminal is a window where you type a command and press Enter to run it. First, open the one that will run your ML tools. The app does not install drivers, Rust, or WSL on launch.</p><ul id="guide-platform-list">'
-      + guidePlatformList(state) + '</ul>';
+    case 0: {
+      const tips=guidePlatformList(state);
+      return (state.platform==="windows"?windowsTargetPicker(state.windowsTarget):'')+'<p class="quiet">A terminal is a window where you type a command and press Enter to run it. First, open the one that will run your ML tools. The app does not install drivers, Rust, or WSL on launch.</p>'
+        + '<ul id="guide-platform-list"'+(tips?"":" hidden")+'>'+tips+'</ul>';
+    }
     case 1: return '<p class="quiet">CLI means command-line interface: the Rusty Stack tool you can run by name in the terminal. It inspects and installs your ML tools. Cargo, Rust’s package manager, installs the CLI when it is missing.</p>'
       + '<ul><li>In the target terminal, run <code>cargo --version</code>. If Cargo is missing, enter <code>rust-lang.org/tools/install/</code> in your browser and follow the Linux or WSL instructions inside that same environment. Reopen its terminal and try the version check again.</li>'
       + '<li>Use <code>cargo install rusty-stack --locked</code>, or open the terminal below. It can take several minutes. Leave the terminal open until Cargo finishes.</li>'
