@@ -6,7 +6,7 @@ import {fixtureBrowserOptions} from "./chromium-sandbox.mjs";
 const require=createRequire(import.meta.url);
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||"playwright");
 const html='<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Preferences fixture</title><link rel="stylesheet" href="/app.css"><link rel="stylesheet" href="/preferences.css"></head><body><main id="view"></main><p id="fixture-announcement" aria-live="polite"></p><section data-report-stream="output" aria-label="Output fixture"><pre class="output">Raw log line</pre></section><script type="module" src="/fixture.mjs"></script></body></html>';
-const fixture='import {createPreferences} from "./preferences.mjs";const view=document.querySelector("#view");const context={platform:"windows",sandbox:"native",target:localStorage.getItem("fixture-target")||"native",canChangeTarget:true}; const guide={"windows-native":{step:2,skipped:true,finished:false},wsl2:{step:1,skipped:false,finished:false}}; const calls=[];const app=createPreferences({storage:{getItem:key=>localStorage.getItem(key),setItem:(...args)=>{if(window.denyStorage)throw Error("denied");localStorage.setItem(...args);}},getContext:()=>({...context,cli:{verify:true,benchmark:true,install:true}}),setRuntimeTarget:value=>{if(!context.canChangeTarget)return false;context.target=value; localStorage.setItem("fixture-target",value);calls.push(["target",value]);return true;},getGuide:scope=>guide[scope],resetGuide:scope=>{calls.push(["reset-guide",scope]);guide[scope]={step:0,skipped:false,finished:false};return true;},restoreGuide:(scope,prior)=>{calls.push(["restore-guide",scope]);guide[scope]=prior;return true;},openGuide:scope=>calls.push(["open-guide",scope]),announce:message=>document.querySelector("#fixture-announcement").textContent=message});for(const type of ["click","change","input","submit","keydown"])view.addEventListener(type,e=>app.handle(e)); app.mount(view);window.fixture={defaults:scope=>app.defaultsFor(scope),snapshot:()=>app.snapshot(),context,guide,calls,refresh:()=>app.mount(view)};';
+const fixture='import {createPreferences} from "./preferences.mjs";const view=document.querySelector("#view");const context={platform:"windows",sandbox:"native",target:localStorage.getItem("fixture-target")||"native",canChangeTarget:true}; const guide={"windows-native":{step:2,skipped:true,finished:false},wsl2:{step:1,skipped:false,finished:false}};for(const scope of Object.keys(guide))guide[scope]=JSON.parse(localStorage.getItem("fixture-guide-"+scope))??guide[scope];const updateGuide=(scope,next)=>{guide[scope]=next;try{if(window.denyGuideStorage)throw Error("denied");localStorage.setItem("fixture-guide-"+scope,JSON.stringify(next));return "saved";}catch{return "sessionOnly";}}; const calls=[];const app=createPreferences({storage:{getItem:key=>localStorage.getItem(key),setItem:(...args)=>{if(window.denyStorage)throw Error("denied");localStorage.setItem(...args);}},getContext:()=>({...context,cli:{verify:true,benchmark:true,install:true}}),setRuntimeTarget:value=>{if(!context.canChangeTarget)return false;context.target=value; localStorage.setItem("fixture-target",value);calls.push(["target",value]);return true;},getGuide:scope=>guide[scope],resetGuide:scope=>{calls.push(["reset-guide",scope]);return updateGuide(scope,{step:0,skipped:false,finished:false});},restoreGuide:(scope,prior)=>{calls.push(["restore-guide",scope]);return updateGuide(scope,prior);},openGuide:scope=>calls.push(["open-guide",scope]),announce:message=>document.querySelector("#fixture-announcement").textContent=message});for(const type of ["click","change","input","submit","keydown"])view.addEventListener(type,e=>app.handle(e)); app.mount(view);window.fixture={defaults:scope=>app.defaultsFor(scope),snapshot:()=>app.snapshot(),context,guide,calls,refresh:()=>app.mount(view)};';
 const files=new Set(["app.css","preferences.css","preferences.mjs","text.mjs","workbench.mjs","reports.mjs"]);
 const server=createServer(async(req,res)=>{
   const file=req.url.slice(1);
@@ -103,17 +103,69 @@ try {
   await page.keyboard.press("Escape");
   assert.equal(await button("Restart this guide").evaluate(node=>node===document.activeElement),true);
   assert.deepEqual(await hostActions(),[]);
-  await button("Restart this guide").click();
-  await button("Restart guide").click();
-  assert.deepEqual(await page.evaluate(()=>[fixture.guide.wsl2.step,fixture.guide["windows-native"].step]),[0,2]);
-  await button("Undo guide restart").click();
-  assert.equal(await page.evaluate(()=>fixture.guide.wsl2.step),1);
+  const guideReceipt=page.locator("#pref-guide-notice");
+  const guideValue=page.locator(".preferences-group").filter({
+    has:page.getByRole("heading",{name:"Guided setup",exact:true})
+  }).locator(".preferences-value");
+  const guideOwner=button("Restart this guide");
+  const ownsFocus=locator=>locator.evaluate(node=>node===document.activeElement);
+  const guideState=()=>page.evaluate(()=>[fixture.guide.wsl2.step,
+    JSON.parse(localStorage.getItem("fixture-guide-wsl2"))?.step,
+    fixture.guide["windows-native"].step, fixture.context.target]);
+  async function restartGuideWithKeyboard(){
+    await guideOwner.press("Enter");
+    assert.equal(await ownsFocus(button("Cancel")),true);
+    await page.keyboard.press("Tab");
+    assert.equal(await ownsFocus(button("Restart guide")),true);
+    await page.keyboard.press("Enter");
+    assert.equal(await ownsFocus(guideOwner),true,"Restart hands focus back to the exact Guide entry.");
+  }
+  async function undoGuideWithKeyboard(){
+    await button("Undo guide restart").press("Enter");
+    assert.equal(await ownsFocus(guideOwner),true,"Undo hands focus back to the exact Guide entry.");
+  }
+  await restartGuideWithKeyboard();
+  assert.deepEqual(await guideState(),[0,0,2,"wsl2"]);
+  assert.equal(await guideValue.textContent(),"Step 1.");
+  await undoGuideWithKeyboard();
+  assert.deepEqual(await guideState(),[1,1,2,"wsl2"]);
+  assert.equal(await guideReceipt.textContent(),"Previous guide progress was restored and saved on this device.");
+  assert.equal(await guideReceipt.getAttribute("role"),null,"Only the shared announcer speaks the outcome.");
+
+  await page.evaluate(()=>{window.denyGuideStorage=true;});
+  await restartGuideWithKeyboard();
+  const sessionReset="This guide was reset to step one for this session only. Reopening Rusty Stack may return to the last saved step.";
+  assert.equal(await guideReceipt.textContent(),sessionReset);
+  assert.equal(await page.locator("#fixture-announcement").textContent(),sessionReset);
+  assert.equal(await guideValue.textContent(),"Step 1.");
+  assert.deepEqual(await guideState(),[0,1,2,"wsl2"]);
+  assert.equal(await page.locator(".preferences-status").textContent(),"","A guide-only denial is not a preference storage failure.");
+  await button("Undo guide restart").waitFor();
+  await page.reload();
+  assert.equal(await guideValue.textContent(),"Step 2.","Reopening after denied Restart loads the last durable checkpoint.");
+  assert.deepEqual(await guideState(),[1,1,2,"wsl2"]);
+  assert.equal(await guideReceipt.count(),0,"An old session receipt is not replayed.");
+  assert.equal(await button("Undo guide restart").count(),0,"Undo remains session-local.");
+
+  // First restart successfully, then deny only the separate Undo write.
+  await restartGuideWithKeyboard();
+  assert.deepEqual(await guideState(),[0,0,2,"wsl2"]);
+  await page.evaluate(()=>{window.denyGuideStorage=true;});
+  await undoGuideWithKeyboard();
+  const sessionUndo="Previous guide progress was restored for this session. Rusty Stack could not save the restore.";
+  assert.equal(await guideReceipt.textContent(),sessionUndo);
+  assert.equal(await page.locator("#fixture-announcement").textContent(),sessionUndo);
+  assert.deepEqual(await guideState(),[1,0,2,"wsl2"]);
+  await page.reload();
+  assert.equal(await guideValue.textContent(),"Step 1.","Reopening after denied Undo retains the successfully stored restart.");
+  assert.deepEqual(await guideState(),[0,0,2,"wsl2"]);
+  assert.equal(await guideReceipt.count(),0);
   await button("Review reset").click();
   await button("Restore defaults").click();
   assert.equal(await select("Runtime target").inputValue(),"wsl2");
   assert.equal(await select("Motion").inputValue(),"system");
   assert.equal(await select("Verification mode").inputValue(),"core");
-  assert.equal(await page.evaluate(()=>fixture.guide.wsl2.step),1);
+  assert.deepEqual(await guideState(),[0,0,2,"wsl2"],"Resetting ordinary preferences leaves the durable guide checkpoint unchanged.");
   await button("Undo last preference change").click();
   assert.equal(await select("Verification mode").inputValue(),"enhanced");
   await page.evaluate(()=>{window.denyStorage=true;});

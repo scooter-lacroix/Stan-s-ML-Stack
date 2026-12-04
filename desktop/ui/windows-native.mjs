@@ -131,8 +131,8 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   const inventoryNeedsRefresh = () => loadState==="ready" && discovery.size!==recipes.size;
 
   function saveGuide() {
-    try { localStorage.setItem(guideKey,JSON.stringify(guide)); }
-    catch { /* It is still possible to finish setup in this session. */ }
+    try { localStorage.setItem(guideKey,JSON.stringify(guide)); return true; }
+    catch { return false; } // The in-session checkpoint still works.
   }
   function changed(message="") {
     if (!active()) return;
@@ -782,10 +782,9 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   function guideState() { return {...guide}; }
   function setGuide(next) {
     if (!next || !Number.isInteger(next.step) || next.step<0 || next.step>=steps.length ||
-        typeof next.skipped!=="boolean" || typeof next.finished!=="boolean") return false;
+        typeof next.skipped!=="boolean" || typeof next.finished!=="boolean") return "refused";
     Object.assign(guide,{step:next.step,skipped:next.skipped,finished:next.finished});
-    saveGuide();
-    return true;
+    return saveGuide()?"saved":"sessionOnly";
   }
   return {mount,checksShell,handle,deactivate,info,checksButtonInfo,guideState,setGuide,leaveRoute,blocksSwitch:()=>Boolean(confirmation||job),
     input(value) { query=value.slice(0,100); filter(); },

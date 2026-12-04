@@ -196,9 +196,10 @@ function canSwitchTarget() {
   return !(state.wslSwitching || state.platform==="windows"&&state.probing || modelRoutes.busy() || state.hostBusy || state.job || state.checkCancellationPending || state.handoff || state.launching || state.terminalReceipt || modal.open || windowsView?.blocksSwitch());
 }
 function setGuideCheckpoint(scope,next) {
-  if (!scope || scope!==activeScope() || !validGuide(next)) return false;
-  if (scope==="windows-native") return windowsView?.setGuide(next)??false;
-  state.guide={...next}; saveGuide(); return true;
+  if (!scope || scope!==activeScope() || state.wslSwitching || !validGuide(next)) return "refused";
+  if (scope==="windows-native") return windowsView?.setGuide(next)??"refused";
+  state.guide={...next};
+  return saveGuide()?"saved":"sessionOnly";
 }
 const preferences=createPreferences({
   announce,

@@ -71,11 +71,13 @@ const group=(title,body,contents)=>'<section class="surface preferences-group">'
  * UI-only preference state. Host adapters own the existing permission/target
  * checks and guide state; this module never invokes a command on its own.
  * getContext(): {platform,sandbox,target,canChangeTarget,cli?:{verify,benchmark,install}}
- * getGuide(scope): {step,skipped,finished} | null; resetGuide/restoreGuide return bool.
+ * getGuide(scope): {step,skipped,finished} | null.
+ * resetGuide/restoreGuide return "saved", "sessionOnly", or "refused".
  */
 export function createPreferences({storage=defaultStorage,root=document.documentElement,announce=()=>{},
-  getContext=()=>({}),setRuntimeTarget=()=>false,getGuide=()=>null,resetGuide=()=>false,restoreGuide=()=>false,openGuide=()=>false}={}) {
-  let preferences=defaultPreferences(),persistence="",undo=null,review=null;
+  getContext=()=>({}),setRuntimeTarget=()=>false,getGuide=()=>null,
+  resetGuide=()=>"refused",restoreGuide=()=>"refused",openGuide=()=>false}={}) {
+  let preferences=defaultPreferences(),persistence="",undo=null,review=null,guideNotice=null;
   let mounted=null,currentMarkup="",environmentScope=null;
   // A pending named choice belongs to this visit and scope, not to defaults or storage.
   let environmentDraft=null;
@@ -108,6 +110,12 @@ export function createPreferences({storage=defaultStorage,root=document.document
       persistence="Changes are saved on this device.";
     } catch { persistence="Storage unavailable. Your changes apply for this session only."; }
     announce(message+" "+persistence);
+  }
+  function reportGuide(scope,message) {
+    // Keep guide storage separate from app preference storage. The shared
+    // announcer speaks once; this plain paragraph remains available to read.
+    guideNotice={scope,message};
+    announce(message);
   }
   function currentContext() {
     const context=getContext()||{};
@@ -142,8 +150,9 @@ export function createPreferences({storage=defaultStorage,root=document.document
     }
     if (guide) {
       const guideStatus=guide.finished?"Guide completed.":guide.skipped?"Paused at step "+(guide.step+1)+".":"Step "+(guide.step+1)+".";
-      blocks.push(group("Guided setup","Guide progress is separate from installation and saved for the current target.",
-        '<p class="preferences-value">'+esc(guide.finished?"Ready to reopen the completed guide.":guideStatus)+'</p><div class="actions">'
+      blocks.push(group("Guided setup","Guide progress is separate from installation and belongs to the current target.",
+        '<p class="preferences-value">'+esc(guide.finished?"Ready to reopen the completed guide.":guideStatus)+'</p>'
+        +(guideNotice?'<p id="pref-guide-notice">'+esc(guideNotice.message)+'</p>':"")+'<div class="actions">'
         +action(guide.finished?"Reopen guide":"Resume guide","open-guide")+action("Restart this guide","review-guide")+'</div>'));
     }
     blocks.push(group("Reset preferences","Restore this app’s appearance and future operation defaults only. Your selected runtime, guide progress, files and installed tools stay unchanged.",
@@ -178,6 +187,7 @@ export function createPreferences({storage=defaultStorage,root=document.document
   function render(next=mounted) {
     if (!next) return;
     const {context,scope}=currentContext();
+    if (guideNotice?.scope!==scope) guideNotice=null;
     const priorEnvironmentScope=environmentScope;
     environmentScope=editableEnvironment(context,scope)?scope:null;
     if (environmentDraft?.scope!==environmentScope) environmentDraft=null;
@@ -240,10 +250,12 @@ export function createPreferences({storage=defaultStorage,root=document.document
         }
         else {
           const prior=reviewed.scope===scope?getGuide(scope):null;
-          if (prior&&resetGuide(scope)) {
+          const result=prior?resetGuide(scope):"refused";
+          if (result==="saved"||result==="sessionOnly") {
             undo={kind:"guide",scope,previous:snapshot(prior)};
-            announce("This guide was reset to step one.");
-          } else announce("The guide changed since review. Review it again.");
+            reportGuide(scope,result==="saved"?"This guide was reset to step one and saved on this device."
+              :"This guide was reset to step one for this session only. Reopening Rusty Stack may return to the last saved step.");
+          } else reportGuide(scope,"The guide could not be reset. Review the current guide again.");
         }
       }
       render();
@@ -253,11 +265,14 @@ export function createPreferences({storage=defaultStorage,root=document.document
     if (verb==="undo"&&undo&&(undo.kind==="preferences"||undo.scope===scope)) {
       const previous=undo;
       if (previous.kind==="guide") {
-        if (!restoreGuide(previous.scope,snapshot(previous.previous))) {
-          announce("Unable to restore guide progress. Nothing else was changed.");
+        const result=restoreGuide(previous.scope,snapshot(previous.previous));
+        if (result!=="saved"&&result!=="sessionOnly") {
+          reportGuide(scope,"Unable to restore guide progress. Nothing else was changed.");
+          render();
           return;
         }
-        announce("Previous guide progress restored.");
+        reportGuide(scope,result==="saved"?"Previous guide progress was restored and saved on this device."
+          :"Previous guide progress was restored for this session. Rusty Stack could not save the restore.");
       } else write(previous.previous,"Previous app preferences restored.",false);
       undo=null;
       render();
@@ -299,5 +314,5 @@ export function createPreferences({storage=defaultStorage,root=document.document
     if (event.type==="click"&&button&&!button.disabled) { perform(button.dataset.preferenceAction); return true; }
     return false;
   }
-  return {mount:render,handle,unmount(){mounted=null;currentMarkup="";review=null;environmentDraft=null;environmentScope=null;},defaultsFor,snapshot:()=>snapshot(preferences)};
+  return {mount:render,handle,unmount(){mounted=null;currentMarkup="";review=null;guideNotice=null;environmentDraft=null;environmentScope=null;},defaultsFor,snapshot:()=>snapshot(preferences)};
 }
