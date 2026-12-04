@@ -641,16 +641,21 @@ async function refresh(allowWslReview=false) {
   }
 }
 
-function renderSelection() {
-  if (!catalogMount) return;
-  const {count,clear,review,conflicted,hiddenSelected,rows} = catalogMount;
-  const selected = state.selected.size;
-  const label = selected + " selected" + (selected ? " across all filters" : "");
-  writeText(count,label);
+function renderHiddenSelection({hiddenSelected,rows}) {
   let hidden=0;
   for (const id of state.selected) if (rows.get(id)?.card.hidden) hidden++;
   if (hiddenSelected.hidden!==(hidden===0)) hiddenSelected.hidden=hidden===0;
   if (hidden) writeText(hiddenSelected,hidden+(hidden===1?" selection is":" selections are")+" hidden by filters.");
+}
+
+function renderSelection() {
+  const mount=catalogMount;
+  if (!mount) return;
+  const {count,clear,review,conflicted} = mount;
+  const selected = state.selected.size;
+  const label = selected + " selected" + (selected ? " across all filters" : "");
+  writeText(count,label);
+  renderHiddenSelection(mount);
   setDisabled(clear,!selected);
   setDisabled(review,!selected || conflicted || !canLaunch(state,"update"));
 }
@@ -725,19 +730,25 @@ function syncCatalog() {
     mount.status.hidden=!notice;
     mount.notice=notice;
   }
-  filterCatalog();
+  filterCatalog(mount);
+  renderSelection();
   mount.library.refreshDetail();
 }
 
-function filterCatalog() {
-  const mount=catalogMount;
-  if (!mount) return;
+function filterCatalog(mount) {
   const empty=mount.rows.size?"No components match this search or category."
     :state.startup==="loading"?"Loading the local component catalog…"
     :state.startup==="error"?"The runtime did not load the component library. Select Refresh connection to try again."
     :"No catalog received from the desktop runtime.";
   mount.library.filter(state.query,state.category,empty);
-  renderSelection();
+}
+
+function updateCatalogFilters() {
+  const mount=catalogMount;
+  if (!mount) return;
+  filterCatalog(mount);
+  // Filtering can hide checked rows but does not change selection or host access.
+  renderHiddenSelection(mount);
 }
 
 function rememberObservation(ticket,label,outcome,mode,structured) {
@@ -933,7 +944,7 @@ view.addEventListener("input", event => {
   if (target.id === "catalog-search" && nativeSelected()) { windowsView?.input(target.value); return; }
   if (target.id === "catalog-search") {
     state.query = target.value.slice(0,100);
-    filterCatalog();
+    updateCatalogFilters();
   }
 });
 view.addEventListener("change", event => {
@@ -947,7 +958,7 @@ view.addEventListener("change", event => {
   if (target.id === "catalog-category") {
     if (nativeSelected()) { windowsView?.category(target.value); return; }
     state.category = target.value;
-    filterCatalog();
+    updateCatalogFilters();
   }
   const id = target.dataset.component;
   if (catalogMount?.rows.get(id)?.checkbox === target) {

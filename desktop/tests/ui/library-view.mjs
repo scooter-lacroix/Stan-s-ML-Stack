@@ -150,7 +150,19 @@ export async function verifyLibraryFilterStatus(page,{searchName,total,emptyText
     const rows=[...list.children], selection=get("selection-count")?.closest('[role="status"]');
     const controller=new AbortController();
     const opts={signal:controller.signal};
-    let writes=0, other=0, inputs=0, categories=0, untrusted=0;
+    let writes=0, other=0, inputs=0, categories=0, untrusted=0, stableSelectionReads=0;
+    const guardedSelection=[
+      [get("selection-count"),Node.prototype,"textContent"],
+      [document.querySelector('[data-action="clear"]'),HTMLButtonElement.prototype,"disabled"],
+      [document.querySelector('[data-terminal="update"]'),HTMLButtonElement.prototype,"disabled"]
+    ].filter(([node])=>node);
+    for (const [node,prototype,key] of guardedSelection) {
+      const {get:readProperty,set:writeProperty}=Object.getOwnPropertyDescriptor(prototype,key);
+      Object.defineProperty(node,key,{configurable:true,
+        get(){stableSelectionReads++;return readProperty.call(this);},
+        set(value){writeProperty.call(this,value);}
+      });
+    }
     const read=(records)=>{
       for (const {target} of records) if (tally.contains(target)) writes++; else other++;
     };
@@ -168,10 +180,13 @@ export async function verifyLibraryFilterStatus(page,{searchName,total,emptyText
           retained:tally===get("library-results-count") && search===get("catalog-search") &&
             category===get("catalog-category") && list===get("catalog-list") && list.children.length===rows.length &&
             rows.every((row,index)=>row===list.children[index]),
-          writes,other,inputs,categories,untrusted,calls:window.fixtureCalls.length,
+          writes,other,inputs,categories,untrusted,stableSelectionReads,calls:window.fixtureCalls.length,
           dialog:Boolean(document.querySelector("dialog[open]"))};
       },
-      stop(){observer.disconnect();controller.abort();},
+      stop(){
+        observer.disconnect();controller.abort();
+        for (const [node,,key] of guardedSelection) delete node[key];
+      },
     };
   });
   const snapshot=()=>witness.evaluate(probe=>probe.snapshot());
@@ -198,6 +213,8 @@ export async function verifyLibraryFilterStatus(page,{searchName,total,emptyText
       const next=await snapshot();
       verify(next,visible,active,ids);
       assert.equal(next.writes-previous.writes,visible===shown?0:1,"Write the one live status only when the visible count changes.");
+      assert.equal(next.stableSelectionReads,previous.stableSelectionReads,
+        "Filtering must not recalculate the unchanged selection count or action availability.");
       assert.equal(next.inputs,inputs);
       assert.equal(next.categories,categories);
       shown=visible;
