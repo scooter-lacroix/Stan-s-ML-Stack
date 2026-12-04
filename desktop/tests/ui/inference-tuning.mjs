@@ -29,7 +29,7 @@ const origin="http://rusty-tuning.test";
 const browser=process.env.TUNING_TEST_ENGINE==="wpe"?await webkit.launch():
   await chromium.launch(fixtureBrowserOptions());
 
-async function open(width,empty,resourceState="healthy") {
+async function open(width,empty,resourceState="healthy",targetChoices=null) {
   const page=await browser.newPage({viewport:{width,height:640},reducedMotion:"reduce"});
   page.setDefaultTimeout(5000);
   await page.route("**/*",async route=>{
@@ -38,7 +38,7 @@ async function open(width,empty,resourceState="healthy") {
     await route.fulfill({status:200,contentType:asset.type,
       headers:{"content-security-policy":"default-src 'self'; object-src 'none'; base-uri 'none'"},body:asset.data});
   });
-  await page.addInitScript(({empty,resourceState})=>{
+  await page.addInitScript(({empty,resourceState,targetChoices})=>{
     const fingerprints={modelReceiptSha256:"a".repeat(64),runtimeSha256:"b".repeat(64),hardwareSha256:"c".repeat(64),environmentSha256:"d".repeat(64)};
     const fixed=(threads=8)=>({settings:[{parameter:"cpuThreads",value:threads}]});
     const target={id:"local-model",model:"Local fixture model",backend:"llamaCpp",runtime:"Verified fixture runtime",
@@ -49,9 +49,12 @@ async function open(width,empty,resourceState="healthy") {
       cgroupHeadroomBytes:resourceState==="pressure"?0:null,
       cgroupState:resourceState==="unknown"?"unavailable":resourceState==="pressure"?"limited":"noVisibleLimit",
       requiresAcknowledgement:resourceState!=="healthy"};
-    let seq=0,latest=null,profile=null,active=null;
+    let seq=0,latest=null,profile=null,active=null,eligible=[target];
     const fixture=window.tuningFixture={
-      empty,calls:[], pending:()=>active!==null,
+      empty,calls:[],previews:[],pending:()=>active!==null,
+      setTargets(entries) {
+        eligible=entries.map(([id,maxContextTokens])=>({...target,id,maxContextTokens,model:"Fixture "+id}));
+      },
       changeIdentity(){target.fingerprint={...target.fingerprint,environmentSha256:"e".repeat(64)};},
       finish({cancelled,shortened=false}){
         if(!active)throw new Error("No isolated test run");
@@ -71,16 +74,19 @@ async function open(width,empty,resourceState="healthy") {
         const copy=raw=>JSON.parse(JSON.stringify(raw));
         switch(command){
           case "inference_tuning_inventory": return fixture.empty?{targets:[],unavailable:"noVerifiedTarget",profiles:[]}:
-            {targets:[copy(target)],profiles:profile?[profile]:[],unavailable:null};
+            {targets:eligible.map(copy),profiles:profile?[profile]:[],unavailable:null};
           case "inference_tuning_preview": {
-            const {request}=args;
-            if(request.targetId!==target.id)throw new Error("Bad fixture scope");
+            const {request}=args, selected=eligible.find(item=>item.id===request.targetId);
+            const {promptTokens,generateTokens,repeats}=request.workload;
+            if(!selected||promptTokens+generateTokens>selected.maxContextTokens||promptTokens<16||generateTokens<1||repeats<2)
+              throw new Error("Bad fixture workload or scope");
+            fixture.previews.push(copy(request));
             const cases=[{kind:"baseline",profile:fixed()}];
             if(request.search.kind==="sweep"){
               for(const threads of request.search.alternatives)cases.push({kind:"candidate",profile:fixed(threads)});
               cases.push({kind:"baselineRepeat",profile:fixed()});
             }
-            return latest={id:"tuning-"+(++seq),target:copy(target),cases,workload:request.workload,memory};
+            return latest={id:"tuning-"+(++seq),target:copy(selected),cases,workload:request.workload,memory};
           }
           case "inference_tuning_run":{
             if(!args.confirmed||args.planId!==latest?.id||args.memoryAcknowledged!==latest.memory.requiresAcknowledgement)
@@ -108,13 +114,105 @@ async function open(width,empty,resourceState="healthy") {
         }
       }
     };
-  },{empty,resourceState});
+    if(targetChoices)fixture.setTargets(targetChoices);
+  },{empty,resourceState,targetChoices});
   await page.goto(origin);
   return page;
 }
 
+const button=(page,name)=>page.getByRole("button",{name,exact:true});
+const requested=async page=>page.evaluate(()=>window.tuningFixture.previews);
+const model=page=>page.getByRole("combobox",{name:"Verified model",exact:true});
+const suiteValues=page=>Promise.all(["promptTokens","generateTokens","repeats"].map(key=>page.locator("#tuning-"+key).inputValue()));
+const workloadRequest=(targetId,promptTokens,generateTokens,repeats=3,pattern="prose")=>
+  ({targetId,workload:{pattern,promptTokens,generateTokens,repeats},search:{kind:"baseline"}});
+async function reviewWorkload(page,expected) {
+  await button(page,"Review benchmark").press("Enter");
+  const panel=page.getByRole("region",{name:"Review isolated benchmark",exact:true});
+  const {promptTokens,generateTokens,repeats}=expected.workload;
+  await panel.getByText(promptTokens+" prompt tokens · "+generateTokens+" requested output "
+    +(generateTokens===1?"token":"tokens")+" · "+repeats+" measured repeats plus one warmup per case.",{exact:true}).waitFor();
+  assert.deepEqual((await requested(page)).at(-1),expected);
+  assert.equal(await page.evaluate(()=>window.tuningFixture.calls.some(command=>
+    ["inference_tuning_run","inference_tuning_profile_apply"].includes(command))),false);
+}
+async function rewriteTargets(page,targets,tokens) {
+  await page.evaluate(targets=>window.tuningFixture.setTargets(targets),targets);
+  await button(page,"Refresh eligible models").press("Enter");
+  await page.getByText(new RegExp("must fit "+tokens+" tokens on this model")).waitFor();
+}
+async function verifyContextPresets() {
+  for (const [context,prompt,output] of [[17,16,1],[64,42,22],[128,85,43],[191,127,64],[192,128,64]]) {
+    const page=await open(600,false,"healthy",[["eligible",context]]);
+    try {
+      await model(page).waitFor();
+      const expected=workloadRequest("eligible",prompt,output);
+      assert.deepEqual(await suiteValues(page),[String(prompt),String(output),"3"]);
+      assert.match(await page.locator("#tuning-quick-workload").textContent(),
+        new RegExp("^"+(context===192?"Quick":"Compact quick")+" baseline: "+prompt+" prompt tokens, "+output+" output tokens? and 3 measured repeats"));
+      await reviewWorkload(page,expected);
+      await page.keyboard.press("Escape");
+      await page.locator("#tuning-repeats").fill("5");
+      await button(page,"Reset to quick baseline").press("Enter");
+      assert.deepEqual(await suiteValues(page),[String(prompt),String(output),"3"]);
+      assert.equal(await button(page,"Reset to quick baseline").evaluate(node=>node===document.activeElement),true);
+      assert.deepEqual(await requested(page),[expected],"Reset must never issue a preview or run.");
+      await reviewWorkload(page,expected);
+      assert.deepEqual(await requested(page),[expected,expected]);
+      if (context===17) {
+        await button(page,"Start reviewed benchmark").press("Enter");
+        await page.getByText(/Measuring the requested workload/).waitFor();
+        await page.evaluate(()=>window.tuningFixture.finish({cancelled:false}));
+        const results=page.getByRole("region",{name:"Benchmark results",exact:true});
+        const note=results.getByText("Requested workload: 16 prompt tokens and 1 output token. One-token results cannot show sustained throughput.",{exact:true});
+        await note.waitFor();
+        await rewriteTargets(page,[["different",192]],192);
+        await note.waitFor();
+        assert.deepEqual(await suiteValues(page),["128","64","3"]);
+        assert.equal(await page.evaluate(()=>window.tuningFixture.calls.filter(command=>command==="inference_tuning_run").length),1);
+        assert.equal(await page.evaluate(()=>window.tuningFixture.calls.includes("inference_tuning_profile_apply")),false);
+      }
+    } finally {await page.close();}
+  }
+  const page=await open(600,false,"healthy",[["tight",64],["wide",192]]);
+  try {
+    await model(page).waitFor();
+    await model(page).press("End");
+    assert.equal(await model(page).inputValue(),"wide");
+    assert.deepEqual(await suiteValues(page),["128","64","3"]);
+    await model(page).press("Home");
+    assert.equal(await model(page).inputValue(),"tight");
+    assert.deepEqual(await suiteValues(page),["42","22","3"]);
+    await page.getByRole("combobox",{name:"Synthetic prompt family",exact:true}).press("End");
+    await page.locator("#tuning-promptTokens").fill("65");
+    await page.locator("#tuning-generateTokens").fill("2");
+    await page.locator("#tuning-repeats").fill("");
+    await rewriteTargets(page,[["tight",128],["wide",192]],128);
+    assert.deepEqual(await suiteValues(page),["65","2",""]);
+    await button(page,"Review benchmark").press("Enter");
+    assert.deepEqual(await requested(page),[],"A blank edited field is still blank and cannot be reviewed.");
+    await page.locator("#tuning-repeats").fill("4");
+    await rewriteTargets(page,[["replacement",64],["wide",192]],64);
+    assert.equal(await model(page).inputValue(),"replacement");
+    assert.deepEqual(await suiteValues(page),["65","2","4"]);
+    await button(page,"Review benchmark").press("Enter");
+    await page.getByRole("alert").getByText(/exceed the verified model context/).waitFor();
+    assert.deepEqual(await requested(page),[],"An out-of-context draft is never silently shortened.");
+    await model(page).press("End");
+    assert.deepEqual(await suiteValues(page),["65","2","4"]);
+    const expected=workloadRequest("wide",65,2,4,"table");
+    await reviewWorkload(page,expected);
+    assert.deepEqual(await requested(page),[expected]);
+    await page.keyboard.press("Escape");
+    await button(page,"Reset to quick baseline").press("Enter");
+    assert.deepEqual(await suiteValues(page),["128","64","3"]);
+    assert.equal(await page.getByRole("combobox",{name:"Synthetic prompt family",exact:true}).inputValue(),"prose");
+  } finally {await page.close();}
+}
+
 let empty;
 try {
+  await verifyContextPresets();
   empty=await open(360,true);
   await empty.getByText("No verified runtime and model can start an isolated benchmark yet.",{exact:true}).waitFor();
   assert.deepEqual(await empty.evaluate(()=>window.tuningFixture.calls),["inference_tuning_inventory"]);

@@ -1,7 +1,15 @@
 import {esc} from "./text.mjs";
 
 const limit = {promptTokens:[16,8192],generateTokens:[1,512],repeats:[2,5]};
-const defaults = () => ({pattern:"prose",promptTokens:128,generateTokens:64,repeats:3});
+const standardWorkload = Object.freeze({pattern:"prose",promptTokens:128,generateTokens:64,repeats:3});
+const standardContext = standardWorkload.promptTokens + standardWorkload.generateTokens;
+function quickWorkload(contextTokens) {
+  if(contextTokens>=standardContext)return standardWorkload;
+  // Only the preset adapts: use the standard 2:1 split where possible,
+  // keeping the backend's minimum prompt and at least one output token.
+  const promptTokens=Math.max(limit.promptTokens[0],Math.floor(contextTokens*2/3));
+  return {...standardWorkload,promptTokens,generateTokens:contextTokens-promptTokens};
+}
 const parameters = Object.freeze({cpuThreads:"CPU threads",gpuLayers:"GPU layers",batchTokens:"Batch tokens",
   microBatchTokens:"Micro-batch tokens",schedulerTokens:"Scheduler batch tokens",schedulerSequences:"Scheduler sequences"});
 const backendName = Object.freeze({llamaCpp:"llama.cpp",vllm:"vLLM"});
@@ -183,7 +191,9 @@ function initial() {
 }
 
 export function createInferenceTuning({invoke,channel,announce=()=>{},view,changed=()=>{}}) {
-  let mount=null,inventory=[],profiles=[],selected="",workload=defaults(),mode="baseline",param="",values=new Set();
+  // A null draft follows the selected target's quick preset. The first
+  // workload edit keeps the whole draft until the user explicitly resets it.
+  let mount=null,inventory=[],profiles=[],selected="",draft=null,mode="baseline",param="",values=new Set();
   let loaded=false,pending=null,run=null,report=null,review=null,unavailable=null,errorMessage="",context={};
   const target=()=>inventory.find(entry=>entry.id===selected);
   const busy=()=>pending!==null||run!==null;
@@ -212,6 +222,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
         +'<div class="actions">'+refresh()+'</div></section>';
       sync();return;
     }
+    const quick=quickWorkload(current.maxContextTokens),workload=draft??quick;
     const profile=profiles.find(entry=>entry.targetId===current.id&&same(entry.fingerprint,current.fingerprint));
     const declaration=supported();
     const listed=s=>current.baseline.settings.find(entry=>entry.parameter===s)?.value;
@@ -220,10 +231,14 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       +'<label for="tuning-target">Verified model<select id="tuning-target">'+inventory.map(model=>option(model.id,model.model+" · "+backendName[model.backend],selected)).join("")+'</select></label>'
       +'<label for="tuning-pattern">Synthetic prompt family<select id="tuning-pattern">'+Object.entries({prose:"Prose",code:"Code",table:"Table"}).map(([key,label])=>option(key,label,workload.pattern)).join("")+'</select></label>'
       +Object.entries(limit).map(([key,[min,max]])=>'<label for="tuning-'+key+'">'+({promptTokens:"Prompt length (tokens)",generateTokens:"Generated length (tokens)",repeats:"Measured repeats"})[key]
-        +'<input required type="number" id="tuning-'+key+'" min="'+min+'" max="'+max+'" value="'+Number(workload[key])+'"></label>').join("")
+        +'<input required type="number" id="tuning-'+key+'" min="'+min+'" max="'+max+'" value="'+esc(workload[key])+'"></label>').join("")
       +'<label for="tuning-mode">Test type<select id="tuning-mode">'+option("baseline","Baseline only",mode)
       +(current.parameters.length?option("sweep","Compare eligible settings",mode):"")+'</select></label></div>'
       +'<p class="quiet">'+esc(current.runtime)+" · "+esc(current.device)+". Prompt and output together must fit "+current.maxContextTokens+' tokens on this model.</p>'
+      +'<p class="quiet" id="tuning-quick-workload">'+(quick===standardWorkload?"Quick baseline: ":"Compact quick baseline: ")
+        +quick.promptTokens+' prompt tokens, '+quick.generateTokens+(quick.generateTokens===1?' output token':' output tokens')
+        +' and '+quick.repeats+' measured repeats. Reset uses these values; manual edits stay when you switch or refresh models.'
+        +(quick.generateTokens===1?' One output token cannot show sustained throughput.':'')+'</p>'
       +(mode==="sweep"?'<div class="tuning-sweep"><label for="tuning-parameter">Settings to vary<select id="tuning-parameter">'
         +current.parameters.map(entry=>option(entry.parameter,parameters[entry.parameter],param)).join("")
         +'</select></label><fieldset><legend>Choose up to three eligible alternatives</legend>'
@@ -276,7 +291,8 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     const {plan,kind,memory}=review;
     const title=kind==="run"?"Review isolated benchmark":kind==="revert"?"Review profile revert":"Review measured profile";
     const body=kind==="run"
-      ? '<p>'+plan.workload.promptTokens+' prompt tokens · '+plan.workload.generateTokens+' requested output tokens · '
+      ? '<p>'+plan.workload.promptTokens+' prompt tokens · '+plan.workload.generateTokens
+        +(plan.workload.generateTokens===1?' requested output token · ':' requested output tokens · ')
         +plan.workload.repeats+' measured repeats plus one warmup per case.</p><ol>'
         +plan.cases.map(entry=>'<li>'+esc(cases[entry.kind]??"Case")+': '+esc(settings(entry.profile))+'</li>').join("")+'</ol>'
       : '<dl class="tuning-metrics"><div><dt>Before</dt><dd>'+esc(settings(plan.before))+'</dd></div><div><dt>After</dt><dd>'+esc(settings(plan.after))+'</dd></div></dl>';
@@ -296,8 +312,12 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     if(!report){node.replaceChildren();return;}
     const usable=Boolean(current&&current.id===report.target.id&&same(current.fingerprint,report.target.fingerprint));
     const readings=caseEvidence(report);
+    const {promptTokens,generateTokens}=report.workload;
     node.innerHTML='<h2 tabindex="-1" id="tuning-results-title">'+(report.cancelled?"Canceled benchmark":"Benchmark results")
       +'</h2><p>'+esc(report.target.model)+" · "+esc(report.target.runtime)+" · "+esc(report.target.device)+'</p>'
+      +'<p class="quiet">Requested workload: '+promptTokens+' prompt tokens and '+generateTokens
+        +(generateTokens===1?' output token. One-token results cannot show sustained throughput.':' output tokens. Rates describe requests of these lengths only.')
+        +(generateTokens>1&&promptTokens+generateTokens<standardContext?' Short requests do not establish sustained throughput.':'')+'</p>'
       +tradeoffs(readings)
       +'<details><summary>Exact model, runtime, hardware and environment fingerprints</summary><dl class="tuning-fingerprint">'
       +fingerprints.map(key=>'<div><dt>'+fingerprintLabels[key]+'</dt><dd><code>'+esc(report.target.fingerprint[key])+'</code></dd></div>').join("")+'</dl>'
@@ -337,7 +357,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     mode="baseline";param=target()?.parameters[0]?.parameter??"";values.clear();
   }
   function readWorkload(){
-    const result={...workload};
+    const result={pattern:draft?.pattern??standardWorkload.pattern};
     for(const [key,[min,max]] of Object.entries(limit)){
       const field=get(key),value=field?.valueAsNumber;
       if(!field?.reportValidity()||!Number.isInteger(value)||value<min||value>max)return null;
@@ -354,9 +374,8 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     let request;const current=target();
     if(kind==="run"){
       const measured=readWorkload();if(!measured)return;
-      workload=measured;
       if(mode==="sweep"&&!(values.size>=1&&values.size<=3)){error("Choose one to three reported alternatives.");return;}
-      request={targetId:selected,workload,search:mode==="sweep"
+      request={targetId:selected,workload:measured,search:mode==="sweep"
         ?{kind:"sweep",parameter:param,alternatives:[...values]}:{kind:"baseline"}};
     } else if(kind==="revert")request={kind:"revert",targetId:selected};
     else request={kind:"useCandidate",runId:report.id,caseIndex:Number(button.dataset.index)};
@@ -447,9 +466,17 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     if(name==="confirm"){void confirm();return;}
     if(busy()||review)return;
     if(name==="refresh")void load();
-    else if(name==="defaults"){workload=defaults();setParameter();updateForm();get("form-slot")?.querySelector('[data-tuning-action="defaults"]')?.focus();}
+    else if(name==="defaults"&&target()){
+      draft=null;error(null);setParameter();updateForm();
+      get("form-slot")?.querySelector('[data-tuning-action="defaults"]')?.focus();
+    }
     else if(name==="preview")void preview("run",button);
     else if(name==="apply"||name==="revert")void preview(name,button);
+  }
+  function editWorkload(key,value) {
+    const current=target();if(!current)return;
+    draft??={...quickWorkload(current.maxContextTokens)};
+    draft[key]=value;
   }
   function input(event){
     if(!event.isTrusted||busy()||context.blocked)return;
@@ -460,9 +487,9 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       return;
     }
     const field=event.target,key=field.id.slice("tuning-".length),value=field.value;
-    if(Object.hasOwn(limit,key)){workload[key]=field.valueAsNumber;return;}
-    if(key==="pattern"){if(["prose","code","table"].includes(value))workload.pattern=value;return;}
-    if(key==="target"&&inventory.some(entry=>entry.id===value)){selected=value;setParameter();}
+    if(Object.hasOwn(limit,key)){editWorkload(key,value);return;}
+    if(key==="pattern"){if(["prose","code","table"].includes(value))editWorkload(key,value);return;}
+    if(key==="target"&&inventory.some(entry=>entry.id===value)){selected=value;error(null);setParameter();}
     else if (key==="mode"&&(value==="baseline"||value==="sweep")) {mode=value;values.clear();}
     else if (key==="parameter"&&target()?.parameters.some(entry=>entry.parameter===value)){param=value;values.clear();}
     else if (field.hasAttribute("data-tuning-value")) {
