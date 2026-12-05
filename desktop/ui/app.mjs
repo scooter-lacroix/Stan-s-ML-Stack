@@ -965,9 +965,10 @@ function syncCatalog() {
     mount.status.hidden=!notice;
     mount.notice=notice;
   }
+  // Legacy details read only the mounted manifest. Row selection, replace
+  // and filter already refresh or dismiss them when that input changes.
   filterCatalog(mount);
   renderSelection();
-  mount.library.refreshDetail();
 }
 
 function filterCatalog(mount) {

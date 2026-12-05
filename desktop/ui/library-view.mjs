@@ -51,18 +51,19 @@ export function createLibrary(root, details) {
   dock.append(inspector);
   const rows=new Map();
   let opened=null, body="";
-  let optionsKey="";
+  let optionsKey="", allRowsVisible=true;
 
   function dockInspector() {
     const row=rows.get(opened)?.card;
-    const parent=media.matches||!row ? dock : row;
+    const wide=media.matches;
+    const parent=wide||!row ? dock : row;
     if (inspector.parentNode!==parent) {
       const active=document.activeElement;
       const retained=inspector.contains(active);
       parent.append(inspector);
       if (retained && active.isConnected && document.activeElement!==active) active.focus({preventScroll:true});
     }
-    const hidden=!opened&&!media.matches;
+    const hidden=!opened&&!wide;
     if (inspector.hidden!==hidden) inspector.hidden=hidden;
   }
 
@@ -130,6 +131,8 @@ export function createLibrary(root, details) {
         rows.set(item.id,{item,title:item.title,search:item.search,card,
           button:card.querySelector("button"),checkbox:card.querySelector("[data-component]")});
       }
+      // New rows are visible; only filter changes their hidden state.
+      allRowsVisible=true;
       const options=new Map(items.map(item=>[item.category,item.label]));
       const key=JSON.stringify([...options]);
       if (key!==optionsKey) {
@@ -162,21 +165,25 @@ export function createLibrary(root, details) {
         chosenCategory=category.value;
       }
       const term=query.trim().toLowerCase();
-      let visible=0;
-      for (const row of rows.values()) {
-        const match=(!chosenCategory||row.item.category===chosenCategory)&&(!term||row.search.includes(term));
-        if (row.card.hidden===match) row.card.hidden=!match;
-        if (match) visible++;
+      const total=rows.size;
+      let visible=total;
+      if (chosenCategory || term || !allRowsVisible) {
+        visible=0;
+        for (const row of rows.values()) {
+          const match=(!chosenCategory||row.item.category===chosenCategory)&&(!term||row.search.includes(term));
+          if (row.card.hidden===match) row.card.hidden=!match;
+          if (match) visible++;
+        }
+        allRowsVisible=visible===total;
       }
       const found=visible>0;
       if (empty.hidden!==found) empty.hidden=found;
       if (!found && empty.textContent!==emptyMessage) empty.textContent=emptyMessage;
       // The visible tally is also the one polite result message. With no
       // catalog, the separate empty-state guidance is the source of truth.
-      const total=rows.size;
       const count=total?visible+" of "+total+" shown":"";
       if (tally.textContent!==count) tally.textContent=count;
-      if (opened && rows.get(opened).card.hidden) {
+      if (!allRowsVisible && opened && rows.get(opened).card.hidden) {
         const relocate=inspector.contains(document.activeElement);
         select(null,false);
         if (relocate) search.focus({preventScroll:true});

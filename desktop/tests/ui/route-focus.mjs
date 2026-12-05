@@ -256,6 +256,97 @@ async function verifyQuickCheckVisits({newPage,origin},width,height) {
   } finally { await page.close(); }
 }
 
+// Count visibility reads only inside the real route transition. Selector
+// assertions and the test's keyboard setup must not feed the measurement.
+async function verifyComponentsVisibilityCustody(page,origin,width,height) {
+  await page.goto(origin+"/?components-visible=owned#overview");
+  await page.getByRole("button",{name:"CLI detected",exact:true}).waitFor();
+  const witness=await page.evaluateHandle(()=>{
+    const hidden=Object.getOwnPropertyDescriptor(HTMLElement.prototype,"hidden");
+    let reading=false, count=0, finished=null;
+    const descriptor={
+      ...hidden,get(){
+        if (reading && this.hasAttribute("data-library-row")) count++;
+        return hidden.get.call(this);
+      }
+    };
+    const begin=()=>{reading=location.hash==="#components";count=0;};
+    const end=()=>{if(reading)finished=count;reading=false;};
+    Object.defineProperty(HTMLElement.prototype,"hidden",descriptor);
+    window.addEventListener("hashchange",begin,true);
+    window.addEventListener("hashchange",end);
+    return {report:()=>finished,stop(){
+      window.removeEventListener("hashchange",begin,true);
+      window.removeEventListener("hashchange",end);
+      Object.defineProperty(HTMLElement.prototype,"hidden",hidden);
+    }};
+  });
+  const route=name=>page.locator("nav [data-route="+name+"]");
+  const main=page.locator("#view");
+  const tally=page.locator("#library-results-count");
+  const search=page.getByRole("searchbox",{name:"Search components",exact:true});
+  const category=page.getByRole("combobox",{name:"Category",exact:true});
+  const checked=page.getByRole("checkbox",{name:"Select ROCm for review",exact:true});
+  const visible=()=>page.locator("#catalog-list [data-library-row]:not([hidden])").count();
+  async function open(name) {
+    await route(name).press("Enter");
+    await page.getByRole("main",{name:titles[name],exact:true}).waitFor();
+    assert.equal(await main.evaluate(node=>node===document.activeElement),true);
+  }
+  async function entry(expected,reads) {
+    await open("components");
+    assert.equal(await visible(),expected);
+    assert.equal(await tally.textContent(),expected+" of 22 shown");
+    assert.equal(await witness.evaluate(probe=>probe.report()),reads);
+  }
+  try {
+    await entry(22,0);
+    await search.pressSequentially("rocm");
+    await category.press("ArrowDown");
+    assert.equal(await category.inputValue(),"Foundation");
+    await checked.press("Space");
+    assert.equal(await checked.isChecked(),true);
+    await search.press("End");
+    await page.keyboard.press("-");
+    assert.equal(await tally.textContent(),"1 of 22 shown");
+    await open("overview");
+    // An active filter must still read the 22 new rows and the selected row.
+    await entry(1,23);
+    assert.equal(await search.inputValue(),"rocm-");
+    assert.equal(await category.inputValue(),"Foundation");
+    assert.equal(await page.locator("#library-hidden-selected").textContent(),"1 selection is hidden by filters.");
+    assert.equal(await page.locator('input[data-component="rocm"]').isChecked(),true);
+
+    const row=page.getByRole("button",{name:"ROCm SMI",exact:true});
+    await row.press("Enter");
+    const detail=page.getByRole("region",{name:"ROCm SMI",exact:true});
+    const heading=detail.getByRole("heading",{name:"ROCm SMI",exact:true});
+    await heading.waitFor();
+    const docked=()=>detail.evaluate(node=>node.parentElement.classList.contains("library-inspector-dock"));
+    assert.equal(await docked(),width>=1150);
+    await page.setViewportSize(width<1150?{width:1600,height:960}:{width:600,height:480});
+    await page.waitForFunction(wide=>document.getElementById("library-inspector").parentElement
+      .classList.contains("library-inspector-dock")===wide,width<1150);
+    assert.equal(await heading.evaluate(node=>document.activeElement===node),true);
+
+    await search.press("ControlOrMeta+a");
+    await search.press("Backspace");
+    assert.equal(await tally.textContent(),"2 of 22 shown");
+    await category.press("ArrowUp");
+    assert.equal(await category.inputValue(),"");
+    assert.equal(await tally.textContent(),"22 of 22 shown");
+    assert.equal(await page.locator("#library-hidden-selected").isHidden(),true);
+    await open("overview");
+    await entry(22,1); // Only the selected row needs a visibility read.
+    assert.equal(await checked.isChecked(),true);
+    assert.equal(await page.locator("#selection-count").textContent(),"1 selected across all filters");
+  } finally {
+    await witness.evaluate(probe=>probe.stop());
+    await witness.dispose();
+    await page.setViewportSize({width,height});
+  }
+}
+
 export async function verifyRouteFocus({newPage,origin}) {
   for (const [settings,bridge] of [
     [{width:600,height:480}, {}],
@@ -310,7 +401,10 @@ export async function verifyRouteFocus({newPage,origin}) {
       await focused("overview");
       // The empty native-Windows fixture is not a deep-scroll test.
       if (!bridge.platform) await verifyLandmarkIndicator(page,origin);
-      if (!bridge.platform && (width===600||width===1600)) await verifyUntouchedOverviewReturn(page,origin,width,height);
+      if (!bridge.platform && (width===600||width===1600)) {
+        await verifyUntouchedOverviewReturn(page,origin,width,height);
+        await verifyComponentsVisibilityCustody(page,origin,width,height);
+      }
     } finally { await page.close(); }
     if (!bridge.platform && (width===600||width===1600)) await verifyQuickCheckVisits({newPage,origin},width,height);
   }
