@@ -296,7 +296,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       const graphics=next.get(graphicsId);
       if (graphics?.status==="present"||graphics?.status==="notInstalled") graphicsNeedsDiscovery=false;
       for (const [id,finding] of next) {
-        // An incomplete scan cannot resolve an already-proved stale selection.
+        // An incomplete scan cannot resolve a selection that requires a fresh check.
         if (finding.status!=="incomplete") selectionRecheck.delete(id);
         if (finding.status==="recoveryBlocked" || (finding.status==="incomplete" && isRecoveryStatus(discovery.get(id)?.status))) {
           recoveryRefresh.add(id);
@@ -311,7 +311,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       loadState="ready";
       changed(recoveryRefresh.size
         ? "Native Windows discovery complete. Selection recovery still needs a check."
-        : selectionRecheck.size ? "Native Windows discovery complete. The changed selection still needs a check."
+        : selectionRecheck.size ? "Native Windows discovery complete. The affected selection still needs a check."
         : installRecheck.size ? "Native discovery could not confirm the affected component’s current state. Check this PC again before retrying."
         : "Native Windows discovery complete.");
     } catch (err) {
@@ -500,7 +500,9 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     // selections. Keep the visible treatment without a second live announcer.
     const outcome=banner(title,recipe.name+": "+detail,"",!result.ok&&!result.cancelled,
       {alert:!resolvesRemoval(operation)&&!result.selectionInvalidated&&!result.installUnconfirmed});
-    const recheck=result.retainedAfterFailure ? "Check this PC before taking another action"
+    const canceledNeedsCheck=result.cancelled && mutatesSelection(operation) &&
+      (selectionRecheck.has(recipe.id)||recoveryRefresh.has(recipe.id));
+    const recheck=result.retainedAfterFailure || canceledNeedsCheck ? "Check this PC before taking another action"
       : result.selectionInvalidated || (result.installUnconfirmed && installRecheck.has(recipe.id)) ||
           (mutatesSelection(operation) && !result.ok && !result.cancelled)
         ? "Check this PC before retrying" : resolvesRemoval(operation) && retainsFiles(operation) && result.ok && selectionRecheck.has(recipe.id)
@@ -872,6 +874,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     }
     const recovery=operation==="finalizeRemovalReceipt"?pendingRecovery(recipe,receiptOnlyStatus)
       :reviewsOriginalRecovery(operation)?pendingRecovery(recipe):null;
+    const reviewedSelection=operation==="remove"?managed(recipe):recovery;
     const graphicsOperation=recipe.id===graphicsId&&(operation==="verify"||operation==="image");
     const pending={id,recipe,operation,kind:args.kind,cancelState:"idle",progress:null};
     job=pending; latest=null;
@@ -998,10 +1001,27 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
           else recoveryRefresh.add(recipe.id);
         }
       }
+      // Windows can confirm cancellation before validating the reviewed
+      // selection under its store lease. This request made no changes, but
+      // another instance may have changed the selection or recovery meanwhile.
+      const recheckCanceledSelection=latest.result.cancelled && reviewedSelection &&
+        discovery.get(recipe.id)===reviewedSelection;
+      if (recheckCanceledSelection) {
+        clearVerification(recipe);
+        discovery.delete(recipe.id);
+        if (operation==="remove") selectionRecheck.add(recipe.id);
+        else {
+          recoveryCount--;
+          recoveryRefresh.add(recipe.id);
+        }
+      }
+      const recheckNotice=!recheckCanceledSelection?"":operation==="remove"
+        ?" Check this PC to see whether this installation is still selected."
+        :" Check this PC to see whether this recovery is still current.";
       const focusWasInJob=view.querySelector("#native-operation")?.contains(document.activeElement);
       job=null;
       changed(latest.result.selectionInvalidated ? "Component selection changed. Check this PC before taking another action."
-        : outcomeTitle(operation,latest.result,pending.kind)+".");
+        : outcomeTitle(operation,latest.result,pending.kind)+"."+recheckNotice);
       // If the operation removed the focused progress/Cancel control, land on
       // its result. Do not steal focus after the user has moved elsewhere.
       if (active() && focusWasInJob) view.querySelector("#native-job-result")?.focus();
