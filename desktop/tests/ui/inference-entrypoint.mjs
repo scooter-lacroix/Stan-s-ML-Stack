@@ -124,6 +124,11 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     };
     api.oldReady=()=>api.watch.onmessage(service("ready",4));
     api.repeatObservation=()=>api.watch.onmessage(observation());
+    api.observeHeldStop=publish=>{
+      if(!api.rejectHeldNativeStop||current?.phase!=="ready")throw Error("No held Stop for the fixture worker.");
+      current=service("stopping",current.revision+1,current.modelId);
+      if(publish)api.watch.onmessage(current);
+    };
     let holdServiceStatus=false;
     api.holdServiceStatus=()=>{holdServiceStatus=true;};
     api.deliverStatusFailure=()=>{
@@ -384,6 +389,10 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           if(!presetFixture||args.id!==api.presetFilePending?.id)break;
           return true;
         case "inference_service_status":
+          if(api.emptyNextServiceStatus){
+            api.emptyNextServiceStatus=false;
+            return null;
+          }
           if(holdServiceStatus){
             holdServiceStatus=false;
             return new Promise((_,reject)=>{api.rejectServiceStatus=reject;});
@@ -412,6 +421,12 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         case "inference_service_stop":
           if(args.id!==current?.id||current.phase!=="ready")break;
           if(api.rejectNativeStop)throw Error("The fixture Stop reply was lost.");
+          if(api.holdRejectedNativeStop)return new Promise((_,reject)=>{
+            api.rejectHeldNativeStop=()=>{
+              api.rejectHeldNativeStop=null;
+              reject(Error("The fixture Stop reply was lost."));
+            };
+          });
           if(api.holdNativeStop){
             const raw=service(api.holdNativeStop,current.revision+1,current.modelId);
             return new Promise(resolve=>{api.replyNativeStop=()=>{api.replyNativeStop=null;resolve(raw);};});
@@ -2324,6 +2339,53 @@ try{
         assert.deepEqual(await calls(page,"inference_service_stop"),[["inference_service_stop",{id:serviceID}]]);
         assert.deepEqual(await calls(page,"inference_service_start"),[]);
       });
+  }
+  for(const source of ["watch","status"]){
+    await test("observed-stopping-outlives-lost-stop-reply-"+source,{route:"services",ready:true},async ({page})=>{
+      const stop=page.locator("#inference-service-stop"),title=page.locator("#inference-service-state-title");
+      const stopping=text(title,"Stopping"),review=role(page,"Review service launch");
+      const fault=page.locator("#inference-service-error"),refresh=role(page,"Refresh service status");
+      await text(title,"Ready for requests").waitFor();
+      await expectCalls(page,"inference_service_watch",1);
+      await page.evaluate(()=>{window.inferenceQa.holdRejectedNativeStop=true;});
+      await stop.press("Enter");
+      await page.waitForFunction(()=>typeof window.inferenceQa.rejectHeldNativeStop==="function");
+      await fire(page,"observeHeldStop",source==="watch");
+      if(source==="status")await refresh.press("Enter");
+      await stopping.waitFor();
+      await fire(page,"rejectHeldNativeStop");
+      await settle(page);
+      assert.equal(await title.textContent(),"Stopping","The current worker was independently observed stopping.");
+      assert.equal(await fault.textContent(),"");
+      assert.equal(await stop.getAttribute("aria-disabled"),"true");
+      assert.equal(await review.isDisabled(),true);
+      if(source==="watch")assert.equal(await stop.evaluate(node=>node===document.activeElement),true);
+      // An empty status is not native terminal proof and cannot release this
+      // exact worker or the workstation while the Stop is owned.
+      await page.evaluate(()=>{window.inferenceQa.emptyNextServiceStatus=true;});
+      await refresh.press("Enter");
+      await expectCalls(page,"inference_service_status",source==="watch"?1:2);
+      await settle(page);
+      assert.equal(await title.textContent(),"Stopping");
+      await choose(page,"playground");
+      await head(page,"Playground").waitFor();
+      const prompt=page.locator("#inference-chat-prompt");
+      await prompt.waitFor();
+      assert.notEqual(await prompt.getAttribute("readonly"),null);
+      await openWorkspace(page);
+      await role(page,"Checks","link").press("Enter");
+      const check=page.locator('button[data-check="verify"]');
+      await check.waitFor();
+      assert.equal(await check.isDisabled(),true);
+      await fire(page,"service","stopped",4);
+      await page.waitForFunction(()=>!document.querySelector('button[data-check="verify"]').disabled);
+      await choose(page,"services");
+      await text(title,"Stopped").waitFor();
+      assert.equal(await fault.textContent(),"");
+      assert.deepEqual(await calls(page,"inference_service_stop"),[["inference_service_stop",{id:serviceID}]]);
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      assert.deepEqual(await calls(page,"inference_chat_begin"),[]);
+    });
   }
   await test("authoritative-clean-stop-retires-lost-stop-reply",{route:"services",ready:true},async ({page})=>{
     await text(page,"Ready for requests").waitFor();

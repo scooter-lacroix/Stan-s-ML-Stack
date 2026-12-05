@@ -1366,11 +1366,13 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       // Even a valid terminal signal from Stop is an acknowledgement only.
       // The ordered watch/status is the owner of cleanup and the native gate.
     } catch (error) {
-      if (pending()) {
-        stopping=null;
-        stopFailure={id,message:displayError(error,"Desktop could not confirm the stop request.")};
-        paint();notice();onBusyChange();
-      }
+      if (!pending()) return;
+      // An accepted observation of this exact worker can outrun its reply.
+      // Keep the pending owner until the native terminal, not the Invoke.
+      if (snapshot?.id===id && snapshot.phase==="stopping") return;
+      stopping=null;
+      stopFailure={id,message:displayError(error,"Desktop could not confirm the stop request.")};
+      paint();notice();onBusyChange();
     }
   }
   function update(next={}) {
