@@ -137,11 +137,22 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
   function restoreStopFocus() {
     if(document.activeElement===nodes?.cancel)nodes.measure.focus({preventScroll:true});
   }
+  function release(o) {
+    clearTimeout(o.timer);
+    operation=null;
+  }
+  function retireDetachedTerminal(o) {
+    // A native terminal proves the matching slot is already released. Only
+    // a review that still owns its dialog needs the separate Invoke outcome.
+    if(review===o.review||!o.nativeTerminal||o.stopConflict)return false;
+    release(o);
+    o.review=null;
+    return true;
+  }
   function finish(o, terminal) {
     if(!scoped(o))return;
-    clearTimeout(o.timer);
     const display=visible(o);
-    operation=null;
+    release(o);
     if(!display&&review===o.review){
       // The URL can retire this review before the queued route teardown.
       dismiss(false);
@@ -172,17 +183,22 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
       return;
     }
     if(o.terminal) {
+      o.nativeTerminal=false;
       o.terminal={error:"The local runtime sent more than one measurement outcome. "+unchanged};
     } else if(value.kind==="measured"&&o.started){
       const result=readMeasurement(value.measurement,o.responseTokens,o.noteBytes);
+      o.nativeTerminal=result!==null;
       o.terminal=result?{result}:{error:"The local runtime returned an invalid token measurement. "+unchanged};
     } else if(value.kind==="cancelled"&&o.started) {
+      o.nativeTerminal=true;
       o.terminal=confirmedStop;
     } else if(value.kind==="failed"&&o.started){
+      o.nativeTerminal=typeof value.detail==="string"&&value.detail.length<=600&&Boolean(value.detail.trim());
       o.terminal={error:finiteText(value.detail,"The local runtime could not measure this conversation.")+" "+unchanged};
     } else {
       o.terminal={error:"The local runtime returned an unexpected measurement result. "+unchanged};
     }
+    if(retireDetachedTerminal(o)){changed();return;}
     if(o.settled)finish(o,o.terminal);
     else if(o.deferredFailure)finish(o,o.terminal===confirmedStop?confirmedStop:o.deferredFailure);
   }
@@ -248,7 +264,7 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
     }
     r.choice={keep,note};
     r.detail="Measuring on the selected local runtime. This does not generate a reply.";
-    const o={review:r,requestId:null,terminal:null,cancelWanted:false,stopIntent:false,started:false,dispatched:false,
+    const o={review:r,requestId:null,terminal:null,nativeTerminal:false,cancelWanted:false,stopIntent:false,started:false,dispatched:false,
       stopConflict:false,deferredFailure:null,settled:false,timer:undefined,
       responseTokens:settings.maxTokens??512,noteBytes:bytes(note)};
     operation=o;
@@ -268,6 +284,13 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
         return;
       }
       o.dispatched=true;
+      // The stream reply may stay pending after native cleanup. Its
+      // continuation owns only the operation, not this review or payload.
+      void measureStream(o);
+    }catch(failure){measurementFailure(o,failure);}
+  }
+  async function measureStream(o) {
+    try{
       await wire.stream(o.requestId,value=>event(o,value));
       if(!scoped(o))return;
       o.settled=true;
@@ -275,19 +298,20 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
       else o.timer=setTimeout(()=>{
         finish(o,{error:"The local runtime ended without a measurement result. "+unchanged});
       },terminalGraceMs);
-    }catch(failure){
-      if(!scoped(o))return;
-      const terminal={error:finiteText(typeof failure==="string"?failure:failure?.message,
-        "The local runtime could not complete the measurement.")+" "+unchanged};
-      if(o.terminal===confirmedStop)finish(o,confirmedStop);
-      else if(o.stopIntent&&o.dispatched&&!o.terminal){
-        // Exact cancellation and a failed Invoke can arrive in either
-        // order. Wait only the usual terminal grace; a measurement after
-        // transport failure cannot authorize Apply.
-        o.deferredFailure=terminal;
-        o.timer=setTimeout(()=>finish(o,terminal),terminalGraceMs);
-      }else finish(o,terminal);
-    }
+    }catch(failure){measurementFailure(o,failure);}
+  }
+  function measurementFailure(o,failure) {
+    if(!scoped(o))return;
+    const terminal={error:finiteText(typeof failure==="string"?failure:failure?.message,
+      "The local runtime could not complete the measurement.")+" "+unchanged};
+    if(o.terminal===confirmedStop)finish(o,confirmedStop);
+    else if(o.stopIntent&&o.dispatched&&!o.terminal){
+      // Exact cancellation and a failed Invoke can arrive in either
+      // order. Wait only the usual terminal grace; a measurement after
+      // transport failure cannot authorize Apply.
+      o.deferredFailure=terminal;
+      o.timer=setTimeout(()=>finish(o,terminal),terminalGraceMs);
+    }else finish(o,terminal);
   }
   function dismiss(restore=true,stopPending=true) {
     if(!review)return;
@@ -301,7 +325,7 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
       if(nodes?.trigger.hidden)focusAfterInvalidation();
       else nodes?.trigger.focus({preventScroll:true});
     }
-    if(stopPending&&operation?.review===old)void stop(operation);
+    if(operation?.review===old&&!retireDetachedTerminal(operation)&&stopPending)void stop(operation);
     changed();
   }
   function open(snapshot) {

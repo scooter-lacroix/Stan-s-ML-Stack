@@ -570,6 +570,72 @@ export async function testPlaygroundCompaction({test,role,text,calls,fire,expect
     assert.equal(await undo(page).count(),0);
   });
 
+
+  for(const observedBeforeDismiss of [true,false]){
+    await test("departed-compaction-releases-valid-terminal-before-lost-invoke-"+(observedBeforeDismiss?"terminal-first":"dismiss-first"),initial,async ({page})=>{
+      const earlier="Keep the original constraint.", earlierReply="The original context stays visible.";
+      const draft="The real next question.";
+      const laterDraft="A newer draft that remains unsubmitted.";
+      await exchange(page,1,earlier,earlierReply);
+      await settings(page);
+      await prompt(page).fill(draft);
+      const before=await messages(page).allTextContents();
+      await review(page,"Original constraint (measurement only).",2);
+      const cancelReceipt=[cancel,{requestId:"chat-"+"2".padStart(32,"0")}];
+      if(observedBeforeDismiss){
+        await fire(page,"queueContextTerminal","measured",response());
+        await fire(page,"deliverQueuedContext");
+        await settle(page);
+        assert.equal(await apply(page).count(),0,"An open review still requires the Invoke outcome to authorize Apply.");
+      }
+      await role(panel(page),"Keep conversation unchanged").press("Enter");
+      await panel(page).waitFor({state:"hidden"});
+      assert.equal(await focused(trigger(page)),true);
+      if(!observedBeforeDismiss){
+        await expectCalls(page,cancel,1);
+        assert.deepEqual(await calls(page,cancel),[cancelReceipt]);
+        await out(page).filter({hasText:"Waiting for the local measurement to finish or stop."}).waitFor();
+        assert.equal(await submit(page).getAttribute("aria-disabled"),"true");
+        await submit(page).press("Enter");
+        assert.equal((await entries(page)).length,2,"Dismissing without native cleanup proof does not release the composer.");
+        await prompt(page).focus();
+        await fire(page,"queueContextTerminal","cancelled");
+        await fire(page,"deliverQueuedContext");
+      }
+      await page.waitForFunction(()=>document.querySelector("#inference-chat-send").getAttribute("aria-disabled")==="false");
+      assert.equal(await focused(observedBeforeDismiss?trigger(page):prompt(page)),true,"No stale measurement takes focus on cleanup.");
+      assert.equal(await page.evaluate(()=>typeof window.inferenceQa.settleContextInvoke),"function","The old Invoke is still unresolved.");
+      assert.deepEqual(await messages(page).allTextContents(),before);
+      assert.equal(await undo(page).count(),0);
+      assert.equal(await prompt(page).inputValue(),draft);
+      assert.equal(await role(page,"Maximum response tokens","spinbutton").inputValue(),"64");
+      assert.equal(await role(page,"Temperature","spinbutton").inputValue(),"0.75");
+      assert.deepEqual(await calls(page,cancel),observedBeforeDismiss?[]:[cancelReceipt]);
+
+      await submit(page).press("Enter");
+      await expectCalls(page,stream,3);
+      assert.deepEqual((await entries(page)).at(-1),{request:{serviceId:"a".repeat(32),
+        messages:[{role:"user",content:earlier},{role:"assistant",content:earlierReply},{role:"user",content:draft}],
+        settings:{maxTokens:64,temperature:0.75}}},"A deliberate new prompt keeps the original context and sends no unapproved note.");
+      await prompt(page).fill(laterDraft);
+      await fire(page,"settleContextInvoke",!observedBeforeDismiss);
+      await settle(page);
+      assert.equal(await focused(prompt(page)),true);
+      assert.equal(await prompt(page).inputValue(),laterDraft);
+      assert.equal(await page.locator("#inference-chat-error").textContent(),"");
+      assert.equal(await panel(page).count(),0);
+      assert.equal(await undo(page).count(),0);
+      await fire(page,"chat","start");
+      await fire(page,"chat","delta","New request completed independently.");
+      await fire(page,"chat","done",undefined,"stop");
+      await out(page).filter({hasText:"Response finished."}).waitFor();
+      assert.equal(await prompt(page).inputValue(),laterDraft);
+      assert.deepEqual((await messages(page).allTextContents()).slice(0,before.length),before);
+      assert.equal(await messages(page).count(),before.length+2);
+      assert.equal((await entries(page)).length,3);
+    });
+  }
+
   await test("compact-dismissal-waits-for-exact-reservation-release-and-held-stream-stop",
     initial,async ({page})=>{
     await exchange(page,1,"Keep earlier instructions.","Earlier answer.");
