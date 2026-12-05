@@ -2759,10 +2759,24 @@ try{
     await expectCalls(page,"inference_service_start",1);
     assert.deepEqual(await calls(page,"inference_service_start"),[["inference_service_start",{request:reviewed,
       consent:{confirmed:true,reviewId:"2".padStart(32,"0"),memoryAcknowledged:false}}]]);
+    const exactReads=[["inference_model_lookup",{modelId:selectedID}],["inference_model_lookup",{modelId:selectedID}]];
+    assert.deepEqual(await calls(page,"inference_model_lookup"),exactReads);
+    // After the final review and consent, make another metadata lookup fail.
+    // The real renderer must use the already reviewed facts for this exact
+    // service; the fixture still requires the real-shaped native Watch.
+    await page.evaluate(id=>{window.inferenceQa.setupRemovedHandle=id;},selectedID);
     await fire(page,"resolveLaunch");
     await role(page,"Ready for requests","heading").waitFor();
+    const serviceModel=page.locator("#inference-service-model");
+    await serviceModel.filter({hasText:verifiedName+" · Q4_K_M"}).waitFor();
+    assert.equal(await serviceModel.textContent(),verifiedName+" · Q4_K_M");
+    await role(page,"Open Playground","link").press("Enter");
+    const status=page.locator("#inference-chat-route-status");
+    await status.filter({hasText:/Inference-Fixture-25.*Ready for prompts/}).waitFor();
+    assert.deepEqual(await calls(page,"inference_model_lookup"),exactReads,"The accepted service did not reread the same model.");
     assert.equal((await calls(page,"inference_service_start")).length,1);
     assert.deepEqual(await calls(page,"inference_runtime_verify"),[]);
+    assert.deepEqual(await calls(page,"inference_chat_begin"),[]);
   });
   await test("exact-library-choice-review-cannot-save-or-survive-cleanup",{route:"models",presetFixture:true},async ({page})=>{
     await page.evaluate(()=>{window.inferenceQa.failServiceModelCollection=true;});

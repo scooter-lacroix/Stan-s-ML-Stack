@@ -368,7 +368,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const expectedScope=scopeVersion,id=service.modelId;
     modelReceiptId=id;
     void Promise.resolve().then(()=>context.lookupModel(id)).then(raw=>{
-      if (scopeVersion!==expectedScope||snapshot?.modelId!==id) return;
+      if (scopeVersion!==expectedScope||snapshot?.modelId!==id||observedModel?.id===id) return;
       const [record]=decodeModels([raw])??[];
       if (record?.id!==id) return;
       observedModel=record;
@@ -385,6 +385,14 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   const matchesLaunch=(next,attempt)=>next?.purpose==="interactive"&&next.backend===attempt.request.backend&&
     next.modelId===attempt.request.modelId&&next.id!==attempt.previousId&&(!attempt.id||next.id===attempt.id);
   const confirmsLaunch=(next,attempt)=>(!attempt.needsAck||attempt.id!==null)&&matchesLaunch(next,attempt);
+  function retainReviewedModel(next,attempt) {
+    // Reuse only display facts for the native-reported, exactly reviewed
+    // model. The snapshot and existing launch gates still own all actions.
+    const reviewed=attempt?.reviewedModel;
+    if(!reviewed||observedModel?.id===next.modelId||reviewed.id!==next.modelId||!confirmsLaunch(next,attempt))return false;
+    observedModel=reviewed;
+    return true;
+  }
   function take(value,attempt=null,watch=false) {
     return needsRestart()||takeSnapshot(decodeServiceSnapshot(value),attempt,true,watch);
   }
@@ -395,7 +403,11 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       if (next.backend!==snapshot.backend||next.modelId!==snapshot.modelId||next.purpose!==snapshot.purpose||
           next.promptFormat?.format!==snapshot.promptFormat?.format||
           next.promptFormat?.provenance!==snapshot.promptFormat?.provenance) return false;
-      if (next.revision<=snapshot.revision) return true;
+      if (next.revision<=snapshot.revision) {
+        // The exact Start acknowledgement can follow its newer Watch update.
+        if(attempt&&retainReviewedModel(snapshot,attempt)){paintStatus();notice();}
+        return true;
+      }
       if (!phaseTransitions[snapshot.phase].includes(next.phase)) return false;
     } else if (activeSnapshot(snapshot)) return false;
     const prior=snapshot;
@@ -410,6 +422,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     snapshot=next;
     ++receiptChanges;
     if (!present) return true;
+    retainReviewedModel(next,launch??launchIssue?.attempt);
     // Only an accepted, advancing watch snapshot can restore a failed
     // status read; stale receipts and other errors don't get that authority.
     const recoveredRead=watch&&statusReadFailure;
@@ -1283,7 +1296,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     // A previously unresolved request may still publish the same model.
     // A current snapshot is real, but cannot identify this new retry alone.
     const attempt={request:{...approved.request,promptFormat},id:null,previousId:snapshot?.id,
-      pending:true,needsAck:launchIssue!==null};
+      reviewedModel:approved.selected,pending:true,needsAck:launchIssue!==null};
     const {reviewId}=approved.evidence;
     const memoryAcknowledged=nodes.memoryAck.checked;
     launch=attempt;launchIssue=null;
