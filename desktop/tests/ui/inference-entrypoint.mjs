@@ -2379,7 +2379,12 @@ try{
       assert.equal(await check.isDisabled(),true);
       await fire(page,"service","stopped",4);
       await page.waitForFunction(()=>!document.querySelector('button[data-check="verify"]').disabled);
-      await choose(page,"services");
+      // Reopen the original Services history entry; the earlier trusted
+      // disclosure and keyboard checks already exercised route activation.
+      for (const heading of ["Control room","Playground","Inference services"]) {
+        await page.goBack();
+        await head(page,heading).waitFor();
+      }
       await text(title,"Stopped").waitFor();
       assert.equal(await fault.textContent(),"");
       assert.deepEqual(await calls(page,"inference_service_stop"),[["inference_service_stop",{id:serviceID}]]);
