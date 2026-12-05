@@ -413,10 +413,13 @@ try{
   {
     const {page,errors}=await open("playground",{width:600});
     await call(page,"setupHandoff");
-    assert.equal(await call(page,"handoff","second"),true);
-    await route(page,"Inference services");
-    await expectCalls(page,"model_list_owned",1);
+    assert.equal(await call(page,"handoff","second"),false,"An off-route hint cannot start a Services handoff.");
+    assert.deepEqual(await calls(page,"model_list_owned"),[]);
+    await role(page,"Inference services","link").press("Enter");
     const modelBox=role(page,"2. Model on this target","combobox");
+    await modelBox.waitFor();
+    assert.equal(await call(page,"handoff","second"),true,"The mounted Services view owns the deliberate handoff.");
+    await expectCalls(page,"model_list_owned",1);
     assert.equal(await role(page,"Review service launch").isDisabled(),true);
     await call(page,"completeModels",true);
     await page.getByText(/Selected from Model library: fixture\/second-model/).waitFor();

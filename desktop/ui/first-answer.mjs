@@ -8,17 +8,20 @@ function lesson(title,description,action,recoveryTitle="",recovery=[]) {
       +'</details>':'')+'</li>';
 }
 
-export function firstAnswerGuide({scope,unavailableReason}) {
+export function firstAnswerGuide({scope,enabled,unavailableReason}) {
+  const canTry=scope==="linux"&&enabled===true;
   const open='<article class="first-answer">'
     +chapter("04","Field guide / optional","Your first local answer",
-      scope==="linux"
+      canTry
         ?"Review a runtime, pick a model, then try one short prompt. This guide does not install, download, or start anything."
         :"See what this package can prepare for local inference. Opening the guide does not change your setup.");
   const back='<a href="#guide" id="first-answer-back">Back to the stack guide</a>';
-  if(scope!=="linux") {
+  if(!canTry) {
     // The managed service route owns the runtime gate. Do not infer hardware
     // support from the package or imply that files transfer across targets.
-    const next=scope==="windows-native"
+    const next=scope==="linux"
+      ?"Use the stack guide for the other tools this package can check."
+      :scope==="windows-native"
       ?"You can install and verify native components in Guided setup. Storing model files here does not set up chat."
       :scope==="flatpak"
         ?"Keep using this app’s library for files. A separate native Linux desktop app needs its own verified runtime and model."

@@ -1519,21 +1519,35 @@ try{
       assert.deepEqual(await calls(page,"inference_service_stop"),[]);
     });
   }
-  for(const [system,reason] of [
+  for(const [system,reason,nativeSupport=true] of [
+    ["linux",/This native package cannot start a managed inference service/,false],
     ["windows",/This Windows build does not start managed inference services/],
     ["wsl2",/This Windows app does not start managed inference in WSL 2/],
     ["flatpak",/This Flatpak does not start inference services here or on the Linux host/]
   ]) {
-    await test("first-answer-blocked-"+system,{system,route:"services",width:600,height:480},async ({page})=>{
+    await test("first-answer-blocked-"+system,{system,route:"services",width:600,height:480,nativeSupport},async ({page})=>{
       await page.getByText(reason).waitFor();
       await role(page,"First-answer walkthrough","link").press("Enter");
       await head(page,"Your first local answer").waitFor();
       await page.getByText(reason).waitFor();
       assert.equal(await role(page,"Open Playground","link").count(),0);
       assert.equal(await role(page,"Go to service launch","link").count(),0);
+      assert.equal(await role(page,"Check available runtimes","link").count(),0);
+      assert.equal(await role(page,"Browse model marketplace","link").count(),0);
       await layout(page,"first answer "+system);
       await snap(page,"first-answer-blocked-"+system);
       assert.equal((await calls(page)).filter(([name])=>name.startsWith("inference_")).length,0);
+      if(!nativeSupport){
+        await role(page,"Open model library","link").press("Enter");
+        await head(page,"Model library").waitFor();
+        const row=page.locator('[data-model-owned="'+("gguf-"+"1".padStart(64,"0"))+'"]');
+        await role(row,"Verify files").waitFor();
+        assert.equal(await role(row,"Choose for Services").count(),0);
+        assert.deepEqual((await calls(page)).filter(([name])=>/^(inference_|model_(verify|search|download))/.test(name)),[]);
+        await page.goBack();
+        await head(page,"Your first local answer").waitFor();
+        await page.getByText(reason).waitFor();
+      }
       await role(page,"Back to the stack guide","link").press("Enter");
       await head(page,"Guided setup").waitFor();
       if(system==="windows"){

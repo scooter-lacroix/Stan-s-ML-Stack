@@ -212,7 +212,7 @@ function refocus(saved) {
 
 let renderedRoute = null, routeVisit = 0;
 let parkedOverview=null,overviewTouched=false;
-let guideStep, guideScope, guideCheckpoint, guideLessonSaveFailed, firstAnswerScope, firstAnswerGuide, firstAnswerLoad;
+let guideStep, guideScope, guideCheckpoint, guideLessonSaveFailed, firstAnswerPresentation, firstAnswerGuide, firstAnswerLoad;
 let guideRetry=null;
 let catalogMount = null;
 function disposeCatalog() {
@@ -570,7 +570,7 @@ function syncFirstAnswer() {
       if(state.view==="first-answer") {
         // The loading placeholder has no target scope. Always paint the
         // first loaded lessons, using the CURRENT target at resolution.
-        firstAnswerScope=null;
+        firstAnswerPresentation=null;
         render();
       }
     },()=>{
@@ -582,10 +582,12 @@ function syncFirstAnswer() {
     return;
   }
   const context=inferenceContext();
-  const scope=context.scope??context.unavailableReason;
-  if(renderedRoute!=="first-answer"||firstAnswerScope!==scope) {
+  const {scope,enabled,unavailableReason}=context;
+  const previous=firstAnswerPresentation;
+  if(renderedRoute!=="first-answer"||!previous||previous.scope!==scope||
+      previous.enabled!==enabled||previous.unavailableReason!==unavailableReason) {
     view.innerHTML=firstAnswerGuide(context);
-    firstAnswerScope=scope;
+    firstAnswerPresentation={scope,enabled,unavailableReason};
   }
 }
 
