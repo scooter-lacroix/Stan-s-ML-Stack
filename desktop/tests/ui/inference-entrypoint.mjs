@@ -1676,6 +1676,10 @@ try{
       await recovery.locator("p").filter({hasText:"stop this walkthrough without downloading a model"}).waitFor();
       if(ready) {
         await recovery.locator("p").filter({hasText:"choose Stop service when you are done using it, then verify"}).waitFor();
+      }else{
+        await recovery.locator("p").filter({hasText:"this desktop does not yet offer an installer for these exact files"}).waitFor();
+        await recovery.locator("p").filter({hasText:"General CLI install, update, or check results do not verify the pinned Desktop runtime."}).waitFor();
+        assert.equal(await role(recovery,"Component library","link").count(),1);
       }
       await role(layer.locator(":scope > .first-answer-lesson"),"Check available runtimes","link").press("Enter");
       await head(page,"Inference services").waitFor();
@@ -2636,6 +2640,55 @@ try{
         }
       });
   }
+  async function followLlamaChecks(page){
+    await openRuntimeComponents(page);
+    const inspect=page.locator('[data-library-open="llama-cpp"]');
+    await inspect.press("Enter");
+    const inspector=page.locator("#library-inspector");
+    await inspector.waitFor();
+    const checks=role(inspector,"Open workstation checks","link");
+    assert.equal(await checks.getAttribute("href"),"#checks");
+    await checks.press("Enter");
+    await head(page,"System checks").waitFor();
+    const returning=role(page,"Return to Inference services","link");
+    await returning.waitFor();
+    await role(page,"Resume inference setup","region").getByText(/do not verify the pinned inference files/).waitFor();
+    assert.equal(await focused(page.locator("#view")),true);
+    assert.deepEqual(await calls(page,"inference_model_lookup"),[exactSetupLookup]);
+    assert.deepEqual(await calls(page,"open_host_terminal"),[]);
+    return returning;
+  }
+  await test("first-run-exact-model-resumes-from-owned-workstation-checks",
+    {...modelSetupFixture,width:600,height:480},async ({page})=>{
+      await beginMissingRuntimeSetup(page);
+      const returning=await followLlamaChecks(page);
+      await layout(page,"native inference setup return at 600×480");
+      await page.evaluate(()=>{
+        window.inferenceQa.setupRuntimeDetected=true;
+        window.inferenceQa.holdNextModelLookup=true;
+      });
+      await returning.press("Enter");
+      await page.waitForFunction(()=>typeof window.inferenceQa.completeModelLookup==="function");
+      assert.equal(await model(page).inputValue(),"");
+      assert.equal(await handoffReview(page).isDisabled(),true);
+      await fire(page,"completeModelLookup");
+      await expectRestoredSetupChoice(page);
+      assert.deepEqual(await calls(page,"open_host_terminal"),[]);
+    });
+  await test("first-run-owned-checks-permission-does-not-replay-via-rail",
+    {...modelSetupFixture,width:1600,height:960},async ({page})=>{
+      await beginMissingRuntimeSetup(page);
+      await followLlamaChecks(page);
+      await page.goBack();
+      await head(page,"Component library").waitFor();
+      await role(page,"Checks","link").press("Enter");
+      await head(page,"System checks").waitFor();
+      assert.equal(await role(page,"Resume inference setup","region").count(),0);
+      await page.evaluate(()=>{window.inferenceQa.setupRuntimeDetected=true;});
+      await expectNoPendingModel(page);
+      assert.deepEqual(await calls(page,"inference_model_lookup"),[exactSetupLookup]);
+      assert.deepEqual(await calls(page,"open_host_terminal"),[]);
+    });
   await test("first-run-setup-cleared-by-cleanup-before-renewed-reads",modelSetupFixture,async ({page})=>{
     await beginMissingRuntimeSetup(page);
     await openRuntimeComponents(page);

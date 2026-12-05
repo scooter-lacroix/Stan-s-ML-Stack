@@ -124,5 +124,7 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
     } catch { /* Keep the authoritative wait visible; the Services route can retry. */ }
   }
   return {show,leave,includes,observePreviousInference,busy:()=>Boolean(catalog?.busy()||runtime?.busy()),
-    catalogBusy:()=>catalog?.busy()??false};
+    catalogBusy:()=>catalog?.busy()??false,
+    allowSetupChecks:()=>runtime?.allowSetupChecks(launchContext)??false,
+    setupChecksActive:()=>runtime?.setupChecksActive(launchContext)??false};
 }

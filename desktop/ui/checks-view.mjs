@@ -57,7 +57,7 @@ export function createChecksView(view,route) {
   },true);
 
   return {
-    update(state,nativeView=null) {
+    update(state,nativeView=null,setupChecks=false) {
       if (mount && mount.nativeView!==nativeView) {
         if (frameDiagnostics) frameDiagnostics.unmount();
         else mount.frameSection.removeEventListener("click",activateFrameDiagnostics);
@@ -71,6 +71,7 @@ export function createChecksView(view,route) {
           frameSection,nativeView,
           status:view.querySelector("#check-runtime"),
           inferenceGate:null,
+          runtimeSetup:null,
           buttons:view.querySelectorAll("[data-check]"),
           operation:view.querySelector("#operation"),
           statusMarkup:"",
@@ -102,6 +103,17 @@ export function createChecksView(view,route) {
         if(mount.inferenceGate.textContent!==gateMessage)mount.inferenceGate.textContent=gateMessage;
       } else if(mount.inferenceGate) {
         mount.inferenceGate.remove();mount.inferenceGate=null;
+      }
+      if(setupChecks&&!mount.runtimeSetup){
+        const panel=document.createElement("section");
+        panel.id="checks-runtime-setup";panel.className="spaced-banner";
+        panel.setAttribute("aria-label","Resume inference setup");
+        panel.innerHTML='<p class="quiet">Your model choice is kept for this visit. These checks report what the CLI saw; they do not verify the pinned inference files.</p>'
+          +'<a class="button secondary" id="checks-runtime-return" href="#services">Return to Inference services</a>';
+        mount.status.after(panel);
+        mount.runtimeSetup=panel;
+      }else if(!setupChecks&&mount.runtimeSetup){
+        mount.runtimeSetup.remove();mount.runtimeSetup=null;
       }
       const disabled = !canRunChecks(state);
       for (const button of mount.buttons) {

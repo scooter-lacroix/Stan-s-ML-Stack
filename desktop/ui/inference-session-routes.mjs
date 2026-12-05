@@ -118,5 +118,7 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
     activities();
     await services.ensureWatch();
   }
-  return {show,leave,busy,observePrevious,leaveForSetup:(route,readContext)=>services?.leaveForSetup(route,readContext)};
+  return {show,leave,busy,observePrevious,leaveForSetup:(route,readContext)=>services?.leaveForSetup(route,readContext),
+    allowSetupChecks:readContext=>services?.allowSetupChecks(readContext)??false,
+    setupChecksActive:readContext=>services?.setupChecksActive(readContext)??false};
 }

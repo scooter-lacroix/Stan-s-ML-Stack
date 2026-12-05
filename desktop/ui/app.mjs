@@ -652,7 +652,7 @@ function render(quickCheckLauncher=null,navigating=false) {
   else {
     disposeCatalog();
     if (state.view === "checks") {
-      quickCheckFocus=checksView.update(state);
+      quickCheckFocus=checksView.update(state,null,modelRoutes.setupChecksActive());
       if (state.job&&quickCheckLauncher===active&&view.contains(quickCheckLauncher)) {
         quickCheckFocus=view.querySelector("#operation-title");
       }
@@ -955,7 +955,9 @@ function legacyComponentDetails(entry) {
       ["Minimum ROCm",entry.minRocmVersion?entry.minRocmVersion+" or later":"Not specified in the manifest"],
       ["Exclusive group",entry.exclusiveGroup],["Source","Bundled Rusty Stack manifest"]])
     +'<p class="library-detail-summary">Use the row checkbox to add this component to Review updates. See Checks for workstation observations.</p>'
-    +'<div class="actions"><a class="button ghost" href="#checks">Open workstation checks</a></div>';
+    +'<div class="actions"><a class="button ghost" href="#checks"'
+      +(entry.id==="llama-cpp"&&activeScope()==="linux"?' id="runtime-setup-checks"':'')
+      +'>Open workstation checks</a></div>';
 }
 
 function syncCatalog() {
@@ -1216,18 +1218,31 @@ function selectGuideStep(value,control) {
 }
 
 document.addEventListener("click", event => {
-  if (state.view==="guide" && state.guide.step===finalStep && event.isTrusted &&
-      event.button===0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey &&
-      !event.defaultPrevented && !modal.open && routeFromLocation()==="guide" && canChangeGuideCheckpoint()) {
-    const link=event.target.closest("a[data-guide-install-target]");
-    if (link && view.contains(link) && link.hash==="#checks") {
-      // Commit this explicit in-app visit now. The ordinary queued hashchange
-      // sees the same route, and Back/Forward cannot replay special focus.
-      const visit={scope:activeScope(),evidence:state.evidenceRevision};
-      event.preventDefault();
-      navigate("checks");
-      syncRoute(visit);
-      return;
+  if ((state.view==="guide"||state.view==="components")&&event.isTrusted&&
+      event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey&&
+      !event.defaultPrevented&&!modal.open) {
+    if(state.view==="components"){
+      const link=event.target.closest("#runtime-setup-checks");
+      if(link&&ownsCurrentControl(link,"components")&&link.hash==="#checks"&&!link.closest("[hidden]")&&
+          catalogMount?.rows.get("llama-cpp")?.button.getAttribute("aria-expanded")==="true"&&modelRoutes.allowSetupChecks()){
+        // Bind the draft to this in-app inspector link, never a copied hash,
+        // a different component, or the ordinary Checks navigation.
+        event.preventDefault();
+        navigate("checks");
+        syncRoute();
+        return;
+      }
+    }else if(state.guide.step===finalStep&&routeFromLocation()==="guide"&&canChangeGuideCheckpoint()){
+      const link=event.target.closest("a[data-guide-install-target]");
+      if (link && view.contains(link) && link.hash==="#checks") {
+        // Commit this explicit in-app visit now. The ordinary queued hashchange
+        // sees the same route, and Back/Forward cannot replay special focus.
+        const visit={scope:activeScope(),evidence:state.evidenceRevision};
+        event.preventDefault();
+        navigate("checks");
+        syncRoute(visit);
+        return;
+      }
     }
   }
   const control = event.target.closest("button,.skip-link");

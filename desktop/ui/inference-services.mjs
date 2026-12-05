@@ -332,17 +332,31 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     retireExactChoice();
     modelSetupDraft=null;modelIntent=null;lookupPending=null;handoffNote="";
   }
+  function sameSetupTarget(next) {
+    return Boolean(modelSetupDraft&&canKeepSetupDraft(next)&&next.scope===modelSetupDraft.scope&&
+      next.targetLabel===modelSetupDraft.targetLabel);
+  }
+  function allowSetupChecks(readContext) {
+    if(!modelSetupDraft||location.hash!=="#components"||!sameSetupTarget(readContext()))return false;
+    modelSetupDraft.checks=true;
+    return true;
+  }
+  function setupChecksActive(readContext) {
+    return modelSetupDraft?.checks===true&&location.hash==="#checks"&&sameSetupTarget(readContext());
+  }
   function leaveForSetup(route,readContext) {
-    if(!modelSetupDraft)return;
-    // Repeated renders of Components, including while Back is being committed,
-    // must not drop the draft. Other destinations do not carry it.
-    if(route!=="components"||(location.hash!=="#components"&&location.hash!=="#services")){
+    const draft=modelSetupDraft;
+    if(!draft)return;
+    const hash=location.hash;
+    if(route==="components"&&(hash==="#components"||hash==="#services")){
+      // A trusted inspector link grants a single Checks visit. Returning to
+      // Components may keep the draft, but does not re-arm a later rail visit.
+      if(hash==="#components"&&draft.checks)draft.checks=false;
+    } else if(!(route==="checks"&&draft.checks&&(hash==="#checks"||hash==="#services"||hash==="#components"))){
       clearSetupDraft();
       return;
     }
-    const next=readContext();
-    if(!canKeepSetupDraft(next)||next.scope!==modelSetupDraft.scope||next.targetLabel!==modelSetupDraft.targetLabel)
-      clearSetupDraft();
+    if(!sameSetupTarget(readContext()))clearSetupDraft();
   }
   let observedBenchmarkActive=false;
   let presetData={records:[],error:""},presetChoice="",presetList=null,presetLoad=null,presetDelete=null,presetMessage="";
@@ -1545,5 +1559,5 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     root=null;nodes=null;
   }
   return {mount,update,unmount,ensureWatch,refreshStatus,currentService,subscribeService,blocksHostActions,selectModel,
-    leaveForSetup,resumeSetupModel,needsRestart,awaitsCleanup};
+    leaveForSetup,allowSetupChecks,setupChecksActive,resumeSetupModel,needsRestart,awaitsCleanup};
 }
