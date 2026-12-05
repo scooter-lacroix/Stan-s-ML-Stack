@@ -1028,13 +1028,22 @@ export async function verifyNativeSelectionRecovery({newPage,origin,audit,noOver
       // Returning to the same Windows PC after viewing WSL must retain only
       // the need to recheck, not any old observations or implicit connection.
       await nav.getByRole("link",{name:"Workspace",exact:true}).press("Enter");
-      const target=page.getByLabel("Execution target",{exact:true});
+      const view=page.locator("#view");
+      await view.getByRole("heading",{name:"Control room",exact:true,level:1}).waitFor();
+      // Match the accessible name, not the label DOM text with both options.
+      const target=view.getByRole("combobox",{name:"Execution target",exact:true});
+      await target.waitFor();
+      assert.equal(await target.count(),1);
+      assert.equal(await target.getAttribute("id"),"windows-execution-target");
+      assert.equal(await target.inputValue(),"native");
       await target.selectOption("wsl2");
       await page.waitForFunction(()=>document.querySelector("#announcement")?.textContent===
         "Existing WSL 2 selected. Review the connection before starting a check.");
-      assert.equal(await page.locator("#view [data-native-action]").count(),0,"WSL has no Windows component actions.");
+      assert.equal(await target.inputValue(),"wsl2");
+      assert.equal(await view.locator("[data-native-action]").count(),0,"WSL has no Windows component actions.");
       await target.selectOption("native");
       await page.waitForFunction(()=>document.querySelector("#announcement")?.textContent==="Windows (this PC) selected.");
+      assert.equal(await target.inputValue(),"native");
       await nav.getByRole("link",{name:"Components",exact:true}).press("Enter");
       await inspectComponent(page,source.name);
       await proof.getByText("Check this PC before taking another action",{exact:true}).waitFor();
