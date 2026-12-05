@@ -2670,7 +2670,7 @@ try{
       await returning.press("Enter");
       await page.waitForFunction(()=>typeof window.inferenceQa.completeModelLookup==="function");
       assert.equal(await model(page).inputValue(),"");
-      assert.equal(await handoffReview(page).isDisabled(),true);
+      assert.equal(await role(page,"Review service launch").isDisabled(),true);
       await fire(page,"completeModelLookup");
       await expectRestoredSetupChoice(page);
       assert.deepEqual(await calls(page,"open_host_terminal"),[]);
