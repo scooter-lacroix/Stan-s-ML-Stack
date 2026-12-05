@@ -462,7 +462,10 @@ pub(super) async fn apply(
             },
         });
     }
-    if matches!(op, Operation::FinishRemoval | Operation::FinalizeRemovalReceipt) {
+    if matches!(
+        op,
+        Operation::FinishRemoval | Operation::FinalizeRemovalReceipt
+    ) {
         let receipt_only = matches!(op, Operation::FinalizeRemovalReceipt);
         let expected = expected.ok_or("Missing reviewed generation.")?.to_owned();
         let revision = reviewed_revision

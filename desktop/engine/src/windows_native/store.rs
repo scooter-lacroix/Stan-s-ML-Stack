@@ -1917,17 +1917,15 @@ mod tests {
         let history = retained.with_extension("json");
 
         // A future receipt-only review cannot move a still-original payload.
-        assert!(
-            finalize_removal_receipt(
-                root,
-                RECOVERY_ID,
-                RECOVERY_VERSION,
-                &generation,
-                &revision,
-                || panic!("BeforeMove cannot enter the receipt-only commit path."),
-            )
-            .is_err()
-        );
+        assert!(finalize_removal_receipt(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            || panic!("BeforeMove cannot enter the receipt-only commit path."),
+        )
+        .is_err());
         move_selection_pointer(original.parent().unwrap(), &retained).unwrap();
         drop(op);
 
@@ -1942,33 +1940,27 @@ mod tests {
         assert_eq!(found.payload, retained.join("payload"));
 
         let op = lease(root, false).unwrap();
-        assert!(
-            selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION)
-                .unwrap_err()
-                .contains("finalize the removal receipt")
-        );
-        assert!(
-            restore_selection(
-                root,
-                RECOVERY_ID,
-                RECOVERY_VERSION,
-                &generation,
-                &revision,
-                |_, _| panic!("A moved payload can never be restored."),
-            )
-            .is_err()
-        );
-        assert!(
-            finish_removal(
-                root,
-                RECOVERY_ID,
-                RECOVERY_VERSION,
-                &generation,
-                &revision,
-                || panic!("An old payload-move review must not finalize the new state."),
-            )
-            .is_err()
-        );
+        assert!(selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap_err()
+            .contains("finalize the removal receipt"));
+        assert!(restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            |_, _| panic!("A moved payload can never be restored."),
+        )
+        .is_err());
+        assert!(finish_removal(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            || panic!("An old payload-move review must not finalize the new state."),
+        )
+        .is_err());
         let stale = if revision == "0".repeat(32) {
             "1".repeat(32)
         } else {
@@ -2008,7 +2000,10 @@ mod tests {
             .unwrap(),
             FinishedRemoval::Completed(retained.clone())
         );
-        assert!(*cancel.borrow(), "A request after the commit decision cannot relabel it.");
+        assert!(
+            *cancel.borrow(),
+            "A request after the commit decision cannot relabel it."
+        );
         assert!(!root.join("current.json").exists() && !original.exists() && !tomb.exists());
         assert_eq!(fs::read(&history).unwrap(), receipt);
         assert_eq!(
@@ -2041,17 +2036,15 @@ mod tests {
             .unwrap();
         let head = fs::read(root.join("current.json")).unwrap();
 
-        assert!(
-            finalize_removal_receipt(
-                root,
-                RECOVERY_ID,
-                RECOVERY_VERSION,
-                &generation,
-                &revision,
-                || panic!("A new selection must prevent any receipt-only mutation."),
-            )
-            .is_err()
-        );
+        assert!(finalize_removal_receipt(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            || panic!("A new selection must prevent any receipt-only mutation."),
+        )
+        .is_err());
         assert_eq!(
             current(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
             Some(newer)
@@ -2103,17 +2096,15 @@ mod tests {
             ));
             let _op = lease(root, false).unwrap();
             assert!(selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION).is_err());
-            assert!(
-                finalize_removal_receipt(
-                    root,
-                    RECOVERY_ID,
-                    RECOVERY_VERSION,
-                    &generation,
-                    &revision,
-                    || panic!("Unreadable or conflicting custody must not commit."),
-                )
-                .is_err()
-            );
+            assert!(finalize_removal_receipt(
+                root,
+                RECOVERY_ID,
+                RECOVERY_VERSION,
+                &generation,
+                &revision,
+                || panic!("Unreadable or conflicting custody must not commit."),
+            )
+            .is_err());
             assert!(!root.join("current.json").exists());
             assert_eq!(fs::read(&tomb).unwrap(), receipt);
             assert_eq!(
