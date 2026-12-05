@@ -82,8 +82,9 @@ const markup=()=>chapter("07","Local inference","Playground",
     </section>
     <dialog id="inference-chat-clear-dialog" aria-labelledby="inference-chat-clear-title" aria-describedby="inference-chat-clear-text">
       <h2 id="inference-chat-clear-title">Clear this conversation?</h2>
-      <p id="inference-chat-clear-text">This removes the messages and draft from this window. It does not stop the local service or remove any models.</p>
+      <p id="inference-chat-clear-text"></p>
       <div class="actions"><button class="button ghost" type="button" id="inference-chat-keep" autofocus>Keep conversation</button>
+        <button class="button primary" type="button" id="inference-chat-clear-messages" hidden>Clear messages only</button>
         <button class="button primary" type="button" id="inference-chat-confirm-clear">Clear conversation</button></div>
     </dialog>
   </div>`;
@@ -148,11 +149,12 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
   }
 
   function connected() {return context.enabled&&service?.usable===true;}
-  function transcriptFull() {
-    return transcript.length+2>HISTORY_ITEMS||transcriptBytes>TRANSCRIPT_BUDGET-RESPONSE_BUDGET;
+  function promptRoom() {
+    if (transcript.length+2>HISTORY_ITEMS) return 0;
+    return Math.min(INPUT_BUDGET-historyBytes,TRANSCRIPT_BUDGET-RESPONSE_BUDGET-transcriptBytes);
   }
-  function canSend() {
-    return connected()&&!job&&!releasing&&draft.length>0&&!transcriptFull();
+  function canSend(room) {
+    return connected()&&!job&&!releasing&&draft.length>0&&room>0;
   }
   function setText(node,value) {if (node.textContent!==value) node.textContent=value;}
   function requestStatus(current) {
@@ -161,9 +163,16 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     if (current.received) return "Receiving response…";
     return current.started ? "Waiting for the first text from the local model…" : "Reserving a local request…";
   }
+  function conversationStatus(room) {
+    if (job) return requestStatus(job);
+    if (releasing) return "Waiting for the previous request to be released…";
+    if (room>0) return status;
+    const capacity="The conversation is full. Clear it to start another.";
+    return status ? status+" "+capacity : capacity;
+  }
   function statePaint() {
     if (!nodes) return;
-    const available=connected();
+    const available=connected(), room=promptRoom();
     setText(nodes.target,context.targetLabel||"No execution target selected");
     setText(nodes.routeStatus,!context.enabled?(context.unavailableReason||"The Playground is not available on this target."):
       !service?"No managed local service is ready. Start one from Inference services.":
@@ -172,8 +181,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
           "This local service cannot accept prompts. Check Inference services.");
     nodes.template.hidden=!available||!service.format;
     if (!nodes.template.hidden) setText(nodes.template,"Prompt format: "+promptFormatLabel(service.format)+".");
-    setText(nodes.status,job?requestStatus(job):releasing?"Waiting for the previous request to be released…":
-      transcriptFull()?"The conversation is full. Clear it to start another.":status);
+    setText(nodes.status,conversationStatus(room));
     setText(nodes.error,error);
     const hadCancelFocus=document.activeElement===nodes.cancel;
     nodes.cancel.hidden=!job;
@@ -181,11 +189,12 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     setText(nodes.cancel,job?.cancelWanted?"Cancel requested…":"Cancel response");
     if (hadCancelFocus&&nodes.cancel.hidden) (available?nodes.prompt:nodes.services).focus();
     nodes.prompt.readOnly=!available;
-    setText(nodes.promptHelp,available?"Enter adds a new line. Choose Send prompt to run it locally.":
-      "Start a ready local service to send a prompt.");
+    setText(nodes.promptHelp,!available?"Start a ready local service to send a prompt.":
+      room>0?"Enter adds a new line. Choose Send prompt to run it locally.":
+      "Clear the messages before sending again. If you have an unsent draft, you can keep it.");
     nodes.max.disabled=!available;
     nodes.temperature.disabled=!available;
-    nodes.send.setAttribute("aria-disabled",String(!canSend()));
+    nodes.send.setAttribute("aria-disabled",String(!canSend(room)));
     nodes.example.disabled=!available||!!job||draft.length!==0;
     nodes.clear.disabled=!!job||(!transcript.length&&!draft);
     nodes.transcript.hidden=!transcript.length;
@@ -264,15 +273,16 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
       });
     }
   }
-  function clearMemory() {
+  function clearMemory({keepComposer=false}={}) {
     if (paintTimer) {cancelAnimationFrame(paintTimer);paintTimer=0;}
     stopFollowing();savedTop=null;
-    transcript=[];history=[];historyBytes=0;transcriptBytes=0;draft="";settings={max:"",temperature:""};
-    status="";error="";
-    if (nodes) {
-      nodes.prompt.value="";nodes.max.value="";nodes.temperature.value="";
-      paintTranscript();
+    transcript=[];history=[];historyBytes=0;transcriptBytes=0;
+    if (!keepComposer) {
+      draft="";settings={max:"",temperature:""};
+      if (nodes) {nodes.prompt.value="";nodes.max.value="";nodes.temperature.value="";}
     }
+    status="";error="";
+    paintTranscript();
   }
   function observeService(value) {
     const next=context.enabled&&value?.scope===context.scope?serviceIdentity(value):null;
@@ -424,15 +434,18 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     return result;
   }
   async function send() {
-    if (!nodes||!canSend()) return;
+    const room=promptRoom();
+    if (!nodes||!canSend(room)) return;
     const content=draft;
     if (!content.trim()) {error="Enter a prompt before sending.";statePaint();return;}
-    const promptBytes=utf8Length(content), params=readSettings();
-    if (promptBytes+historyBytes>INPUT_BUDGET||transcriptBytes+promptBytes>TRANSCRIPT_BUDGET-RESPONSE_BUDGET) {
-      error="This prompt and conversation exceed the local input limit. Shorten the prompt or clear the conversation.";
+    const promptBytes=utf8Length(content);
+    if (promptBytes>room) {
+      error=promptBytes>INPUT_BUDGET?"That draft exceeded the local input limit. Shorten it to send.":
+        "That draft did not fit with the current conversation. Shorten it or clear the messages while keeping your draft.";
       statePaint();
       return;
     }
+    const params=readSettings();
     if (params===null) {error="Check the response settings before sending.";statePaint();return;}
     const user={role:"user",content,note:""}, reply={role:"assistant",content:"",note:""};
     const current={reply,prompt:content,promptBytes,requestId:null,chunks:[],segments:[],painted:0,received:0,
@@ -491,6 +504,25 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
       else protocolFailure(current,detail);
     }
   }
+  function openClearDialog() {
+    if (job||(!transcript.length&&!draft)) return;
+    const keepComposer=Boolean(transcript.length&&(draft||settings.max||settings.temperature));
+    nodes.clearMessages.hidden=!keepComposer;
+    setText(nodes.clearDescription,keepComposer?
+      "Clear just the messages to keep your draft and response settings, or clear everything in this conversation. The local service and model are not changed.":
+      "This clears the messages, draft and response settings in this window. The local service and model are not changed.");
+    setText(nodes.confirm,keepComposer?"Clear everything":"Clear conversation");
+    nodes.confirm.classList.toggle("primary",!keepComposer);
+    nodes.confirm.classList.toggle("ghost",keepComposer);
+    nodes.dialog.showModal();
+  }
+  function confirmClear(event,keepComposer=false) {
+    if (!event.isTrusted||job||!nodes.dialog.open||(keepComposer&&nodes.clearMessages.hidden)) return;
+    closeDialog(false);
+    clearMemory({keepComposer});
+    (connected()?nodes.prompt:nodes.services).focus();
+    announce(keepComposer?"Messages cleared. Draft and response settings kept.":"Conversation cleared.");
+  }
   function closeDialog(restore=true) {
     if (nodes?.dialog.open) nodes.dialog.close();
     if (restore) nodes?.clear.focus();
@@ -517,7 +549,8 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     nodes={feed:get("feed"),jump:get("jump"),target:get("service-title"),routeStatus:get("route-status"),template:get("template"),transcript:get("transcript"),status:get("status"),
       error:get("error"),prompt:get("prompt"),promptHelp:get("prompt-help"),max:get("max"),temperature:get("temperature"),form:get("form"),
       send:get("send"),cancel:get("cancel"),clear:get("clear"),empty:get("empty"),example:get("example"),
-      dialog:get("clear-dialog"),keep:get("keep"),confirm:get("confirm-clear"),services:get("service-link"),itemNodes:new Map()};
+      dialog:get("clear-dialog"),keep:get("keep"),clearDescription:get("clear-text"),clearMessages:get("clear-messages"),
+      confirm:get("confirm-clear"),services:get("service-link"),itemNodes:new Map()};
     events=new AbortController();
     const on=(node,event,listener)=>node.addEventListener(event,listener,{signal:events.signal});
     nodes.feed.addEventListener("scroll",syncJump,{passive:true,signal:events.signal});
@@ -545,18 +578,11 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
       if (!event.isTrusted||!connected()||job||draft) return;
       draft=firstAnswerPrompt;nodes.prompt.value=firstAnswerPrompt;statePaint();nodes.prompt.focus();
     });
-    on(nodes.clear,"click",event=>{
-      if (event.isTrusted&&!job&&(transcript.length||draft)) nodes.dialog.showModal();
-    });
+    on(nodes.clear,"click",event=>{if(event.isTrusted)openClearDialog();});
     on(nodes.keep,"click",event=>{if(event.isTrusted) closeDialog();});
     on(nodes.dialog,"cancel",event=>{event.preventDefault();closeDialog();});
-    on(nodes.confirm,"click",event=>{
-      if (!event.isTrusted||job||!nodes.dialog.open) return;
-      closeDialog(false);
-      clearMemory();
-      (connected()?nodes.prompt:nodes.services).focus();
-      announce("Conversation cleared.");
-    });
+    on(nodes.clearMessages,"click",event=>confirmClear(event,true));
+    on(nodes.confirm,"click",event=>confirmClear(event));
     if (!disposeService) disposeService=subscribeService(observeService);
     if(next) update(next);else observeService(currentService());
     nodes.prompt.value=draft;nodes.max.value=settings.max;nodes.temperature.value=settings.temperature;

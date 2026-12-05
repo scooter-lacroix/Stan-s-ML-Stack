@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-export async function testSavedPresets({test,open,role,text,model,calls,layout,snap,origin,selectedID,verifiedName}) {
+export async function testSavedPresets({test,open,choose,role,text,model,calls,layout,snap,origin,selectedID,verifiedName}) {
   await test("saved-presets-across-fresh-contexts",{route:"services",width:600,height:660,presetFixture:true},async ({page})=>{
     const key="rusty-stack.inference-presets.v1";
     await text(page,"Files found, not checked").waitFor();
@@ -45,6 +45,85 @@ export async function testSavedPresets({test,open,role,text,model,calls,layout,s
       assert.deepEqual(await calls(fresh,"inference_preset_model_lookup"),[["inference_preset_model_lookup",{request:data.presets[0].model}]]);
       for(const action of ["inference_service_review","inference_service_start","model_download","inference_tuning_profile_apply"])
         assert.deepEqual(await calls(fresh,action),[]);
+      const format=role(fresh,"Conversation format","combobox");
+      await text(fresh,"Advanced prompt format").press("Enter");
+      await format.press("End");
+      assert.equal(await format.inputValue(),"llama3");
+      await choose(fresh,"playground");
+      await role(fresh,"Playground","heading").waitFor();
+      await choose(fresh,"services");
+      await text(fresh,"Advanced prompt format").waitFor();
+      assert.notEqual(await fresh.locator("#inference-prompt-format-details").getAttribute("open"),null);
+      assert.equal(await format.inputValue(),"llama3","Do not turn a retained same-form manual choice into automatic.");
+      assert.equal(await model(fresh).inputValue(),selectedID);
+      assert.equal(await fresh.locator("#inference-tune-contextSize").inputValue(),"2048");
+
+      // Cancel requested is not a completed native verification; inventory can
+      // temporarily have no usable runtime after a same-target route return.
+      await fresh.evaluate(()=>{
+        window.inferenceQa.holdPresetCheck=true;window.inferenceQa.reportBusyRuntime=true;
+      });
+      await role(fresh,"Verify runtime files").press("Enter");
+      await fresh.waitForFunction(()=>!!window.inferenceQa.presetFilePending);
+      const checkingId=await fresh.evaluate(()=>{
+        const work=window.inferenceQa.presetFilePending;work.sendId();return work.id;
+      });
+      await choose(fresh,"playground");
+      await role(fresh,"Playground","heading").waitFor();
+      await fresh.waitForFunction(id=>window.inferenceQa.calls.some(([name,args])=>
+        name==="inference_runtime_cancel"&&args.id===id),checkingId);
+      await choose(fresh,"services");
+      await text(fresh,"Rusty Llama files are already being checked. Try again when that check finishes.").waitFor();
+      assert.equal(await fresh.locator("#inference-prompt-format").inputValue(),"");
+      assert.equal(await role(fresh,"Review service launch").isDisabled(),true);
+      assert.deepEqual(await calls(fresh,"inference_service_review"),[]);
+      await fresh.evaluate(()=>{
+        window.inferenceQa.holdPresetCheck=false;window.inferenceQa.presetFilePending.finish();
+      });
+      await role(fresh,"Refresh inventory").press("Enter");
+      await text(fresh,"Files found, not checked").waitFor();
+      assert.equal(await format.inputValue(),"llama3","A temporary file check cannot erase the exact manual format.");
+      assert.equal(await model(fresh).inputValue(),selectedID);
+      await role(fresh,"Review service launch").press("Enter");
+      const manualReview=fresh.getByRole("dialog");
+      await text(manualReview,"Llama 3 · manually selected; compatibility is not proved").waitFor();
+      const acknowledge=manualReview.getByRole("checkbox",{name:/checked the publisher/});
+      const start=role(manualReview,"Start local service");
+      assert.equal(await acknowledge.isChecked(),false);
+      assert.equal(await start.isDisabled(),true);
+      const [checked]=await calls(fresh,"inference_service_review");
+      assert.deepEqual(checked[1].request.promptFormat,{kind:"explicitBuiltIn",format:"llama3",acknowledged:false});
+      await acknowledge.check();
+      assert.equal(await start.isEnabled(),true);
+      await fresh.keyboard.press("Escape");
+      await role(fresh,"Review service launch").press("Enter");
+      await text(manualReview,"Llama 3 · manually selected; compatibility is not proved").waitFor();
+      assert.equal(await acknowledge.isChecked(),false,"A reopened review requires its own acknowledgement.");
+      assert.equal(await start.isDisabled(),true);
+      await fresh.keyboard.press("Escape");
+      assert.deepEqual(await calls(fresh,"inference_service_start"),[]);
+
+      await format.press("Home");
+      assert.equal(await format.inputValue(),"");
+      await choose(fresh,"playground");
+      await role(fresh,"Playground","heading").waitFor();
+      await choose(fresh,"services");
+      await text(fresh,"Advanced prompt format").waitFor();
+      assert.equal(await fresh.locator("#inference-prompt-format-details").getAttribute("open"),null);
+      await text(fresh,"Advanced prompt format").press("Enter");
+      assert.equal(await format.inputValue(),"","A deliberate return to automatic must remain automatic.");
+      await format.press("End");
+      assert.equal(await format.inputValue(),"llama3");
+
+      // Reloading even the same preset does not give it a prompt format field.
+      const presets=fresh.locator("#inference-presets");
+      if (await presets.getAttribute("open")===null)
+        await text(fresh,"Saved launch presets").press("Enter");
+      await picker.press("End");
+      await role(fresh,"Load preset").press("Enter");
+      await role(fresh,"Load preset").waitFor();
+      assert.equal(await format.inputValue(),"");
+      assert.deepEqual(await fresh.evaluate(key=>JSON.parse(localStorage.getItem(key)),key),data);
       await role(fresh,"Review preset deletion").press("Enter");
       assert.equal(await role(fresh,"Keep preset").evaluate(el=>el===document.activeElement),true);
       await role(fresh,"Keep preset").press("Enter");

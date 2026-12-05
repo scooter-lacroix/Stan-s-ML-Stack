@@ -285,7 +285,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   let review=null, selectionKey="", settingsKey="", rowsKey="", paintedModels=null, logReceipt=null;
   const subscribers=new Set();
   const safeDraft=new Map();
-  let promptModel="";
+  let promptDraft=null;
   let observedBenchmarkActive=false;
   let presetData={records:[],error:""},presetChoice="",presetList=null,presetLoad=null,presetDelete=null,presetMessage="";
   const presetsAvailable=()=>context.scope==="linux"&&context.enabled&&nativeSupported===true;
@@ -599,6 +599,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     pin=selected&&record?record:null;
     desiredModel=selected?.id??"";
     requiresModelChoice=!selected;
+    if (!selected) promptDraft=null;
     handoffNote=selected?"Selected from Model library: "+selected.label+" · "+selected.variant+".":
       "That Model library selection is not available for the current runtime or target. Choose another model to continue.";
     return true;
@@ -786,7 +787,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       for(const key of Object.keys(settingsHelp))safeDraft.delete(restored.backend.backend+":"+key);
       for(const [key,value] of Object.entries(restored.settings))safeDraft.set(restored.backend.backend+":"+key,String(value));
       selectionKey="";settingsKey="";paintedModels=null;
-      nodes.promptFormat.value="";
+      promptDraft=null;
       presetMessage="Loaded “"+preset.name+"” into the form. Choose a prompt format and review before starting.";
     } catch(error) {
       if(valid())presetMessage=displayError(error,"Could not check this preset. No settings were loaded.");
@@ -838,8 +839,16 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     }
     if (applied) nodes.model.value=desiredModel;
     else if (nodes.model.value) desiredModel=nodes.model.value;
-    if(promptModel!==nodes.model.value){promptModel=nodes.model.value;nodes.promptFormat.value="";}
-    nodes.promptFormat.disabled=locked||!nodes.model.value;
+    // A file check can temporarily leave no selectable runtime/model. Keep the
+    // deliberate choice dormant; only the exact restored form can display it.
+    const modelId=nodes.model.value;
+    if (promptDraft&&chosen&&modelId&&(promptDraft.backend!==chosen.backend||promptDraft.modelId!==modelId)) promptDraft=null;
+    const promptValue=chosen&&modelId?(promptDraft?.format??""):"";
+    if (nodes.promptFormat.value!==promptValue) {
+      nodes.promptFormat.value=promptValue;
+      if (promptValue) nodes.promptFormatDetails.open=true;
+    }
+    nodes.promptFormat.disabled=locked||!modelId;
     setText(nodes.handoffNote,handoffNote);
     nodes.backend.disabled=locked||!backends.length;
     nodes.model.disabled=locked||!!modelsPending||!!lookupPending||!compatible.length;
@@ -1046,6 +1055,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const oldModels=context.models, oldError=modelsError, wasLoaded=modelsLoaded;
     if (changed) {
       ++scopeVersion;
+      promptDraft=null;
       presetLoad=null;presetDelete=null;presetMessage="";
       closeReview(false);
       abandonRuntime();
@@ -1114,7 +1124,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       backendPanel:root.querySelector(".inference-backend-panel"),
       runtimeCheck:get("runtime-check"),runtimeAction:get("runtime-check-action"),runtimeStatus:get("runtime-check-status"),
       dialog:get("launch-dialog"),reviewFacts:get("review-facts"),provenance:get("launch-provenance"),reviewProvenance:get("review-provenance"),reviewCancel:get("review-cancel"),reviewStart:get("review-start"),
-      promptFormat:get("prompt-format"),formatAck:get("format-ack"),formatAcknowledgement:get("format-acknowledgement"),
+      promptFormat:get("prompt-format"),promptFormatDetails:get("prompt-format-details"),formatAck:get("format-ack"),formatAcknowledgement:get("format-acknowledgement"),
       memoryAck:get("memory-ack"),memoryAcknowledgement:get("memory-acknowledgement"),memoryAdvisory:get("memory-advisory")
     };
     selectionKey="";settingsKey="";rowsKey="";paintedModels=null;logReceipt=null;
@@ -1145,10 +1155,20 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       if(event.isTrusted&&event.key==="Enter"){event.preventDefault();void savePreset();}
     });
     on(nodes.form,"submit",event=>{event.preventDefault();if (event.isTrusted) void reviewLaunch();});
-    on(nodes.backend,"change",event=>{if (event.isTrusted) paint();});
+    on(nodes.backend,"change",event=>{
+      if (!event.isTrusted) return;
+      if (promptDraft&&promptDraft.backend!==nodes.backend.value) promptDraft=null;
+      paint();
+    });
     on(nodes.model,"change",event=>{
       if (!event.isTrusted) return;
+      if (promptDraft&&promptDraft.modelId!==nodes.model.value) promptDraft=null;
       desiredModel=nodes.model.value;modelIntent=null;handoffNote="";requiresModelChoice=false;paintSelection();
+    });
+    on(nodes.promptFormat,"change",event=>{
+      if(!event.isTrusted||nodes.promptFormat.disabled)return;
+      const choice=requestedPromptFormat(nodes.promptFormat.value),chosen=backend(),modelId=nodes.model.value;
+      promptDraft=choice?.kind==="explicitBuiltIn"&&chosen&&modelId?{backend:chosen.backend,modelId,format:choice.format}:null;
     });
     on(nodes.options,"input",event=>{
       const chosen=backend(), option=event.target.dataset.inferenceOption;

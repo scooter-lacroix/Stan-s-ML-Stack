@@ -142,6 +142,12 @@ fixture.rejectStream=()=>{streamReject("Fixture reservation was released before 
 fixture.finishChatCancel=()=>{const reply=finishChatCancel;finishChatCancel=null;reply("releasedBeforeStream");};
 fixture.chat=(kind,text)=>{chatEvent({requestId:"chat-"+String(seq).padStart(32,"0"),kind,text,detail:"Fixture failure.",finishReason:kind==="done"?"stop":undefined});
   if(["done","failed","cancelled"].includes(kind)&&stream)fixture.resolveStream();};
+fixture.fillChatHistory=()=>{
+  // Match the engine's <=8 KiB UTF-8 batch boundary. One ASCII byte was the prompt.
+  const block="fixture ".repeat(1024);
+  let left=1024*1024-1;
+  while(left){const n=Math.min(block.length,left);fixture.chat("delta",block.slice(0,n));left-=n;}
+};
 fixture.delay=()=>{delay=true;};
 fixture.allocate=()=>{delay=false;beginPending();};
 render();
@@ -505,11 +511,16 @@ try{
     assert.equal(await prompt(page).inputValue(),"","Cancel may not refill a deliberately emptied next draft.");
     await role(page,"Clear conversation").click();
     const clear=role(page,"Clear this conversation?","dialog");
-    await role(clear,"Keep conversation").press("Escape");
+    assert.equal(await role(clear,"Keep conversation").evaluate(node=>node===document.activeElement),true);
+    await page.keyboard.press("Escape");
     await byText(list,"First prompt <b>literal</b>").waitFor();
     await role(page,"Clear conversation").click();
-    await role(clear,"Clear conversation").press("Enter");
+    await role(clear,"Clear messages only").waitFor();
+    await audit(page);
+    await role(clear,"Clear everything").press("Enter");
     await page.getByText(/No messages yet/).waitFor();
+    assert.equal(await page.locator("#inference-chat-max").inputValue(),"");
+    assert.equal(await page.locator("#inference-chat-temperature").inputValue(),"");
     assert.equal(await prompt(page).inputValue(),"");
     await prompt(page).fill("In-flight confidential prompt");await send(page).click();
     await expectCalls(page,"inference_chat_stream",3);
@@ -522,6 +533,55 @@ try{
     assert.equal(await page.getByText(/Late old data/).count(),0);
     assert.deepEqual(await page.evaluate(()=>Object.keys(localStorage)),[]);
     assert.deepEqual(errors,[]);await page.close();
+  }
+  {
+    const {page,errors}=await open("services",{width:600,height:480});
+    try {
+      await launch(page);await role(page,"Open Playground","link").press("Enter");
+      await byText(page,"Response settings for this request").press("Enter");
+      await role(page,"Maximum response tokens","spinbutton").fill("256");
+      await role(page,"Temperature","spinbutton").fill("0.7");
+      await prompt(page).fill("q");await send(page).press("Enter");
+      await expectCalls(page,"inference_chat_stream",1);
+      await call(page,"chat","start");
+      await prompt(page).fill("Keep this unsent draft");
+      const nav=role(page.getByRole("navigation",{name:"Workspace",exact:true}),"Inference services","link");
+      await nav.focus();
+      await call(page,"fillChatHistory");await call(page,"chat","done");
+      await byText(page,"Response finished. The conversation is full. Clear it to start another.").waitFor();
+      assert.equal(await nav.evaluate(node=>node===document.activeElement),true);
+      assert.equal(await prompt(page).inputValue(),"Keep this unsent draft");
+      assert.equal(await send(page).getAttribute("aria-disabled"),"true");
+      assert.equal(await role(page,"Conversation messages","list").locator("li").count(),2);
+      assert.equal(await page.locator("#inference-chat-error").textContent(),"");
+
+      const clear=role(page,"Clear this conversation?","dialog");
+      await role(page,"Clear conversation").press("Enter");
+      const keep=role(clear,"Keep conversation"), keepDraft=role(clear,"Clear messages only");
+      assert.equal(await keep.evaluate(node=>node===document.activeElement),true);
+      await page.keyboard.press("Escape");
+      assert.equal(await role(page,"Clear conversation").evaluate(node=>node===document.activeElement),true);
+      assert.equal(await prompt(page).inputValue(),"Keep this unsent draft");
+      await role(page,"Clear conversation").press("Enter");
+      assert.equal(await keep.evaluate(node=>node===document.activeElement),true);
+      await page.keyboard.press("Tab");
+      assert.equal(await keepDraft.evaluate(node=>node===document.activeElement),true);
+      await page.keyboard.press("Enter");
+      assert.equal(await page.locator("#announcement").textContent(),"Messages cleared. Draft and response settings kept.");
+      assert.equal(await prompt(page).evaluate(node=>node===document.activeElement),true);
+      assert.equal(await prompt(page).inputValue(),"Keep this unsent draft");
+      assert.equal(await role(page,"Conversation messages","list").count(),0);
+      assert.equal(await role(page,"Maximum response tokens","spinbutton").inputValue(),"256");
+      assert.equal(await role(page,"Temperature","spinbutton").inputValue(),"0.7");
+      assert.equal((await calls(page,"inference_chat_begin")).length,1,"Clearing never sends the kept draft.");
+      await send(page).press("Enter");await expectCalls(page,"inference_chat_stream",2);
+      const [,fresh]=await calls(page,"inference_chat_begin");
+      assert.deepEqual(fresh.messages,[{role:"user",content:"Keep this unsent draft"}]);
+      assert.deepEqual(fresh.settings,{maxTokens:256,temperature:0.7});
+      await call(page,"chat","failed");
+      await byText(page,"Fixture failure.").waitFor();
+      assert.deepEqual(errors,[]);
+    }finally{await page.close();}
   }
   for(const streamFirst of [false,true]) {
     const {page,errors}=await open("services");

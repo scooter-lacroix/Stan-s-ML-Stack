@@ -212,7 +212,9 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           return row;
         }
         case "inference_service_inventory":
-          return {nativeLocalSupported:true,backends:[runtimeProofFixture==="missing"?
+          return {nativeLocalSupported:true,backends:[api.reportBusyRuntime&&api.presetFilePending?
+            {...artifact,state:"unverified",detail:"Rusty Llama files are already being checked. Try again when that check finishes.",provenance:null,options:[]}:
+            runtimeProofFixture==="missing"?
             {...artifact,state:"missing",detail:"The managed Rusty Llama files are not installed.",provenance:null,options:[]}:
             presetFixture||runtimeProofFixture==="detected"?
               {...artifact,state:"detected",detail:"Managed files present. Their contents have not been checked.",provenance:null}:
@@ -534,7 +536,7 @@ async function reviewStartsAtHeading(dialog) {
   }),true,"The launch title receives visible, non-committing focus.");
 }
 try{
-  await testSavedPresets({test,open,role,text,model,calls,layout,snap,origin,selectedID,verifiedName});
+  await testSavedPresets({test,open,choose,role,text,model,calls,layout,snap,origin,selectedID,verifiedName});
   for(const width of [1440,600]) {
     const label="worked-example-"+width;
     await test(label,{route:"services",width,height:width===1440?900:480,workedExample:true},async ({page})=>{
