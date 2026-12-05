@@ -1345,6 +1345,94 @@ try{
     assert.deepEqual(await calls(page,invoke),[[invoke,{handle}],[invoke,{handle}],[invoke,{handle}]]);
     assert.deepEqual((await calls(page)).filter(([name])=>/^(inference_service_(review|start)|model_(search|download))/.test(name)),[]);
   });
+  await test("model-file-check-only-publishes-for-the-live-library-visit",{route:"models"},async ({page})=>{
+    const handle="gguf-"+"1".padStart(64,"0");
+    const row=page.locator('[data-model-owned="'+handle+'"]');
+    const verify=row.locator('[data-model-action="verify"][aria-disabled="false"]');
+    const choose=row.locator('[data-model-action="choose"]');
+    const status=row.locator("[data-model-integrity]");
+    const invoke="model_verify",cancel="model_cancel_verify";
+    let started=0;
+    async function begin(){
+      await verify.waitFor();
+      await page.evaluate(()=>{
+        window.inferenceQa.heldFileReply=null;
+        window.inferenceQa.holdFileReply="model";
+      });
+      await verify.press("Enter");
+      await expectCalls(page,invoke,++started);
+      await page.waitForFunction(()=>window.inferenceQa.heldFileReply?.kind==="model");
+    }
+    async function visit(hash,title){
+      await page.evaluate(hash=>{location.hash=hash;},hash);
+      await head(page,title).waitFor();
+    }
+    async function unchecked(){
+      const text="Files not checked this session.";
+      await status.filter({hasText:text}).waitFor();
+      assert.equal(await status.textContent(),text);
+      assert.equal(await choose.isVisible(),false);
+    }
+    for(const failed of [false,true]){
+      await begin();
+      await status.evaluate((oldStatus,failed)=>{
+        const api=window.inferenceQa,changes=[];
+        const witness=new MutationObserver(()=>changes.push(oldStatus.textContent));
+        witness.observe(oldStatus,{childList:true,subtree:true});
+        api.finishDepartureWitness=()=>{witness.disconnect();return changes;};
+        // A reply can settle in the microtasks preceding queued hashchange.
+        location.hash="#overview";
+        if(failed)api.heldFileReply.fail();else api.heldFileReply.finish();
+      },failed);
+      await head(page,"Control room").waitFor();
+      const departure=await page.evaluate(()=>{
+        const api=window.inferenceQa,changes=api.finishDepartureWitness();
+        delete api.finishDepartureWitness;
+        return changes;
+      });
+      assert.deepEqual(departure,[],"Neither a receipt nor an error may announce on the departing row.");
+      await visit("#models","Model library");
+      await unchecked();
+    }
+
+    await begin();
+    await page.evaluate(()=>window.inferenceQa.heldFileReply.finish());
+    await status.filter({hasText:"Files verified this session."}).waitFor();
+    assert.equal(await status.textContent(),"Files verified this session.");
+    await choose.waitFor();
+    await visit("#overview","Control room");
+    await visit("#models","Model library");
+    await choose.waitFor(); // A completed same-file proof stays valid.
+
+    await begin(); // Starting a fresh check supersedes the prior proof.
+    await visit("#overview","Control room");
+    const id=await page.evaluate(()=>{
+      const held=window.inferenceQa.heldFileReply;
+      held.sendId();
+      return held.id;
+    });
+    await expectCalls(page,cancel,1);
+    assert.deepEqual(await calls(page,cancel),[[cancel,{id}]]);
+    await visit("#models","Model library");
+    await row.waitFor();
+    await row.locator('[data-model-action="cancel-verify"]').waitFor();
+    const refused="The runtime did not accept cancellation. The file check may already be finishing.";
+    await status.filter({hasText:refused}).waitFor();
+    assert.equal(await status.textContent(),refused);
+    assert.equal(await verify.count(),0,"A returned visit cannot start the successor while the old read drains.");
+    assert.equal(await choose.isVisible(),false);
+    assert.equal((await calls(page,invoke)).length,started);
+    await page.evaluate(()=>window.inferenceQa.heldFileReply.finish());
+    await unchecked();
+    await verify.waitFor();
+    assert.deepEqual(await calls(page,cancel),[[cancel,{id}]]);
+
+    await begin();
+    await page.evaluate(()=>window.inferenceQa.heldFileReply.finish());
+    await choose.waitFor();
+    assert.deepEqual(await calls(page,invoke),Array.from({length:started},()=>[invoke,{handle}]));
+    assert.deepEqual((await calls(page)).filter(([name])=>/^(inference_service_(review|start)|model_(search|download))/.test(name)),[]);
+  });
   await test("first-answer-discovery-is-not-runtime-file-proof",{route:"first-answer",runtimeProofFixture:"detected"},async ({page})=>{
     const layer=page.locator(".first-answer-steps > li").first();
     const lesson=layer.locator(":scope > .first-answer-lesson");

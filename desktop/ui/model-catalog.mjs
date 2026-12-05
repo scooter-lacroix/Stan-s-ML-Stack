@@ -416,6 +416,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       +(launchModel?action("Choose for Services","choose","primary",item.handle):"")+'</div></li>';
   }
   function renderProofs(restoreChooseFocus=false) {
+    if(mounted?.route!=="models"||mounted.hash!==location.hash)return;
     const locked=transferBusy(),refreshing=libraryRefresh==="pending";
     for (const row of find("#model-library-results")?.querySelectorAll("[data-model-owned]")??[]) {
       const handle=row.dataset.modelOwned;
@@ -876,8 +877,13 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
   }
   async function verifyFiles(handle) {
     const item=table.find(model=>model.handle===handle);
-    if (!item||store!=="ready"||libraryRefresh==="pending"||transferBusy()) return;
+    if (mounted?.route!=="models"||mounted.hash!==location.hash||!item||store!=="ready"||
+        libraryRefresh==="pending"||transferBusy()) return;
+    // Reuse the visit's disposal signal without retaining its detached DOM.
+    const visit=mounted.events.signal;
     const run={handle,id:null,cancel:null,cancelUncertain:false,cancelError:"",abandoned:false};
+    const ownsResult=()=>verification===run&&!run.abandoned&&!visit.aborted&&
+      mounted?.events.signal===visit&&mounted.hash===location.hash;
     verification=run;
     proofs.delete(handle);
     renderProofs();renderTransfer();
@@ -889,7 +895,8 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
         if(run.cancel==="pending")void requestVerificationCancel(run);
       };
       const raw=await safeCall("model_verify",{handle,events});
-      if(run.abandoned)return;
+      // The hash changes before the route's unmount event can abandon this read.
+      if(!ownsResult())return;
       const checked=owned(raw);
       // The exact result belongs to this Invoke, not to the independently
       // delivered ID used only for canceling the active native read.
@@ -907,13 +914,13 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
         proofs.set(handle,{status:"verified",variant:item.variant});
       }
     } catch (error) {
-      if(run.abandoned)return;
+      if(!ownsResult())return;
       const message=failure(error,"Stored files could not be verified. Inspect the pinned source before downloading again.");
       proofs.set(handle,{status:"error",variant:item.variant,message});
     } finally {
       if (verification===run) {
         verification=null;
-        renderProofs();renderTransfer();
+        if(mounted?.hash===location.hash){renderProofs();renderTransfer();}
         onActivitySettled();
       }
     }
