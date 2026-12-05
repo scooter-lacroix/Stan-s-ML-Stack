@@ -332,6 +332,55 @@ async function verifyOverviewStop({newPage,origin},width,height) {
   } finally { await page.close(); }
 }
 
+// A trusted activation can still belong to the departing view. Keep an
+// already running check until the user explicitly stops it from the live route.
+async function verifyDepartingQuickCancel({newPage,origin},width,height) {
+  const page=await newPage({viewport:{width,height}},
+    {deferOverviewInventory:true,deferQuickCancel:true,smoke:false});
+  const requests=()=>page.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="cancel_check").length);
+  try {
+    for (const route of ["overview","checks"]) {
+      const destination=route==="overview"?"components":"preferences";
+      const start=route==="overview"?"Check installed components":"Run installation verification";
+      await page.goto(origin+"/?departing-quick-cancel="+route+"#"+route);
+      await page.getByRole("button",{name:"CLI detected",exact:true}).waitFor();
+      await page.getByRole("button",{name:start,exact:true}).press("Enter");
+      await page.waitForFunction(()=>typeof window.finishOverviewInventory==="function");
+      const cancel=page.getByRole("button",{name:"Cancel check",exact:true});
+      await cancel.evaluate((button,next)=>{
+        document.addEventListener("click",event=>{
+          if (!button.contains(event.target)) return;
+          window.departingQuickCancel={trusted:event.isTrusted,owned:document.getElementById("view").contains(button)};
+          location.hash=next;
+        },{capture:true,once:true});
+      },destination);
+      await cancel.press("Enter");
+      await page.getByRole("main",{name:titles[destination],exact:true}).waitFor();
+      assert.deepEqual(await page.evaluate(()=>window.departingQuickCancel),{trusted:true,owned:true});
+      assert.equal(await requests(),0);
+      assert.deepEqual(await page.evaluate(()=>[
+        typeof window.finishOverviewInventory,typeof window.finishQuickCancel,
+      ]),["function","undefined"],"the admitted check is still running with no Cancel request");
+
+      await page.locator('nav [data-route="'+route+'"]').press("Enter");
+      await page.getByRole("main",{name:titles[route],exact:true}).waitFor();
+      assert.equal(await requests(),0,"a new visit cannot replay the previous control");
+      await cancel.press("Enter");
+      await page.waitForFunction(()=>typeof window.finishQuickCancel==="function");
+      assert.equal(await requests(),1);
+      await page.evaluate(()=>window.finishQuickCancel(true));
+      const announcement=page.locator("#announcement");
+      await page.waitForFunction(()=>document.getElementById("announcement").textContent===
+        "Cancellation requested. Waiting for the check to stop.");
+      assert.equal(await page.evaluate(()=>typeof window.finishOverviewInventory),"function");
+      await page.evaluate(()=>window.finishOverviewInventory(null));
+      await page.waitForFunction(()=>document.getElementById("announcement").textContent==="Installation verification cancelled.");
+      assert.equal(await announcement.textContent(),"Installation verification cancelled.");
+      assert.equal(await requests(),1);
+    }
+  } finally { await page.close(); }
+}
+
 // Arm before the real key, not from a hashchange listener on Window: the
 // browser's at-target dispatch can invoke the App before the later listener.
 function observeCatalogVisibility() {
@@ -484,6 +533,58 @@ async function verifyComponentsVisibilityCustody(page,origin,width,height) {
   }
 }
 
+// The ordinary Windows target switch must not run from a select control
+// that lost its route. Only the test reply is a fixture, not the key input.
+async function verifyDepartingTargetChange({newPage,origin},width,height,bridge) {
+  const page=await newPage({viewport:{width,height}},{...bridge,smoke:false});
+  const picker=page.locator("#windows-execution-target"), scope=page.locator("#platform");
+  const overview=page.locator('nav [data-route="overview"]');
+  const calls=()=>page.evaluate(()=>window.fixtureCalls
+    .filter(([name])=>["wsl_request_connection","probe_runtime","wsl_disconnect"].includes(name)));
+  try {
+    await page.goto(origin+"/?target-ownership=departure#overview");
+    await page.waitForFunction(()=>document.getElementById("platform").textContent==="Windows (this PC)");
+    const depart=async key=>{
+      await picker.evaluate(control=>{
+        document.addEventListener("change",event=>{
+          if (event.target!==control) return;
+          window.departingTargetChange={control,trusted:event.isTrusted,owned:document.getElementById("view").contains(control)};
+          location.hash="preferences";
+        },{capture:true,once:true});
+      });
+      await picker.press(key);
+      await page.getByRole("main",{name:titles.preferences,exact:true}).waitFor();
+      return page.evaluate(()=>{
+        const {trusted,owned,control}=window.departingTargetChange;
+        return {trusted,owned,value:control.value};
+      });
+    };
+
+    assert.deepEqual(await depart("End"),{trusted:true,owned:true,value:"native"});
+    assert.equal(await scope.textContent(),"Windows (this PC)");
+    assert.deepEqual(await calls(),[]);
+    await overview.press("Enter");
+    await page.getByRole("main",{name:titles.overview,exact:true}).waitFor();
+    await picker.press("End");
+    const review=page.getByRole("button",{name:"Review WSL connection",exact:true});
+    await review.waitFor();
+    assert.deepEqual(await calls(),[],"Selecting WSL does not yet review or probe it.");
+    await review.press("Enter");
+    await page.getByRole("button",{name:"CLI detected",exact:true}).waitFor();
+
+    assert.deepEqual(await depart("Home"),{trusted:true,owned:true,value:"wsl2"});
+    assert.equal(await scope.textContent(),"Windows / WSL");
+    const admitted=await calls();
+    assert.deepEqual(admitted.map(([name])=>name),["wsl_request_connection","probe_runtime"]);
+    const admittedView=admitted[1][1].wslView;
+    await overview.press("Enter");
+    await page.getByRole("main",{name:titles.overview,exact:true}).waitFor();
+    await picker.press("Home");
+    await page.waitForFunction(()=>document.getElementById("platform").textContent==="Windows (this PC)");
+    assert.deepEqual((await calls()).slice(2),[["wsl_disconnect",{wslView:admittedView}]]);
+  } finally { await page.close(); }
+}
+
 export async function verifyRouteFocus({newPage,origin}) {
   for (const [settings,bridge] of [
     [{width:600,height:480}, {}],
@@ -546,6 +647,9 @@ export async function verifyRouteFocus({newPage,origin}) {
     if (!bridge.platform && (width===600||width===1600)) {
       await verifyQuickCheckVisits({newPage,origin},width,height);
       await verifyOverviewStop({newPage,origin},width,height);
+      await verifyDepartingQuickCancel({newPage,origin},width,height);
+    } else if (bridge.platform==="windows") {
+      await verifyDepartingTargetChange({newPage,origin},width,height,bridge);
     }
   }
 }

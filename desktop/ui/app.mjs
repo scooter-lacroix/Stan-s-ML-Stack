@@ -1080,7 +1080,13 @@ async function requestCheckCancellation() {
   finally { state.checkCancellationPending=false; }
 }
 
-function cancelCheck() {
+function cancelCheck(control) {
+  const route=state.view;
+  if ((route!=="overview" && route!=="checks") || !ownsCurrentControl(control,route) ||
+      control.closest("[hidden]")) return;
+  // A trusted activation still belongs to the currently mounted Stop.
+  const current=view.querySelector(route==="overview"?"#overview-cancel-check":'#operation [data-action="cancel"]');
+  if (control!==current) return;
   const job = state.job;
   if (!job || job.cancelPending || job.cancelRequested) return;
   job.cancelPending = true;
@@ -1159,7 +1165,7 @@ function handleAction(action,trusted,control) {
     guideRetry=control;
     void refresh();
   }
-  if (action === "cancel" && trusted) cancelCheck();
+  if (action === "cancel" && trusted) cancelCheck(control);
   if (action === "dismiss") {
     state.notice = null;
     render();
@@ -1263,7 +1269,17 @@ view.addEventListener("change", event => {
     if (event.isTrusted && nativeSelected()) windowsView?.handle("step",target.value,target,nativeControlRoute(target));
     return;
   }
-  if (target.id === "windows-execution-target") { selectWindowsTarget(target.value,target); return; }
+  if (target.id === "windows-execution-target") {
+    if (target!==view.querySelector("#windows-execution-target")) return;
+    if (!ownsCurrentControl(target,state.view) || target.disabled || target.closest("[hidden]")) {
+      // A departing select may already contain the browser's new value.
+      // Keep it truthful even if the navigation hashes then coalesce.
+      if (target.value!==state.windowsTarget) target.value=state.windowsTarget;
+      return;
+    }
+    selectWindowsTarget(target.value,target);
+    return;
+  }
   if (target.id === "catalog-category") {
     if (nativeSelected()) { windowsView?.category(target.value); return; }
     state.category = target.value;
