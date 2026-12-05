@@ -353,7 +353,7 @@ pub(super) async fn apply(
     let r = recipes()
         .find(|c| c.id == id)
         .ok_or("This is not a supported native Windows component.")?;
-    if backend.is_some() && (id != "amd-nr-stage" || !matches!(op, Operation::Verify)) {
+    if backend.is_some() && (id != super::AMD_NR_STAGE_ID || !matches!(op, Operation::Verify)) {
         return Err("A graphics backend is not part of this operation.".into());
     }
     r.install_availability.admit(op)?;
@@ -368,7 +368,7 @@ pub(super) async fn apply(
     } else {
         None
     };
-    let reviewed_revision = super::reviewed_revision(op, selection_revision)?;
+    let reviewed_revision = super::reviewed_revision(id, op, selection_revision)?;
     if *cancel.borrow() {
         return Ok(canceled_before_publication(
             "The operation stopped before changing an active installation.",
@@ -421,6 +421,7 @@ pub(super) async fn apply(
         };
         return Ok(ComponentOutcome {
             selection_revision: Some(revision),
+            invalidated_selection_revision: None,
             result: Outcome {
                 ok: true,
                 summary: format!("{} selected again.", r.name),
@@ -466,46 +467,55 @@ pub(super) async fn apply(
         .into());
     }
     if matches!(op, Operation::Verify) {
-        let (found, payload) = store::selected_exact(
-            &root,
-            r.id,
-            r.version,
-            expected.ok_or("Missing reviewed generation.")?,
-        )?;
-        pulse("Verifying installed files", 0, None, &*observer);
-        let detail = if id == "amd-nr-stage" {
-            match backend {
-                None | Some("warp") => super::graphics::verify(&payload, cancel.clone()).await?,
-                Some("hardware") => {
-                    super::graphics::verify_backend(
-                        &payload,
-                        super::graphics::ImageBackend::Hardware,
-                        cancel.clone(),
-                    )
-                    .await?
-                }
+        let expected = expected.ok_or("Missing reviewed generation.")?;
+        let (payload, detail, selection_revision) = if id == super::AMD_NR_STAGE_ID {
+            let revision = reviewed_revision.ok_or("Missing reviewed graphics selection.")?;
+            let Some(payload) =
+                store::selected_exact_occurrence(&root, r.id, r.version, expected, revision)?
+            else {
+                return Ok(ComponentOutcome::stale_graphics_selection(
+                    expected, revision,
+                ));
+            };
+            let backend = match backend {
+                None | Some("warp") => super::graphics::ImageBackend::Warp,
+                Some("hardware") => super::graphics::ImageBackend::Hardware,
                 _ => return Err("Unknown graphics verification target.".into()),
-            }
-        } else if windows_python::handles(id) {
-            windows_python::verify(id, &payload, cancel.clone()).await?
+            };
+            pulse("Verifying installed files", 0, None, &*observer);
+            let detail =
+                super::graphics::verify_backend(&payload, revision, backend, cancel).await?;
+            (payload, detail, Some(revision.to_owned()))
         } else {
-            let p = payload.clone();
-            let c = cancel.clone();
-            run_blocking(move || validate_key_files(r, &p, &c)).await?;
-            match id{
-                "rocm"=>super::hip::verify_device(&payload,cancel).await?,
-                _=>"Exact publisher launcher SHA-256 verified. No launcher or game was started and no neural runtime was tested.".into()
-            }
+            let (_, payload) = store::selected_exact(&root, r.id, r.version, expected)?;
+            pulse("Verifying installed files", 0, None, &*observer);
+            let detail = if windows_python::handles(id) {
+                windows_python::verify(id, &payload, cancel.clone()).await?
+            } else {
+                let p = payload.clone();
+                let c = cancel.clone();
+                run_blocking(move || validate_key_files(r, &p, &c)).await?;
+                match id {
+                    "rocm" => super::hip::verify_device(&payload, cancel).await?,
+                    _ => "Exact publisher launcher SHA-256 verified. No launcher or game was started and no neural runtime was tested.".into()
+                }
+            };
+            (payload, detail, None)
         };
-        return Ok(Outcome {
-            ok: true,
-            summary: "Native verification complete.".into(),
-            detail,
-            location: Some(display(&payload)),
-            cancelled: None,
-            managed_generation: Some(found),
-        }
-        .into());
+        // Keep the occurrence pinned through worker verification and receipt creation.
+        let _lease = lease;
+        return Ok(ComponentOutcome {
+            selection_revision,
+            invalidated_selection_revision: None,
+            result: Outcome {
+                ok: true,
+                summary: "Native verification complete.".into(),
+                detail,
+                location: Some(display(&payload)),
+                cancelled: None,
+                managed_generation: Some(expected.to_owned()),
+            },
+        });
     }
     let (root, lease, selected) = run_blocking(move || -> Result<_, String> {
         let selected = store::selection_for_install(&root, r.id, r.version)?;

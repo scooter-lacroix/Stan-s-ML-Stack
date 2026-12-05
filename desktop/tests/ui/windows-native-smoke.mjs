@@ -680,7 +680,7 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     await exact(stage,proof.warpOnlyBadge);
     assert.equal(await stage.getByText(proof.hardwareBadge,{exact:true}).count(),0);
     assert.deepEqual(await calls(page,"windows_native_apply"),[
-      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,backend:"warp"}]
+      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,selectionRevision:"initial",backend:"warp"}]
     ]);
     assert.equal(await page.getByRole("button",{name:spec.use,exact:true}).count(),1);
 
@@ -727,8 +727,8 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     await stage.getByText("Direct3D GPU verified",{exact:true}).waitFor();
     await stage.getByText("WARP (software) verified",{exact:true}).waitFor();
     assert.deepEqual(await calls(page,"windows_native_apply"),[
-      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,backend:"warp"}],
-      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,backend:"hardware"}],
+      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,selectionRevision:"initial",backend:"warp"}],
+      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,selectionRevision:"initial",backend:"hardware"}],
     ]);
     await use.click();
     assert.equal(await image.getByLabel("Processing device").inputValue(),"warp","WARP stays the default when both checks pass");
@@ -788,9 +788,9 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     await workspaceNav.getByRole("link",{name:"Components",exact:true}).click();
     await inspectComponent(page,graphicsRecipe.name);
     const imageCalls=[
-      ["windows_native_image",{generation,kind:"mix",backend:"warp",settings:{detail:0.65,colour:0.25}}],
-      ["windows_native_image",{generation,kind:"transfer",backend:"hardware",settings:{curve:"gamma22-decode"}}],
-      ["windows_native_image",{generation,kind:"mix",backend:"warp",settings:{detail:0.65,colour:0.25}}],
+      ["windows_native_image",{generation,selectionRevision:"initial",kind:"mix",backend:"warp",settings:{detail:0.65,colour:0.25}}],
+      ["windows_native_image",{generation,selectionRevision:"initial",kind:"transfer",backend:"hardware",settings:{curve:"gamma22-decode"}}],
+      ["windows_native_image",{generation,selectionRevision:"initial",kind:"mix",backend:"warp",settings:{detail:0.65,colour:0.25}}],
     ];
     assert.deepEqual(await calls(page,"windows_native_image"),imageCalls);
     await page.setViewportSize({width:300,height:650});
@@ -844,8 +844,8 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     assert.equal(await use.count(),0);
     assert.equal(await remove.count(),0);
     assert.deepEqual(await calls(page,"windows_native_apply"),[
-      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,backend:"warp"}],
-      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,backend:"hardware"}],
+      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,selectionRevision:"initial",backend:"warp"}],
+      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,selectionRevision:"initial",backend:"hardware"}],
       ["windows_native_apply",{id:graphicsRecipe.id,operation:"remove",generation,selectionRevision:"initial"}],
     ]);
     assert.equal((await calls(page,"probe_runtime")).length,0);
@@ -1268,9 +1268,65 @@ export async function verifyResidualStage({newPage,origin,audit,screenshot,noOve
     await page.keyboard.press("Enter");
     await page.getByRole("region",{name:"Last native operation"}).getByText("C:/Fixture/reconstructed.pfm",{exact:true}).waitFor();
     assert.deepEqual(await imageCalls(),[["windows_native_image",{
-      generation,kind:"residual",backend:"warp",settings:{strength:0.6375,limit:0.82,fade:0.09},
+      generation,selectionRevision:"initial",kind:"residual",backend:"warp",settings:{strength:0.6375,limit:0.82,fade:0.09},
     }]]);
   } finally { await page.close(); }
+}
+
+// Same payload and generation, different installed selection after an
+// unobserved restore. The injected bridge is inert even on its positive path.
+export async function verifyGraphicsSelectionOccurrence({newPage,origin}) {
+  const next="8".repeat(32), location="C:/Fixture/selected-result.pfm";
+  const page=await newPage({viewport:{width:600,height:560},reducedMotion:"reduce"},{
+    platform:"windows",native:{schema:1,components:[graphicsRecipe]},nativeFindings:[graphicsFinding],
+    rotatedGraphicsSelection:next,graphicsRecoveryAfterRefusal:true,nativeImageResults:[
+      {ok:true,summary:"Inert fixture, stale outcome.",location,selectionRevision:"initial"},
+      {ok:true,summary:"Inert fixture, matching outcome.",location}
+    ]
+  });
+  const calls=()=>page.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="windows_native_image"));
+  try {
+    await page.goto(origin+"/#components");
+    const card=await inspectComponent(page,graphicsRecipe.name);
+    const scan=page.getByRole("button",{name:"Check this PC",exact:true});
+    const verify=card.getByRole("button",{name:"Verify "+graphicsRecipe.name,exact:true});
+    const use=card.getByRole("button",{name:"Use native graphics stage",exact:true});
+    const dialog=page.getByRole("dialog",{name:"Use native graphics stage",exact:true});
+    const apply=dialog.getByRole("button",{name:"Choose PFM files",exact:true});
+    const result=page.getByRole("region",{name:"Last native operation",exact:true});
+    await scan.press("Enter");
+    await verify.press("Enter");
+    await use.press("Enter");
+    await page.evaluate(()=>window.restoreSameGraphicsInFixture());
+    await apply.press("Enter");
+    await result.getByText("Check this PC and verify the selected stage again.",{exact:true}).waitFor();
+    assert.equal(await use.count(),0,"A typed selection refusal retires the stale WARP proof immediately.");
+    assert.equal(await result.getByText(location,{exact:true}).count(),0);
+    await scan.press("Enter");
+    await card.getByRole("button",{name:"Review selection recovery",exact:true}).press("Enter");
+    const recovery=page.getByRole("dialog",{name:"Review Windows selection recovery",exact:true});
+    await recovery.getByRole("button",{name:"Restore selection",exact:true}).press("Enter");
+    await page.waitForFunction(()=>typeof window.finishNativeApply==="function");
+    await page.evaluate(()=>window.finishNativeApply());
+    await result.getByRole("heading",{name:"Selection restored",exact:true}).waitFor();
+    assert.equal(await use.count(),0,"Restoring the occurrence is not a Verify receipt.");
+    assert.equal(await card.getByText("Check this PC before verifying the graphics selection",{exact:true}).count(),0);
+    await verify.press("Enter");
+    await use.press("Enter");
+    await apply.press("Enter");
+    await result.getByText(/runtime did not confirm the reviewed graphics selection/).waitFor();
+    assert.equal(await result.getByText(location,{exact:true}).count(),0,"Wrong occurrence cannot claim an output.");
+    assert.equal(await use.count(),0,"A mismatched success does not leave the old verification actionable.");
+    await scan.press("Enter");
+    await card.getByText("Detected",{exact:true}).waitFor();
+    await verify.press("Enter");
+    await use.press("Enter");
+    await apply.press("Enter");
+    await result.getByText(location,{exact:true}).waitFor();
+    assert.deepEqual((await calls()).map(([name,wire])=>[name,wire.generation,wire.selectionRevision]),[
+      ["windows_native_image",generation,"initial"],["windows_native_image",generation,next],
+      ["windows_native_image",generation,next]]);
+  } finally {await page.close();}
 }
 
 export async function verifyNativeStageCredits({newPage,origin,audit,noOverflow}) {

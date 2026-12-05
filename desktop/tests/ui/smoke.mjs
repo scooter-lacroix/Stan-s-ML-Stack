@@ -14,7 +14,7 @@ import {verifyRouteFocus} from "./route-focus.mjs";
 import {verifyStableRuntimeViews} from "./runtime-view.mjs";
 import {verifyTemporalAdapterRevocation,verifyTemporalStage} from "./temporal-controls.mjs";
 import {hostLibraryFilters,verifyLibraryFilterStatus,verifyLibraryReplacement} from "./library-view.mjs";
-import {verifyNativeManagement,verifyNativeReviewHistory,verifyNativeSelectionRecovery,verifyNativeStageCredits,verifyNativeWindows,verifyResidualStage} from "./windows-native-smoke.mjs";
+import {verifyGraphicsSelectionOccurrence,verifyNativeManagement,verifyNativeReviewHistory,verifyNativeSelectionRecovery,verifyNativeStageCredits,verifyNativeWindows,verifyResidualStage} from "./windows-native-smoke.mjs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -121,6 +121,12 @@ const runAll = async () => {
         const nativeFindings=new Map((config.native?.components ?? []).map(({id})=>[id,
           {id,status:"notInstalled",detail:"Fixture: no local generation was detected."}]));
         for (const finding of config.nativeFindings ?? []) nativeFindings.set(finding.id,finding);
+        if(config.rotatedGraphicsSelection)window.restoreSameGraphicsInFixture=()=>{
+          const selected=nativeFindings.get("amd-nr-stage");
+          if(selected?.status!=="present"||selected.selectionRevision!=="initial"||
+            !/^[a-f0-9]{32}$/.test(config.rotatedGraphicsSelection))throw Error("Invalid fixture restoration.");
+          nativeFindings.set(selected.id,{...selected,selectionRevision:config.rotatedGraphicsSelection});
+        };
         let startFails = config.startFails ?? 0;
         let launchFails = config.launchFails ?? 0;
         window.fixtureCalls = calls;
@@ -171,6 +177,7 @@ const runAll = async () => {
                 !config.native?.components.some(item=>item.id===request.id) ||
                 !["install","verify","remove","restoreSelection"].includes(request.operation)) throw "Invalid native request.";
               const selected=nativeFindings.get(request.id);
+              const graphicsVerification=request.id==="amd-nr-stage"&&request.operation==="verify";
               if (request.operation==="restoreSelection") {
                 if (Object.keys(request).sort().join(",")!=="generation,id,jobId,operation,selectionRevision" ||
                     selected?.status!=="recoveryNeeded" || selected.recoveryGeneration!==request.generation ||
@@ -198,7 +205,10 @@ const runAll = async () => {
               if (request.operation==="remove"
                 ? Object.keys(request).sort().join(",")!=="generation,id,jobId,operation,selectionRevision" ||
                   request.selectionRevision!==selected?.selectionRevision
-                : Object.hasOwn(request,"selectionRevision")) throw Error("Unexpected native selection revision.");
+                : graphicsVerification
+                  ? Object.keys(request).sort().join(",")!=="backend,generation,id,jobId,operation,selectionRevision" ||
+                    request.selectionRevision!==selected?.selectionRevision || !["warp","hardware"].includes(request.backend)
+                  : Object.hasOwn(request,"selectionRevision")) throw Error("Unexpected native selection revision.");
               if (request.operation!=="install" && (selected?.status!=="present" || selected.managedGeneration!==request.generation)) {
                 throw "Fixture generation changed since review.";
               }
@@ -212,6 +222,7 @@ const runAll = async () => {
                 window.emitNativeProgress=stage=>args.progress.onmessage(stage);
                 window.finishNativeApply=()=>nativeOperation.finish({
                   ok:true,summary:"Fixture loaded the native runtime.",managedGeneration:request.generation,
+                  ...(graphicsVerification?{selectionRevision:selected.selectionRevision}:{}),
                 });
               });
               if (request.operation==="remove") {
@@ -224,12 +235,29 @@ const runAll = async () => {
                 detail:(request.id==="amd-nr-stage" && request.operation==="verify" && request.backend==="warp" && config.nativeWarpFixtureDetail)
                   || "Fixture only; no real installer or GPU was used.",
                 location:selected?.location ?? "C:/Users/Fixture/AppData/Local/Rusty Stack",
+                ...(graphicsVerification?{selectionRevision:selected.selectionRevision}:{}),
                 managedGeneration:config.nativeVerifyGenerationByBackend?.[request.backend] ??
                   config.nativeVerifyGeneration ?? selected?.managedGeneration};
             }
             case "windows_native_image": {
-              if (Object.hasOwn(request,"selectionRevision") || typeof args.progress?.onmessage!=="function" ||
-                nativeFindings.get("amd-nr-stage")?.managedGeneration!==request.generation) throw "Invalid image request.";
+              const selected=nativeFindings.get("amd-nr-stage");
+              if (Object.keys(request).sort().join(",")!=="backend,generation,jobId,kind,selectionRevision,settings" ||
+                typeof args.progress?.onmessage!=="function" || selected?.status!=="present" ||
+                selected.managedGeneration!==request.generation)
+                  throw "Invalid image request.";
+              if(selected.selectionRevision!==request.selectionRevision) {
+                if(config.rotatedGraphicsSelection&&request.selectionRevision==="initial") {
+                  if(config.graphicsRecoveryAfterRefusal)nativeFindings.set(selected.id,{
+                    id:selected.id,status:"recoveryNeeded",location:selected.location,
+                    recoveryGeneration:selected.managedGeneration,selectionRevision:selected.selectionRevision,
+                    detail:"This inert receipt retained the existing files."
+                  });
+                  return {ok:false,summary:"The reviewed graphics selection has changed.",
+                    detail:"Check this PC and verify the selected stage again.",location:null,
+                    managedGeneration:request.generation,invalidatedSelectionRevision:request.selectionRevision};
+                }
+                throw "Invalid image request or fixture selection revision.";
+              }
               const result=config.nativeImageResults?.[nativeImageRuns++];
               if (!result || nativeImageOperation) throw "Unexpected fixture image request.";
               if (result.defer) return new Promise((resolve,reject)=>{
@@ -242,11 +270,13 @@ const runAll = async () => {
                   delete window.finishNativeImage;
                   const {defer,error,...outcome}=result;
                   if (error) reject(error);
-                  else resolve({...outcome,managedGeneration:outcome.managedGeneration ?? request.generation});
+                  else resolve({...outcome,managedGeneration:outcome.managedGeneration ?? request.generation,
+                    ...(outcome.ok?{selectionRevision:outcome.selectionRevision??selected.selectionRevision}:{})});
                 };
               });
               if (result.error) throw result.error;
-              return {...result,managedGeneration:result.managedGeneration ?? request.generation};
+              return {...result,managedGeneration:result.managedGeneration ?? request.generation,
+                ...(result.ok?{selectionRevision:result.selectionRevision??selected.selectionRevision}:{})};
             }
             case "windows_native_cancel": {
               const deliver=()=>{
@@ -1191,6 +1221,7 @@ const runAll = async () => {
     await verifyNativeSelectionRecovery({newPage,origin,audit,noOverflow});
     await verifyNativeReviewHistory({newPage,origin});
     await verifyResidualStage({newPage,origin,audit,screenshot,noOverflow});
+    await verifyGraphicsSelectionOccurrence({newPage,origin});
     await verifyTemporalStage({newPage,origin,audit,noOverflow});
     await verifyTemporalAdapterRevocation({newPage,origin});
     await verifyNativeStageCredits({newPage,origin,audit,noOverflow});

@@ -414,6 +414,7 @@ fn windows_native_cancel(job_id: native_job::JobId, state: State<'_, Workbench>)
 struct NativeImageRequest {
     job_id: native_job::JobId,
     generation: String,
+    selection_revision: String,
     kind: engine::windows_native::graphics::ImageKind,
     settings: engine::windows_native::graphics::ImageSettings,
     backend: engine::windows_native::graphics::ImageBackend,
@@ -438,7 +439,10 @@ async fn windows_native_image(
     let (_pending, rx) = state.native.begin(request.job_id)?;
     engine::windows_native::graphics::image(
         hwnd,
-        &request.generation,
+        engine::windows_native::graphics::ReviewedImageSelection {
+            generation: &request.generation,
+            selection_revision: &request.selection_revision,
+        },
         request.kind,
         request.settings,
         request.backend,

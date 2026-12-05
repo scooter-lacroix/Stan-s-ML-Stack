@@ -72,7 +72,7 @@ export async function verifyTemporalStage({newPage,origin,audit,noOverflow}) {
       await result.getByText("New temporal result folder saved",{exact:true}).waitFor();
       await page.locator("#announcement").getByText("New temporal result folder saved.",{exact:true}).waitFor();
       await result.getByText("C:/Fixture/New pair",{exact:true}).waitFor();
-      assert.deepEqual(await calls(),[["windows_native_image",{generation,kind:"temporal",backend:"warp",settings}]]);
+      assert.deepEqual(await calls(),[["windows_native_image",{generation,selectionRevision:"initial",kind:"temporal",backend:"warp",settings}]]);
     } finally { await page.close(); }
   }
 }

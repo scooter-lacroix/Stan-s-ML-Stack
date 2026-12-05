@@ -24,7 +24,7 @@ use std::{
 pub use temporal::TemporalSettings;
 use tokio::sync::watch;
 
-pub(super) const ID: &str = "amd-nr-stage";
+const ID: &str = super::AMD_NR_STAGE_ID;
 const VERSION: &str = "0.3.4.2-port.1";
 const EXE: &str = "rusty-amd-nr-stage.exe";
 const RESOURCE: &str = "amd-nr-internal";
@@ -67,13 +67,23 @@ static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 #[derive(Default)]
 struct Verified {
     payload: PathBuf,
+    selection_revision: String,
     warp: bool,
     hardware: Option<AdapterIdentity>,
 }
 
 impl Verified {
-    fn proof(&self, payload: &Path, backend: ImageBackend) -> Option<BackendProof> {
-        if self.payload != payload {
+    fn targets(&self, payload: &Path, selection_revision: &str) -> bool {
+        self.payload == payload && self.selection_revision == selection_revision
+    }
+
+    fn proof(
+        &self,
+        payload: &Path,
+        selection_revision: &str,
+        backend: ImageBackend,
+    ) -> Option<BackendProof> {
+        if !self.targets(payload, selection_revision) {
             return None;
         }
         match backend {
@@ -82,8 +92,13 @@ impl Verified {
         }
     }
 
-    fn revoke_adapter(&mut self, payload: &Path, adapter: AdapterIdentity) {
-        if self.payload == payload && self.hardware == Some(adapter) {
+    fn revoke_adapter(
+        &mut self,
+        payload: &Path,
+        selection_revision: &str,
+        adapter: AdapterIdentity,
+    ) {
+        if self.targets(payload, selection_revision) && self.hardware == Some(adapter) {
             self.hardware = None;
         }
     }
@@ -408,15 +423,11 @@ async fn fixed_exe(
     }
 }
 
-pub(super) async fn verify(
-    payload: &Path,
-    cancel: watch::Receiver<bool>,
-) -> Result<String, String> {
-    verify_backend(payload, ImageBackend::Warp, cancel).await
-}
-
+/// The installer holds the same component lease while checking and recording
+/// this occurrence; neither a restore nor a new Verify can replace it here.
 pub(super) async fn verify_backend(
     payload: &Path,
+    selection_revision: &str,
     backend: ImageBackend,
     cancel: watch::Receiver<bool>,
 ) -> Result<String, String> {
@@ -424,7 +435,10 @@ pub(super) async fn verify_backend(
         let mut current = VERIFIED
             .lock()
             .map_err(|_| "Graphics verification is unavailable for this session.")?;
-        if let Some(active) = current.as_mut().filter(|entry| entry.payload == payload) {
+        if let Some(active) = current
+            .as_mut()
+            .filter(|entry| entry.targets(payload, selection_revision))
+        {
             match backend {
                 ImageBackend::Warp => active.warp = false,
                 ImageBackend::Hardware => active.hardware = None,
@@ -448,9 +462,13 @@ pub(super) async fn verify_backend(
     let mut state = VERIFIED
         .lock()
         .map_err(|_| "Graphics verification is unavailable for this session.")?;
-    if state.as_ref().is_none_or(|v| v.payload != payload) {
+    if state
+        .as_ref()
+        .is_none_or(|entry| !entry.targets(payload, selection_revision))
+    {
         *state = Some(Verified {
             payload: payload.to_owned(),
+            selection_revision: selection_revision.to_owned(),
             ..Default::default()
         });
     }
@@ -472,13 +490,19 @@ pub(super) async fn verify_backend(
     })
 }
 
-fn can_run(payload: &Path, backend: ImageBackend) -> Result<BackendProof, String> {
+fn can_run(
+    payload: &Path,
+    selection_revision: &str,
+    backend: ImageBackend,
+) -> Result<BackendProof, String> {
     VERIFIED
         .lock()
         .map_err(|_| "Graphics verification is unavailable for this session.")?
         .as_ref()
-        .and_then(|state| state.proof(payload, backend))
-        .ok_or_else(|| "Verify the selected backend for this exact installed generation before processing an image.".into())
+        .and_then(|state| state.proof(payload, selection_revision, backend))
+        .ok_or_else(|| {
+            "Verify the selected backend for this installation before processing an image.".into()
+        })
 }
 
 fn graphics_root() -> Result<PathBuf, String> {
@@ -488,31 +512,30 @@ fn graphics_root() -> Result<PathBuf, String> {
         .ok_or_else(|| "Install the internal graphics component before choosing an image.".into())
 }
 
-fn selected_generation(root: &Path, generation: &str) -> Result<PathBuf, String> {
-    let payload =
-        store::current(root, ID, VERSION)?.ok_or("No selected graphics installation was found.")?;
-    if payload.parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new(generation)) {
-        return Err(
-            "The selected graphics installation changed; refresh and verify it again.".into(),
-        );
-    }
-    Ok(payload)
-}
-
-fn lease_selected_generation(
+fn selected_occurrence(
     root: &Path,
     generation: &str,
+    selection_revision: &str,
+) -> Result<Option<PathBuf>, String> {
+    store::selected_exact_occurrence(root, ID, VERSION, generation, selection_revision)
+        .map_err(|detail| format!("Could not confirm the reviewed graphics selection. Check this PC and verify again: {detail}"))
+}
+
+fn lease_selected_occurrence(
+    root: &Path,
+    generation: &str,
+    selection_revision: &str,
     expected_payload: &Path,
-) -> Result<File, String> {
+) -> Result<Option<File>, String> {
     let operation = store::lease(root, false)?;
-    if selected_generation(root, generation)? != expected_payload {
-        return Err("Graphics selection changed before processing. Nothing was written.".into());
-    }
-    Ok(operation)
+    let matches = selected_occurrence(root, generation, selection_revision)?.as_deref()
+        == Some(expected_payload);
+    Ok(matches.then_some(operation))
 }
 
 struct ImageSelection<'a> {
     generation: &'a str,
+    selection_revision: &'a str,
     payload: PathBuf,
     backend: ImageBackend,
     before_dialogs: BackendProof,
@@ -525,42 +548,59 @@ struct LeasedSelection {
 }
 
 impl<'a> ImageSelection<'a> {
-    fn select(generation: &'a str, backend: ImageBackend) -> Result<Self, String> {
-        let payload = selected_generation(&graphics_root()?, generation)?;
-        let before_dialogs = can_run(&payload, backend)?;
-        Ok(Self {
+    fn select(
+        generation: &'a str,
+        selection_revision: &'a str,
+        backend: ImageBackend,
+    ) -> Result<Option<Self>, String> {
+        let root = graphics_root()?;
+        let _operation = store::lease(&root, false)?;
+        let Some(payload) = selected_occurrence(&root, generation, selection_revision)? else {
+            return Ok(None);
+        };
+        let before_dialogs = can_run(&payload, selection_revision, backend)?;
+        Ok(Some(Self {
             generation,
+            selection_revision,
             payload,
             backend,
             before_dialogs,
-        })
+        }))
     }
 
-    fn take_lease(&self) -> Result<LeasedSelection, String> {
-        // Native dialogs do not hold the component lease. Revalidate the exact
-        // generation and the backend proof after they return.
+    fn take_lease(&self) -> Result<Option<LeasedSelection>, String> {
+        // Native dialogs do not hold the component lease. Revalidate the
+        // exact selection occurrence before using its executable or output.
         let root = graphics_root()?;
-        let operation = lease_selected_generation(&root, self.generation, &self.payload)?;
-        let proof = can_run(&self.payload, self.backend)?;
+        let Some(operation) = lease_selected_occurrence(
+            &root,
+            self.generation,
+            self.selection_revision,
+            &self.payload,
+        )?
+        else {
+            return Ok(None);
+        };
+        let proof = can_run(&self.payload, self.selection_revision, self.backend)?;
         if proof != self.before_dialogs {
             return Err(
                 "Graphics verification changed while choosing files. Verify and try again.".into(),
             );
         }
-        Ok(LeasedSelection {
+        Ok(Some(LeasedSelection {
             root,
             proof,
             _store: operation,
-        })
+        }))
     }
 
-    fn revalidate_publication(&self, lease: &LeasedSelection) -> Result<(), String> {
-        if selected_generation(&lease.root, self.generation)? != self.payload {
-            return Err(
-                "Graphics selection changed during processing. Nothing was written.".into(),
-            );
-        }
-        Ok(())
+    fn revalidate_publication(&self, lease: &LeasedSelection) -> Result<bool, String> {
+        let checked = selected_occurrence(&lease.root, self.generation, self.selection_revision)?;
+        Ok(checked.as_deref() == Some(self.payload.as_path()))
+    }
+
+    fn stale_outcome(&self) -> ImageOutcome {
+        ImageOutcome::stale_graphics_selection(self.generation, self.selection_revision)
     }
 }
 
@@ -571,6 +611,26 @@ pub struct ImageOutcome {
     result: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     invalidated_graphics_backend: Option<ImageBackend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selection_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invalidated_selection_revision: Option<String>,
+}
+
+impl ImageOutcome {
+    fn stale_graphics_selection(generation: &str, selection_revision: &str) -> Self {
+        Self {
+            invalidated_selection_revision: Some(selection_revision.to_owned()),
+            ..super::graphics_selection_changed(generation).into()
+        }
+    }
+
+    fn attest_success(mut self, selection_revision: &str) -> Self {
+        if self.result.ok {
+            self.selection_revision = Some(selection_revision.to_owned());
+        }
+        self
+    }
 }
 
 impl From<Outcome> for ImageOutcome {
@@ -578,6 +638,8 @@ impl From<Outcome> for ImageOutcome {
         Self {
             result,
             invalidated_graphics_backend: None,
+            selection_revision: None,
+            invalidated_selection_revision: None,
         }
     }
 }
@@ -595,7 +657,7 @@ fn adapter_revocation(
         .map_err(|_| "Graphics verification is unavailable for this session.")?
         .as_mut()
     {
-        state.revoke_adapter(&selected.payload, adapter);
+        state.revoke_adapter(&selected.payload, selected.selection_revision, adapter);
     }
     Ok(Some(ImageOutcome {
         result: Outcome {
@@ -607,12 +669,19 @@ fn adapter_revocation(
             managed_generation: Some(selected.generation.to_owned()),
         },
         invalidated_graphics_backend: Some(ImageBackend::Hardware),
+        selection_revision: None,
+        invalidated_selection_revision: None,
     }))
+}
+
+pub struct ReviewedImageSelection<'a> {
+    pub generation: &'a str,
+    pub selection_revision: &'a str,
 }
 
 pub async fn image(
     window_owner: isize,
-    generation: &str,
+    reviewed: ReviewedImageSelection<'_>,
     kind: ImageKind,
     settings: ImageSettings,
     backend: ImageBackend,
@@ -620,6 +689,15 @@ pub async fn image(
     progress: Arc<Observer>,
 ) -> Result<ImageOutcome, String> {
     settings.validate(kind)?;
+    let ReviewedImageSelection {
+        generation,
+        selection_revision,
+    } = reviewed;
+    if !store::valid_selection_revision(selection_revision) {
+        return Err(
+            "The reviewed graphics selection revision is invalid. Check this PC again.".into(),
+        );
+    }
     if !recipe()
         .and_then(|entry| entry.image_kinds)
         .is_some_and(|kinds| kinds.contains(&kind.operation()))
@@ -634,9 +712,16 @@ pub async fn image(
     if window_owner == 0 {
         return Err("The native file dialogs require the desktop window.".into());
     }
-    let selected = ImageSelection::select(generation, backend)?;
+    let Some(selected) = ImageSelection::select(generation, selection_revision, backend)? else {
+        return Ok(ImageOutcome::stale_graphics_selection(
+            generation,
+            selection_revision,
+        ));
+    };
     if let ImageSettings::Temporal(settings) = settings {
-        return temporal::image(window_owner, &selected, settings, cancel, progress).await;
+        return temporal::image(window_owner, &selected, settings, cancel, progress)
+            .await
+            .map(|outcome| outcome.attest_success(selected.selection_revision));
     }
     let choice_cancel = cancel.clone();
     let choice_progress = progress.clone();
@@ -653,7 +738,9 @@ pub async fn image(
     }
     // Hold the generation lease before pinning any installed asset. The
     // executable handle drops before this lease can admit another operation.
-    let lease = selected.take_lease()?;
+    let Some(lease) = selected.take_lease()? else {
+        return Ok(selected.stale_outcome());
+    };
     image_progress(&*progress, "Checking the installed image-stage executable");
     let Some((exe, _asset_lock)) = fixed_exe(&selected.payload, &cancel, false).await? else {
         return Ok(cancelled_outcome(generation).into());
@@ -733,7 +820,11 @@ pub async fn image(
     let product = result.check(kind, proof, settings)?;
     let staged = product.shape.check_file(&staged)?;
     image_progress(&*progress, "Saving the selected new PFM filename");
-    selected.revalidate_publication(&lease)?;
+    if !selected.revalidate_publication(&lease)? {
+        drop(staged);
+        temporary.discard()?;
+        return Ok(selected.stale_outcome());
+    }
     if image_cancel_requested(&cancel)? {
         drop(staged);
         return cancel_unpublished(temporary, generation, true);
@@ -748,15 +839,15 @@ pub async fn image(
     } else {
         "Both mix strengths were 1, so the denoised RGB samples were copied. No GPU work was dispatched.".into()
     };
-    Ok(Outcome {
+    Ok(ImageOutcome::from(Outcome {
         ok: true,
         summary: "New PFM saved.".into(),
         detail,
         location: Some(chosen.output.path().display().to_string()),
         cancelled: None,
         managed_generation: Some(generation.to_owned()),
-    }
-    .into())
+    })
+    .attest_success(selected.selection_revision))
 }
 
 fn image_progress(observer: &Observer, stage: &'static str) {
@@ -907,25 +998,32 @@ mod tests {
         let adapter: AdapterIdentity = "000010020000000000000007".parse().unwrap();
         let mut state = Verified {
             payload: PathBuf::from("generation-a"),
+            selection_revision: store::INITIAL_REVISION.into(),
             warp: true,
             hardware: Some(adapter),
         };
         let selected = Path::new("generation-a");
         assert_eq!(
-            state.proof(selected, ImageBackend::Hardware),
+            state.proof(selected, store::INITIAL_REVISION, ImageBackend::Hardware),
             Some(BackendProof::Hardware(adapter))
         );
         assert_eq!(
-            state.proof(selected, ImageBackend::Warp),
+            state.proof(selected, store::INITIAL_REVISION, ImageBackend::Warp),
             Some(BackendProof::Warp)
         );
         assert!(state
-            .proof(Path::new("generation-b"), ImageBackend::Hardware)
+            .proof(
+                Path::new("generation-b"),
+                store::INITIAL_REVISION,
+                ImageBackend::Hardware
+            )
             .is_none());
         state.hardware = None; // Re-verification invalidates the old value first.
-        assert!(state.proof(selected, ImageBackend::Hardware).is_none());
+        assert!(state
+            .proof(selected, store::INITIAL_REVISION, ImageBackend::Hardware)
+            .is_none());
         assert_eq!(
-            state.proof(selected, ImageBackend::Warp),
+            state.proof(selected, store::INITIAL_REVISION, ImageBackend::Warp),
             Some(BackendProof::Warp)
         );
     }
@@ -936,20 +1034,23 @@ mod tests {
         let other: AdapterIdentity = "000010020000000000000008".parse().unwrap();
         let mut state = Verified {
             payload: PathBuf::from("generation-a"),
+            selection_revision: store::INITIAL_REVISION.into(),
             warp: true,
             hardware: Some(adapter),
         };
         let payload = Path::new("generation-a");
-        state.revoke_adapter(Path::new("generation-b"), adapter);
-        state.revoke_adapter(payload, other);
+        state.revoke_adapter(Path::new("generation-b"), store::INITIAL_REVISION, adapter);
+        state.revoke_adapter(payload, store::INITIAL_REVISION, other);
         assert_eq!(
-            state.proof(payload, ImageBackend::Hardware),
+            state.proof(payload, store::INITIAL_REVISION, ImageBackend::Hardware),
             Some(BackendProof::Hardware(adapter))
         );
-        state.revoke_adapter(payload, adapter);
-        assert!(state.proof(payload, ImageBackend::Hardware).is_none());
+        state.revoke_adapter(payload, store::INITIAL_REVISION, adapter);
+        assert!(state
+            .proof(payload, store::INITIAL_REVISION, ImageBackend::Hardware)
+            .is_none());
         assert_eq!(
-            state.proof(payload, ImageBackend::Warp),
+            state.proof(payload, store::INITIAL_REVISION, ImageBackend::Warp),
             Some(BackendProof::Warp)
         );
     }
@@ -960,7 +1061,13 @@ mod tests {
         let root = store::directory(temp.path(), ID, VERSION, true)
             .unwrap()
             .unwrap();
-        assert!(lease_selected_generation(&root, "generation-0000000000000000", &root).is_err());
+        assert!(lease_selected_occurrence(
+            &root,
+            "generation-0000000000000000",
+            store::INITIAL_REVISION,
+            &root
+        )
+        .is_err());
         assert!(!root.join(".operation").exists());
 
         let first = {
@@ -971,7 +1078,9 @@ mod tests {
                 .unwrap()
         };
         let (old_generation, _) = store::selected(&root, ID, VERSION).unwrap().unwrap();
-        let observed = selected_generation(&root, &old_generation).unwrap();
+        let observed = selected_occurrence(&root, &old_generation, store::INITIAL_REVISION)
+            .unwrap()
+            .unwrap();
         assert_eq!(observed, first);
 
         // Another instance may remove or replace the generation while the
@@ -984,11 +1093,24 @@ mod tests {
                 .publish(&root, ID, VERSION)
                 .unwrap()
         };
-        assert!(lease_selected_generation(&root, &old_generation, &observed).is_err());
+        assert!(lease_selected_occurrence(
+            &root,
+            &old_generation,
+            store::INITIAL_REVISION,
+            &observed
+        )
+        .unwrap()
+        .is_none());
         let (generation, _) = store::selected(&root, ID, VERSION).unwrap().unwrap();
-        assert!(lease_selected_generation(&root, &generation, &observed).is_err());
+        assert!(
+            lease_selected_occurrence(&root, &generation, store::INITIAL_REVISION, &observed)
+                .unwrap()
+                .is_none()
+        );
 
-        let image = lease_selected_generation(&root, &generation, &second).unwrap();
+        let image = lease_selected_occurrence(&root, &generation, store::INITIAL_REVISION, &second)
+            .unwrap()
+            .unwrap();
         assert!(store::lease(&root, false).is_err());
         let scratch = files::OutputStage::new(temp.path()).unwrap();
         let staged = scratch.path().join("staged.pfm");
@@ -1005,12 +1127,117 @@ mod tests {
             .publish(&scratch, checked)
             .unwrap();
         assert!(store::lease(&root, false).is_err());
-        assert_eq!(selected_generation(&root, &generation).unwrap(), second);
+        assert_eq!(
+            selected_occurrence(&root, &generation, store::INITIAL_REVISION).unwrap(),
+            Some(second)
+        );
 
         drop(image);
         let _remover = store::lease(&root, false).unwrap();
         store::remove(&root, ID, VERSION, &generation, "initial").unwrap();
         assert_eq!(std::fs::read(output).unwrap(), pfm);
+    }
+
+    #[test]
+    fn restored_occurrence_rejects_a_prior_proof_and_chooser_even_after_fresh_verify() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = store::directory(temp.path(), ID, VERSION, true)
+            .unwrap()
+            .unwrap();
+        let initial = store::INITIAL_REVISION;
+        let (generation, payload, prior) = {
+            let _operation = store::lease(&root, true).unwrap();
+            let payload = store::Stage::new(&root)
+                .unwrap()
+                .publish(&root, ID, VERSION)
+                .unwrap();
+            let (generation, _) = store::selected(&root, ID, VERSION).unwrap().unwrap();
+            assert_eq!(
+                selected_occurrence(&root, &generation, initial).unwrap(),
+                Some(payload.clone())
+            );
+            let prior = Verified {
+                payload: payload.clone(),
+                selection_revision: initial.into(),
+                warp: true,
+                hardware: Some("000010020000000000000007".parse().unwrap()),
+            };
+            (generation, payload, prior)
+        };
+        let backend = ImageBackend::Warp;
+        let held_proof = prior.proof(&payload, initial, backend).unwrap();
+        // Only the on-disk cooperating lease and pointer move are simulated.
+        // No picker, graphics resource, worker, device, or global proof exists.
+        let restored = {
+            let _other = store::lease(&root, false).unwrap();
+            let revision =
+                store::interrupt_removal_for_test(&root, ID, VERSION, &generation, initial);
+            let restored =
+                store::restore_selection(&root, ID, VERSION, &generation, &revision, |from, to| {
+                    os::restore_selection_pointer(from, to).map_err(Into::into)
+                })
+                .unwrap();
+            assert_eq!(restored, (generation.clone(), payload.clone()));
+            revision
+        };
+        assert_ne!(restored, initial);
+        assert!(prior.proof(&payload, &restored, backend).is_none());
+        assert!(prior
+            .proof(&payload, &restored, ImageBackend::Hardware)
+            .is_none());
+        let mut fresh = Verified {
+            payload: payload.clone(),
+            selection_revision: restored.clone(),
+            warp: true,
+            ..Default::default()
+        };
+        assert_eq!(fresh.proof(&payload, &restored, backend), Some(held_proof));
+        assert!(fresh.proof(&payload, initial, backend).is_none());
+        for before in [initial, restored.as_str()] {
+            let lease = lease_selected_occurrence(&root, &generation, before, &payload);
+            assert_eq!(lease.unwrap().is_some(), before == restored);
+        }
+        let adapter = "000010020000000000000007".parse().unwrap();
+        fresh.hardware = Some(adapter);
+        fresh.revoke_adapter(&payload, initial, adapter);
+        assert!(fresh
+            .proof(&payload, &restored, ImageBackend::Hardware)
+            .is_some());
+    }
+
+    #[test]
+    fn image_receipt_attests_only_confirmed_success() {
+        let generation = "generation-0123456789ABCDEF";
+        let revision = store::INITIAL_REVISION;
+        let mut fixture = cancelled_outcome(generation);
+        let cancelled =
+            serde_json::to_value(ImageOutcome::from(fixture).attest_success(revision)).unwrap();
+        assert!(cancelled.get("selectionRevision").is_none());
+        assert_eq!(cancelled["cancelled"], true);
+        fixture = cancelled_outcome(generation);
+        fixture.ok = true;
+        fixture.cancelled = None;
+        let confirmed =
+            serde_json::to_value(ImageOutcome::from(fixture).attest_success(revision)).unwrap();
+        assert_eq!(confirmed["selectionRevision"], revision);
+        assert_eq!(confirmed["managedGeneration"], generation);
+        assert!(confirmed.get("result").is_none());
+        let stale = serde_json::to_value(
+            ImageOutcome::stale_graphics_selection(generation, revision).attest_success(revision),
+        )
+        .unwrap();
+        assert_eq!(stale["ok"], false);
+        assert_eq!(stale["managedGeneration"], generation);
+        assert_eq!(stale["invalidatedSelectionRevision"], revision);
+        assert!(stale["location"].is_null());
+        for field in [
+            "selectionRevision",
+            "cancelled",
+            "invalidatedGraphicsBackend",
+            "result",
+        ] {
+            assert!(stale.get(field).is_none(), "{field}");
+        }
     }
 
     #[test]

@@ -56,6 +56,10 @@ pub(super) fn bound_revision(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+pub(super) fn valid_selection_revision(value: &str) -> bool {
+    value == INITIAL_REVISION || bound_revision(value)
+}
+
 fn revision_path(dir: &Path, generation: &str) -> PathBuf {
     debug_assert!(self::generation(generation));
     dir.join(format!("selection-{generation}.revision"))
@@ -201,6 +205,31 @@ pub(super) fn selected_exact(
     }
     Ok(found)
 }
+/// The caller holds this version's operation lease for the whole check.
+/// Unlike discovery this does not acquire another lease or scan tombs.
+/// Only a proved absence or different selection is `None`; unreadable or
+/// malformed evidence is still an error, never an invalidation receipt.
+pub(super) fn selected_exact_occurrence(
+    dir: &Path,
+    id: &str,
+    version: &str,
+    expected_generation: &str,
+    expected_revision: &str,
+) -> Result<Option<PathBuf>, String> {
+    if !generation(expected_generation) || !valid_selection_revision(expected_revision) {
+        return Err("The reviewed selection identity is invalid. Check this PC again.".into());
+    }
+    let Some((generation, payload)) = selected(dir, id, version)? else {
+        return Ok(None);
+    };
+    if generation != expected_generation {
+        return Ok(None);
+    }
+    let revision = active_revision(dir, &generation)?;
+    Ok((revision.as_deref().unwrap_or(INITIAL_REVISION) == expected_revision).then_some(payload))
+}
+
+#[cfg(test)]
 pub(super) fn current(dir: &Path, id: &str, version: &str) -> Result<Option<PathBuf>, String> {
     Ok(selected(dir, id, version)?.map(|(_, p)| p))
 }
@@ -432,7 +461,7 @@ fn begin_removal(
     expected_generation: &str,
     expected_revision: &str,
 ) -> Result<Deactivated, String> {
-    if expected_revision != INITIAL_REVISION && !bound_revision(expected_revision) {
+    if !valid_selection_revision(expected_revision) {
         return Err("The reviewed selection revision is invalid.".into());
     }
     let (name, payload) = selected_exact(dir, id, version, expected_generation)?;
@@ -473,6 +502,18 @@ fn begin_removal(
         tomb,
         pointer,
     })
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn interrupt_removal_for_test(
+    dir: &Path,
+    id: &str,
+    version: &str,
+    generation: &str,
+    previous_revision: &str,
+) -> String {
+    begin_removal(dir, id, version, generation, previous_revision).unwrap();
+    active_revision(dir, generation).unwrap().unwrap()
 }
 
 pub(super) fn remove(
@@ -830,6 +871,44 @@ mod tests {
     }
 
     #[test]
+    fn occurrence_refusal_distinguishes_proved_change_from_unreadable_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let _operation = lease(root, true).unwrap();
+        let payload = Stage::new(root)
+            .unwrap()
+            .publish(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap();
+        let (expected, _) = selected(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap()
+            .unwrap();
+        let checked = |generation, revision| {
+            selected_exact_occurrence(root, RECOVERY_ID, RECOVERY_VERSION, generation, revision)
+        };
+        assert_eq!(checked(&expected, INITIAL_REVISION).unwrap(), Some(payload));
+        assert_eq!(
+            checked("generation-ZZZZZZZZZZZZZZZZ", INITIAL_REVISION).unwrap(),
+            None
+        );
+        assert!(checked("invalid/path", INITIAL_REVISION).is_err());
+        let stopped = begin_removal(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &expected,
+            INITIAL_REVISION,
+        )
+        .unwrap();
+        assert_eq!(checked(&expected, INITIAL_REVISION).unwrap(), None);
+        move_selection_pointer(&stopped.tomb, &stopped.pointer).unwrap();
+        let stamp = revision_path(root, &expected);
+        fs::write(&stamp, "not a selection stamp").unwrap();
+        assert!(checked(&expected, INITIAL_REVISION).is_err());
+        fs::write(root.join("current.json"), "not a component receipt").unwrap();
+        assert!(checked(&expected, INITIAL_REVISION).is_err());
+    }
+
+    #[test]
     fn review_is_bound_to_each_inactive_and_active_occurrence_of_the_same_generation() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -856,6 +935,31 @@ mod tests {
         assert!(!first_tomb.exists());
         let current = root.join("current.json");
         let exact_receipt = fs::read(&current).unwrap();
+
+        // Verify and image admission use the exact same lease and occurrence.
+        // Restoration keeps the path/pointer bytes but never revives the old review.
+        assert_eq!(
+            selected_exact_occurrence(root, RECOVERY_ID, RECOVERY_VERSION, &generation, &first)
+                .unwrap(),
+            Some(original.clone())
+        );
+        assert!(selected_exact_occurrence(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            INITIAL_REVISION,
+        )
+        .unwrap()
+        .is_none());
+        assert!(selected_exact_occurrence(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            "invalid/path",
+        )
+        .is_err());
 
         // The initial active review is stale despite the same selected
         // generation and the same pointer bytes after restoring it.
@@ -907,6 +1011,20 @@ mod tests {
         )
         .unwrap();
         assert!(!stopped.tomb.exists());
+        assert_eq!(
+            selected_exact_occurrence(root, RECOVERY_ID, RECOVERY_VERSION, &generation, &second)
+                .unwrap(),
+            Some(original.clone())
+        );
+        assert!(selected_exact_occurrence(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &first,
+        )
+        .unwrap()
+        .is_none());
         assert!(
             remove(root, RECOVERY_ID, RECOVERY_VERSION, &generation, &first)
                 .unwrap_err()

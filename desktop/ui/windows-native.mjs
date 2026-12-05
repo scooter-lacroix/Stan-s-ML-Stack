@@ -58,6 +58,9 @@ function fileLocation(value) {
 const isId = value => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(value);
 const managedGeneration = value => typeof value === "string" && /^generation-[a-zA-Z0-9]{16}$/.test(value) ? value : "";
 const isSelectionRevision = value => typeof value==="string" && /^[a-f0-9]{32}$/.test(value);
+const isActiveSelectionRevision = value => value==="initial" || isSelectionRevision(value);
+const sameOccurrence = (first,second) => Boolean(first&&second&&first.generation===second.generation&&
+  isActiveSelectionRevision(first.selectionRevision)&&first.selectionRevision===second.selectionRevision);
 const hasRecoveryLocation = status => status==="recoveryNeeded" || status==="recoveryUnbound";
 const isRecoveryStatus = status => hasRecoveryLocation(status) || status==="recoveryBlocked";
 const mutatesSelection = operation => operation==="restoreSelection" || operation==="remove";
@@ -132,7 +135,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   let discovery=new Map(),query="",loadState="idle",loadError="",revision=0,recoveryCount=0;
   let job=null,latest=null,confirmation=null,mountedRoute=null,stageCreditsOpen=false;
   let nativeLibrary=null,nativeCategory="",libraryAction="",libraryContext="",mountedGuide=null;
-  let guideSessionOnly=false;
+  let guideSessionOnly=false,graphicsNeedsDiscovery=false;
   // A successful scan reports every recipe. Install/deactivation can then
   // invalidate a single observation without invalidating the other recipes.
   const inventoryNeedsRefresh = () => loadState==="ready" && discovery.size!==recipes.size;
@@ -186,7 +189,8 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     return status;
   }
   const mayInstall = recipe => available && loadState!=="error" && Boolean(recipe?.installLabel && !recipe.installUnavailable && recipe.source && recipe.scope)
-    && !isRecoveryStatus(discovery.get(recipe.id)?.status) && !recoveryRefresh.has(recipe.id);
+    && !isRecoveryStatus(discovery.get(recipe.id)?.status) && !recoveryRefresh.has(recipe.id) &&
+      (recipe.id!==graphicsId||!graphicsNeedsDiscovery);
   const checking = () => loadState==="loading" || Boolean(job);
   function managed(recipe) {
     if (loadState!=="ready") return null;
@@ -207,13 +211,19 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       verified.delete(proofKey(recipe));
     }
   }
+  function invalidateGraphicsOccurrence(recipe,expected) {
+    if (!sameOccurrence(managed(recipe),expected)) return;
+    clearVerification(recipe);
+    discovery.delete(recipe.id);
+    graphicsNeedsDiscovery=true;
+  }
   function readyGraphics(recipe) {
     if (recipe?.id!==graphicsId || !recipe.verification || !recipe.imageKinds.length) return null;
     const finding=managed(recipe);
     if (!finding) return null;
     const backends=Object.keys(graphicsBackends).filter(backend=>{
       const result=verified.get(proofKey(recipe,backend));
-      return result?.ok && result.generation===finding.generation;
+      return result?.ok && sameOccurrence(result,finding);
     });
     return backends.length ? {...finding,backends} : null;
   }
@@ -239,7 +249,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         const {status}=finding;
         const blocked=status==="recoveryBlocked";
         if (status==="present"
-          ? !location || !generation || (selectionRevision!=="initial" && !isSelectionRevision(selectionRevision)) ||
+          ? !location || !generation || !isActiveSelectionRevision(selectionRevision) ||
             finding.recoveryGeneration!==undefined
           : finding.managedGeneration!==undefined || (hasRecoveryLocation(status)
             ? !location || !recoveryGeneration || (status==="recoveryNeeded"
@@ -250,6 +260,8 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         if (isRecoveryStatus(status)) recoveries++;
         next.set(finding.id,{status,detail:text(finding.detail),location,generation,recoveryGeneration,selectionRevision});
       }
+      const graphics=next.get(graphicsId);
+      if (graphics?.status==="present"||graphics?.status==="notInstalled") graphicsNeedsDiscovery=false;
       for (const [id,finding] of next) {
         if (finding.status==="recoveryBlocked" || (finding.status==="incomplete" && isRecoveryStatus(discovery.get(id)?.status))) {
           recoveryRefresh.add(id);
@@ -281,11 +293,12 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   function proofsFor(recipe) {
     if (loadState!=="ready" && discovery.has(recipe.id)) return [{label:"Last checked; refresh required",tone:"gold"}];
     if (recipe.id===graphicsId) {
+      if(graphicsNeedsDiscovery)return [{label:"Check this PC before verifying the graphics selection",tone:"gold"}];
       const finding=managed(recipe);
       const checks=Object.entries(graphicsBackends).flatMap(([backend,label])=>{
         const result=verified.get(proofKey(recipe,backend));
         if (!result) return [];
-        const pass=result.ok && result.generation===finding?.generation;
+        const pass=result.ok && sameOccurrence(result,finding);
         const status=pass ? "verified" : result.cancellationRequested ? "check not completed" : "check did not pass";
         return [{label:label+" "+status,tone:pass?"ok":"gold"}];
       });
@@ -651,10 +664,14 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       +'<p class="quiet">Rusty Stack will stop using this generation. Other SDKs and components, games, machine and user PATH, and open shells stay unchanged. Files outside this managed generation are not moved. Files inside it remain on disk in the reported folder, so this does not free disk space.</p>'
       +'<p class="quiet">Selection recovery applies only if a removal was interrupted before the files moved, not after a completed removal.</p>',"Deactivate and keep files");
   }
-  function ownsReview({origin,route,recipe,selection,operation}) {
+  function ownsOperationControl(origin,route) {
     // The requested route can already differ while its old view is mounted.
-    if (!nativeOperationSurfaces.has(route) || mountedRoute!==route || currentRoute()!==route ||
-        !view.contains(origin) || checking() || origin.disabled || origin.closest("[hidden]")) return false;
+    return nativeOperationSurfaces.has(route)&&mountedRoute===route&&currentRoute()===route&&
+      view.contains(origin)&&!checking()&&!origin.disabled&&!origin.closest("[hidden]");
+  }
+  function ownsReview({origin,route,recipe,selection,operation}) {
+    if(!ownsOperationControl(origin,route))return false;
+    if (operation==="image") return sameOccurrence(selection,managed(recipe));
     return !mutatesSelection(operation) ||
       (operation==="restoreSelection"?pendingRecovery(recipe):managed(recipe))===selection;
   }
@@ -688,7 +705,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   function confirmImage(recipe,origin,route) {
     const selected=readyGraphics(recipe);
     if (!selected ||
-        !beginReview({recipe,origin,route,operation:"image",generation:selected.generation})) return;
+        !beginReview({recipe,origin,route,operation:"image",generation:selected.generation,selection:selected})) return;
     const kinds=recipe.imageKinds;
     const initial=kinds[0];
     const operands=kinds.map(kind=>kind==="temporal" ? temporalControls(initial===kind) : kind==="transfer"
@@ -722,17 +739,19 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     modal.querySelector("#native-image-instructions").textContent=imageModes[kind].instructions;
     modal.querySelector('[data-native-action="apply"]').textContent=imageConfirmLabel(kind);
   });
-  function readImagePlan(recipe,generation) {
+  function readImagePlan(recipe,selection) {
     const kind=modal.querySelector("#native-image-kind").value;
     const backend=modal.querySelector("#native-image-backend").value;
-    if (!recipe.imageKinds.includes(kind) || !readyGraphics(recipe)?.backends.includes(backend)) return null;
+    const current=readyGraphics(recipe);
+    if (!recipe.imageKinds.includes(kind) || !sameOccurrence(selection,current) || !current.backends.includes(backend)) return null;
+    const target={generation:selection.generation,selectionRevision:selection.selectionRevision};
     if (kind==="temporal") {
       const settings=readTemporalSettings(modal);
-      return settings ? {generation,kind,backend,settings} : null;
+      return settings ? {...target,kind,backend,settings} : null;
     }
     if (kind==="transfer") {
       const curve=modal.querySelector('[data-image-kind="transfer"] select').value;
-      return Object.hasOwn(imageCurves,curve) ? {generation,kind,backend,settings:{curve}} : null;
+      return Object.hasOwn(imageCurves,curve) ? {...target,kind,backend,settings:{curve}} : null;
     }
     const settings={};
     for (const {key,max} of imageNumbers[kind].fields) {
@@ -741,7 +760,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       if (!input.reportValidity() || !Number.isFinite(value) || value<0 || value>max) return null;
       settings[key]=value;
     }
-    return {generation,kind,backend,settings};
+    return {...target,kind,backend,settings};
   }
   modal.addEventListener("close",() => {
     if (!confirmation || modal.open) return;
@@ -760,6 +779,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       return;
     }
     const recovery=operation==="restoreSelection"?pendingRecovery(recipe):null;
+    const graphicsOperation=recipe.id===graphicsId&&(operation==="verify"||operation==="image");
     const pending={id,recipe,operation,kind:args.kind,canceling:false,cancelAcknowledged:false,progress:null};
     job=pending; latest=null;
     changed(nativeOperationCopy[operation].start+recipe.name+".");
@@ -780,16 +800,29 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       if (typeof response?.ok!=="boolean") throw Error("The Windows runtime returned an incomplete operation report.");
       const location=fileLocation(response.location);
       const generation=managedGeneration(response.managedGeneration);
+      if (response.invalidatedSelectionRevision!==undefined) {
+        if (!graphicsOperation||response.ok||response.cancelled||location||response.invalidatedGraphicsBackend!==undefined||
+            generation!==args.generation||response.invalidatedSelectionRevision!==args.selectionRevision) {
+          throw Error("The Windows runtime returned inconsistent graphics selection evidence.");
+        }
+        invalidateGraphicsOccurrence(recipe,args);
+      }
       if (response.invalidatedGraphicsBackend!==undefined) {
         if (operation!=="image" || recipe.id!==graphicsId || response.ok ||
             args.backend!=="hardware" || response.invalidatedGraphicsBackend!=="hardware" ||
             generation!==args.generation) {
           throw Error("The Windows runtime returned inconsistent graphics adapter evidence.");
         }
-        verified.delete(proofKey(recipe,"hardware"));
+        const prior=proofKey(recipe,"hardware");
+        if (sameOccurrence(verified.get(prior),args)) verified.delete(prior);
       }
-      if (response.ok && (operation==="image" || operation==="verify") && generation!==args.generation) {
+      if (response.ok && (operation==="image"||operation==="verify") && generation!==args.generation) {
+        if(operation==="image")invalidateGraphicsOccurrence(recipe,args);
         throw Error("The Windows runtime did not confirm the selected generation. Check this PC before trying again.");
+      }
+      if (response.ok && graphicsOperation && response.selectionRevision!==args.selectionRevision) {
+        if(operation==="image")invalidateGraphicsOccurrence(recipe,args);
+        throw Error("The Windows runtime did not confirm the reviewed graphics selection. Check this PC and verify it again.");
       }
       if (response.ok && (operation==="remove" || operation==="image") && !location) {
         throw Error("The Windows runtime did not return the resulting file location. Check the component before retrying.");
@@ -804,13 +837,17 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         throw Error("The Windows runtime returned an inconsistent selection cancellation receipt.");
       }
       latest={recipe,operation,kind:pending.kind,result:{ok:response.ok,summary:text(response.summary),detail:text(response.detail),location,
-        generation,
+        generation,selectionRevision:graphicsOperation&&response.ok?response.selectionRevision:undefined,
         cancelled:!response.ok && response.cancelled===true,cancellationRequested:pending.canceling && !response.ok}};
     } catch (err) {
       latest={recipe,operation,kind:pending.kind,result:{ok:false,detail:displayError(err),cancellationRequested:pending.canceling}};
     } finally {
       latest.discoveryRevision=revision;
-      if (operation==="verify" && managed(recipe)?.generation===args.generation) verified.set(proofKey(recipe,args.backend),latest.result);
+      if (operation==="verify") {
+        const selection=managed(recipe);
+        if (selection?.generation===args.generation&&(!graphicsOperation||sameOccurrence(selection,args)))
+          verified.set(proofKey(recipe,args.backend),latest.result);
+      }
       if (operation==="install" || (operation==="remove" && !latest.result.cancelled)) {
         clearVerification(recipe);
         discovery.delete(recipe.id); // The previous observation can no longer authorize an action.
@@ -821,6 +858,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         clearVerification(recipe);
         if (latest.result.ok) {
           const {location,generation}=latest.result;
+          if(recipe.id===graphicsId)graphicsNeedsDiscovery=false;
           discovery.set(recipe.id,{status:"present",location,generation,selectionRevision:recovery.selectionRevision,
             detail:"Selection restored. Use Verify to check the current files."});
         } else {
@@ -852,7 +890,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (operation==="verify" || mutatesSelection(operation)) args.generation=generation;
     if (operation==="verify" && recipe.id===graphicsId) {
       if (!Object.hasOwn(graphicsBackends,backend)) return;
-      args.backend=backend;
+      args.backend=backend;args.selectionRevision=selected.selectionRevision;
     }
     void runNative(recipe,operation,args,"windows_native_apply");
   }
@@ -878,6 +916,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (verb==="discover") void discover();
     if (verb==="verify" || verb==="verify-hardware") {
       const recipe=recipes.get(id);
+      if (recipe?.id===graphicsId&&!ownsOperationControl(control,route)) return;
       if (verb==="verify" && recipe?.id===directmlId) {
         confirmDirectmlVerification(recipe,control,route);
       } else if (verb!=="verify-hardware" || recipe?.id===graphicsId) {
@@ -901,8 +940,8 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         return;
       }
       if (operation==="image") {
-        const plan=readImagePlan(recipe,generation);
-        if (!plan || readyGraphics(recipe)?.generation!==generation || checking()) return;
+        const plan=readImagePlan(recipe,review.selection);
+        if (!plan || checking()) return;
         modal.close();
         void runNative(recipe,operation,plan,"windows_native_image");
       } else {

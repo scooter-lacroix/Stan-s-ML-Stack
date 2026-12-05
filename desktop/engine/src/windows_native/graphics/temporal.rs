@@ -227,7 +227,9 @@ pub(super) async fn image(
     if image_cancel_requested(&cancel)? {
         return Ok(finish_canceled());
     }
-    let lease = selected.take_lease()?;
+    let Some(lease) = selected.take_lease()? else {
+        return Ok(selected.stale_outcome());
+    };
     image_progress(&*progress, "Checking the installed temporal image stage");
     let Some((exe, _exe_lease)) = fixed_exe(&selected.payload, &cancel, false).await? else {
         return Ok(finish_canceled());
@@ -273,7 +275,11 @@ pub(super) async fn image(
         &*progress,
         "Saving the new folder with colour.pfm and history.pfm",
     );
-    selected.revalidate_publication(&lease)?;
+    if !selected.revalidate_publication(&lease)? {
+        drop(checked);
+        scratch.discard()?;
+        return Ok(selected.stale_outcome());
+    }
     if image_cancel_requested(&cancel)? {
         drop(checked);
         return cancel_unpublished(scratch, selected.generation, true);

@@ -107,8 +107,8 @@ pub struct Outcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub managed_generation: Option<String>,
 }
-/// The component command may attest a selection mutation separately from
-/// its shared operation result. Image and verification results cannot.
+/// Selection mutations and graphics Verify can attest the exact selection
+/// occurrence separately from the shared operation result.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComponentOutcome {
@@ -116,13 +116,39 @@ pub struct ComponentOutcome {
     result: Outcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     selection_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invalidated_selection_revision: Option<String>,
 }
+#[cfg(any(windows, test))]
+impl ComponentOutcome {
+    fn stale_graphics_selection(generation: &str, selection_revision: &str) -> Self {
+        Self {
+            result: graphics_selection_changed(generation),
+            selection_revision: None,
+            invalidated_selection_revision: Some(selection_revision.to_owned()),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn graphics_selection_changed(generation: &str) -> Outcome {
+    Outcome {
+        ok: false,
+        summary: "The reviewed graphics selection changed.".into(),
+        detail: "No result was published. Check this PC, then verify a backend for the current installation.".into(),
+        location: None,
+        cancelled: None,
+        managed_generation: Some(generation.to_owned()),
+    }
+}
+
 #[cfg(windows)]
 impl From<Outcome> for ComponentOutcome {
     fn from(result: Outcome) -> Self {
         Self {
             result,
             selection_revision: None,
+            invalidated_selection_revision: None,
         }
     }
 }
@@ -143,7 +169,20 @@ pub enum Operation {
 }
 
 #[cfg(any(windows, test))]
-fn reviewed_revision(op: Operation, revision: Option<&str>) -> Result<Option<&str>, &'static str> {
+const AMD_NR_STAGE_ID: &str = "amd-nr-stage";
+
+#[cfg(any(windows, test))]
+fn reviewed_revision<'a>(
+    id: &str,
+    op: Operation,
+    revision: Option<&'a str>,
+) -> Result<Option<&'a str>, &'static str> {
+    if id == AMD_NR_STAGE_ID && matches!(op, Operation::Verify) {
+        return revision
+            .filter(|value| store::valid_selection_revision(value))
+            .map(Some)
+            .ok_or("Check this PC and verify the current graphics selection.");
+    }
     match (op, revision) {
         (Operation::RestoreSelection | Operation::Remove, Some(revision))
             if store::bound_revision(revision)
@@ -237,11 +276,11 @@ mod availability_tests {
     fn only_the_reviewed_component_mutations_accept_a_valid_selection_revision() {
         let bound = "1234567890abcdef1234567890abcdef";
         assert_eq!(
-            reviewed_revision(Operation::Remove, Some("initial")),
+            reviewed_revision("rocm", Operation::Remove, Some("initial")),
             Ok(Some("initial"))
         );
         for op in [Operation::Remove, Operation::RestoreSelection] {
-            assert_eq!(reviewed_revision(op, Some(bound)), Ok(Some(bound)));
+            assert_eq!(reviewed_revision("rocm", op, Some(bound)), Ok(Some(bound)));
             for invalid in [
                 None,
                 Some(""),
@@ -250,18 +289,36 @@ mod availability_tests {
                 Some("1234567890abcdef1234567890abcde"),
                 Some("1234567890abcdef1234567890abcd/f"),
             ] {
-                assert!(reviewed_revision(op, invalid).is_err());
+                assert!(reviewed_revision("rocm", op, invalid).is_err());
             }
         }
-        assert!(reviewed_revision(Operation::RestoreSelection, Some("initial")).is_err());
+        assert!(reviewed_revision("rocm", Operation::RestoreSelection, Some("initial")).is_err());
         for op in [Operation::Install, Operation::Verify] {
-            assert_eq!(reviewed_revision(op, None), Ok(None));
-            assert!(reviewed_revision(op, Some(bound)).is_err());
+            assert_eq!(reviewed_revision("rocm", op, None), Ok(None));
+            assert!(reviewed_revision("rocm", op, Some(bound)).is_err());
         }
     }
 
     #[test]
-    fn recovery_attestation_is_flattened_without_altering_other_receipts() {
+    fn graphics_verification_alone_requires_the_current_selection_revision() {
+        let bound = "1234567890abcdef1234567890abcdef";
+        for revision in [store::INITIAL_REVISION, bound] {
+            assert_eq!(
+                reviewed_revision(AMD_NR_STAGE_ID, Operation::Verify, Some(revision)),
+                Ok(Some(revision))
+            );
+            assert!(reviewed_revision("rocm", Operation::Verify, Some(revision)).is_err());
+            assert!(
+                reviewed_revision(AMD_NR_STAGE_ID, Operation::Install, Some(revision)).is_err()
+            );
+        }
+        for invalid in [None, Some("INITIAL"), Some(""), Some("invalid/path")] {
+            assert!(reviewed_revision(AMD_NR_STAGE_ID, Operation::Verify, invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn selection_attestation_is_flattened_without_altering_other_receipts() {
         let result = |revision| ComponentOutcome {
             result: Outcome {
                 ok: true,
@@ -272,6 +329,7 @@ mod availability_tests {
                 managed_generation: Some("generation-0123456789ABCDEF".into()),
             },
             selection_revision: revision,
+            invalidated_selection_revision: None,
         };
         let revision = "1234567890abcdef1234567890abcdef";
         let proof = serde_json::to_value(result(Some(revision.into()))).unwrap();
@@ -281,6 +339,28 @@ mod availability_tests {
         assert_eq!(proof["managedGeneration"], "generation-0123456789ABCDEF");
         assert!(plain.get("selectionRevision").is_none());
         assert_eq!(plain["ok"], true);
+    }
+
+    #[test]
+    fn stale_graphics_receipt_only_invalidates_the_reviewed_selection() {
+        let generation = "generation-0123456789ABCDEF";
+        let revision = "1234567890abcdef1234567890abcdef";
+        let receipt = serde_json::to_value(ComponentOutcome::stale_graphics_selection(
+            generation, revision,
+        ))
+        .unwrap();
+        assert_eq!(receipt["ok"], false);
+        assert_eq!(receipt["managedGeneration"], generation);
+        assert_eq!(receipt["invalidatedSelectionRevision"], revision);
+        assert!(receipt["location"].is_null());
+        for field in [
+            "selectionRevision",
+            "cancelled",
+            "invalidatedGraphicsBackend",
+            "result",
+        ] {
+            assert!(receipt.get(field).is_none(), "{field}");
+        }
     }
 
     #[test]
