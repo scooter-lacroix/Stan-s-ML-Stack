@@ -48,6 +48,39 @@ export async function verifyLibraryReplacement(newPage,origin) {
         }
       };
       window.applyLibraryFixture(1);
+      window.observeLibraryRowBindings=()=>{
+        const list=root.querySelector("#catalog-list");
+        const descriptor=Object.getOwnPropertyDescriptor(Element.prototype,"querySelector");
+        const query=descriptor.value,reads=[0,0];
+        Object.defineProperty(Element.prototype,"querySelector",{...descriptor,value(selector){
+          if (this.parentElement===list) {
+            if (selector==="button") reads[0]++;
+            else if (selector==="[data-component]") reads[1]++;
+          }
+          return query.call(this,selector);
+        }});
+        try {
+          const sample=list.firstElementChild;
+          const calibrated=Boolean(sample.querySelector("button")&&sample.querySelector("[data-component]"));
+          const calibration=reads.splice(0,2,0,0);
+          window.applyLibraryFixture(1);
+          window.filterLibraryFixture("second");
+          window.filterLibraryFixture("");
+          const passive=reads.splice(0,2,0,0);
+          const row=control.rows.get("first");
+          const owned=row.button===query.call(row.card,"button")&&row.checkbox===query.call(row.card,"[data-component]");
+          const retained=row.button===query.call(row.card,"button")&&row.checkbox===query.call(row.card,"[data-component]");
+          const accessed=reads.splice(0,2,0,0);
+          control.replace([core("v1"),second],null);
+          const native=control.rows.get("first");
+          const noCheckbox=native.checkbox===null&&native.checkbox===null;
+          return {calibrated,calibration,passive,owned,retained,accessed,noCheckbox,absent:reads.slice()};
+        } finally {
+          Object.defineProperty(Element.prototype,"querySelector",descriptor);
+          window.applyLibraryFixture(1);
+          window.filterLibraryFixture("");
+        }
+      };
       window.observeLibraryCategory=()=>{
         const select=root.querySelector("#catalog-category");
         const descriptor=Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,"value");
@@ -71,6 +104,14 @@ export async function verifyLibraryReplacement(newPage,origin) {
     });
     const list=page.getByRole("list",{name:"Components",exact:true});
     assert.equal(await list.getByRole("listitem").count(),2);
+    for (const width of [600,1320]) {
+      if (width!==600) await page.setViewportSize({width,height:760});
+      const bindings=await page.evaluate(()=>window.observeLibraryRowBindings());
+      assert.deepEqual(bindings,{calibrated:true,calibration:[1,1],passive:[0,0],
+        owned:true,retained:true,accessed:[1,1],noCheckbox:true,absent:[0,1]},
+        "Unread controls do not cost row queries; each real or absent owned binding resolves only once.");
+    }
+    await page.setViewportSize({width:600,height:550});
     const first=list.getByRole("button",{name:"First",exact:true});
     await first.focus();
     await page.keyboard.press("Enter");

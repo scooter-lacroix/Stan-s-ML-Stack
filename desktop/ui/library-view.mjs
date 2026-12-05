@@ -35,6 +35,29 @@ export function libraryFacts(pairs) {
   return '<dl class="library-facts">'+pairs.filter(([,value])=>value).map(([key,value])=>'<div><dt>'+esc(key)+'</dt><dd>'+esc(value)+'</dd></div>').join("")+'</dl>';
 }
 
+// Most visits only browse and filter. Bind row controls on first use, and
+// discard those bindings with the row when its manifest is replaced.
+class LibraryRow {
+  #button;
+  #checkbox;
+  constructor(item,card) {
+    this.item=item;
+    this.title=item.title;
+    this.search=item.search;
+    this.category=item.category;
+    this.card=card;
+    this.visible=true;
+  }
+  get button() {
+    if (this.#button===undefined) this.#button=this.card.querySelector("button");
+    return this.#button;
+  }
+  get checkbox() {
+    if (this.#checkbox===undefined) this.#checkbox=this.card.querySelector("[data-component]");
+    return this.#checkbox;
+  }
+}
+
 export function createLibrary(root, details) {
   const list=root.querySelector("#catalog-list");
   const empty=root.querySelector("#catalog-empty");
@@ -129,8 +152,7 @@ export function createLibrary(root, details) {
       const options=new Map();
       for (const [position,item] of items.entries()) {
         const card=list.children[position];
-        rows.set(item.id,{item,title:item.title,search:item.search,category:item.category,card,
-          button:card.querySelector("button"),checkbox:card.querySelector("[data-component]"),visible:true});
+        rows.set(item.id,new LibraryRow(item,card));
         options.set(item.category,item.label);
       }
       // New owned rows are visible; filter is their only hidden-state writer.
