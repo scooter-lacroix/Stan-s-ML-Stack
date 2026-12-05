@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {freshModelShellProved,modelsFixtureHosted,projectModelShellDiagnostic,projectNativeModelLibrary,requiredNativeRecipes,selectOrdinaryModelProfile,validateNativeDefault,validateNativeReadOnly,validateNativeStoreSnapshots} from "./windows-native-installed-evidence.mjs";
+import {freshModelShellProved,modelsFixtureHosted,nativeReadOnlyFailureReason,projectModelShellDiagnostic,projectNativeConsentFailure,projectNativeModelLibrary,qualifyNativeReadOnlyStore,requiredNativeRecipes,selectOrdinaryModelProfile,validateNativeDefault,validateNativeReadOnly,validateNativeStoreSnapshots} from "./windows-native-installed-evidence.mjs";
 
 const defaultView = () => ({route:"NativeDefault",target:"Windows (this PC)",selectionMethod:"SelectionPattern",
   status:"Ready to check this PC",readOnly:true,nativeKeys:[]});
@@ -50,6 +50,163 @@ test("compares hashed user/machine PATH and refuses pre-existing or modified man
   ]) {
     const candidate=snapshots(); edit(candidate);
     assert.throws(()=>validateNativeStoreSnapshots(candidate));
+  }
+});
+
+function nativeStoreScenario({before,after,operationError,postSnapshotError,beforeSnapshotError}={}) {
+  const baseline=snapshots();
+  const receipt={store:{beforeLaunch:baseline.beforeLaunch}};
+  const actions=[];
+  let sampled=false;
+  const snapshot=async()=>{
+    if (!sampled) {
+      sampled=true; actions.push("preflight");
+      if (beforeSnapshotError) throw beforeSnapshotError;
+      return before??baseline.beforeActions;
+    }
+    actions.push("postflight");
+    if (postSnapshotError) throw postSnapshotError;
+    return after??baseline.afterActions;
+  };
+  const observed=reviews();
+  const observe=async()=>{
+    actions.push("native-read-only");
+    if (operationError) throw operationError;
+    return observed;
+  };
+  return {receipt,observed,actions,start:()=>qualifyNativeReadOnlyStore(receipt,{snapshot,observe})};
+}
+
+test("a changed startup PATH or managed root refuses any native input",async()=>{
+  for (const change of [
+    state=>{state.machinePath.sha256="1".repeat(64);},
+    state=>{state.rootPresent=true;},
+    state=>{state.componentsPresent=true;}
+  ]) {
+    const before=snapshots().beforeActions;change(before);
+    const probe=nativeStoreScenario({before});
+    await assert.rejects(probe.start());
+    assert.deepEqual(probe.actions,["preflight"]);
+    assert.deepEqual(probe.receipt.storeAudit,{preflight:"invalid-or-changed",postflight:"not-attempted"});
+    assert.equal(Object.hasOwn(probe.receipt.store,"afterActions"),false);
+  }
+});
+
+test("a failed initial snapshot cannot send native input",async()=>{
+  const beforeSnapshotError=new Error("Initial store snapshot unavailable.");
+  const probe=nativeStoreScenario({beforeSnapshotError});
+  await assert.rejects(probe.start(),error=>error===beforeSnapshotError);
+  assert.deepEqual(probe.actions,["preflight"]);
+  assert.deepEqual(probe.receipt.storeAudit,{preflight:"unavailable",postflight:"not-attempted"});
+});
+
+test("an unobserved consent still verifies unchanged store/PATH, without inventing a UI result",async()=>{
+  const operationError=new Error("Consent was not observed.");
+  operationError.stderr="The exact owned consent dialog was not observed.";
+  const probe=nativeStoreScenario({operationError});
+  await assert.rejects(probe.start(),error=>error===operationError);
+  assert.deepEqual(probe.actions,["preflight","native-read-only","postflight"]);
+  assert.deepEqual(probe.receipt.storeAudit,{preflight:"unchanged",postflight:"unchanged"});
+  assert.equal(Object.hasOwn(probe.receipt,"readOnly"),false);
+  assert.equal(nativeReadOnlyFailureReason(operationError),operationError.stderr);
+});
+
+test("consent and store/PATH failures remain separately visible and the safety failure comes first",async()=>{
+  const operationError=new Error("Consent was not observed.");
+  const after=snapshots().afterActions;
+  after.userPath={present:true,kind:"String",sha256:"1".repeat(64)};
+  const probe=nativeStoreScenario({after,operationError});
+  await assert.rejects(probe.start(),error=>{
+    assert.ok(error instanceof AggregateError);
+    assert.equal(error.errors.length,2);
+    assert.match(error.errors[0].message,/changed the observed store or PATH/);
+    assert.equal(error.errors[1],operationError);
+    const rendered=nativeReadOnlyFailureReason(error);
+    assert.match(rendered,/^Store\/PATH: /);
+    assert.match(rendered,/\nConsent observation: Consent was not observed\./);
+    assert.ok(rendered.length<=2000);
+    error.errors[0].stderr="Oversized store response. "+"x".repeat(2100);
+    const bounded=nativeReadOnlyFailureReason(error);
+    assert.ok(bounded.length<=2000);
+    assert.match(bounded,/\nConsent observation: Consent was not observed\./);
+    return true;
+  });
+  assert.deepEqual(probe.actions,["preflight","native-read-only","postflight"]);
+  assert.deepEqual(probe.receipt.storeAudit,{preflight:"unchanged",postflight:"invalid-or-changed"});
+});
+
+test("missing after-input evidence does not mask the UIA failure or imply unchanged state",async()=>{
+  const operationError=new Error("Consent timed out.");
+  const postSnapshotError=new Error("After-input snapshot was unavailable.");
+  const probe=nativeStoreScenario({operationError,postSnapshotError});
+  await assert.rejects(probe.start(),error=>{
+    assert.deepEqual(error.errors,[postSnapshotError,operationError]);
+    assert.equal(nativeReadOnlyFailureReason(error),"Store/PATH: After-input snapshot was unavailable.\nConsent observation: Consent timed out.");
+    return true;
+  });
+  assert.deepEqual(probe.actions,["preflight","native-read-only","postflight"]);
+  assert.equal(Object.hasOwn(probe.receipt.store,"afterActions"),false);
+  assert.equal(probe.receipt.storeAudit.postflight,"unavailable");
+});
+
+test("a successful consent observation still needs positive unchanged-state proof",async()=>{
+  const good=nativeStoreScenario();
+  await good.start();
+  assert.equal(good.receipt.readOnly,good.observed);
+  assert.deepEqual(good.receipt.storeAudit,{preflight:"unchanged",postflight:"unchanged"});
+
+  const postSnapshotError=new Error("No after-input receipt.");
+  const missing=nativeStoreScenario({postSnapshotError});
+  await assert.rejects(missing.start(),error=>error===postSnapshotError);
+  assert.equal(missing.receipt.readOnly,missing.observed);
+  assert.equal(missing.receipt.storeAudit.postflight,"unavailable");
+
+  const after=snapshots().afterActions;after.rootPresent=true;
+  const mutated=nativeStoreScenario({after});
+  await assert.rejects(mutated.start(),/changed the observed store or PATH/);
+  assert.equal(mutated.receipt.readOnly,mutated.observed);
+  assert.equal(mutated.receipt.storeAudit.postflight,"invalid-or-changed");
+});
+
+test("blank child stderr cannot hide the original UIA reason",async()=>{
+  const operationError=new Error("Original consent error.");
+  operationError.stderr=" \r\n ";
+  assert.equal(nativeReadOnlyFailureReason(operationError),"Original consent error.");
+  const probe=nativeStoreScenario({operationError,postSnapshotError:new Error("Store read refused.")});
+  await assert.rejects(probe.start(),error=>{
+    assert.equal(nativeReadOnlyFailureReason(error),"Store/PATH: Store read refused.\nConsent observation: Original consent error.");
+    return true;
+  });
+});
+
+const consentFailure=()=>({schema:1,route:"NativeReadOnly",status:"consent-observation-failed",recipeId:"mpi4py",
+  activationPhase:"observe-exact-dialog",enterDispatch:"os-queued",lastScopeSample:"title-without-owned-child"});
+test("the bounded native consent side receipt distinguishes dispatch from the exact owned scope",()=>{
+  const failure=consentFailure();
+  assert.deepEqual(projectNativeConsentFailure("\uFEFF "+JSON.stringify(failure)+"\r\n"),failure);
+  for(const lastScopeSample of ["not-observed","exact-title-not-observed","exact-scope-with-child","ambiguous-exact-scope"]) {
+    const sample={...failure,lastScopeSample};
+    assert.deepEqual(projectNativeConsentFailure(JSON.stringify(sample)),sample);
+  }
+  for(const activationPhase of ["reveal-review","foreground-check","request-focus","observe-focus","dispatch-enter"]) {
+    const sample={...failure,activationPhase,lastScopeSample:"not-observed",
+      enterDispatch:activationPhase==="dispatch-enter"?"unconfirmed":"not-attempted"};
+    assert.deepEqual(projectNativeConsentFailure(JSON.stringify(sample)),sample);
+  }
+});
+
+test("partial, overlong, inconsistent or unsafe native receipts cannot supply a diagnostic",()=>{
+  const failure=consentFailure();
+  for(const raw of [undefined,{}, " ".repeat(601), "[", JSON.stringify(failure)+"\nunknown output", JSON.stringify([failure]), JSON.stringify(reviews())]) {
+    assert.equal(projectNativeConsentFailure(raw),null);
+  }
+  for(const edit of [
+    x=>{x.schema=2;},x=>{x.route="CompactGuide";},x=>{x.status="verified";},x=>{x.recipeId="amd-nr-launcher";},
+    x=>{x.recipeId="other";},x=>{x.enterDispatch="accepted";},x=>{x.enterDispatch="not-attempted";},
+    x=>{x.activationPhase="observe-focus";x.enterDispatch="not-attempted";},
+    x=>{delete x.lastScopeSample;},x=>{x.lastScopeSample="visible";},x=>{x.rawName="Another window title";}]) {
+    const candidate={...failure};edit(candidate);
+    assert.equal(projectNativeConsentFailure(JSON.stringify(candidate)),null);
   }
 });
 

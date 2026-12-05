@@ -201,7 +201,7 @@ function Find-OwnedRecipeRowButton {
 }
 
 function Find-ExactNamedScope {
-    param ([string] $ScopeLabel,[string] $RequiredOwnedChild)
+    param ([string] $ScopeLabel,[string] $RequiredOwnedChild,[hashtable] $ScopeWitness)
     $name = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::NameProperty,$ScopeLabel)
     $matches = $automation.FindAll([System.Windows.Automation.TreeScope]::Descendants,$name)
@@ -211,12 +211,21 @@ function Find-ExactNamedScope {
         $candidate = $match
         for ($depth=0;$depth -lt 8 -and $null -ne $candidate -and -not $candidate.Equals($automation);$depth++) {
             if ($candidate.Current.Name -ceq $ScopeLabel -and $null -ne (Find-ExactDescendant $candidate $RequiredOwnedChild)) {
-                if ($null -ne $scope -and -not $scope.Equals($candidate)) { throw 'The exact named owned action scope was ambiguous.' }
+                if ($null -ne $scope -and -not $scope.Equals($candidate)) {
+                    if ($null -ne $ScopeWitness) { $ScopeWitness.lastScopeSample = 'ambiguous-exact-scope' }
+                    throw 'The exact named owned action scope was ambiguous.'
+                }
                 $scope = $candidate
                 break
             }
             $candidate=$walker.GetParent($candidate)
         }
+    }
+    if ($null -ne $ScopeWitness) {
+        # Only summarize the existing, completed query. Do not add UIA reads.
+        $ScopeWitness.lastScopeSample = if ($null -ne $scope) { 'exact-scope-with-child' }
+            elseif ($matches.Count -gt 0) { 'title-without-owned-child' }
+            else { 'exact-title-not-observed' }
     }
     return $scope
 }
@@ -974,9 +983,23 @@ if ($Route -eq 'NativeReadOnly') {
             continue
         }
         if ($install.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button) { throw 'The exact native review control was not a button.' }
-        $null = Reveal-OwnedNamedControl $install $recipe.installLabel
-        Focus-AndPressEnter $install $recipe.installLabel
-        $dialog = Wait-WhileForeground { Find-ExactNamedScope 'Review native install' 'Confirm install' } 'the real install consent dialog'
+        $activation = @{phase='reveal-review';lastScopeSample='not-observed'}
+        try {
+            $null = Reveal-OwnedNamedControl $install $recipe.installLabel
+            Focus-AndPressEnter $install $recipe.installLabel -Activation $activation
+            $activation.phase = 'observe-exact-dialog'
+            $dialog = Wait-WhileForeground {
+                param($scopeWitness)
+                Find-ExactNamedScope 'Review native install' 'Confirm install' -ScopeWitness $scopeWitness
+            } 'the real install consent dialog' -ForegroundArguments @($activation)
+        } catch {
+            $enterDispatch = if ($activation.phase -ceq 'observe-exact-dialog') { 'os-queued' }
+                elseif ($activation.phase -ceq 'dispatch-enter') { 'unconfirmed' } else { 'not-attempted' }
+            Write-Output (@{schema=1;route='NativeReadOnly';status='consent-observation-failed';recipeId=$recipe.id
+                activationPhase=$activation.phase;enterDispatch=$enterDispatch;lastScopeSample=$activation.lastScopeSample} |
+                ConvertTo-Json -Compress)
+            throw
+        }
         foreach ($label in @('Publisher source','Download size','Per-user install scope',$recipe.source)) {
             if ($null -eq (Find-ExactDescendant $dialog $label)) { throw 'Native consent did not show the exact required publisher evidence and scope.' }
         }

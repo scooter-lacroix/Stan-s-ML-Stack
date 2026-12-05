@@ -374,6 +374,31 @@ $automation.Scoped[$recipe]=@($recipeRow,$recipeTitle,$recipeInspector,$duplicat
 $rejected=$false
 try { $null=Find-ExactNamedScope $recipe 'Install ROCm SDK' } catch { $rejected=$_.Exception.Message -match 'ambiguous' }
 if (-not $rejected) { throw 'Duplicate exact owned action scopes were not rejected.' }
+$consentTitle='Review native install'
+$confirmAction='Confirm install'
+$observedConsent=@{lastScopeSample='not-observed'}
+$automation.Scoped[$consentTitle]=@()
+if ($null -ne (Find-ExactNamedScope $consentTitle $confirmAction -ScopeWitness $observedConsent) -or
+    $observedConsent.lastScopeSample -cne 'exact-title-not-observed') { throw 'A missing consent title was not distinguished.' }
+$consentCaption=New-Node $consentTitle $text
+$automation.Scoped[$consentTitle]=@($consentCaption)
+if ($null -ne (Find-ExactNamedScope $consentTitle $confirmAction -ScopeWitness $observedConsent) -or
+    $observedConsent.lastScopeSample -cne 'title-without-owned-child') { throw 'A caption-only consent was treated as an owned scope.' }
+$ownedConsent=New-Node $consentTitle $group
+$ownedConsent.Children=@($consentCaption,(New-Node $confirmAction $button))
+$consentCaption.Parent=$ownedConsent
+$automation.Scoped[$consentTitle]=@($consentCaption,$ownedConsent)
+if (-not $ownedConsent.Equals((Find-ExactNamedScope $consentTitle $confirmAction -ScopeWitness $observedConsent)) -or
+    $observedConsent.lastScopeSample -cne 'exact-scope-with-child') { throw 'An exact owned consent was not distinguished.' }
+$duplicateConsent=New-Node $consentTitle $group
+$duplicateConsent.Children=@(New-Node $confirmAction $button)
+$automation.Scoped[$consentTitle]=@($ownedConsent,$duplicateConsent)
+$rejectedConsent=$false
+try { $null=Find-ExactNamedScope $consentTitle $confirmAction -ScopeWitness $observedConsent }
+catch { $rejectedConsent=$_.Exception.Message -match 'ambiguous' }
+if (-not $rejectedConsent -or $observedConsent.lastScopeSample -cne 'ambiguous-exact-scope') {
+    throw 'Recording observations must not allow duplicate owned consent scopes.'
+}
 $automation.Named['Frame diagnostics']=New-Node 'Frame diagnostics' $text
 $checksScope=New-Node $titles.checks $group
 $checksScope.Children=@($automation.Named['Frame diagnostics'])

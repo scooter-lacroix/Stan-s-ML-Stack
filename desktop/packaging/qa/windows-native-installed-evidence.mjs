@@ -33,18 +33,85 @@ export function validateNativeReadOnly(observed) {
   })), "Exact native recipes must show their source, cancel available reviews, and expose no install action for the stale Gaming pin.");
 }
 
-export function validateNativeStoreSnapshots(snapshots) {
-  for (const label of ["beforeLaunch","beforeActions","afterActions"]) {
-    const state=snapshots?.[label];
-    assert.ok(typeof state?.rootPresent==="boolean" && state.componentsPresent===false,
-      "Ordinary native Windows QA requires an untouched absent managed component store ("+label+").");
-    for (const path of [state.userPath,state.machinePath]) {
-      assert.ok(path?.present===false || (path?.present===true && ["String","ExpandString"].includes(path.kind) &&
-        /^[0-9a-f]{64}$/.test(path.sha256)),"Expected only a read-only fingerprint of the exact PATH value.");
-    }
+function validateNativeStoreState(state,label) {
+  assert.ok(typeof state?.rootPresent==="boolean" && state.componentsPresent===false,
+    "Ordinary native Windows QA requires an untouched absent managed component store ("+label+").");
+  for (const path of [state.userPath,state.machinePath]) {
+    assert.ok(path?.present===false || (path?.present===true && ["String","ExpandString"].includes(path.kind) &&
+      /^[0-9a-f]{64}$/.test(path.sha256)),"Expected only a read-only fingerprint of the exact PATH value.");
   }
+}
+
+function validateNativeStoreBeforeActions(snapshots) {
+  validateNativeStoreState(snapshots?.beforeLaunch,"beforeLaunch");
+  validateNativeStoreState(snapshots?.beforeActions,"beforeActions");
   assert.deepEqual(snapshots.beforeActions,snapshots.beforeLaunch,"Native startup/measurement changed the production store or PATH.");
+}
+
+function validateNativeStoreAfterActions(snapshots) {
+  validateNativeStoreState(snapshots.afterActions,"afterActions");
   assert.deepEqual(snapshots.afterActions,snapshots.beforeActions,"Discovery or canceled native review changed the observed store or PATH.");
+}
+
+export function validateNativeStoreSnapshots(snapshots) {
+  validateNativeStoreBeforeActions(snapshots);
+  validateNativeStoreAfterActions(snapshots);
+}
+
+class NativeReadOnlyStoreFailure extends AggregateError {}
+
+export async function qualifyNativeReadOnlyStore(receipt,{snapshot,observe}) {
+  const audit=receipt.storeAudit={preflight:"unavailable",postflight:"not-attempted"};
+  receipt.store.beforeActions=await snapshot();
+  audit.preflight="invalid-or-changed";
+  validateNativeStoreBeforeActions(receipt.store);
+  audit.preflight="unchanged";
+  // An observation failure must not skip the independent state check.
+  // Conversely, a failed snapshot must not hide the original UIA error.
+  const failures=[];
+  try { receipt.readOnly=await observe(); }
+  catch (error) { failures.push(error); }
+  audit.postflight="unavailable";
+  try {
+    receipt.store.afterActions=await snapshot();
+    audit.postflight="invalid-or-changed";
+    validateNativeStoreSnapshots(receipt.store);
+    audit.postflight="unchanged";
+  } catch (error) { failures.unshift(error); }
+  if (failures.length===2) throw new NativeReadOnlyStoreFailure(failures,"Both the after-input state check and the consent observation failed.");
+  if (failures.length) throw failures[0];
+}
+
+export function nativeReadOnlyFailureReason(error) {
+  const describe=(failure,max)=>{
+    const diagnostics=typeof failure?.stderr==="string"?failure.stderr.trim():"";
+    const detail=typeof failure?.message==="string"?failure.message.trim():"";
+    return (diagnostics || detail || (typeof failure==="string"?failure.trim():"") || "No error detail was returned.").slice(0,max);
+  };
+  if (error instanceof NativeReadOnlyStoreFailure) return "Store/PATH: "+describe(error.errors[0],930)
+    +"\nConsent observation: "+describe(error.errors[1],930);
+  return describe(error,2000);
+}
+
+// A NativeReadOnly child can fail with a bounded diagnostic on stdout.
+// It never contributes to a passed consent qualification.
+const consentActivationPhases=new Set(["reveal-review","foreground-check","request-focus","observe-focus","dispatch-enter","observe-exact-dialog"]);
+const consentScopeSamples=new Set(["not-observed","exact-title-not-observed","title-without-owned-child","exact-scope-with-child","ambiguous-exact-scope"]);
+const consentFailureFields=["activationPhase","enterDispatch","lastScopeSample","recipeId","route","schema","status"];
+
+export function projectNativeConsentFailure(raw) {
+  if (typeof raw!=="string" || raw.length>600) return null;
+  let witness;
+  try { witness=JSON.parse(raw.replace(/^\uFEFF/,"").trim()); }
+  catch { return null; }
+  if (!witness || Object.keys(witness).sort().join("|")!==consentFailureFields.join("|") ||
+      witness.schema!==1 || witness.route!=="NativeReadOnly" || witness.status!=="consent-observation-failed" ||
+      !requiredNativeRecipes.some(recipe=>recipe.id===witness.recipeId && !recipe.installUnavailable) ||
+      !consentActivationPhases.has(witness.activationPhase) || !consentScopeSamples.has(witness.lastScopeSample)) return null;
+  const observing=witness.activationPhase==="observe-exact-dialog";
+  const dispatch=observing?"os-queued":witness.activationPhase==="dispatch-enter"?"unconfirmed":"not-attempted";
+  if (witness.enterDispatch!==dispatch || (!observing && witness.lastScopeSample!=="not-observed")) return null;
+  return witness;
 }
 
 const modelWitnessMoments=["initial","retry","return"];

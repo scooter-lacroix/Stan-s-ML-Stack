@@ -13,7 +13,7 @@ import {observeCatalogScroll} from "./windows-native-catalog-scroll.mjs";
 import {validateUiaFrameReceipt,validateUiaFrameViewport} from "./windows-native-uia-frames.mjs";
 import {classifyOwnedProfile} from "./windows-native-profile.mjs";
 import {compactGuideEvidence,isCompactGuideClient} from "./windows-native-compact-guide.mjs";
-import {freshModelShellProved,modelsFixtureHosted,projectNativeModelLibrary,requiredNativeRecipes,selectOrdinaryModelProfile,validateNativeDefault,validateNativeReadOnly,validateNativeStoreSnapshots} from "./windows-native-installed-evidence.mjs";
+import {freshModelShellProved,modelsFixtureHosted,nativeReadOnlyFailureReason,projectNativeConsentFailure,projectNativeModelLibrary,qualifyNativeReadOnlyStore,requiredNativeRecipes,selectOrdinaryModelProfile,validateNativeDefault,validateNativeReadOnly} from "./windows-native-installed-evidence.mjs";
 
 const [appPath,out,profile,modelPreSmoke,modelPostSmoke] = process.argv.slice(2);
 assert.equal(process.platform,"win32","Run Windows native QA on a real Windows runner.");
@@ -448,11 +448,17 @@ async function verifyNativeProductAfterTiming() {
     const viewport = await native.request({op:"frame-window",pid:app.pid,minWidth:minimum.minWidth,minHeight:minimum.minHeight});
     validateUiaFrameViewport(viewport,app.pid);
     receipt.viewport = viewport;
-    receipt.store.beforeActions = await native.request({op:"native-store-snapshot"});
-    assert.equal(receipt.store.beforeActions.componentsPresent,false,"Native QA cannot use or modify a pre-existing managed component store.");
-    try { receipt.readOnly = await uiAutomation("NativeReadOnly"); }
-    finally { receipt.store.afterActions = await native.request({op:"native-store-snapshot"}); }
-    validateNativeStoreSnapshots(receipt.store);
+    await qualifyNativeReadOnlyStore(receipt,{
+      snapshot:()=>native.request({op:"native-store-snapshot"}),
+      observe:async()=>{
+        try { return await uiAutomation("NativeReadOnly"); }
+        catch (error) {
+          const witness=projectNativeConsentFailure(error?.stdout);
+          if (witness) receipt.consentFailure=witness;
+          throw error;
+        }
+      }
+    });
     const samples=[...evidence.cold.samples,evidence.idle?.before,evidence.idle?.after,
       evidence.osFallback?.idle?.before,evidence.osFallback?.idle?.after].filter(Boolean);
     const wslNames = new Set(["wsl","wslhost","wslservice","wslrelay"]);
@@ -465,7 +471,7 @@ async function verifyNativeProductAfterTiming() {
       "No consent was granted; vendor payload download, native setup/verification, GPU and the optional WSL guest were not exercised.";
     console.log("Installed native Windows UI proved default selection, discovery, search and source consent canceled; managed component store and exact PATH witnesses were unchanged.");
   } catch (err) {
-    receipt.reason = String(err.stderr || err.message).trim().slice(0,2000);
+    receipt.reason = nativeReadOnlyFailureReason(err);
     console.error("Installed native Windows product QA failed independently: " + receipt.reason);
     process.exitCode = 1;
   }
