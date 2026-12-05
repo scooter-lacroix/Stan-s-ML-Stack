@@ -44,7 +44,40 @@ const historyId=n=>typeof n==="string"&&/^[0-9]{20}-[a-f0-9]{32}$/.test(n);
 const reviewId=n=>typeof n==="string"&&/^eval-[a-f0-9]{32}$/.test(n);
 const errorText=n=>typeof n==="string"?n:typeof n?.message==="string"?n.message:"The local evaluation did not return a usable response.";
 const fmt=new Intl.NumberFormat(undefined,{maximumFractionDigits:1});
-const button=(kind,text,klass="ghost")=>'<button type="button" class="button '+klass+'" data-eval="'+kind+'">'+text+'</button>';
+const historyPart=key=>key?' data-eval-history-part="'+esc(key)+'"':"";
+const button=(kind,text,klass="ghost",part=null)=>
+  '<button type="button" class="button '+klass+'" data-eval="'+kind+'"'+historyPart(part)+'>'+text+'</button>';
+
+function captureHistory(panel,origin) {
+  const active=panel.ownerDocument.activeElement;
+  const owned=panel.contains(active);
+  const focus=owned||active===origin?active:null;
+  const part=owned&&active!==origin&&
+    (active.localName==="summary"?active.parentElement:active).dataset.evalHistoryPart;
+  return {focus,part,open:new Set(Array.from(panel.querySelectorAll("details[open][data-eval-history-part]"),
+    node=>node.dataset.evalHistoryPart))};
+}
+function restoreHistory(panel,view,canFocus) {
+  let same=null;
+  if(view.open.size||view.part){
+    for(const node of panel.querySelectorAll("[data-eval-history-part]")){
+      const key=node.dataset.evalHistoryPart;
+      const disclosure=node.localName==="details";
+      if(disclosure&&view.open.has(key))node.open=true;
+      if(view.part===key)same=disclosure?node.firstElementChild:node;
+    }
+  }
+  if(!view.focus||!canFocus||!panel.isConnected)return;
+  const doc=panel.ownerDocument;
+  // Retain a legitimate focus change that occurred while the request was pending
+  // or synchronously when the previous focused node was retired.
+  if(doc.activeElement!==view.focus&&doc.activeElement!==doc.body)return;
+  for(let part=same;part&&part!==panel;part=part.parentElement){
+    const parent=part.parentElement;
+    if(part.hidden||parent?.localName==="details"&&!parent.open&&part!==parent.firstElementChild){same=null;break;}
+  }
+  (same??panel.querySelector("#eval-history-title"))?.focus();
+}
 
 function reportScore(report) {
   if(report.state!=="completed"||report.identity.origin!=="ownedRustyLlama"||!report.cases.length||
@@ -114,14 +147,15 @@ function summarize(values) {
   const f=n=>fmt.format(n/1000)+" ms";
   return f(median)+" median · "+f(sorted[0])+" to "+f(sorted.at(-1))+" · "+values.length+" samples";
 }
-function rankEntry(run) {
+function rankEntry(run,anchor) {
   const variant=run.modelVariant;
-  return '<li><details><summary class="evaluation-model-proof">'+esc(variantCaption(run.model,variant,run.modelSha256))+
+  return '<li><details'+historyPart("rank:"+anchor+":"+run.id)+'><summary class="evaluation-model-proof">'+
+    esc(variantCaption(run.model,variant,run.modelSha256))+
     ' · '+run.passed+' of '+run.checks+' checks</summary><dl class="tuning-fingerprint evaluation-identity">'+
     '<div><dt>Model repository revision</dt><dd>'+esc(variant?.revision??"Not recorded in this receipt")+
     '</dd></div><div><dt>Model receipt SHA-256</dt><dd>'+esc(run.modelSha256)+'</dd></div></dl></details></li>';
 }
-function detail(report,description) {
+function detail(report,description,receipt=null) {
   const score=reportScore(report);
   const ids=Array.from(new Set(report.cases.map(row=>row.taskId)));
   return '<p class="evaluation-model-proof">'+esc(variantCaption(report.model,report.modelVariant,report.identity.modelSha256))+
@@ -132,14 +166,14 @@ function detail(report,description) {
       ' tokens. Worker reported '+report.refusedContextTokens+' tokens. No task was submitted on that connection.</p>')
     +'<p class="quiet">Worker peak RSS: '+(report.workerPeakRssBytes===null?"not observed":fmt.format(report.workerPeakRssBytes/1048576)+" MiB")
     +'. Timing is descriptive for the observed worker, not a device comparison. The executing GPU, GPU memory and device utilization are not independently measured. Two or three repeats do not establish latency percentiles.</p>'
-    +(ids.length?'<details><summary>Per-task evidence</summary><ul class="evaluation-evidence">'+ids.map(id=>{
+    +(ids.length?'<details'+historyPart(receipt&&"cases:"+receipt)+'><summary>Per-task evidence</summary><ul class="evaluation-evidence">'+ids.map(id=>{
       const rows=report.cases.filter(c=>c.taskId===id),samples=rows.map(c=>c.reading).filter(Boolean);
       return '<li><strong>'+esc(id.replaceAll("-"," "))+'</strong><br>Request time: '+esc(summarize(samples.map(s=>s.elapsedUs)))+
       '<br>First text: '+esc(summarize(samples.map(s=>s.firstTextUs)))+'<ul>'+rows.map(c=>'<li>Round '+c.repeat+': '+
         (c.reading?c.reading.score.passed+" / "+c.reading.score.checks+" checks; "+c.reading.inputTokens+" input and "+c.reading.outputTokens+" output tokens":
           esc(issues[c.unavailable]??"No usable reading"))+'</li>').join("")+'</ul></li>';
     }).join("")+'</ul></details>':"")
-    +'<details><summary>Reproducibility identity</summary><dl class="tuning-fingerprint evaluation-identity">'+[
+    +'<details'+historyPart(receipt&&"identity:"+receipt)+'><summary>Reproducibility identity</summary><dl class="tuning-fingerprint evaluation-identity">'+[
       ["Suite SHA-256",report.identity.suiteSha256],["Pinned runtime source revision",report.identity.sourceRevision],
       ["Runtime SHA-256",report.identity.runtimeSha256],["Model receipt SHA-256",report.identity.modelSha256],
       ["Model repository revision",report.modelVariant?.revision??"Not recorded in this receipt"],
@@ -232,10 +266,11 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
     slot.innerHTML=last?'<h3 id="eval-result-title" tabindex="-1">Latest evaluation result</h3>'+detail(last.report,storage[last.storage]):"";
   }
   function friendlyDate(date){return new Date(date).toLocaleString();}
-  function drawHistory(){
+  function drawHistory(origin=null){
     const panel=get("history");if(!panel)return;
     panel.hidden=!page;
     if(!page){panel.replaceChildren();return;}
+    const view=origin?captureHistory(panel,origin):null;
     const rank=page.ranking;
     const entries=rank?.entries??[];
     const pageWarning=page.excludedReceipts?exclusion(page.excludedReceipts," on this page"):"";
@@ -244,20 +279,23 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
     panel.innerHTML='<h3 id="eval-history-title" tabindex="-1">Local evaluation history</h3><p class="quiet">Recipes and raw answers are not saved. The receipt stores exact run identity, rubric checks, timings and observed worker memory.</p>'+
       (pageWarning?'<p>'+esc(pageWarning)+'</p>':"")+
       (page.comparisonIssue?'<p>'+esc(comparisonIssues[page.comparisonIssue])+'</p>':"")+
-      '<details><summary>Fixed suite: '+esc(page.suite.version)+'</summary><p>These tasks verify only observable constraints, not visual quality, accessibility, general intelligence or game performance.</p><ul>'+
+      '<details'+historyPart("suite:"+page.suite.sha256)+'><summary>Fixed suite: '+esc(page.suite.version)+'</summary><p>These tasks verify only observable constraints, not visual quality, accessibility, general intelligence or game performance.</p><ul>'+
       page.suite.tasks.map(task=>'<li>'+esc(formats[task.category])+': '+esc(task.label)+' ('+task.checks+' checks)</li>').join("")+'</ul></details>'+
-      (page.reports.length?'<ol class="evaluation-evidence">'+page.reports.map(report=>'<li><details><summary>'+
+      (page.reports.length?'<ol class="evaluation-evidence">'+page.reports.map(report=>'<li><details'+historyPart("receipt:"+report.id)+'><summary>'+
         esc(variantCaption(report.model,report.modelVariant,report.identity.modelSha256))+
-        ' · '+esc(friendlyDate(report.startedMs))+' · '+esc(states[report.state])+'</summary>'+detail(report,"Saved on this device.")+
-        (reportScore(report)&&report.identity.hostScopeSha256?'<button class="button ghost" type="button" data-eval="rank" data-id="'+report.id+'">Compare against this run’s scope</button>':"")+
+        ' · '+esc(friendlyDate(report.startedMs))+' · '+esc(states[report.state])+'</summary>'+detail(report,"Saved on this device.",report.id)+
+        (reportScore(report)&&report.identity.hostScopeSha256?'<button class="button ghost" type="button" data-eval="rank" data-id="'+report.id+'"'+
+          historyPart("compare:"+report.id)+'>Compare against this run’s scope</button>':"")+
         '</details></li>').join("")+'</ol>':page.excludedReceipts?
           '<p>No receipts on this page could be verified.</p>':'<p>No saved evaluations are on this page.</p>')+
-      '<div class="actions">'+(cursor?button("newest","Newest results"):"")+(page.before?button("older","Older results"):"")+'</div>'+
+      '<div class="actions">'+(cursor?button("newest","Newest results","ghost","newest:"+(anchor??"")):"")+
+      (page.before?button("older","Older results","ghost","older:"+page.before+":"+(anchor??"")):"")+'</div>'+
       (rank?'<section aria-labelledby="eval-rank-title"><h4 id="eval-rank-title">Comparable run leaderboard</h4><p class="quiet">'+rank.matchingCompleteRuns+
         ' verified matching complete runs. '+(rankWarning?
           "Showing the best verified runs; local history is incomplete. ":
           "Showing the highest verified rubric scores for this recorded scope. ")+'This is not a speed or general-quality ranking. Equal scores are ties.</p>'+(rankWarning?'<p>'+esc(rankWarning)+'</p>':"")+'<ul>'+
-        entries.map(rankEntry).join("")+'</ul></section>':"");
+        entries.map(run=>rankEntry(run,rank.cohortAnchor)).join("")+'</ul></section>':"");
+    if(view)restoreHistory(panel,view,root()?.open);
   }
   function closeReview(invalidated=false){
     if(!review)return;
@@ -288,10 +326,8 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
         !int(r.excludedReceipts,0,Number.MAX_SAFE_INTEGER)||!Array.isArray(r.entries)||
         r.entries.length!==Math.min(12,r.matchingCompleteRuns)||!r.entries.every(row=>historyId(row.id)&&typeof row.model==="string"&&
           row.model.length<=160&&(row.modelVariant==null||validVariant(row.modelVariant))&&hash(row.modelSha256)&&int(row.checks,1,1000)&&int(row.passed,0,row.checks))))throw new Error("The comparable run receipt could not be verified.");
-      const move=origin&&document.activeElement===origin;
       page={...p,suite:s};cursor=before;anchor=r?nextAnchor:null;
-      drawHistory();
-      if(move)get("history-title")?.focus();
+      drawHistory(origin);
       write("status",p.comparisonIssue?comparisonIssues[p.comparisonIssue]:
         r?(r.excludedReceipts?"Comparable runs shown. Unverifiable receipts were excluded.":"Comparable runs shown."):
         p.excludedReceipts?"Local history loaded. Unverifiable receipts were excluded.":"Local history loaded.");

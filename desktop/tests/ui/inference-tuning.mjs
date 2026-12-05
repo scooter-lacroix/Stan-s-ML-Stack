@@ -127,8 +127,21 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
     let evaluation=null,evalRun=null,stored=null,refusals=1,holdEvalPreview=false,waitingPreview=null;
     fixture.evaluationPreviews=[];
     const damagedCursor="00000000000000000200-"+"b".repeat(32);
-    let historyMode="healthy";
+    let historyMode="healthy",holdHistory=false,resumeHistory=null;
     fixture.setHistoryMode=mode=>{historyMode=mode;};
+    fixture.holdHistory=()=>{holdHistory=true;};
+    fixture.historyWaiting=()=>resumeHistory!==null;
+    fixture.releaseHistory=()=>{
+      if(!resumeHistory)throw new Error("No held history reply.");
+      const reply=resumeHistory;resumeHistory=null;reply();
+    };
+    const historyReply=produce=>{
+      if(!holdHistory)return produce();
+      holdHistory=false;
+      return new Promise((resolve,reject)=>{
+        resumeHistory=()=>{try{resolve(produce());}catch(error){reject(error);}};
+      });
+    };
     fixture.holdEvaluationPreview=()=>{holdEvalPreview=true;};
     fixture.releaseEvaluationPreview=()=>{ waitingPreview?.(evaluation);waitingPreview=null;holdEvalPreview=false;};
     const exactEval=()=>{
@@ -182,7 +195,7 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
           if(!evalRun||args.reviewId!==evalRun.plan.id)throw new Error("Wrong active evaluation");
           return --refusals<0;
         }
-        case "inference_eval_history":{
+        case "inference_eval_history": return historyReply(()=>{
           if(historyMode==="unsafeDirectory")throw new Error("The app-owned evaluation history directory could not be safely read.");
           const {before,compareTo}=args.request;
           if((before!==null&&before!==damagedCursor)||(compareTo!==null&&compareTo!==stored?.id))
@@ -207,7 +220,7 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
             cohortAnchor:stored.id,matchingCompleteRuns:1,excludedReceipts,entries:[{id:stored.id,model:stored.model,
               modelVariant:stored.modelVariant,modelSha256:stored.identity.modelSha256,passed:84,checks:84}],
           }:null}};
-        }
+        });
         default:throw new Error("Unexpected evaluation command");
       }
     };
@@ -234,6 +247,16 @@ async function reviewWorkload(page,expected) {
   assert.equal(await page.evaluate(()=>window.tuningFixture.calls.some(command=>
     ["inference_tuning_run","inference_tuning_profile_apply"].includes(command))),false);
 }
+const savedReceiptRows=panel=>panel.locator("#eval-history > ol.evaluation-evidence > li");
+const savedReceiptSummaries=rows=>rows.locator(":scope > details > summary");
+
+async function openReceiptComparison(summary) {
+  const receipt=summary.locator("xpath=..");
+  if(!await receipt.evaluate(node=>node.open))await summary.press("Enter");
+  assert.equal(await receipt.evaluate(node=>node.open),true);
+  await receipt.getByRole("button",{name:"Compare against this run’s scope",exact:true}).press("Enter");
+}
+
 async function verifyVariantAttribution() {
   const page=await open(600,false,"pressure");
   try{
@@ -258,16 +281,56 @@ async function verifyVariantAttribution() {
     await result.getByText(/example\/Registered-Model.*registered-Q4_K_M\.gguf.*filename label/).waitFor();
     await page.evaluate(()=>window.tuningFixture.setHistoryMode("variants"));
     await button(page,"Show local history").press("Enter");
-    const history=panel.locator("#eval-history");
-    await history.locator("ol summary").filter({hasText:"variant not recorded"}).waitFor();
-    const q4=history.locator("ol summary").filter({hasText:"registered-Q4_K_M.gguf"});
-    await q4.press("Enter");
-    const owned=q4.locator("xpath=..");
-    await owned.getByRole("button",{name:"Compare against this run’s scope",exact:true}).press("Enter");
+    const summaries=savedReceiptSummaries(savedReceiptRows(panel));
+    await summaries.filter({hasText:"variant not recorded"}).waitFor();
+    assert.equal(await summaries.count(),3,"Exactly three saved receipts, excluding the nested evidence disclosures.");
+    const q4=summaries.filter({hasText:"registered-Q4_K_M.gguf"});
+    const legacy=summaries.filter({hasText:"variant not recorded"});
+    const historyTitle=panel.getByRole("heading",{name:"Local evaluation history",exact:true});
     const rank=panel.getByRole("region",{name:"Comparable run leaderboard"});
+    const focused=locator=>locator.evaluate(node=>node===document.activeElement);
+    const beginHeldComparison=async()=>{
+      await page.evaluate(()=>window.tuningFixture.holdHistory());
+      await openReceiptComparison(q4);
+      await page.waitForFunction(()=>window.tuningFixture.historyWaiting());
+    };
+    const finishHeldComparison=async()=>{
+      await page.evaluate(()=>window.tuningFixture.releaseHistory());
+      await panel.getByText("Comparable runs shown.",{exact:true}).waitFor();
+    };
+    await openReceiptComparison(q4);
+    await rank.getByText(/2 verified matching complete runs/).waitFor();
+    assert.equal(await focused(historyTitle),true,"Positive handoff when the activation owns focus.");
+    const q4Task=q4.locator("xpath=..").locator(":scope > details > summary").filter({hasText:"Per-task evidence"});
+    await q4Task.press("Enter");
+    await beginHeldComparison();
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await focused(q4Task),true,"Keyboard moved to nested evidence before the reply.");
+    await finishHeldComparison();
+    assert.equal(await focused(q4Task),true,"The same nested evidence still owns focus.");
+    assert.equal(await q4Task.locator("xpath=..").evaluate(node=>node.open),true,"Its disclosure remains open.");
+
+    await beginHeldComparison();
+    await page.keyboard.press("Tab");
+    assert.equal(await focused(legacy),true,"Keyboard moved to a sibling receipt before the reply.");
+    await finishHeldComparison();
+    assert.equal(await focused(legacy),true,"A stable sibling keeps focus.");
+
+    await beginHeldComparison();
+    await page.keyboard.press("Tab");
+    assert.equal(await focused(legacy),true);
+    await page.evaluate(()=>window.tuningFixture.setHistoryMode("healthy"));
+    await finishHeldComparison();
+    await rank.getByText(/1 verified matching complete runs/).waitFor();
+    assert.equal(await legacy.count(),0);
+    assert.equal(await focused(historyTitle),true,"If the receipt disappears, focus falls back inside history.");
+
+    await page.evaluate(()=>window.tuningFixture.setHistoryMode("variants"));
+    await openReceiptComparison(q4);
     await rank.getByText(/2 verified matching complete runs/).waitFor();
     for(const [name,digest] of [["Q4_K_M","a"],["Q8_0","d"]]){
-      const ranked=rank.locator("summary").filter({hasText:"registered-"+name+".gguf"});
+      const ranked=rank.locator(":scope > ul > li > details > summary").filter({hasText:"registered-"+name+".gguf"});
       await ranked.press("Enter");
       await ranked.locator("xpath=..").getByText(new RegExp("^"+digest+"{64}$")).waitFor();
     }
@@ -350,8 +413,7 @@ async function verifyLocalEvaluation(){
     const history=button(page,"Show local history");
     await history.press("Enter");
     await panel.getByRole("heading",{name:"Local evaluation history"}).waitFor();
-    await panel.locator("#eval-history ol summary").press("Enter");
-    await button(page,"Compare against this run’s scope").press("Enter");
+    await openReceiptComparison(savedReceiptSummaries(savedReceiptRows(panel)));
     await panel.getByRole("heading",{name:"Comparable run leaderboard"}).waitFor();
     await panel.getByText(/1 verified matching complete runs/).waitFor();
     await accessible(page,"Model evaluation results and local leaderboard");
@@ -366,21 +428,19 @@ async function verifyLocalEvaluation(){
     await history.press("Enter");
     await panel.getByText("No receipts on this page could be verified.",{exact:true}).waitFor();
     await panel.getByText(/12 receipts on this page were excluded/).waitFor();
-    assert.equal(await panel.locator("#eval-history ol li").count(),0);
+    assert.equal(await savedReceiptRows(panel).count(),0);
     await button(page,"Older results").press("Enter");
     await panel.getByText(/3 receipts on this page were excluded/).waitFor();
-    await panel.locator("#eval-history ol summary").press("Enter");
-    await button(page,"Compare against this run’s scope").press("Enter");
+    await openReceiptComparison(savedReceiptSummaries(savedReceiptRows(panel)));
     const board=panel.getByRole("region",{name:"Comparable run leaderboard"});
     await board.getByText(/3 receipts were excluded.*scope is unknown/).waitFor();
     await board.getByText(/best verified runs; local history is incomplete/).waitFor();
     await board.getByText(/84 of 84 checks/).waitFor();
     await page.evaluate(()=>window.tuningFixture.setHistoryMode("staleAnchor"));
-    await panel.locator("#eval-history ol summary").press("Enter");
-    await button(page,"Compare against this run’s scope").press("Enter");
-    await panel.getByText("The selected comparison receipt could not be verified. No ranking was made.",{exact:true}).first().waitFor();
+    await openReceiptComparison(savedReceiptSummaries(savedReceiptRows(panel)));
+    await panel.locator("#eval-history").getByText("The selected comparison receipt could not be verified. No ranking was made.",{exact:true}).waitFor();
     assert.equal(await board.count(),0);
-    assert.equal(await panel.locator("#eval-history ol summary").count(),1);
+    assert.equal(await savedReceiptSummaries(savedReceiptRows(panel)).count(),1);
     await page.evaluate(()=>window.tuningFixture.setHistoryMode("unsafeDirectory"));
     await history.press("Enter");
     await panel.getByText(/history directory could not be safely read/).waitFor();
