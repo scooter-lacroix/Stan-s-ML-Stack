@@ -539,9 +539,11 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
   }
 
   async function openTerminal() {
-    if (!review||review.plan?.disposition!=="terminal"||!terminalAllowed()||launch||!mount) return;
-    const {request,plan:{target}}=review;
-    try {reviewHost(target,review.evidence);} catch(error) {review.plan=null;showPlan(null);dialogError(errorText(error,"Refresh the connection and review again."));return;}
+    // A route departure can be requested before Checks is unmounted.
+    if (!review||review.plan?.disposition!=="terminal"||!terminalAllowed()||launch||!mount||!ownsReceiptFocus()) return;
+    const requestedReview=review;
+    const {request,plan:{target}}=requestedReview;
+    try {reviewHost(target,requestedReview.evidence);} catch(error) {review.plan=null;showPlan(null);dialogError(errorText(error,"Refresh the connection and review again."));return;}
     const active={accepted:false,early:null,target,evidence:beginObservation()};
     const {nodes}=mount;
     launch=active;
@@ -555,26 +557,37 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       const receipt=createReceipt();
       receipt.onmessage=outcome=>settleLaunch(active,outcome);
       await invoke("open_host_terminal",{request,confirmed:true,target,receipt});
-      active.accepted=true;
-      if (request.kind==="install" && request.options) mount?.advanced.reset();
-      receiptNote=receiptCurrent(target,active.evidence)?{text:"Terminal launch requested. Follow the prompts if a window opens. The result has not been verified."}:null;
-      closeReview();
-      announce("Terminal launch requested.");
-      if (active.early) settleLaunch(active,active.early.outcome);
     } catch (error) {
       launch=null;
-      if (review) review.plan=null;
-      nodes.launchButton.hidden=true;
-      dialogError(errorText(error,"The terminal could not be opened. Close this review and prepare a new plan."));
+      const originalDialog=review===requestedReview && mount?.nodes===nodes && nodes.dialog.open;
+      const showHere=originalDialog && ownsReceiptFocus();
+      const reason=errorText(error,"Review the plan again before trying to open another terminal.");
+      if (originalDialog) {
+        requestedReview.plan=null;
+        nodes.launchButton.hidden=true;
+      }
+      if (showHere) dialogError(reason);
+      else if (receiptCurrent(target,active.evidence)) {
+        const detail=reason.length>1024?reason.slice(0,1024)+"…":reason;
+        receiptNote={text:"Terminal launch could not be confirmed. "+detail,error:true};
+      }
       activityChanged();
-      if (mount && review) { disabled(nodes.closePlan,false); nodes.closePlan.focus(); }
+      if (showHere) { disabled(nodes.closePlan,false); nodes.closePlan.focus(); }
+      else announce(receiptNote ? "Terminal launch could not be confirmed. See System checks for details."
+        : "Terminal launch could not be confirmed.");
+      return;
     } finally {
       disabled(nodes.launchButton,false);
       disabled(nodes.closePlan,false);
       nodeText(nodes.launchButton,"Open terminal");
-      if (mount?.nodes===nodes&&review?.plan?.disposition==="terminal" && nodes.dialog.contains(document.activeElement)
-          && document.activeElement===nodes.dialog) nodes.launchButton.focus();
     }
+    active.accepted=true;
+    if (request.kind==="install" && request.options) mount?.advanced.reset();
+    receiptNote=receiptCurrent(target,active.evidence)?{text:"Terminal launch requested. Follow the prompts if a window opens. The result has not been verified."}:null;
+    if (review===requestedReview) closeReview();
+    else if (!active.early) syncControls();
+    announce("Terminal launch requested.");
+    if (active.early) settleLaunch(active,active.early.outcome);
   }
 
   function onClick(event) {

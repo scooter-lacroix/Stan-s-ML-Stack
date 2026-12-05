@@ -371,6 +371,13 @@ const runAll = async () => {
               if (launchFails-- > 0) throw "Fixture terminal is unavailable.";
               if (typeof args.receipt?.onmessage !== "function") throw Error("Missing terminal receipt channel.");
               terminalReceipt = args.receipt;
+              if (config.deferTerminalAcknowledgement) return new Promise((_,reject)=>{
+                window.rejectFixtureTerminal=()=>{
+                  delete window.rejectFixtureTerminal;
+                  terminalReceipt=null;
+                  reject("Fixture terminal was unavailable when requested.");
+                };
+              });
               if (!config.deferTerminalReceipt) window.finishTerminalReceipt(config.earlyTerminalDetail ?? null);
               return null;
             }
@@ -831,6 +838,16 @@ const runAll = async () => {
     await screenshot(wide,"overview-observed-inventory");
     await audit(wide,"Actual inventory receipt on Overview");
     await wide.getByRole("navigation").getByRole("link",{name:"Checks"}).click();
+    // A trusted click can return before same-document route projection.
+    // Prove the actual remounted report before sampling it, even when no
+    // screenshot directory is configured on the standard browser job.
+    const checks=wide.locator("#view");
+    await checks.getByRole("heading",{name:"System checks",exact:true,level:1}).waitFor();
+    const reviewReport=checks.getByRole("region",{name:"Installation verification",exact:true});
+    await reviewReport.getByText("1 detected · 1 missing",{exact:true}).waitFor();
+    assert.equal(await checks.locator("#overview-inventory-items").count(),0);
+    assert.equal(await reviewReport.getByRole("list",{name:"Verified components",exact:true}).getByRole("listitem").count(),2);
+    assert.equal(await reviewReport.locator("details[open],pre").count(),0,"The reference is the remounted report with raw text closed.");
     await screenshot(wide,"checks-verified-1440");
     await assertNoNativeRecovery(wide,"Linux Checks after navigation");
     await audit(wide,"verification report at 1440");
@@ -898,6 +915,54 @@ const runAll = async () => {
         ["startup",undefined],["probe_runtime",undefined],["run_check",{kind:"verify"}],["run_check",{kind:"verify"}]
       ]);
     } finally {await focusReceipt.close();}
+
+    // These surfaces share the typed backend endpoint but use independent
+    // controllers. Both must retire their modal without canceling the request.
+    for (const guideShortcut of [false,true]) {
+      const offRouteHandoff=await newPage({viewport:{width:1000,height:700},reducedMotion:"reduce"},
+        {deferTerminalAcknowledgement:true,smoke:false});
+      try {
+        await offRouteHandoff.goto(origin+"/#preferences");
+        const workspace=offRouteHandoff.getByRole("navigation",{name:"Workspace",exact:true});
+        const main=offRouteHandoff.locator("#view");
+        const returnedTitle=guideShortcut?"Guided setup":"System checks";
+        const heading=name=>main.getByRole("heading",{name,exact:true,level:1});
+        await heading("Preferences").waitFor();
+        await offRouteHandoff.getByRole("button",{name:"CLI detected",exact:true}).waitFor();
+        await workspace.getByRole("link",{name:guideShortcut?"Guided setup":"Checks",exact:true}).press("Enter");
+        await heading(returnedTitle).waitFor();
+        if (guideShortcut) await main.getByRole("button",{name:"Install the stack"}).press("Enter");
+        await main.getByRole("button",{name:guideShortcut?"Open stack installer":"Review install plan",exact:true}).press("Enter");
+        const original=offRouteHandoff.getByRole("dialog",{name:guideShortcut?"Start the stack installer":"Review installation",exact:true});
+        await original.getByText("rusty-stack install --global --reviewed-target",{exact:true}).waitFor();
+        const launcher=original.getByRole("button",{name:"Open terminal",exact:true});
+        await launcher.waitFor();
+        await launcher.press("Enter");
+        await offRouteHandoff.waitForFunction(()=>typeof window.rejectFixtureTerminal==="function");
+        await offRouteHandoff.goBack();
+        await heading("Preferences").waitFor();
+        assert.equal(await original.count(),0,"A held terminal acknowledgement must not block a different route with a stale modal.");
+        await offRouteHandoff.evaluate(()=>window.rejectFixtureTerminal());
+        const title="Terminal launch could not be confirmed";
+        const notice=title+"."+(guideShortcut?"":" See System checks for details.");
+        await offRouteHandoff.waitForFunction(text=>document.querySelector("#announcement").textContent===text,notice);
+        assert.equal(await main.evaluate(node=>node===document.activeElement),true);
+        await offRouteHandoff.goForward();
+        await heading(returnedTitle).waitFor();
+        const reason="Fixture terminal was unavailable when requested.";
+        if (guideShortcut) {
+          const receipt=main.locator(".spaced-notice");
+          await receipt.getByText(title,{exact:true}).waitFor();
+          await receipt.getByText(reason,{exact:true}).waitFor();
+          assert.equal(await receipt.getByRole("alert").count(),0,"Route return must not replay the live rejection.");
+        } else await main.getByText(title+". "+reason,{exact:true}).waitFor();
+        assert.equal(await offRouteHandoff.getByRole("dialog").count(),0);
+        const calls=await offRouteHandoff.evaluate(()=>window.fixtureCalls);
+        assert.deepEqual(calls,[["startup",undefined],["probe_runtime",undefined],
+          ["preview_host_action",{request:{kind:"install",target:{kind:"managedGlobal"}}}],
+          ["open_host_terminal",{request:{kind:"install",target:{kind:"managedGlobal"}},confirmed:true,target:{kind:"linux"}}]]);
+      } finally {await offRouteHandoff.close();}
+    }
 
     const spawnError = "Could not start the host command: fixture process missing.";
     const failedSpawn = await newPage({viewport:{width:900,height:680}},{spawnError,smoke:false});

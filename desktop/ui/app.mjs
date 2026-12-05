@@ -233,7 +233,7 @@ const operations=createOperations({
 const savedInstallTarget=()=>preferences.defaultsFor(activeScope()).installTarget;
 const terminalReview=createTerminalReview({state,view,modal,invoke,announce,render,canLaunch,scopeName,
   reviewHost,receiptCurrent:(target,ticket)=>sameHost(state.observedTarget,target)&&(target?.kind!=="wsl2"||ticket===state.evidenceRevision),scope:activeScope,focusIdentity,refocus,channel:()=>new window.__TAURI__.core.Channel(),
-  installTarget:savedInstallTarget});
+  installTarget:savedInstallTarget,liveRoute:routeFromLocation});
 for (const type of ["change","input","submit","keydown","click"]) view.addEventListener(type,event=>{
   if (state.view==="preferences" && event.isTrusted && routeFromLocation()==="preferences") preferences.handle(event);
 });
@@ -283,7 +283,7 @@ function syncNotice() {
     noticeNode = document.createElement("div");
     noticeNode.className = "spaced-notice";
     noticeNode.innerHTML = banner(state.notice.title,state.notice.detail,
-      '<button type="button" class="button ghost" data-action="dismiss">Dismiss notice</button>',state.notice.error);
+      '<button type="button" class="button ghost" data-action="dismiss">Dismiss notice</button>',state.notice.error,{alert:state.notice.alert!==false});
     view.prepend(noticeNode);
     renderedNotice = state.notice;
   }
