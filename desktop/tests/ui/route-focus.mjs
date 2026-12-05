@@ -256,31 +256,56 @@ async function verifyQuickCheckVisits({newPage,origin},width,height) {
   } finally { await page.close(); }
 }
 
-// Count visibility reads only inside the real route transition. Selector
-// assertions and the test's keyboard setup must not feed the measurement.
+// Arm before the real key, not from a hashchange listener on Window: the
+// browser's at-target dispatch can invoke the App before the later listener.
+function observeCatalogVisibility() {
+  const rowPrototype=HTMLLIElement.prototype;
+  const own=Object.getOwnPropertyDescriptor(rowPrototype,"hidden");
+  const hidden=own??Object.getOwnPropertyDescriptor(HTMLElement.prototype,"hidden");
+  if (typeof hidden?.get!=="function" || typeof hidden?.set!=="function")
+    throw Error("The browser's normal row visibility accessor is unavailable.");
+  const view=document.getElementById("view");
+  let sample=null;
+  Object.defineProperty(rowPrototype,"hidden",{
+    ...hidden,get(){
+      const list=this.parentElement;
+      if (sample && list?.id==="catalog-list" && view.contains(list) && this.hasAttribute("data-library-row")) sample.reads++;
+      return hidden.get.call(this);
+    }
+  });
+  return {
+    arm(){
+      if (sample || view.getAttribute("aria-label")!=="Control room" || view.querySelector("#catalog-list"))
+        throw Error("The previous catalog was not retired before the keyboard transition.");
+      sample={reads:0};
+    },
+    take(){
+      const list=view.querySelector("#catalog-list");
+      const visible=list?.querySelector("[data-library-row]:not([hidden])");
+      const invisible=list?.querySelector("[data-library-row][hidden]");
+      if (!sample || !visible) throw Error("No newly owned catalog was observed.");
+      const {reads}=sample;
+      // Prove the accessor works on the actual rows, and exclude these test
+      // reads from the product count. In the filtered case check both states.
+      const visibleHidden=visible.hidden;
+      const invisibleHidden=invisible?invisible.hidden:null;
+      const calibrated=!visibleHidden && (!invisible || invisibleHidden===true) &&
+        sample.reads-reads===(invisible?2:1);
+      sample=null;
+      return {reads,calibrated};
+    },
+    stop(){
+      sample=null;
+      if (own) Object.defineProperty(rowPrototype,"hidden",own);
+      else delete rowPrototype.hidden;
+    }
+  };
+}
+
 async function verifyComponentsVisibilityCustody(page,origin,width,height) {
   await page.goto(origin+"/?components-visible=owned#overview");
   await page.getByRole("button",{name:"CLI detected",exact:true}).waitFor();
-  const witness=await page.evaluateHandle(()=>{
-    const hidden=Object.getOwnPropertyDescriptor(HTMLElement.prototype,"hidden");
-    let reading=false, count=0, finished=null;
-    const descriptor={
-      ...hidden,get(){
-        if (reading && this.hasAttribute("data-library-row")) count++;
-        return hidden.get.call(this);
-      }
-    };
-    const begin=()=>{reading=location.hash==="#components";count=0;};
-    const end=()=>{if(reading)finished=count;reading=false;};
-    Object.defineProperty(HTMLElement.prototype,"hidden",descriptor);
-    window.addEventListener("hashchange",begin,true);
-    window.addEventListener("hashchange",end);
-    return {report:()=>finished,stop(){
-      window.removeEventListener("hashchange",begin,true);
-      window.removeEventListener("hashchange",end);
-      Object.defineProperty(HTMLElement.prototype,"hidden",hidden);
-    }};
-  });
+  const witness=await page.evaluateHandle(observeCatalogVisibility);
   const route=name=>page.locator("nav [data-route="+name+"]");
   const main=page.locator("#view");
   const tally=page.locator("#library-results-count");
@@ -294,10 +319,20 @@ async function verifyComponentsVisibilityCustody(page,origin,width,height) {
     assert.equal(await main.evaluate(node=>node===document.activeElement),true);
   }
   async function entry(expected,reads) {
-    await open("components");
+    await route("components").focus();
+    await witness.evaluate(probe=>probe.arm());
+    await page.keyboard.press("Enter");
+    // Observe completion without opening an accessibility locator that could
+    // itself read visibility while the sample is still armed.
+    await page.waitForFunction(()=>{
+      const view=document.getElementById("view");
+      return view.getAttribute("aria-label")==="Component library" &&
+        Boolean(view.querySelector("#catalog-list > [data-library-row]"));
+    });
+    assert.deepEqual(await witness.evaluate(probe=>probe.take()),{reads,calibrated:true});
+    assert.equal(await main.evaluate(node=>node===document.activeElement),true);
     assert.equal(await visible(),expected);
     assert.equal(await tally.textContent(),expected+" of 22 shown");
-    assert.equal(await witness.evaluate(probe=>probe.report()),reads);
   }
   try {
     await entry(22,0);
