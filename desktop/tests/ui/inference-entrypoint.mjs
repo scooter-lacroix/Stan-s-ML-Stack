@@ -2,6 +2,7 @@
 // native process, GPU, or model bytes. Snapshot pass is optional and separate.
 import assert from "node:assert/strict";
 import {testSavedPresets} from "./inference-presets-cases.mjs";
+import {testPlaygroundCompaction} from "./playground-compaction.mjs";
 import {createHash} from "node:crypto";
 import {mkdir,readdir,readFile,writeFile} from "node:fs/promises";
 import {createRequire} from "node:module";
@@ -68,7 +69,7 @@ const example=Object.freeze({
   ]
 });
 
-async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,observedTuning=false,staleLookup=false,tuneReady=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,profileFocusFixture=false,runtimeProofFixture=null,cleanupLocked=false,cleanupPending=false,holdWatchReply=false,settledBeforeWatch=false,nativeSupport=true,storageState}={}) {
+async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,observedTuning=false,staleLookup=false,tuneReady=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,profileFocusFixture=false,runtimeProofFixture=null,cleanupLocked=false,cleanupPending=false,holdWatchReply=false,settledBeforeWatch=false,nativeSupport=true,compactionFixture=false,storageState}={}) {
   const page=await browser.newPage({viewport:{width,height},deviceScaleFactor:dpr,forcedColors:forced,colorScheme,reducedMotion:"reduce",storageState});
   const observed={page,requests:[],external:[],errors:[],route,system,width,height,dpr,forced,colorScheme,workedExample,textSize};
   page.on("pageerror",error=>observed.errors.push(error.message));
@@ -84,7 +85,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     const body=url.pathname==="/app.css"&&overrides?Buffer.concat([item.body,Buffer.from("\n"+overrides)]):item.body;
     return request.fulfill({...item,body,headers:{"Content-Security-Policy":csp}});
   });
-  await page.addInitScript(({catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example,presetFixture,profileFocusFixture,runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport})=>{
+  await page.addInitScript(({catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example,presetFixture,profileFocusFixture,runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport,compactionFixture})=>{
     const api=window.inferenceQa={calls:[],csp:[],stream:null,start:null,run:null,watch:null,reviewOrdinal:0};
     window.addEventListener("securitypolicyviolation",event=>api.csp.push([event.effectiveDirective,event.blockedURI]));
     const windows=system==="windows"||system==="wsl2", flatpak=system==="flatpak";
@@ -153,7 +154,22 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     };
     api.chat=(kind,text,reason)=>{
       api.stream.events.onmessage({requestId:chatId,kind,text,detail:kind==="failed"?"Fixture transport stopped.":undefined,finishReason:reason});
-      if(kind==="done"||kind==="failed"||kind==="cancelled"){api.stream.resolve(null);api.stream=null;}
+      if(kind==="done"||kind==="failed"||kind==="cancelled"){
+        api.stream.resolve(null);api.stream=null;
+        if(compactionFixture)chatId=null;
+      }
+    };
+    if(compactionFixture) api.changeChatFormat=()=>{
+      current={...current,revision:current.revision+1,promptFormat:{format:"llama3",provenance:"userSelected"}};
+      api.watch.onmessage(current);
+    };
+    if(compactionFixture) api.finishContext=(measurement,defer=false)=>{
+      const {events,resolve}=api.stream;
+      const id=chatId;
+      const deliver=()=>{api.deliverContext=null;events.onmessage({requestId:id,kind:"measured",measurement});};
+      events.onmessage({requestId:id,kind:"start"});
+      if(defer)api.deliverContext=deliver;else deliver();
+      api.stream=null;chatId=null;resolve(null);
     };
     api.failTune=()=>{api.run.reject(Error("Fixture worker stopped; review the model and retry."));api.run=null;};
     api.measure=()=>{
@@ -285,13 +301,27 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           }
           const stopping=service("stopping",current.revision+1,current.modelId);
           current=stopping;api.watch.onmessage(stopping);return stopping;
-        case "inference_chat_begin":
+        case "inference_chat_begin": {
           if(args.request.serviceId!==current?.id||current.phase!=="ready"||Object.hasOwn(args.request,"url"))break;
-          chatId="chat-"+String(++chatOrdinal).padStart(32,"0");return {requestId:chatId};
+          const compact=args.context;
+          if(compactionFixture&&chatId)break;
+          if(compact&&(!compactionFixture||!["measure","sendReviewed"].includes(compact.kind)))break;
+          chatId="chat-"+String(++chatOrdinal).padStart(32,"0");
+          const reservation={requestId:chatId};
+          if(compact?.kind==="measure"&&api.holdContextBegin){
+            api.holdContextBegin=false;
+            return new Promise(resolve=>{api.resolveContextBegin=()=>{api.resolveContextBegin=null;resolve(reservation);};});
+          }
+          return reservation;
+        }
         case "inference_chat_stream":
           if(args.requestId!==chatId||api.stream||typeof args.events?.onmessage!=="function")break;
           return new Promise(resolve=>{api.stream={resolve,events:args.events};});
-        case "inference_chat_cancel":return args.requestId===chatId?(api.stream?"stopRequested":"releasedBeforeStream"):"notActive";
+        case "inference_chat_cancel":
+          if(args.requestId!==chatId)return "notActive";
+          if(api.stream)return "stopRequested";
+          if(compactionFixture)chatId=null;
+          return "releasedBeforeStream";
         case "inference_tuning_inventory": {
           if(current?.phase==="ready"||current?.phase==="stopping")return {targets:[],profiles:[],unavailable:"activeService"};
           if(current?.phase==="stopped")baseline=true;
@@ -376,7 +406,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       throw Error("Missing or malformed fixture IPC: "+name);
     }}};
   },{catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example:workedExample?example:null,presetFixture,profileFocusFixture,
-    runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport});
+    runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport,compactionFixture});
   if(process.env.AXE_CORE)await page.addInitScript({path:process.env.AXE_CORE});
   await page.goto(origin+"/#"+route);
   try {await page.waitForFunction(()=>window.inferenceQa.calls.some(([key])=>key==="ui_ready"));}
@@ -561,6 +591,7 @@ async function reviewStartsAtHeading(dialog) {
   }),true,"The launch title receives visible, non-committing focus.");
 }
 try{
+  await testPlaygroundCompaction({test,role,text,calls,fire,expectCalls,settle});
   await testSavedPresets({test,open,choose,role,text,model,calls,layout,snap,origin,selectedID,verifiedName});
   for(const width of [1440,600]) {
     const label="worked-example-"+width;

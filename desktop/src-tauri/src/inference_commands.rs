@@ -505,6 +505,7 @@ pub(crate) fn inference_service_stop(
 #[tauri::command]
 pub(crate) async fn inference_chat_begin(
     request: chat::ChatRequest,
+    context: Option<chat::ContextAction>,
     inference: State<'_, InferenceCommands>,
 ) -> Result<chat::Reservation, String> {
     let ticket = inference.hub.ticket()?;
@@ -512,10 +513,26 @@ pub(crate) async fn inference_chat_begin(
         .services
         .get()
         .ok_or("Start a managed local service before sending a prompt.")?;
-    let grant = service
-        .owned_http_grant(&request.service_id)
-        .map_err(|e| e.to_string())?;
-    let result = inference.chats.begin(request, grant)?;
+    let connection = service
+        .ready_connection(&request.service_id)
+        .map_err(|error| error.to_string())?;
+    if context.is_some()
+        && (connection.backend() != service::Backend::RustyLlama
+            || connection.fingerprint().source_revision != service::RUSTY_LLAMA_SOURCE_REVISION
+            || connection.fingerprint().artifact_sha256 != service::RUSTY_LLAMA_ARCHIVE_SHA256)
+    {
+        return Err(
+            "The active runtime is not qualified to measure a conversation context.".into(),
+        );
+    }
+    let grant = connection
+        .owned_http_grant()
+        .map_err(|error| error.to_string())?;
+    let result = if let Some(action) = context {
+        inference.chats.begin_context(request, grant, action)?
+    } else {
+        inference.chats.begin(request, grant)?
+    };
     if let Err(error) = inference.hub.register_chat(&ticket, &result.request_id) {
         inference.chats.cancel(&result.request_id);
         return Err(error);

@@ -38,6 +38,7 @@ pub enum HttpError {
     Unauthorized,
     Unprotected,
     Refused,
+    ContextTooLarge,
     WrongService,
     Protocol,
     Incomplete,
@@ -52,6 +53,7 @@ impl HttpError {
     Self::Unauthorized=>"The service did not accept the private session credential.",
     Self::Unprotected=>"The owned runtime did not protect the private API. No prompt was sent.",
     Self::Refused=>"The local runtime declined this request. Check the model’s chat template, context and settings.",
+    Self::ContextTooLarge=>"The reviewed context and requested reply do not fit this runtime. Shorten your draft or reply limit, or review a smaller context. No response was generated.",
     Self::WrongService=>"The local endpoint did not prove the expected owned service and model. No prompt was sent.",
     Self::Protocol=>"The local runtime returned an unrecognized response.",
     Self::Incomplete=>"The local stream ended without a complete result.",
@@ -228,10 +230,10 @@ enum Route {
     Model,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     Health,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     Props {
         authenticated: bool,
     },
+    ChatInputTokens,
     Tokenize,
     ChatCompletion,
     Completion,
@@ -243,10 +245,15 @@ impl Route {
             Self::Model => (Method::GET, "/v1/models", "application/json", true),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             Self::Health => (Method::GET, "/v1/health", "application/json", false),
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             Self::Props { authenticated } => {
                 (Method::GET, "/props", "application/json", authenticated)
             }
+            Self::ChatInputTokens => (
+                Method::POST,
+                "/v1/chat/completions/input_tokens",
+                "application/json",
+                true,
+            ),
             Self::Tokenize => (Method::POST, "/tokenize", "application/json", true),
             Self::ChatCompletion => (
                 Method::POST,
@@ -412,10 +419,11 @@ impl OwnedTransport {
     async fn submit(
         &mut self,
         route: Route,
-        body: Vec<u8>,
+        body: impl Into<Bytes>,
         cancel: &mut watch::Receiver<bool>,
         deadline: Instant,
     ) -> Result<Response<Incoming>, HttpError> {
+        let body = body.into();
         if body.len() > MAX_REQUEST {
             return Err(HttpError::Limit);
         }
@@ -432,7 +440,7 @@ impl OwnedTransport {
             builder = builder.header(header::CONTENT_TYPE, "application/json");
         }
         let request = builder
-            .body(Full::new(Bytes::from(body)))
+            .body(Full::new(body))
             .map_err(|_| HttpError::Protocol)?;
         guarded(&self.target, &mut self.ended, cancel, deadline, async {
             self.sender
@@ -446,7 +454,7 @@ impl OwnedTransport {
     async fn send(
         &mut self,
         route: Route,
-        body: Vec<u8>,
+        body: impl Into<Bytes>,
         cancel: &mut watch::Receiver<bool>,
         deadline: Instant,
     ) -> Result<Response<Incoming>, HttpError> {
@@ -532,10 +540,59 @@ impl OwnedTransport {
         let response = self.send(path, body, cancel, deadline).await?;
         self.read_json(response, limit, cancel, deadline).await
     }
+    // Return only the effective slot capacity. /props may also contain private
+    // paths, the model template and other metadata; none crosses the IPC.
+    pub(crate) async fn chat_context_tokens(
+        &mut self,
+        alias: &str,
+        cancel: &mut watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> Result<u32, HttpError> {
+        let response = self
+            .send(
+                Route::Props {
+                    authenticated: true,
+                },
+                Bytes::new(),
+                cancel,
+                deadline,
+            )
+            .await?;
+        let info = self.read_json(response, MAX_INFO, cancel, deadline).await?;
+        if info.get("model_alias").and_then(Value::as_str) != Some(alias) {
+            return Err(HttpError::WrongService);
+        }
+        info.pointer("/default_generation_settings/n_ctx")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|&value| value > 1)
+            .ok_or(HttpError::Protocol)
+    }
+
+    pub(crate) async fn chat_input_tokens(
+        &mut self,
+        body: Bytes,
+        cancel: &mut watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> Result<u32, HttpError> {
+        let response = self
+            .send(Route::ChatInputTokens, body, cancel, deadline)
+            .await?;
+        let info = self.read_json(response, 4096, cancel, deadline).await?;
+        if info.get("object").and_then(Value::as_str) != Some("response.input_tokens") {
+            return Err(HttpError::Protocol);
+        }
+        info.get("input_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|&value| value > 0)
+            .ok_or(HttpError::Protocol)
+    }
+
     pub async fn post_sse(
         &mut self,
         endpoint: SseEndpoint,
-        body: Vec<u8>,
+        body: impl Into<Bytes>,
         cancel: &mut watch::Receiver<bool>,
         deadline: Instant,
         mut on_data: impl FnMut(&[u8], Instant) -> Result<(), HttpError>,

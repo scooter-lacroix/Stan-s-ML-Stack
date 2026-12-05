@@ -12,7 +12,7 @@ const browser=await createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE
 const dir=fileURLToPath(new URL("../../ui/",import.meta.url));
 const assets=new Map();
 for(const file of ["app.css","inference-services.css","inference-playground.css","inference-services.mjs",
-  "inference-playground.mjs","inference-prompt-format.mjs","inference-presets.mjs","workbench.mjs","reports.mjs","text.mjs"]){
+  "inference-playground.mjs","inference-chat-context.mjs","inference-chat-archive.mjs","inference-chat-wire.mjs","inference-prompt-format.mjs","inference-presets.mjs","workbench.mjs","reports.mjs","text.mjs"]){
   assets.set("/"+file,{body:await readFile(join(dir,file)),contentType:file.endsWith("css")?"text/css":"text/javascript"});
 }
 assets.set("/",{contentType:"text/html",body:`<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -581,7 +581,7 @@ try{
       const nav=role(page.getByRole("navigation",{name:"Workspace",exact:true}),"Inference services","link");
       await nav.focus();
       await call(page,"fillChatHistory");await call(page,"chat","done");
-      await byText(page,"Response finished. The conversation is full. Clear it to start another.").waitFor();
+      await byText(page,"Response finished. The conversation is full. Compact earlier exchanges or clear the messages.").waitFor();
       assert.equal(await nav.evaluate(node=>node===document.activeElement),true);
       assert.equal(await prompt(page).inputValue(),"Keep this unsent draft");
       assert.equal(await send(page).getAttribute("aria-disabled"),"true");

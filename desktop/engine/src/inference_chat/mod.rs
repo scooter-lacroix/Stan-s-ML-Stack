@@ -1,11 +1,16 @@
 //! One local chat at a time. All input/history is session-only. Requests
 //! reserve one native-owned service; the renderer supplies neither a URL nor
 //! an API key. Retain partial text at the caller if a stream is interrupted.
+mod context;
 mod delivery;
 mod wire;
 use crate::inference_http::{HttpError, OwnedHttpGrant, OwnedTransport, SseEndpoint};
+use context::Work;
+pub use context::{ContextAction, Measurement};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
+    io::{self, Write},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -20,6 +25,9 @@ const RESERVATION_TTL: Duration = Duration::from_secs(30);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(45 * 60);
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_MESSAGES: usize = 128;
+const MAX_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+const NOTE_TITLE: &str = "Earlier conversation note (user reviewed):\n";
+const NOTE_END: &str = "\n\nNext original turn:\n";
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -46,13 +54,74 @@ pub struct ChatRequest {
     #[serde(default)]
     pub settings: Settings,
 }
+struct Payload {
+    bytes: Vec<u8>,
+    input_bytes: usize,
+}
+
+enum PrepareError {
+    Invalid(&'static str),
+    InputLimit(usize),
+    EnvelopeLimit(usize),
+}
+impl std::fmt::Display for PrepareError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::Invalid(text) => text,
+            Self::InputLimit(_) => "This chat exceeds 1 MiB of UTF-8 input. Shorten it or start a new chat; no response was generated.",
+            Self::EnvelopeLimit(_) => "The encoded local chat exceeds the 2 MiB request envelope. Shorten the history; no response was generated.",
+        })
+    }
+}
+
+// UTF-8 is checked separately from serialized JSON because escapes can
+// expand a valid string. Do not allocate beyond the transport's budget.
+#[derive(Default)]
+struct RequestWriter {
+    bytes: Vec<u8>,
+    limit: bool,
+}
+impl Write for RequestWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > MAX_PAYLOAD_BYTES - self.bytes.len() {
+            self.limit = true;
+            return Err(io::Error::other("local chat envelope limit"));
+        }
+        let needed = self.bytes.len() + buf.len();
+        if needed > self.bytes.capacity() {
+            let next = needed
+                .max(self.bytes.capacity().max(64) * 2)
+                .min(MAX_PAYLOAD_BYTES);
+            self.bytes.reserve_exact(next - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl ChatRequest {
-    fn prepare(self, alias: &str, fixed_system: Option<&'static str>) -> Result<Vec<u8>, String> {
-        let n = self.messages.len();
+    fn prepare(self, alias: &str, fixed_system: Option<&str>) -> Result<Vec<u8>, String> {
+        self.payload(&self.messages, MAX_MESSAGES, alias, fixed_system, None)
+            .map(|payload| payload.bytes)
+            .map_err(|error| error.to_string())
+    }
+
+    fn payload(
+        &self,
+        turns: &[Message],
+        max_messages: usize,
+        alias: &str,
+        fixed_system: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<Payload, PrepareError> {
+        let n = turns.len();
         if n == 0
-            || n > MAX_MESSAGES
+            || n > max_messages
             || n % 2 != 1
-            || self.messages.iter().enumerate().any(|(i, m)| {
+            || turns.iter().enumerate().any(|(i, m)| {
                 m.role
                     != if i % 2 == 0 {
                         Role::User
@@ -62,16 +131,21 @@ impl ChatRequest {
                     || m.content.trim().is_empty()
             })
         {
-            return Err("Send a nonempty user turn after alternating user and assistant turns (up to 128 messages). Start a new chat if the history is full.".into());
+            return Err(PrepareError::Invalid(
+                "Send a nonempty user turn after alternating user and assistant turns (up to 128 messages).",
+            ));
         }
-        if self
-            .messages
-            .iter()
-            .try_fold(0usize, |n, m| n.checked_add(m.content.len()))
-            .is_none_or(|v| v > MAX_INPUT_BYTES)
-        {
-            return Err("This chat exceeds 1 MiB of UTF-8 input. Shorten it or start a new chat; nothing was sent.".into());
-        }
+        let note_size = match note {
+            None => 0,
+            Some(note) if !note.trim().is_empty() && note.len() <= MAX_INPUT_BYTES => {
+                NOTE_TITLE.len() + note.len() + NOTE_END.len()
+            }
+            Some(_) => {
+                return Err(PrepareError::Invalid(
+                    "Write a nonempty, shorter conversation note.",
+                ))
+            }
+        };
         if self
             .settings
             .max_tokens
@@ -81,29 +155,45 @@ impl ChatRequest {
                 .temperature
                 .is_some_and(|v| !(0.0..=2.0).contains(&v))
         {
-            return Err("Choose 1–32,768 maximum generated tokens and a temperature from 0 to 2, or leave the settings at their defaults.".into());
+            return Err(PrepareError::Invalid("Choose 1–32,768 maximum generated tokens and a temperature from 0 to 2, or leave the settings at their defaults."));
+        }
+        let input_bytes = turns
+            .iter()
+            .try_fold(note_size, |n, m| n.checked_add(m.content.len()))
+            .ok_or(PrepareError::Invalid(
+                "The local chat size could not be determined.",
+            ))?;
+        if input_bytes > MAX_INPUT_BYTES {
+            return Err(PrepareError::InputLimit(input_bytes));
         }
         #[derive(Serialize)]
         struct WireMessage<'a> {
             role: &'static str,
-            content: &'a str,
+            content: Cow<'a, str>,
         }
         let mut messages = Vec::with_capacity(n + usize::from(fixed_system.is_some()));
         if let Some(content) = fixed_system {
             messages.push(WireMessage {
                 role: "system",
-                content,
+                content: Cow::Borrowed(content),
             });
         }
-        messages.extend(self.messages.iter().map(|turn| WireMessage {
+        messages.extend(turns.iter().enumerate().map(|(i, turn)| WireMessage {
             role: match turn.role {
                 Role::User => "user",
                 Role::Assistant => "assistant",
             },
-            content: &turn.content,
+            // The note is explicitly authored content, not an elevated
+            // system instruction or a fabricated assistant turn.
+            content: match (i, note) {
+                (0, Some(note)) => {
+                    Cow::Owned(format!("{NOTE_TITLE}{note}{NOTE_END}{}", turn.content))
+                }
+                _ => Cow::Borrowed(&turn.content),
+            },
         }));
         #[derive(Serialize)]
-        struct Payload<'a> {
+        struct WirePayload<'a> {
             model: &'a str,
             messages: Vec<WireMessage<'a>>,
             stream: bool,
@@ -112,19 +202,29 @@ impl ChatRequest {
             #[serde(skip_serializing_if = "Option::is_none")]
             temperature: Option<f32>,
         }
-        let bytes = serde_json::to_vec(&Payload {
-            model: alias,
-            messages,
-            stream: true,
-            n: 1,
-            max_tokens: self.settings.max_tokens.unwrap_or(512),
-            temperature: self.settings.temperature,
+        let mut out = RequestWriter::default();
+        serde_json::to_writer(
+            &mut out,
+            &WirePayload {
+                model: alias,
+                messages,
+                stream: true,
+                n: 1,
+                max_tokens: self.settings.max_tokens.unwrap_or(512),
+                temperature: self.settings.temperature,
+            },
+        )
+        .map_err(|_| {
+            if out.limit {
+                PrepareError::EnvelopeLimit(input_bytes)
+            } else {
+                PrepareError::Invalid("Could not prepare the local chat request.")
+            }
+        })?;
+        Ok(Payload {
+            bytes: out.bytes,
+            input_bytes,
         })
-        .map_err(|_| "Could not prepare the local chat request.")?;
-        if bytes.len() > 2 * 1024 * 1024 {
-            return Err("The encoded local chat exceeds the 2 MiB request envelope. Shorten the history; nothing was sent.".into());
-        }
-        Ok(bytes)
     }
 }
 #[derive(Serialize)]
@@ -138,6 +238,7 @@ pub enum Kind {
     Start,
     Delta,
     Done,
+    Measured,
     Failed,
     Cancelled,
 }
@@ -152,6 +253,8 @@ pub struct ChatEvent {
     pub detail: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<Finish>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measurement: Option<Measurement>,
 }
 impl ChatEvent {
     fn new(id: &str, kind: Kind) -> Self {
@@ -161,7 +264,19 @@ impl ChatEvent {
             text: None,
             detail: None,
             finish_reason: None,
+            measurement: None,
         }
+    }
+
+    fn failure(id: &str, error: HttpError) -> Self {
+        let kind = if error == HttpError::Canceled {
+            Kind::Cancelled
+        } else {
+            Kind::Failed
+        };
+        let mut event = Self::new(id, kind);
+        event.detail = Some(error.detail());
+        event
     }
 }
 /// An acknowledgement about the exact reservation, not a stream terminal event.
@@ -175,7 +290,7 @@ pub enum CancelOutcome {
 
 struct Pending {
     grant: OwnedHttpGrant,
-    payload: Vec<u8>,
+    work: Work,
     _disarm: oneshot::Sender<()>,
 }
 struct Slot {
@@ -187,6 +302,7 @@ type Active = Arc<Mutex<Option<Slot>>>;
 #[derive(Default, Clone)]
 pub struct Chats {
     slot: Active,
+    preparing: Arc<Mutex<()>>,
 }
 struct Cleanup<'a> {
     slot: &'a Active,
@@ -209,16 +325,54 @@ impl Chats {
         request: ChatRequest,
         grant: OwnedHttpGrant,
     ) -> Result<Reservation, String> {
-        let mut slot = self
+        self.reserve(grant, |grant| {
+            Ok(Work::Reply {
+                body: request
+                    .prepare(grant.model_alias(), grant.fixed_system_preamble())?
+                    .into(),
+                review_response_tokens: None,
+            })
+        })
+    }
+
+    pub fn begin_context(
+        &self,
+        request: ChatRequest,
+        grant: OwnedHttpGrant,
+        action: ContextAction,
+    ) -> Result<Reservation, String> {
+        self.reserve(grant, |grant| {
+            Work::prepare(
+                action,
+                &request,
+                grant.model_alias(),
+                grant.fixed_system_preamble(),
+            )
+        })
+    }
+
+    fn reserve(
+        &self,
+        grant: OwnedHttpGrant,
+        prepare: impl FnOnce(&OwnedHttpGrant) -> Result<Work, String>,
+    ) -> Result<Reservation, String> {
+        // Admit one preparer without holding the active slot mutex across
+        // UTF-8 validation and potentially two large serializations.
+        let _preparing = self
+            .preparing
+            .try_lock()
+            .map_err(|_| "A local chat is already being prepared.")?;
+        if self
             .slot
             .lock()
-            .map_err(|_| "Chat state is not available.")?;
-        if slot.is_some() {
+            .map_err(|_| "Chat state is not available.")?
+            .is_some()
+        {
             return Err("Finish or cancel the current chat request first.".into());
         }
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| "The local chat runtime is not available.")?;
-        let payload = request.prepare(grant.model_alias(), grant.fixed_system_preamble())?;
+        let work = prepare(&grant)?;
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).map_err(|_| "Could not reserve a private local chat.")?;
         use std::fmt::Write;
@@ -229,12 +383,16 @@ impl Chats {
         }
         let (cancel, _) = watch::channel(false);
         let (disarm, timer) = oneshot::channel();
+        let mut slot = self
+            .slot
+            .lock()
+            .map_err(|_| "Chat state is not available.")?;
         *slot = Some(Slot {
             id: id.clone(),
             cancel,
             pending: Some(Pending {
                 grant,
-                payload,
+                work,
                 _disarm: disarm,
             }),
         });
@@ -297,7 +455,7 @@ impl Chats {
         };
         let Pending {
             grant,
-            payload,
+            work,
             _disarm,
         } = pending;
         drop(_disarm);
@@ -308,17 +466,70 @@ impl Chats {
         if !emit(ChatEvent::new(id, Kind::Start)) {
             return Err("The local chat view closed before sending.".into());
         }
-        let deadline = Instant::now() + REQUEST_DEADLINE;
         let mut canceled = cancel.subscribe();
+        let (body, review_response_tokens) = match work {
+            Work::Reply {
+                body,
+                review_response_tokens,
+            } => (body, review_response_tokens),
+            Work::Measure(prepared) => {
+                let deadline = Instant::now() + context::DEADLINE;
+                let result = async {
+                    let mut http = OwnedTransport::connect(&grant, &mut canceled, deadline).await?;
+                    context::measure(
+                        &mut http,
+                        grant.model_alias(),
+                        &mut canceled,
+                        deadline,
+                        prepared,
+                    )
+                    .await
+                }
+                .await;
+                let terminal = match result {
+                    Ok(measurement) => {
+                        let mut terminal = ChatEvent::new(id, Kind::Measured);
+                        terminal.measurement = Some(measurement);
+                        terminal
+                    }
+                    Err(error) => ChatEvent::failure(id, error),
+                };
+                return if emit(terminal) {
+                    Ok(())
+                } else {
+                    Err("The conversation review closed before its final receipt.".into())
+                };
+            }
+        };
         let batch = delivery::Batch::default();
         let source = async {
             let transcript = async {
+                let deadline = Instant::now()
+                    + if review_response_tokens.is_some() {
+                        context::DEADLINE
+                    } else {
+                        REQUEST_DEADLINE
+                    };
                 let mut http = OwnedTransport::connect(&grant, &mut canceled, deadline).await?;
+                let deadline = if let Some(tokens) = review_response_tokens {
+                    context::check_send(
+                        &mut http,
+                        grant.model_alias(),
+                        &mut canceled,
+                        deadline,
+                        body.clone(),
+                        tokens,
+                    )
+                    .await?;
+                    Instant::now() + REQUEST_DEADLINE
+                } else {
+                    deadline
+                };
                 let mut reader = Reader::default();
                 let end = http
                     .post_sse(
                         SseEndpoint::ChatCompletion,
-                        payload,
+                        body,
                         &mut canceled,
                         deadline,
                         |data, _| reader.accept(data, |s| batch.append(s)),
@@ -347,18 +558,14 @@ impl Chats {
         if !alive {
             return Err("The local chat view closed; the request was canceled.".into());
         }
-        let mut terminal = ChatEvent::new(id, Kind::Done);
-        match result {
-            Ok(reason) => terminal.finish_reason = Some(reason),
-            Err(e) => {
-                terminal.kind = if e == HttpError::Canceled {
-                    Kind::Cancelled
-                } else {
-                    Kind::Failed
-                };
-                terminal.detail = Some(e.detail());
+        let terminal = match result {
+            Ok(reason) => {
+                let mut terminal = ChatEvent::new(id, Kind::Done);
+                terminal.finish_reason = Some(reason);
+                terminal
             }
-        }
+            Err(error) => ChatEvent::failure(id, error),
+        };
         if !emit(terminal) {
             return Err("The local chat view closed before the final receipt.".into());
         }

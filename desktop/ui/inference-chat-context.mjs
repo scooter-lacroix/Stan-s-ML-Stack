@@ -1,0 +1,313 @@
+// The note is entered by the user. The original model only counts the two
+// prepared inputs. It does not generate a summary or apply conversation changes.
+import {terminalGraceMs} from "./inference-chat-wire.mjs";
+
+export const previewPrompt="Continue.";
+const fmt=new Intl.NumberFormat();
+
+export const contextDialog=`
+  <dialog id="inference-chat-compact-dialog" aria-labelledby="inference-chat-compact-title" aria-describedby="inference-chat-compact-help">
+    <h2 id="inference-chat-compact-title">Compact conversation</h2>
+    <p id="inference-chat-compact-help">Replace selected older exchanges with a note you write. The exchanges you keep stay word for word. Your draft and response settings do not change.</p>
+    <form id="inference-chat-compact-form" novalidate>
+      <div class="inference-chat-compact-fields">
+        <label for="inference-chat-compact-keep">Recent exchanges to keep</label>
+        <input id="inference-chat-compact-keep" type="number" min="0" step="1" aria-describedby="inference-chat-compact-scope">
+        <p id="inference-chat-compact-scope" class="quiet"></p>
+        <details id="inference-chat-compact-inspect">
+          <summary>Review older exchanges before replacing them</summary>
+          <label for="inference-chat-compact-original">Select an exchange to read</label>
+          <select id="inference-chat-compact-original"></select>
+          <div id="inference-chat-compact-old-turns" hidden>
+            <p><strong>You</strong></p><p id="inference-chat-compact-old-user"></p>
+            <p><strong>Assistant</strong></p><p id="inference-chat-compact-old-reply"></p>
+          </div>
+        </details>
+        <label for="inference-chat-compact-note">What should the model remember?</label>
+        <textarea id="inference-chat-compact-note" rows="4" maxlength="1048576" autofocus aria-describedby="inference-chat-compact-note-help"></textarea>
+        <p id="inference-chat-compact-note-help" class="quiet">Include decisions, constraints, names or open questions you still need. Only this note, not the replaced words, will be sent in future prompts.</p>
+      </div>
+      <p id="inference-chat-compact-input" class="quiet"></p>
+      <p id="inference-chat-compact-result" role="status"></p>
+      <p id="inference-chat-compact-error" role="alert"></p>
+      <div class="actions">
+        <button class="button ghost" type="button" id="inference-chat-compact-close">Keep conversation unchanged</button>
+        <button class="button secondary" type="submit" id="inference-chat-compact-measure">Measure with local runtime</button>
+        <button class="button ghost" type="button" id="inference-chat-compact-cancel" hidden>Stop measurement</button>
+        <button class="button primary" type="button" id="inference-chat-compact-apply" hidden>Apply compaction</button>
+      </div>
+    </form>
+    <p class="quiet">Review does not generate a reply. After applying, the original messages remain readable under Earlier messages. Undo is available until a new reply begins or you clear the conversation.</p>
+  </dialog>`;
+
+const integer=(n,min=1)=>Number.isSafeInteger(n)&&n>=min;
+function readMeasurement(value,expectedTokens,noteBytes) {
+  if (!value||!(value.inputBefore===null||integer(value.inputBefore))||
+      !integer(value.inputAfter)||!integer(value.contextTokens,2)||!integer(value.bytesBefore)||
+      !integer(value.bytesAfter)||value.bytesAfter>1048576||
+      !integer(value.framedNoteBytes,noteBytes+1)||value.framedNoteBytes>=value.bytesAfter||
+      value.responseTokens!==expectedTokens||
+      value.fits!==(value.inputAfter+value.responseTokens<value.contextTokens))return null;
+  return value;
+}
+const finiteText=(value,fallback)=>typeof value==="string"&&value.trim()?value.slice(0,600):fallback;
+const unchanged="No messages were changed.";
+function describe(result) {
+  const before=result.inputBefore===null ?
+    "The original exceeds Desktop’s safe request limit, so its token count was not measured." :
+    "Original: "+fmt.format(result.inputBefore)+" input tokens.";
+  const after=" Compacted: "+fmt.format(result.inputAfter)+" input tokens. ";
+  const limit="The selected service has "+fmt.format(result.contextTokens)+" context tokens. The current reply limit is "+
+    fmt.format(result.responseTokens)+" tokens.";
+  if (!result.fits)return before+after+limit+" This proposal does not fit. Shorten the note or keep fewer exchanges.";
+  if(result.inputBefore!==null&&result.inputBefore<=result.inputAfter)return before+after+limit+
+    " This note does not reduce tokens. Shorten the note or keep fewer exchanges.";
+  if(result.inputBefore===null&&result.bytesAfter>=result.bytesBefore)return before+after+limit+
+    " This note does not reduce input bytes. Shorten the note or keep fewer exchanges.";
+  return before+after+limit+" This proposal fits, including the reply.";
+}
+const acceptable=r=>r.fits&&(r.inputBefore===null?r.bytesAfter<r.bytesBefore:r.inputAfter<r.inputBefore);
+
+export function createChatContextReview({wire,bytes,current,adopt,changed,focusAfterInvalidation}) {
+  let nodes=null, review=null, operation=null;
+  const fresh=r=>review===r&&nodes?.dialog.open&&current(r.snapshot);
+  const scoped=o=>operation===o;
+  const visible=o=>scoped(o)&&fresh(o.review);
+  function paintInspection() {
+    if(!nodes||!review)return;
+    const {history}=review.snapshot;
+    const keep=nodes.keep.valueAsNumber;
+    const total=history.length/2;
+    const count=nodes.inspect.open&&integer(keep,review.snapshot.minKeep)&&keep<total?total-keep:0;
+    // Visiting the closed review adds no copies of long messages. Even while
+    // reading, keep only the one explicitly selected exchange in the DOM.
+    if(count!==nodes.inspectionRows){
+      nodes.inspectionRows=count;
+      nodes.inspectedIndex=null;
+      const list=document.createDocumentFragment();
+      if(count){
+        const option=(label,value)=>{
+          const element=document.createElement("option");
+          element.value=value;element.textContent=label;
+          return element;
+        };
+        list.append(option("Choose an exchange",""));
+        for(let index=0;index<count;index++)list.append(option("Exchange "+(index+1),String(index)));
+      }
+      nodes.original.replaceChildren(list);
+    }
+    const selected=nodes.original.value;
+    const index=selected===""?-1:Number(selected);
+    const valid=index>=0&&index<count;
+    if(nodes.inspectedIndex===index)return;
+    nodes.inspectedIndex=index;
+    nodes.olderTurns.hidden=!valid;
+    nodes.olderUser.textContent=valid?history[index*2].content:"";
+    nodes.olderReply.textContent=valid?history[index*2+1].content:"";
+  }
+  function paint() {
+    if(!review||!nodes)return;
+    const pending=operation?.review===review;
+    const canEdit=!pending;
+    nodes.keep.readOnly=!canEdit;
+    nodes.note.readOnly=!canEdit;
+    const keep=nodes.keep.valueAsNumber, total=review.snapshot.history.length/2;
+    const min=review.snapshot.minKeep;
+    const scope=integer(keep,min)&&keep<total?
+      "Replace "+(total-keep===1?"the oldest exchange":"the oldest "+(total-keep)+" exchanges")+
+        (keep===0?". Only the note will carry this earlier context.":". The selected recent exchanges stay.")+
+        " Unfinished responses aren’t included.":
+      "Choose from "+min+" to "+(total-1)+" recent exchanges.";
+    if(nodes.scope.textContent!==scope)nodes.scope.textContent=scope;
+    nodes.measure.setAttribute("aria-disabled",String(!canEdit));
+    nodes.cancel.hidden=!pending;
+    nodes.cancel.setAttribute("aria-disabled",String(!!(pending&&operation.cancelWanted)));
+    nodes.cancel.textContent=pending&&operation.cancelWanted?"Stop requested…":"Stop measurement";
+    nodes.apply.hidden=!review.result||!acceptable(review.result);
+    nodes.apply.setAttribute("aria-disabled",String(!canEdit));
+    if (nodes.result.textContent!==review.detail)nodes.result.textContent=review.detail;
+    if (nodes.error.textContent!==review.error)nodes.error.textContent=review.error;
+    if(nodes.inspect.open)paintInspection();
+  }
+  function restoreStopFocus() {
+    if(document.activeElement===nodes?.cancel)nodes.measure.focus({preventScroll:true});
+  }
+  function finish(o, terminal) {
+    if(!scoped(o))return;
+    clearTimeout(o.timer);
+    const display=visible(o);
+    operation=null;
+    if(display){
+      restoreStopFocus();
+      o.review.result=o.cancelWanted?null:terminal.result??null;
+      o.review.detail=o.review.result?describe(o.review.result):
+        terminal.result?"Measurement finished before it could be stopped. "+unchanged:terminal.detail??"";
+      o.review.error=terminal.error??"";
+      paint();
+    }
+    changed();
+  }
+  function event(o,value) {
+    if (!scoped(o)||!value||value.requestId!==o.requestId)return;
+    if(value.kind==="start"&&!o.started&&!o.terminal){
+      o.started=true;
+      return;
+    }
+    if(o.terminal) {
+      o.terminal={error:"The local runtime sent more than one measurement outcome. "+unchanged};
+    } else if(value.kind==="measured"&&o.started){
+      const result=readMeasurement(value.measurement,o.responseTokens,o.noteBytes);
+      o.terminal=result?{result}:{error:"The local runtime returned an invalid token measurement. "+unchanged};
+    } else if(value.kind==="cancelled"&&o.started) {
+      o.terminal={detail:"Measurement canceled. "+unchanged};
+    } else if(value.kind==="failed"&&o.started){
+      o.terminal={error:finiteText(value.detail,"The local runtime could not measure this conversation.")+" "+unchanged};
+    } else {
+      o.terminal={error:"The local runtime returned an unexpected measurement result. "+unchanged};
+    }
+    if(o.settled)finish(o,o.terminal);
+  }
+  async function stop(o) {
+    if(!scoped(o)||o.cancelWanted)return;
+    o.cancelWanted=true;
+    if(visible(o))paint();
+    if(!o.requestId)return;
+    try{
+      const outcome=await wire.cancel(o.requestId);
+      if(!scoped(o))return;
+      if(outcome==="releasedBeforeStream"){
+        if(o.streamOpened)throw new Error("The stop receipt did not match the active measurement.");
+        finish(o,{detail:"Measurement canceled. "+unchanged});
+      } else if(outcome==="notActive"&&visible(o)){
+        o.cancelWanted=false;
+        o.review.error="The local runtime did not confirm the stop. Wait for the result or try stopping again.";
+        paint();
+      }
+    }catch(failure){
+      if(visible(o)){
+        o.cancelWanted=false;
+        o.review.error=finiteText(typeof failure==="string"?failure:failure?.message,"The local runtime did not confirm the stop.");
+        paint();
+      }
+    }
+  }
+  function clearPreview(r) {
+    if(document.activeElement===nodes?.apply)nodes.measure.focus({preventScroll:true});
+    r.result=null;r.detail="";r.error="";r.choice=null;
+  }
+  async function measure(r) {
+    if(!fresh(r)||operation)return;
+    clearPreview(r);
+    const note=nodes.note.value,keep=nodes.keep.valueAsNumber;
+    const {serviceId,history,priorNote,draft,settings,minKeep}=r.snapshot;
+    if (!integer(keep,minKeep)||keep>=history.length/2||!note.trim()){
+      r.error="Enter a note and choose how many recent exchanges to keep.";
+      (!integer(keep,minKeep)||keep>=history.length/2?nodes.keep:nodes.note).focus();
+      paint();return;
+    }
+    r.choice={keep,note};
+    r.detail="Measuring on the selected local runtime. This does not generate a reply.";
+    const o={review:r,requestId:null,terminal:null,cancelWanted:false,started:false,streamOpened:false,
+      settled:false,timer:undefined,responseTokens:settings.maxTokens??512,noteBytes:bytes(note)};
+    operation=o;
+    paint();changed();
+    try{
+      const request={serviceId,messages:[...history.map(({role,content})=>({role,content})),
+        {role:"user",content:draft.trim()?draft:previewPrompt}],settings};
+      const context={kind:"measure",priorNote,replacementNote:note,keepExchanges:keep};
+      o.requestId=await wire.reserve(request,context);
+      if(!scoped(o))return;
+      if(o.cancelWanted||!visible(o)){
+        const outcome=await wire.cancel(o.requestId);
+        finish(o,outcome==="releasedBeforeStream"?{detail:"Measurement canceled. "+unchanged}:
+          {error:"The reserved measurement was not confirmed as stopped. "+unchanged});
+        return;
+      }
+      o.streamOpened=true;
+      await wire.stream(o.requestId,value=>event(o,value));
+      if(!scoped(o))return;
+      o.settled=true;
+      if(o.terminal)finish(o,o.terminal);
+      else o.timer=setTimeout(()=>{
+        finish(o,{error:"The local runtime ended without a measurement result. "+unchanged});
+      },terminalGraceMs);
+    }catch(failure){
+      finish(o,{error:finiteText(typeof failure==="string"?failure:failure?.message,
+        "The local runtime could not complete the measurement.")+" "+unchanged});
+    }
+  }
+  function dismiss(restore=true) {
+    if(!review)return;
+    const old=review;
+    review=null;
+    if(nodes?.dialog.open)nodes.dialog.close();
+    if(nodes){nodes.note.value="";nodes.inspect.open=false;nodes.olderTurns.hidden=true;
+      nodes.olderUser.textContent="";nodes.olderReply.textContent="";nodes.original.replaceChildren();nodes.inspectionRows=0;nodes.inspectedIndex=null;}
+    if(restore){
+      if(nodes?.trigger.hidden)focusAfterInvalidation();
+      else nodes?.trigger.focus({preventScroll:true});
+    }
+    if(operation?.review===old)void stop(operation);
+    changed();
+  }
+  function open(snapshot) {
+    if(!nodes||review||operation)return;
+    const total=snapshot.history.length/2;
+    if(total<1||!current(snapshot))return;
+    review={snapshot,result:null,detail:"",error:"",choice:null};
+    nodes.keep.min=String(snapshot.minKeep);
+    nodes.keep.max=String(total-1);
+    nodes.keep.value=String(Math.max(snapshot.minKeep,Math.min(3,total-1)));
+    nodes.note.value=snapshot.priorNote??"";
+    nodes.input.textContent=snapshot.draft.trim()?
+      "The count includes your unsent draft and response limit. Your draft is not sent for generation.":
+      'No draft is entered. The count uses “'+previewPrompt+'” as a sample prompt; your eventual prompt may differ.';
+    paint();
+    try {
+      nodes.dialog.showModal();
+      changed();
+    } catch {
+      review=null;
+      changed();
+    }
+  }
+  function mount(root,signal) {
+    const get=id=>root.querySelector("#inference-chat-compact-"+id);
+    nodes={dialog:get("dialog"),form:get("form"),keep:get("keep"),note:get("note"),input:get("input"),
+      scope:get("scope"),result:get("result"),error:get("error"),measure:get("measure"),apply:get("apply"),
+      close:get("close"),cancel:get("cancel"),trigger:get("trigger"),inspect:get("inspect"),original:get("original"),
+      olderTurns:get("old-turns"),olderUser:get("old-user"),olderReply:get("old-reply"),inspectionRows:0,inspectedIndex:null};
+    const on=(node,name,listener)=>node.addEventListener(name,listener,{signal});
+    for(const field of [nodes.keep,nodes.note])on(field,"input",e=>{
+      if(e.isTrusted&&review&&!operation){clearPreview(review);paint();}
+    });
+    on(nodes.inspect,"toggle",paintInspection);
+    on(nodes.original,"change",e=>{if(e.isTrusted)paintInspection();});
+    on(nodes.close,"click",e=>{if(e.isTrusted)dismiss();});
+    on(nodes.dialog,"cancel",e=>{e.preventDefault();dismiss();});
+    on(nodes.cancel,"click",e=>{if(e.isTrusted&&operation?.review===review)void stop(operation);});
+    on(nodes.form,"submit",e=>{
+      e.preventDefault();
+      if(e.isTrusted&&review)void measure(review);
+    });
+    on(nodes.apply,"click",e=>{
+      const shown=review;
+      if(!e.isTrusted||!shown||!fresh(shown)||operation||!shown.result||!acceptable(shown.result)||
+        shown.choice?.note!==nodes.note.value||shown.choice?.keep!==nodes.keep.valueAsNumber)return;
+      dismiss(false);
+      adopt(shown.snapshot,shown.choice,shown.result);
+    });
+  }
+  return {
+    mount,open,dismiss,
+    busy:()=>review!==null||operation!==null,
+    waitingOutside:()=>review===null&&operation!==null,
+    clearStale:()=>{
+      if(!review||fresh(review))return;
+      const hadFocus=nodes?.dialog.contains(document.activeElement);
+      dismiss(false);
+      if(hadFocus)focusAfterInvalidation();
+    },
+    unmount:()=>{dismiss(false);nodes=null;}
+  };
+}
