@@ -7,7 +7,7 @@ import {createTerminalReview} from "./terminal-review.mjs";
 import {createLibrary,libraryFacts,libraryMarkup} from "./library-view.mjs";
 import {createChecksView} from "./checks-view.mjs";
 import {parseCheckResult} from "./reports.mjs";
-import {banner, canLaunch, canRunChecks, catalogBar, catalogNotice, checkList, esc, finalStep, guide, guideSteps, guidePlatformList, guideTerminalNote, icon, indexCatalog, needsWslReview, overview, overviewActivity, overviewInventory, overviewCatalogLabel, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, windowsTargetPicker} from "./presentation.mjs";
+import {banner, canLaunch, canRunChecks, catalogBar, catalogNotice, checkList, esc, finalStep, guide, guideSteps, guidePlatformList, guideTerminalNote, icon, indexCatalog, needsWslReview, overview, overviewActivity, overviewInventory, overviewCatalogLabel, quickCheckProgress, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, windowsTargetPicker} from "./presentation.mjs";
 
 const view = document.getElementById("view");
 const workbenchScroll = document.querySelector(".workbench-scroll");
@@ -260,6 +260,7 @@ const rail = {
   version:document.getElementById("desktop-version"),
   connection:document.getElementById("connection"),
   label:document.getElementById("connection-label"),
+  applied:{},
   active:null
 };
 let noticeNode = null;
@@ -269,25 +270,38 @@ function writeText(node,text) {
   if (node.textContent !== text) node.textContent = text;
 }
 
+// These fixed chrome nodes have one writer. Compare their last applied
+// values while still computing live runtime information for every route.
+function syncRailText(key,text) {
+  if (rail.applied[key]===text) return;
+  writeText(rail[key],text);
+  rail.applied[key]=text;
+}
+
 function syncRail() {
   if (rail.active !== state.view) {
     rail.links.get(rail.active==="first-answer"?"guide":rail.active)?.removeAttribute("aria-current");
     rail.links.get(state.view==="first-answer"?"guide":state.view)?.setAttribute("aria-current",state.view==="first-answer"?"location":"page");
-    const inferenceCurrent=modelRoutes.includes(state.view);
-    inferenceNav.toggleAttribute("data-current",inferenceCurrent);
-    const disclosure=inferenceNav.querySelector("summary");
-    if(inferenceCurrent)disclosure.setAttribute("aria-description","Current section: "+routeTitles[state.view]);
-    else disclosure.removeAttribute("aria-description");
+    const wasInference=modelRoutes.includes(rail.active), inferenceCurrent=modelRoutes.includes(state.view);
+    if (wasInference!==inferenceCurrent) inferenceNav.toggleAttribute("data-current",inferenceCurrent);
+    if (wasInference||inferenceCurrent) {
+      const disclosure=inferenceNav.querySelector("summary");
+      if (inferenceCurrent) disclosure.setAttribute("aria-description","Current section: "+routeTitles[state.view]);
+      else disclosure.removeAttribute("aria-description");
+    }
     rail.active = state.view;
   }
-  writeText(rail.platform,state.platform === "windows" ? (nativeSelected()?"Windows (this PC)":"Windows / WSL")
+  syncRailText("platform",state.platform === "windows" ? (nativeSelected()?"Windows (this PC)":"Windows / WSL")
     : state.platform === "linux" ? (state.sandbox === "flatpak" ? "Linux / Flatpak" : "Linux workstation") : "Workstation");
-  writeText(rail.version,state.version ? "Desktop " + state.version : "Rusty Stack");
+  syncRailText("version",state.version ? "Desktop " + state.version : "Rusty Stack");
   const native=nativeSelected()?windowsView?.checksButtonInfo(state.view):null;
   const connection = native ? (native.tone==="ok"?"available":native.tone==="gold"?"unavailable":"loading")
     : state.probing ? "loading" : state.runtime.available === true ? "available" : state.runtime.available === false ? "unavailable" : "loading";
-  if (rail.connection.dataset.state !== connection) rail.connection.dataset.state = connection;
-  writeText(rail.label,native?.title ?? runtimeTitle(state));
+  if (rail.applied.connection!==connection) {
+    if (rail.connection.dataset.state !== connection) rail.connection.dataset.state = connection;
+    rail.applied.connection=connection;
+  }
+  syncRailText("label",native?.title ?? runtimeTitle(state));
 }
 
 function syncNotice() {
@@ -395,9 +409,17 @@ function syncOverview() {
     renderedActivityRoute=activity.route;
   }
   setDisabled(view.querySelector('[data-check="verify"]'),!canRunChecks(state));
-  const cancel=view.querySelector("#overview-cancel-check");
-  if (cancel.hidden===Boolean(state.job)) cancel.hidden=!state.job;
-  setDisabled(cancel,Boolean(state.job?.cancelPending||state.job?.cancelRequested));
+  const cancel=view.querySelector("#overview-cancel-check"), wasVisible=!cancel.hidden;
+  const retireFocusedCancel=!state.job && wasVisible && document.activeElement===cancel;
+  if (wasVisible!==Boolean(state.job)) cancel.hidden=!state.job;
+  if (state.job) {
+    const {pending,label}=quickCheckProgress(state.job), unavailable=String(pending);
+    if (cancel.getAttribute("aria-disabled")!==unavailable) cancel.setAttribute("aria-disabled",unavailable);
+    writeText(cancel,label);
+  } else if (wasVisible) {
+    cancel.removeAttribute("aria-disabled");
+    writeText(cancel,"Cancel check");
+  }
 
   const badge = document.getElementById("overview-runtime-state");
   const tone = runtimeBadgeClass(state);
@@ -416,6 +438,9 @@ function syncOverview() {
   // target. A raw route change can arrive before its view is unmounted.
   if (removedFocusedInventory && document.activeElement===document.body && !modal.open &&
       state.view==="overview" && routeFromLocation()==="overview") view.focus({preventScroll:true});
+  // A settled check retires this visit's Stop control. An acknowledgement
+  // alone keeps it mounted, and focus elsewhere still belongs to the user.
+  if (retireFocusedCancel && !modal.open && routeFromLocation()==="overview") return view;
 }
 
 const guideProgressButtons='[data-step],[data-action="skip"],[data-action="finish"]';
@@ -640,7 +665,7 @@ function render(quickCheckLauncher=null,navigating=false) {
         operations.mount(slot);
       }
     }
-    else if (state.view === "overview") syncOverview();
+    else if (state.view === "overview") quickCheckFocus=syncOverview();
     else restoreGuideHeading=syncGuide();
   }
   renderedRoute = state.view;
@@ -655,7 +680,8 @@ function render(quickCheckLauncher=null,navigating=false) {
     // A completion can run between changing the hash and handling hashchange.
     // Neither a Quick Checks result nor fallback focus belongs to the departing route.
     else if (state.view!=="checks"||routeFromLocation()==="checks") {
-      if (quickCheckFocus) quickCheckFocus.focus();
+      if (quickCheckFocus===view) view.focus({preventScroll:true});
+      else if (quickCheckFocus) quickCheckFocus.focus();
       else if (saved && (active !== document.activeElement || active.disabled)) refocus(saved);
     }
   }

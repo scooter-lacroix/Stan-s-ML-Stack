@@ -115,7 +115,8 @@ export const overviewInventory=state=>state.probing&&state.windowsTarget==="wsl2
 export function overviewActivity(state) {
   if (state.probing&&state.windowsTarget==="wsl2"&&state.platform==="windows") return checkingTarget;
   if ((state.job&&state.job.evidence!==state.evidenceRevision)||(state.hostCheckEvidence!=null&&state.hostCheckEvidence!==state.evidenceRevision)) return {label:"Earlier check finishing",detail:"Its results will not be applied to the newly checked target."};
-  if (state.job) return {label:checkList[state.job.kind].short+" in progress",detail:state.job.cancelRequested?"Cancellation requested. Waiting for the host result.":"The host is checking this target. You can stop the check."};
+  if (state.job) return {label:checkList[state.job.kind].short+" in progress",
+    detail:quickCheckProgress(state.job,"The host is checking this target. You can stop the check.").detail};
   if (state.checkCancellationPending) return {label:"Finishing a cancellation request",detail:"Wait for the host to acknowledge the request before starting another operation."};
   if (state.hostBusy) return {label:"Host operation in progress",detail:"Open System checks to follow the active operation."};
   if (Object.hasOwn(inferenceActivities,state.inferenceActivity)) return inferenceActivities[state.inferenceActivity];
@@ -123,12 +124,14 @@ export function overviewActivity(state) {
 }
 export function overview(state, targetMarkup="", activity=overviewActivity(state), {guideStorageNotice="",welcomeDismissDisabled=false}={}) {
   const guideLabel=state.guide.finished?"Reopen the guide":state.guide.skipped||state.guide.step?"Resume guided setup":"Open guided setup";
+  const stop=state.job?quickCheckProgress(state.job):null;
   return controlRoom({target:scopeName(state),runtime:runtimeTitle(state),detail:state.runtime.detail,tone:runtimeBadgeClass(state),
     source:"Bundled manifest",count:overviewCatalogLabel(state),guideLabel,guideStep:state.guide.step+1,guideTotal:guideSteps.length,
     guideTitle:guideSteps[state.guide.step],guideFinished:state.guide.finished,showWelcome:!state.guide.finished&&!state.guide.skipped&&!state.guide.step,
     guideStorageNotice,welcomeDismissDisabled,inventory:overviewInventory(state)??undefined,activity,
     primaryMarkup:button("Check installed components","check","verify","primary","shield",!canRunChecks(state))
-      +'<button type="button" class="button ghost" data-action="cancel" id="overview-cancel-check"'+(state.job?'':' hidden')+(state.job?.cancelPending||state.job?.cancelRequested?' disabled':'')+'>Cancel check</button>',
+      +'<button type="button" class="button ghost" data-action="cancel" id="overview-cancel-check"'
+      +(stop?' aria-disabled="'+stop.pending+'"':' hidden')+'>'+(stop?.label??"Cancel check")+'</button>',
     browseMarkup:go("Browse components","components","ghost","arrow"),refreshMarkup:refresh(state),targetMarkup});
 }
 
@@ -210,11 +213,11 @@ function resultGuidance(result, hasMissing) {
     + " Refresh the runtime or try again.";
 }
 
-export function quickCheckProgress(job) {
+export function quickCheckProgress(job,running="Waiting for the CLI to finish. You can use the other views while it runs.") {
   const pending=job.cancelPending||job.cancelRequested;
   return {pending,label:job.cancelRequested?"Stopping…":job.cancelPending?"Requesting cancellation…":"Cancel check",
     detail:job.cancelError||(job.cancelRequested?"Waiting for the check to stop.":job.cancelPending
-      ?"Waiting for the cancellation request to be accepted.":"Waiting for the CLI to finish. You can use the other views while it runs.")};
+      ?"Waiting for the cancellation request to be accepted.":running)};
 }
 
 export function operation(state) {

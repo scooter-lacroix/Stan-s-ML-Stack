@@ -256,6 +256,82 @@ async function verifyQuickCheckVisits({newPage,origin},width,height) {
   } finally { await page.close(); }
 }
 
+// Real keyboard/pointer events; the CLI result and cancel replies are inert.
+async function verifyOverviewStop({newPage,origin},width,height) {
+  const forcedColors=width===600?"active":"none";
+  const page=await newPage({viewport:{width,height},forcedColors},{deferOverviewInventory:true,deferQuickCancel:true,smoke:false});
+  const stop=page.locator("#overview-cancel-check"), main=page.locator("#view");
+  const detail=page.locator("#overview-activity-detail");
+  const requests=()=>page.evaluate(()=>window.fixtureCalls.filter(([command])=>command==="cancel_check").length);
+  try {
+    await page.goto(origin+"/?quick-check-visit=cancel#overview");
+    await page.getByRole("button",{name:"CLI detected",exact:true}).waitFor();
+    await page.getByRole("button",{name:"Check installed components",exact:true}).press("Enter");
+    await page.waitForFunction(()=>typeof window.finishOverviewInventory==="function");
+    await page.keyboard.press("Tab");
+    await stop.evaluate(button=>{
+      window.fixtureOverviewStop=button;
+      window.fixtureStopClicks=[];
+      button.addEventListener("click",event=>window.fixtureStopClicks.push({
+        trusted:event.isTrusted, pointer:event.detail>0,
+      }));
+    });
+    const sameFocused=()=>stop.evaluate(button=>button===window.fixtureOverviewStop && document.activeElement===button);
+    assert.equal(await sameFocused(),true);
+
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(()=>typeof window.finishQuickCancel==="function");
+    assert.equal(await stop.getAttribute("aria-disabled"),"true");
+    assert.equal(await stop.textContent(),"Requesting cancellation…");
+    assert.equal(await detail.textContent(),"Waiting for the cancellation request to be accepted.");
+    assert.equal(await sameFocused(),true);
+    assert.deepEqual(await stop.evaluate(button=>({
+      cursor:getComputedStyle(button).cursor, transform:getComputedStyle(button).transform,
+      forced:matchMedia("(forced-colors: active)").matches,
+    })),{cursor:"not-allowed",transform:"none",forced:forcedColors==="active"});
+    await page.keyboard.press("Enter");
+    await stop.scrollIntoViewIfNeeded();
+    const bounds=await stop.boundingBox();
+    assert.ok(bounds);
+    await page.mouse.click(bounds.x+bounds.width/2,bounds.y+bounds.height/2);
+    assert.deepEqual(await page.evaluate(()=>window.fixtureStopClicks),[
+      {trusted:true,pointer:false},{trusted:true,pointer:false},{trusted:true,pointer:true},
+    ]);
+    assert.equal(await requests(),1,"pending keyboard and pointer attempts must not start another cancellation");
+
+    await page.evaluate(()=>window.finishQuickCancel(false));
+    await page.waitForFunction(text=>document.getElementById("overview-activity-detail").textContent===text,"Fixture cancellation was refused.");
+    assert.equal(await stop.getAttribute("aria-disabled"),"false");
+    assert.equal(await stop.textContent(),"Cancel check");
+    assert.equal(await sameFocused(),true);
+    await page.locator('nav [data-route="components"]').press("Enter");
+    await page.getByRole("main",{name:titles.components,exact:true}).waitFor();
+    await page.locator('nav [data-route="overview"]').press("Enter");
+    await page.getByRole("main",{name:titles.overview,exact:true}).waitFor();
+    assert.equal(await detail.textContent(),"Fixture cancellation was refused.");
+    assert.equal(await stop.evaluate(button=>button!==window.fixtureOverviewStop),true);
+    assert.equal(await requests(),1,"route return must not retry");
+    assert.equal(await main.evaluate(node=>document.activeElement===node),true);
+    await page.keyboard.press("Tab");
+    assert.equal(await stop.evaluate(node=>document.activeElement===node),true);
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(()=>typeof window.finishQuickCancel==="function");
+    await page.evaluate(()=>window.finishQuickCancel(true));
+    await page.waitForFunction(text=>document.getElementById("overview-activity-detail").textContent===text,"Waiting for the check to stop.");
+    assert.equal(await stop.textContent(),"Stopping…");
+    assert.equal(await stop.getAttribute("aria-disabled"),"true");
+    assert.equal(await stop.evaluate(node=>document.activeElement===node),true);
+    assert.equal(await requests(),2);
+    assert.equal(await page.locator("#announcement").textContent(),"Cancellation requested. Waiting for the check to stop.");
+
+    await page.evaluate(()=>window.finishOverviewInventory(null));
+    await stop.waitFor({state:"hidden"});
+    await page.waitForFunction(()=>document.getElementById("announcement").textContent==="Installation verification cancelled.");
+    assert.equal(await main.evaluate(node=>document.activeElement===node),true,"settlement must not focus a previous visit's launcher");
+    assert.equal(await requests(),2);
+  } finally { await page.close(); }
+}
+
 // Arm before the real key, not from a hashchange listener on Window: the
 // browser's at-target dispatch can invoke the App before the later listener.
 function observeCatalogVisibility() {
@@ -467,6 +543,9 @@ export async function verifyRouteFocus({newPage,origin}) {
         await verifyComponentsVisibilityCustody(page,origin,width,height);
       }
     } finally { await page.close(); }
-    if (!bridge.platform && (width===600||width===1600)) await verifyQuickCheckVisits({newPage,origin},width,height);
+    if (!bridge.platform && (width===600||width===1600)) {
+      await verifyQuickCheckVisits({newPage,origin},width,height);
+      await verifyOverviewStop({newPage,origin},width,height);
+    }
   }
 }

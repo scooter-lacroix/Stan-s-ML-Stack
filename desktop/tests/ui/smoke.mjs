@@ -382,10 +382,18 @@ const runAll = async () => {
                 })};
               }
               if (args.kind === "verify") {
-                if (config.deferOverviewInventory) return new Promise(resolve=>{
+                if (config.deferOverviewInventory) return new Promise((resolve,reject)=>{
                   if (window.finishOverviewInventory) throw Error("Only one inventory check can be pending.");
+                  if (config.deferQuickCancel) pending={resolve,reject};
                   window.finishOverviewInventory=items=>{
                     delete window.finishOverviewInventory;
+                    if (config.deferQuickCancel) {
+                      pending=undefined;
+                      if (items===null) {
+                        reject({kind:"canceled",message:"Check canceled."});
+                        return;
+                      }
+                    }
                     const passed=items.filter(item=>item.installed).length,failed=items.length-passed;
                     resolve({ok:failed===0,exitCode:failed===0?0:1,
                       output:JSON.stringify({mode:"full",items,passed,failed,total:items.length,all_passed:failed===0})});
