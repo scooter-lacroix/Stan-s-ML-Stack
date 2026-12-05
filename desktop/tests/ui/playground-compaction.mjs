@@ -203,6 +203,30 @@ export async function testPlaygroundCompaction({test,role,text,calls,fire,expect
     assert.equal(await next.getAttribute("aria-disabled"),"true");
     assert.equal(await text(earlier,"Reply 1").count(),0);
     assert.equal(await messages(page).count(),2);
+    async function returnFromServices(){
+      await role(page,"Open Inference services","link").press("Enter");
+      await page.getByRole("heading",{name:"Inference services",exact:true,level:1}).waitFor();
+      await archive.waitFor({state:"detached"});
+      const nav=page.locator("#inference-nav");
+      if(!(await nav.evaluate(node=>node.open)))await nav.locator("summary").press("Enter");
+      await nav.locator('a[data-route="playground"]').press("Enter");
+      await prompt(page).waitFor();
+    }
+    await returnFromServices();
+    await text(earlier,"Reply 3").waitFor();
+    assert.equal(await archive.evaluate(node=>node.open),true);
+    assert.equal(await page.locator("#view").evaluate(node=>node===document.activeElement),true,
+      "The route landmark retains keyboard focus; reopening reading details cannot take it.");
+    assert.equal(await archive.locator("#inference-chat-archive-page").textContent(),"Messages 5 to 6 of 6.");
+    assert.equal(await prompt(page).inputValue(),"Keep this separate draft.");
+    await archive.locator("summary").press("Enter");
+    await page.waitForFunction(()=>document.querySelector("#inference-chat-archive-items").childElementCount===0);
+    await returnFromServices();
+    assert.equal(await archive.evaluate(node=>node.open),false);
+    assert.equal(await earlier.locator("li").count(),0);
+    await archive.locator("summary").press("Enter");
+    await text(earlier,"Reply 3").waitFor();
+    assert.equal(await archive.locator("#inference-chat-archive-page").textContent(),"Messages 5 to 6 of 6.");
     await role(page,"Clear conversation").press("Enter");
     const clear=role(page,"Clear this conversation?","dialog");
     await role(clear,"Clear earlier originals only").press("Enter");

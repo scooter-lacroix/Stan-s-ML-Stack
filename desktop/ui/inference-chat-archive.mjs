@@ -14,14 +14,14 @@ export const archiveMarkup=`
 
 const pageSize=4;
 export function createChatArchive({records,renderRow,restoreFocus}) {
-  let nodes=null, page=0, count=0, mountedVersion=-1, readPage=-1;
-  function paint(){
+  let nodes=null, page=0, count=0, mountedVersion=-1, readPage=-1, resumeOpen=false;
+  function paint(refresh=false){
     if(!nodes)return;
     if(!nodes.details.open||!count){
       if(readPage!==-1){nodes.list.replaceChildren();nodes.page.textContent="";readPage=-1;}
       return;
     }
-    if(readPage===page)return;
+    if(readPage===page&&!refresh)return;
     readPage=page;
     const start=page*pageSize,end=Math.min(start+pageSize,count);
     const fragment=document.createDocumentFragment();
@@ -40,19 +40,19 @@ export function createChatArchive({records,renderRow,restoreFocus}) {
     mountedVersion=value;
     nodes.details.hidden=!value;
     nodes.title.textContent=value?"Earlier messages ("+value+", reading only)":"Earlier messages";
-    if(!value)nodes.details.open=false;
-    page=Math.min(page,Math.max(0,Math.ceil(value/pageSize)-1));readPage=-1;
-    nodes.list.replaceChildren();
-    nodes.page.textContent="";
-    paint();
+    if(!value){resumeOpen=false;nodes.details.open=false;}
+    page=Math.min(page,Math.max(0,Math.ceil(value/pageSize)-1));
+    paint(true);
     if(hideFocused)restoreFocus();
   }
   return {
     mount(root,signal){
       const get=id=>root.querySelector("#inference-chat-archive"+id);
       nodes={details:get(""),title:get("-title"),list:get("-items"),back:get("-back"),next:get("-next"),page:get("-page")};
-      mountedVersion=-1;readPage=-1;page=0;
-      nodes.details.addEventListener("toggle",paint,{signal});
+      mountedVersion=-1;readPage=-1;
+      nodes.details.addEventListener("toggle",()=>paint(),{signal});
+      // Only the same in-memory conversation can resume its reading view.
+      if(resumeOpen)nodes.details.open=true;
       nodes.back.addEventListener("click",event=>{
         if(event.isTrusted&&page>0){page--;paint();}
       },{signal});
@@ -61,6 +61,13 @@ export function createChatArchive({records,renderRow,restoreFocus}) {
       },{signal});
     },
     update,
-    unmount(){nodes=null;count=0;mountedVersion=-1;readPage=-1;}
+    reset(){
+      page=0;resumeOpen=false;
+      update(0);
+    },
+    unmount(){
+      if(nodes)resumeOpen=count>0&&nodes.details.open;
+      nodes=null;count=0;mountedVersion=-1;readPage=-1;
+    }
   };
 }

@@ -202,7 +202,8 @@ function shell() {
 
 export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()=>{}}) {
   let visit=null,context={},review=null,pending=null,active=null,last=null,page=null,cursor=null,anchor=null,rounds=2,expanded=false;
-  let historyFlight=null;
+  let historyFlight=null,historyPublication=null;
+  const historyStale=()=>Boolean(page&&page.publication!==historyPublication);
   const root=()=>visit?.root;
   const get=key=>root()?.querySelector("#eval-"+key);
   const act=kind=>root()?.querySelector('[data-eval="'+kind+'"]');
@@ -229,6 +230,11 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
     }
     field(get("rounds"),Boolean(active||review||pending));
     field(act("history"),Boolean(active||review||pending&&pending.kind!=="history"));
+    const refresh=act("history-refresh");
+    if(refresh){
+      const disabled=String(Boolean(active||pending));
+      if(refresh.getAttribute("aria-disabled")!==disabled)refresh.setAttribute("aria-disabled",disabled);
+    }
     field(act("start"),Boolean(!ready()||!review||review.plan.memory.requiresAcknowledgement&&!get("ack")?.checked));
     const panel=get("progress");panel.hidden=!active;
     if(active){
@@ -267,6 +273,16 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
     slot.innerHTML=last?'<h3 id="eval-result-title" tabindex="-1">Latest evaluation result</h3>'+detail(last.report,storage[last.storage]):"";
   }
   function friendlyDate(date){return new Date(date).toLocaleString();}
+  function drawHistoryFreshness(){
+    const actions=get("history-refresh-actions");
+    if(!actions)return;
+    const stale=historyStale();
+    if(actions.hidden===stale)actions.hidden=!stale;
+    write("history-freshness",!stale?"":
+      historyPublication.storage==="saved"?
+        "An evaluation was saved after this history was read. The receipts and any ranking below reflect the previous read.":
+        "A newer evaluation’s publication was not confirmed. The receipts and any ranking below may be out of date.");
+  }
   function drawHistory(origin=null){
     const panel=get("history");if(!panel)return;
     panel.hidden=!page;
@@ -278,6 +294,8 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
     const rankWarning=rank?.excludedReceipts?exclusion(rank.excludedReceipts,"")+
       " Their comparison scope is unknown.":"";
     panel.innerHTML='<h3 id="eval-history-title" tabindex="-1">Local evaluation history</h3><p class="quiet">Recipes and raw answers are not saved. The receipt stores exact run identity, rubric checks, timings and observed worker memory.</p>'+
+      '<p id="eval-history-freshness" role="status" class="quiet"></p><div id="eval-history-refresh-actions" class="actions" hidden>'+
+      button("history-refresh","Refresh this history view")+'</div>'+
       (pageWarning?'<p>'+esc(pageWarning)+'</p>':"")+
       (page.comparisonIssue?'<p>'+esc(comparisonIssues[page.comparisonIssue])+'</p>':"")+
       '<details'+historyPart("suite:"+page.suite.sha256)+'><summary>Fixed suite: '+esc(page.suite.version)+'</summary><p>These tasks verify only observable constraints, not visual quality, accessibility, general intelligence or game performance.</p><ul>'+
@@ -296,6 +314,7 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
           "Showing the best verified runs; local history is incomplete. ":
           "Showing the highest verified rubric scores for this recorded scope. ")+'This is not a speed or general-quality ranking. Equal scores are ties.</p>'+(rankWarning?'<p>'+esc(rankWarning)+'</p>':"")+'<ul>'+
         entries.map(run=>rankEntry(run,rank.cohortAnchor)).join("")+'</ul></section>':"");
+    drawHistoryFreshness();
     if(view)restoreHistory(panel,view,root()?.open);
   }
   function closeReview(invalidated=false){
@@ -308,19 +327,20 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
     if(owned)(invalidated?get("status"):act("preview"))?.focus({preventScroll:true});
     drawReview();changed();
   }
-  function load(before=null,nextAnchor=null,origin=null){
+  function load(before=null,nextAnchor=null,origin=null,refresh=false){
     if(pending||active)return;
     const existing=historyFlight;
     fail(null);
-    if(existing&&(existing.before!==before||existing.compareTo!==nextAnchor)){
+    if(existing&&(existing.before!==before||existing.compareTo!==nextAnchor||
+      existing.publication!==historyPublication)){
       write("status","A previous evaluation history read is still finishing. Try again shortly.");
       return;
     }
-    const flight=existing??{before,compareTo:nextAnchor,attachment:null};
+    const flight=existing??{before,compareTo:nextAnchor,publication:historyPublication,attachment:null};
     const request={kind:"history"};
     // One attachment owns delivery to the current mount; replacing it
     // does not add another promise reaction or retain a departed view.
-    flight.attachment={visit,request,origin};
+    flight.attachment={visit,request,origin,refresh};
     pending=request;controls();write("status","Reading local receipts…");
     if(!existing){
       historyFlight=flight;
@@ -338,7 +358,7 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
     if(historyFlight!==flight)return;
     historyFlight=null;
     if(!attached||!current(attached.visit)||pending!==attached.request)return;
-    const {visit:v,request,origin}=attached;
+    const {visit:v,request,origin,refresh}=attached;
     try{
       if(failure)throw failure.cause;
       const s=value?.suite,p=value?.page;
@@ -354,18 +374,22 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
         !int(r.excludedReceipts,0,Number.MAX_SAFE_INTEGER)||!Array.isArray(r.entries)||
         r.entries.length!==Math.min(12,r.matchingCompleteRuns)||!r.entries.every(row=>historyId(row.id)&&typeof row.model==="string"&&
           row.model.length<=160&&(row.modelVariant==null||validVariant(row.modelVariant))&&hash(row.modelSha256)&&int(row.checks,1,1000)&&int(row.passed,0,row.checks))))throw new Error("The comparable run receipt could not be verified.");
-      page={...p,suite:s};cursor=before;anchor=r?nextAnchor:null;
+      // An overlapping read can finish after a new save but cannot make
+      // its pre-publication snapshot current. Keep its exact cursor/anchor.
+      page={...p,suite:s,publication:flight.publication};cursor=before;anchor=r?nextAnchor:null;
       drawHistory(origin);
-      write("status",p.comparisonIssue?comparisonIssues[p.comparisonIssue]:
+      if(historyStale()){
+        if(get("status")?.textContent==="Reading local receipts…")write("status","");
+      }else write("status",p.comparisonIssue?comparisonIssues[p.comparisonIssue]:
         r?(r.excludedReceipts?"Comparable runs shown. Unverifiable receipts were excluded.":"Comparable runs shown."):
         p.excludedReceipts?"Local history loaded. Unverifiable receipts were excluded.":"Local history loaded.");
     }catch(cause){
       if(current(v)&&pending===request){
-        const owned=get("history")?.contains(document.activeElement);
-        // A failed directory/read contract cannot leave a prior board
-        // looking newly vouched for. Row refusals arrive as valid pages.
-        fail(errorText(cause),owned);write("status","");
-        page=null;cursor=null;anchor=null;drawHistory();
+        // A failed freshness retry keeps the explicitly stale snapshot and
+        // the same retry control. Ordinary reads never vouch for an old board.
+        const keep=refresh&&historyStale();
+        fail(errorText(cause),!keep&&get("history")?.contains(document.activeElement));write("status","");
+        if(!keep){page=null;cursor=null;anchor=null;drawHistory();}
       }
     }finally{if(pending===request)pending=null;if(current(v))controls();}
   }
@@ -412,6 +436,10 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
       const receipt=await invoke("inference_eval_run",{reviewId:plan.id,confirmed:true,memoryAcknowledged,events});
       if(!exactResult(receipt,plan))throw new Error("No result was verified for the reviewed model and suite.");
       last=receipt;
+      if(receipt.storage!=="notSaved"){
+        historyPublication={storage:receipt.storage};
+        drawHistoryFreshness();
+      }
       if(!current(visit)||!root()?.open)announce(states[receipt.report.state]+" model evaluation. "+storage[receipt.storage]);
     }catch(cause){error=errorText(cause);if(!current(visit)||!root()?.open)announce(error);}
     finally{
@@ -455,6 +483,7 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
           case "start":return void start(origin);
           case "cancel":return void cancel();
           case "history":return void load(null,null,origin);
+          case "history-refresh":if(historyStale())return void load(cursor,anchor,origin,true);break;
           case "newest":return void load(null,anchor,origin);
           case "older":return void load(page?.before,anchor,origin);
           case "rank":if(historyId(origin.dataset.id))return void load(cursor,origin.dataset.id,origin);

@@ -323,6 +323,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     if (paintTimer) {cancelAnimationFrame(paintTimer);paintTimer=0;}
     stopFollowing();savedTop=null;
     transcript=[];history=[];historyBytes=0;transcriptBytes=0;carriedNote=null;undoCompact=null;archiveEnd=0;archiveBytes=0;
+    archive.reset(); // Also retire reader state when the service changes off-route.
     if (!keepComposer) {
       draft="";settings={max:"",temperature:""};
       if (nodes) {nodes.prompt.value="";nodes.max.value="";nodes.temperature.value="";}

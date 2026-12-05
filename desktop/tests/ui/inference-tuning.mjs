@@ -128,10 +128,11 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
     let evaluation=null,evalRun=null,stored=null,refusals=1,holdEvalPreview=false,waitingPreview=null;
     fixture.evaluationPreviews=[];
     const damagedCursor="00000000000000000200-"+"b".repeat(32);
-    let historyMode="healthy",holdHistory=false,resumeHistory=null;
+    let historyMode="healthy",holdHistory=false,snapshotHistory=false,resumeHistory=null;
+    const savedHistoryFixture=[];
     fixture.historyRequests=[];
     fixture.setHistoryMode=mode=>{historyMode=mode;};
-    fixture.holdHistory=()=>{holdHistory=true;};
+    fixture.holdHistory=(snapshot=false)=>{holdHistory=true;snapshotHistory=snapshot;};
     fixture.historyWaiting=()=>resumeHistory!==null;
     fixture.releaseHistory=()=>{
       if(!resumeHistory)throw new Error("No held history reply.");
@@ -140,8 +141,12 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
     const historyReply=produce=>{
       if(!holdHistory)return produce();
       holdHistory=false;
+      // Existing controls can change the fixture before releasing it. This
+      // explicit mode instead captures the read before a later local save.
+      const captured=snapshotHistory?produce():null;
+      snapshotHistory=false;
       return new Promise((resolve,reject)=>{
-        resumeHistory=()=>{try{resolve(produce());}catch(error){reject(error);}};
+        resumeHistory=()=>{try{resolve(captured??produce());}catch(error){reject(error);}};
       });
     };
     fixture.holdEvaluationPreview=()=>{holdEvalPreview=true;};
@@ -154,8 +159,10 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
       if(!evalRun)throw new Error("No evaluation fixture is active.");
       const pending=evalRun;evalRun=null;
       const {plan}=pending, fp=plan.target.fingerprint;
+      const index=historyMode==="freshness"?savedHistoryFixture.length:0;
       const receipt={
-        id:"00000000000000000123-"+"a".repeat(32),startedMs:123,model:plan.target.model,modelVariant:swapVariant?
+        id:String(123+index).padStart(20,"0")+"-"+(10+index).toString(16).repeat(32),startedMs:123+index,
+        model:plan.target.model,modelVariant:swapVariant?
           {...plan.modelVariant,entryFile:"registered-Q8_0.gguf",filenameQuantization:"Q8_0"}:plan.modelVariant,
         state,cause:null,workerPeakRssBytes:1000,refusedContextTokens,
         identity:{origin:"ownedRustyLlama",suiteSha256:plan.suiteSha256,framing:plan.framing,sourceRevision:"b".repeat(40),
@@ -166,7 +173,10 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
         cases:state==="completed"?Array.from({length:plan.requests},(_,i)=>({taskId:taskIds[i%9],repeat:Math.floor(i/9)+1,
           reading:{score:{passed:counts[i%9],checks:counts[i%9]},inputTokens:32,outputTokens:64,elapsedUs:3000,firstTextUs:1000},unavailable:null})):[],
       };
-      if(state==="completed"&&save==="saved"&&!swapVariant)stored=receipt;
+      if(state==="completed"&&save==="saved"&&!swapVariant){
+        stored=receipt;
+        if(historyMode==="freshness")savedHistoryFixture.push(receipt);
+      }
       pending.end({reviewId:plan.id,report:receipt,storage:save});
     };
     const tuningInvoke=fixture.invoke.bind(fixture);
@@ -201,7 +211,18 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
           const {before,compareTo}=args.request;
           fixture.historyRequests.push({before,compareTo});
           return historyReply(()=>{
-            if(historyMode==="unsafeDirectory")throw new Error("The app-owned evaluation history directory could not be safely read.");
+            if(historyMode==="unsafeDirectory"||fixture.failNextHistory){
+              fixture.failNextHistory=false;
+              throw new Error("The app-owned evaluation history directory could not be safely read.");
+            }
+            if(historyMode==="freshness"){
+              const reports=[...savedHistoryFixture].reverse();
+              if(before!==null||(compareTo!==null&&!reports.some(row=>row.id===compareTo)))throw new Error("Wrong freshness history scope");
+              return {suite,page:{before:null,reports,excludedReceipts:0,comparisonIssue:null,ranking:compareTo?
+                {cohortAnchor:compareTo,matchingCompleteRuns:reports.length,excludedReceipts:0,
+                  entries:reports.map(row=>({id:row.id,model:row.model,modelVariant:row.modelVariant,
+                    modelSha256:row.identity.modelSha256,passed:84,checks:84}))}:null}};
+            }
             const alternative=historyMode==="variants"&&compareTo==="00000000000000000124-"+"b".repeat(32);
             if((before!==null&&before!==damagedCursor)||(compareTo!==null&&compareTo!==stored?.id&&!alternative))
               throw new Error("Wrong history scope");
@@ -381,6 +402,90 @@ async function verifyVariantAttribution() {
     assert.deepEqual(await page.evaluate(()=>window.tuningFixture.historyRequests.at(-1)),
       {before:null,compareTo:"00000000000000000124-"+"b".repeat(32)});
     await accessible(page,"Variant proof distinguishes two exact manifests for one repository");
+  }finally{await page.close();}
+}
+
+async function verifyEvaluationHistoryFreshness(){
+  const page=await open(600,false);
+  try{
+    const panel=page.locator("#tuning-evaluation"),history=panel.locator("#eval-history");
+    const freshness=panel.locator("#eval-history-freshness"),result=panel.locator("#eval-result");
+    const refresh=history.getByRole("button",{name:"Refresh this history view",exact:true});
+    const heading=history.getByRole("heading",{name:"Local evaluation history",exact:true});
+    const rank=history.getByRole("region",{name:"Comparable run leaderboard",exact:true});
+    const read=()=>page.evaluate(()=>window.tuningFixture.historyRequests);
+    const focus=locator=>locator.evaluate(node=>node===document.activeElement);
+    const preview=async()=>{
+      await button(page,"Review evaluation").press("Enter");
+      await panel.getByRole("heading",{name:"Review this model evaluation",exact:true}).waitFor();
+    };
+    const start=async()=>{
+      await button(page,"Start reviewed evaluation").press("Enter");
+      await panel.locator("#eval-progress-label").filter({hasText:/1 \/ 18 task attempts/}).waitFor();
+    };
+    const save=()=>page.evaluate(()=>window.tuningFixture.finishEvaluation("completed"));
+    const first={before:null,compareTo:null};
+    const anchor="00000000000000000123-"+"a".repeat(32);
+    const cohort={before:null,compareTo:anchor};
+    await model(page).waitFor();
+    await panel.locator(":scope > summary").press("Enter");
+    await page.evaluate(()=>window.tuningFixture.setHistoryMode("freshness"));
+    await button(page,"Show local history").press("Enter");
+    await history.getByText("No saved evaluations are on this page.",{exact:true}).waitFor();
+    await preview();await start();await save();
+    await result.getByText(/Saved in desktop history/).waitFor();
+    await freshness.filter({hasText:/saved after this history was read/}).waitFor();
+    assert.equal(await freshness.getAttribute("role"),"status");
+    assert.deepEqual(await read(),[first]);
+    await refresh.press("Enter");
+    await savedReceiptSummaries(savedReceiptRows(panel)).waitFor();
+    assert.equal(await focus(heading),true);
+    assert.equal(await freshness.textContent(),"");
+    assert.deepEqual(await read(),[first,first]);
+
+    const old=history.locator('[data-eval-history-part="receipt:'+anchor+'"]');
+    const oldSummary=old.locator(":scope > summary");
+    await openReceiptComparison(oldSummary);
+    await rank.getByText(/1 verified matching complete runs/).waitFor();
+    await preview();
+    await page.evaluate(()=>window.tuningFixture.holdHistory(true));
+    await openReceiptComparison(oldSummary);
+    await page.waitForFunction(()=>window.tuningFixture.historyWaiting());
+    await start();await save();
+    const outcome=result.getByRole("heading",{name:"Latest evaluation result",exact:true});
+    await freshness.filter({hasText:/previous read/}).waitFor();
+    assert.equal(await focus(outcome),true);
+    await page.evaluate(()=>window.tuningFixture.releaseHistory());
+    await page.waitForFunction(()=>document.querySelector('[data-eval="history-refresh"]')?.getAttribute("aria-disabled")==="false");
+    assert.match(await rank.textContent(),/1 verified matching complete runs/);
+    assert.match(await freshness.textContent(),/previous read/);
+    assert.equal(await focus(outcome),true);
+    assert.deepEqual(await read(),[first,first,cohort,cohort]);
+
+    await page.evaluate(()=>{window.tuningFixture.failNextHistory=true;});
+    await refresh.press("Enter");
+    await panel.locator("#eval-error").filter({hasText:/could not be safely read/}).waitFor();
+    assert.equal(await focus(refresh),true,"A failed current refresh retains the exact retry control.");
+    assert.match(await freshness.textContent(),/previous read/);
+    assert.match(await rank.textContent(),/1 verified matching complete runs/);
+
+    await page.evaluate(()=>window.tuningFixture.holdHistory());
+    await refresh.press("Enter");
+    await page.waitForFunction(()=>window.tuningFixture.historyWaiting());
+    assert.equal(await refresh.getAttribute("aria-disabled"),"true");
+    await page.keyboard.press("Tab"); // Fixed suite disclosure
+    await page.keyboard.press("Tab"); // Old receipt disclosure
+    assert.equal(await focus(oldSummary),true);
+    await page.keyboard.press("Tab");
+    const oldCases=old.locator(':scope > details[data-eval-history-part^="cases:"] > summary');
+    assert.equal(await focus(oldCases),true);
+    await page.evaluate(()=>window.tuningFixture.releaseHistory());
+    await rank.getByText(/2 verified matching complete runs/).waitFor();
+    assert.equal(await freshness.textContent(),"");
+    assert.equal(await refresh.isVisible(),false);
+    assert.equal(await focus(oldCases),true,"Exact receipt evidence owns focus after a successful refresh.");
+    assert.equal(await old.evaluate(node=>node.open),true);
+    assert.deepEqual(await read(),[first,first,cohort,cohort,cohort,cohort]);
   }finally{await page.close();}
 }
 
@@ -729,6 +834,7 @@ try {
   }
   await verifyLocalEvaluation();
   await verifyVariantAttribution();
+  await verifyEvaluationHistoryFreshness();
   console.log("Benchmark & Tune owned-worker UI fixture passed: no eligible target, bounds, explicit preview, focus and Escape, optional evidence, apply/revert, stale identity, cancellation and compact/wide layout.");
 } finally {
   await empty?.close();
