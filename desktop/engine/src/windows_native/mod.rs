@@ -138,7 +138,7 @@ impl ComponentOutcome {
                 retained,
                 format!("{name} removal completed."),
                 concat!(
-                    "The reviewed installation remains inactive. Its files were moved to the displayed ",
+                    "The reviewed installation remains inactive. Its files are in the displayed ",
                     "retained folder, not deleted. Other installations, system settings and PATH were not changed."
                 ).into(),
             ),
@@ -231,6 +231,8 @@ pub enum Operation {
     RestoreSelection,
     #[serde(rename = "finishRemoval")]
     FinishRemoval,
+    #[serde(rename = "finalizeRemovalReceipt")]
+    FinalizeRemovalReceipt,
 }
 
 #[cfg(any(windows, test))]
@@ -250,16 +252,23 @@ fn reviewed_revision<'a>(
     }
     match (op, revision) {
         (
-            Operation::FinishRemoval | Operation::RestoreSelection | Operation::Remove,
+            Operation::FinishRemoval
+            | Operation::FinalizeRemovalReceipt
+            | Operation::RestoreSelection
+            | Operation::Remove,
             Some(revision),
         ) if store::bound_revision(revision)
             || matches!(op, Operation::Remove) && revision == store::INITIAL_REVISION =>
         {
             Ok(Some(revision))
         }
-        (Operation::FinishRemoval | Operation::RestoreSelection | Operation::Remove, _) => {
-            Err("Check this PC and review the current selection or removal attempt first.")
-        }
+        (
+            Operation::FinishRemoval
+            | Operation::FinalizeRemovalReceipt
+            | Operation::RestoreSelection
+            | Operation::Remove,
+            _,
+        ) => Err("Check this PC and review the current selection or removal attempt first."),
         (_, None) => Ok(None),
         (_, Some(_)) => Err("A selection revision is not part of this operation."),
     }
@@ -350,6 +359,7 @@ mod availability_tests {
             Operation::Remove,
             Operation::RestoreSelection,
             Operation::FinishRemoval,
+            Operation::FinalizeRemovalReceipt,
         ] {
             assert_eq!(reviewed_revision("rocm", op, Some(bound)), Ok(Some(bound)));
             for invalid in [
@@ -368,6 +378,13 @@ mod availability_tests {
         assert!(matches!(
             serde_json::from_str::<Operation>(r#""finishRemoval""#),
             Ok(Operation::FinishRemoval)
+        ));
+        assert!(
+            reviewed_revision("rocm", Operation::FinalizeRemovalReceipt, Some("initial")).is_err()
+        );
+        assert!(matches!(
+            serde_json::from_str::<Operation>(r#""finalizeRemovalReceipt""#),
+            Ok(Operation::FinalizeRemovalReceipt)
         ));
         for op in [Operation::Install, Operation::Verify] {
             assert_eq!(reviewed_revision("rocm", op, None), Ok(None));

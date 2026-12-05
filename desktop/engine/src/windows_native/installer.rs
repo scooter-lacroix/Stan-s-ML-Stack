@@ -116,6 +116,15 @@ pub(super) fn discover() -> Result<Discovery, String> {
                             selection_revision: found.revision,
                         }
                     },
+                    Ok(store::Inventory::RetainedReceipt(found)) => Status {
+                        id: r.id,
+                        status: "recoveryReceiptPending",
+                        detail: "The installation was already deactivated and its files are retained. Review its unfinished removal receipt before installing again.".into(),
+                        location: found.payload.parent().map(display),
+                        managed_generation: None,
+                        recovery_generation: Some(found.generation),
+                        selection_revision: found.revision,
+                    },
                     Ok(store::Inventory::RecoveryBlocked) => Status {
                         id: r.id,
                         status: "recoveryBlocked",
@@ -366,6 +375,7 @@ pub(super) async fn apply(
             | Operation::Remove
             | Operation::RestoreSelection
             | Operation::FinishRemoval
+            | Operation::FinalizeRemovalReceipt
     ) {
         Some(generation.ok_or("Check this PC and review the exact managed generation first.")?)
     } else {
@@ -452,27 +462,34 @@ pub(super) async fn apply(
             },
         });
     }
-    if matches!(op, Operation::FinishRemoval) {
+    if matches!(op, Operation::FinishRemoval | Operation::FinalizeRemovalReceipt) {
+        let receipt_only = matches!(op, Operation::FinalizeRemovalReceipt);
         let expected = expected.ok_or("Missing reviewed generation.")?.to_owned();
         let revision = reviewed_revision
             .ok_or("Missing reviewed removal attempt.")?
             .to_owned();
         let finished = run_blocking(move || {
             let _lease = lease;
-            let outcome =
-                store::finish_removal(&root, r.id, r.version, &expected, &revision, || {
-                    check_install_request(&cancel)
-                })?;
+            let check = || check_install_request(&cancel);
+            let outcome = if receipt_only {
+                store::finalize_removal_receipt(
+                    &root, r.id, r.version, &expected, &revision, check,
+                )?
+            } else {
+                store::finish_removal(&root, r.id, r.version, &expected, &revision, check)?
+            };
             Ok::<_, PreparationError>((outcome, expected, revision))
         })
         .await;
         let (outcome, generation, revision) = match finished {
             Ok(finished) => finished,
             Err(PreparationError::Canceled) => {
-                return Ok(canceled_before_publication(
-                    "The previous selection remains inactive. This attempt did not move any installation files.",
-                )
-                .into());
+                let detail = if receipt_only {
+                    "The removal receipt and the retained installation files were not changed."
+                } else {
+                    "The previous selection remains inactive. This attempt did not move any installation files."
+                };
+                return Ok(canceled_before_publication(detail).into());
             }
             Err(PreparationError::Failed(error)) => return Err(error),
         };

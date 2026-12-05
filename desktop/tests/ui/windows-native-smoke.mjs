@@ -1160,8 +1160,9 @@ export async function verifyNativeRemovalCompletion({newPage,origin,audit,noOver
         assert.equal(await install.count(),0);
         assert.equal(await verify.isDisabled(),true);
         await button(report,"Check this PC before taking another action").press("Enter");
-        await install.waitFor();
-        assert.equal(await install.isEnabled(),true);
+        await button(detail,"Review removal receipt").waitFor();
+        assert.equal(await open.count(),0,"A moved payload cannot offer original-selection recovery.");
+        assert.equal(await install.count(),0,"An unconfirmed retained receipt is not a clean install state.");
       } else if (outcome==="mismatch") {
         await report.getByText("Removal completion could not be confirmed",{exact:true}).waitFor();
         assert.equal(await report.getByText(retained,{exact:true}).count(),0,"A different attempt cannot claim a retained location.");
@@ -1186,6 +1187,80 @@ export async function verifyNativeRemovalCompletion({newPage,origin,audit,noOver
       assert.equal((await command("windows_native_discover")).length,outcome==="cancelled"?1:2,
         "Only explicitly requested discovery may run.");
       assert.equal(await page.evaluate(()=>window.fixtureCalls.some(([name])=>name.startsWith("wsl_"))),false);
+    } finally {await page.close();}
+  }
+}
+
+// A fresh renderer has only the durable native discovery outcome, not a
+// previous removal dialog or operation promise.
+export async function verifyNativeRetainedReceipt({newPage,origin,audit,noOverflow}) {
+  const recipe=catalog.components[0],generation=hipGeneration,selectionRevision="4e".repeat(16);
+  const retained="C:/Fixture/"+Array(7).fill("long-owned-retention-prefix-".repeat(4)).join("/")+
+    "/HIP/removed-"+generation.slice("generation-".length);
+  assert.ok(retained.length>600);
+  const finding={id:recipe.id,status:"recoveryReceiptPending",recoveryGeneration:generation,
+    selectionRevision,location:retained,detail:"Files are already retained; only the removal receipt remains."};
+  const result={ok:true,summary:"Fixture receipt finalized.",location:retained,managedGeneration:generation,selectionRevision};
+  for (const width of [600,1440]) {
+    const page=await newPage({viewport:{width,height:width===600?480:900},reducedMotion:"reduce",
+      ...(width===600?{forcedColors:"active"}:{})},{platform:"windows",smoke:false,native:{schema:1,components:[recipe]},
+      nativeFindings:[finding],nativeReceiptFinalization:width===600?result:{...result,location:"C:/Fixture/WrongFolder"}});
+    try {
+      await page.goto(origin+"/#components");
+      const button=(root,name)=>root.getByRole("button",{name,exact:true});
+      const command=name=>page.evaluate(name=>window.fixtureCalls.filter(([cmd])=>cmd===name),name);
+      assert.equal((await command("windows_native_apply")).length,0);
+      assert.equal((await command("windows_native_discover")).length,0);
+      await button(page.locator("#library-native-action"),"Check this PC").press("Enter");
+      const detail=await inspectComponent(page,recipe.name);
+      const review=button(detail,"Review removal receipt"),install=button(detail,recipe.installLabel);
+      const verify=button(detail,"Verify "+recipe.name);
+      await detail.getByText(retained,{exact:true}).waitFor();
+      assert.equal(await install.count(),0);
+      assert.equal(await verify.isDisabled(),true);
+      assert.equal(await button(detail,"Review selection recovery").count(),0);
+      const dialog=page.getByRole("dialog",{name:"Review removal receipt",exact:true});
+      const cancel=button(dialog,"Cancel"),finalize=button(dialog,"Finalize removal receipt");
+      await review.press("Enter");
+      await dialog.waitFor();
+      assert.equal(await cancel.evaluate(node=>node===document.activeElement),true);
+      await dialog.getByText(retained,{exact:true}).waitFor();
+      await dialog.getByText(/does not move or restore them/).waitFor();
+      assert.equal(await button(dialog,"Restore selection").count(),0);
+      assert.equal(await button(dialog,"Finish removal and keep files").count(),0);
+      await finalize.evaluate(node=>node.click());
+      assert.deepEqual(await command("windows_native_apply"),[]);
+      if (width===600) {
+        await noOverflow(page,"Windows receipt-only recovery review at 600 CSS px");
+        await audit(page,"Windows receipt-only recovery review in forced colours");
+      }
+      await finalize.press("Enter");
+      await page.waitForFunction(()=>typeof window.finishNativeApply==="function");
+      assert.deepEqual(await command("windows_native_apply"),[
+        ["windows_native_apply",{id:recipe.id,operation:"finalizeRemovalReceipt",generation,selectionRevision}]
+      ],"The reviewed request carries exact generation and attempt identity only, never a path.");
+      const stop=button(page.getByRole("region",{name:"Native operation",exact:true}),"Cancel native operation");
+      await stop.focus();
+      await page.evaluate(()=>window.finishNativeApply());
+      const report=page.getByRole("region",{name:"Last native operation",exact:true});
+      if (width===600) {
+        await report.getByText("Removal receipt finalized",{exact:true}).waitFor();
+        await report.getByText(retained,{exact:true}).waitFor();
+        assert.equal(await report.evaluate(node=>node===document.activeElement),true);
+        assert.equal(await install.count(),0);
+        await button(report,"Check this PC before installing again").press("Enter");
+        await install.waitFor();
+      } else {
+        await report.getByText("Removal receipt could not be finalized",{exact:true}).waitFor();
+        assert.equal(await report.getByText("C:/Fixture/WrongFolder",{exact:true}).count(),0);
+        assert.equal(await report.getByText("Removal receipt finalized",{exact:true}).count(),0);
+        await button(report,"Check this PC before retrying").press("Enter");
+        await review.waitFor();
+        assert.equal(await install.count(),0);
+      }
+      assert.equal(await verify.isDisabled(),true);
+      assert.equal((await command("windows_native_apply")).length,1);
+      assert.equal((await command("windows_native_discover")).length,2);
     } finally {await page.close();}
   }
 }
