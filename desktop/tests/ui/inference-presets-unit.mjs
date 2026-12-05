@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {createPresetStorage,makePreset,presetCapacity,presetKey,restoredPreset} from "../../ui/inference-presets.mjs";
+import {createPresetStorage,makePreset,presetCapacity,presetKey,presetRuntimeError,restoredPreset} from "../../ui/inference-presets.mjs";
 const digits=(digit,n)=>digit.repeat(n);
 const model={label:"owner/local-model",revision:digits("b",40),variantId:"variant-"+digits("c",64),id:"gguf-"+digits("c",64)};
 const artifact={backend:"rustyLlama",state:"available",provenance:{revision:digits("a",40),version:"Pinned runtime",artifactSha256:digits("f",64),verification:"pinnedArtifact"},
@@ -65,4 +65,18 @@ test("rejects stale runtime, CPU capacity, target and immutable model identity w
   assert.match(restoredPreset(input,"linux",[constrained],model).error,/CPU thread count/);
   assert.match(restoredPreset(input,"linux",[artifact],{...model,revision:digits("d",40)}).error,/revision and variant/);
   assert.match(restoredPreset(input,"linux",[artifact],{...model,variantId:"variant-"+digits("d",64)}).error,/revision and variant/);
+});
+
+test("runtime precheck needs no model and preserves exact numeric choices",()=>{
+  const exact=preset("Pinned limits",{contextSize:2048,gpuLayers:0,cpuThreads:8});
+  assert.equal(presetRuntimeError(exact,"linux",artifact),"");
+  const reduced={...artifact,options:artifact.options.map(option=>option.key==="cpuThreads"?{...option,max:4}:option)};
+  assert.match(presetRuntimeError(exact,"linux",reduced),/CPU thread count/);
+  assert.match(restoredPreset(exact,"linux",[reduced],null).error,/CPU thread count/,
+    "A known invalid runtime option is reported before any model-dependent validation.");
+  const mismatched={...reduced,provenance:{...artifact.provenance,artifactSha256:digits("e",64)}};
+  assert.match(presetRuntimeError(exact,"linux",mismatched),/exact saved runtime/);
+  assert.match(presetRuntimeError(exact,"wsl2",artifact),/native Linux/);
+  assert.match(restoredPreset(exact,"linux",[artifact],null).error,/exact saved model/);
+  assert.deepEqual(exact.settings,{contextSize:2048,gpuLayers:0,cpuThreads:8});
 });

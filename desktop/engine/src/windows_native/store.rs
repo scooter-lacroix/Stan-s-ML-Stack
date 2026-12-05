@@ -43,7 +43,7 @@ fn load(path: &Path) -> Result<Ready, String> {
 fn generation_suffix(tail: &str) -> bool {
     tail.len() == 16 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
 }
-fn generation(name: &str) -> bool {
+pub(super) fn generation(name: &str) -> bool {
     name.strip_prefix("generation-")
         .is_some_and(generation_suffix)
 }
@@ -205,6 +205,19 @@ pub(super) fn selected_exact(
     }
     Ok(found)
 }
+/// Under the caller's version lease, distinguish a known former
+/// generation from unreadable selection evidence. Do not verify or move it.
+pub(super) fn selected_generation_for_verification(
+    dir: &Path,
+    id: &str,
+    version: &str,
+    expected: &str,
+) -> Result<Option<PathBuf>, String> {
+    Ok(selected(dir, id, version)?
+        .filter(|(generation, _)| generation == expected)
+        .map(|(_, payload)| payload))
+}
+
 /// The caller holds this version's operation lease for the whole check.
 /// Unlike discovery this does not acquire another lease or scan tombs.
 /// Only a proved absence or different selection is `None`; unreadable or
@@ -675,6 +688,11 @@ mod tests {
             .unwrap();
         assert!(selected_exact(&root, "rocm", "10.2.0", &first_id).is_err());
         assert!(
+            selected_generation_for_verification(&root, "rocm", "10.2.0", &first_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
             first.exists(),
             "A stale verification must not deactivate the old payload."
         );
@@ -687,8 +705,20 @@ mod tests {
                 .1,
             second
         );
+        assert_eq!(
+            selected_generation_for_verification(&root, "rocm", "10.2.0", &second_id).unwrap(),
+            Some(second)
+        );
         remove(&root, "rocm", "10.2.0", &second_id, INITIAL_REVISION).unwrap();
         assert!(selected_exact(&root, "rocm", "10.2.0", &second_id).is_err());
+        assert!(
+            selected_generation_for_verification(&root, "rocm", "10.2.0", &second_id)
+                .unwrap()
+                .is_none()
+        );
+        // An unreadable pointer is not proof of an absent or replaced selection.
+        std::fs::write(root.join("current.json"), b"inert invalid receipt").unwrap();
+        assert!(selected_generation_for_verification(&root, "rocm", "10.2.0", &second_id).is_err());
     }
 
     const RECOVERY_ID: &str = "rocm";

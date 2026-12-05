@@ -118,6 +118,10 @@ pub struct ComponentOutcome {
     selection_revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     invalidated_selection_revision: Option<String>,
+    /// The exact non-graphics generation a Verify could positively determine
+    /// was no longer selected. Unreadable state does not produce this fact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invalidated_managed_generation: Option<String>,
 }
 #[cfg(any(windows, test))]
 impl ComponentOutcome {
@@ -126,6 +130,23 @@ impl ComponentOutcome {
             result: graphics_selection_changed(generation),
             selection_revision: None,
             invalidated_selection_revision: Some(selection_revision.to_owned()),
+            invalidated_managed_generation: None,
+        }
+    }
+
+    fn stale_managed_selection(generation: &str) -> Self {
+        Self {
+            result: Outcome {
+                ok: false,
+                summary: "The reviewed generation is no longer selected.".into(),
+                detail: "Nothing was run. Check this PC to see the current installation before taking another action.".into(),
+                location: None,
+                cancelled: None,
+                managed_generation: None,
+            },
+            selection_revision: None,
+            invalidated_selection_revision: None,
+            invalidated_managed_generation: Some(generation.to_owned()),
         }
     }
 }
@@ -149,6 +170,7 @@ impl From<Outcome> for ComponentOutcome {
             result,
             selection_revision: None,
             invalidated_selection_revision: None,
+            invalidated_managed_generation: None,
         }
     }
 }
@@ -318,6 +340,24 @@ mod availability_tests {
     }
 
     #[test]
+    fn stale_managed_selection_has_its_own_exact_non_mutating_receipt() {
+        let generation = "generation-A9z0V1q2KsA6xp7L";
+        let value =
+            serde_json::to_value(ComponentOutcome::stale_managed_selection(generation)).unwrap();
+        assert_eq!(value["invalidatedManagedGeneration"], generation);
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["location"], serde_json::Value::Null);
+        for other in [
+            "cancelled",
+            "managedGeneration",
+            "selectionRevision",
+            "invalidatedSelectionRevision",
+        ] {
+            assert!(value.get(other).is_none());
+        }
+    }
+
+    #[test]
     fn selection_attestation_is_flattened_without_altering_other_receipts() {
         let result = |revision| ComponentOutcome {
             result: Outcome {
@@ -330,6 +370,7 @@ mod availability_tests {
             },
             selection_revision: revision,
             invalidated_selection_revision: None,
+            invalidated_managed_generation: None,
         };
         let revision = "1234567890abcdef1234567890abcdef";
         let proof = serde_json::to_value(result(Some(revision.into()))).unwrap();
@@ -338,6 +379,7 @@ mod availability_tests {
         assert!(proof.get("result").is_none());
         assert_eq!(proof["managedGeneration"], "generation-0123456789ABCDEF");
         assert!(plain.get("selectionRevision").is_none());
+        assert!(plain.get("invalidatedManagedGeneration").is_none());
         assert_eq!(plain["ok"], true);
     }
 

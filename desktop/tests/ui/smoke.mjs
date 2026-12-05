@@ -14,7 +14,7 @@ import {verifyRouteFocus} from "./route-focus.mjs";
 import {verifyStableRuntimeViews} from "./runtime-view.mjs";
 import {verifyTemporalAdapterRevocation,verifyTemporalStage} from "./temporal-controls.mjs";
 import {hostLibraryFilters,verifyLibraryFilterStatus,verifyLibraryReplacement} from "./library-view.mjs";
-import {verifyGraphicsSelectionOccurrence,verifyGraphicsVerificationOccurrence,verifyNativeManagement,verifyNativeReviewHistory,verifyNativeSelectionRecovery,verifyNativeStageCredits,verifyNativeWindows,verifyResidualStage} from "./windows-native-smoke.mjs";
+import {verifyGraphicsSelectionOccurrence,verifyGraphicsVerificationOccurrence,verifyManagedVerificationRediscovery,verifyNativeManagement,verifyNativeReviewHistory,verifyNativeSelectionRecovery,verifyNativeStageCredits,verifyNativeWindows,verifyResidualStage} from "./windows-native-smoke.mjs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -127,6 +127,17 @@ const runAll = async () => {
             !/^[a-f0-9]{32}$/.test(config.rotatedGraphicsSelection))throw Error("Invalid fixture restoration.");
           nativeFindings.set(selected.id,{...selected,selectionRevision:config.rotatedGraphicsSelection});
         };
+        const replacement=config.replacementManagedSelection;
+        let formerManagedSelection;
+        if (replacement) window.replaceManagedSelectionForFixture=()=>{
+          const selected=nativeFindings.get(replacement.id);
+          if (selected?.status!=="present" || replacement.id==="amd-nr-stage" ||
+              replacement.status!=="present" || selected.managedGeneration===replacement.managedGeneration ||
+              !/^generation-[a-zA-Z0-9]{16}$/.test(replacement.managedGeneration))
+            throw Error("Invalid fixture selection replacement.");
+          formerManagedSelection=selected;
+          nativeFindings.set(replacement.id,replacement);
+        };
         const validGraphicsRevision=value=>value==="initial"||(typeof value==="string"&&/^[a-f0-9]{32}$/.test(value));
         const staleGraphics=request=>({ok:false,summary:"The reviewed graphics selection changed.",
           detail:"No result was published. Check this PC, then verify a backend for the current installation.",
@@ -221,6 +232,11 @@ const runAll = async () => {
                 throw Error("Unexpected fixture graphics selection revision.");
               }
               if (request.operation!=="install" && (selected?.status!=="present" || selected.managedGeneration!==request.generation)) {
+                if (request.operation==="verify" && !graphicsVerification &&
+                    formerManagedSelection?.id===request.id && formerManagedSelection.managedGeneration===request.generation &&
+                    selected===replacement) return {ok:false,summary:"The reviewed generation is no longer selected.",
+                  detail:"Nothing was run. Check this PC to see the current installation before taking another action.",
+                  location:null,invalidatedManagedGeneration:request.generation};
                 throw "Fixture generation changed since review.";
               }
               if (config.deferNativeApply) return new Promise(resolve => {
@@ -1228,6 +1244,7 @@ const runAll = async () => {
     await verifyNativeWindows({newPage,origin,audit,screenshot,noOverflow});
     await verifyNativeManagement({newPage,origin,audit,screenshot,noOverflow});
     await verifyNativeSelectionRecovery({newPage,origin,audit,noOverflow});
+    await verifyManagedVerificationRediscovery({newPage,origin});
     await verifyNativeReviewHistory({newPage,origin});
     await verifyResidualStage({newPage,origin,audit,screenshot,noOverflow});
     await verifyGraphicsSelectionOccurrence({newPage,origin});

@@ -1220,6 +1220,49 @@ export async function verifyNativeSelectionRecovery({newPage,origin,audit,noOver
   } finally {await page.close();}
 }
 
+export async function verifyManagedVerificationRediscovery({newPage,origin}) {
+  const recipe=catalog.components[0], previous=findings[0];
+  const replacement={...previous,managedGeneration:"generation-B9z0V1q2KsA6xp7L",location:"C:/Fixture/RustyStack/Replacement",
+    detail:"A different reviewed generation was detected."};
+  const page=await newPage({viewport:{width:600,height:480},reducedMotion:"reduce"},{
+    platform:"windows",smoke:false,native:{schema:1,components:[recipe]},nativeFindings:[previous],
+    replacementManagedSelection:replacement
+  });
+  const action=(scope,name)=>scope.getByRole("button",{name,exact:true});
+  const calls=()=>page.evaluate(()=>window.fixtureCalls);
+  try {
+    await page.goto(origin+"/#components");
+    await action(page.locator("#library-native-action"),"Check this PC").press("Enter");
+    const detail=await inspectComponent(page,recipe.name);
+    const verify=action(detail,"Verify "+recipe.name);
+    await verify.waitFor();
+    await page.evaluate(()=>window.replaceManagedSelectionForFixture());
+    await verify.press("Enter");
+    const report=page.getByRole("region",{name:"Last native operation",exact:true});
+    await report.getByText("Component selection changed",{exact:true}).waitFor();
+    await detail.getByText("Check this PC before taking another action",{exact:true}).waitFor();
+    for (const control of [verify,action(detail,recipe.installLabel),action(detail,"Deactivate "+recipe.name)]) {
+      const count=await control.count();
+      assert.ok(count===0 || (count===1 && await control.isDisabled()),"A known-stale selection cannot grant an action.");
+    }
+    assert.equal(await detail.getByText(previous.location,{exact:true}).count(),0,"The old location no longer describes this component.");
+    const initialRequest=["windows_native_apply",{id:recipe.id,operation:"verify",generation:previous.managedGeneration}];
+    const afterRefusal=(await calls()).filter(([name])=>name.startsWith("windows_native_"));
+    assert.deepEqual(afterRefusal.map(([name])=>name),["windows_native_discover","windows_native_apply"],
+      "A stale reply does not trigger another check or operation.");
+    assert.deepEqual(afterRefusal[1],initialRequest);
+    assert.equal(await page.locator("#announcement").textContent(),
+      "Component selection changed. Check this PC before taking another action.");
+    assert.equal(await report.getByRole("alert").count(),0,"The shared announcement is not duplicated by the report.");
+    await action(report,"Check this PC before retrying").press("Enter");
+    await detail.getByText(replacement.detail,{exact:true}).waitFor();
+    await verify.press("Enter");
+    await report.getByText("Verification passed",{exact:true}).waitFor();
+    assert.deepEqual((await calls()).filter(([name])=>name==="windows_native_apply"),[initialRequest,
+      ["windows_native_apply",{id:recipe.id,operation:"verify",generation:replacement.managedGeneration}]]);
+  } finally {await page.close();}
+}
+
 export async function verifyResidualStage({newPage,origin,audit,screenshot,noOverflow}) {
   const native={schema:1,components:[{...graphicsRecipe,imageKinds:["mix","transfer","residual","unapproved-feature"]}]};
   const page=await newPage({viewport:{width:600,height:560},reducedMotion:"reduce"},{

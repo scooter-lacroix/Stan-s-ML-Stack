@@ -43,6 +43,7 @@ function outcomeTitle(operation,result,kind) {
   const copy=nativeOperationCopy[operation];
   if (result.ok) return kind==="temporal" ? "New temporal result folder saved" : copy.success;
   if (result.cancelled) return operation==="image" ? "Image operation canceled" : "Native operation canceled";
+  if (result.selectionInvalidated) return "Component selection changed";
   return copy.failed;
 }
 const steps = ["Choose where to run","Check this PC","Review native setup","Verify and discover software"];
@@ -131,7 +132,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   const recipes=recipesFrom(startup);
   const foundations=[...recipes.values()].filter(recipe=>recipe.category.toLowerCase()==="foundation");
   const guide=readGuide();
-  const verified=new Map(), recoveryRefresh=new Set();
+  const verified=new Map(), recoveryRefresh=new Set(), selectionRecheck=new Set();
   let discovery=new Map(),query="",loadState="idle",loadError="",revision=0,recoveryCount=0;
   let job=null,latest=null,confirmation=null,mountedRoute=null,stageCreditsOpen=false;
   let nativeLibrary=null,nativeCategory="",libraryAction="",libraryContext="",mountedGuide=null;
@@ -162,6 +163,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (loadState==="error") return {title:"Native discovery failed",detail:loadError,tone:"gold"};
     if (inventoryNeedsRefresh()) return {title:"Native inventory needs a refresh",detail:"A Windows component operation invalidated part of the last check. Other observations are still available in Components.",tone:"gold"};
     if (loadState==="ready" && (recoveryCount || recoveryRefresh.size)) return {title:"Native selection recovery needed",detail:"See Components for recovery evidence and what is safe to do next.",tone:"gold"};
+    if (selectionRecheck.size) return {title:"Native selection needs a fresh check",detail:"Use Check this PC before taking another action on affected components.",tone:"gold"};
     if (loadState==="ready") return {title:"Native discovery complete",detail:"Detected components are not necessarily verified. Run an individual verification where available.",tone:"ok"};
     if (recoveryRefresh.size) return {title:"Native selection needs a fresh check",detail:"Use Check this PC before taking another action on affected components.",tone:"gold"};
     return {title:"Ready to check this PC",detail:"This looks only at Windows (this PC). WSL packages do not count as Windows installations.",tone:"neutral"};
@@ -190,6 +192,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   }
   const mayInstall = recipe => available && loadState!=="error" && Boolean(recipe?.installLabel && !recipe.installUnavailable && recipe.source && recipe.scope)
     && !isRecoveryStatus(discovery.get(recipe.id)?.status) && !recoveryRefresh.has(recipe.id) &&
+      !selectionRecheck.has(recipe.id) &&
       (recipe.id!==graphicsId||!graphicsNeedsDiscovery);
   const checking = () => loadState==="loading" || Boolean(job);
   function managed(recipe) {
@@ -263,6 +266,8 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       const graphics=next.get(graphicsId);
       if (graphics?.status==="present"||graphics?.status==="notInstalled") graphicsNeedsDiscovery=false;
       for (const [id,finding] of next) {
+        // An incomplete scan cannot resolve an already-proved stale selection.
+        if (finding.status!=="incomplete") selectionRecheck.delete(id);
         if (finding.status==="recoveryBlocked" || (finding.status==="incomplete" && isRecoveryStatus(discovery.get(id)?.status))) {
           recoveryRefresh.add(id);
         } else if (finding.status==="present" || finding.status==="notInstalled" || hasRecoveryLocation(finding.status)) {
@@ -274,6 +279,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       loadState="ready";
       changed(recoveryRefresh.size
         ? "Native Windows discovery complete. Selection recovery still needs a check."
+        : selectionRecheck.size ? "Native Windows discovery complete. The changed selection still needs a check."
         : "Native Windows discovery complete.");
     } catch (err) {
       if (request!==revision || !active()) return;
@@ -291,6 +297,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     leaveRoute();
   }
   function proofsFor(recipe) {
+    if (selectionRecheck.has(recipe.id)) return [{label:"Check this PC before taking another action",tone:"gold"}];
     if (loadState!=="ready" && discovery.has(recipe.id)) return [{label:"Last checked; refresh required",tone:"gold"}];
     if (recipe.id===graphicsId) {
       if(graphicsNeedsDiscovery)return [{label:"Check this PC before verifying the graphics selection",tone:"gold"}];
@@ -448,15 +455,16 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     const {recipe,operation,result,kind}=latest;
     const title=outcomeTitle(operation,result,kind);
     const detail=result.summary || result.detail || "The Windows runtime supplied no further details.";
-    // The shared status already announces this recovery result. Keep its
-    // distinct visible error treatment without a second live announcer.
-    const outcome=banner(title,recipe.name+": "+detail,"",!result.ok&&!result.cancelled,{alert:operation!=="restoreSelection"});
+    // The shared status announces recovery and exact stale-selection results.
+    // Keep the visible treatment without a second live announcer.
+    const outcome=banner(title,recipe.name+": "+detail,"",!result.ok&&!result.cancelled,
+      {alert:operation!=="restoreSelection"&&!result.selectionInvalidated});
     return '<section class="native-result" id="native-job-result" aria-label="Last native operation" tabindex="-1">'+outcome
       +(result.detail && result.summary?'<p class="quiet">'+esc(result.detail)+'</p>':'')
       +(result.location?'<p class="quiet">'+(operation==="remove" && result.ok?"Retained files: ":operation==="image" && result.ok?(kind==="temporal"?"New result folder: ":"New output: "):"Reported location: ")
         +'<code>'+esc(result.location)+'</code></p>':'')
       +(operation==="remove" && result.ok?'<p class="quiet">Files are still on disk. Rusty Stack no longer treats this generation as installed. No space was reclaimed or automated restore provided.</p>':'')
-      +(mutatesSelection(operation) && !result.ok && !result.cancelled?'<div class="actions">'
+      +((result.selectionInvalidated || mutatesSelection(operation) && !result.ok && !result.cancelled)?'<div class="actions">'
         +action("Check this PC before retrying","discover","secondary","",checking())+'</div>':'')
       +(result.cancellationRequested&&!result.cancelled?'<p class="quiet">Cancellation was requested, but the operation did not confirm cancellation. Check this PC before retrying if the reported outcome is unclear.</p>':'')
       +(operation==="install" && result.ok?'<p class="quiet">'+(installSelfChecks.has(recipe.id)
@@ -800,6 +808,21 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       if (typeof response?.ok!=="boolean") throw Error("The Windows runtime returned an incomplete operation report.");
       const location=fileLocation(response.location);
       const generation=managedGeneration(response.managedGeneration);
+      let selectionInvalidated=false;
+      if (response.invalidatedManagedGeneration!==undefined) {
+        if (operation!=="verify" || graphicsOperation || response.ok || response.cancelled!==undefined ||
+            response.location!==null || response.managedGeneration!==undefined || response.selectionRevision!==undefined ||
+            response.invalidatedSelectionRevision!==undefined || response.invalidatedGraphicsBackend!==undefined ||
+            response.invalidatedManagedGeneration!==args.generation) {
+          throw Error("The Windows runtime returned inconsistent managed selection evidence.");
+        }
+        if (managed(recipe)?.generation===args.generation) {
+          selectionInvalidated=true;
+          clearVerification(recipe);
+          discovery.delete(recipe.id);
+          selectionRecheck.add(recipe.id);
+        }
+      }
       if (response.invalidatedSelectionRevision!==undefined) {
         if (!graphicsOperation||response.ok||response.cancelled||location||response.invalidatedGraphicsBackend!==undefined||
             generation!==args.generation||response.invalidatedSelectionRevision!==args.selectionRevision) {
@@ -837,8 +860,9 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         throw Error("The Windows runtime returned an inconsistent selection cancellation receipt.");
       }
       latest={recipe,operation,kind:pending.kind,result:{ok:response.ok,summary:text(response.summary),detail:text(response.detail),location,
-        generation,selectionRevision:graphicsOperation&&response.ok?response.selectionRevision:undefined,
-        cancelled:!response.ok && response.cancelled===true,cancellationRequested:pending.canceling && !response.ok}};
+        generation,selectionInvalidated,selectionRevision:graphicsOperation&&response.ok?response.selectionRevision:undefined,
+        cancelled:!response.ok && response.cancelled===true,
+        cancellationRequested:pending.canceling && !response.ok && !selectionInvalidated}};
     } catch (err) {
       latest={recipe,operation,kind:pending.kind,result:{ok:false,detail:displayError(err),cancellationRequested:pending.canceling}};
     } finally {
@@ -868,7 +892,8 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       }
       const focusWasInJob=view.querySelector("#native-operation")?.contains(document.activeElement);
       job=null;
-      changed(outcomeTitle(operation,latest.result,pending.kind)+".");
+      changed(latest.result.selectionInvalidated ? "Component selection changed. Check this PC before taking another action."
+        : outcomeTitle(operation,latest.result,pending.kind)+".");
       // If the operation removed the focused progress/Cancel control, land on
       // its result. Do not steal focus after the user has moved elsewhere.
       if (active() && focusWasInJob) view.querySelector("#native-job-result")?.focus();

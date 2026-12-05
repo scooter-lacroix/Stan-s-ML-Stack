@@ -369,6 +369,17 @@ pub(super) async fn apply(
         None
     };
     let reviewed_revision = super::reviewed_revision(id, op, selection_revision)?;
+    let managed_verify_generation = match (op, expected) {
+        (Operation::Verify, Some(generation)) if id != super::AMD_NR_STAGE_ID => {
+            if !store::generation(generation) {
+                return Err(
+                    "The reviewed component identity is invalid. Check this PC again.".into(),
+                );
+            }
+            Some(generation)
+        }
+        _ => None,
+    };
     if *cancel.borrow() {
         return Ok(canceled_before_publication(
             "The operation stopped before changing an active installation.",
@@ -379,8 +390,13 @@ pub(super) async fn apply(
         os::require_native_x64()?;
     }
     let base = os::local_app_data()?;
-    let root = store::directory(&base, r.id, r.version, matches!(op, Operation::Install))?
-        .ok_or("No registered installation exists for this native component.")?;
+    let Some(root) = store::directory(&base, r.id, r.version, matches!(op, Operation::Install))?
+    else {
+        return match managed_verify_generation {
+            Some(generation) => Ok(ComponentOutcome::stale_managed_selection(generation)),
+            None => Err("No registered installation exists for this native component.".into()),
+        };
+    };
     let lease = store::lease(&root, matches!(op, Operation::Install))?;
     if *cancel.borrow() {
         return Ok(canceled_before_publication(
@@ -422,6 +438,7 @@ pub(super) async fn apply(
         return Ok(ComponentOutcome {
             selection_revision: Some(revision),
             invalidated_selection_revision: None,
+            invalidated_managed_generation: None,
             result: Outcome {
                 ok: true,
                 summary: format!("{} selected again.", r.name),
@@ -487,7 +504,11 @@ pub(super) async fn apply(
                 super::graphics::verify_backend(&payload, revision, backend, cancel).await?;
             (payload, detail, Some(revision.to_owned()))
         } else {
-            let (_, payload) = store::selected_exact(&root, r.id, r.version, expected)?;
+            let Some(payload) =
+                store::selected_generation_for_verification(&root, r.id, r.version, expected)?
+            else {
+                return Ok(ComponentOutcome::stale_managed_selection(expected));
+            };
             pulse("Verifying installed files", 0, None, &*observer);
             let detail = if windows_python::handles(id) {
                 windows_python::verify(id, &payload, cancel.clone()).await?
@@ -507,6 +528,7 @@ pub(super) async fn apply(
         return Ok(ComponentOutcome {
             selection_revision,
             invalidated_selection_revision: None,
+            invalidated_managed_generation: None,
             result: Outcome {
                 ok: true,
                 summary: "Native verification complete.".into(),

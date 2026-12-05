@@ -102,24 +102,35 @@ export function createPresetStorage(storage=defaultStorage) {
   };
 }
 
-// Revalidate against this operation's freshly read authoritative metadata.
-// Model bytes, prompt framing and memory require the ordinary launch workflow.
-export function restoredPreset(preset,scope,backends,model) {
+// Reject known mismatches before asking about an owned model. A verified
+// runtime receipt identifies files and current option bounds, not readiness.
+export function presetRuntimeError(preset,scope,backend) {
   if(scope!=="linux"||preset.target!==presetTarget)
-    return {error:"This preset belongs to native Linux inference, not the current target."};
-  const backend=backends?.find(item=>item.backend===preset.backend&&item.state==="available");
-  if(backend?.provenance?.verification!=="pinnedArtifact"||backend.provenance.version!==preset.runtime.version||
+    return "This preset belongs to native Linux inference, not the current target.";
+  if(backend?.backend!==preset.backend||backend.state!=="available"||
+    backend.provenance?.verification!=="pinnedArtifact"||backend.provenance.version!==preset.runtime.version||
     backend.provenance.revision!==preset.runtime.revision||backend.provenance.artifactSha256!==preset.runtime.artifactSha256)
-    return {error:"The exact saved runtime is not verified on this target. The preset was not loaded."};
-  if(!model||model.label!==preset.model.repo||model.revision!==preset.model.revision||model.variantId!==preset.model.variantId)
-    return {error:"The exact saved model revision and variant is not owned on this target. The preset was not loaded."};
+    return "The exact saved runtime is not verified on this target. The preset was not loaded.";
   for(const [key,value] of Object.entries(preset.settings)){
     const option=backend.options.find(item=>item.key===key);
     if(!option||value<option.min||value>option.max)
-      return {error:(key==="cpuThreads"?"The saved CPU thread count is not available now.":"A saved runtime setting is outside the currently verified range.")+
-        " Review new choices and save a new preset; nothing was changed."};
+      return (key==="cpuThreads"?"The saved CPU thread count is not available now.":"A saved runtime setting is outside the currently verified range.")+
+        " Review new choices and save a new preset; nothing was changed.";
   }
-  return {backend,model,settings:preset.settings,error:""};
+  return "";
+}
+
+// A listed model is still only metadata. Bytes, framing and memory must
+// pass the ordinary launch workflow; no preset is launch authority.
+export function presetModelError(preset,model) {
+  return !model||model.label!==preset.model.repo||model.revision!==preset.model.revision||model.variantId!==preset.model.variantId?
+    "The exact saved model revision and variant is not owned on this target. The preset was not loaded.":"";
+}
+
+export function restoredPreset(preset,scope,backends,model) {
+  const backend=backends?.find(item=>item.backend===preset.backend&&item.state==="available");
+  const error=presetRuntimeError(preset,scope,backend)||presetModelError(preset,model);
+  return error?{error}:{backend,model,settings:preset.settings,error:""};
 }
 
 export const presetsSection=`<details class="inference-presets" id="inference-presets" hidden>

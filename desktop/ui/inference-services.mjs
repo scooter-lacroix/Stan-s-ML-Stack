@@ -2,8 +2,8 @@ import {inferenceCleanupInstruction,inferenceRestartInstruction,chapter,firstAns
 import {esc} from "./text.mjs";
 import {promptFormatFields,requestedPromptFormat,reviewPromptFormat,confirmedPromptFormat,
   decodePromptFormat,promptFormatLabel} from "./inference-prompt-format.mjs";
-import {createPresetStorage,makePreset,presetCapacity,presetNameValid,presetsSection,presetSaveFields,
-  restoredPreset} from "./inference-presets.mjs";
+import {createPresetStorage,makePreset,presetCapacity,presetModelError,presetNameValid,presetRuntimeError,
+  presetsSection,presetSaveFields,restoredPreset} from "./inference-presets.mjs";
 
 const backendLabels=Object.freeze({rustyLlama:"Rusty llama.cpp",vllm:"vLLM"});
 const backendStates=Object.freeze({detected:"Files found, not checked",available:"Verified on this target",missing:"Not found",unverified:"Not verified",unsupported:"Unavailable on this target"});
@@ -824,14 +824,21 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         presetMessage=error||"The runtime was not verified. The preset was not loaded.";
         return;
       }
+      if(context.blocked||blocksHostActions()){
+        presetMessage="Another operation became active. The preset was not loaded.";
+        return;
+      }
+      const runtimeError=presetRuntimeError(preset,context.scope,verified);
+      if(runtimeError){presetMessage=runtimeError;return;}
       const receipt=await invoke("inference_preset_model_lookup",{request:preset.model}).catch(()=>null);
       if(!valid())return;
       if(context.blocked||blocksHostActions()){
         presetMessage="Another operation became active. The preset was not loaded.";
         return;
       }
-      const restored=restoredPreset(preset,context.scope,[verified],decodeModels([receipt])?.[0]);
-      if(restored.error){presetMessage=restored.error;return;}
+      const [model]=decodeModels([receipt])??[];
+      const modelError=presetModelError(preset,model);
+      if(modelError){presetMessage=modelError;return;}
       if(!inventory?.some(row=>row.backend===verified.backend&&canReviewRuntime(row))){
         presetMessage="The managed runtime is no longer listed on this target. The preset was not loaded.";
         return;
@@ -839,14 +846,14 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       // Fresh numeric capabilities may differ from the passive inventory.
       // Never promote a discovered row or cache a verification receipt.
       inventory=inventory.map(row=>row.backend===verified.backend?{...row,options:verified.options}:row);
-      desiredBackend=restored.backend.backend;
-      desiredModel=restored.model.id;
-      pin=restored.model;
+      desiredBackend=verified.backend;
+      desiredModel=model.id;
+      pin=model;
       modelIntent=null;
       handoffNote="";
       requiresModelChoice=false;
-      for(const key of Object.keys(settingsHelp))safeDraft.delete(restored.backend.backend+":"+key);
-      for(const [key,value] of Object.entries(restored.settings))safeDraft.set(restored.backend.backend+":"+key,String(value));
+      for(const key of Object.keys(settingsHelp))safeDraft.delete(verified.backend+":"+key);
+      for(const [key,value] of Object.entries(preset.settings))safeDraft.set(verified.backend+":"+key,String(value));
       selectionKey="";settingsKey="";paintedModels=null;
       promptDraft=null;
       presetMessage="Loaded “"+preset.name+"” into the form. Choose a prompt format and review before starting.";
