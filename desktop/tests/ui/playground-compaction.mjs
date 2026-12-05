@@ -518,6 +518,58 @@ export async function testPlaygroundCompaction({test,role,text,calls,fire,expect
     }
   });
 
+  await test("departure retires a held compaction reservation before the hashchange renders",initial,async ({page})=>{
+    await exchange(page,1,"Keep the earlier preference.","I will remember it.");
+    const draft="This unsent draft must not move or be generated.";
+    await prompt(page).fill(draft);
+    const previous=await messages(page).allTextContents();
+    await fire(page,"holdNextChatBegin");
+    await trigger(page).press("Enter");
+    await note(page).fill("Keep the earlier preference.");
+    await measure(page).press("Enter");
+    await expectCalls(page,send,2);
+    // A real hash change queues the router task. Settle this inert, already
+    // reserved IPC reply in the same turn to force the disputed ordering.
+    await page.evaluate(()=>{location.hash="#services";window.inferenceQa.resolveContextBegin();});
+    await page.getByRole("heading",{name:"Inference services",level:1,exact:true}).waitFor();
+    await expectCalls(page,cancel,1);
+    assert.deepEqual((await calls(page,cancel))[0],[cancel,{requestId:"chat-"+"2".padStart(32,"0")}]);
+    assert.equal((await calls(page,stream)).length,1,"A departed review must not claim another stream.");
+    await role(page,"Open Playground","link").press("Enter");
+    await trigger(page).waitFor();
+    assert.equal(await panel(page).count(),0);
+    assert.deepEqual(await messages(page).allTextContents(),previous);
+    assert.equal(await prompt(page).inputValue(),draft);
+    assert.equal(await undo(page).count(),0);
+
+    await settings(page);
+    await review(page,"Keep the earlier preference after a fresh review.",2);
+    const stop=role(panel(page),"Stop measurement");
+    await measure(page).press("Tab");
+    assert.equal(await focused(stop),true);
+    await fire(page,"finishContext",response(),true);
+    await settle(page);
+    await page.evaluate(()=>{
+      const api=window.inferenceQa,changes=[],focus=[];
+      const oldResult=document.querySelector("#inference-chat-compact-result");
+      const observer=new MutationObserver(()=>changes.push(oldResult.textContent));
+      observer.observe(oldResult,{childList:true,subtree:true});
+      const oldMeasure=document.querySelector("#inference-chat-compact-measure");
+      oldMeasure.addEventListener("focus",()=>focus.push("Measure received stale focus"),{once:true});
+      api.readCompactionDeparture=()=>{observer.disconnect();return {changes,focus};};
+      location.hash="#services";api.deliverContext();
+    });
+    await page.getByRole("heading",{name:"Inference services",level:1,exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.inferenceQa.readCompactionDeparture()),{changes:[],focus:[]});
+    assert.equal((await calls(page,cancel)).length,1,"An already completed measurement needs no extra stop.");
+    await role(page,"Open Playground","link").press("Enter");
+    await trigger(page).waitFor();
+    assert.equal(await panel(page).count(),0);
+    assert.deepEqual(await messages(page).allTextContents(),previous);
+    assert.equal(await prompt(page).inputValue(),draft);
+    assert.equal(await undo(page).count(),0);
+  });
+
   await test("compact-dismissal-waits-for-exact-reservation-release-and-held-stream-stop",
     initial,async ({page})=>{
     await exchange(page,1,"Keep earlier instructions.","Earlier answer.");

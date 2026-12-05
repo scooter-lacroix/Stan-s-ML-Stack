@@ -108,9 +108,10 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
   const archive=createChatArchive({records:()=>transcript,renderRow:record=>messageRow(record).row,
     restoreFocus:()=>{if(nodes)(connected()?nodes.prompt:nodes.services).focus({preventScroll:true});}});
   const wire=chatWire(invoke,createChannel);
+  const ownsCompactionView=()=>root?.isConnected===true&&location.hash==="#playground";
   const compaction=createChatContextReview({wire,bytes:utf8Length,current:currentReview,
     adopt:applyReview,changed:statePaint,focusAfterInvalidation:()=>{
-      if(nodes)(connected()&&!nodes.compact.hidden?nodes.compact:nodes.services).focus({preventScroll:true});
+      if(nodes&&ownsCompactionView())(connected()&&!nodes.compact.hidden?nodes.compact:nodes.services).focus({preventScroll:true});
     }});
   let root=null, nodes=null, events=null, paintTimer=0, tailFrame=0, composerFrame=0, savedTop=null, disposeService=null;
 
@@ -596,13 +597,13 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     return connected()&&service.backend==="rustyLlama"&&history.length>=2&&archiveEnd<=HISTORY_ITEMS-2&&!job&&!releasing&&!undoCompact;
   }
   function currentReview(saved) {
-    return !!nodes&&canReview()&&saved.serviceId===service.id&&saved.modelId===service.modelId&&
+    return !!nodes&&ownsCompactionView()&&canReview()&&saved.serviceId===service.id&&saved.modelId===service.modelId&&
       saved.format.format===service.format.format&&saved.format.provenance===service.format.provenance&&
       saved.history===history&&saved.archiveEnd===archiveEnd&&saved.priorNote===(carriedNote?.text??null)&&saved.draft===draft&&
       saved.max===nodes.max.value&&saved.temperature===nodes.temperature.value;
   }
   function openReview() {
-    if(!nodes||!canReview()||nodes.dialog.open)return;
+    if(!nodes||!ownsCompactionView()||!canReview()||nodes.dialog.open)return;
     const params=readSettings();
     if(params===null){error="Check the response settings before reviewing context.";statePaint();return;}
     // Archive at most one additional existing-size transcript. Never drop

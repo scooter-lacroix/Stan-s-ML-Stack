@@ -142,6 +142,11 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
     clearTimeout(o.timer);
     const display=visible(o);
     operation=null;
+    if(!display&&review===o.review){
+      // The URL can retire this review before the queued route teardown.
+      dismiss(false);
+      return;
+    }
     if(display){
       restoreStopFocus();
       o.review.result=o.stopIntent||o.stopConflict?null:terminal.result??null;
@@ -254,7 +259,11 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
       const context={kind:"measure",priorNote,replacementNote:note,keepExchanges:keep};
       o.requestId=await wire.reserve(request,context);
       if(!scoped(o))return;
-      if(o.cancelWanted||!visible(o)){
+      const ownsReview=visible(o);
+      if(o.cancelWanted||!ownsReview){
+        // A reservation may resolve before the queued route teardown.
+        // Retire any remaining review, then release this ID exactly once.
+        if(!ownsReview&&review===r)dismiss(false,false);
         await requestStop(o);
         return;
       }
@@ -280,7 +289,7 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
       }else finish(o,terminal);
     }
   }
-  function dismiss(restore=true) {
+  function dismiss(restore=true,stopPending=true) {
     if(!review)return;
     const old=review;
     review=null;
@@ -288,11 +297,11 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
     if(nodes){nodes.note.value="";nodes.inspect.open=false;nodes.olderTurns.hidden=true;
       nodes.olderUser.textContent="";nodes.olderReply.textContent="";nodes.original.replaceChildren();
       nodes.original.disabled=true;nodes.inspectionRows=0;nodes.inspectedIndex=null;}
-    if(restore){
+    if(restore&&current(old.snapshot)){
       if(nodes?.trigger.hidden)focusAfterInvalidation();
       else nodes?.trigger.focus({preventScroll:true});
     }
-    if(operation?.review===old)void stop(operation);
+    if(stopPending&&operation?.review===old)void stop(operation);
     changed();
   }
   function open(snapshot) {
