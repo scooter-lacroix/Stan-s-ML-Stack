@@ -135,6 +135,127 @@ async function verifyUntouchedOverviewReturn(page,origin,width,height) {
   assert.equal(await page.evaluate(()=>window.fixtureCalls.some(([command])=>command==="run_check")),false);
 }
 
+// A real keyboard initiates the check. Only its host reply is an inert,
+// deliberately controlled fixture so the same races can be ordered explicitly.
+async function verifyQuickCheckVisits({newPage,origin},width,height) {
+  const page=await newPage({viewport:{width,height}},{deferOverviewInventory:true});
+  const main=page.locator("#view"), announcement=page.locator("#announcement");
+  const rail=name=>page.locator("nav [data-route="+name+"]");
+  const launcher=page.getByRole("button",{name:"Check installed components",exact:true});
+  const observed=[{component_id:"rocm",label:"ROCm",installed:true}];
+  const calls=()=>page.evaluate(()=>window.fixtureCalls.filter(([command])=>command==="run_check"));
+  const hasFocus=locator=>locator.evaluate(node=>document.activeElement===node);
+  async function arrive(name) {
+    await page.getByRole("heading",{name:titles[name],exact:true,level:1}).waitFor();
+    await page.getByRole("main",{name:titles[name],exact:true}).waitFor();
+    assert.equal(await hasFocus(main),true);
+  }
+  async function open(name) {
+    await rail(name).press("Enter");
+    await arrive(name);
+  }
+  async function load(name) {
+    await page.goto(origin+"/?quick-check-visit="+name+"#overview");
+    await page.getByRole("button",{name:"CLI detected",exact:true}).waitFor();
+    assert.equal(await launcher.isEnabled(),true);
+  }
+  async function start(button=launcher) {
+    await button.press("Enter");
+    await page.waitForFunction(()=>typeof window.finishOverviewInventory==="function");
+    assert.equal(await announcement.textContent(),"Installation verification started.");
+    assert.deepEqual(await calls(),[["run_check",{kind:"verify"}]]);
+  }
+  async function finish() {
+    await page.evaluate(items=>window.finishOverviewInventory(items),observed);
+    await page.waitForFunction(()=>document.getElementById("announcement").textContent==="Installation verification finished.");
+  }
+  async function inventory() {
+    assert.equal(await page.getByRole("meter").getAttribute("value"),"1");
+    assert.equal(await page.locator("#overview-inventory-reading").textContent(),"1 detected");
+  }
+  try {
+    // No committed visit occurs when hashes coalesce. The uninterrupted
+    // check must still restore its focused launcher from the pending landmark.
+    await load("same");
+    await start();
+    assert.equal(await hasFocus(main),true);
+    await page.evaluate(()=>{location.hash="components";location.hash="overview";});
+    await finish();
+    await inventory();
+    assert.equal(await hasFocus(launcher),true);
+
+    await load("moved");
+    await start();
+    await page.keyboard.press("Tab");
+    const cancel=page.getByRole("button",{name:"Cancel check",exact:true});
+    assert.equal(await hasFocus(cancel),true);
+    await page.keyboard.press("Tab");
+    const browse=page.getByRole("link",{name:"Browse components",exact:true});
+    assert.equal(await hasFocus(browse),true);
+    await finish();
+    await inventory();
+    assert.equal(await hasFocus(browse),true);
+
+    await load("returned");
+    const original=await launcher.elementHandle();
+    assert.ok(original);
+    try {
+      await start();
+      await open("components");
+      await open("overview");
+      assert.equal(await original.evaluate(node=>node.isConnected),false);
+      assert.equal(await launcher.isDisabled(),true);
+      await finish();
+      await inventory();
+      assert.ok((await scrollSnapshot(main)).headingVisible);
+      assert.equal(await hasFocus(main),true,"a completed check must not focus a new Overview visit's launcher");
+    } finally { await original.dispose(); }
+
+    // Resolve before hashchange commits. The report is still accepted, but
+    // neither a fleeting old-route focus nor a second check belongs here.
+    await load("departing-result");
+    await start();
+    assert.equal(await hasFocus(main),true);
+    await page.evaluate(items=>{
+      window.departingCheckFocus=[];
+      document.addEventListener("focusin",event=>{
+        if (event.target.matches('[data-check="verify"]')) window.departingCheckFocus.push(location.hash);
+      });
+      location.hash="components";
+      window.finishOverviewInventory(items);
+    },observed);
+    await arrive("components");
+    assert.deepEqual(await page.evaluate(()=>window.departingCheckFocus),[]);
+    assert.equal(await announcement.textContent(),"Installation verification finished.");
+    await open("overview");
+    await inventory();
+
+    await load("departing-command");
+    await launcher.evaluate(button=>document.addEventListener("click",event=>{
+      if (!button.contains(event.target)) return;
+      window.departingCheck={trusted:event.isTrusted,owned:document.getElementById("view").contains(button),
+        prevented:event.defaultPrevented};
+      location.hash="components";
+    },{capture:true,once:true}));
+    await launcher.press("Enter");
+    await arrive("components");
+    assert.deepEqual(await page.evaluate(()=>window.departingCheck),{trusted:true,owned:true,prevented:false});
+    assert.deepEqual(await calls(),[],"a departing view's trusted click must not dispatch the check");
+    assert.notEqual(await announcement.textContent(),"Installation verification started.");
+    // The real, current Checks action still owns its ordinary report flow.
+    await open("checks");
+    await start(page.getByRole("button",{name:"Run installation verification",exact:true}));
+    const report=page.locator("#operation-title");
+    assert.equal(await hasFocus(report),true);
+    await finish();
+    const verified=page.getByRole("list",{name:"Verified components",exact:true});
+    assert.equal(await verified.getByRole("listitem").count(),1);
+    assert.equal(await verified.getByText("ROCm",{exact:true}).count(),1);
+    assert.equal(await verified.getByText("Detected",{exact:true}).count(),1);
+    assert.equal(await hasFocus(report),true);
+  } finally { await page.close(); }
+}
+
 export async function verifyRouteFocus({newPage,origin}) {
   for (const [settings,bridge] of [
     [{width:600,height:480}, {}],
@@ -191,5 +312,6 @@ export async function verifyRouteFocus({newPage,origin}) {
       if (!bridge.platform) await verifyLandmarkIndicator(page,origin);
       if (!bridge.platform && (width===600||width===1600)) await verifyUntouchedOverviewReturn(page,origin,width,height);
     } finally { await page.close(); }
+    if (!bridge.platform && (width===600||width===1600)) await verifyQuickCheckVisits({newPage,origin},width,height);
   }
 }

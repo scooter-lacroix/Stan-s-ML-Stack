@@ -210,7 +210,7 @@ function refocus(saved) {
   if (document.activeElement !== target) target.focus({preventScroll:true});
 }
 
-let renderedRoute = null;
+let renderedRoute = null, routeVisit = 0;
 let parkedOverview=null,overviewTouched=false;
 let guideStep, guideScope, guideCheckpoint, guideLessonSaveFailed, firstAnswerScope, firstAnswerGuide, firstAnswerLoad;
 let guideRetry=null;
@@ -681,6 +681,7 @@ function syncRoute(guideInstall=null) {
   if (from==="overview" && next==="components") parkedOverview=parkOverview();
   else if (from!=="components" || next!=="overview") parkedOverview=null;
   state.view = next;
+  ++routeVisit;
   view.setAttribute("aria-label",routeTitles[next]);
   const desktop = fixedChrome.matches;
   // Reset the old content before replacing it, not during the new layout.
@@ -1011,11 +1012,16 @@ function rememberObservation(ticket,label,outcome,mode,structured) {
 }
 
 async function runCheck(kind,control) {
-  if (!Object.hasOwn(checkList,kind) || !canRunChecks(state)) return;
-  const job = {kind,evidence:state.evidenceRevision,route:state.view,focus:focusIdentity(),cancelPending:false,cancelRequested:false,cancelError:""};
+  const route=state.view;
+  if ((route!=="overview" && route!=="checks") || !ownsCurrentControl(control,route) ||
+      !Object.hasOwn(checkList,kind) || !canRunChecks(state)) return;
+  // Only focus belongs to this visit. The check's host evidence may outlive it.
+  const visit=routeVisit;
+  const focus=route==="overview" && control===document.activeElement ? focusIdentity(control) : null;
+  const job = {kind,evidence:state.evidenceRevision,cancelPending:false,cancelRequested:false,cancelError:""};
   state.job = job;
   state.result = null;
-  render(state.view==="checks"?control:null);
+  render(route==="checks"?control:null);
   announce(checkList[kind].short + " started.");
   let result;
   try {
@@ -1035,7 +1041,8 @@ async function runCheck(kind,control) {
   state.result=disposition==="observed"||disposition==="cancelled-before-target"?{kind,...result,report}
     :{kind,ok:false,report:null,output:"",diagnostics:"The execution target could not be identified. Refresh the connection.",exitCode:null};
   render();
-  if (job.route!=="checks" && state.view===job.route && document.activeElement===view) refocus(job.focus);
+  if (focus && visit===routeVisit && state.view===route && routeFromLocation()===route &&
+      document.activeElement===view) refocus(focus);
   announce(checkList[kind].short + (state.result.cancelled ? " cancelled." : state.result.report || state.result.ok ? " finished." : " failed."));
 }
 
