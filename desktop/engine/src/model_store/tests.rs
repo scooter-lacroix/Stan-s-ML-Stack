@@ -242,6 +242,117 @@ fn resumes_only_matching_staged_range_then_rehashes_whole_file() {
 }
 
 #[test]
+fn exact_owned_generation_reuse_is_cancellable_without_fetch_or_mutation() {
+    let (_fixture, storage) = fixture_storage();
+    let mut data = g(b"llama", 0, 1);
+    data.resize(data.len() + 192 * 1024, 0x52);
+    let review = plan(std::slice::from_ref(&data));
+    let source = Fixture {
+        bytes: vec![data.clone()],
+        requests: RefCell::default(),
+        tag: TAG,
+        override_byte: false,
+    };
+
+    // This review's original plan did not contain the model. A cooperating
+    // instance can publish the same exact generation before it is applied.
+    let initial = download::execute(
+        &storage,
+        &source,
+        review.clone(),
+        &AtomicBool::new(false),
+        &|_| true,
+    )
+    .unwrap();
+    let leaf = storage
+        .resolve(&initial.handle)
+        .unwrap()
+        .entrypoint()
+        .to_owned();
+    let fetched = source.requests.borrow().len();
+    assert!(!storage.stage(&initial.handle).exists());
+    let cancel = AtomicBool::new(false);
+    let progress = RefCell::new(Vec::new());
+
+    storage::READ_BYTES.set(0);
+    let stopped = download::execute(&storage, &source, review.clone(), &cancel, &|tick| {
+        progress.borrow_mut().push(tick);
+        // Accept cancellation as soon as the real worker announces this
+        // phase, without racing a wall-clock timer or scheduling a network.
+        cancel.store(true, Ordering::Release);
+        true
+    });
+    assert_eq!(
+        stopped
+            .as_ref()
+            .map(|receipt| receipt.integrity)
+            .map_err(|e| e.code),
+        Err("cancelled"),
+        "a cancellation accepted during the existing-file check must not become verified"
+    );
+    assert_eq!(
+        storage::READ_BYTES.get(),
+        0,
+        "stop before reading weight bytes"
+    );
+    let events = progress.take();
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0].stage, DownloadStage::Verifying));
+    assert_eq!(events[0].review_id, review.review_id);
+    assert_eq!(events[0].total_bytes, review.variant.bytes);
+    assert_eq!((events[0].bytes, events[0].resumed_bytes), (0, 0));
+    assert_eq!(source.requests.borrow().len(), fetched);
+    assert_eq!(std::fs::read(&leaf).unwrap(), data);
+    assert!(!storage.stage(&initial.handle).exists());
+
+    assert!(matches!(
+        download::execute(&storage, &source, review.clone(), &AtomicBool::new(false), &|_| false),
+        Err(e) if e.code == "cancelled"
+    ));
+    assert_eq!(
+        storage::READ_BYTES.get(),
+        0,
+        "an abandoned view cannot start the rehash"
+    );
+
+    // An explicit caller with a good channel still gets a fresh integrity
+    // result from real stored bytes, without issuing another artifact request.
+    storage::READ_BYTES.set(0);
+    let retried = download::execute(
+        &storage,
+        &source,
+        review.clone(),
+        &AtomicBool::new(false),
+        &|tick| {
+            assert!(matches!(tick.stage, DownloadStage::Verifying));
+            true
+        },
+    )
+    .unwrap();
+    let verified_bytes = storage::READ_BYTES.get();
+    assert_eq!(retried.handle, initial.handle);
+    assert_eq!(retried.integrity, Integrity::Verified);
+    assert_eq!(verified_bytes, data.len());
+    assert_eq!(source.requests.borrow().len(), fetched);
+    assert_eq!(
+        storage.owned_metadata(&initial.handle).unwrap().integrity,
+        Integrity::NotChecked
+    );
+
+    // The same count with changed bytes must still fail the actual checksum.
+    let mut changed = data;
+    *changed.last_mut().unwrap() ^= 1;
+    std::fs::write(&leaf, &changed).unwrap();
+    assert!(matches!(
+        download::execute(&storage, &source, review, &AtomicBool::new(false), &|_| true),
+        Err(e) if e.code == "integrity"
+    ));
+    assert_eq!(std::fs::read(&leaf).unwrap(), changed);
+    assert_eq!(source.requests.borrow().len(), fetched);
+    assert!(!storage.stage(&initial.handle).exists());
+}
+
+#[test]
 fn refuses_wrong_format_wrong_shard_wrong_checksum_and_abandoned_job_without_publishing() {
     let (_fixture, storage) = fixture_storage();
     for (data, wrong, expected) in [

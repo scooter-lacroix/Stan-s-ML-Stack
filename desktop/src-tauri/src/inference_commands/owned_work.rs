@@ -104,7 +104,7 @@ pub(super) async fn supervise(
             // mutation permit. Publish only after learning its disposition.
             break Some(Snapshot::from(current));
         }
-        hub.publish(Snapshot::from(current));
+        hub.publish_progress(Snapshot::from(current));
         tokio::select! {
             biased;
             _ = ticket.closed(), if !closing => {
@@ -115,9 +115,7 @@ pub(super) async fn supervise(
         }
     };
     if cleanup_confirmed(&services).await {
-        if let Some(receipt) = final_receipt {
-            hub.publish(receipt);
-        }
+        activity.complete(final_receipt);
     } else {
         activity.protect_uncertain(final_receipt);
     }

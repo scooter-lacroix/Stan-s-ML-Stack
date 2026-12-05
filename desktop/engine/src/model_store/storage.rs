@@ -241,6 +241,7 @@ impl Storage {
         }
         verified.check_sweep_shards(&self.owned(handle))
     }
+    #[cfg(test)]
     pub(crate) fn resolve(&self, handle: &ModelHandle) -> Result<VerifiedModel> {
         self.resolve_cancelable(handle, || false)
     }

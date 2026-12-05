@@ -202,6 +202,7 @@ function shell() {
 
 export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()=>{}}) {
   let visit=null,context={},review=null,pending=null,active=null,last=null,page=null,cursor=null,anchor=null,rounds=2,expanded=false;
+  let historyFlight=null;
   const root=()=>visit?.root;
   const get=key=>root()?.querySelector("#eval-"+key);
   const act=kind=>root()?.querySelector('[data-eval="'+kind+'"]');
@@ -307,12 +308,39 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
     if(owned)(invalidated?get("status"):act("preview"))?.focus({preventScroll:true});
     drawReview();changed();
   }
-  async function load(before=null,nextAnchor=null,origin=null){
+  function load(before=null,nextAnchor=null,origin=null){
     if(pending||active)return;
-    const v=visit,request={kind:"history"};pending=request;fail(null);controls();write("status","Reading local receipts…");
+    const existing=historyFlight;
+    fail(null);
+    if(existing&&(existing.before!==before||existing.compareTo!==nextAnchor)){
+      write("status","A previous evaluation history read is still finishing. Try again shortly.");
+      return;
+    }
+    const flight=existing??{before,compareTo:nextAnchor,attachment:null};
+    const request={kind:"history"};
+    // One attachment owns delivery to the current mount; replacing it
+    // does not add another promise reaction or retain a departed view.
+    flight.attachment={visit,request,origin};
+    pending=request;controls();write("status","Reading local receipts…");
+    if(!existing){
+      historyFlight=flight;
+      void completeHistory(flight);
+    }
+  }
+  async function completeHistory(flight){
+    const {before,compareTo:nextAnchor}=flight;
+    let value,failure;
     try{
-      const value=await invoke("inference_eval_history",{request:{before,compareTo:nextAnchor}});
-      if(!current(v)||pending!==request)return;
+      value=await invoke("inference_eval_history",{request:{before,compareTo:nextAnchor}});
+    }catch(cause){failure={cause};}
+    const attached=flight.attachment;
+    flight.attachment=null;
+    if(historyFlight!==flight)return;
+    historyFlight=null;
+    if(!attached||!current(attached.visit)||pending!==attached.request)return;
+    const {visit:v,request,origin}=attached;
+    try{
+      if(failure)throw failure.cause;
       const s=value?.suite,p=value?.page;
       if(!s||typeof s.version!=="string"||!hash(s.sha256)||!Array.isArray(s.tasks)||s.tasks.length!==9||
         !s.tasks.every(t=>Object.hasOwn(formats,t.category)&&typeof t.label==="string"&&int(t.checks,1,32))||
@@ -453,6 +481,7 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
       controls();
     },
     unmount(){
+      if(historyFlight?.attachment?.visit===visit)historyFlight.attachment=null;
       visit?.events.abort();visit=null;
       review=null;pending=null;
     },

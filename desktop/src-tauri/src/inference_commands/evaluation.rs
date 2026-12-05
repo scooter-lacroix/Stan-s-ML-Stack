@@ -4,11 +4,21 @@ use crate::{models::Models, Workbench};
 use rusty_stack_desktop_engine::{inference_eval as eval, inference_service};
 use tauri::{ipc::Channel, AppHandle, Manager, State};
 
-fn history(app: &AppHandle) -> Result<eval::History, String> {
-    app.path()
-        .app_local_data_dir()
-        .map(eval::History::new)
-        .map_err(|_| "The app’s own evaluation history directory could not be located.".into())
+async fn history<'a>(
+    app: &AppHandle,
+    inference: &'a InferenceCommands,
+) -> Result<&'a eval::History, String> {
+    inference
+        .evaluation_history
+        .get_or_try_init(|| async {
+            app.path()
+                .app_local_data_dir()
+                .map(eval::History::new)
+                .map_err(|_| {
+                    "The app’s own evaluation history directory could not be located.".into()
+                })
+        })
+        .await
 }
 
 #[derive(serde::Serialize)]
@@ -26,7 +36,13 @@ pub(crate) async fn inference_eval_history(
 ) -> Result<Listing, String> {
     owned_work::require_native(workbench.host, inference_service::Backend::RustyLlama)?;
     let view = inference.hub.ticket()?;
-    let page = view.until_closed(history(&app)?.page(request)).await?;
+    let history = history(&app, &inference).await?;
+    let reader = view.clone();
+    let page = view
+        .until_closed(history.page_while(request, move || {
+            reader.closed.has_changed().is_ok() && !*reader.closed.borrow()
+        }))
+        .await?;
     Ok(Listing {
         suite: eval::suite(),
         page,
@@ -81,7 +97,7 @@ pub(crate) async fn inference_eval_run(
         .get()
         .ok_or("The native inference manager is unavailable.")?
         .clone();
-    let history = history(&app)?;
+    let history = history(&app, &inference).await?.clone();
     let (ticket, activity) = inference.hub.reviewed_activity(
         &workbench.operation,
         ReviewKind::Evaluation,

@@ -265,14 +265,9 @@ pub(crate) fn execute(
         storage_scope: StorageScope::current(),
     };
     let (free, need, _, already) = store.prepare(&model)?;
-    if already {
-        return Ok(store.resolve(&model.handle)?.receipt().clone());
-    }
     if free < need {
         return Err(err("diskSpace","The managed location does not have enough available disk space for this exact download."));
     }
-    let stage = store.stage(&model.handle);
-    owned_dir(&stage)?;
     let mut activity = Activity {
         plan: &plan,
         cancel,
@@ -281,6 +276,24 @@ pub(crate) fn execute(
         resumed: 0,
         last: Instant::now(),
     };
+    if already {
+        // Another instance can publish these exact files after the review.
+        // No bytes were transferred by this job, but reuse still needs a
+        // fresh integrity check that observes its actual cancellation flag.
+        activity.emit(DownloadStage::Verifying, 0, true)?;
+        return store
+            .resolve_cancelable(&model.handle, || cancel.load(Ordering::Acquire))
+            .map(|verified| verified.receipt().clone())
+            .map_err(|error| {
+                if error.code == "verifyCancelled" {
+                    canceled()
+                } else {
+                    error
+                }
+            });
+    }
+    let stage = store.stage(&model.handle);
+    owned_dir(&stage)?;
     for (index, file) in model.variant.files.iter().enumerate() {
         fetch_part(hub, &model, file, &stage, index, &mut activity)?;
         activity.prior += file.bytes;

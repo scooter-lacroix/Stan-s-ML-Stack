@@ -129,6 +129,7 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
     fixture.evaluationPreviews=[];
     const damagedCursor="00000000000000000200-"+"b".repeat(32);
     let historyMode="healthy",holdHistory=false,resumeHistory=null;
+    fixture.historyRequests=[];
     fixture.setHistoryMode=mode=>{historyMode=mode;};
     fixture.holdHistory=()=>{holdHistory=true;};
     fixture.historyWaiting=()=>resumeHistory!==null;
@@ -196,32 +197,36 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
           if(!evalRun||args.reviewId!==evalRun.plan.id)throw new Error("Wrong active evaluation");
           return --refusals<0;
         }
-        case "inference_eval_history": return historyReply(()=>{
-          if(historyMode==="unsafeDirectory")throw new Error("The app-owned evaluation history directory could not be safely read.");
+        case "inference_eval_history": {
           const {before,compareTo}=args.request;
-          if((before!==null&&before!==damagedCursor)||(compareTo!==null&&compareTo!==stored?.id))
-            throw new Error("Wrong history scope");
-          if(historyMode==="damaged"&&before===null&&compareTo===null)
-            return {suite,page:{before:damagedCursor,reports:[],excludedReceipts:12,ranking:null,comparisonIssue:null}};
-          if(historyMode==="variants"&&stored){
-            const alt={...stored,id:"00000000000000000124-"+"b".repeat(32),startedMs:124,
-              modelVariant:{...modelVariant,entryFile:"registered-Q8_0.gguf",filenameQuantization:"Q8_0"},
-              identity:{...stored.identity,modelSha256:"d".repeat(64)}};
-            const legacy={...stored,id:"00000000000000000122-"+"c".repeat(32),startedMs:122,
-              identity:{...stored.identity,suiteSha256:"e".repeat(64)}};
-            delete legacy.modelVariant;
-            return {suite,page:{before:null,reports:[alt,stored,legacy],excludedReceipts:0,comparisonIssue:null,
-              ranking:compareTo?{cohortAnchor:stored.id,matchingCompleteRuns:2,excludedReceipts:0,
-                entries:[alt,stored].map(row=>({id:row.id,model:row.model,modelVariant:row.modelVariant,
-                  modelSha256:row.identity.modelSha256,passed:84,checks:84}))}:null}};
-          }
-          const excludedReceipts=historyMode==="healthy"?0:3;
-          const comparisonIssue=historyMode==="staleAnchor"&&compareTo!==null?"anchorUnavailable":null;
-          return {suite,page:{before:null,reports:stored?[stored]:[],excludedReceipts,comparisonIssue,ranking:compareTo&&!comparisonIssue?{
-            cohortAnchor:stored.id,matchingCompleteRuns:1,excludedReceipts,entries:[{id:stored.id,model:stored.model,
-              modelVariant:stored.modelVariant,modelSha256:stored.identity.modelSha256,passed:84,checks:84}],
-          }:null}};
-        });
+          fixture.historyRequests.push({before,compareTo});
+          return historyReply(()=>{
+            if(historyMode==="unsafeDirectory")throw new Error("The app-owned evaluation history directory could not be safely read.");
+            const alternative=historyMode==="variants"&&compareTo==="00000000000000000124-"+"b".repeat(32);
+            if((before!==null&&before!==damagedCursor)||(compareTo!==null&&compareTo!==stored?.id&&!alternative))
+              throw new Error("Wrong history scope");
+            if(historyMode==="damaged"&&before===null&&compareTo===null)
+              return {suite,page:{before:damagedCursor,reports:[],excludedReceipts:12,ranking:null,comparisonIssue:null}};
+            if(historyMode==="variants"&&stored){
+              const alt={...stored,id:"00000000000000000124-"+"b".repeat(32),startedMs:124,
+                modelVariant:{...modelVariant,entryFile:"registered-Q8_0.gguf",filenameQuantization:"Q8_0"},
+                identity:{...stored.identity,modelSha256:"d".repeat(64)}};
+              const legacy={...stored,id:"00000000000000000122-"+"c".repeat(32),startedMs:122,
+                identity:{...stored.identity,suiteSha256:"e".repeat(64)}};
+              delete legacy.modelVariant;
+              return {suite,page:{before:null,reports:[alt,stored,legacy],excludedReceipts:0,comparisonIssue:null,
+                ranking:compareTo?{cohortAnchor:compareTo,matchingCompleteRuns:2,excludedReceipts:0,
+                  entries:[alt,stored].map(row=>({id:row.id,model:row.model,modelVariant:row.modelVariant,
+                    modelSha256:row.identity.modelSha256,passed:84,checks:84}))}:null}};
+            }
+            const excludedReceipts=historyMode==="healthy"?0:3;
+            const comparisonIssue=historyMode==="staleAnchor"&&compareTo!==null?"anchorUnavailable":null;
+            return {suite,page:{before:null,reports:stored?[stored]:[],excludedReceipts,comparisonIssue,ranking:compareTo&&!comparisonIssue?{
+              cohortAnchor:stored.id,matchingCompleteRuns:1,excludedReceipts,entries:[{id:stored.id,model:stored.model,
+                modelVariant:stored.modelVariant,modelSha256:stored.identity.modelSha256,passed:84,checks:84}],
+            }:null}};
+          });
+        }
         default:throw new Error("Unexpected evaluation command");
       }
     };
@@ -337,6 +342,44 @@ async function verifyVariantAttribution() {
       await ranked.press("Enter");
       await ranked.locator("xpath=..").getByText(new RegExp("^"+digest+"{64}$")).waitFor();
     }
+    const historyCount=()=>page.evaluate(()=>window.tuningFixture.historyRequests.length);
+    const remount=async()=>{
+      await page.evaluate(()=>window.tuningFixture.reenter());
+      if(!await panel.evaluate(node=>node.open))await title.press("Enter");
+      await historyTitle.waitFor();
+    };
+    await beginHeldComparison();
+    const firstCount=await historyCount();
+    await remount();
+    await openReceiptComparison(q4);
+    await panel.getByText("Reading local receipts…",{exact:true}).waitFor();
+    assert.equal(await historyCount(),firstCount,"The same anchor reattaches to its one unfinished read.");
+    await finishHeldComparison();
+    assert.equal(await focused(historyTitle),true,"Only the current visit gets the focus handoff.");
+
+    await beginHeldComparison();
+    const secondCount=await historyCount();
+    await remount();
+    const q8=summaries.filter({hasText:"registered-Q8_0.gguf"});
+    const q8Compare=q8.locator("xpath=..").getByRole("button",{name:"Compare against this run’s scope",exact:true});
+    await openReceiptComparison(q8);
+    const busy="A previous evaluation history read is still finishing. Try again shortly.";
+    await panel.getByText(busy,{exact:true}).waitFor();
+    assert.equal(await historyCount(),secondCount,"A different anchor does not inherit or queue the older read.");
+    await page.evaluate(async()=>{
+      window.tuningFixture.setHistoryMode("unsafeDirectory");
+      window.tuningFixture.releaseHistory();
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      window.tuningFixture.setHistoryMode("variants");
+    });
+    assert.equal(await panel.locator("#eval-status").textContent(),busy);
+    assert.equal(await panel.locator("#eval-error").textContent(),"");
+    assert.equal(await focused(q8Compare),true);
+    await openReceiptComparison(q8);
+    await panel.getByText("Comparable runs shown.",{exact:true}).waitFor();
+    assert.equal(await historyCount(),secondCount+1);
+    assert.deepEqual(await page.evaluate(()=>window.tuningFixture.historyRequests.at(-1)),
+      {before:null,compareTo:"00000000000000000124-"+"b".repeat(32)});
     await accessible(page,"Variant proof distinguishes two exact manifests for one repository");
   }finally{await page.close();}
 }

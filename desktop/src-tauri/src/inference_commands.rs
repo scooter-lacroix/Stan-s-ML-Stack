@@ -109,6 +109,7 @@ pub(crate) struct InferenceCommands {
     hub: Arc<Hub>,
     chats: chat::Chats,
     file_checks: file_checks::FileChecks,
+    evaluation_history: OnceCell<rusty_stack_desktop_engine::inference_eval::History>,
 }
 
 struct Binding {
@@ -477,7 +478,7 @@ pub(crate) async fn inference_service_start(
             }
         };
         let public = Snapshot::from(started.initial);
-        hub.publish(public.clone());
+        hub.publish_progress(public.clone());
         tauri::async_runtime::spawn(owned_work::supervise(
             services,
             binding,

@@ -4,7 +4,8 @@ use super::Report;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use super::{hex, protocol, tasks, Case, State, REPEATS};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
+use tokio::sync::Semaphore;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const PAGE: usize = 12;
@@ -14,7 +15,10 @@ const RECORD_BYTES: u64 = 32 * 1024;
 const DIRECTORY: &str = "local-evaluations-v1";
 
 #[derive(Clone)]
-pub struct History(PathBuf);
+pub struct History {
+    path: PathBuf,
+    reader: Arc<Semaphore>,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SaveState {
@@ -68,27 +72,56 @@ pub struct RankedRun {
 impl History {
     /// app_data comes from Tauri's app-specific OS directory, never IPC.
     pub fn new(app_data: PathBuf) -> Self {
-        Self(app_data)
+        Self {
+            path: app_data,
+            reader: Arc::new(Semaphore::new(1)),
+        }
     }
 
     pub(super) async fn save(&self, report: &Report) -> SaveState {
-        let path = self.0.clone();
+        let path = self.path.clone();
         let report = report.clone();
         tokio::task::spawn_blocking(move || save_at(path, &report))
             .await
             .unwrap_or(SaveState::PublicationUnconfirmed)
     }
 
-    pub async fn page(&self, request: HistoryRequest) -> Result<HistoryPage, String> {
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    async fn page(&self, request: HistoryRequest) -> Result<HistoryPage, String> {
+        self.page_while(request, || true).await
+    }
+
+    pub async fn page_while(
+        &self,
+        request: HistoryRequest,
+        current: impl Fn() -> bool + Send + 'static,
+    ) -> Result<HistoryPage, String> {
         for key in [&request.before, &request.compare_to].into_iter().flatten() {
             if !safe_id(key) {
                 return Err("Choose a local model evaluation receipt from this app.".into());
             }
         }
-        let path = self.0.clone();
-        tokio::task::spawn_blocking(move || read_page(path, &request))
-            .await
-            .map_err(|_| "The local evaluation history could not be read.")?
+        check_view(&current)?;
+        let permit = self.reader.clone().try_acquire_owned().map_err(|_| {
+            "A previous evaluation history read is still finishing. Try again shortly."
+        })?;
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            // Dropping an IPC waiter cannot stop a blocking syscall or
+            // admit a second reader while this worker still owns its slot.
+            let _permit = permit;
+            read_page(path, &request, &current)
+        })
+        .await
+        .map_err(|_| "The local evaluation history could not be read.")?
+    }
+}
+
+fn check_view(current: &dyn Fn() -> bool) -> Result<(), &'static str> {
+    if current() {
+        Ok(())
+    } else {
+        Err("The local evaluation history view closed before its read finished.")
     }
 }
 
@@ -289,7 +322,16 @@ mod native {
         SaveState::Saved
     }
 
-    fn record(root: &Path, key: &str) -> Option<Report> {
+    fn record(
+        root: &Path,
+        key: &str,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Option<Report>, String> {
+        check_view(current)?;
+        Ok(record_owned(root, key))
+    }
+
+    fn record_owned(root: &Path, key: &str) -> Option<Report> {
         let mut content = Vec::new();
         // regular_open rejects final symlinks, extra links and non-private
         // files before accepting a handle; parse only bounded owned bytes.
@@ -308,28 +350,38 @@ mod native {
     pub(super) fn read_page(
         path: PathBuf,
         request: &HistoryRequest,
+        current: &dyn Fn() -> bool,
     ) -> Result<HistoryPage, String> {
+        check_view(current)?;
         let mut page = HistoryPage::default();
         let Some(root) = located(&path, false)? else {
+            check_view(current)?;
             page.comparison_issue = request
                 .compare_to
                 .as_ref()
                 .map(|_| ComparisonIssue::AnchorUnavailable);
             return Ok(page);
         };
-        let anchor = request.compare_to.as_ref().and_then(|id| {
-            match record(&root, id) {
-                None => page.comparison_issue = Some(ComparisonIssue::AnchorUnavailable),
+        let anchor = if let Some(id) = &request.compare_to {
+            match record(&root, id, current)? {
                 Some(report)
                     if report.score().is_some()
                         && report.identity.comparable_with(&report.identity) =>
                 {
-                    return Some(report)
+                    Some(report)
                 }
-                Some(_) => page.comparison_issue = Some(ComparisonIssue::AnchorNotComparable),
+                other => {
+                    page.comparison_issue = Some(if other.is_some() {
+                        ComparisonIssue::AnchorNotComparable
+                    } else {
+                        ComparisonIssue::AnchorUnavailable
+                    });
+                    None
+                }
             }
+        } else {
             None
-        });
+        };
         let mut ranking = anchor.as_ref().map(|report| Ranking {
             cohort_anchor: report.id.clone(),
             matching_complete_runs: 0,
@@ -339,7 +391,11 @@ mod native {
         let mut anchor_seen = false;
         let mut latest = BinaryHeap::<Reverse<String>>::with_capacity(PAGE + 2);
         let mut highest = BTreeMap::<(u16, String), RankedRun>::new();
-        for file in fs::read_dir(&root).map_err(|_| message())? {
+        check_view(current)?;
+        let mut files = fs::read_dir(&root).map_err(|_| message())?;
+        loop {
+            check_view(current)?;
+            let Some(file) = files.next() else { break };
             let leaf = file.map_err(|_| message())?.file_name();
             let Some(id) = leaf
                 .to_str()
@@ -359,7 +415,7 @@ mod native {
                 }
             }
             if let Some((anchor, ranking)) = anchor.as_ref().zip(ranking.as_mut()) {
-                let observed = record(&root, id);
+                let observed = record(&root, id, current)?;
                 if id == anchor.id {
                     anchor_seen = observed.as_ref() == Some(anchor);
                 }
@@ -397,7 +453,7 @@ mod native {
         // page cannot repeat itself or hide older verified receipts.
         page.before = (keys.len() > PAGE).then(|| keys[PAGE - 1].clone());
         for key in keys.iter().take(PAGE) {
-            if let Some(report) = record(&root, key) {
+            if let Some(report) = record(&root, key, current)? {
                 page.reports.push(report);
             } else {
                 page.excluded_receipts += 1;
@@ -411,6 +467,7 @@ mod native {
                 page.comparison_issue = Some(ComparisonIssue::AnchorUnavailable);
             }
         }
+        check_view(current)?;
         Ok(page)
     }
 
@@ -472,7 +529,12 @@ mod native {
 use native::{read_page, save_at};
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn read_page(_path: PathBuf, _request: &HistoryRequest) -> Result<HistoryPage, String> {
+fn read_page(
+    _path: PathBuf,
+    _request: &HistoryRequest,
+    current: &dyn Fn() -> bool,
+) -> Result<HistoryPage, String> {
+    check_view(current)?;
     Ok(HistoryPage::default())
 }
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -543,6 +605,101 @@ mod tests {
             cases,
         }
     }
+    #[tokio::test]
+    async fn revoked_waiter_cannot_release_running_history_reader() {
+        use std::{
+            sync::{
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+                Condvar, Mutex,
+            },
+            time::Duration,
+        };
+        use tokio::{sync::oneshot, time::timeout};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let history = History::new(temporary.path().join("app"));
+        let row = report(1, "synthetic");
+        let key = row.id.clone();
+        assert_eq!(history.save(&row).await, SaveState::Saved);
+
+        let open = Arc::new(AtomicBool::new(true));
+        let checkpoints = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let (at_record, arrived) = oneshot::channel();
+        let worker = {
+            let history = history.clone();
+            let open = open.clone();
+            let checkpoints = checkpoints.clone();
+            let release = release.clone();
+            let at_record = Mutex::new(Some(at_record));
+            let key = key.clone();
+            tokio::spawn(async move {
+                history
+                    .page_while(
+                        HistoryRequest {
+                            before: None,
+                            compare_to: Some(key),
+                        },
+                        move || {
+                            if checkpoints.fetch_add(1, Ordering::Relaxed) == 2 {
+                                // The worker has passed both admission checks
+                                // and entered record() for the fixture anchor.
+                                at_record.lock().unwrap().take().unwrap().send(()).unwrap();
+                                let (hold, wake) = &*release;
+                                let (released, _) = wake
+                                    .wait_timeout_while(
+                                        hold.lock().unwrap(),
+                                        Duration::from_secs(3),
+                                        |released| !*released,
+                                    )
+                                    .unwrap();
+                                assert!(*released, "the fixture did not release the record worker");
+                            }
+                            open.load(Ordering::Acquire)
+                        },
+                    )
+                    .await
+            })
+        };
+        timeout(Duration::from_secs(2), arrived)
+            .await
+            .unwrap()
+            .unwrap();
+        open.store(false, Ordering::Release);
+        worker.abort();
+        assert!(matches!(worker.await, Err(error) if error.is_cancelled()));
+        assert_eq!(history.reader.available_permits(), 0);
+        let next = history.clone().page(HistoryRequest::default()).await;
+        assert!(matches!(next, Err(error) if error.contains("still finishing")));
+        assert_eq!(checkpoints.load(Ordering::Relaxed), 3);
+
+        let (hold, wake) = &*release;
+        *hold.lock().unwrap() = true;
+        wake.notify_one();
+        let free = timeout(
+            Duration::from_secs(2),
+            history.reader.clone().acquire_owned(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(free);
+        assert_eq!(
+            checkpoints.load(Ordering::Relaxed),
+            3,
+            "no more files after revocation"
+        );
+        let page = history
+            .page(HistoryRequest {
+                before: None,
+                compare_to: Some(key.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.reports.as_slice(), &[row]);
+        assert_eq!(page.ranking.unwrap().cohort_anchor, key);
+    }
+
     #[tokio::test]
     async fn durable_pagination_and_identity_separation_after_reopen() {
         let temporary = tempfile::tempdir().unwrap();
