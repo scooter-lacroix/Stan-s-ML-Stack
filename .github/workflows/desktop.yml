@@ -1,0 +1,998 @@
+name: Rusty Stack desktop packages
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/desktop.yml'
+      - 'desktop/**'
+      - 'rusty-stack/src/core/fixtures/baseline_manifest.json'
+      - 'rusty-stack/src/install_options.rs'
+      - 'rusty-stack/tests/install_options_cli.rs'
+      - 'rusty-stack/src/app.rs'
+      - 'rusty-stack/src/config.rs'
+      - 'rusty-stack/src/main.rs'
+  workflow_dispatch:
+    inputs:
+      profile_paint:
+        description: Run extra, non-gating native paint comparisons after acceptance measurements
+        required: false
+        type: boolean
+        default: false
+      qualify_installed_host_operations:
+        description: Run private installed AppImage/Flatpak host operations QA (evidence only)
+        required: false
+        type: boolean
+        default: false
+      profile_dom:
+        description: Collect an optional matched WebDriver DOM timing receipt after native acceptance workloads
+        required: false
+        type: boolean
+        default: false
+      profile_webkit:
+        description: Investigate rendering with allowlisted WebKit marks in a private disposable namespace
+        required: false
+        type: boolean
+        default: false
+
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_ID: io.github.scooterlacroix.RustyStack
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: '1.100.1'
+
+jobs:
+  quality:
+    name: Desktop Rust and browser accessibility checks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - id: desktop_source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: desktop_node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check workspace formatting and lint and test the desktop engine
+        working-directory: desktop
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
+          cargo fmt --all -- --check
+          cargo test --locked -p rusty-stack-desktop-engine
+          cargo clippy --locked -p rusty-stack-desktop-engine --all-targets -- -D warnings
+          rustc --edition=2021 --test -Dwarnings src-tauri/tests/appimage_scope.rs -o "$RUNNER_TEMP/appimage-scope"
+          "$RUNNER_TEMP/appimage-scope"
+      - name: Test diagnostics, ELF provenance and Debian notice archives
+        run: |
+          node --test desktop/packaging/qa/*.test.mjs desktop/tests/ui/*.test.mjs
+          pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-native-uia.test.ps1
+          pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-native-model-storage-diagnostic.test.ps1
+          pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-amdnr-qualification-fixture.test.ps1
+          pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-amdnr-qualification.test.ps1
+          pwsh -NoLogo -NoProfile -File desktop/packaging/qa/windows-rocm-hosted-once.test.ps1
+          python3 -B -m unittest discover -s desktop/packaging -p 'test_*.py'
+          python3 -B desktop/packaging/qa/confinement-linux.test.py
+          python3 -B desktop/packaging/qa/windows-python.test.py
+          python3 -B desktop/packaging/qa/host-installed-operations.test.py
+          python3 -B desktop/packaging/qa/owned-disclosure.test.py
+          python3 -B desktop/packaging/qa/private-x11-owner.test.py
+          python3 -B desktop/packaging/qa/native_session_supervisor.test.py
+          python3 -B desktop/packaging/qa/owner-cpu-test.py
+          pwsh -NoLogo -NoProfile -File desktop/packaging/qa/confinement-windows.test.ps1
+      - name: Verify opt-in installer options do not mutate saved defaults
+        working-directory: rusty-stack
+        run: |
+          cargo test --locked --test install_options_cli
+          cargo test --locked --lib install_options::tests::actual_tui_prefills_after_load_without_persisting_reviewed_values
+      - id: desktop_chromium
+        name: Verify pinned Chromium for workbench browser QA
+        # Earlier independent failures still fail this required job.
+        if: ${{ !cancelled() && steps.desktop_source.outcome == 'success' && steps.desktop_node.outcome == 'success' }}
+        run: |
+          qa="$(mktemp -d "$RUNNER_TEMP/rusty-desktop-browser-tools.XXXXXXXX")"
+          npm install --prefix "$qa" --ignore-scripts --no-audit --no-fund --no-package-lock \
+            playwright@1.57.0 axe-core@4.10.3
+          # The stock hosted Jammy image already has the Chromium runtime libraries.
+          # Do not let an unrelated Apt index refresh consume the browser gate.
+          export PLAYWRIGHT_BROWSERS_PATH="$qa/browsers"
+          node "$qa/node_modules/playwright/cli.js" install --only-shell chromium
+          # Playwright 1.57's Linux x64 shell uses chrome-headless-shell-linux64,
+          # not the chrome-linux directory its dependency probe scans.
+          shell="$PLAYWRIGHT_BROWSERS_PATH/chromium_headless_shell-1200/chrome-headless-shell-linux64/chrome-headless-shell"
+          if [[ ! -f "$shell" || ! -x "$shell" ]]; then
+            echo "Pinned Playwright 1.57 Chromium Headless Shell revision 1200 is missing." >&2
+            exit 1
+          fi
+          if ! loader="$(LC_ALL=C /usr/bin/timeout -k 2s 10s /usr/bin/ldd "$shell" 2>&1)" ||
+            [[ "$loader" != *"ld-linux-x86-64.so.2"* || "$loader" == *"not found"* ]]; then
+            printf '%s\n' "Stock Jammy cannot load the pinned Chromium Headless Shell:" "$loader" >&2
+            exit 1
+          fi
+          printf 'path=%s\n' "$qa" >> "$GITHUB_OUTPUT"
+      - name: Exercise Chromium workbench UI and axe accessibility
+        if: ${{ !cancelled() && steps.desktop_source.outcome == 'success' && steps.desktop_node.outcome == 'success' && steps.desktop_chromium.outcome == 'success' }}
+        env:
+          QA_BROWSER: ${{ steps.desktop_chromium.outputs.path }}
+        run: |
+          unset CHROMIUM_BIN
+          export PLAYWRIGHT_BROWSERS_PATH="$QA_BROWSER/browsers"
+          export PLAYWRIGHT_MODULE="$QA_BROWSER/node_modules/playwright" AXE_CORE="$QA_BROWSER/node_modules/axe-core/axe.min.js"
+          node desktop/tests/ui/smoke.mjs
+          node desktop/tests/ui/operations-smoke.mjs
+          node desktop/tests/ui/preferences-smoke.mjs
+          node desktop/tests/ui/advanced-install-smoke.mjs
+          node desktop/tests/ui/windows-guide-layout.mjs
+          node desktop/tests/ui/amd-nr-launcher-availability.mjs
+          python3 -B desktop/packaging/qa/models_installed.test.py
+          python3 -B desktop/packaging/qa/marketplace_installed.test.py
+          node desktop/tests/ui/model-catalog.mjs
+          EXPECT_PAGING=1 node desktop/tests/ui/models-entrypoint.mjs "$GITHUB_WORKSPACE" "$RUNNER_TEMP/models-entrypoint"
+      - name: Verify independent confined inference browser fixtures
+        # Failure of the workbench browser fixtures still fails the job.
+        # Each inference Browser witnesses an early owned Linux renderer independently.
+        if: ${{ !cancelled() && steps.desktop_source.outcome == 'success' && steps.desktop_node.outcome == 'success' && steps.desktop_chromium.outcome == 'success' }}
+        env:
+          QA_BROWSER: ${{ steps.desktop_chromium.outputs.path }}
+        run: |
+          unset CHROMIUM_BIN
+          export PLAYWRIGHT_BROWSERS_PATH="$QA_BROWSER/browsers"
+          export PLAYWRIGHT_MODULE="$QA_BROWSER/node_modules/playwright" AXE_CORE="$QA_BROWSER/node_modules/axe-core/axe.min.js"
+          python3 -B desktop/packaging/qa/inference_installed.test.py
+          QA_OUTPUT="$RUNNER_TEMP/inference-entrypoint" node desktop/tests/ui/inference-entrypoint.mjs
+          node desktop/tests/ui/inference-routes-smoke.mjs
+          node desktop/tests/ui/inference-tuning.mjs
+
+  appimage:
+    name: Linux x86_64 Debian security AppImage candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      # Official Debian 13.8 slim; OCI linux/amd64 manifest, not the moving tag.
+      image: docker.io/library/debian:trixie-20261123-slim@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      artifact-id: ${{ steps.appimage-package.outputs.artifact-id }}
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: '1'
+    steps:
+      - name: Provision checkout prerequisites from signed Debian indexes
+        run: |
+          apt-get -o APT::Update::Error-Mode=any update
+          apt-get install --yes --no-install-recommends ca-certificates git
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install authenticated security WebKitGTK and pinned Rust tools
+        run: |
+          bash desktop/packaging/appimage-debian.sh dist/debian-security-webkit.txt
+          rustup_installer="$(mktemp -d)"
+          trap 'rm -rf -- "$rustup_installer"' EXIT
+          curl --proto '=https' --fail --silent --show-error --location --max-time 90 \
+            'https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-unknown-linux-gnu/rustup-init' \
+            --output "$rustup_installer/rustup-init"
+          (cd "$rustup_installer" && echo '4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10  rustup-init' | sha256sum -c)
+          chmod +x "$rustup_installer/rustup-init"
+          "$rustup_installer/rustup-init" -y --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN" --no-modify-path
+          "$HOME/.cargo/bin/rustc" --version --verbose
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Compile and bundle the AppImage
+        working-directory: desktop
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm exec --offline -- tauri build --ci --bundles appimage --config packaging/appimage-debian.conf.json -- --locked
+      - name: Verify the actual Linux desktop command and lifecycle boundary
+        working-directory: desktop
+        run: cargo test --release --locked -p rusty-stack-desktop --bin rusty-stack-desktop
+      - name: Extract and audit all ELF objects and Debian engine copies without executing the desktop
+        run: |
+          shopt -s nullglob
+          bundles=(desktop/target/release/bundle/appimage/*.AppImage)
+          [[ "${#bundles[@]}" -eq 1 ]]
+          package=rusty-stack-desktop-linux-x86_64.AppImage
+          bash desktop/packaging/appimage-repack.sh "${bundles[0]}" dist/debian-security-webkit.txt "dist/$package"
+          stage="$(mktemp -d)"
+          trap 'rm -rf -- "$stage"' EXIT
+          bundle="$(realpath "dist/$package")"
+          (cd "$stage" && "$bundle" --appimage-extract > extraction.log)
+          python3 -B desktop/packaging/appimage_elf.py "$bundle" "$stage/squashfs-root" \
+            dist/debian-security-webkit.txt dist/appimage-abi.json
+          notices=rusty-stack-desktop-linux-x86_64.third-party.tar.gz
+          python3 -B desktop/packaging/third_party_notices.py "$bundle" "$stage/squashfs-root" \
+            dist/appimage-abi.json "dist/$notices"
+          (cd dist && sha256sum "$package" > "$package.sha256" && sha256sum "$notices" > "$notices.sha256")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: appimage-package
+        with:
+          name: internal-stage-appimage-trixie-${{ github.run_attempt }}
+          path: |
+            dist/rusty-stack-desktop-linux-x86_64.AppImage*
+            dist/rusty-stack-desktop-linux-x86_64.third-party.tar.gz*
+            dist/debian-security-webkit.txt
+            dist/appimage-abi.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  owner-cpu-once:
+    name: Pinned Rusty Llama CPU backend only (exact owner opt-in; no retries)
+    # Approval is for one reviewed from/to transition. A skipped or
+    # completed job conveys no authorization for a later transition.
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == '1' &&
+      github.event.before == 'cc4f235deadc23e1f7855bcadd111f8dc6367beb' &&
+      github.event.pull_request.number == 50 && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      contains(github.event.pull_request.body, format('Qualify one CPU-only owner runtime at {0}.', github.event.pull_request.head.sha))
+    needs: [quality, appimage, nsis]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 38
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Prepare the same Rust release toolchain as the engine controls
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Verify exact fixture, signed dependencies, owner binary, stream and cleanup
+        id: qualification
+        env:
+          QUALIFIED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -B desktop/packaging/qa/owner-cpu-run.py \
+            --approval 1a02bc5960a8074d77e2037e76888682ded942a83b801c60bdf2e67f7b921138 \
+            --head "$QUALIFIED_HEAD" --checkout "$GITHUB_WORKSPACE" --work-parent "$RUNNER_TEMP" \
+            --evidence "$RUNNER_TEMP/owner-cpu-result.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.qualification.conclusion != 'skipped'
+        with:
+          name: owner-runtime-cpu-only-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/owner-cpu-result.json
+          if-no-files-found: warn
+          retention-days: 3
+
+  native-linux-ui:
+    name: Packaged AppImage native UI and performance QA
+    needs: appimage
+    # Test on a full VM as the ordinary runner user. We do not relax a Docker
+    # profile or disable WebKit's sandbox to make a desktop work in CI.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.appimage.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - name: Install only host compositor and runtime prerequisites
+        run: |
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install --yes --no-install-recommends xvfb xauth dbus-daemon bubblewrap xdg-dbus-proxy \
+            binutils libgl1-mesa-dri libgl1 libegl1 libgbm1 fonts-dejavu-core gsettings-desktop-schemas
+      - name: Launch the standalone artifact and identify its actual mapped engine
+        id: linux-engine
+        run: |
+          package=rusty-stack-desktop-linux-x86_64.AppImage
+          (cd dist && sha256sum -c "$package.sha256" rusty-stack-desktop-linux-x86_64.third-party.tar.gz.sha256)
+          chmod +x "dist/$package"
+          bash desktop/packaging/verify-appimage-host.sh "dist/$package" dist/appimage-abi.json linux-engine-evidence
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.linux-engine.conclusion != 'skipped'
+        with:
+          name: rusty-stack-desktop-trixie-engine-launch-${{ github.run_attempt }}
+          path: linux-engine-evidence/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload the Ubuntu 26.04 extract-and-run QA AppImage and provenance
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusty-stack-desktop-appimage-${{ github.run_attempt }}
+          path: |
+            dist/rusty-stack-desktop-linux-x86_64.AppImage*
+            dist/rusty-stack-desktop-linux-x86_64.third-party.tar.gz*
+            dist/appimage-abi.json
+            dist/debian-security-webkit.txt
+            linux-engine-evidence/runtime-map.json
+            linux-engine-evidence/appimage-qa-scope.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Install host WebKit WebDriver and native diagnostics
+        run: |
+          driver_package=webkitgtk-webdriver
+          if ! apt-cache show "$driver_package" >/dev/null 2>&1; then
+            driver_package=webkit2gtk-driver
+          fi
+          sudo apt-get install --yes --no-install-recommends "$driver_package" xdotool mesa-utils
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo install tauri-driver --locked --version 2.2.0
+          dpkg-query -W "$driver_package"
+          dpkg-query -S "$(command -v WebKitWebDriver)"
+      - name: Build the real CLI for benign package-to-host verification
+        run: env -u GITHUB_INSTALLER_TOKEN cargo build --locked --manifest-path rusty-stack/Cargo.toml --bin rusty-stack
+      - name: Verify actual WebKit layout, keyboard, host CLI and idle metrics
+        id: native-ui
+        env:
+          # Runs only after the unmodified product workloads, never feeds their gate.
+          RUSTY_QA_DOM_COST: >-
+            ${{ (inputs.profile_dom ||
+            (github.event_name == 'pull_request' && github.run_attempt == '1' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            contains(github.event.pull_request.body, format('Measure synchronous DOM work at {0}.', github.event.pull_request.head.sha))))
+            && '1' || '0' }}
+          # Diagnostic-only after product/control and standard DOM captures.
+          RUSTY_QA_RENDER_ISOLATION: >-
+            ${{ github.event_name == 'pull_request' && github.run_attempt == '1' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            contains(github.event.pull_request.body, format('Isolate installed rendering at {0}.', github.event.pull_request.head.sha))
+            && '1' || '0' }}
+          RUSTY_QA_CSS_ABLATIONS: ${{ inputs.profile_paint && '1' || '0' }}
+        run: |
+          package=rusty-stack-desktop-linux-x86_64.AppImage
+          bash desktop/packaging/native-ui.sh "dist/$package" native-ui-evidence rusty-stack/target/debug/rusty-stack
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.native-ui.conclusion != 'skipped'
+        with:
+          name: rusty-stack-desktop-native-linux-qa-${{ github.run_attempt }}
+          path: native-ui-evidence/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Release gate | sustained 60 Hz in the hosted WebKit interaction
+        run: node desktop/packaging/qa/frame-budget.mjs native-ui-evidence/native-linux-ui.json
+      - name: Verify Preferences in two installed app processes with one private profile
+        id: installed-preferences
+        if: >-
+          !cancelled() && steps.native-ui.outcome == 'success'
+        run: |
+          bash desktop/packaging/qa/preferences-installed.sh dist/rusty-stack-desktop-linux-x86_64.AppImage \
+            rusty-stack/target/debug/rusty-stack "$RUNNER_TEMP/installed-preferences.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.installed-preferences.conclusion != 'skipped'
+        with:
+          name: installed-appimage-preferences-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/installed-preferences.json
+          if-no-files-found: warn
+          retention-days: 3
+      - name: Optional diagnostic | acquire isolated WebKit marks after acceptance
+        id: webkit-marks
+        # This is a profiler, not an alternate way to pass the preceding gate.
+        # A maintainer can opt in on a same-repository PR before the workflow
+        # is available for manual dispatch on the default branch.
+        if: >-
+          !cancelled() && steps.native-ui.outcome == 'success' &&
+          (inputs.profile_webkit ||
+          (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(github.event.pull_request.body, '- [x] Run isolated WebKit marks on the next revision (diagnostic only).')))
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          summary="$RUNNER_TEMP/rusty-sysprof-summary.json"
+          printf '%s\n' '{"schemaVersion":1,"status":"unavailable","reason":"The diagnostic did not finish. See the isolated-probe job step."}' > "$summary"
+          # Apt only provisions signed tooling. Never run the collector as root.
+          sudo apt-get install --yes --no-install-recommends sysprof libsysprof-capture-4-dev build-essential pkg-config imagemagick tesseract-ocr tesseract-ocr-eng
+          bash desktop/packaging/qa/sysprof-owned.sh \
+            "$(realpath dist/rusty-stack-desktop-linux-x86_64.AppImage)" \
+            "$(realpath dist/appimage-abi.json)" "$summary" \
+            "$(realpath rusty-stack/target/debug/rusty-stack)"
+      - name: Upload only isolated mark counts and timing summaries
+        if: always() && steps.webkit-marks.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusty-stack-desktop-isolated-webkit-marks-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rusty-sysprof-summary.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  appimage-noble-compat:
+    name: Standalone Debian security AppImage on Ubuntu 24.04
+    needs: appimage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.appimage.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - name: Verify the same standalone AppImage without a host WebKit driver
+        id: noble-smoke
+        run: |
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install --yes --no-install-recommends xvfb xauth dbus-daemon bubblewrap xdg-dbus-proxy \
+            binutils libgl1-mesa-dri libgl1 libegl1 libgbm1 fonts-dejavu-core gsettings-desktop-schemas
+          package=rusty-stack-desktop-linux-x86_64.AppImage
+          (cd dist && sha256sum -c "$package.sha256")
+          chmod +x "dist/$package"
+          bash desktop/packaging/verify-appimage-host.sh "dist/$package" dist/appimage-abi.json noble-compat-evidence
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.noble-smoke.conclusion != 'skipped'
+        with:
+          name: rusty-stack-desktop-appimage-ubuntu24-compat-${{ github.run_attempt }}
+          path: noble-compat-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+  appimage-confinement:
+    name: Ordinary AppImage renderer confinement (${{ matrix.host }})
+    needs: appimage
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.appimage.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - name: Install distribution sandbox and display dependencies
+        run: |
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install --yes --no-install-recommends xvfb xauth dbus-daemon bubblewrap xdg-dbus-proxy \
+            libgl1-mesa-dri libgl1 libegl1 libgbm1 fonts-dejavu-core gsettings-desktop-schemas
+      - name: Verify the exact package's ordinary renderer kernel boundary
+        id: confinement
+        run: |
+          package=dist/rusty-stack-desktop-linux-x86_64.AppImage
+          chmod +x "$package"
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24 -nolisten tcp' \
+            python3 -B desktop/packaging/qa/confinement-linux.py appimage "$package" confinement-evidence/confinement.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.confinement.conclusion != 'skipped'
+        with:
+          name: rusty-stack-appimage-confinement-${{ matrix.host }}-${{ github.run_attempt }}
+          path: confinement-evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+  flatpak:
+    name: Linux x86_64 Flatpak build, install and launch
+    # The current GNOME SDK uses appstreamcli compose. Jammy's Builder still calls the removed appstream-compose.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      artifact-id: ${{ steps.flatpak-package.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Flatpak tools and pinned runtime branch
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends flatpak flatpak-builder appstream desktop-file-utils xvfb xauth dbus-daemon
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive --assumeyes flathub \
+            org.gnome.Platform//51 org.gnome.Sdk//51 org.freedesktop.Sdk.Extension.rust-stable//26.08
+          flatpak --version
+          flatpak-builder --version
+          flatpak info --user --show-commit org.gnome.Platform//51
+          flatpak info --user --show-commit org.gnome.Sdk//51
+          flatpak info --user --show-commit org.freedesktop.Sdk.Extension.rust-stable//26.08
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Build native Flatpak using vendored, offline crates
+        run: |
+          desktop-file-validate "desktop/packaging/$APP_ID.desktop"
+          appstreamcli validate --no-net "desktop/packaging/$APP_ID.metainfo.xml"
+          bash desktop/packaging/build-flatpak.sh dist
+      - name: Install and launch the actual Flatpak
+        run: |
+          bundle=dist/rusty-stack-desktop-linux-x86_64.flatpak
+          (cd dist && sha256sum -c "${bundle##*/}.sha256")
+          flatpak install --user --noninteractive --assumeyes --no-deps --bundle "$bundle"
+          permissions="$(flatpak info --user --show-permissions "$APP_ID")"
+          printf '%s\n' "$permissions"
+          if grep -Eq '^filesystems=[^[:space:]]|^shared=([^;]+;)*network;' <<< "$permissions"; then
+            echo 'The installed Flatpak unexpectedly has filesystem or network access.' >&2
+            exit 1
+          fi
+          bridge="$(dbus-run-session -- flatpak run --user --command=/usr/bin/flatpak-spawn \
+            "$APP_ID" --host /usr/bin/printf '%s' 'rusty-host-ready')"
+          [[ "$bridge" == rusty-host-ready ]]
+          dbus-run-session -- xvfb-run -a bash desktop/packaging/expect-desktop-ready.sh \
+            flatpak run --user "$APP_ID" --smoke-test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: flatpak-package
+        with:
+          name: rusty-stack-desktop-flatpak-${{ github.run_attempt }}
+          path: dist/rusty-stack-desktop-linux-x86_64.flatpak*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  linux-installed-host-operations:
+    name: Installed ${{ matrix.package }} host workbench operations (explicit owner QA)
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.qualify_installed_host_operations) ||
+      (github.event_name == 'pull_request' && github.run_attempt == '1' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      contains(github.event.pull_request.body, format('Qualify installed host operations at {0}.', github.event.pull_request.head.sha)))
+    needs: [appimage, flatpak]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [appimage, flatpak]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ matrix.package == 'appimage' && needs.appimage.outputs.artifact-id || needs.flatpak.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - name: Build the locked companion and provision only disposable test prerequisites
+        run: |
+          test "$(id -u)" -ne 0
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install --yes --no-install-recommends xvfb xauth xdotool xterm \
+            dbus-daemon bubblewrap xdg-dbus-proxy at-spi2-core gir1.2-atspi-2.0 python3-gi libxres1 \
+            libgl1-mesa-dri libgl1 libegl1 libgbm1 fonts-dejavu-core gsettings-desktop-schemas flatpak libflatpak0
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          env -u GITHUB_INSTALLER_TOKEN cargo build --locked --manifest-path rusty-stack/Cargo.toml --bin rusty-stack
+      - name: Exercise the actual package and same-SHA companion through a fresh native display
+        id: host-operations
+        env:
+          QA_PACKAGE: ${{ matrix.package }}
+          # External read-only Hub metadata, not a deterministic quality gate.
+          # No weights or new job; never enable the network-denied Flatpak.
+          QA_MARKET_METADATA: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == '1' && matrix.package == 'appimage' && contains(github.event.pull_request.body, format('Qualify public Marketplace metadata without weights at {0}.', github.event.pull_request.head.sha)) }}
+        run: |
+          native_args=(--qualify-models)
+          case "$QA_PACKAGE" in
+            appimage)
+              name=rusty-stack-desktop-linux-x86_64.AppImage
+              (cd dist && sha256sum -c "$name.sha256")
+              chmod +x "dist/$name"
+              ;;
+            flatpak)
+              name=rusty-stack-desktop-linux-x86_64.flatpak
+              (cd dist && sha256sum -c "$name.sha256")
+              scope="$(mktemp -d "$RUNNER_TEMP/rusty-installed-flatpak.XXXXXX")"
+              trap 'rm -rf -- "$scope"' EXIT
+              mkdir -m700 "$scope"/{home,data,config,cache}
+              (
+                export HOME="$scope/home" XDG_DATA_HOME="$scope/data" XDG_CONFIG_HOME="$scope/config" XDG_CACHE_HOME="$scope/cache"
+                flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+                flatpak install --user --noninteractive --assumeyes flathub org.gnome.Platform/x86_64/51
+                flatpak install --user --noninteractive --assumeyes --no-deps --bundle "dist/$name"
+              )
+              native_args+=(--flatpak-data-home "$scope/data")
+              ;;
+            *) exit 64 ;;
+          esac
+          source="$(git rev-parse HEAD)"
+          test "$source" = "$GITHUB_SHA"
+          native_args+=(--qualify-inference-at "$source")
+          if [[ "$QA_MARKET_METADATA" == true ]]; then
+            test "$QA_PACKAGE" = appimage
+            native_args+=(--qualify-marketplace-at "$source")
+          fi
+          cli=rusty-stack/target/debug/rusty-stack
+          digest="$(sha256sum "$cli" | cut -d ' ' -f 1)"
+          /usr/bin/python3 -B desktop/packaging/qa/host-installed-operations.py "$QA_PACKAGE" \
+            "dist/$name" "$cli" "$digest" "$RUNNER_TEMP/installed-host-workbench.json" \
+            --package-source "$source" "${native_args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.host-operations.conclusion != 'skipped'
+        with:
+          name: private-installed-host-operations-${{ matrix.package }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/installed-host-workbench.json
+          if-no-files-found: warn
+          retention-days: 3
+
+  flatpak-jammy-compat:
+    name: GNOME 51 Flatpak install and host bridge on Ubuntu 22.04
+    needs: flatpak
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.flatpak.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - name: Install a current Flathub runtime and launch the real bundle on the older host
+        id: jammy-smoke
+        run: |
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install --yes --no-install-recommends flatpak xvfb xauth dbus-daemon
+          bash desktop/packaging/verify-flatpak-host.sh "$APP_ID" jammy-compat-evidence \
+            dist/rusty-stack-desktop-linux-x86_64.flatpak
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.jammy-smoke.conclusion != 'skipped'
+        with:
+          name: rusty-stack-desktop-flatpak-ubuntu22-compat-${{ github.run_attempt }}
+          path: jammy-compat-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+  flatpak-confinement:
+    name: Ordinary installed Flatpak renderer confinement (${{ matrix.host }})
+    needs: flatpak
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.flatpak.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - name: Install the exact bundle with its declared Flathub runtime
+        run: |
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          sudo apt-get install --yes --no-install-recommends flatpak libflatpak0 xvfb xauth dbus-daemon
+          package=dist/rusty-stack-desktop-linux-x86_64.flatpak
+          (cd dist && sha256sum -c "${package##*/}.sha256")
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive --assumeyes flathub org.gnome.Platform/x86_64/51
+          flatpak install --user --noninteractive --assumeyes --no-deps --bundle "$package"
+      - name: Authenticate the deployed ref and verify its ordinary renderer kernel boundary
+        id: confinement
+        run: |
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1920x1080x24 -nolisten tcp' \
+            python3 -B desktop/packaging/qa/confinement-linux.py flatpak \
+              dist/rusty-stack-desktop-linux-x86_64.flatpak confinement-evidence/confinement.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.confinement.conclusion != 'skipped'
+        with:
+          name: rusty-stack-flatpak-confinement-${{ matrix.host }}-${{ github.run_attempt }}
+          path: confinement-evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+  nsis:
+    name: Windows x64 NSIS build, install and launch
+    runs-on: windows-2025
+    timeout-minutes: 50
+    outputs:
+      artifact-id: ${{ steps.nsis-package.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install native Windows Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
+          rustc --version --verbose
+      - name: Qualify the native Windows engine and its Win32 process boundaries
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          if (Test-Path Env:RUSTY_AMD_NR_INTERNAL_DIR) { throw 'Ordinary QA must not contain a private component opt-in.' }
+          cargo test --locked -p rusty-stack-desktop-engine --lib classify_legacy_inherited_temp_fixture_without_identifiers -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Private profile classification failed.' }
+          cargo test --locked -p rusty-stack-desktop-engine
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows engine tests failed.' }
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Native desktop and engine Clippy failed.' }
+      - name: Build unsigned, per-user NSIS installer
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'Locked npm dependency installation failed.' }
+          if (Test-Path Env:RUSTY_AMD_NR_INTERNAL_DIR) { throw 'Refusing ordinary NSIS build with private resource opt-in.' }
+          npm run bundle:nsis
+          if ($LASTEXITCODE -ne 0) { throw 'Normal native installer build failed.' }
+      - name: Run installer then launch the installed app
+        shell: pwsh
+        run: |
+          $bundles = @(Get-ChildItem -Path desktop/target/release/bundle/nsis -Filter '*-setup.exe' -File)
+          if ($bundles.Count -ne 1) { throw "Expected one NSIS installer, found $($bundles.Count)." }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          $artifact = 'rusty-stack-desktop-windows-x64-setup.exe'
+          $bundle = Join-Path dist $artifact
+          Copy-Item -LiteralPath $bundles[0].FullName -Destination $bundle
+          & ./desktop/packaging/verify-nsis.ps1 -Installer $bundle
+          $sha = (Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  $artifact" | Set-Content -LiteralPath "$bundle.sha256" -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: nsis-package
+        with:
+          name: rusty-stack-desktop-nsis-${{ github.run_attempt }}
+          path: dist/rusty-stack-desktop-windows-x64-setup.exe*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  nsis-confinement:
+    name: Ordinary installed NSIS renderer confinement
+    needs: nsis
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.nsis.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - name: Verify exact installer and ordinary installed WebView2 primary-token boundary
+        id: confinement
+        shell: pwsh
+        run: |
+          $artifact = 'rusty-stack-desktop-windows-x64-setup.exe'
+          $bundle = Join-Path dist $artifact
+          $saved = (Get-Content -LiteralPath "$bundle.sha256" -Raw).Trim()
+          $actual = (Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($saved -cne "$actual  $artifact") { throw 'The exact installer SHA-256 did not match.' }
+          & ./desktop/packaging/verify-nsis.ps1 -Installer $bundle -ConfinementOutput confinement-evidence/confinement.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.confinement.conclusion != 'skipped'
+        with:
+          name: rusty-stack-nsis-confinement-${{ github.run_attempt }}
+          path: confinement-evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-native-ui:
+    name: Installed NSIS native Windows UI QA
+    needs: nsis
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.nsis.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - name: Verify package SHA and inspect the real installed WebView2 UI
+        id: native-windows-ui
+        env:
+          # The fixed Known Folder canary is only for a disposable official runner.
+          # Ordinary timing remains enabled independently, including on forks.
+          RUSTY_QA_MODEL_LIBRARY: >-
+            ${{ runner.environment == 'github-hosted' && runner.os == 'Windows' &&
+            github.repository == 'scooter-lacroix/Stan-s-ML-Stack' &&
+            ((github.event_name == 'pull_request' &&
+              github.event.pull_request.head.repo.full_name == github.repository) ||
+             (github.event_name == 'workflow_dispatch' && github.ref_protected)) && '1' || '0' }}
+        shell: pwsh
+        run: |
+          $artifact = 'rusty-stack-desktop-windows-x64-setup.exe'
+          $bundle = Join-Path dist $artifact
+          $saved = (Get-Content -LiteralPath "$bundle.sha256" -Raw).Trim()
+          $actual = (Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($saved -cne "$actual  $artifact") { throw 'Installed-Windows test bundle did not match its SHA-256 sidecar.' }
+          New-Item -ItemType Directory -Path windows-native-evidence | Out-Null
+          $saved | Set-Content -LiteralPath windows-native-evidence/package.sha256 -Encoding ascii
+          & ./desktop/packaging/verify-nsis.ps1 -Installer $bundle -NativeQaOutput windows-native-evidence
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.native-windows-ui.conclusion != 'skipped'
+        with:
+          name: rusty-stack-desktop-native-windows-qa-${{ github.run_attempt }}
+          path: windows-native-evidence/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Release gate | measured Windows frames during active interaction
+        if: always() && steps.native-windows-ui.conclusion != 'skipped'
+        run: node desktop/packaging/qa/windows-native-frame-gate.mjs windows-native-evidence/native-windows-report.json
+
+  amd-nr-internal-qualification:
+    name: Ephemeral AMDNR spatial stage and installed Windows WARP qualification
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-2025
+    timeout-minutes: 55
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build and test the source with native MSVC, CPU, WARP and real PFM files
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          if (Test-Path Env:RUSTY_AMD_NR_INTERNAL_DIR) { throw 'The internal stage must originate in this fresh runner.' }
+          $result = & ./packaging/amd-nr-windows.ps1 -OwnerHeldInternal | ConvertFrom-Json
+          if ($result.releasePublication -ne $false) { throw 'An internal build cannot publish a release.' }
+          $verified = Get-Content -LiteralPath $result.verification -Raw | ConvertFrom-Json
+          $cpu = @($verified.tests | Where-Object { $_.backend -ceq 'cpu' })
+          $warp = @($verified.tests | Where-Object { $_.backend -ceq 'warp' })
+          if ($verified.tests.Count -ne 2 -or $cpu.Count -ne 1 -or $warp.Count -ne 1 -or
+              $cpu[0].verifiedSamples -ne 282 -or $warp[0].verifiedSamples -ne 282 -or $warp[0].vendorId -ne 5140 -or
+              $cpu[0].fileFixture -cne 'verified' -or $warp[0].fileFixture -cne 'verified' -or
+              $verified.sha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Native CPU/WARP and PFM evidence is incomplete.' }
+          [ordered]@{ schema = 1; stageSha256 = $verified.sha256; cpuSamples = 282; warpSamples = 282;
+              warpVendor = 5140; cpuFileFixture = $true; warpFileFixture = $true; hardwareTested = $false } |
+              ConvertTo-Json | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'windows-amdnr-stage-evidence.json') -Encoding utf8
+      - name: Retain only the stage hash and numerical CPU and WARP qualification
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusty-stack-amdnr-spatial-reference-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-amdnr-stage-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Verify the independent temporal CLI on the same qualified Windows executable
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $temporal = Get-Content -LiteralPath target/amd-nr-internal/temporal-qa.json -Raw | ConvertFrom-Json
+          $spatial = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'windows-amdnr-stage-evidence.json') -Raw | ConvertFrom-Json
+          $cpu = @($temporal.tests | Where-Object { $_.backend -ceq 'cpu' })
+          $warp = @($temporal.tests | Where-Object { $_.backend -ceq 'warp' })
+          if ($temporal.schemaVersion -ne 1 -or $temporal.operation -cne 'temporal-only' -or
+              $temporal.status -cne 'verified' -or $temporal.architecture -cne 'x64' -or
+              $temporal.releasePublication -ne $false -or $temporal.sha256 -cne $spatial.stageSha256 -or
+              $temporal.tests.Count -ne 2 -or $cpu.Count -ne 1 -or $warp.Count -ne 1 -or
+              $cpu[0].temporalSamples -ne 12 -or $warp[0].temporalSamples -ne 12 -or
+              $cpu[0].wholeBandPixels -ne 132225 -or $warp[0].wholeBandPixels -ne 132225 -or
+              $cpu[0].vendorId -ne 0 -or $warp[0].vendorId -ne 5140 -or
+              $cpu[0].independentSequence -ne $true -or $warp[0].independentSequence -ne $true) {
+            throw 'Missing independent multi-frame temporal and native WARP qualification on the exact stage.'
+          }
+          [ordered]@{ schema = 1; stageSha256 = $temporal.sha256; cpuTemporalSamples = 12; warpTemporalSamples = 12;
+              cpuBandPixels = 132225; warpBandPixels = 132225; warpVendor = 5140;
+              independentSequence = $true; hardwareTested = $false; inference = $false } |
+              ConvertTo-Json | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'windows-amdnr-temporal-evidence.json') -Encoding utf8
+      # Retain the evidence only, never the executable or PFM fixtures.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusty-stack-amdnr-temporal-reference-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-amdnr-temporal-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Create a separate owner-qualified NSIS without sharing the payload
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'Locked dependency install failed.' }
+          $env:RUSTY_AMD_NR_INTERNAL_DIR = (Resolve-Path -LiteralPath target/amd-nr-internal/payload).Path
+          try {
+            npm exec --offline -- tauri build --ci --bundles nsis --config packaging/amd-nr-internal.conf.json -- --locked
+            if ($LASTEXITCODE -ne 0) { throw 'Private-only native installer build failed.' }
+          } finally {
+            Remove-Item Env:RUSTY_AMD_NR_INTERNAL_DIR -ErrorAction SilentlyContinue
+          }
+      - name: Install, exercise WARP and native image dialogs, then uninstall the internal NSIS
+        id: installed-warp
+        shell: pwsh
+        run: |
+          $packages = @(Get-ChildItem -LiteralPath desktop/target/release/bundle/nsis -Filter '*-setup.exe' -File)
+          if ($packages.Count -ne 1) { throw 'Expected one private augmented installer.' }
+          $receipt = Join-Path $env:RUNNER_TEMP 'windows-amdnr-evidence.json'
+          if (Test-Path -LiteralPath $receipt) { throw 'Refusing an existing evidence path.' }
+          & ./desktop/packaging/verify-nsis.ps1 -Installer $packages[0].FullName -AmdNrQualificationOutput $receipt
+      # Only this individual scalar-only JSON selected by the qualification
+      # verifier can leave the runner. Never upload the installer, stage,
+      # corresponding resources, PFM payloads or any build directory here.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.installed-warp.outcome != 'skipped'
+        with:
+          name: rusty-stack-amdnr-windows-warp-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-amdnr-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+
+  native-rocm-stock-once:
+    name: Single head-bound stock Windows ROCm install qualification
+    # Deliberate PR-specific approval must name the exact commit. Re-running a
+    # workflow, pushing later changes or leaving an old approval in the body
+    # must not consume another 5.62 GB download. Never use a paid runner.
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' && github.run_attempt == '1' &&
+      github.event.repository.private == false && github.event.pull_request.number == 50 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.body,
+        format('Qualify one stock Windows ROCm install at {0}.', github.event.pull_request.head.sha))
+    needs: nsis
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      ROCM_CASE_APPROVAL: '008486fa6bb739214408372f5646e48ddafa9724504546a3f642ca416e837463'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify stock non-elevated token and actual Local AppData free space before any download
+        id: sdk-preflight
+        shell: pwsh
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP 'rocm-stock-preflight.json'
+          & ./desktop/packaging/qa/windows-rocm-hosted-once.ps1 -PreflightOnly -Evidence $report
+          if ($LASTEXITCODE -ne 0) { throw 'Stock ordinary-user or disk prerequisites were not met; no full SDK was downloaded.' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: success() && needs.nsis.result == 'success'
+        with:
+          artifact-ids: ${{ needs.nsis.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - name: Exercise exactly one approved SDK install and scoped removal under existing Windows policy
+        if: success() && needs.nsis.result == 'success'
+        shell: pwsh
+        run: |
+          $package = 'rusty-stack-desktop-windows-x64-setup.exe'
+          $artifact = (Resolve-Path -LiteralPath (Join-Path dist $package)).Path
+          $digest = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+          $saved = (Get-Content -LiteralPath "$artifact.sha256" -Raw).Trim()
+          if ($saved -cne "$digest  $package") { throw 'Normal NSIS package digest does not match.' }
+          $report = Join-Path $env:RUNNER_TEMP 'rocm-stock-result.json'
+          & ./desktop/packaging/qa/windows-rocm-hosted-once.ps1 -Installer $artifact -InstallerSha256 $digest -Approval $env:ROCM_CASE_APPROVAL -Evidence $report
+          if ($LASTEXITCODE -ne 0) { throw 'The one-time hosted SDK case did not qualify; do not retry the download.' }
+      - name: Retain only the bounded preflight and qualification outcome, never AMD or private payloads
+        if: always() && steps.sdk-preflight.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusty-stack-native-rocm-stock-receipt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/rocm-stock-preflight.json
+            ${{ runner.temp }}/rocm-stock-result.json
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,20 @@
+{
+  "identifier": "local-model-library",
+  "description": "Only the bundled main window can browse verified public Hub metadata and manage opt-in files in the app's fixed private model directory. No credentials, remote origins, configurable network endpoints or generic filesystem commands.",
+  "local": true,
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-model-search",
+    "allow-model-inspect",
+    "allow-model-recommend",
+    "allow-model-compare-variants",
+    "allow-model-review-download",
+    "allow-model-download",
+    "allow-model-cancel-download",
+    "allow-model-list-owned",
+    "allow-model-verify",
+    "allow-model-cancel-verify"
+  ]
+}

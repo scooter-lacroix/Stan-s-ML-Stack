@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "cancel": "Cancel",
+  "image": {
+    "use": "Use native graphics stage",
+    "approve": "Choose PFM files",
+    "body": "Run on your own RGB Portable Float Map (.pfm) images. Your inputs stay unchanged; existing files are never overwritten.",
+    "deviceProof": "Only backends verified for this generation can be selected. WARP runs in software. Direct3D GPU uses the adapter verified in this session, with no software fallback. If that adapter is unavailable, verify again.",
+    "scope": "PFM stores floating-point RGB and does not carry an embedded colour profile. The stage does not denoise images, run a neural model, or interact with a game.",
+    "mixPlan": "Windows will ask for the reference image before denoising, the matching already denoised image, and a new output file. The inputs must have identical dimensions, alignment, and colour primaries. A strength of 1 keeps the denoised value; setting both to 1 just copies the denoised image without using a graphics device.",
+    "operationLabel": "Operation",
+    "mixLabel": "Mix detail and colour",
+    "deviceLabel": "Processing device",
+    "warpLabel": "WARP (software)",
+    "unverifiedHardware": "Direct3D GPU (not verified)"
+  },
+  "picker": {
+    "reference": "Choose the reference PFM before denoising",
+    "denoised": "Choose the already-denoised PFM",
+    "output": "Save as a new RGB PFM (no overwrite)",
+    "outputLeaf": "rusty-mix-output.pfm",
+    "openButton": "Open selected PFM",
+    "saveButton": "Save new PFM"
+  },
+  "report": {
+    "scope": "Last native operation",
+    "verified": "Verification passed",
+    "verifyFailed": "Verification did not pass",
+    "verifying": "Native operation",
+    "warpOnlyBadge": "WARP (software) verified",
+    "hardwareBadge": "Direct3D GPU verified",
+    "warpProof": "Microsoft WARP software Direct3D passed 282 checked samples (vendor 1414). This is not a neural-inference test.",
+    "saved": "New PFM image saved",
+    "mixSummary": "Processed 2 \u00d7 2 pixels using the warp Direct3D image stage.",
+    "imageFailed": "Image operation did not finish",
+    "collisionBeforeWrite": "Choose a new .pfm filename; existing files are never overwritten.",
+    "collisionAtPublish": "Could not save the new PFM without replacing an existing file. Nothing was overwritten.",
+    "removed": "Managed installation deactivated",
+    "retained": "Files are still on disk. Rusty Stack no longer treats this generation as installed. No space was reclaimed or automated restore provided."
+  },
+  "removal": {
+    "title": "Review native removal",
+    "approve": "Deactivate and keep files",
+    "componentLabel": "Component",
+    "generationLabel": "Managed generation",
+    "locationLabel": "Current location",
+    "body": "Deactivate only the selected Rusty Stack-managed installation on this Windows PC. Its files will be moved to a retained folder, not deleted. This app cannot restore that installation.",
+    "scope": "Rusty Stack will stop using this generation. Other SDKs and components, games, machine and user PATH, and open shells stay unchanged. Files outside this managed generation are not moved. Files inside it remain on disk in the reported folder, so this does not free disk space."
+  }
+}

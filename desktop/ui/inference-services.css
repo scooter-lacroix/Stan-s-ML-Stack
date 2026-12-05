@@ -1,0 +1,156 @@
+.page-head:has(+ .inference-services) {margin-block-end:clamp(.75rem,1.8vw,1.65rem)}
+.page-head:has(+ .inference-services) h1 {font-size:clamp(1.85rem,3.6vw,3.45rem)}
+@media (max-height:560px) {
+  #view:has(> .inference-services) {padding-block-start:.82rem}
+  .page-head:has(+ .inference-services) h1 {margin-block:.25rem .35rem}
+  .page-head:has(+ .inference-services) p:not(.eyebrow) {font-size:.89rem;line-height:1.4}
+}
+.inference-services {
+  display:grid;
+  gap:clamp(1rem,3vw,2.25rem);
+}
+.inference-service-target,.inference-backend-panel>header {
+  display:flex;
+  align-items:flex-end;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:.45rem 1rem;
+}
+.inference-service-target {
+  border-block:1px solid var(--line);
+  border-inline-start:2px solid var(--red-solid);
+  padding:.75rem clamp(.75rem,2vw,1.3rem);
+  background:var(--rail);
+}
+.inference-service-target h2,.inference-backend-panel h2 {font-size:1.04rem}
+.inference-service-target>p {color:var(--muted);font-size:.84rem}
+.inference-service-target>p[data-available=false] {color:var(--gold)}
+.inference-services-grid {
+  display:grid;
+  grid-template-columns:minmax(0,1.05fr) minmax(0,1fr);
+  gap:clamp(1rem,3vw,2.25rem);
+  align-items:start;
+}
+.inference-service-side {display:grid;gap:clamp(1rem,2.5vw,1.6rem);min-inline-size:0}
+.inference-service-launch,.inference-service-live {
+  min-inline-size:0;
+  padding-inline:.1rem;
+  border-block-start:2px solid var(--line);
+  padding-block-start:.9rem;
+}
+.inference-service-heading{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:.35rem .8rem}
+.inference-service-heading h2,.inference-service-live>h2 {font-size:clamp(1.17rem,2vw,1.42rem);line-height:1.23}
+.inference-service-launch>p,.inference-service-live>p {margin-block-start:.4rem;overflow-wrap:anywhere}
+.inference-service-live {
+  background:var(--rail);
+  padding:clamp(.8rem,2vw,1.35rem);
+  border-block-start-color:var(--red-solid);
+}
+.inference-service-live h2[data-phase="ready"] {color:var(--okay)}
+.inference-service-live h2[data-phase="starting"],.inference-service-live h2[data-phase="stopping"] {color:var(--gold)}
+.inference-service-live h2[data-phase="failed"] {color:var(--red)}
+.inference-service-live .actions,.inference-service-launch .actions {margin-block-start:.75rem}
+.inference-service-live .button[aria-disabled=true],.inference-preset-save .button[aria-disabled=true] {color:var(--subtle);cursor:not-allowed}
+.inference-preset-save .button[aria-disabled=true]:active {transform:none}
+.inference-service-message {font-size:.84rem;color:var(--muted)}
+#inference-model-handoff:empty {display:none}
+#inference-launch-form {display:grid;gap:.68rem;margin-block-start:.8rem}
+.inference-service-field {display:grid;gap:.23rem;min-inline-size:0}
+.inference-service-field label {font-size:.87rem;font-weight:640}
+.inference-service-field :is(select,input) {
+  inline-size:100%;
+  min-inline-size:0;
+  min-block-size:2.45rem;
+  border:1px solid #716766;
+  border-radius:5px;
+  padding:.36rem .58rem;
+  color:var(--ink);
+  background:var(--panel);
+}
+/* Suppress native selected-text overflow, not the accessible option or its menu. */
+#inference-launch-model {contain:paint}
+.inference-service-field input::placeholder {color:var(--subtle);opacity:1}
+.inference-service-field :is(select,input):disabled {color:var(--subtle)}
+.inference-service-settings {border-block:1px solid var(--line);padding-block:.55rem}
+.inference-service-settings>summary,#inference-service-logs>summary {font-weight:610;cursor:pointer}
+.inference-service-settings>p {margin-block-start:.45rem}
+.inference-service-options {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.68rem;margin-block:.62rem .2rem}
+.inference-service-help {display:flex;gap:.35rem 1rem;flex-wrap:wrap;margin-block-start:.88rem;font-size:.84rem}
+.inference-service-receipt {display:grid;gap:.4rem;margin-block:.8rem}
+.inference-service-receipt>div {
+  display:grid;
+  grid-template-columns:minmax(5rem,.48fr) minmax(0,1fr);
+  gap:.55rem;
+  padding-block-start:.4rem;
+  border-block-start:1px solid var(--line);
+  font-size:.87rem;
+}
+.inference-service-receipt dt {color:var(--muted)}
+.inference-launch-provenance {border-block:1px solid var(--line);margin:.6rem 0;padding:.48rem 0}
+.inference-launch-provenance summary {color:var(--ink);cursor:pointer;font-weight:620}
+.inference-launch-provenance .inference-service-receipt {margin:.4rem 0 0}
+.inference-launch-provenance dd {font: .83rem/1.45 ui-monospace,monospace}
+.inference-service-receipt dd {margin:0;overflow-wrap:anywhere}
+.inference-services [role=alert] {color:var(--gold);font-size:.85rem;overflow-wrap:anywhere}
+.inference-services [role=alert]:empty {display:none}
+#inference-service-logs {margin-block-start:.85rem;padding-block-start:.75rem;border-block-start:1px solid var(--line)}
+#inference-service-log-tail {
+  max-block-size:13rem;
+  overflow:auto;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  margin-block:.4rem 0;
+  padding:.6rem .72rem;
+  border:1px solid #716766;
+  background:var(--bg);
+  color:var(--ink);
+  font-size:.78rem;
+}
+.inference-backend-panel {border-block-start:2px solid var(--line);padding-block-start:.85rem}
+.inference-backend-panel ul {display:grid;gap:0;margin:.5rem 0 0;padding:0;list-style:none}
+.inference-backend-panel li {padding:.72rem 0;border-block-end:1px solid var(--line);overflow-wrap:anywhere}
+.inference-backend-panel li>div {display:flex;flex-wrap:wrap;align-items:baseline;gap:.25rem .7rem}
+.inference-backend-panel li>p {margin-block-start:.25rem;font-size:.87rem}
+.inference-runtime-state {color:var(--muted);font:600 .73rem/1.45 ui-monospace,monospace}
+.inference-runtime-state[data-state=available] {color:var(--okay)}
+.inference-runtime-state[data-state=unverified],.inference-runtime-state[data-state=detected] {color:var(--gold)}
+#inference-runtime-check {margin-block-start:.75rem}
+#inference-runtime-check-help,#inference-runtime-check-status {margin:.35rem 0 0;overflow-wrap:anywhere}
+#inference-runtime-check-status:empty {margin:0}
+@media (max-width:700px) {
+  .inference-services-grid {grid-template-columns:minmax(0,1fr)}
+}
+/* A native-width font may wrap the toolbar at 600px. Preserve its wrap and
+   tighten short-window spacing without reducing text or control sizes. */
+@media (max-height:560px) {
+  .page-head:has(+ .inference-services) {margin-block-end:.65rem}
+  .inference-services {row-gap:.58rem}
+  .inference-service-target {padding-block:.45rem}
+  .inference-service-launch {padding-block-start:.7rem}
+  #inference-launch-form {margin-block-start:.58rem}
+}
+@media (max-width:410px) {
+  .inference-service-field select {padding-inline:.32rem}
+  .inference-service-options,.inference-service-receipt>div {grid-template-columns:minmax(0,1fr)}
+  .inference-service-receipt>div {gap:.15rem}
+}
+@media (forced-colors:active) {
+  .inference-service-target,.inference-service-live,#inference-service-log-tail {background:Canvas;color:CanvasText;border-color:CanvasText}
+  .inference-service-field :is(select,input) {background:Field;color:FieldText;border-color:FieldText}
+  .inference-service-field input::placeholder {color:FieldText}
+  .inference-service-field :is(select,input):disabled,.inference-service-live .button[aria-disabled=true],
+  .inference-preset-save .button[aria-disabled=true] {color:GrayText}
+}
+
+/* Explicit local choices live below the launch form, not in its action row. */
+.inference-presets { border-block-start:1px solid var(--line); padding-block-start:.7rem; margin-block-start:.9rem; }
+.inference-presets p { margin-block:.45rem; overflow-wrap:anywhere; }
+.inference-preset-fields { display:grid; grid-template-columns:minmax(0,1fr); gap:.4rem; min-inline-size:0; }
+.inference-preset-fields :is(input,select) { min-inline-size:0; max-inline-size:100%; }
+.inference-preset-fields .actions, .inference-preset-delete-review .actions { flex-wrap:wrap; }
+.inference-preset-save .inference-preset-fields { grid-template-columns:minmax(0,1fr) auto; align-items:end; }
+.inference-preset-save .inference-preset-fields label { grid-column:1/-1; }
+.inference-preset-delete-review { padding-block:.35rem; }
+@media (max-width:650px) {
+  .inference-preset-save .inference-preset-fields { grid-template-columns:minmax(0,1fr); }
+}
