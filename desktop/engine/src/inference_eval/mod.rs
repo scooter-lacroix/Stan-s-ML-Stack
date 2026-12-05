@@ -476,9 +476,13 @@ impl Evaluation {
                             report.cause = Some(error.to_string());
                         }
                         Ok(worker) => {
+                            // The worker owns stop/reap and is Send-only.
+                            // Pending measurement borrows only its already
+                            // authenticated, shared-capable transport grant.
+                            let grant = worker.grant().clone();
                             run_cases(review.repeats, &cancel, &update, &mut report, |task| {
                                 protocol::measure(
-                                    worker.grant(),
+                                    &grant,
                                     task,
                                     review.framing,
                                     review.target.max_context_tokens,
@@ -490,13 +494,14 @@ impl Evaluation {
                             if !*cancel.borrow() {
                                 report.worker_peak_rss_bytes = tokio::time::timeout(
                                     Duration::from_millis(250),
-                                    worker.grant().process_peak_rss(),
+                                    grant.process_peak_rss(),
                                 )
                                 .await
                                 .ok()
                                 .flatten()
                                 .filter(|bytes| *bytes > 0);
                             }
+                            drop(grant);
                             update(Stage::Stopping, report.cases.len());
                             if !matches!(
                                 tokio::time::timeout(
@@ -635,6 +640,18 @@ fn random_id() -> Result<String, String> {
 mod tests {
     use super::*;
     use std::future::ready;
+
+    #[test]
+    fn the_real_evaluation_future_can_move_between_runtime_threads() {
+        fn require_send<T: Send>(_: T) {}
+
+        // Type-check the real authority and Evaluation::run, without ever
+        // opening an owned endpoint or polling the future.
+        let _compile_only =
+            |evaluation: &Evaluation, authority: &Arc<ManagerAuthority>, history: &History| {
+                require_send(evaluation.run(authority, "compile-only", false, history, &|_| {}));
+            };
+    }
 
     #[test]
     fn exact_cancel_is_single_acceptance_and_cannot_reach_later_work() {

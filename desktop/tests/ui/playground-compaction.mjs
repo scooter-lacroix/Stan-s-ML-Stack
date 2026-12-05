@@ -219,16 +219,29 @@ export async function testPlaygroundCompaction({test,role,text,calls,fire,expect
     await fire(page,"chat","cancelled");
   });
 
-  await test("a-formatted-review-cannot-apply-after-prompt-framing-changes",
+  await test("a-review-honors-immutable-framing-and-refuses-a-late-receipt-after-native-stop",
     initial,async ({page})=>{
     await exchange(page,1,"Keep my conversation.","An earlier answer.");
     await settings(page);
     await prompt(page).fill("Keep this draft.");
-    await review(page,"This proposal used the previous framing.",2);
+    await review(page,"This proposal used the proved framing.",2);
     await fire(page,"finishContext",response(),true);
     await settle(page);
     assert.equal(await apply(page).count(),0);
-    await fire(page,"changeChatFormat");
+    await fire(page,"conflictingChatFormat");
+    await settle(page);
+    assert.equal(await panel(page).isVisible(),true,"Conflicting same-service metadata cannot retire a valid review.");
+    assert.match(await page.locator("#inference-chat-template").textContent(),/ChatML.*matched verified model metadata/);
+    assert.equal(await apply(page).count(),0);
+    await fire(page,"deliverContext");
+    await apply(page).waitFor();
+    await page.keyboard.press("Escape");
+    assert.equal(await focused(trigger(page)),true);
+
+    await review(page,"The next review is revoked by a real phase change.",3);
+    await fire(page,"finishContext",response(),true);
+    await settle(page);
+    await fire(page,"service","stopping",4);
     await panel(page).waitFor({state:"hidden"});
     await fire(page,"deliverContext");
     await settle(page);
@@ -237,12 +250,7 @@ export async function testPlaygroundCompaction({test,role,text,calls,fire,expect
     assert.equal(await messages(page).count(),2);
     assert.equal(await prompt(page).inputValue(),"Keep this draft.");
     assert.equal(await role(page,"Maximum response tokens","spinbutton").inputValue(),"64");
-    assert.equal(await focused(trigger(page)),true);
-    await text(page,"Prompt format: Llama 3 · manually selected.").waitFor();
-    await review(page,"This is a new reviewed proposal.",3);
-    await fire(page,"finishContext",response());
-    await apply(page).waitFor();
-    await page.keyboard.press("Escape");
+    assert.equal(await focused(role(page,"Open Inference services","link")),true);
   });
 
   await test("compact-dismissal-waits-for-exact-reservation-release-and-held-stream-stop",

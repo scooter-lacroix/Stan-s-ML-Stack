@@ -159,9 +159,11 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         if(compactionFixture)chatId=null;
       }
     };
-    if(compactionFixture) api.changeChatFormat=()=>{
-      current={...current,revision:current.revision+1,promptFormat:{format:"llama3",provenance:"userSelected"}};
-      api.watch.onmessage(current);
+    if(compactionFixture) api.conflictingChatFormat=()=>{
+      // A service's verified framing is immutable. Test a conflicting
+      // observation without changing the canonical fixture service.
+      api.watch.onmessage({...current,revision:current.revision+1,
+        promptFormat:{format:"llama3",provenance:"userSelected"}});
     };
     if(compactionFixture) api.finishContext=(measurement,defer=false)=>{
       const {events,resolve}=api.stream;
