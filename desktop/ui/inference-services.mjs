@@ -949,7 +949,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   }
 
   async function savePreset() {
-    if(nodes?.presetSave.hidden||nodes?.presetSaveButton.getAttribute("aria-disabled")==="true"||!review?.evidence||review.exact)return;
+    if(!ownsServiceView()||nodes.presetSave.hidden||nodes.presetSaveButton.getAttribute("aria-disabled")==="true"||!review?.evidence||review.exact)return;
     const pending=review;
     if(pending.presetSaving){
       if(runtimeCheck?.kind==="preset-save")cancelRuntime(runtimeCheck);
@@ -980,6 +980,12 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     try {
       const {verified,error}=await readVerifiedRuntime("preset-save");
       if(review!==pending||!nodes)return;
+      if(!ownsServiceView()){
+        // The file check can settle before hashchange closes the review.
+        // Retire the pending message without writing from that old view.
+        pending.presetMessage="";
+        return;
+      }
       if(!verified){pending.presetMessage=error||"The runtime was not verified. No preset was saved.";return;}
       if(context.blocked||blocksHostActions()){
         pending.presetMessage="Another operation became active. No preset was saved.";

@@ -2007,6 +2007,80 @@ export async function verifyNativeSelectionRecovery({newPage,origin,audit,noOver
   } finally {await page.close();}
 }
 
+async function verifyDepartingDirectNativeVerification({newPage,origin}) {
+  const cases=[
+    {width:600,height:480,route:"components",title:"Component library",link:"Components",
+      id:"mpi4py",name:"mpi4py (Microsoft MPI)",installLabel:"Install Windows mpi4py",verification:"Checks two local ranks."},
+    {width:1440,height:900,route:"checks",title:"System checks",link:"Checks",
+      id:"wandb",name:"Weights & Biases",installLabel:"Install Windows W&B",verification:"Checks a local offline run."},
+  ];
+  for (const {width,height,route,title,link,id,name,installLabel,verification} of cases) {
+    const recipe={...catalog.components[0],id,name,installLabel,verification};
+    const selected={...findings[0],id,location:"C:/Fixture/owned/"+id+"/payload"};
+    const page=await newPage({viewport:{width,height},reducedMotion:"reduce"},{
+      platform:"windows",smoke:false,native:{schema:1,components:[recipe]},nativeFindings:[selected]
+    });
+    try {
+      await page.goto(origin+"/#"+route);
+      const main=page.getByRole("main",{name:title,exact:true});
+      const checkScope=main.locator(route==="components"?"#library-native-action":"#native-checks-content");
+      const notice=main.locator(route==="components"?"#library-native-context":"#native-checks-content");
+      const check=checkScope.getByRole("button",{name:"Check this PC",exact:true});
+      const nativeCalls=()=>page.evaluate(()=>window.fixtureCalls
+        .filter(([command])=>command.startsWith("windows_native_"))
+        .map(([command,args])=>args===undefined?[command]:[command,args]));
+      const openVerify=async()=>{
+        let scope=main;
+        if (route==="components") {
+          const row=main.getByRole("list",{name:"Components",exact:true}).getByRole("button",{name,exact:true});
+          await row.press("Enter");
+          scope=main.getByRole("region",{name,exact:true});
+          const heading=scope.getByRole("heading",{name,exact:true});
+          await heading.waitFor();
+          assert.equal(await heading.evaluate(node=>node===document.activeElement),true);
+        }
+        const verify=scope.getByRole("button",{name:"Verify "+name,exact:true});
+        await verify.waitFor();
+        assert.equal(await verify.isEnabled(),true);
+        return verify;
+      };
+      await main.getByRole("heading",{name:title,exact:true,level:1}).waitFor();
+      await check.press("Enter");
+      await notice.getByText("Native discovery complete",{exact:true}).waitFor();
+      const old=await openVerify();
+      const discover=[["windows_native_discover"]];
+      assert.deepEqual(await nativeCalls(),discover);
+      await old.evaluate(button=>{
+        document.addEventListener("click",event=>{
+          if (!button.contains(event.target)) return;
+          window.departingDirectNativeVerify={trusted:event.isTrusted,source:location.hash,
+            owned:document.getElementById("view").contains(button)};
+          location.hash="#preferences";
+        },{capture:true,once:true});
+      });
+      await old.press("Enter");
+      const preferences=page.getByRole("main",{name:"Preferences",exact:true});
+      await preferences.getByRole("heading",{name:"Preferences",exact:true,level:1}).waitFor();
+      assert.deepEqual(await page.evaluate(()=>window.departingDirectNativeVerify),
+        {trusted:true,source:"#"+route,owned:true});
+      assert.equal(await preferences.evaluate(node=>node===document.activeElement),true);
+      assert.deepEqual(await nativeCalls(),discover,"The old control cannot dispatch a native Verify after route departure.");
+      assert.equal(await page.locator("#confirmation").evaluate(node=>node.open),false);
+
+      await page.getByRole("navigation",{name:"Workspace",exact:true}).getByRole("link",{name:link,exact:true}).press("Enter");
+      await main.getByRole("heading",{name:title,exact:true,level:1}).waitFor();
+      assert.equal(await main.evaluate(node=>node===document.activeElement),true);
+      const verify=await openVerify();
+      assert.deepEqual(await nativeCalls(),discover,"Returning does not replay the previous Verify.");
+      await verify.press("Enter");
+      await main.getByRole("region",{name:"Last native operation",exact:true}).getByText("Verification passed",{exact:true}).waitFor();
+      assert.deepEqual(await nativeCalls(),[...discover,["windows_native_apply",
+        {id,operation:"verify",generation:selected.managedGeneration}]]);
+      assert.equal(await page.locator("#confirmation").evaluate(node=>node.open),false);
+    } finally { await page.close(); }
+  }
+}
+
 export async function verifyManagedVerificationRediscovery({newPage,origin}) {
   const recipe=catalog.components[0], previous=findings[0];
   const replacement={...previous,managedGeneration:"generation-B9z0V1q2KsA6xp7L",location:"C:/Fixture/RustyStack/Replacement",
@@ -2048,6 +2122,7 @@ export async function verifyManagedVerificationRediscovery({newPage,origin}) {
     assert.deepEqual((await calls()).filter(([name])=>name==="windows_native_apply"),[initialRequest,
       ["windows_native_apply",{id:recipe.id,operation:"verify",generation:replacement.managedGeneration}]]);
   } finally {await page.close();}
+  await verifyDepartingDirectNativeVerification({newPage,origin});
 }
 
 export async function verifyResidualStage({newPage,origin,audit,screenshot,noOverflow}) {

@@ -1078,7 +1078,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (verb==="discover") void discover();
     if (verb==="verify" || verb==="verify-hardware") {
       const recipe=recipes.get(id);
-      if (recipe?.id===graphicsId&&!ownsOperationControl(control,route)) return;
+      if (!ownsOperationControl(control,route)) return;
       if (verb==="verify" && recipe?.id===directmlId) {
         confirmDirectmlVerification(recipe,control,route);
       } else if (verb!=="verify-hardware" || recipe?.id===graphicsId) {

@@ -314,6 +314,51 @@ export async function testSavedPresets({test,open,choose,role,text,model,calls,l
       } finally {await target.close();}
     }
 
+    const saving=await open({route:"services",width:600,height:620,presetFixture:true,storageState:savedState});
+    try {
+      const target=saving.page, dialog=target.locator("#inference-launch-dialog");
+      const storage=()=>target.evaluate(key=>JSON.parse(localStorage.getItem(key)),key);
+      const openSave=async()=>{
+        await target.waitForFunction(()=>document.getElementById("inference-launch-review")?.disabled===false);
+        await role(target,"Review service launch").press("Enter");
+        await text(dialog,"Save these launch choices as a preset").press("Enter");
+        await role(dialog,"Preset name","textbox").fill("New explicit save");
+      };
+      await model(target).locator("option").nth(1).waitFor({state:"attached"});
+      await model(target).press("End");
+      assert.match(await model(target).inputValue(),/^gguf-[a-f0-9]{64}$/);
+      await openSave();
+      await target.evaluate(()=>{window.inferenceQa.holdPresetCheck=true;});
+      await role(dialog,"Save preset").press("Enter");
+      await target.waitForFunction(()=>typeof window.inferenceQa.presetFilePending?.finish==="function");
+      assert.deepEqual(await storage(),data);
+      await target.evaluate(()=>{
+        const api=window.inferenceQa, review=document.getElementById("inference-launch-dialog");
+        location.hash="#playground";
+        if(location.hash!=="#playground"||!review?.isConnected||!review.open)
+          throw Error("The old review must still be mounted before hashchange.");
+        api.holdPresetCheck=false;
+        api.presetFilePending.finish();
+      });
+      await dialog.waitFor({state:"detached"});
+      await role(target,"Local conversation","heading").waitFor();
+      await choose(target,"services");
+      await model(target).locator("option").nth(1).waitFor({state:"attached"});
+      assert.deepEqual(await storage(),data,"A late result from the old review must not publish preset settings.");
+      assert.equal((await calls(target,"inference_runtime_verify")).length,1);
+      await openSave();
+      await role(dialog,"Save preset").press("Enter");
+      await text(dialog,"Saved “New explicit save” on this device. Nothing was started.").waitFor();
+      const savedAgain=await storage();
+      assert.deepEqual(savedAgain.presets.map(item=>item.name),["Quiet context","New explicit save"]);
+      assert.deepEqual(savedAgain.presets[0],data.presets[0]);
+      assert.equal((await calls(target,"inference_runtime_verify")).length,2);
+      assert.deepEqual(await calls(target,"inference_preset_model_lookup"),[]);
+      assert.deepEqual(await calls(target,"inference_service_start"),[]);
+      assert.deepEqual(saving.errors,[]);
+      assert.deepEqual(saving.external,[]);
+    } finally {await saving.page.close();}
+
     const reopened=await open({route:"services",width:600,height:480,presetFixture:true,storageState:removedState});
     try {
       await text(reopened.page,"Saved launch presets").press("Enter");
