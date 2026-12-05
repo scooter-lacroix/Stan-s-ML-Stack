@@ -820,7 +820,7 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
   } finally { await stale.close(); }
 }
 
-export async function verifyNativeSelectionRecovery({newPage,origin}) {
+export async function verifyNativeSelectionRecovery({newPage,origin,audit,noOverflow}) {
   const source=catalog.components[0],unavailable="No pinned download is offered for this fixture.";
   const generation=hipGeneration,location="C:/Fixture/RustyStack/HIP/"+generation+"/payload";
   const staleGeneration="generation-X9z0V1q2KsA6xp7L";
@@ -977,6 +977,126 @@ export async function verifyNativeSelectionRecovery({newPage,origin}) {
       }
     } finally {await page.close();}
   }
+
+  // A cold Windows discovery can find unresolved removal history without
+  // having previously offered recovery. Do not open a mutation review from
+  // that evidence, including after another route or an inconclusive recheck.
+  const blocked={id:source.id,status:"recoveryBlocked",location:null,
+    detail:"Rusty Stack could not confirm the local removal history. Check this PC before installing or restoring this component."};
+  const missing={id:source.id,status:"notInstalled",detail:"No selected component remains."};
+  const historical={...retained,status:"recoveryUnbound",detail:"This older removal has no attempt identity."};
+  for (const final of [missing,finding,historical]) {
+    const page=await newPage({viewport:{width:600,height:480},reducedMotion:"reduce"},{
+      platform:"windows",smoke:false,native:{schema:1,components:[source]},
+      nativeFindings:[blocked],nativeFindingsAt:{2:[busy],3:[final]}
+    });
+    try {
+      await page.goto(origin+"/#components");
+      const check=action(page.locator("#library-native-action"),"Check this PC");
+      await check.press("Enter");
+      const detail=await inspectComponent(page,source.name);
+      const proof=detail.getByRole("list",{name:"Verification status",exact:true});
+      const recover=action(detail,"Review selection recovery"),verify=action(detail,"Verify "+source.name);
+      const install=action(detail,source.installLabel),deactivate=action(detail,"Deactivate "+source.name);
+      const dialog=page.locator("#confirmation");
+      const assertBlocked=async ()=>{
+        for (const control of [recover,verify,deactivate,install]) await assertUnavailable(control);
+        assert.equal(await dialog.evaluate(node=>node.open),false);
+        assert.deepEqual(await applies(page),[]);
+      };
+      await proof.getByText("Recovery needs a fresh check",{exact:true}).waitFor();
+      await detail.getByText(blocked.detail,{exact:true}).waitFor();
+      assert.equal(await detail.getByText("Observed location",{exact:true}).count(),0);
+      assert.equal(await detail.getByText("Previous managed generation",{exact:true}).count(),0);
+      assert.equal(await page.locator("#announcement").textContent(),
+        "Native Windows discovery complete. Selection recovery still needs a check.");
+      await assertBlocked();
+      if (final===missing) {
+        await noOverflow(page,"Fresh blocked Windows recovery at 600 CSS px");
+        await audit(page,"Fresh blocked Windows recovery at 600 CSS px");
+      }
+
+      const nav=page.getByRole("navigation",{name:"Workspace",exact:true});
+      await nav.getByRole("link",{name:"Preferences",exact:true}).press("Enter");
+      await page.getByRole("heading",{name:"Preferences",exact:true,level:1}).waitFor();
+      await nav.getByRole("link",{name:"Components",exact:true}).press("Enter");
+      await inspectComponent(page,source.name);
+      await proof.getByText("Recovery needs a fresh check",{exact:true}).waitFor();
+      await assertBlocked();
+      assert.deepEqual((await readCalls(page)).map(([name])=>name),["startup","windows_native_discover"]);
+
+      // Returning to the same Windows PC after viewing WSL must retain only
+      // the need to recheck, not any old observations or implicit connection.
+      await nav.getByRole("link",{name:"Workspace",exact:true}).press("Enter");
+      const target=page.getByLabel("Execution target",{exact:true});
+      await target.selectOption("wsl2");
+      await page.waitForFunction(()=>document.querySelector("#announcement")?.textContent===
+        "Existing WSL 2 selected. Review the connection before starting a check.");
+      assert.equal(await page.locator("#view [data-native-action]").count(),0,"WSL has no Windows component actions.");
+      await target.selectOption("native");
+      await page.waitForFunction(()=>document.querySelector("#announcement")?.textContent==="Windows (this PC) selected.");
+      await nav.getByRole("link",{name:"Components",exact:true}).press("Enter");
+      await inspectComponent(page,source.name);
+      await proof.getByText("Check this PC before taking another action",{exact:true}).waitFor();
+      assert.equal(await detail.getByText(blocked.detail,{exact:true}).count(),0);
+      await assertBlocked();
+
+      await check.press("Enter");
+      await detail.getByText(busy.detail,{exact:true}).waitFor();
+      await proof.getByText("Check this PC before taking another action",{exact:true}).waitFor();
+      await assertBlocked();
+
+      await check.press("Enter");
+      if (final===historical) {
+        await proof.getByText("Older recovery needs attention",{exact:true}).waitFor();
+        await detail.getByText(historical.detail,{exact:true}).waitFor();
+        assert.equal(await page.locator("#announcement").textContent(),"Native Windows discovery complete.",
+          "A recognized legacy receipt stays blocked without falsely announcing another check as a cure.");
+        await assertBlocked();
+        assert.deepEqual((await readCalls(page)).map(([name])=>name),
+          ["startup","windows_native_discover","wsl_disconnect","windows_native_discover","windows_native_discover"]);
+        continue;
+      }
+      const eligible=final===missing?install:recover;
+      await eligible.waitFor();
+      assert.equal(await eligible.isEnabled(),true);
+      for (const control of [final===missing?recover:install,verify,deactivate]) await assertUnavailable(control);
+      await eligible.press("Enter");
+      const review=page.getByRole("dialog",{name:final===missing?"Review native install":"Review Windows selection recovery",exact:true});
+      await review.waitFor();
+      assert.equal(await action(review,"Cancel").evaluate(node=>node===document.activeElement),true);
+      await page.keyboard.press("Escape");
+      await review.waitFor({state:"hidden"});
+      assert.equal(await eligible.evaluate(node=>node===document.activeElement),true);
+      assert.deepEqual(await applies(page),[]);
+      assert.deepEqual((await readCalls(page)).map(([name])=>name),
+        ["startup","windows_native_discover","wsl_disconnect","windows_native_discover","windows_native_discover"]);
+    } finally {await page.close();}
+  }
+
+  // Another kind of incomplete check is not evidence of removal custody;
+  // keep its ordinary review available, without sending an installer request.
+  const ordinary=await newPage({viewport:{width:600,height:480},reducedMotion:"reduce"},{
+    platform:"windows",smoke:false,native:{schema:1,components:[source]},nativeFindings:[busy]
+  });
+  try {
+    await ordinary.goto(origin+"/#components");
+    await action(ordinary.locator("#library-native-action"),"Check this PC").press("Enter");
+    const details=await inspectComponent(ordinary,source.name);
+    await details.getByText(busy.detail,{exact:true}).waitFor();
+    await assertUnavailable(action(details,"Review selection recovery"));
+    await assertUnavailable(action(details,"Verify "+source.name));
+    const install=action(details,source.installLabel);
+    assert.equal(await install.isEnabled(),true);
+    await install.press("Enter");
+    const review=ordinary.getByRole("dialog",{name:"Review native install",exact:true});
+    await review.waitFor();
+    assert.equal(await action(review,"Cancel").evaluate(node=>node===document.activeElement),true);
+    await ordinary.keyboard.press("Escape");
+    await review.waitFor({state:"hidden"});
+    assert.equal(await install.evaluate(node=>node===document.activeElement),true);
+    assert.deepEqual((await readCalls(ordinary)).map(([name])=>name),["startup","windows_native_discover"]);
+  } finally {await ordinary.close();}
 
   const page=await newPage({viewport:{width:600,height:480},reducedMotion:"reduce"},{
     platform:"windows",smoke:false,native:{schema:1,components:[source]},nativeRemoveFailure:true,

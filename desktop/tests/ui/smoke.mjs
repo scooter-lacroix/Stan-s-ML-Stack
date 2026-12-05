@@ -547,7 +547,21 @@ const runAll = async () => {
       assert.equal(await guideHandoff.evaluate(()=>document.activeElement.id),"view");
     } finally {await guideHandoff.close();}
 
-    const wide = await newPage({viewport:{width:1440,height:900}},{launchFails:1,deferTerminalReceipt:true});
+    // Even if the inert bridge offers Windows metadata, Linux and Flatpak
+    // must not mount its controls or ask for native component state.
+    const unselectedWindows={
+      native:{schema:1,components:[{id:"hip-fixture",name:"Windows SDK fixture",version:"10.2.0",
+        category:"Foundation",summary:"Unused Windows fixture.",source:"Pinned fixture",scope:"Per-user fixture.",
+        verification:"Check fixture.",installLabel:"Install fixture SDK",downloadBytes:7}]},
+      nativeFindings:[{id:"hip-fixture",status:"recoveryBlocked",location:null,detail:"Unconfirmed Windows removal fixture."}]
+    };
+    async function assertNoNativeRecovery(page,scope) {
+      assert.equal(await page.locator("#view [data-native-action], #view [data-native-card]").count(),0,
+        scope+" cannot mount Windows component controls.");
+      assert.deepEqual(await page.evaluate(()=>window.fixtureCalls.filter(([name])=>name.startsWith("windows_native_"))),[],
+        scope+" cannot call the Windows native bridge.");
+    }
+    const wide = await newPage({viewport:{width:1440,height:900}},{...unselectedWindows,launchFails:1,deferTerminalReceipt:true});
     let baselineIdle, appIdle;
     if (process.env.FRAME_SAMPLE) baselineIdle = await sampleIdle(browser,wide,2500);
     await wide.goto(origin);
@@ -567,6 +581,7 @@ const runAll = async () => {
     await wide.getByRole("navigation").getByRole("link",{name:"Components"}).click();
     await wide.getByRole("heading",{name:"Component library"}).waitFor();
     assert.equal(await wide.locator(".component").count(),catalog.length);
+    await assertNoNativeRecovery(wide,"Linux Components");
     const libraryList=wide.getByRole("list",{name:"Components",exact:true});
     assert.equal(await libraryList.getByRole("listitem").count(),22);
     await verifyLibraryFilterStatus(wide,hostLibraryFilters);
@@ -790,6 +805,7 @@ const runAll = async () => {
     await audit(wide,"Actual inventory receipt on Overview");
     await wide.getByRole("navigation").getByRole("link",{name:"Checks"}).click();
     await screenshot(wide,"checks-verified-1440");
+    await assertNoNativeRecovery(wide,"Linux Checks after navigation");
     await audit(wide,"verification report at 1440");
     await wide.getByRole("button",{name:"Run installation verification"}).click();
     await wide.getByText(/output exceeded the capture limit/).waitFor();
@@ -1034,7 +1050,7 @@ const runAll = async () => {
 
     await verifyNativeWindows({newPage,origin,audit,screenshot,noOverflow});
     await verifyNativeManagement({newPage,origin,audit,screenshot,noOverflow});
-    await verifyNativeSelectionRecovery({newPage,origin});
+    await verifyNativeSelectionRecovery({newPage,origin,audit,noOverflow});
     await verifyResidualStage({newPage,origin,audit,screenshot,noOverflow});
     await verifyTemporalStage({newPage,origin,audit,noOverflow});
     await verifyTemporalAdapterRevocation({newPage,origin});
@@ -1092,7 +1108,7 @@ const runAll = async () => {
     await windows.getByText("Finishing the guide does not install the stack.",{exact:false}).waitFor();
     await noOverflow(windows,"guide resume 900");
 
-    const narrow = await newPage({viewport:{width:600,height:480},reducedMotion:"reduce"},{sandbox:"flatpak",terminalMissing:true});
+    const narrow = await newPage({viewport:{width:600,height:480},reducedMotion:"reduce"},{...unselectedWindows,sandbox:"flatpak",terminalMissing:true});
     await narrow.goto(origin);
     await narrow.getByText("Linux / Flatpak").waitFor();
     await noOverflow(narrow,"overview 600");
@@ -1109,6 +1125,7 @@ const runAll = async () => {
     await narrow.getByRole("navigation").getByRole("link",{name:"Components"}).click();
     await narrow.getByRole("heading",{name:"Component library"}).waitFor();
     await noOverflow(narrow,"catalog 600");
+    await assertNoNativeRecovery(narrow,"Flatpak Components");
     await narrow.getByRole("searchbox",{name:"Search components"}).fill("core");
     const offscreenMatch = narrow.getByRole("checkbox",{name:"Select llama.cpp for review"});
     assert.equal(await offscreenMatch.count(),1);
@@ -1125,6 +1142,7 @@ const runAll = async () => {
     await screenshot(narrow,"overview-300-css");
     await narrow.getByRole("navigation").getByRole("link",{name:"Checks"}).click();
     await noOverflow(narrow,"checks 300 CSS px");
+    await assertNoNativeRecovery(narrow,"Flatpak Checks after navigation");
     await narrow.getByRole("navigation").getByRole("link",{name:"Guided setup"}).click();
     await narrow.getByRole("button",{name:"Continue"}).click();
     await noOverflow(narrow,"guide 300 CSS px");
@@ -1178,6 +1196,7 @@ const runAll = async () => {
       await narrow.getByRole("navigation").getByRole("link",{name:"Components",exact:true}).click();
     }
 
+    await assertNoNativeRecovery(narrow,"Flatpak Components after remount");
     await narrow.emulateMedia({forcedColors:"none"});
     await narrow.getByRole("navigation").getByRole("link",{name:"Checks",exact:true}).click();
     const destination=narrow.getByLabel("Installer environment");

@@ -239,6 +239,9 @@ pub(super) enum Inventory {
     Selected(String, PathBuf, String),
     Missing,
     Interrupted(InterruptedRemoval),
+    /// The interrupted-removal scan could not prove a safe, unique outcome.
+    /// Discovery must not expose its paths or treat that uncertainty as missing.
+    RecoveryBlocked,
 }
 
 /// Inspect only the named component's version directory, after proving that
@@ -327,8 +330,9 @@ fn interrupted_removal(
 }
 
 /// An original selection takes only one bounded stamp check; it never reads
-/// history. A previously stamped selection needs lease custody so discovery
-/// cannot observe the new revision just before deactivation changes current.
+/// history. That snapshot can age before use: deactivation always rechecks
+/// both identifiers under the lease. Read an existing stamp under the lease
+/// so discovery cannot publish a new revision before deactivation commits.
 pub(super) fn inventory(dir: &Path, id: &str, version: &str) -> Result<Inventory, String> {
     if let Some((generation, payload)) = selected(dir, id, version)? {
         if !path_present(&revision_path(dir, &generation))? {
@@ -345,9 +349,10 @@ pub(super) fn inventory(dir: &Path, id: &str, version: &str) -> Result<Inventory
             active_revision(dir, &generation)?.unwrap_or_else(|| INITIAL_REVISION.into());
         return Ok(Inventory::Selected(generation, payload, revision));
     }
-    Ok(match interrupted_removal(dir, id, version)? {
-        Some(pending) => Inventory::Interrupted(pending),
-        None => Inventory::Missing,
+    Ok(match interrupted_removal(dir, id, version) {
+        Ok(Some(pending)) => Inventory::Interrupted(pending),
+        Ok(None) => Inventory::Missing,
+        Err(_) => Inventory::RecoveryBlocked,
     })
 }
 
@@ -997,12 +1002,14 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_or_malformed_stamp_cannot_admit_recovery_or_fresh_install() {
+    fn mismatched_or_malformed_stamp_blocks_first_discovery_and_mutation_until_clean_recheck() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let _op = lease(root, true).unwrap();
+        let op = lease(root, true).unwrap();
         let (generation, payload, tomb, revision) = stop_after_deactivation(root);
+        drop(op);
         let stamp = revision_path(root, &generation);
+        let installed = payload.parent().unwrap().join("installed.json");
         let original = fs::read(&tomb).unwrap();
         let wrong = if revision == "0123456789abcdef0123456789abcdef" {
             "fedcba9876543210fedcba9876543210"
@@ -1015,7 +1022,15 @@ mod tests {
             "short",
             "0123456789abcdef0123456789abcdef0123456789abcdef",
         ] {
+            let op = lease(root, false).unwrap();
             fs::write(&stamp, invalid).unwrap();
+            drop(op);
+            assert!(matches!(
+                inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+                Inventory::RecoveryBlocked
+            ));
+
+            let _op = lease(root, false).unwrap();
             assert!(selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION).is_err());
             assert!(restore_selection(
                 root,
@@ -1029,12 +1044,31 @@ mod tests {
             )
             .is_err());
             assert!(!root.join("current.json").exists());
+            assert_eq!(fs::read(&stamp).unwrap(), invalid.as_bytes());
             assert_eq!(fs::read(&tomb).unwrap(), original);
+            assert_eq!(fs::read(&installed).unwrap(), original);
             assert_eq!(
                 fs::read(payload.join("personal.txt")).unwrap(),
                 b"leave my configuration alone"
             );
         }
+
+        // Repair only the owned fixture stamp; discovery itself must never
+        // repair or act. Recheck the same generation and original receipt.
+        let op = lease(root, false).unwrap();
+        fs::write(&stamp, &revision).unwrap();
+        drop(op);
+        let Inventory::Interrupted(pending) =
+            inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap()
+        else {
+            panic!("Correct custody should return to the ordinary exact review.");
+        };
+        assert_eq!(pending.generation, generation);
+        assert_eq!(pending.revision.as_deref(), Some(revision.as_str()));
+        assert_eq!(pending.payload, payload);
+        assert_eq!(pending.tomb, tomb);
+        assert!(!root.join("current.json").exists());
+        assert_eq!(fs::read(&tomb).unwrap(), original);
     }
 
     #[test]
@@ -1301,11 +1335,14 @@ mod tests {
         assert_ne!(older, newer);
         drop(op);
 
-        assert!(inventory(root, RECOVERY_ID, RECOVERY_VERSION)
+        assert!(matches!(
+            inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            Inventory::RecoveryBlocked
+        ));
+        let op = lease(root, false).unwrap();
+        assert!(selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION)
             .unwrap_err()
             .contains("More than one"));
-        let op = lease(root, false).unwrap();
-        assert!(selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION).is_err());
         let never = |_: &Path, _: &Path| {
             panic!("Ambiguous custody or a newer selection must never invoke commit.");
         };

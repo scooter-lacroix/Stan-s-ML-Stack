@@ -116,6 +116,15 @@ pub(super) fn discover() -> Result<Discovery, String> {
                             selection_revision: found.revision,
                         }
                     },
+                    Ok(store::Inventory::RecoveryBlocked) => Status {
+                        id: r.id,
+                        status: "recoveryBlocked",
+                        detail: "Rusty Stack could not confirm the local removal history. Check this PC before installing or restoring this component.".into(),
+                        location: None,
+                        managed_generation: None,
+                        recovery_generation: None,
+                        selection_revision: None,
+                    },
                     Ok(store::Inventory::Missing) => Status {
                         id: r.id,
                         status: "notInstalled",

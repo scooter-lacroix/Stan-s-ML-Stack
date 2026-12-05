@@ -48,7 +48,7 @@ function outcomeTitle(operation,result,kind) {
 const steps = ["Choose where to run","Check this PC","Review native setup","Verify and discover software"];
 const observedLabels = Object.freeze({
   notChecked:"Not checked",notInstalled:"Not installed",present:"Detected",incomplete:"Needs attention",
-  recoveryNeeded:"Recovery needed",recoveryUnbound:"Older recovery needs attention"
+  recoveryNeeded:"Recovery needed",recoveryUnbound:"Older recovery needs attention",recoveryBlocked:"Recovery needs a fresh check"
 });
 const text = (value,max=600) => typeof value === "string" ? value.trim().slice(0,max) : "";
 const fileBytes = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -58,7 +58,8 @@ function fileLocation(value) {
 const isId = value => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(value);
 const managedGeneration = value => typeof value === "string" && /^generation-[a-zA-Z0-9]{16}$/.test(value) ? value : "";
 const isSelectionRevision = value => typeof value==="string" && /^[a-f0-9]{32}$/.test(value);
-const isRecoveryStatus = status => status==="recoveryNeeded" || status==="recoveryUnbound";
+const hasRecoveryLocation = status => status==="recoveryNeeded" || status==="recoveryUnbound";
+const isRecoveryStatus = status => hasRecoveryLocation(status) || status==="recoveryBlocked";
 const mutatesSelection = operation => operation==="restoreSelection" || operation==="remove";
 
 function newNativeJobId() {
@@ -157,8 +158,9 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (loadState==="loading") return {title:"Checking this PC…",detail:"Looking for the approved native components. This does not install anything.",tone:"neutral"};
     if (loadState==="error") return {title:"Native discovery failed",detail:loadError,tone:"gold"};
     if (inventoryNeedsRefresh()) return {title:"Native inventory needs a refresh",detail:"A Windows component operation invalidated part of the last check. Other observations are still available in Components.",tone:"gold"};
-    if (loadState==="ready" && recoveryCount) return {title:"Native selection recovery needed",detail:"Components shows which previous selections still have their original files and whether those selections can be restored.",tone:"gold"};
+    if (loadState==="ready" && (recoveryCount || recoveryRefresh.size)) return {title:"Native selection recovery needed",detail:"See Components for recovery evidence and what is safe to do next.",tone:"gold"};
     if (loadState==="ready") return {title:"Native discovery complete",detail:"Detected components are not necessarily verified. Run an individual verification where available.",tone:"ok"};
+    if (recoveryRefresh.size) return {title:"Native selection needs a fresh check",detail:"Use Check this PC before taking another action on affected components.",tone:"gold"};
     return {title:"Ready to check this PC",detail:"This looks only at Windows (this PC). WSL packages do not count as Windows installations.",tone:"neutral"};
   }
   // This button always opens Checks. Don't lose the running operation and
@@ -234,26 +236,33 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         }
         const location=fileLocation(finding.location),generation=managedGeneration(finding.managedGeneration);
         const recoveryGeneration=managedGeneration(finding.recoveryGeneration), selectionRevision=finding.selectionRevision;
-        const recovering=isRecoveryStatus(finding.status);
-        if (finding.status==="present"
+        const {status}=finding;
+        const blocked=status==="recoveryBlocked";
+        if (status==="present"
           ? !location || !generation || (selectionRevision!=="initial" && !isSelectionRevision(selectionRevision)) ||
             finding.recoveryGeneration!==undefined
-          : finding.managedGeneration!==undefined || (recovering
-            ? !location || !recoveryGeneration || (finding.status==="recoveryNeeded"
+          : finding.managedGeneration!==undefined || (hasRecoveryLocation(status)
+            ? !location || !recoveryGeneration || (status==="recoveryNeeded"
               ? !isSelectionRevision(selectionRevision) : selectionRevision!==undefined)
-            : finding.recoveryGeneration!==undefined || selectionRevision!==undefined)) {
+            : finding.recoveryGeneration!==undefined || selectionRevision!==undefined || (blocked && finding.location!==null))) {
           throw Error("The Windows runtime returned an invalid discovery report.");
         }
-        if (recovering) recoveries++;
-        next.set(finding.id,{status:finding.status,detail:text(finding.detail),location,generation,recoveryGeneration,selectionRevision});
+        if (isRecoveryStatus(status)) recoveries++;
+        next.set(finding.id,{status,detail:text(finding.detail),location,generation,recoveryGeneration,selectionRevision});
       }
       for (const [id,finding] of next) {
-        if (finding.status==="incomplete" && isRecoveryStatus(discovery.get(id)?.status)) recoveryRefresh.add(id);
-        else if (finding.status==="present" || finding.status==="notInstalled" || finding.status==="recoveryNeeded") recoveryRefresh.delete(id);
+        if (finding.status==="recoveryBlocked" || (finding.status==="incomplete" && isRecoveryStatus(discovery.get(id)?.status))) {
+          recoveryRefresh.add(id);
+        } else if (finding.status==="present" || finding.status==="notInstalled" || hasRecoveryLocation(finding.status)) {
+          recoveryRefresh.delete(id);
+        }
       }
       discovery=next;
       recoveryCount=recoveries;
-      loadState="ready"; changed("Native Windows discovery complete.");
+      loadState="ready";
+      changed(recoveryRefresh.size
+        ? "Native Windows discovery complete. Selection recovery still needs a check."
+        : "Native Windows discovery complete.");
     } catch (err) {
       if (request!==revision || !active()) return;
       loadError=displayError(err); loadState="error"; changed("Native Windows discovery failed.");
@@ -262,7 +271,10 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   function deactivate() {
     revision++;
     loadState="idle"; loadError=""; recoveryCount=0;
-    discovery.clear(); verified.clear(); recoveryRefresh.clear(); latest=null;
+    // Switching to WSL discards native evidence, not the need to recheck
+    // unresolved recipes on this same Windows PC. Keep only their recipe IDs.
+    for (const [id,finding] of discovery) if (isRecoveryStatus(finding.status)) recoveryRefresh.add(id);
+    discovery.clear(); verified.clear(); latest=null;
     leaveRoute();
   }
   function proofsFor(recipe) {
@@ -279,7 +291,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       if (checks.length) return checks;
     }
     const finding=discovery.get(recipe.id);
-    if (recoveryRefresh.has(recipe.id) && finding?.status!=="recoveryUnbound")
+    if (recoveryRefresh.has(recipe.id) && !isRecoveryStatus(finding?.status))
       return [{label:"Check this PC before taking another action",tone:"gold"}];
     const result=verified.get(proofKey(recipe));
     if (result) return [{label:result.ok?"Verification passed":result.cancellationRequested?"Verification not completed":"Verification failed",
@@ -313,8 +325,11 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     syncStageCredits(node);
   },true);
   function recoveryAction(recipe,qualified=false) {
-    if (loadState==="ready" && discovery.get(recipe.id)?.status==="recoveryUnbound")
+    const status=loadState==="ready"?discovery.get(recipe.id)?.status:null;
+    if (status==="recoveryUnbound")
       return '<p class="quiet">The original files remain. Rusty Stack cannot restore this older selection or install over it.</p>';
+    if (qualified && (status==="recoveryBlocked" || recoveryRefresh.has(recipe.id)))
+      return '<p class="quiet">Check this PC again before installing or restoring this component.</p>';
     return pendingRecovery(recipe)?action("Review selection recovery"+(qualified?" for "+recipe.name:""),
       "restore-selection","secondary",recipe.id,checking()):"";
   }
