@@ -1,6 +1,6 @@
 import {createModelRoutes} from "./model-routes.mjs";
 import {scopeTarget,sameHost} from "./host-plan.mjs";
-import {chapter,observedCheck,noInventory,inventoryEvidence,overviewActivityAction,guideSaveFailure,guideSaveRecovery,hostGuideStorage,overviewGuideStorage} from "./workbench.mjs";
+import {chapter,observedCheck,noInventory,updateInventoryEvidence,overviewActivityAction,guideSaveFailure,guideSaveRecovery,hostGuideStorage,overviewGuideStorage} from "./workbench.mjs";
 import {createOperations} from "./operations-view.mjs";
 import {createPreferences,scopeFor} from "./preferences.mjs";
 import {createTerminalReview} from "./terminal-review.mjs";
@@ -336,11 +336,13 @@ function syncOverview() {
     renderedGuideSaveFailed=guideSaveFailed;
   }
   const visibleInventory=overviewInventory(state),inventory=visibleInventory??noInventory();
+  let removedFocusedInventory=false;
   if (visibleInventory!==renderedInventory) {
-    const panel=view.querySelector("#overview-inventory-items"),wasOpen=panel.querySelector("details")?.open;
-    renderedInventory=overviewInventory(state);
-    panel.innerHTML=inventoryEvidence(renderedInventory);
-    if (wasOpen&&panel.querySelector("details")) panel.querySelector("details").open=true;
+    const panel=view.querySelector("#overview-inventory-items"),active=document.activeElement;
+    const ownedSummary=panel.contains(active)&&active.matches(".inventory-details > summary");
+    renderedInventory=visibleInventory;
+    updateInventoryEvidence(panel,visibleInventory);
+    removedFocusedInventory=ownedSummary&&!active.isConnected;
   }
   writeText(view.querySelector("#overview-inventory-reading"),inventory.label);
   writeText(view.querySelector("#overview-inventory-description"),inventory.detail);
@@ -371,6 +373,10 @@ function syncOverview() {
   const picker=view.querySelector("#windows-execution-target");
   if (picker) setDisabled(picker,!canSwitchTarget());
   syncRefresh(view.querySelector('[data-action="refresh"]'));
+  // Only a disappearing disclosure that actually held focus needs a new
+  // target. A raw route change can arrive before its view is unmounted.
+  if (removedFocusedInventory && document.activeElement===document.body && !modal.open &&
+      state.view==="overview" && routeFromLocation()==="overview") view.focus({preventScroll:true});
 }
 
 const guideProgressButtons='[data-step],[data-action="skip"],[data-action="finish"]';
@@ -629,7 +635,7 @@ function syncRoute(guideInstall=null) {
   if (next === state.view) return;
   const from = state.view;
   terminalReview.leaveRoute();
-  windowsView?.leaveRecoveryReview();
+  windowsView?.leaveNativeReview();
   state.view = next;
   view.setAttribute("aria-label",routeTitles[next]);
   const desktop = fixedChrome.matches;

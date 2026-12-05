@@ -32,19 +32,65 @@ const activityLinks=Object.freeze({
   tuning:{href:"#tuning",label:"Open Benchmark & Tune →",kicker:"Current operation"}
 });
 export const overviewActivityAction=route=>Object.hasOwn(activityLinks,route)?activityLinks[route]:activityLinks.checks;
-export function inventoryEvidence(inventory) {
-  if (!Array.isArray(inventory?.items)||!inventory.items.length) return "";
-  const {detected,items}=inventory,total=items.length;
-  const observed=inventory.total===total&&Number.isSafeInteger(detected)&&detected>=0&&detected<=total;
-  const reading=observed?detected+" of "+total+" checked items detected":"";
+function inventoryItems(inventory) {
+  return Array.isArray(inventory?.items)&&inventory.items.length?inventory.items:null;
+}
+function inventoryMeasure(inventory,items) {
+  const {detected}=inventory,total=items.length;
+  if (inventory.total!==total || !Number.isSafeInteger(detected) || detected<0 || detected>total) return null;
+  return {detected,total,reading:detected+" of "+total+" checked items detected"};
+}
+function inventoryMeter({detected,total,reading}) {
   // Draw the same measured range independently of platform meter artwork.
   // The native meter remains the only accessible value.
-  return (observed?'<div class="inventory-meter"><meter min="0" max="'+total+'" value="'+detected
+  return '<div class="inventory-meter"><meter min="0" max="'+total+'" value="'+detected
     +'" aria-label="Detected out of checked items" aria-valuetext="'+reading+'">'+reading+'</meter>'
     +'<svg viewBox="0 0 '+total+' 1" preserveAspectRatio="none" aria-hidden="true" focusable="false">'
-    +'<rect width="'+detected+'" height="1"/></svg></div>':"")
-    +'<details class="inventory-details"><summary>View checked tools <span>'+total+'</span></summary><ul aria-label="Observed tool states">'
-    +items.map(item=>'<li><span>'+esc(item.label)+'</span><strong>'+esc(item.status??(item.installed?"Detected":"Not detected"))+'</strong></li>').join("")+'</ul></details>';
+    +'<rect width="'+detected+'" height="1"/></svg></div>';
+}
+const inventoryStatus=item=>item.status??(item.installed?"Detected":"Not detected");
+function inventoryRows(items) {
+  return items.map(item=>'<li><span>'+esc(item.label)+'</span><strong>'+esc(inventoryStatus(item))+'</strong></li>').join("");
+}
+export function inventoryEvidence(inventory) {
+  const items=inventoryItems(inventory);
+  if (!items) return "";
+  const measure=inventoryMeasure(inventory,items);
+  return (measure?inventoryMeter(measure):"")
+    +'<details class="inventory-details"><summary>View checked tools <span>'+items.length+'</span></summary><ul aria-label="Observed tool states">'
+    +inventoryRows(items)+'</ul></details>';
+}
+function setInventoryAttribute(node,name,value) {
+  const next=String(value);
+  if (node.getAttribute(name)!==next) node.setAttribute(name,next);
+}
+export function updateInventoryEvidence(panel,inventory) {
+  const items=inventoryItems(inventory),details=panel.querySelector(".inventory-details");
+  if (!items || !details) {
+    panel.innerHTML=inventoryEvidence(inventory);
+    return;
+  }
+  // A new receipt may change every reading, but it is still the same
+  // disclosure. Keep the summary node, its focus, and its open state.
+  const measure=inventoryMeasure(inventory,items),graphic=panel.querySelector(".inventory-meter");
+  if (!measure) graphic?.remove();
+  else if (!graphic) details.insertAdjacentHTML("beforebegin",inventoryMeter(measure));
+  else {
+    const {detected,total,reading}=measure,meter=graphic.querySelector("meter");
+    setInventoryAttribute(meter,"max",total);
+    setInventoryAttribute(meter,"value",detected);
+    setInventoryAttribute(meter,"aria-valuetext",reading);
+    if (meter.textContent!==reading) meter.textContent=reading;
+    setInventoryAttribute(graphic.querySelector("svg"),"viewBox","0 0 "+total+" 1");
+    setInventoryAttribute(graphic.querySelector("rect"),"width",detected);
+  }
+  const count=details.querySelector("summary > span"),nextCount=String(items.length);
+  if (count.textContent!==nextCount) count.textContent=nextCount;
+  const list=details.querySelector("ul");
+  if (list.children.length!==items.length || items.some((item,index)=>{
+    const row=list.children[index];
+    return row.firstElementChild.textContent!==item.label || row.lastElementChild.textContent!==inventoryStatus(item);
+  })) list.innerHTML=inventoryRows(items);
 }
 export const guideSaveFailure="Rusty Stack couldn’t save this guide checkpoint. You can continue, but reopening may return to the last saved step.";
 export const guideSaveRecovery="Guide progress is saved on this device again.";

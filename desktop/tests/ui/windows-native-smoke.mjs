@@ -530,6 +530,71 @@ const graphicsFinding = {
 };
 const graphicsCatalog = {...catalog,components:[...catalog.components,graphicsRecipe]};
 
+export async function verifyNativeReviewHistory({newPage,origin}) {
+  const nativeInstall=catalog.components[0];
+  const directml={...nativeInstall,id:"onnxruntime-directml",name:"ONNX Runtime (DirectML)",
+    verification:"Run a small, authorized DirectML verification fixture."};
+  const cases=[
+    {recipe:nativeInstall,dialog:"Review native install",trigger:nativeInstall.installLabel},
+    {recipe:directml,dialog:"Review DirectML verification",trigger:"Verify "+directml.name,
+      observed:{...findings[0],id:directml.id}},
+    {recipe:graphicsRecipe,dialog:"Use native graphics stage",trigger:"Use native graphics stage",
+      observed:graphicsFinding,softwareCheck:true}
+  ];
+  for(const [index,{recipe,dialog,trigger,observed,softwareCheck}] of cases.entries()){
+    const page=await newPage({viewport:index===0?{width:600,height:480}:{width:1000,height:700},reducedMotion:"reduce"},{
+      platform:"windows",smoke:false,native:{schema:1,components:[recipe]},nativeFindings:observed?[observed]:[]
+    });
+    try {
+      await page.goto(origin+"/#preferences");
+      const prefs=page.getByRole("heading",{name:"Preferences",exact:true,level:1});
+      const catalogHeading=page.getByRole("heading",{name:"Component library",exact:true,level:1});
+      const review=page.getByRole("dialog",{name:dialog,exact:true});
+      const nav=page.getByRole("navigation",{name:"Workspace",exact:true});
+      const actions=()=>page.evaluate(()=>window.fixtureCalls.filter(([name])=>name.startsWith("windows_native_")));
+      const open=async getButton=>{
+        const button=getButton.getByRole("button",{name:trigger,exact:true});
+        await button.press("Enter");
+        await review.waitFor();
+        assert.equal(await review.getByRole("button",{name:"Cancel",exact:true}).evaluate(node=>node===document.activeElement),true);
+        return button;
+      };
+      await prefs.waitFor();
+      await nav.getByRole("link",{name:"Components",exact:true}).press("Enter");
+      await catalogHeading.waitFor();
+      await page.locator("#library-native-action").getByRole("button",{name:"Check this PC",exact:true}).press("Enter");
+      await page.locator("#library-native-context").getByText("Native discovery complete",{exact:true}).waitFor();
+      const details=await inspectComponent(page,recipe.name);
+      if(softwareCheck) {
+        // The bridge is inert. Only a fixture WARP verification is authorized
+        // to expose the image review; no file-picker request may be sent.
+        await details.getByRole("button",{name:"Verify "+recipe.name,exact:true}).press("Enter");
+        await details.getByRole("button",{name:trigger,exact:true}).waitFor();
+      }
+      const prior=await actions();
+      assert.deepEqual(prior.map(([name])=>name),["windows_native_discover",...(softwareCheck?["windows_native_apply"]:[])]);
+      if(softwareCheck)assert.deepEqual(prior[1][1],{id:recipe.id,operation:"verify",generation,backend:"warp"});
+
+      await open(details);
+      await page.goBack();
+      await prefs.waitFor();
+      await review.waitFor({state:"hidden"});
+      assert.equal(await page.locator("#confirmation").evaluate(node=>node.open),false);
+      assert.equal(await page.locator("#view").evaluate(node=>node===document.activeElement),true);
+      assert.deepEqual(await actions(),prior);
+      await page.goForward();
+      await catalogHeading.waitFor();
+      assert.equal(await review.count(),0,"Returning must not revive an unsubmitted review.");
+      const current=await open(await inspectComponent(page,recipe.name));
+      await page.keyboard.press("Escape");
+      await review.waitFor({state:"hidden"});
+      assert.equal(await current.evaluate(node=>node===document.activeElement),true);
+      assert.deepEqual(await actions(),prior);
+      assert.equal(await page.evaluate(()=>window.fixtureCalls.some(([name])=>name.startsWith("wsl_"))),false);
+    } finally {await page.close();}
+  }
+}
+
 export async function verifyNativeManagement({newPage,origin,audit,screenshot,noOverflow}) {
   const qualification=JSON.parse(await readFile(new URL("../../packaging/qa/windows-amdnr-qualification-contract.json",import.meta.url),"utf8"));
   const {image:spec,report:proof,removal:retire}=qualification;

@@ -275,6 +275,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     // unresolved recipes on this same Windows PC. Keep only their recipe IDs.
     for (const [id,finding] of discovery) if (isRecoveryStatus(finding.status)) recoveryRefresh.add(id);
     discovery.clear(); verified.clear(); latest=null;
+    leaveNativeReview();
     leaveRoute();
   }
   function proofsFor(recipe) {
@@ -607,9 +608,13 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (stageCreditsOpen) syncStageCredits(view.querySelector("#native-stage-credits"));
     updateOperation();
   }
-  function confirmInstall(recipe,origin) {
-    if (!active() || !mayInstall(recipe) || checking() || modal.open) return;
-    confirmation={recipe,origin,operation:"install"};
+  function beginReview(review) {
+    if (!active() || modal.open || !ownsReview(review)) return false;
+    confirmation=review;
+    return true;
+  }
+  function confirmInstall(recipe,origin,route) {
+    if (!mayInstall(recipe) || !beginReview({recipe,origin,route,operation:"install"})) return;
     modal.innerHTML='<h2 id="dialog-title">Review native install</h2><p id="dialog-body">Rusty Stack will request installation on this Windows PC only. Review the exact recipe before continuing.</p>'
       +'<dl class="native-plan"><dt>Component</dt><dd>'+esc(recipe.name)+(recipe.version?' '+esc(recipe.version):'')+'</dd>'
       +'<dt>Publisher source</dt><dd>'+esc(recipe.source)+'</dd><dt>Download size</dt><dd>'+bytesLabel(recipe.bytes)+'</dd>'
@@ -628,42 +633,40 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     modal.showModal();
     modal.querySelector('[data-native-action="close"]').focus({preventScroll:true});
   }
-  function confirmDirectmlVerification(recipe,origin) {
+  function confirmDirectmlVerification(recipe,origin,route) {
     const selected=managed(recipe);
-    if (!active() || !recipe.verification || !selected || checking() || modal.open) return;
-    confirmation={recipe,origin,operation:"verify",generation:selected.generation};
+    if (!recipe.verification || !selected ||
+        !beginReview({recipe,origin,route,operation:"verify",generation:selected.generation})) return;
     framedReview('<h2 id="dialog-title">Review DirectML verification</h2><p id="dialog-body">'
       +esc(recipe.verification)+'</p><p class="quiet">This only selects an adapter for the test. Your GPU settings and environment stay unchanged.</p>',
       "Run DirectML check");
   }
   function confirmRemove(recipe,origin,route) {
     const selected=managed(recipe);
-    if (!active() || !selected || checking() || modal.open) return;
-    const review={recipe,origin,route,selection:selected,operation:"remove",generation:selected.generation};
-    if (!ownsSelectionReview(review)) return;
-    confirmation=review;
+    if (!selected ||
+        !beginReview({recipe,origin,route,selection:selected,operation:"remove",generation:selected.generation})) return;
     framedReview('<h2 id="dialog-title">Review native removal</h2><p id="dialog-body">Deactivate only the selected Rusty Stack-managed installation on this Windows PC. Its files will be moved to a retained folder, not deleted. This app cannot restore that installation.</p>'
       +'<dl class="native-plan"><dt>Component</dt><dd>'+esc(recipe.name)+'</dd><dt>Managed generation</dt><dd><code>'+esc(selected.generation)+'</code></dd>'
       +'<dt>Current location</dt><dd><code>'+esc(selected.location)+'</code></dd></dl>'
       +'<p class="quiet">Rusty Stack will stop using this generation. Other SDKs and components, games, machine and user PATH, and open shells stay unchanged. Files outside this managed generation are not moved. Files inside it remain on disk in the reported folder, so this does not free disk space.</p>'
       +'<p class="quiet">Selection recovery applies only if a removal was interrupted before the files moved, not after a completed removal.</p>',"Deactivate and keep files");
   }
-  function ownsSelectionReview({origin,route,recipe,selection,operation}) {
-    return mountedRoute===route && currentRoute()===route && view.contains(origin)
-      && !checking() && !origin.disabled && !origin.closest("[hidden]")
-      && (operation==="restoreSelection"?pendingRecovery(recipe):managed(recipe))===selection;
+  function ownsReview({origin,route,recipe,selection,operation}) {
+    // The requested route can already differ while its old view is mounted.
+    if (!nativeOperationSurfaces.has(route) || mountedRoute!==route || currentRoute()!==route ||
+        !view.contains(origin) || checking() || origin.disabled || origin.closest("[hidden]")) return false;
+    return !mutatesSelection(operation) ||
+      (operation==="restoreSelection"?pendingRecovery(recipe):managed(recipe))===selection;
   }
-  function leaveRecoveryReview() {
-    if (!mutatesSelection(confirmation?.operation)) return;
+  function leaveNativeReview() {
+    if (!confirmation) return;
     confirmation=null;
     if (modal.open) modal.close();
   }
   function confirmRestoreSelection(recipe,origin,route) {
     const recovery=pendingRecovery(recipe);
-    if (!active() || !recovery || checking() || modal.open) return;
-    const review={recipe,origin,route,selection:recovery,operation:"restoreSelection",generation:recovery.recoveryGeneration};
-    if (!ownsSelectionReview(review)) return;
-    confirmation=review;
+    if (!recovery ||
+        !beginReview({recipe,origin,route,selection:recovery,operation:"restoreSelection",generation:recovery.recoveryGeneration})) return;
     framedReview('<h2 id="dialog-title">Review Windows selection recovery</h2><p id="dialog-body">The previous selection is inactive, but its matching files are in their original location. Restore only Rusty Stack’s selection on this Windows PC.</p>'
       +'<dl class="native-plan"><dt>Component</dt><dd>'+esc(recipe.name)+(recipe.version?' '+esc(recipe.version):'')+'</dd>'
       +'<dt>Previous managed generation</dt><dd><code>'+esc(recovery.recoveryGeneration)+'</code></dd>'
@@ -682,12 +685,12 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       }).join("")+'</fieldset>';
   }
   const imageConfirmLabel = kind => kind==="temporal" ? "Choose temporal files" : "Choose PFM files";
-  function confirmImage(recipe,origin) {
+  function confirmImage(recipe,origin,route) {
     const selected=readyGraphics(recipe);
-    if (!active() || !selected || checking() || modal.open) return;
+    if (!selected ||
+        !beginReview({recipe,origin,route,operation:"image",generation:selected.generation})) return;
     const kinds=recipe.imageKinds;
     const initial=kinds[0];
-    confirmation={recipe,origin,operation:"image",generation:selected.generation};
     const operands=kinds.map(kind=>kind==="temporal" ? temporalControls(initial===kind) : kind==="transfer"
       ? '<fieldset class="native-image-options" data-image-kind="transfer"'+(initial===kind?'':' hidden disabled')+'><legend>Transfer curve</legend>'
         +'<select aria-label="Transfer curve">'+Object.entries(imageCurves).map(([key,label])=>'<option value="'+key+'">'+label+'</option>').join("")+'</select></fieldset>'
@@ -742,9 +745,10 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   }
   modal.addEventListener("close",() => {
     if (!confirmation || modal.open) return;
-    const {origin}=confirmation;
+    const {origin,route}=confirmation;
     confirmation=null;
-    if (origin.isConnected && active() && document.activeElement===document.body) origin.focus({preventScroll:true});
+    if (active() && mountedRoute===route && currentRoute()===route && view.contains(origin) &&
+        !origin.disabled && document.activeElement===document.body) origin.focus({preventScroll:true});
   });
 
   async function runNative(recipe,operation,args,command) {
@@ -842,7 +846,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     }
     const args={id:recipe.id,operation};
     if (mutatesSelection(operation)) {
-      if (!review || !ownsSelectionReview(review)) return;
+      if (!review || !ownsReview(review)) return;
       args.selectionRevision=review.selection.selectionRevision;
     }
     if (operation==="verify" || mutatesSelection(operation)) args.generation=generation;
@@ -875,23 +879,25 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (verb==="verify" || verb==="verify-hardware") {
       const recipe=recipes.get(id);
       if (verb==="verify" && recipe?.id===directmlId) {
-        confirmDirectmlVerification(recipe,control);
+        confirmDirectmlVerification(recipe,control,route);
       } else if (verb!=="verify-hardware" || recipe?.id===graphicsId) {
         apply(recipe,"verify",managed(recipe)?.generation,recipe?.id===graphicsId ? (verb==="verify-hardware"?"hardware":"warp") : undefined);
       }
     }
-    if (verb==="install") confirmInstall(recipes.get(id),control);
+    if (verb==="install") confirmInstall(recipes.get(id),control,route);
     if (verb==="remove" && nativeOperationSurfaces.has(route)) confirmRemove(recipes.get(id),control,route);
     if (verb==="restore-selection" && nativeOperationSurfaces.has(route)) confirmRestoreSelection(recipes.get(id),control,route);
-    if (verb==="image") confirmImage(recipes.get(id),control);
+    if (verb==="image") confirmImage(recipes.get(id),control,route);
     if (verb==="cancel") void cancel();
     if (verb==="close" && confirmation) modal.close();
     if (verb==="apply" && confirmation && modal.open && modal.contains(control)) {
       const review=confirmation;
       const {recipe,operation,generation}=review;
-      if (mutatesSelection(operation) && !ownsSelectionReview(review)) {
-        leaveRecoveryReview();
-        if (currentRoute()===review.route) announce("The reviewed selection changed. Check this PC before trying again.");
+      if (!ownsReview(review)) {
+        leaveNativeReview();
+        if (currentRoute()===review.route) announce(mutatesSelection(operation)
+          ? "The reviewed selection changed. Check this PC before trying again."
+          : "That review is no longer current. Open the review again before continuing.");
         return;
       }
       if (operation==="image") {
@@ -932,7 +938,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     saveGuide();
     return guideSessionOnly?"sessionOnly":"saved";
   }
-  return {mount,checksShell,handle,deactivate,info,checksButtonInfo,guideState,setGuide,leaveRoute,leaveRecoveryReview,blocksSwitch:()=>Boolean(confirmation||job),
+  return {mount,checksShell,handle,deactivate,info,checksButtonInfo,guideState,setGuide,leaveRoute,leaveNativeReview,blocksSwitch:()=>Boolean(confirmation||job),
     input(value) { query=value.slice(0,100); filter(); },
     category(value) { nativeCategory=value; filter(); }};
 }

@@ -14,7 +14,7 @@ import {verifyRouteFocus} from "./route-focus.mjs";
 import {verifyStableRuntimeViews} from "./runtime-view.mjs";
 import {verifyTemporalAdapterRevocation,verifyTemporalStage} from "./temporal-controls.mjs";
 import {hostLibraryFilters,verifyLibraryFilterStatus,verifyLibraryReplacement} from "./library-view.mjs";
-import {verifyNativeManagement,verifyNativeSelectionRecovery,verifyNativeStageCredits,verifyNativeWindows,verifyResidualStage} from "./windows-native-smoke.mjs";
+import {verifyNativeManagement,verifyNativeReviewHistory,verifyNativeSelectionRecovery,verifyNativeStageCredits,verifyNativeWindows,verifyResidualStage} from "./windows-native-smoke.mjs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -77,12 +77,30 @@ const runAll = async () => {
 
     const audit = async (page,name) => {
       if (!process.env.AXE_CORE) return;
-      const findings = await page.evaluate(async () => {
+      const contrastDetails=name==="Actual inventory receipt on Overview" || name==="verification report at 1440";
+      const findings = await page.evaluate(async contrastDetails => {
         const result = await window.axe.run();
-        return {violations:result.violations.map(item => ({id:item.id,nodes:item.nodes.map(node => ({target:node.target,reason:node.failureSummary}))})),
-          needsReview:result.incomplete.map(item => ({id:item.id,count:item.nodes.length})),
-          tested:result.passes.length};
-      });
+        const summary={violations:result.violations.map(item=>({id:item.id,nodes:item.nodes.map(node=>({target:node.target,reason:node.failureSummary}))})),
+          needsReview:result.incomplete.map(item=>({id:item.id,count:item.nodes.length})),tested:result.passes.length};
+        if(contrastDetails){
+          // Only these two inert fixtures keep a bounded manual receipt.
+          // Do not copy DOM HTML, page text, or unrestricted checker data.
+          const nodes=result.incomplete.find(item=>item.id==="color-contrast")?.nodes??[];
+          summary.contrastReview={total:nodes.length,targets:nodes.slice(0,24).map(node=>({
+            target:node.target.filter(value=>typeof value==="string").slice(0,3).map(value=>value.slice(0,120)),
+            checks:[...node.any,...node.all,...node.none].slice(0,3).map(check=>({
+              id:check.id.slice(0,64),
+              ...Object.fromEntries(["messageKey","fgColor","bgColor","contrastRatio","expectedContrastRatio","fontSize","fontWeight"].flatMap(key=>{
+                const value=check.data?.[key];
+                if(typeof value==="string")return [[key,value.slice(0,48)]];
+                if(Number.isFinite(value))return [[key,value]];
+                return [];
+              }))
+            }))
+          }))};
+        }
+        return summary;
+      },contrastDetails);
       assert.deepEqual(findings.violations,[],"axe issues in " + name + ": " + JSON.stringify(findings));
       console.log("axe: " + name + " " + JSON.stringify(findings));
     };
@@ -292,6 +310,15 @@ const runAll = async () => {
                 })};
               }
               if (args.kind === "verify") {
+                if (config.deferOverviewInventory) return new Promise(resolve=>{
+                  if (window.finishOverviewInventory) throw Error("Only one inventory check can be pending.");
+                  window.finishOverviewInventory=items=>{
+                    delete window.finishOverviewInventory;
+                    const passed=items.filter(item=>item.installed).length,failed=items.length-passed;
+                    resolve({ok:failed===0,exitCode:failed===0?0:1,
+                      output:JSON.stringify({mode:"full",items,passed,failed,total:items.length,all_passed:failed===0})});
+                  };
+                });
                 if (++verifyRuns === 1 && !config.preAdmissionCancel) return {ok:false,exitCode:1,output:"Fixture stdout <script>not markup</script>",diagnostics:"Fixture diagnostic <b>not markup</b>"};
                 const output = JSON.stringify({mode:"full",items:[{component_id:"rocm",label:"ROCm",installed:true},{component_id:"pytorch",label:"PyTorch",installed:false}],passed:1,failed:1,total:2,all_passed:false});
                 return {ok:false,exitCode:1,outputTruncated:verifyRuns === 3, diagnosticsTruncated:verifyRuns === 2,output};
@@ -826,6 +853,52 @@ const runAll = async () => {
     await wide.locator("#operation").getByText(/gpu-capability/).waitFor();
     await screenshot(wide,"checks-output-1440");
 
+    const focusReceipt=await newPage({viewport:{width:1440,height:900},reducedMotion:"reduce"},
+      {deferOverviewInventory:true,smoke:false});
+    try {
+      await focusReceipt.goto(origin+"/#overview");
+      await focusReceipt.getByRole("button",{name:"CLI detected",exact:true}).waitFor();
+      const nav=focusReceipt.getByRole("navigation",{name:"Workspace",exact:true});
+      const view=focusReceipt.locator("#view"), summary=view.locator(".inventory-details > summary");
+      const meter=view.getByRole("meter",{name:"Detected out of checked items",exact:true});
+      const rocm={component_id:"rocm",label:"ROCm",installed:true};
+      const torch={component_id:"pytorch",label:"PyTorch",installed:false};
+      const graph={component_id:"migraphx",label:"MIGraphX <fixture> & tools",installed:true};
+      const settle=async items=>{
+        await focusReceipt.waitForFunction(()=>typeof window.finishOverviewInventory==="function");
+        await focusReceipt.evaluate(rows=>window.finishOverviewInventory(rows),items);
+      };
+      await view.getByRole("button",{name:"Check installed components",exact:true}).press("Enter");
+      await settle([rocm,torch]);
+      await summary.waitFor();
+      assert.equal(await meter.getAttribute("aria-valuetext"),"1 of 2 checked items detected");
+
+      // Start a second read-only check on Checks and use the actual keyboard
+      // disclosure on Overview while the new receipt remains pending.
+      await nav.getByRole("link",{name:"Checks",exact:true}).press("Enter");
+      await view.getByRole("heading",{name:"System checks",exact:true}).waitFor();
+      await view.getByRole("button",{name:"Run installation verification",exact:true}).press("Enter");
+      await focusReceipt.waitForFunction(()=>typeof window.finishOverviewInventory==="function");
+      await nav.getByRole("link",{name:"Workspace",exact:true}).press("Enter");
+      await summary.press("Enter");
+      assert.equal(await summary.evaluate(node=>{
+        window.focusedInventorySummary=node;
+        return node.parentElement.open && node.matches(":focus-visible") && node===document.activeElement;
+      }),true);
+      await settle([rocm,torch,graph]);
+      const list=view.getByRole("list",{name:"Observed tool states",exact:true});
+      await list.getByText(graph.label,{exact:true}).waitFor();
+      assert.equal(await list.locator("fixture").count(),0,"Inventory row labels must remain text.");
+      assert.equal(await meter.getAttribute("aria-valuetext"),"2 of 3 checked items detected");
+      assert.equal(await view.locator(".inventory-meter rect").getAttribute("width"),"2");
+      assert.equal(await summary.evaluate(node=>node===window.focusedInventorySummary &&
+        node===document.activeElement && node.matches(":focus-visible") && node.parentElement.open),true,
+        "A later receipt must update evidence without replacing the focused Overview disclosure.");
+      assert.deepEqual(await focusReceipt.evaluate(()=>window.fixtureCalls.map(([name,args])=>[name,args])),[
+        ["startup",undefined],["probe_runtime",undefined],["run_check",{kind:"verify"}],["run_check",{kind:"verify"}]
+      ]);
+    } finally {await focusReceipt.close();}
+
     const spawnError = "Could not start the host command: fixture process missing.";
     const failedSpawn = await newPage({viewport:{width:900,height:680}},{spawnError,smoke:false});
     await failedSpawn.goto(origin + "/#checks");
@@ -1051,6 +1124,7 @@ const runAll = async () => {
     await verifyNativeWindows({newPage,origin,audit,screenshot,noOverflow});
     await verifyNativeManagement({newPage,origin,audit,screenshot,noOverflow});
     await verifyNativeSelectionRecovery({newPage,origin,audit,noOverflow});
+    await verifyNativeReviewHistory({newPage,origin});
     await verifyResidualStage({newPage,origin,audit,screenshot,noOverflow});
     await verifyTemporalStage({newPage,origin,audit,noOverflow});
     await verifyTemporalAdapterRevocation({newPage,origin});
