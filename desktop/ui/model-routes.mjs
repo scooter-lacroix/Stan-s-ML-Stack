@@ -78,7 +78,11 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
     else runtime?.leave();
     active=null;mounted=null;note=null;
   }
-  function leave() {choice=null;unmount();}
+  function leave(route) {
+    choice=null;
+    runtime?.leaveForSetup(route,launchContext);
+    unmount();
+  }
   function show(route,os,box,settings) {
     if(choice&&(choice.scope!==settings?.scope||choice.targetLabel!==settings?.targetLabel)) {
       choice=null;
@@ -89,7 +93,10 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
     }
     platform=os;sandbox=box;context=settings;
     if(route===active){if(mounted===route)mount(route);return;}
-    if(route!=="services")choice=null;
+    if(route!=="services"){
+      choice=null;
+      runtime?.leaveForSetup(route,launchContext);
+    }
     unmount();active=route;
     if(models(route)?catalog:runtime){mount(route);return;}
     const section=document.createElement("section");

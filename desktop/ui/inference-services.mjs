@@ -277,7 +277,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   let root=null, nodes=null, listeners=null, inventory=null, inventoryPending=null, inventoryError="";
   let runtimeCheck=null, runtimeNote="";
   let modelsPending=null, modelsLoaded=false, modelsError="", suppliedModels;
-  let modelIntent=null, handoffNote="", requiresModelChoice=false,pin=null,lookupPending=null;
+  let modelIntent=null, modelSetupDraft=null, handoffNote="", requiresModelChoice=false,pin=null,lookupPending=null;
   let page={cursor:null,next:null,history:[]},pickerCache=null,observedModel=null,modelReceiptId=null;
   let nativeSupported=null,watchRegistered=false,watchPending=null;
   const retired=new Set();
@@ -297,6 +297,30 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   const needsRestart=()=>workbenchGate==="restartRequired"||context.restartRequired===true;
   const awaitsCleanup=()=>!needsRestart()&&workbenchGate!=="settled"&&
     (workbenchGate==="cleanupPending"||context.cleanupPending===true);
+  const ownsServiceView=()=>nodes!==null&&location.hash==="#services";
+  const canKeepSetupDraft=next=>next.scope==="linux"&&next.enabled===true&&nativeSupported!==false&&
+    !next.restartRequired&&!next.cleanupPending&&!needsRestart()&&!awaitsCleanup();
+  function clearSetupDraft() {
+    if(!modelSetupDraft)return;
+    modelSetupDraft=null;
+    handoffNote="";
+  }
+  function retireModelHandoff() {
+    if(!modelSetupDraft&&!modelIntent)return;
+    modelSetupDraft=null;modelIntent=null;lookupPending=null;handoffNote="";
+  }
+  function leaveForSetup(route,readContext) {
+    if(!modelSetupDraft)return;
+    // Repeated renders of Components, including while Back is being committed,
+    // must not drop the draft. Other destinations do not carry it.
+    if(route!=="components"||(location.hash!=="#components"&&location.hash!=="#services")){
+      clearSetupDraft();
+      return;
+    }
+    const next=readContext();
+    if(!canKeepSetupDraft(next)||next.scope!==modelSetupDraft.scope||next.targetLabel!==modelSetupDraft.targetLabel)
+      clearSetupDraft();
+  }
   let observedBenchmarkActive=false;
   let presetData={records:[],error:""},presetChoice="",presetList=null,presetLoad=null,presetDelete=null,presetMessage="";
   const presetsAvailable=()=>context.scope==="linux"&&context.enabled&&nativeSupported===true;
@@ -386,7 +410,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   }
   function takeRecovery(value) {
     if(value?.kind==="cleanupPending"&&value.snapshot===null){
-      if(workbenchGate===null){workbenchGate="cleanupPending";paint();notice();onBusyChange();}
+      if(workbenchGate===null){workbenchGate="cleanupPending";retireModelHandoff();paint();notice();onBusyChange();}
       return true;
     }
     if(value?.kind!=="restartRequired"||!Object.hasOwn(value,"snapshot"))return false;
@@ -395,7 +419,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     if(value.snapshot!==null&&!exact)return false;
     // This reports the actual Workbench gate. A snapshot is historical while
     // restart is required; late ordinary status cannot unlock the workspace.
-    workbenchGate="restartRequired";stopping=null;stopFailure=null;launchIssue=null;
+    workbenchGate="restartRequired";retireModelHandoff();stopping=null;stopFailure=null;launchIssue=null;
     setStatusError();statusKnown=true;
     if(exact) {
       const attempt=launch?.pending&&exact.id!==snapshot?.id&&exact.id!==launch.previousId?launch:null;
@@ -505,7 +529,10 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       const next=decodeServiceInventory(payload);
       if (!next) {inventory=null;inventoryError="The local runtime returned an unexpected inventory.";return;}
       inventory=next;
-      if(typeof payload.nativeLocalSupported==="boolean") nativeSupported=payload.nativeLocalSupported;
+      if(typeof payload.nativeLocalSupported==="boolean"){
+        nativeSupported=payload.nativeLocalSupported;
+        if(!nativeSupported)retireModelHandoff();
+      }
     },error=>{
       if (expectedScope===scopeVersion) {inventory=null;inventoryError=displayError(error,"Runtime discovery could not finish.");}
     }).finally(()=>{
@@ -630,10 +657,11 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   }
   function lookupSelection() {
     const intent=modelIntent, lookup=context.lookupModel;
-    if(!intent||!lookup||!context.enabled||nativeSupported===false||intent.lookupStarted)return;
+    if(!intent||!lookup||!ownsServiceView()||!context.enabled||nativeSupported===false||intent.lookupStarted)return;
     intent.lookupStarted=true;
-    const expectedScope=scopeVersion;
-    const current=()=>scopeVersion===expectedScope&&modelIntent===intent;
+    const expectedScope=scopeVersion,visit=listeners.signal;
+    const current=()=>scopeVersion===expectedScope&&modelIntent===intent&&!visit.aborted&&
+      listeners?.signal===visit&&ownsServiceView();
     const operation=Promise.resolve().then(()=>current()?lookup(intent.handle):undefined).then(value=>{
       if(!current())return;
       const [record]=decodeModels([value])??[];
@@ -648,10 +676,11 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     lookupPending=operation;
   }
   // Hint only: no service process starts from a model library selection.
-  function selectModel(handle) {
-    if(!modelKey(handle))return false;
+  function selectModel(handle,setup=false) {
+    if(!modelKey(handle)||!ownsServiceView())return false;
+    modelSetupDraft=null;
     closeReview(false);
-    modelIntent={handle,scope:context.scope,targetLabel:context.targetLabel,
+    modelIntent={handle,scope:context.scope,targetLabel:context.targetLabel,setup,
       needsRefresh:!!(context.lookupModel||context.refreshModels)};
     handoffNote="Checking the Model library selection…";
     if(root&&context.enabled){
@@ -661,20 +690,55 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     paintSelection();
     return true;
   }
+  function resumeSetupModel() {
+    // A settled recheck that hit a read error can be retried with fresh
+    // metadata. A current exact lookup is not duplicated.
+    if(!ownsServiceView()||lookupPending)return;
+    const draft=modelSetupDraft??(modelIntent?.setup?modelIntent:null);
+    if(!draft)return;
+    clearSetupDraft();
+    if(canKeepSetupDraft(context)&&draft.scope===context.scope&&draft.targetLabel===context.targetLabel)
+      selectModel(draft.handle,true);
+  }
   function applyModelIntent(chosen) {
-    if(!modelIntent||inventoryPending||modelsPending)return false;
+    if(!modelIntent||!ownsServiceView())return false;
+    if(needsRestart()||awaitsCleanup()){retireModelHandoff();return false;}
+    if(inventoryPending||modelsPending||modelIntent.waitingForRecheck)return false;
     if(!context.enabled||nativeSupported===false) {
       if(!context.scope)return false;
       modelIntent=null;
       handoffNote="Local service control is unavailable for this Model library selection on the current target.";
       return false;
     }
-    if(!modelsLoaded||modelsError||modelIntent.needsRefresh||inventory===null)return false;
+    if(modelIntent.needsRefresh)return false;
+    if(!modelsLoaded||modelsError||inventory===null){
+      if(modelIntent.setup&&(modelsError||inventoryError))
+        handoffNote="Could not recheck your setup choice. Select Refresh inventory to try again.";
+      return false;
+    }
+    const {handle,record,unavailable}=modelIntent;
+    const rusty=inventory.find(row=>row.backend==="rustyLlama");
+    if(!unavailable&&record?.id===handle&&canKeepSetupDraft(context)&&
+        (rusty?.state==="missing"||rusty?.state==="unverified")){
+      pin=null;pickerCache=null;desiredModel="";requiresModelChoice=true;promptDraft=null;
+      if(rusty.state==="missing"){
+        // Only authoritative absence permits keeping the exact form hint
+        // across Components. No verification receipt is retained.
+        modelSetupDraft={handle,scope:context.scope,targetLabel:context.targetLabel};
+        modelIntent=null;
+        handoffNote="Rusty Llama is not installed on this target. Your model choice is kept while you visit Components. After installing the pinned runtime, return here or select Refresh inventory.";
+      }else{
+        // Busy/unverified is not absence. Retain only a same-view retry hint;
+        // a fresh explicit Refresh must read both inventory and model metadata.
+        modelIntent={handle,scope:context.scope,targetLabel:context.targetLabel,setup:true,lookupStarted:true,waitingForRecheck:true};
+        handoffNote="Rusty Llama is not ready to review. Your model choice is kept in this view. Select Refresh inventory to check again.";
+      }
+      return true;
+    }
     if(inventory.some(canReviewRuntime)&&!chosen){
       handoffNote="Choose the managed runtime to use the Model library selection.";
       return false;
     }
-    const {handle,record,unavailable}=modelIntent;
     const selected=unavailable?null:compatibleModels(record?[record]:context.models,chosen).find(item=>item.id===handle);
     modelIntent=null;
     pin=selected&&record?record:null;
@@ -896,7 +960,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       desiredBackend=verified.backend;
       desiredModel=model.id;
       pin=model;
-      modelIntent=null;
+      modelIntent=null;modelSetupDraft=null;
       handoffNote="";
       requiresModelChoice=false;
       for(const key of Object.keys(settingsHelp))safeDraft.delete(verified.backend+":"+key);
@@ -1216,6 +1280,8 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const blocked=next.blocked===true,alreadyLocked=next.restartRequired===true,waiting=next.cleanupPending===true;
     const reasonChanged=unavailableReason!==context.unavailableReason||blocked!==context.blocked||alreadyLocked!==context.restartRequired||waiting!==context.cleanupPending;
     const oldModels=context.models, oldError=modelsError, wasLoaded=modelsLoaded;
+    if(alreadyLocked||waiting||changed&&modelIntent?.setup)retireModelHandoff();
+    else if(changed)clearSetupDraft();
     if (changed) {
       ++scopeVersion;
       promptDraft=null;
@@ -1329,7 +1395,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     on(nodes.model,"change",event=>{
       if (!event.isTrusted) return;
       if (promptDraft&&promptDraft.modelId!==nodes.model.value) promptDraft=null;
-      desiredModel=nodes.model.value;modelIntent=null;handoffNote="";requiresModelChoice=false;paintSelection();
+      desiredModel=nodes.model.value;modelIntent=null;modelSetupDraft=null;handoffNote="";requiresModelChoice=false;paintSelection();
     });
     on(nodes.promptFormat,"change",event=>{
       if(!event.isTrusted||nodes.promptFormat.disabled)return;
@@ -1346,7 +1412,12 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     on(nodes.nextPage,"click",event=>{
       if(event.isTrusted&&!nodes.nextPage.disabled)void refreshModels(page.next,[...page.history,page.cursor],true);
     });
-    on(nodes.refresh,"click",event=>{if (event.isTrusted) {runtimeNote="";void refreshInventory();void refreshModels();}});
+    on(nodes.refresh,"click",event=>{
+      if(!event.isTrusted||!ownsServiceView())return;
+      runtimeNote="";
+      void refreshInventory();void refreshModels();
+      resumeSetupModel();
+    });
     on(nodes.runtimeAction,"click",event=>{if(event.isTrusted)void verifyRuntime();});
     on(nodes.statusRefresh,"click",event=>{if (event.isTrusted) void refreshStatus();});
     on(nodes.stop,"click",event=>{if (event.isTrusted) void stop();});
@@ -1377,5 +1448,5 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     root=null;nodes=null;
   }
   return {mount,update,unmount,ensureWatch,refreshStatus,currentService,subscribeService,blocksHostActions,selectModel,
-    needsRestart,awaitsCleanup};
+    leaveForSetup,resumeSetupModel,needsRestart,awaitsCleanup};
 }

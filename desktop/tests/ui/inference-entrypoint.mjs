@@ -301,7 +301,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           break;
         case "inference_model_lookup":{
           const row=models.find(item=>item.handle===args.modelId);
-          if(staleLookup)throw Error("The selected owned entry is no longer present.");
+          if(staleLookup||api.setupRemovedHandle===args.modelId)throw Error("The selected owned entry is no longer present.");
           if(row&&api.holdNextModelLookup){
             api.holdNextModelLookup=false;
             return new Promise(resolve=>{api.completeModelLookup=()=>{
@@ -317,14 +317,23 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           if(api.presetMissing||!row)throw Error("Fixture owned variant no longer present");
           return row;
         }
-        case "inference_service_inventory":
-          return {nativeLocalSupported:true,backends:[api.reportBusyRuntime&&api.presetFilePending?
+        case "inference_service_inventory":{
+          const setupFixture=runtimeProofFixture==="missing";
+          const receipt={nativeLocalSupported:true,backends:[api.reportBusyRuntime&&api.presetFilePending||setupFixture&&api.setupRuntimeBusy?
             {...artifact,state:"unverified",detail:"Rusty Llama files are already being checked. Try again when that check finishes.",provenance:null,options:[]}:
-            runtimeProofFixture==="missing"?
+            setupFixture&&!api.setupRuntimeDetected?
             {...artifact,state:"missing",detail:"The managed Rusty Llama files are not installed.",provenance:null,options:[]}:
-            presetFixture||runtimeProofFixture==="detected"?
+            presetFixture||runtimeProofFixture==="detected"||setupFixture?
               {...artifact,state:"detected",detail:"Managed files present. Their contents have not been checked.",provenance:null}:
               artifact,other]};
+          if(setupFixture&&api.holdSetupInventory){
+            api.holdSetupInventory=false;
+            return new Promise(resolve=>{api.completeSetupInventory=()=>{
+              api.completeSetupInventory=null;resolve(receipt);
+            };});
+          }
+          return receipt;
+        }
         case "inference_runtime_verify":{
           if(typeof args.events?.onmessage!=="function")break;
           if(runtimeProofFixture==="detected"){
@@ -2376,6 +2385,114 @@ try{
     assert.deepEqual(await calls(page,"inference_service_review"),[]);
     assert.deepEqual(await calls(page,"inference_service_start"),[]);
     await layout(page,"restored library handoff at 600×480");
+  });
+  const modelSetupFixture={route:"models",runtimeProofFixture:"missing"};
+  const setupMessage="Rusty Llama is not installed on this target. Your model choice is kept while you visit Components. After installing the pinned runtime, return here or select Refresh inventory.";
+  const exactSetupLookup=["inference_model_lookup",{modelId:selectedID}];
+  async function beginMissingRuntimeSetup(page){
+    await chooseVerifiedFixtureModel(page);
+    await text(page,setupMessage).waitFor();
+    assert.equal(await model(page).inputValue(),"");
+    assert.equal(await role(page,"Review service launch").isDisabled(),true);
+    assert.deepEqual(await calls(page,"inference_model_lookup"),[exactSetupLookup]);
+  }
+  async function openRuntimeComponents(page){
+    await role(page,"Find runtime components","link").press("Enter");
+    await head(page,"Component library").waitFor();
+  }
+  async function expectRestoredSetupChoice(page){
+    await page.getByText("Selected from Model library: "+verifiedName+" · Q4_K_M.",{exact:true}).waitFor();
+    assert.equal(await model(page).inputValue(),selectedID);
+    await text(page,"Files found, not checked").waitFor();
+    assert.deepEqual(await calls(page,"inference_model_lookup"),[exactSetupLookup,exactSetupLookup]);
+    assert.deepEqual(await calls(page,"model_verify"),[["model_verify",{handle:selectedID}]]);
+    assert.deepEqual((await calls(page)).filter(([name])=>/^inference_(runtime_verify|service_review|service_start)/.test(name)),[]);
+  }
+  await test("first-run-services-refresh-keeps-exact-off-page-model",{...modelSetupFixture,width:600},async ({page})=>{
+    await beginMissingRuntimeSetup(page);
+    await page.evaluate(()=>{window.inferenceQa.setupRuntimeDetected=true;});
+    await role(page,"Refresh inventory").press("Enter");
+    await expectRestoredSetupChoice(page);
+  });
+  for(const removed of [false,true]){
+    await test("first-run-services-components-detour-"+(removed?"removed":"detected"),
+      {...modelSetupFixture,width:1000,height:700},async ({page})=>{
+        await beginMissingRuntimeSetup(page);
+        await openRuntimeComponents(page);
+        await page.evaluate(({removed,id})=>{
+          const api=window.inferenceQa;
+          api.setupRuntimeDetected=true;
+          if(removed)api.setupRemovedHandle=id;
+          else api.holdNextModelLookup=true;
+        },{removed,id:selectedID});
+        await choose(page,"services");
+        if(!removed){
+          await page.waitForFunction(()=>!!window.inferenceQa.completeModelLookup);
+          await model(page).waitFor();
+          assert.equal(await model(page).inputValue(),"");
+          assert.equal(await role(page,"Review service launch").isDisabled(),true);
+          await fire(page,"completeModelLookup");
+          await expectRestoredSetupChoice(page);
+        }else{
+          await page.getByText(/Model library selection is not available/).waitFor();
+          assert.equal(await model(page).inputValue(),"");
+          assert.equal(await role(page,"Review service launch").isDisabled(),true);
+          assert.deepEqual(await calls(page,"inference_model_lookup"),[exactSetupLookup,exactSetupLookup]);
+          assert.deepEqual(await calls(page,"inference_service_start"),[]);
+        }
+      });
+  }
+  await test("first-run-setup-cleared-by-cleanup-before-renewed-reads",modelSetupFixture,async ({page})=>{
+    await beginMissingRuntimeSetup(page);
+    await openRuntimeComponents(page);
+    await page.evaluate(()=>{
+      const api=window.inferenceQa;
+      api.setupRuntimeDetected=true;api.holdSetupInventory=true;api.holdNextModelLookup=true;
+    });
+    await choose(page,"services");
+    await page.waitForFunction(()=>!!window.inferenceQa.completeSetupInventory&&!!window.inferenceQa.completeModelLookup);
+    await page.evaluate(()=>{
+      const api=window.inferenceQa;
+      api.watch.onmessage({kind:"cleanupPending",snapshot:null});
+      api.watch.onmessage(null);
+      api.completeSetupInventory();
+      api.completeModelLookup();
+    });
+    await text(page,"Files found, not checked").waitFor();
+    await role(page,"Refresh inventory").waitFor();
+    await settle(page);
+    assert.equal(await page.locator("#inference-model-handoff").textContent(),"");
+    assert.equal(await model(page).inputValue(),"");
+    assert.equal(await role(page,"Review service launch").isDisabled(),true);
+    assert.deepEqual(await calls(page,"inference_model_lookup"),[exactSetupLookup,exactSetupLookup]);
+    assert.deepEqual((await calls(page)).filter(([name])=>/^inference_(runtime_verify|service_review|service_start)/.test(name)),[]);
+  });
+  await test("first-run-setup-unverified-runtime-retains-only-explicit-retry",modelSetupFixture,async ({page})=>{
+    await beginMissingRuntimeSetup(page);
+    await openRuntimeComponents(page);
+    await page.evaluate(()=>{window.inferenceQa.setupRuntimeBusy=true;});
+    await choose(page,"services");
+    await text(page,"Rusty Llama is not ready to review. Your model choice is kept in this view. Select Refresh inventory to check again.").waitFor();
+    assert.equal(await model(page).inputValue(),"");
+    assert.equal(await role(page,"Review service launch").isDisabled(),true);
+    await page.evaluate(()=>{
+      window.inferenceQa.setupRuntimeBusy=false;
+      window.inferenceQa.setupRuntimeDetected=true;
+    });
+    await role(page,"Refresh inventory").press("Enter");
+    await page.getByText("Selected from Model library: "+verifiedName+" · Q4_K_M.",{exact:true}).waitFor();
+    assert.equal(await model(page).inputValue(),selectedID);
+    assert.deepEqual(await calls(page,"inference_model_lookup"),[exactSetupLookup,exactSetupLookup,exactSetupLookup]);
+    assert.deepEqual((await calls(page)).filter(([name])=>/^inference_(runtime_verify|service_review|service_start)/.test(name)),[]);
+  });
+  await test("first-run-setup-draft-does-not-survive-unrelated-route",modelSetupFixture,async ({page})=>{
+    await beginMissingRuntimeSetup(page);
+    await openRuntimeComponents(page);
+    await openWorkspace(page);
+    await page.evaluate(()=>{window.inferenceQa.setupRuntimeDetected=true;});
+    await expectNoPendingModel(page);
+    assert.deepEqual(await calls(page,"inference_model_lookup"),[exactSetupLookup]);
+    assert.equal(await page.locator("#inference-model-handoff").textContent(),"");
   });
   await test("stale-owned-handoff",{width:600,route:"models",staleLookup:true},async ({page})=>{
     await chooseVerifiedFixtureModel(page);

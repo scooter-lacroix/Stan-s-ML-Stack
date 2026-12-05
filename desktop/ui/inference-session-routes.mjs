@@ -67,6 +67,7 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
           // Only a mounted Services visit may consume the library's choice.
           const selected=token===stamp?takeChoice?.():null;
           if(selected)services.selectModel(selected);
+          else if(token===stamp)services.resumeSetupModel();
         } else {
           const module=await load("playground");
           if(token!==stamp)return;
@@ -117,5 +118,5 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
     activities();
     await services.ensureWatch();
   }
-  return {show,leave,busy,observePrevious};
+  return {show,leave,busy,observePrevious,leaveForSetup:(route,readContext)=>services?.leaveForSetup(route,readContext)};
 }

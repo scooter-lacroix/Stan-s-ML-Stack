@@ -623,7 +623,7 @@ function render(quickCheckLauncher=null,navigating=false) {
   if (state.view !== "checks") checksView.reset();
   if (state.view!=="checks" || nativeSelected()) operations.unmount();
   if (state.view!=="preferences" && renderedRoute==="preferences") preferences.unmount();
-  if (!modelRoutes.includes(state.view)) modelRoutes.leave();
+  if (!modelRoutes.includes(state.view)) modelRoutes.leave(state.view);
   if (modelRoutes.includes(state.view)) {
     disposeCatalog();
     windowsView?.leaveRoute();
