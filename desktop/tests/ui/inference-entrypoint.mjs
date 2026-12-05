@@ -567,16 +567,20 @@ async function choose(page,route){
   const picker=slot(page);
   await page.getByRole("link",{name:"Preferences",exact:true}).focus();
   await page.keyboard.press("Tab");
-  assert.equal(await picker.evaluate(node=>document.activeElement===node),true);
+  assert.equal(await picker.evaluate(node=>document.activeElement===node),true,
+    route+": Tab reached the inference disclosure.");
   await page.keyboard.press("Space");
-  assert.equal(await picker.evaluate(node=>node.parentElement.open),true);
+  assert.equal(await picker.evaluate(node=>node.parentElement.open),true,
+    route+": Space opened the focused inference disclosure.");
   const links=page.locator(".inference-nav-panel [data-route]");
   assert.deepEqual(await links.evaluateAll(nodes=>nodes.map(node=>node.dataset.route)),targets);
   for(let index=0;index<=targets.indexOf(route);index++)await page.keyboard.press("Tab");
-  assert.equal(await page.evaluate(()=>document.activeElement.dataset.route),route);
+  assert.equal(await page.evaluate(()=>document.activeElement.dataset.route),route,
+    route+": trusted Tab reached the intended inference link.");
   await page.keyboard.press("Enter");
   await page.waitForFunction(route=>location.hash==="#"+route,route);
-  assert.equal(await picker.evaluate(node=>node.parentElement.open),false);
+  assert.equal(await picker.evaluate(node=>node.parentElement.open),false,
+    route+": activating the inference link closed its disclosure.");
 }
 const profileRead="inference_tuning_profile_preview",profileWrite="inference_tuning_profile_apply";
 const revertRequest={kind:"revert",targetId:"owned-inference-benchmark"};
@@ -2687,11 +2691,17 @@ try{
   const collectionError="The private model store could not be safely read or updated; no existing model is overwritten.";
   const inspectedModelHelp=page=>page.locator("#inference-model-help");
   const handoffReview=page=>role(page,"Review service launch");
-  async function expectExactChoiceWithUnreadableCollection(page,id){
+  const selectedHandles=page=>model(page).locator("option").evaluateAll(options=>options.map(option=>option.value));
+  async function expectExactChoiceMetadata(page,id){
     await text(page,collectionError+" Only this selected model’s saved metadata was read. Desktop checks the files at launch.").waitFor();
-    assert.equal(await model(page).inputValue(),id);
-    assert.deepEqual(await model(page).locator("option").evaluateAll(options=>options.map(option=>option.value)),["",id]);
-    assert.equal(await handoffReview(page).isEnabled(),true);
+    assert.equal(await model(page).inputValue(),id,"The exact owned model is selected.");
+    assert.deepEqual(await selectedHandles(page),["",id],"The failed collection does not add unrelated choices.");
+  }
+  async function expectExactChoiceWithUnreadableCollection(page,id){
+    await expectExactChoiceMetadata(page,id);
+    // Exact model metadata does not settle the independent owned Watch gate.
+    await handoffReview(page).and(page.locator("button:enabled")).waitFor();
+    assert.equal(await handoffReview(page).isEnabled(),true,"Review becomes usable after the owned observation.");
   }
   await test("exact-library-choice-survives-unrelated-collection-failure",{route:"models"},async ({page})=>{
     await page.evaluate(()=>{window.inferenceQa.failServiceModelCollection=true;});
@@ -2781,36 +2791,74 @@ try{
     assert.deepEqual(await calls(page,"inference_runtime_verify"),[]);
     assert.deepEqual(await calls(page,"inference_service_start"),[]);
   });
-  await test("failed-model-collection-retains-only-the-current-exact-library-choice",{route:"models",width:1000,height:700},async ({page})=>{
-    await page.evaluate(()=>{
-      window.inferenceQa.failServiceModelCollection=true;
-      window.inferenceQa.holdNextModelLookup=true;
+  await test("failed-model-collection-retains-only-the-current-exact-library-choice",
+    {route:"models",width:1000,height:700,holdWatchReply:true},async ({page})=>{
+      const review=handoffReview(page),form=page.locator("#inference-launch-form");
+      const watch="inference_service_watch",list="model_list_owned";
+      const lookup="inference_model_lookup";
+      const exactLookups=id=>[selectedID,id].map(modelId=>[lookup,{modelId}]);
+      const serviceActions=async()=> (await calls(page)).filter(([name])=>/^inference_service_(review|start)$/.test(name));
+      await page.evaluate(()=>{
+        window.inferenceQa.failServiceModelCollection=true;
+        window.inferenceQa.holdNextModelLookup=true;
+      });
+      await chooseVerifiedFixtureModel(page);
+      await page.waitForFunction(()=>typeof window.inferenceQa.completeModelLookup==="function"&&
+        typeof window.inferenceQa.replyWatch==="function");
+      await page.evaluate(()=>{
+        window.inferenceQa.finishDepartedChoice=window.inferenceQa.completeModelLookup;
+        window.inferenceQa.completeModelLookup=null;
+      });
+
+      await choose(page,"models");
+      await page.locator("#model-library-results").waitFor();
+      await form.waitFor({state:"detached"});
+      await role(page,"Previous page").press("Enter");
+      const first="gguf-"+"1".padStart(64,"0");
+      const card=page.locator('[data-model-owned="'+first+'"]');
+      await role(card,"Verify files").press("Enter");
+      await role(card,"Choose for Services").press("Enter");
+      await form.waitFor();
+      await page.locator('#inference-service-target-state[data-available="true"]').waitFor();
+      assert.equal(await page.locator("#inference-service-target-title").textContent(),"This native Linux app");
+      await expectExactChoiceMetadata(page,first);
+      await role(page,"Checking service status…","heading").waitFor();
+      assert.equal(await review.isDisabled(),true,"Exact B metadata alone cannot enable Review while Watch is pending.");
+      assert.deepEqual(await serviceActions(),[],"Receiving exact model metadata did not send a launch command.");
+
+      await fire(page,"finishDepartedChoice");
+      await settle(page);
+      assert.equal(await model(page).inputValue(),first,"A's delayed receipt cannot replace the current exact choice B.");
+      assert.deepEqual(await selectedHandles(page),["",first]);
+      assert.deepEqual(await calls(page,lookup),exactLookups(first));
+      assert.equal(await review.isDisabled(),true,"A's late reply cannot settle the independent Watch gate.");
+
+      await fire(page,"replyWatch");
+      await role(page,"No service running","heading").waitFor();
+      await expectExactChoiceWithUnreadableCollection(page,first);
+      assert.deepEqual(await calls(page,watch),[[watch,{channel:true}]],"One actual owned Watch served both live visits.");
+      assert.deepEqual(await serviceActions(),[],"Qualified B allows Review, but never reviews or starts automatically.");
+
+      const reads=(await calls(page,list)).length;
+      await choose(page,"playground");
+      await page.locator("#inference-chat-prompt").waitFor();
+      await text(page,"No managed local service is ready. Start one from Inference services.").waitFor();
+      await form.waitFor({state:"detached"});
+      assert.equal((await calls(page,list)).length,reads,"Mounted Playground does not reread the model collection.");
+      await choose(page,"services");
+      await form.waitFor();
+      await expectCalls(page,list,reads+1);
+      await text(page,collectionError).waitFor();
+      await role(page,"Refresh inventory").and(page.locator("button:enabled")).waitFor();
+      await role(page,"No service running","heading").waitFor();
+      assert.equal(await inspectedModelHelp(page).textContent(),collectionError,"Reentry shows the fresh failed collection, not the departed proof.");
+      assert.equal(await model(page).inputValue(),"");
+      assert.deepEqual(await selectedHandles(page),[""],"Without a new exact choice, no stale model returns on remount.");
+      assert.equal(await review.isDisabled(),true,"Even with the owned Watch ready, the departed choice cannot authorize Review.");
+      assert.deepEqual(await calls(page,lookup),exactLookups(first),"Return does not invent a new exact lookup.");
+      assert.equal((await calls(page,watch)).length,1,"Return does not substitute a new native Watch.");
+      assert.deepEqual(await serviceActions(),[]);
     });
-    await chooseVerifiedFixtureModel(page);
-    await page.waitForFunction(()=>!!window.inferenceQa.completeModelLookup);
-    await page.evaluate(()=>{
-      window.inferenceQa.finishDepartedChoice=window.inferenceQa.completeModelLookup;
-      window.inferenceQa.completeModelLookup=null;
-    });
-    await choose(page,"models");
-    await role(page,"Previous page").press("Enter");
-    const first="gguf-"+"1".padStart(64,"0");
-    const card=page.locator('[data-model-owned="'+first+'"]');
-    await role(card,"Verify files").press("Enter");
-    await role(card,"Choose for Services").press("Enter");
-    await expectExactChoiceWithUnreadableCollection(page,first);
-    await fire(page,"finishDepartedChoice");
-    await settle(page);
-    assert.equal(await model(page).inputValue(),first);
-    assert.deepEqual(await calls(page,"inference_model_lookup"),[selectedID,first].map(modelId=>["inference_model_lookup",{modelId}]));
-    await choose(page,"playground");
-    await choose(page,"services");
-    await inspectedModelHelp(page).filter({hasText:collectionError}).waitFor();
-    assert.equal(await inspectedModelHelp(page).textContent(),collectionError);
-    assert.equal(await model(page).inputValue(),"");
-    assert.equal(await handoffReview(page).isDisabled(),true);
-    assert.deepEqual((await calls(page)).filter(([name])=>/^inference_service_(review|start)$/.test(name)),[]);
-  });
   await test("stale-owned-handoff",{width:600,route:"models",staleLookup:true},async ({page})=>{
     await chooseVerifiedFixtureModel(page);
     await page.getByText(/Model library selection is not available/).waitFor();
