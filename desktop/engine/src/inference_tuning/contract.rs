@@ -11,6 +11,7 @@ const MIN_GENERATION: u32 = 1;
 const RESERVED_CONTEXT_TOKENS: u32 = 1;
 const MIN_CONTEXT_TOKENS: u32 = MIN_PROMPT + MIN_GENERATION + RESERVED_CONTEXT_TOKENS;
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) fn explicit_benchmark_context(context: Option<u32>) -> Result<u32, Unavailable> {
     context
         .filter(|size| *size >= MIN_CONTEXT_TOKENS)
