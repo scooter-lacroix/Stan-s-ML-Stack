@@ -99,8 +99,14 @@ function dismissInference(restore=false){
   inferenceNav.open=false;
   if(restore)inferenceNav.querySelector("summary").focus({preventScroll:true});
 }
-document.addEventListener("pointerdown",event=>{if(!inferenceNav.contains(event.target))dismissInference();});
-document.addEventListener("focusin",event=>{if(!inferenceNav.contains(event.target))dismissInference();});
+function onWorkspaceInteraction(event) {
+  // Never revive a pressed or previously focused in-view control on a later
+  // visit. A fresh mount is deliberately required after interacting here.
+  if (renderedRoute==="overview" && event.target!==view && view.contains(event.target)) overviewTouched=true;
+  if(!inferenceNav.contains(event.target)) dismissInference();
+}
+document.addEventListener("pointerdown",onWorkspaceInteraction);
+document.addEventListener("focusin",onWorkspaceInteraction);
 inferenceNav.addEventListener("keydown",event=>{if(event.key==="Escape"&&inferenceNav.open){event.preventDefault();dismissInference(true);}});
 inferenceNav.addEventListener("click",event=>{const link=event.target.closest?.("[data-route]");if(link){dismissInference();if(link.dataset.route===state.view)view.focus({preventScroll:true});}});
 
@@ -205,6 +211,7 @@ function refocus(saved) {
 }
 
 let renderedRoute = null;
+let parkedOverview=null,overviewTouched=false;
 let guideStep, guideScope, guideCheckpoint, guideLessonSaveFailed, firstAnswerScope, firstAnswerGuide, firstAnswerLoad;
 let guideRetry=null;
 let catalogMount = null;
@@ -309,7 +316,29 @@ function syncRefresh(button) {
 }
 
 let renderedInventory=null, renderedActivityRoute, renderedGuideSaveFailed, renderedWelcomeReady;
+const overviewRoots=["control-room-head","signal-console","workspace-rack","orientation"];
+function canReuseOverview() {
+  return state.startup==="ready" && state.platform==="linux" && state.sandbox==="native"
+    && state.observedTarget?.kind==="linux" && canRunChecks(state) && state.hostCheckEvidence===null
+    && !modelRoutes.busy() && !state.workspaceInventory && !state.notice && !modal.open;
+}
+function parkOverview() {
+  if (renderedRoute!=="overview" || overviewTouched || renderedInventory || noticeNode?.isConnected
+      || !canReuseOverview() || view.childNodes.length!==overviewRoots.length) return null;
+  const nodes=Array.from(view.childNodes);
+  if (!nodes.every((node,index)=>node.classList?.contains(overviewRoots[index]))) return null;
+  return {nodes,target:state.observedTarget,evidence:state.evidenceRevision};
+}
 function syncOverview() {
+  if (renderedRoute!=="overview" && parkedOverview) {
+    const {nodes,target,evidence}=parkedOverview;
+    parkedOverview=null; // A direct return consumes the only parked shell.
+    if (target===state.observedTarget && evidence===state.evidenceRevision
+        && canReuseOverview() && nodes.every(node=>node.parentNode===null)) {
+      view.replaceChildren(...nodes);
+      return;
+    }
+  }
   const activity=overviewActivity(state);
   const guideSaveFailed=hostGuideSaveFailed();
   const welcomeReady=guideCheckpointState()==="ready";
@@ -317,6 +346,7 @@ function syncOverview() {
     view.innerHTML = overview(state,state.platform==="windows"?targetPicker():"",activity,{
       guideStorageNotice:guideSaveFailed?guideSaveFailure:"",welcomeDismissDisabled:!welcomeReady
     });
+    overviewTouched=false;
     renderedGuideSaveFailed=guideSaveFailed;
     renderedWelcomeReady=welcomeReady;
     renderedInventory=overviewInventory(state);
@@ -551,7 +581,10 @@ function guideRetrySuccessor(active) {
   return null;
 }
 
-function render(quickCheckLauncher=null) {
+function render(quickCheckLauncher=null,navigating=false) {
+  // Off-route evidence, Guide, catalog or activity updates must never
+  // reveal a parked copy. Regular rendering retires it before any work.
+  if (!navigating) parkedOverview=null;
   const active = document.activeElement;
   const saved = focusIdentity(active);
   let restoreGuideHeading=false, quickCheckFocus=null;
@@ -645,6 +678,8 @@ function syncRoute(guideInstall=null) {
   const from = state.view;
   terminalReview.leaveRoute();
   windowsView?.leaveNativeReview();
+  if (from==="overview" && next==="components") parkedOverview=parkOverview();
+  else if (from!=="components" || next!=="overview") parkedOverview=null;
   state.view = next;
   view.setAttribute("aria-label",routeTitles[next]);
   const desktop = fixedChrome.matches;
@@ -652,7 +687,7 @@ function syncRoute(guideInstall=null) {
   if (desktop) workbenchScroll.scrollTop = 0;
   // Focus the already-mounted landmark before replacing its contents.
   view.focus({preventScroll:true});
-  render();
+  render(null,true);
   if (!desktop) window.scrollTo(0,0);
   if (!guideInstall && document.activeElement!==view && !modal.open) view.focus({preventScroll:true});
   checksView.routeArrived(from,next,document.activeElement===view);

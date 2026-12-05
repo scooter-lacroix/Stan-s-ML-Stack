@@ -74,6 +74,67 @@ async function verifyLandmarkIndicator(page,origin) {
   assert.deepEqual(await focusIndicator(main),pointer);
 }
 
+// Stock Chromium's real keyboard/pointer events, with this test's inert host
+// bridge. Node identity proves the re-entry mechanism, not rendering speed.
+async function verifyUntouchedOverviewReturn(page,origin,width,height) {
+  const main=page.locator("#view");
+  const route=name=>page.locator("nav [data-route="+name+"]");
+  async function open(name) {
+    await route(name).press("Enter");
+    await page.getByRole("main",{name:titles[name],exact:true}).waitFor();
+    await page.getByRole("heading",{name:titles[name],exact:true,level:1}).waitFor();
+    assert.equal(await main.evaluate(node=>node===document.activeElement),true);
+  }
+  await page.goto(origin+"/?overview-return=quiet#overview");
+  await page.getByRole("button",{name:"CLI detected",exact:true}).waitFor();
+  const announcement=page.locator("#announcement");
+  const status=await announcement.textContent();
+  const roots=await main.evaluateHandle(node=>Array.from(node.childNodes));
+  try {
+    assert.equal(await roots.evaluate(nodes=>nodes.length),4);
+    await open("components");
+    assert.equal(await roots.evaluate(nodes=>nodes.every(node=>node.parentNode===null)),true);
+    const search=page.getByRole("searchbox",{name:"Search components",exact:true});
+    await search.pressSequentially("rocm");
+    const count=()=>page.locator("#catalog-list [data-library-row]:not([hidden])").count();
+    assert.equal(await count(),2);
+    await search.press("Control+a");
+    await search.press("Backspace");
+    assert.equal(await count(),22);
+    // Re-entry uses the currently active scroll container, not the one in use
+    // at departure. The scrolled catalog must not hide the returned landmark.
+    await page.setViewportSize(width<791?{width:1600,height:960}:{width:600,height:480});
+    assert.ok((await scrollSnapshot(main,true)).headingAbove);
+    await open("overview");
+    assert.ok((await scrollSnapshot(main)).headingVisible);
+    assert.equal(await roots.evaluate(nodes=>nodes.every((node,index)=>node===document.getElementById("view").childNodes[index])),true);
+    assert.equal(await announcement.textContent(),status);
+    assert.equal(await page.evaluate(()=>window.fixtureCalls.filter(([command])=>command==="probe_runtime").length),1);
+  } finally {
+    await roots.dispose();
+    await page.setViewportSize({width,height});
+  }
+
+  // Press on the original action, use the rail to leave and return before
+  // release, and require fresh controls rather than resurrecting that target.
+  await page.goto(origin+"/?overview-return=held#overview");
+  const check=page.getByRole("button",{name:"Check installed components",exact:true});
+  await page.getByRole("button",{name:"CLI detected",exact:true}).waitFor();
+  const previous=await check.elementHandle();
+  assert.ok(previous);
+  await check.hover();
+  await page.mouse.down();
+  try {
+    await open("components");
+    await open("overview");
+    assert.equal(await previous.evaluate(node=>node.isConnected),false);
+  } finally {
+    await page.mouse.up();
+    await previous.dispose();
+  }
+  assert.equal(await page.evaluate(()=>window.fixtureCalls.some(([command])=>command==="run_check")),false);
+}
+
 export async function verifyRouteFocus({newPage,origin}) {
   for (const [settings,bridge] of [
     [{width:600,height:480}, {}],
@@ -128,6 +189,7 @@ export async function verifyRouteFocus({newPage,origin}) {
       await focused("overview");
       // The empty native-Windows fixture is not a deep-scroll test.
       if (!bridge.platform) await verifyLandmarkIndicator(page,origin);
+      if (!bridge.platform && (width===600||width===1600)) await verifyUntouchedOverviewReturn(page,origin,width,height);
     } finally { await page.close(); }
   }
 }
