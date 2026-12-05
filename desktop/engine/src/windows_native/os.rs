@@ -27,7 +27,9 @@ use windows_sys::Win32::{
         HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::SECURITY_ATTRIBUTES,
-    Storage::FileSystem::{ReadFile, FILE_ATTRIBUTE_REPARSE_POINT},
+    Storage::FileSystem::{
+        MoveFileExW, ReadFile, FILE_ATTRIBUTE_REPARSE_POINT, MOVEFILE_WRITE_THROUGH,
+    },
     System::{
         Com::CoTaskMemFree,
         JobObjects::{
@@ -100,6 +102,53 @@ fn wide(value: &OsStr) -> Result<Vec<u16>, String> {
     }
     units.push(0);
     Ok(units)
+}
+
+/// Win32's verbatim drive paths avoid depending on MAX_PATH policy. Use
+/// parsed, validated components rather than prefixing the raw caller string.
+pub(super) fn extended_selection_path(path: &Path) -> Result<PathBuf, String> {
+    let invalid = "Selection receipt paths must be absolute local Windows paths.";
+    if !local_absolute(path) {
+        return Err(invalid.into());
+    }
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(invalid.into());
+    };
+    let drive = match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+        _ => return Err(invalid.into()),
+    };
+    // local_absolute already validated the drive, root, and each component.
+    let mut extended = PathBuf::from(format!(r"\\?\{}:\", char::from(drive)));
+    for part in parts.skip(1) {
+        let part = part.as_os_str();
+        // A forward slash cannot be literal in the verbatim namespace.
+        if part.encode_wide().any(|unit| unit == u16::from(b'/')) {
+            return Err(invalid.into());
+        }
+        extended.push(part);
+    }
+    Ok(extended)
+}
+
+pub(super) fn restore_selection_pointer(from: &Path, to: &Path) -> Result<(), String> {
+    if !exact_file_path(from) || !exact_file_path(to) || from.parent() != to.parent() {
+        return Err(
+            "Selection recovery requires sibling receipt files in one local Windows folder.".into(),
+        );
+    }
+    let from = wide(extended_selection_path(from)?.as_os_str())?;
+    let to = wide(extended_selection_path(to)?.as_os_str())?;
+    // SAFETY: the validated sibling paths are NUL-terminated and live. No
+    // copy, replace, alternate destination, or delayed move is allowed.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
+        Ok(())
+    } else {
+        Err(os_error(
+            "Could not move this selection receipt without overwriting another",
+        ))
+    }
 }
 
 pub(super) fn require_native_x64() -> Result<(), String> {

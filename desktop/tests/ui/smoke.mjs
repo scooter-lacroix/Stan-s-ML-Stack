@@ -14,7 +14,7 @@ import {verifyRouteFocus} from "./route-focus.mjs";
 import {verifyStableRuntimeViews} from "./runtime-view.mjs";
 import {verifyTemporalAdapterRevocation,verifyTemporalStage} from "./temporal-controls.mjs";
 import {hostLibraryFilters,verifyLibraryFilterStatus,verifyLibraryReplacement} from "./library-view.mjs";
-import {verifyNativeManagement,verifyNativeStageCredits,verifyNativeWindows,verifyResidualStage} from "./windows-native-smoke.mjs";
+import {verifyNativeManagement,verifyNativeSelectionRecovery,verifyNativeStageCredits,verifyNativeWindows,verifyResidualStage} from "./windows-native-smoke.mjs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -140,6 +140,7 @@ const runAll = async () => {
               ++nativeScans;
               if (nativeScans===1 && config.nativeDiscoverError) throw "Cold fixture discovery failed.";
               if (config.nativeDiscoveryFailureAt===nativeScans) throw "Fixture refresh failed.";
+              for (const finding of config.nativeFindingsAt?.[nativeScans]??[]) nativeFindings.set(finding.id,finding);
               const normal=config.native.components.map(({id})=>nativeFindings.get(id)??{id,status:"notInstalled"});
               const result={components:config.malformedNativeDiscoveryAt===nativeScans?[...normal,normal[0]]:normal};
               if (config.deferNativeDiscovery) {
@@ -150,8 +151,36 @@ const runAll = async () => {
             case "windows_native_apply": {
               if (typeof args.progress?.onmessage!=="function" ||
                 !config.native?.components.some(item=>item.id===request.id) ||
-                !["install","verify","remove"].includes(request.operation)) throw "Invalid native request.";
+                !["install","verify","remove","restoreSelection"].includes(request.operation)) throw "Invalid native request.";
               const selected=nativeFindings.get(request.id);
+              if (request.operation==="restoreSelection") {
+                if (Object.keys(request).sort().join(",")!=="generation,id,jobId,operation,selectionRevision" ||
+                    selected?.status!=="recoveryNeeded" || selected.recoveryGeneration!==request.generation ||
+                    selected.selectionRevision!==request.selectionRevision || !/^[a-f0-9]{32}$/.test(request.selectionRevision) ||
+                    Object.hasOwn(selected,"managedGeneration") || !/^generation-[a-zA-Z0-9]{16}$/.test(request.generation))
+                  throw Error("Fixture recovery must bind only the exact reviewed generation, selection revision, and job.");
+                return new Promise(resolve=>{
+                  nativeOperation={id:request.jobId,finish:outcome=>{
+                    nativeOperation=null;
+                    delete window.finishNativeApply;
+                    resolve(outcome);
+                  }};
+                  window.finishNativeApply=()=>{
+                    const generation=config.nativeRestoreSelectionMismatch??request.generation;
+                    const selectionRevision=config.nativeRestoreRevisionMismatch??request.selectionRevision;
+                    if (generation===request.generation && selectionRevision===request.selectionRevision) {
+                      nativeFindings.set(request.id,{id:request.id,status:"present",location:selected.location,
+                        managedGeneration:generation,selectionRevision,detail:"Selected again; runtime verification has not been run."});
+                    }
+                    nativeOperation.finish({ok:true,summary:"Fixture registration restored only.",
+                      location:selected.location,managedGeneration:generation,selectionRevision});
+                  };
+                });
+              }
+              if (request.operation==="remove"
+                ? Object.keys(request).sort().join(",")!=="generation,id,jobId,operation,selectionRevision" ||
+                  request.selectionRevision!==selected?.selectionRevision
+                : Object.hasOwn(request,"selectionRevision")) throw Error("Unexpected native selection revision.");
               if (request.operation!=="install" && (selected?.status!=="present" || selected.managedGeneration!==request.generation)) {
                 throw "Fixture generation changed since review.";
               }
@@ -168,8 +197,7 @@ const runAll = async () => {
                 });
               });
               if (request.operation==="remove") {
-                if (selected?.status!=="present" || !selected.managedGeneration || selected.managedGeneration!==request.generation)
-                  throw "Fixture generation changed since review.";
+                if (config.nativeRemoveFailure) throw "Fixture selection was superseded before deactivation.";
                 nativeFindings.set(request.id,{id:request.id,status:"notInstalled",detail:"No selected managed generation."});
                 return {ok:true,summary:"Fixture deactivated just the selected installation.",
                   location:"C:/Users/Fixture/AppData/Local/Rusty Stack/components/"+request.id+"/removed-J9z0V1q2KsA6xp7L"};
@@ -182,7 +210,7 @@ const runAll = async () => {
                   config.nativeVerifyGeneration ?? selected?.managedGeneration};
             }
             case "windows_native_image": {
-              if (typeof args.progress?.onmessage!=="function" ||
+              if (Object.hasOwn(request,"selectionRevision") || typeof args.progress?.onmessage!=="function" ||
                 nativeFindings.get("amd-nr-stage")?.managedGeneration!==request.generation) throw "Invalid image request.";
               const result=config.nativeImageResults?.[nativeImageRuns++];
               if (!result || nativeImageOperation) throw "Unexpected fixture image request.";
@@ -1006,6 +1034,7 @@ const runAll = async () => {
 
     await verifyNativeWindows({newPage,origin,audit,screenshot,noOverflow});
     await verifyNativeManagement({newPage,origin,audit,screenshot,noOverflow});
+    await verifyNativeSelectionRecovery({newPage,origin});
     await verifyResidualStage({newPage,origin,audit,screenshot,noOverflow});
     await verifyTemporalStage({newPage,origin,audit,noOverflow});
     await verifyTemporalAdapterRevocation({newPage,origin});

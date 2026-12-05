@@ -666,3 +666,26 @@ async fn timeout_and_abandonment_close_the_tree_without_detached_tasks() {
         );
     }
 }
+
+#[test]
+fn exact_local_recovery_move_cannot_replace_an_existing_receipt() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let from = sandbox.path().join("removed-fixturereceipt00.json");
+    let to = sandbox.path().join("current.json");
+    fs::write(&from, b"inactive receipt").unwrap();
+    fs::write(&to, b"newer selection").unwrap();
+
+    assert!(restore_selection_pointer(&from, &to).is_err());
+    assert_eq!(fs::read(&from).unwrap(), b"inactive receipt");
+    assert_eq!(fs::read(&to).unwrap(), b"newer selection");
+
+    let unrelated = sandbox.path().join("unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    assert!(restore_selection_pointer(&from, &unrelated.join("current.json")).is_err());
+    assert!(from.exists());
+
+    fs::remove_file(&to).unwrap();
+    restore_selection_pointer(&from, &to).unwrap();
+    assert!(!from.exists());
+    assert_eq!(fs::read(&to).unwrap(), b"inactive receipt");
+}

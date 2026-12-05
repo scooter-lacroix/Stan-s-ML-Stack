@@ -33,7 +33,26 @@ const link=(page,name)=>page.getByRole("link",{name,exact:true});
 const focused=node=>node.evaluate(node=>node.isConnected && node===document.activeElement);
 const checkpoint=page=>page.locator("#guide-checkpoint-status");
 const retrying="Retrying the desktop connection…";
+const guideConnectFailure="The desktop connection did not open. Retry the connection to continue this guide.";
 const startupError=/The desktop connection did not open/;
+const readReadinessAnnouncements=page=>page.evaluate(()=>window.readinessAnnouncements);
+const watchReadinessAnnouncements=page=>page.evaluate(()=>{
+  const events=window.readinessAnnouncements=[];
+  const observer=new MutationObserver(records=>{
+    for(const record of records)for(const node of record.addedNodes) {
+      const owner=record.target;
+      // Observe the actual two existing note/region nodes without assuming
+      // what a screen reader would speak.
+      const live=owner.getAttribute("aria-live");
+      if((live==="polite"||live==="assertive"||(live!=="off"&&owner.getAttribute("role")==="status"))&&
+          owner.isConnected&&!owner.closest("[hidden]")&&node.textContent) events.push([owner.id,node.textContent]);
+    }
+  });
+  for(const id of ["announcement","guide-checkpoint-status"]){
+    const node=document.getElementById(id);
+    if(node)observer.observe(node,{childList:true});
+  }
+});
 const retryButton=page=>button(page,"Retry desktop connection");
 const calls=page=>page.evaluate(()=>window.runtimeFixtureCalls);
 const storedCheckpoint=(page,scope)=>page.evaluate(scope=>JSON.parse(localStorage.getItem("rusty-stack.guide.v2."+scope)),scope);
@@ -115,12 +134,18 @@ async function verifyGuideStartup(newPage,origin,catalog) {
       };
     },{saved,other});
     await page.goto(origin+"/#guide");
-    await page.getByText("Waiting for Rusty Stack to load your guide progress.",{exact:true}).waitFor();
+    await checkpoint(page).filter({hasText:"Waiting for Rusty Stack to load your guide progress."}).waitFor();
+    assert.equal(await page.locator("#announcement").textContent(),"Waiting for Rusty Stack to load your guide progress.");
+    assert.equal(await checkpoint(page).getAttribute("role"),null);
+    assert.equal(await checkpoint(page).getAttribute("aria-live"),null);
+    await watchReadinessAnnouncements(page);
     const next=await button(page,"Continue").elementHandle();
     const pause=await button(page,"Pause guide").elementHandle();
     const roots=await captureRoots(page);
     assert.equal(await next.getAttribute("aria-disabled"),"true");
     assert.equal(await pause.getAttribute("aria-disabled"),"true");
+    assert.equal(await next.getAttribute("aria-describedby"),"guide-checkpoint-status");
+    assert.equal(await pause.getAttribute("aria-describedby"),"guide-checkpoint-status");
     assert.equal(await page.locator("#host-guide-step").isDisabled(),true);
     assert.equal(await retryButton(page).count(),0,"Initial loading must not offer a Retry.");
     await verifyUnavailableGuidePaint(page,next,pause);
@@ -137,12 +162,14 @@ async function verifyGuideStartup(newPage,origin,catalog) {
     assert.deepEqual(await calls(page),["startup"]);
 
     await page.evaluate(()=>window.failStartup());
-    await page.getByText(startupError).waitFor();
+    await checkpoint(page).filter({hasText:startupError}).waitFor();
+    assert.deepEqual(await readReadinessAnnouncements(page),[["announcement",guideConnectFailure]]);
     assert.equal(await sameRoots(roots),true);
     const retry=await retryButton(page).elementHandle();
     await retry.focus();
     await page.keyboard.press("Enter");
-    await page.getByText(retrying,{exact:true}).waitFor();
+    await checkpoint(page).filter({hasText:retrying}).waitFor();
+    assert.deepEqual(await readReadinessAnnouncements(page),[["announcement",guideConnectFailure],["announcement",retrying]]);
     assert.equal(await focused(retry),true,"Pending Retry keeps the exact focused button.");
     assert.equal(await retry.getAttribute("aria-disabled"),"true");
     assert.equal(await retry.getAttribute("aria-describedby"),"guide-checkpoint-status");
@@ -150,19 +177,23 @@ async function verifyGuideStartup(newPage,origin,catalog) {
     await page.keyboard.press("Enter");
     assert.deepEqual(await calls(page),["startup","startup"],"A pending retry cannot request another startup.");
     await page.evaluate(()=>window.failStartup());
-    await page.getByText(startupError).waitFor();
+    await checkpoint(page).filter({hasText:startupError}).waitFor();
+    assert.deepEqual(await readReadinessAnnouncements(page),[
+      ["announcement",guideConnectFailure],["announcement",retrying],["announcement",guideConnectFailure]
+    ]);
     assert.equal(await focused(retry),true,"A repeated failure leaves the same Retry focused and usable.");
     assert.equal(await retry.getAttribute("aria-disabled"),null);
     assert.equal(await retry.getAttribute("aria-describedby"),null);
     assert.deepEqual(await storedCheckpoint(page,"linux"),saved);
     await page.keyboard.press("Enter");
-    await page.getByText(retrying,{exact:true}).waitFor();
+    await checkpoint(page).filter({hasText:retrying}).waitFor();
     await page.evaluate(()=>window.completeStartup());
     const recovered=lesson(page,"Check before you change");
     await recovered.waitFor();
     assert.equal(await focused(recovered),true,"Only the still-focused Retry hands focus to the restored lesson.");
     assert.equal(await retry.evaluate(node=>node.isConnected),false);
     assert.equal(await checkpoint(page).isHidden(),true);
+    assert.equal(await page.locator("#announcement").textContent(),"");
     assert.equal(await page.locator("#host-guide-step").inputValue(),"2");
     assert.deepEqual(await storedCheckpoint(page,"linux"),saved);
     await page.evaluate(()=>window.completeProbe());
@@ -185,7 +216,7 @@ async function verifyGuideStartup(newPage,origin,catalog) {
   try {
     await unknown.goto(origin+"/#guide");
     await unknown.evaluate(()=>window.completeStartup());
-    await unknown.getByText(/could not identify this guide’s target/).waitFor();
+    await checkpoint(unknown).filter({hasText:/could not identify this guide’s target/}).waitFor();
     assert.equal(await unknown.locator("#guide-platform-list").evaluate(list=>list.hidden && list.childElementCount===0),true);
     assert.equal(await button(unknown,"Continue").getAttribute("aria-disabled"),"true");
     await button(unknown,"Continue").focus();
@@ -207,7 +238,7 @@ async function verifyGuideStartupFocus(newPage,origin,catalog) {
         localStorage.setItem("rusty-stack.guide.v2.linux",JSON.stringify(saved));
       },saved);
       await page.goto(origin+"/#guide");
-      await page.getByText("Waiting for Rusty Stack to load your guide progress.",{exact:true}).waitFor();
+      await checkpoint(page).filter({hasText:"Waiting for Rusty Stack to load your guide progress."}).waitFor();
       const pending=await button(page,"Continue").elementHandle();
       const rail=link(page,"Preferences");
       assert.equal(await pending.getAttribute("aria-disabled"),"true");
@@ -235,7 +266,7 @@ async function verifyFlatpakGuideStartup(newPage,origin,catalog) {
       localStorage.setItem("rusty-stack.guide.v2.linux",JSON.stringify(linux));
     },{host,linux});
     await page.goto(origin+"/#guide");
-    await page.getByText("Waiting for Rusty Stack to load your guide progress.",{exact:true}).waitFor();
+    await checkpoint(page).filter({hasText:"Waiting for Rusty Stack to load your guide progress."}).waitFor();
     const list=await page.locator("#guide-platform-list").elementHandle();
     const pending=await button(page,"Continue").elementHandle();
     assert.equal(await list.evaluate(node=>node.hidden && node.childElementCount===0),true);
@@ -275,13 +306,13 @@ async function verifyRetryOwnership(newPage,origin,catalog) {
         localStorage.setItem("rusty-stack.guide.v2.flatpak-host",JSON.stringify({step:1,skipped:true,finished:false}));
       });
       await page.goto(origin+"/#guide");
-      await page.getByText("Waiting for Rusty Stack to load your guide progress.",{exact:true}).waitFor();
+      await checkpoint(page).filter({hasText:"Waiting for Rusty Stack to load your guide progress."}).waitFor();
       await page.evaluate(()=>window.failStartup());
-      await page.getByText(startupError).waitFor();
+      await checkpoint(page).filter({hasText:startupError}).waitFor();
       const old=await retryButton(page).elementHandle();
       await old.focus();
       await page.keyboard.press("Enter");
-      await page.getByText(retrying,{exact:true}).waitFor();
+      await checkpoint(page).filter({hasText:retrying}).waitFor();
       const title=lesson(page,outcome==="other route"?"Control room":"Choose where your tools run");
       let active=title, oldOther=null;
       if (differentLesson) {
@@ -606,7 +637,7 @@ export async function verifyStableRuntimeViews(newPage,origin,catalog) {
     const next=await button(windows,"Continue").elementHandle();
     const guideRoots=await captureRoots(windows);
     await next.focus();
-    await windows.getByText("Waiting for Rusty Stack to load your guide progress.",{exact:true}).waitFor();
+    await checkpoint(windows).filter({hasText:"Waiting for Rusty Stack to load your guide progress."}).waitFor();
     assert.equal(await next.getAttribute("aria-disabled"),"true");
     await windows.keyboard.press("Enter");
     assert.equal(await focused(next),true);
@@ -617,6 +648,7 @@ export async function verifyStableRuntimeViews(newPage,origin,catalog) {
     assert.equal(await focused(next),true);
     assert.equal(await sameRoots(guideRoots),true);
     assert.equal(await next.getAttribute("aria-disabled"),null,"The same Continue becomes available after the WSL checkpoint is known.");
+    assert.equal(await windows.locator("#announcement").textContent(),"","No pending startup text remains on consentless WSL after binding.");
     assert.equal((await guidePaint(next)).cursor,"pointer","Ready Guide actions keep the normal affordance.");
     assert.equal(await button(windows,"WSL connection not reviewed").count(),1);
     await next.click();

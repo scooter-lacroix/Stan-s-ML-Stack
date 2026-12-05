@@ -38,8 +38,8 @@ export const checkList = {
   benchmarks: { title: "List benchmarks", short: "Benchmark list", icon: "pulse", tone: "red", description: "See the benchmark names supported by your local CLI without running a GPU workload." }
 };
 
-export function banner(title, details, extras = "", error = false) {
-  return '<div class="banner' + (error ? ' error' : '') + '"' + (error ? ' role="alert"' : '') + '>' + icon("info") + '<div><strong>' + esc(title) + '</strong><p>' + esc(details) + '</p>' + (extras ? '<div class="actions">' + extras + '</div>' : '') + '</div></div>';
+export function banner(title, details, extras = "", error = false, {alert=true}={}) {
+  return '<div class="banner' + (error ? ' error' : '') + '"' + (error && alert ? ' role="alert"' : '') + '>' + icon("info") + '<div><strong>' + esc(title) + '</strong><p>' + esc(details) + '</p>' + (extras ? '<div class="actions">' + extras + '</div>' : '') + '</div></div>';
 }
 
 export function windowsTargetPicker(selected,disabled=false) {
@@ -330,7 +330,7 @@ export function guide(state,installDefault=null,saveFailed=false) {
     + '</ol><section class="surface guide-card" aria-labelledby="guide-step-title"'+(step===0?' data-guide-first':'')+'>'
     + '<p class="step-label">STEP 0' + (step + 1) + ' / 0' + guideSteps.length + '</p><h2 id="guide-step-title" tabindex="-1">' + guideSteps[step] + '</h2>'
     + (saveFailed?hostGuideStorage():"")
-    + '<div id="guide-checkpoint" hidden><p id="guide-checkpoint-status" class="quiet" role="status"></p>'
+    + '<div id="guide-checkpoint" hidden><p id="guide-checkpoint-status" class="quiet"></p>'
     + '<button type="button" class="button ghost" data-action="guide-retry" hidden>Retry desktop connection</button></div>'
     + guideBody(state,step,installDefault) + '<div class="actions">'
     + (step ? button("Back","step",String(step - 1),"ghost","back") : "")

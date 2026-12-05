@@ -25,8 +25,8 @@ Implementation spec for the Windows-native track and agreed browser/desktop cont
 ## Agreed desktop IPC
 
 - **startup()** preserves the original bundled list and smoke handshake. Windows may also provide **windowsNative: {schema: 1, components}** with audited recipes. Each recipe has a fixed ID, name, version, category, summary, source, downloadBytes, installLabel, verification description and per-user scope. An explicit **installAvailability: {state: "unavailable", reason}** denies a fresh install independently of local discovery. It hides the action without hiding Verify or Deactivate for an existing managed generation. Run `node desktop/tests/ui/amd-nr-launcher-availability.mjs` with the same Playwright settings as the UI suite to check the actual renderer with an inert bridge.
-- **windows_native_discover()** is read-only. It returns components keyed by audited ID with status notInstalled, present or incomplete, detail and optional location. UI ignores IDs the startup recipe catalog did not authorize. Presence is not verification.
-- **windows_native_apply({request: {jobId, id, operation, generation?, backend?}, progress})** receives a fresh operation ID, an audited recipe action, its required generation/backend when applicable, and a bounded Tauri channel. It returns ok, summary, detail and optional location; events provide stage, done and optional total. The frontend requires the native review for install, and an explicit separate action for verification.
+- **windows_native_discover()** is read-only. It returns audited IDs and status evidence: `notInstalled`, `present`, `incomplete`, `recoveryNeeded`, or `recoveryUnbound`. The renderer rejects unknown IDs or contradictory fields. `present` has `managedGeneration`, location and `selectionRevision` (`initial` for an unstamped selection or 32 lower-case hexadecimal characters). `recoveryNeeded` has the original location, `recoveryGeneration` and a bound 32-character revision. `recoveryUnbound` describes a matching older receipt without a reliable attempt revision; it offers no restore or install. Presence is not verification.
+- **windows_native_apply({request: {jobId, id, operation, generation?, backend?, selectionRevision?}, progress})** receives a fresh operation ID, an audited component action and a bounded Tauri channel. `remove` and `restoreSelection` require both the exact reviewed generation and revision; other operations cannot pass a revision. A positive restore confirms both identifiers and the original location, but not verified files or compute. Verification requires its own explicit action. Events provide stage, done and optional total.
 - **windows_native_image({request: {jobId, generation, kind, settings, backend}, progress})** uses the same distinct job identity for a reviewed image operation; job identity does not bypass the local file dialogs or prove that an output was saved.
 - **windows_native_cancel({jobId})** requests cancellation only for the matching admitted native operation, including image work. A late request cannot stop a successor with a distinct renderer-generated ID, even on the same recipe and generation. The UI waits for the backend’s actual outcome; it does not assume cancellation, install or verification has succeeded. No native operation falls through to a CLI call or WSL.
 - No arbitrary path, URL, command, elevation flag or vendor override is passed into the native action. Scope and source in the install review are display only. External driver/setup instructions are not inferred or substituted for a recipe.
@@ -43,12 +43,17 @@ Implementation spec for the Windows-native track and agreed browser/desktop cont
   installation with an exact `managedGeneration` and location. A detected
   external SDK/package or incomplete result is not eligible. The separate
   removal dialog identifies the component, exact generation and location,
-  focuses Cancel first, and sends only `id`, `operation: "remove"`, the
-  reviewed generation and the progress channel. Native code must revalidate
-  that generation before changing it. A successful receipt shows the actual
-  retained directory; the UI does not report deletion or reclaimed disk.
-  A new discovery is required before another action can rely on a changed
-  installation.
+  focuses Cancel first, and binds a fresh job to the reviewed generation and
+  selection revision. Native code rechecks both under the component lease.
+  A successful deactivation shows the retained directory, not deletion or
+  reclaimed disk. After the files move, the complete historical receipt keeps
+  its stable path; the finished removal cannot be restored in the app.
+- An interrupted, revision-bound removal with the original files in place can
+  be reviewed and explicitly restored. Restoration selects only the exact
+  attempt and does not move, download, run, or verify component files. Cancel
+  starts focused. A stale or incomplete report must not authorize another
+  mutation, and a new check may be required before another action. The recovery
+  browser fixture proves renderer and request behavior, not installed recovery.
 - Only the approved standalone `amd-nr-stage` recipe can show **Use native
   graphics stage**. An exact-generation discovery and successful matching
   WARP self-test are required. This is software Direct3D verification, not

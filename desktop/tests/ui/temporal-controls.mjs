@@ -8,7 +8,7 @@ const native={schema:1,components:[{
   id:"amd-nr-stage",name,version:"fixture",category:"Gaming",summary:"Offline image processing fixture.",
   verification:"Check WARP or an independent physical adapter.",imageKinds:["mix","transfer","residual","temporal","ignored"],
 }]};
-const finding={id:"amd-nr-stage",status:"present",location:"C:/Fixture/Stage",managedGeneration:generation};
+const finding={id:"amd-nr-stage",status:"present",selectionRevision:"initial",location:"C:/Fixture/Stage",managedGeneration:generation};
 const first={mode:"reset",depth:"normal",alpha:.65,cap:.25,jitterX:0,jitterY:0};
 const second={mode:"carry-forward",depth:"reversed",alpha:.5,cap:0,jitterX:-1.25,jitterY:2.5};
 

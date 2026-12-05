@@ -362,6 +362,7 @@ struct NativeApplyRequest {
     operation: engine::windows_native::Operation,
     generation: Option<String>,
     backend: Option<String>,
+    selection_revision: Option<String>,
 }
 
 #[tauri::command]
@@ -369,7 +370,7 @@ async fn windows_native_apply(
     request: NativeApplyRequest,
     progress: tauri::ipc::Channel<engine::windows_native::InstallProgress>,
     state: State<'_, Workbench>,
-) -> Result<engine::windows_native::Outcome, String> {
+) -> Result<engine::windows_native::ComponentOutcome, String> {
     let _permit = state
         .operation
         .try_acquire()
@@ -380,6 +381,7 @@ async fn windows_native_apply(
         request.operation,
         request.generation,
         request.backend,
+        request.selection_revision,
         rx,
         std::sync::Arc::new(move |p| {
             let _ = progress.send(p);

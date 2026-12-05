@@ -18,7 +18,7 @@ const catalog = {
 };
 const hipGeneration="generation-A9z0V1q2KsA6xp7L";
 const findings=[
-  {id:"hip-fixture",status:"present",detail:"Found native SDK files, compute was not checked.",location:"C:/Fixture/RustyStack/HIP",managedGeneration:hipGeneration},
+  {id:"hip-fixture",status:"present",detail:"Found native SDK files, compute was not checked.",location:"C:/Fixture/RustyStack/HIP",managedGeneration:hipGeneration,selectionRevision:"initial"},
   {id:"launcher-fixture",status:"incomplete",detail:"Native launcher files need attention."},
 ];
 
@@ -243,7 +243,7 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     platform:"windows",native:catalog,deferNativeApply:true,nativeFindings:[
       {id:"hip-fixture",status:"notInstalled",detail:"Fixture: no SDK generation."},
       {id:"launcher-fixture",status:"present",detail:"Fixture: launcher detected.",
-        location:"C:/Fixture/RustyStack/Launcher",managedGeneration:"generation-Q9z0V1q2KsA6xp7L"},
+        location:"C:/Fixture/RustyStack/Launcher",managedGeneration:"generation-Q9z0V1q2KsA6xp7L",selectionRevision:"initial"},
     ],
   });
   try {
@@ -381,7 +381,7 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
   const installedDirectml=await newPage({viewport:{width:980,height:650}},{platform:"windows",
     native:{schema:1,components:[{...reviewedRecipes.at(-1),version:"1",verification:directmlVerification,
       summary:"Fixture.",scope:"Current user managed directory",downloadBytes:99}]},
-    nativeFindings:[{id:"onnxruntime-directml",status:"present",detail:"Managed.",location:"C:/Fixture/DirectML",managedGeneration:directmlGeneration}]});
+    nativeFindings:[{id:"onnxruntime-directml",status:"present",detail:"Managed.",location:"C:/Fixture/DirectML",managedGeneration:directmlGeneration,selectionRevision:"initial"}]});
   try {
     await installedDirectml.goto(origin+"/#components");
     await installedDirectml.getByRole("button",{name:"Check this PC",exact:true}).click();
@@ -526,7 +526,7 @@ const graphicsRecipe = {
 };
 const graphicsFinding = {
   id:graphicsRecipe.id,status:"present",detail:"A managed generation is active.",
-  location:"C:/Users/Fixture/AppData/Local/Rusty Stack/components/amd-nr-stage/"+generation,managedGeneration:generation
+  location:"C:/Users/Fixture/AppData/Local/Rusty Stack/components/amd-nr-stage/"+generation,managedGeneration:generation,selectionRevision:"initial"
 };
 const graphicsCatalog = {...catalog,components:[...catalog.components,graphicsRecipe]};
 
@@ -781,7 +781,7 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     assert.deepEqual(await calls(page,"windows_native_apply"),[
       ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,backend:"warp"}],
       ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,backend:"hardware"}],
-      ["windows_native_apply",{id:graphicsRecipe.id,operation:"remove",generation}],
+      ["windows_native_apply",{id:graphicsRecipe.id,operation:"remove",generation,selectionRevision:"initial"}],
     ]);
     assert.equal((await calls(page,"probe_runtime")).length,0);
   } finally { await page.close(); }
@@ -818,6 +818,208 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     await stale.keyboard.press("Escape");
     assert.equal((await calls(stale,"windows_native_apply")).length,2);
   } finally { await stale.close(); }
+}
+
+export async function verifyNativeSelectionRecovery({newPage,origin}) {
+  const source=catalog.components[0],unavailable="No pinned download is offered for this fixture.";
+  const generation=hipGeneration,location="C:/Fixture/RustyStack/HIP/"+generation+"/payload";
+  const staleGeneration="generation-X9z0V1q2KsA6xp7L";
+  const selectionRevision="9d7a3b6e1204f391a707cdeb81725604",staleRevision="ae8b4c7f2315a4a2b818defc92836715";
+  const retained={id:source.id,status:"recoveryNeeded",recoveryGeneration:generation,location,
+    detail:"An interrupted removal retained the original generation; it is not selected."};
+  const finding={...retained,selectionRevision};
+  const busy={id:source.id,status:"incomplete",detail:"This component has another active operation; wait before retrying."};
+  const readCalls=page=>page.evaluate(()=>window.fixtureCalls);
+  const applies=async page=>(await readCalls(page)).filter(([command])=>command==="windows_native_apply");
+  const assertUnavailable=async control=>{
+    const count=await control.count();
+    assert.ok(count<=1 && (count===0 || await control.isDisabled()),"Recovery cannot grant unrelated component actions.");
+  };
+  const action=(scope,name)=>scope.getByRole("button",{name,exact:true});
+  for(const outcome of ["restore","wrong-generation","wrong-revision","legacy","malformed-discovery"]) {
+    // A retained generation can be restored even with no current install
+    // offer. The other cases retain a real fresh-install affordance to gate.
+    const recipe=outcome==="restore"?{...source,installAvailability:{state:"unavailable",reason:unavailable}}:source;
+    const page=await newPage({viewport:{width:600,height:480},reducedMotion:"reduce"},{
+      platform:"windows",smoke:false,native:{schema:1,components:[recipe]},
+      nativeFindings:[outcome==="malformed-discovery"?{...finding,selectionRevision:"initial"}:
+        outcome==="legacy"?{...retained,status:"recoveryUnbound"}:finding],
+      nativeFindingsAt:outcome==="wrong-revision"?{2:[busy],3:[finding]}:undefined,
+      nativeRestoreSelectionMismatch:outcome==="wrong-generation"?staleGeneration:undefined,
+      nativeRestoreRevisionMismatch:outcome==="wrong-revision"?staleRevision:undefined
+    });
+    try {
+      await page.goto(origin+"/#components");
+      const check=action(page.locator("#library-native-action"),"Check this PC");
+      await check.press("Enter");
+      const detail=await inspectComponent(page,recipe.name);
+      const recover=action(detail,"Review selection recovery"),verify=action(detail,"Verify "+recipe.name);
+      const install=action(detail,recipe.installLabel),deactivate=action(detail,"Deactivate "+recipe.name);
+      const proof=detail.getByRole("list",{name:"Verification status",exact:true});
+      if(outcome==="malformed-discovery") {
+        await page.locator("#library-native-context").getByText("Native discovery failed",{exact:true}).waitFor();
+        assert.equal(await proof.getByText("Recovery needed",{exact:true}).count(),0);
+        await assertUnavailable(recover);
+        await assertUnavailable(verify);
+        await assertUnavailable(deactivate);
+        await assertUnavailable(install);
+        assert.deepEqual((await readCalls(page)).map(([name])=>name),["startup","windows_native_discover"]);
+        continue;
+      }
+      if(outcome==="legacy") {
+        await proof.getByText("Older recovery needs attention",{exact:true}).waitFor();
+        await detail.getByText(location,{exact:true}).waitFor();
+        await detail.getByText(/cannot restore this older selection or install over it/).waitFor();
+        for (const control of [recover,verify,deactivate,install]) await assertUnavailable(control);
+        assert.deepEqual((await readCalls(page)).map(([name])=>name),["startup","windows_native_discover"]);
+        continue;
+      }
+      await proof.getByText("Recovery needed",{exact:true}).waitFor();
+      await detail.getByText(location,{exact:true}).waitFor();
+      if(outcome==="restore")await detail.getByText(unavailable,{exact:true}).waitFor();
+      await assertUnavailable(install);
+      await assertUnavailable(verify);
+      await assertUnavailable(deactivate);
+      const dialog=page.getByRole("dialog",{name:"Review Windows selection recovery",exact:true});
+      const focused=node=>node.evaluate(el=>el===document.activeElement);
+      const confirm=action(dialog,"Restore selection"),cancel=action(dialog,"Cancel");
+      await recover.press("Enter");
+      await dialog.waitFor();
+      assert.equal(await focused(cancel),true);
+      await dialog.getByText(location,{exact:true}).waitFor();
+      await dialog.getByText(generation,{exact:true}).waitFor();
+      await confirm.evaluate(node=>node.click());
+      assert.deepEqual(await applies(page),[],"An untrusted click cannot restore a selection.");
+      assert.equal(await focused(cancel),true);
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({state:"hidden"});
+      assert.equal(await focused(recover),true);
+      assert.deepEqual(await applies(page),[]);
+
+      if(outcome==="restore") {
+        await recover.press("Enter");
+        await dialog.waitFor();
+        assert.equal(await focused(cancel),true);
+        await page.evaluate(()=>{location.hash="#preferences";});
+        await page.getByRole("heading",{name:"Preferences",exact:true,level:1}).waitFor();
+        await dialog.waitFor({state:"hidden"});
+        assert.equal(await page.locator("#confirmation").evaluate(node=>node.open),false);
+        assert.equal(await page.locator("#view").evaluate(node=>
+          node===document.activeElement&&node.getAttribute("aria-label")==="Preferences"),true);
+        assert.deepEqual((await readCalls(page)).map(([name])=>name),["startup","windows_native_discover"]);
+        await page.getByRole("navigation",{name:"Workspace",exact:true}).getByRole("link",{name:"Components",exact:true}).press("Enter");
+        await inspectComponent(page,recipe.name);
+        assert.equal(await dialog.count(),0,"Returning to the library must not resurrect a retired review.");
+      }
+
+      await recover.press("Enter");
+      await dialog.waitFor();
+      assert.equal(await focused(cancel),true);
+      await page.keyboard.press("Tab");
+      assert.equal(await focused(confirm),true);
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(()=>typeof window.finishNativeApply==="function");
+      await page.getByRole("region",{name:"Native operation",exact:true}).waitFor();
+      const report=page.getByRole("region",{name:"Last native operation",exact:true});
+      assert.equal(await report.getByText("Selection restored",{exact:true}).count(),0,"A pending operation is not a restoration.");
+      const expected=[["windows_native_apply",{id:source.id,operation:"restoreSelection",generation,selectionRevision}]];
+      assert.deepEqual(await applies(page),expected);
+      const jobCalls=await page.evaluate(()=>window.fixtureNativeJobCalls);
+      assert.equal(jobCalls.length,1);
+      assert.equal(jobCalls[0][0],"windows_native_apply");
+      assert.match(jobCalls[0][1],/^[0-9a-f]{32}$/);
+
+      await page.evaluate(()=>window.finishNativeApply());
+      if(outcome==="restore") {
+        await report.getByText("Selection restored",{exact:true}).waitFor();
+        await report.getByText(location,{exact:true}).waitFor();
+        await proof.getByText("Detected",{exact:true}).waitFor();
+        assert.equal(await proof.getByText("Verification passed",{exact:true}).count(),0);
+        await detail.getByText(generation,{exact:true}).waitFor();
+        await detail.getByText(location,{exact:true}).waitFor();
+        assert.equal(await verify.isEnabled(),true,"A separate verification can now be explicitly requested.");
+        assert.equal(await recover.count(),0);
+        await assertUnavailable(install);
+      } else {
+        await report.getByText("Selection recovery could not be confirmed",{exact:true}).waitFor();
+        assert.match(await report.textContent(),/Check this PC/);
+        assert.equal(await report.getByText("Selection restored",{exact:true}).count(),0);
+        await assertUnavailable(recover);
+        await assertUnavailable(verify);
+        await assertUnavailable(install);
+      }
+      assert.deepEqual(await applies(page),expected,"No automatic verification or repeated restore.");
+      assert.deepEqual((await readCalls(page)).map(([name])=>name),
+        ["startup","windows_native_discover","windows_native_apply"],"No automatic rescan, installer or WSL operation.");
+      if(outcome==="wrong-generation" || outcome==="wrong-revision") {
+        await check.press("Enter");
+        const commands=["startup","windows_native_discover","windows_native_apply","windows_native_discover"];
+        if(outcome==="wrong-revision") {
+          await detail.getByText(busy.detail,{exact:true}).waitFor();
+          for (const control of [recover,verify,deactivate,install]) await assertUnavailable(control);
+          assert.deepEqual((await readCalls(page)).map(([name])=>name),commands);
+          await check.press("Enter");
+          commands.push("windows_native_discover");
+        }
+        await proof.getByText("Recovery needed",{exact:true}).waitFor();
+        assert.equal(await recover.isEnabled(),true,"Only a fresh valid discovery permits another review.");
+        await assertUnavailable(install);
+        assert.deepEqual(await applies(page),expected);
+        assert.deepEqual((await readCalls(page)).map(([name])=>name),commands);
+      } else {
+        await verify.press("Enter");
+        await proof.getByText("Verification passed",{exact:true}).waitFor();
+        assert.deepEqual(await applies(page),[...expected,["windows_native_apply",{id:source.id,operation:"verify",generation}]]);
+        const verifiedJobs=await page.evaluate(()=>window.fixtureNativeJobCalls);
+        assert.equal(verifiedJobs.length,2);
+        assert.match(verifiedJobs[1][1],/^[a-f0-9]{32}$/);
+        assert.notEqual(verifiedJobs[0][1],verifiedJobs[1][1]);
+      }
+    } finally {await page.close();}
+  }
+
+  const page=await newPage({viewport:{width:600,height:480},reducedMotion:"reduce"},{
+    platform:"windows",smoke:false,native:{schema:1,components:[source]},nativeRemoveFailure:true,
+    nativeFindings:[{id:source.id,status:"present",location,managedGeneration:generation,selectionRevision}],
+    nativeFindingsAt:{2:[busy],3:[{id:source.id,status:"notInstalled",detail:"No selected component remains."}]}
+  });
+  try {
+    await page.goto(origin+"/#components");
+    const check=action(page.locator("#library-native-action"),"Check this PC");
+    await check.press("Enter");
+    const detail=await inspectComponent(page,source.name);
+    const deactivate=action(detail,"Deactivate "+source.name),install=action(detail,source.installLabel);
+    const verify=action(detail,"Verify "+source.name),recover=action(detail,"Review selection recovery");
+    const review=page.getByRole("dialog",{name:"Review native removal",exact:true});
+    await deactivate.press("Enter");
+    await review.getByText(/not after a completed removal/).waitFor();
+    await page.evaluate(()=>{location.hash="#preferences";});
+    await page.getByRole("heading",{name:"Preferences",exact:true,level:1}).waitFor();
+    await review.waitFor({state:"hidden"});
+    assert.deepEqual(await applies(page),[],"A departed removal review never grants a mutation.");
+    await page.getByRole("navigation",{name:"Workspace",exact:true}).getByRole("link",{name:"Components",exact:true}).press("Enter");
+    await inspectComponent(page,source.name);
+    await deactivate.press("Enter");
+    assert.equal(await action(review,"Cancel").evaluate(node=>node===document.activeElement),true);
+    await page.keyboard.press("Tab");
+    assert.equal(await action(review,"Deactivate and keep files").evaluate(node=>node===document.activeElement),true);
+    await page.keyboard.press("Enter");
+    const report=page.getByRole("region",{name:"Last native operation",exact:true});
+    await report.getByText("Deactivation did not finish",{exact:true}).waitFor();
+    await report.getByRole("button",{name:"Check this PC before retrying",exact:true}).waitFor();
+    const removalRequest=[["windows_native_apply",{id:source.id,operation:"remove",generation,selectionRevision}]];
+    assert.deepEqual(await applies(page),removalRequest);
+    for (const control of [recover,verify,deactivate,install]) await assertUnavailable(control);
+    await check.press("Enter");
+    await detail.getByText(busy.detail,{exact:true}).waitFor();
+    for (const control of [recover,verify,deactivate,install]) await assertUnavailable(control);
+    await check.press("Enter");
+    await detail.getByText("No selected component remains.",{exact:true}).waitFor();
+    assert.equal(await install.isEnabled(),true);
+    assert.deepEqual(await applies(page),removalRequest,"Only a new explicit review could request installation.");
+    assert.deepEqual((await readCalls(page)).map(([name])=>name),
+      ["startup","windows_native_discover","windows_native_apply","windows_native_discover","windows_native_discover"]);
+  } finally {await page.close();}
 }
 
 export async function verifyResidualStage({newPage,origin,audit,screenshot,noOverflow}) {

@@ -1,8 +1,8 @@
 use super::{
     archive,
     install_lifecycle::{check_install_request, run_blocking, run_download, PreparationError},
-    os, store, ComponentRecipe, Context, Discovery, InstallAvailability, InstallProgress, Observer,
-    Operation, Outcome, Status,
+    os, store, ComponentOutcome, ComponentRecipe, Context, Discovery, InstallAvailability,
+    InstallProgress, Observer, Operation, Outcome, Status,
 };
 use crate::windows_python;
 use std::{
@@ -85,11 +85,11 @@ pub(super) fn discover() -> Result<Discovery, String> {
             .map(|r| {
                 let result =
                     store::directory(&local, r.id, r.version, false).and_then(|d| match d {
-                        Some(d) => store::selected(&d, r.id, r.version),
-                        None => Ok(None),
+                        Some(d) => store::inventory(&d, r.id, r.version),
+                        None => Ok(store::Inventory::Missing),
                     });
                 match result {
-                    Ok(Some((gen, path))) => Status {
+                    Ok(store::Inventory::Selected(gen, path, revision)) => Status {
                         id: r.id,
                         status: "present",
                         detail:
@@ -97,13 +97,33 @@ pub(super) fn discover() -> Result<Discovery, String> {
                                 .into(),
                         location: Some(display(&path)),
                         managed_generation: Some(gen),
+                        recovery_generation: None,
+                        selection_revision: Some(revision),
                     },
-                    Ok(None) => Status {
+                    Ok(store::Inventory::Interrupted(found)) => {
+                        let (status, detail) = if found.revision.is_some() {
+                            ("recoveryNeeded", "The previous selection is inactive, but its managed files are still in their original location. Review selection recovery before installing again.")
+                        } else {
+                            ("recoveryUnbound", "An older removal receipt has no attempt identity. Its files remain in the original location shown. Rusty Stack will not restore them or install over them.")
+                        };
+                        Status {
+                            id: r.id,
+                            status,
+                            detail: detail.into(),
+                            location: Some(display(&found.payload)),
+                            managed_generation: None,
+                            recovery_generation: Some(found.generation),
+                            selection_revision: found.revision,
+                        }
+                    },
+                    Ok(store::Inventory::Missing) => Status {
                         id: r.id,
                         status: "notInstalled",
                         detail: "Not installed by Rusty Stack in this Windows profile.".into(),
                         location: None,
                         managed_generation: None,
+                        recovery_generation: None,
+                        selection_revision: None,
                     },
                     Err(e) => Status {
                         id: r.id,
@@ -111,6 +131,8 @@ pub(super) fn discover() -> Result<Discovery, String> {
                         detail: e,
                         location: None,
                         managed_generation: None,
+                        recovery_generation: None,
+                        selection_revision: None,
                     },
                 }
             })
@@ -315,9 +337,10 @@ pub(super) async fn apply(
     op: Operation,
     generation: Option<&str>,
     backend: Option<&str>,
+    selection_revision: Option<&str>,
     cancel: watch::Receiver<bool>,
     observer: Arc<Observer>,
-) -> Result<Outcome, String> {
+) -> Result<ComponentOutcome, String> {
     let r = recipes()
         .find(|c| c.id == id)
         .ok_or("This is not a supported native Windows component.")?;
@@ -328,17 +351,22 @@ pub(super) async fn apply(
     if matches!(op, Operation::Install) && generation.is_some() {
         return Err("A new installation cannot target an arbitrary generation.".into());
     }
-    let expected = if matches!(op, Operation::Verify | Operation::Remove) {
+    let expected = if matches!(
+        op,
+        Operation::Verify | Operation::Remove | Operation::RestoreSelection
+    ) {
         Some(generation.ok_or("Check this PC and review the exact managed generation first.")?)
     } else {
         None
     };
+    let reviewed_revision = super::reviewed_revision(op, selection_revision)?;
     if *cancel.borrow() {
         return Ok(canceled_before_publication(
             "The operation stopped before changing an active installation.",
-        ));
+        )
+        .into());
     }
-    if !matches!(op, Operation::Remove) {
+    if matches!(op, Operation::Install | Operation::Verify) {
         os::require_native_x64()?;
     }
     let base = os::local_app_data()?;
@@ -348,15 +376,73 @@ pub(super) async fn apply(
     if *cancel.borrow() {
         return Ok(canceled_before_publication(
             "The operation stopped before changing an active installation.",
-        ));
+        )
+        .into());
+    }
+    if matches!(op, Operation::RestoreSelection) {
+        let expected = expected.ok_or("Missing reviewed generation.")?.to_owned();
+        let revision = reviewed_revision
+            .ok_or("Missing reviewed removal attempt.")?
+            .to_owned();
+        let restored = run_blocking(move || {
+            let _lease = lease;
+            let (generation, payload) = store::restore_selection(
+                &root,
+                r.id,
+                r.version,
+                &expected,
+                &revision,
+                |from, to| {
+                    check_install_request(&cancel)?;
+                    os::restore_selection_pointer(from, to).map_err(Into::into)
+                },
+            )?;
+            Ok::<_, PreparationError>((generation, payload, revision))
+        })
+        .await;
+        let (generation, payload, revision) = match restored {
+            Ok(restored) => restored,
+            Err(PreparationError::Canceled) => {
+                return Ok(canceled_before_publication(
+                    "The operation stopped before restoring any selection.",
+                )
+                .into())
+            }
+            Err(PreparationError::Failed(error)) => return Err(error),
+        };
+        return Ok(ComponentOutcome {
+            selection_revision: Some(revision),
+            result: Outcome {
+                ok: true,
+                summary: format!("{} selected again.", r.name),
+                detail: "Only Rusty Stack’s selection receipt was restored. Files were not moved, downloaded, or verified. Choose Verify to check this generation.".into(),
+                location: Some(display(&payload)),
+                cancelled: None,
+                managed_generation: Some(generation),
+            },
+        });
     }
     if matches!(op, Operation::Remove) {
-        let kept = store::remove(
-            &root,
-            r.id,
-            r.version,
-            expected.ok_or("Missing reviewed generation.")?,
-        )?;
+        let expected = expected.ok_or("Missing reviewed generation.")?.to_owned();
+        let revision = reviewed_revision
+            .ok_or("Missing reviewed selection.")?
+            .to_owned();
+        let kept = run_blocking(move || -> Result<_, PreparationError> {
+            let _lease = lease;
+            check_install_request(&cancel)?;
+            store::remove(&root, r.id, r.version, &expected, &revision).map_err(Into::into)
+        })
+        .await;
+        let kept = match kept {
+            Ok(kept) => kept,
+            Err(PreparationError::Canceled) => {
+                return Ok(canceled_before_publication(
+                    "The operation stopped before deactivating any selection.",
+                )
+                .into());
+            }
+            Err(PreparationError::Failed(error)) => return Err(error),
+        };
         return Ok(Outcome {
             ok: true,
             summary: format!("{} removed from Rusty Stack.", r.name),
@@ -367,7 +453,8 @@ pub(super) async fn apply(
             location: Some(display(&kept)),
             cancelled: None,
             managed_generation: None,
-        });
+        }
+        .into());
     }
     if matches!(op, Operation::Verify) {
         let (found, payload) = store::selected_exact(
@@ -408,9 +495,15 @@ pub(super) async fn apply(
             location: Some(display(&payload)),
             cancelled: None,
             managed_generation: Some(found),
-        });
+        }
+        .into());
     }
-    if let Some((existing, payload)) = store::selected(&root, r.id, r.version)? {
+    let (root, lease, selected) = run_blocking(move || -> Result<_, String> {
+        let selected = store::selection_for_install(&root, r.id, r.version)?;
+        Ok((root, lease, selected))
+    })
+    .await?;
+    if let Some((existing, payload)) = selected {
         return Ok(Outcome {
             ok: true,
             summary: format!("{} is already registered.", r.name),
@@ -419,13 +512,15 @@ pub(super) async fn apply(
             location: Some(display(&payload)),
             cancelled: None,
             managed_generation: Some(existing),
-        });
+        }
+        .into());
     }
     // Own the lease through staging/settlement even if the command waiter
     // goes away. The watch then closes; that is not a user cancellation.
     tokio::spawn(install_stage(r, root, lease, cancel, observer))
         .await
         .map_err(|_| "The native install worker stopped unexpectedly.")?
+        .map(Into::into)
 }
 
 async fn prepare_rocm(
@@ -576,6 +671,7 @@ mod offer_tests {
             Operation::Install,
             None,
             None,
+            None,
             cancel.clone(),
             progress.clone(),
         )
@@ -587,6 +683,7 @@ mod offer_tests {
             let error = apply(
                 "amd-nr-launcher",
                 action,
+                None,
                 None,
                 None,
                 cancel.clone(),
@@ -611,6 +708,7 @@ mod offer_tests {
             "rocm",
             Operation::Install,
             Some("unreviewed"),
+            None,
             None,
             cancel,
             progress,

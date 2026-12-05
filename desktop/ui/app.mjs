@@ -375,6 +375,7 @@ function syncOverview() {
 
 const guideProgressButtons='[data-step],[data-action="skip"],[data-action="finish"]';
 const guideRetrySelector='[data-action="guide-retry"]';
+const guideRetryMessage="Retrying the desktop connection…";
 const guideCheckpointMessages=Object.freeze({
   waiting:"Waiting for Rusty Stack to load your guide progress.",
   changing:"Waiting for the execution target to change. Guide progress stays with its target.",
@@ -399,6 +400,7 @@ function syncGuide() {
   const step = state.guide.step;
   const scope = scopeName(state);
   const checkpoint=guideCheckpointState();
+  const previousCheckpoint=guideCheckpoint;
   const saveFailed=hostGuideSaveFailed();
   // An asynchronously restored checkpoint can replace the focused pending
   // Continue. A matching data-step on the new sidebar is not that control.
@@ -422,8 +424,13 @@ function syncGuide() {
     const box=view.querySelector("#guide-checkpoint");
     const retry=view.querySelector(guideRetrySelector);
     const retrying=checkpoint==="waiting" && retry===guideRetry;
+    const message=ready?"":retrying?guideRetryMessage:guideCheckpointMessages[checkpoint];
     box.hidden=ready;
-    writeText(status,ready?"":retrying?"Retrying the desktop connection…":guideCheckpointMessages[checkpoint]);
+    writeText(status,message);
+    // The checkpoint remains readable and described by its controls. Only
+    // the shared region announces actual transitions in the current Guide.
+    if (renderedRoute==="guide" && previousCheckpoint!==checkpoint &&
+        (checkpoint==="changing"||checkpoint==="unknown") && routeFromLocation()==="guide") announce(message);
     retry.hidden=checkpoint!=="error"&&!retrying;
     if (retrying) {
       retry.setAttribute("aria-disabled","true");
@@ -622,6 +629,7 @@ function syncRoute(guideInstall=null) {
   if (next === state.view) return;
   const from = state.view;
   terminalReview.leaveRoute();
+  windowsView?.leaveRecoveryReview();
   state.view = next;
   view.setAttribute("aria-label",routeTitles[next]);
   const desktop = fixedChrome.matches;
@@ -697,9 +705,19 @@ function useProbe(result) {
 }
 
 async function connect() {
+  let guideWait="";
+  if (state.view==="guide" && routeFromLocation()==="guide") {
+    if (renderedRoute===null) guideWait=guideCheckpointMessages.waiting;
+    else if (guideRetry && view.contains(guideRetry)) guideWait=guideRetryMessage;
+  }
   state.startup = "loading";
   state.runtime = {available:null, detail:"Waiting for the desktop runtime."};
   render();
+  let waitingReceipt=null;
+  if (guideWait) {
+    announce(guideWait);
+    waitingReceipt=announcement.firstChild;
+  }
   try {
     const context = await invoke("startup");
     state.startup = "ready";
@@ -720,7 +738,7 @@ async function connect() {
         const {createWindowsNativeView}=await import("./windows-native.mjs");
         windowsView=createWindowsNativeView({startup:context.windowsNative,invoke,
           channel:()=>new window.__TAURI__.core.Channel(),view,modal,active:nativeSelected,
-          render,announce,navigate,targetPicker,canSwitchTarget});
+          render,announce,navigate,targetPicker,canSwitchTarget,currentRoute:routeFromLocation});
       } catch (error) {
         windowsView=null;
         console.error(displayError(error,"The native Windows workspace could not load."));
@@ -730,6 +748,9 @@ async function connect() {
     // start or reconnect to a guest. Linux and Flatpak retain automatic probe.
     const probing = state.platform==="windows" ? undefined : refresh();
     if (state.platform==="windows") render();
+    // Retire only this startup's pending text. A newer scope/probe/action
+    // may already own the shared live region, even if its copy is similar.
+    if (waitingReceipt?.parentNode===announcement) waitingReceipt.remove();
     if (context.smokeRequired === true) {
       await new Promise(resolve => requestAnimationFrame(resolve));
       const componentCount = new Set(state.catalog.map(item => item.id)).size;
@@ -741,7 +762,7 @@ async function connect() {
     state.startup = "error";
     state.runtime = {available:false,detail:displayError(err,"Could not open a desktop connection.")};
     render();
-    announce("Desktop connection unavailable.");
+    announce(routeFromLocation()==="guide"?guideCheckpointMessages.error:"Desktop connection unavailable.");
   }
 }
 

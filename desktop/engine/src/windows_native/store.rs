@@ -21,7 +21,7 @@ struct Ready {
     generation: String,
 }
 
-fn load(path: &Path) -> Result<Ready, String> {
+fn receipt_bytes(path: &Path) -> Result<Vec<u8>, String> {
     regular(path, false)?;
     let mut bytes = Vec::new();
     fs::File::open(path)
@@ -32,11 +32,101 @@ fn load(path: &Path) -> Result<Ready, String> {
     if bytes.len() > 4096 {
         return Err("The component receipt is too large.".into());
     }
-    serde_json::from_slice(&bytes).map_err(|_| "The component receipt is invalid.".into())
+    Ok(bytes)
+}
+fn decode_receipt(bytes: &[u8]) -> Result<Ready, String> {
+    serde_json::from_slice(bytes).map_err(|_| "The component receipt is invalid.".into())
+}
+fn load(path: &Path) -> Result<Ready, String> {
+    decode_receipt(&receipt_bytes(path)?)
+}
+fn generation_suffix(tail: &str) -> bool {
+    tail.len() == 16 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 fn generation(name: &str) -> bool {
     name.strip_prefix("generation-")
-        .is_some_and(|tail| tail.len() == 16 && tail.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .is_some_and(generation_suffix)
+}
+pub(super) const INITIAL_REVISION: &str = "initial";
+
+pub(super) fn bound_revision(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn revision_path(dir: &Path, generation: &str) -> PathBuf {
+    debug_assert!(self::generation(generation));
+    dir.join(format!("selection-{generation}.revision"))
+}
+
+fn active_revision(dir: &Path, generation: &str) -> Result<Option<String>, String> {
+    let path = revision_path(dir, generation);
+    if !path_present(&path)? {
+        return Ok(None);
+    }
+    regular(&path, false)?;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(33).read_to_end(&mut bytes))
+        .map_err(|e| format!("Could not read the selection revision: {e}"))?;
+    let revision = String::from_utf8(bytes)
+        .ok()
+        .filter(|value| bound_revision(value))
+        .ok_or("The managed selection revision is invalid.")?;
+    Ok(Some(revision))
+}
+
+fn next_revision() -> Result<String, String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| "Could not reserve a new selection revision.")?;
+    Ok(super::install_lifecycle::hex(&bytes))
+}
+
+fn stamp_revision(dir: &Path, generation: &str, revision: &str) -> Result<(), String> {
+    // tempfile's Windows persist passes these paths directly to Win32.
+    #[cfg(windows)]
+    let extended = super::os::extended_selection_path(dir)?;
+    #[cfg(windows)]
+    let dir = extended.as_path();
+    let mut stamp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| format!("Could not stage the selection revision: {e}"))?;
+    stamp
+        .as_file_mut()
+        .write_all(revision.as_bytes())
+        .and_then(|()| stamp.as_file().sync_all())
+        .map_err(|e| format!("Could not flush the selection revision: {e}"))?;
+    stamp
+        .persist(revision_path(dir, generation))
+        .map_err(|e| format!("Could not publish the selection revision: {e}"))?;
+    if active_revision(dir, generation)?.as_deref() != Some(revision) {
+        return Err("The managed selection revision could not be confirmed.".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn move_selection_pointer(from: &Path, to: &Path) -> Result<(), String> {
+    super::os::restore_selection_pointer(from, to)
+}
+
+// The portable store fixture has the same cooperating exclusive lease;
+// production always uses the Windows no-replace move above.
+#[cfg(not(windows))]
+fn move_selection_pointer(from: &Path, to: &Path) -> Result<(), String> {
+    if path_present(to)? {
+        return Err("A selection receipt already exists; it was not overwritten.".into());
+    }
+    fs::rename(from, to).map_err(|e| e.to_string())
+}
+
+fn path_present(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("Could not inspect a managed component path: {e}")),
+    }
 }
 
 pub(super) fn directory(
@@ -114,48 +204,302 @@ pub(super) fn selected_exact(
 pub(super) fn current(dir: &Path, id: &str, version: &str) -> Result<Option<PathBuf>, String> {
     Ok(selected(dir, id, version)?.map(|(_, p)| p))
 }
-pub(super) fn lease(dir: &Path, create: bool) -> Result<fs::File, String> {
+fn lock(dir: &Path, options: &fs::OpenOptions) -> Result<fs::File, String> {
     let name = dir.join(".operation");
-    if name.exists() {
+    if path_present(&name)? {
         regular(&name, false)?;
     }
-    let f = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(create)
-        .truncate(false)
+    let f = options
         .open(&name)
         .map_err(|e| format!("Could not access the component operation lock: {e}"))?;
     f.try_lock()
         .map_err(|_| "This component has another active operation; wait for it before retrying.")?;
     Ok(f)
 }
-pub(super) fn remove(dir: &Path, id: &str, version: &str, expect: &str) -> Result<PathBuf, String> {
-    let (name, payload) = selected_exact(dir, id, version, expect)?;
+pub(super) fn lease(dir: &Path, create: bool) -> Result<fs::File, String> {
+    lock(
+        dir,
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false),
+    )
+}
+#[derive(Debug)]
+pub(super) struct InterruptedRemoval {
+    pub(super) generation: String,
+    pub(super) payload: PathBuf,
+    pub(super) revision: Option<String>,
+    tomb: PathBuf,
+}
+
+#[derive(Debug)]
+pub(super) enum Inventory {
+    Selected(String, PathBuf, String),
+    Missing,
+    Interrupted(InterruptedRemoval),
+}
+
+/// Inspect only the named component's version directory, after proving that
+/// no generation is selected and acquiring its existing exclusive lease.
+fn interrupted_removal(
+    dir: &Path,
+    id: &str,
+    version: &str,
+) -> Result<Option<InterruptedRemoval>, String> {
+    regular(dir, true)?;
+    let mut interrupted = None;
+    for entry in
+        fs::read_dir(dir).map_err(|e| format!("Could not inspect retained removals: {e}"))?
+    {
+        let entry = entry.map_err(|e| format!("Could not inspect a retained removal: {e}"))?;
+        let name = entry.file_name();
+        let Some(identity) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("removed-"))
+            .and_then(|name| name.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        let (suffix, revision) = identity
+            .split_once('-')
+            .map_or((identity, None), |(suffix, revision)| {
+                (suffix, Some(revision))
+            });
+        if !generation_suffix(suffix) {
+            continue;
+        }
+        let generation = format!("generation-{suffix}");
+        let original = dir.join(&generation);
+        if !path_present(&original)? {
+            // Only the original location can be reselected. History may
+            // already have been recycled; do not open its receipt or files.
+            continue;
+        }
+        regular(&original, true)?;
+        if let Some(revision) = revision {
+            if !bound_revision(revision)
+                || active_revision(dir, &generation)?.as_deref() != Some(revision)
+            {
+                return Err(
+                    "The interrupted removal does not match its managed selection revision.".into(),
+                );
+            }
+        }
+        let tomb = entry.path();
+        let bytes = receipt_bytes(&tomb)?;
+        let ready = decode_receipt(&bytes)?;
+        if ready.schema != 1
+            || ready.id != id
+            || ready.version != version
+            || ready.generation != generation
+        {
+            return Err(
+                "A retained removal receipt does not match this component and generation.".into(),
+            );
+        }
+        let retained = dir.join(format!("removed-{suffix}"));
+        if path_present(&retained)? {
+            regular(&retained, true)?;
+            return Err("Both the original and retained removal directories exist; no generation was selected.".into());
+        }
+        // Both receipts are written from the same serialized bytes. An
+        // old stage or edited receipt must not become a new selection.
+        if receipt_bytes(&original.join("installed.json"))? != bytes {
+            return Err("The interrupted removal and installed receipts do not match.".into());
+        }
+        let payload = original.join("payload");
+        regular(&payload, true)?;
+        if interrupted.is_some() {
+            return Err(
+                "More than one interrupted removal was found; no generation was selected.".into(),
+            );
+        }
+        interrupted = Some(InterruptedRemoval {
+            generation,
+            payload,
+            revision: revision.map(str::to_owned),
+            tomb,
+        });
+    }
+    Ok(interrupted)
+}
+
+/// An original selection takes only one bounded stamp check; it never reads
+/// history. A previously stamped selection needs lease custody so discovery
+/// cannot observe the new revision just before deactivation changes current.
+pub(super) fn inventory(dir: &Path, id: &str, version: &str) -> Result<Inventory, String> {
+    if let Some((generation, payload)) = selected(dir, id, version)? {
+        if !path_present(&revision_path(dir, &generation))? {
+            return Ok(Inventory::Selected(
+                generation,
+                payload,
+                INITIAL_REVISION.into(),
+            ));
+        }
+    }
+    let _lease = lock(dir, fs::OpenOptions::new().read(true))?;
+    if let Some((generation, payload)) = selected(dir, id, version)? {
+        let revision =
+            active_revision(dir, &generation)?.unwrap_or_else(|| INITIAL_REVISION.into());
+        return Ok(Inventory::Selected(generation, payload, revision));
+    }
+    Ok(match interrupted_removal(dir, id, version)? {
+        Some(pending) => Inventory::Interrupted(pending),
+        None => Inventory::Missing,
+    })
+}
+
+/// The caller must hold the exclusive version lease through this check and
+/// any subsequent install. Never stage over unresolved removal custody.
+pub(super) fn selection_for_install(
+    dir: &Path,
+    id: &str,
+    version: &str,
+) -> Result<Option<(String, PathBuf)>, String> {
+    if let Some(current) = selected(dir, id, version)? {
+        return Ok(Some(current));
+    }
+    if let Some(pending) = interrupted_removal(dir, id, version)? {
+        return Err(match pending.revision {
+            Some(_) => "An interrupted removal retained this installation. Check this PC and restore the exact selection before installing again.",
+            None => "An older interrupted removal retained this installation. This build cannot confirm a safe restore for that receipt. No installation files were changed.",
+        }.into());
+    }
+    Ok(None)
+}
+
+/// The caller owns the exclusive version lease and provides a no-overwrite
+/// same-directory move. Only the exact reviewed pointer is moved back; this
+/// does not verify or move any payload files.
+pub(super) fn restore_selection(
+    dir: &Path,
+    id: &str,
+    version: &str,
+    expected: &str,
+    expected_revision: &str,
+    commit: impl FnOnce(&Path, &Path) -> Result<(), PreparationError>,
+) -> Result<(String, PathBuf), PreparationError> {
+    if !generation(expected) || !bound_revision(expected_revision) {
+        return Err("The reviewed removal generation or revision is invalid.".into());
+    }
+    let current = dir.join("current.json");
+    if path_present(&current)? {
+        return Err("A current selection already exists; no generation was replaced.".into());
+    }
+    let pending = interrupted_removal(dir, id, version)?
+        .ok_or("No interrupted removal remains. Check this PC again.")?;
+    if pending.generation != expected || pending.revision.as_deref() != Some(expected_revision) {
+        return Err("The reviewed removal selection has changed or has no bound revision. Check this PC again.".into());
+    }
+    if path_present(&current)? {
+        return Err("A current selection already exists; no generation was replaced.".into());
+    }
+    commit(&pending.tomb, &current)?;
+    // A successful commit callback alone is not the selection receipt. Never
+    // attempt to roll back or report cancellation after invoking the mover.
+    let (generation, payload) = selected_exact(dir, id, version, expected).map_err(|e| {
+        format!(
+            "The restored selection could not be confirmed. Check this PC before trying again: {e}"
+        )
+    })?;
+    if payload != pending.payload
+        || active_revision(dir, &generation)?.as_deref() != Some(expected_revision)
+        || path_present(&pending.tomb)?
+    {
+        return Err("The restored selection revision, original location or moved receipt could not be confirmed. Check this PC before trying again.".into());
+    }
+    Ok((generation, payload))
+}
+
+struct Deactivated {
+    original: PathBuf,
+    retained: PathBuf,
+    tomb: PathBuf,
+    pointer: PathBuf,
+}
+
+fn begin_removal(
+    dir: &Path,
+    id: &str,
+    version: &str,
+    expected_generation: &str,
+    expected_revision: &str,
+) -> Result<Deactivated, String> {
+    if expected_revision != INITIAL_REVISION && !bound_revision(expected_revision) {
+        return Err("The reviewed selection revision is invalid.".into());
+    }
+    let (name, payload) = selected_exact(dir, id, version, expected_generation)?;
+    let previous = active_revision(dir, &name)?;
+    if previous.as_deref().unwrap_or(INITIAL_REVISION) != expected_revision {
+        return Err("The reviewed selection revision changed. Check this PC again.".into());
+    }
     let suffix = name
         .strip_prefix("generation-")
         .ok_or("Unexpected generation identity.")?;
-    let old = payload.parent().ok_or("Missing generation directory.")?;
-    let dest = dir.join(format!("removed-{suffix}"));
-    let tomb = dir.join(format!("removed-{suffix}.json"));
-    if dest.try_exists().map_err(|e| e.to_string())?
-        || tomb.try_exists().map_err(|e| e.to_string())?
+    let original = payload
+        .parent()
+        .ok_or("Missing generation directory.")?
+        .to_owned();
+    let retained = dir.join(format!("removed-{suffix}"));
+    let legacy_tomb = dir.join(format!("removed-{suffix}.json"));
+    let revision = next_revision()?;
+    let tomb = dir.join(format!("removed-{suffix}-{revision}.json"));
+    if previous.as_deref() == Some(revision.as_str())
+        || path_present(&retained)?
+        || path_present(&legacy_tomb)?
+        || path_present(&tomb)?
     {
         return Err(
             "There is already a retained removal with this identity; nothing was overwritten."
                 .into(),
         );
     }
-    // Deactivate the selected generation before moving its complete, recoverable
-    // directory. A crash can leave only an unregistered, never partially active
-    // installation. Do not recursively delete user files, change a developer's
-    // environment, or touch any other installation.
+    // Publish this occurrence before moving current. If moving current fails,
+    // do not rewind the revision and accidentally revalidate old reviews.
+    stamp_revision(dir, &name, &revision)?;
     let pointer = dir.join("current.json");
-    fs::rename(&pointer, &tomb).map_err(|e| format!("Could not deactivate this component: {e}"))?;
-    if let Err(e) = fs::rename(old, &dest) {
-        return match fs::rename(&tomb,&pointer) {Ok(())=>Err(format!("Windows could not move the installation; it is still selected. Close any program using it and retry: {e}")),Err(restore)=>Err(format!("The component was deactivated but its files were not moved. Its recoverable pointer is {} ({restore}).",tomb.display()))};
+    move_selection_pointer(&pointer, &tomb)
+        .map_err(|e| format!("Could not deactivate this component: {e}"))?;
+    Ok(Deactivated {
+        original,
+        retained,
+        tomb,
+        pointer,
+    })
+}
+
+pub(super) fn remove(
+    dir: &Path,
+    id: &str,
+    version: &str,
+    expected_generation: &str,
+    expected_revision: &str,
+) -> Result<PathBuf, String> {
+    let Deactivated {
+        original,
+        retained,
+        tomb,
+        pointer,
+    } = begin_removal(dir, id, version, expected_generation, expected_revision)?;
+    if let Err(e) = fs::rename(original, &retained) {
+        return match move_selection_pointer(&tomb, &pointer) {
+            Ok(()) => Err(format!("Windows could not move the installation; it is still selected. Close any program using it and retry: {e}")),
+            Err(restore) => Err(format!("The component was deactivated but its files were not moved. Its recoverable pointer is {} ({restore}).", tomb.display())),
+        };
     }
-    Ok(dest)
+    // Only a completed payload move publishes the stable historical receipt
+    // used by existing readers. An interruption here remains unselected; the
+    // original payload is absent, so the attempt tomb is not restorable.
+    let history = retained.with_extension("json");
+    move_selection_pointer(&tomb, &history).map_err(|error| {
+        format!(
+            "The component is inactive and its files are retained at {}. The completed removal receipt could not be finalized. Check this PC before retrying: {error}",
+            retained.display()
+        )
+    })?;
+    Ok(retained)
 }
 pub(super) struct Stage {
     pub(crate) dir: tempfile::TempDir,
@@ -290,15 +634,799 @@ mod tests {
         );
         let (second_id, second_path) = selected(&root, "rocm", "10.2.0").unwrap().unwrap();
         assert_eq!(second, second_path);
-        assert!(remove(&root, "rocm", "10.2.0", &first_id).is_err());
+        assert!(remove(&root, "rocm", "10.2.0", &first_id, INITIAL_REVISION).is_err());
         assert_eq!(
             selected_exact(&root, "rocm", "10.2.0", &second_id)
                 .unwrap()
                 .1,
             second
         );
-        remove(&root, "rocm", "10.2.0", &second_id).unwrap();
+        remove(&root, "rocm", "10.2.0", &second_id, INITIAL_REVISION).unwrap();
         assert!(selected_exact(&root, "rocm", "10.2.0", &second_id).is_err());
+    }
+
+    const RECOVERY_ID: &str = "rocm";
+    const RECOVERY_VERSION: &str = "10.2.0";
+
+    fn move_exact(from: &Path, to: &Path) -> Result<(), PreparationError> {
+        move_selection_pointer(from, to).map_err(Into::into)
+    }
+
+    // Follow the real removal sequence just through its first rename. Ending
+    // the owning lease after that point leaves the exact on-disk restart state.
+    fn stop_after_deactivation(root: &Path) -> (String, PathBuf, PathBuf, String) {
+        let a = Stage::new(root).unwrap();
+        fs::write(
+            a.payload.join("personal.txt"),
+            b"leave my configuration alone",
+        )
+        .unwrap();
+        let path = a.publish(root, RECOVERY_ID, RECOVERY_VERSION).unwrap();
+        let (generation, selected) = selected(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap()
+            .unwrap();
+        assert_eq!(path, selected);
+        let stopped = begin_removal(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            INITIAL_REVISION,
+        )
+        .unwrap();
+        let revision = active_revision(root, &generation).unwrap().unwrap();
+        (generation, selected, stopped.tomb, revision)
+    }
+
+    #[test]
+    fn interrupted_removal_requires_existing_uncontested_lease_and_restores_exact_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(inventory(root, RECOVERY_ID, RECOVERY_VERSION).is_err());
+        assert_eq!(
+            fs::read_dir(root).unwrap().count(),
+            0,
+            "Read-only inventory creates no lease."
+        );
+
+        let op = lease(root, true).unwrap();
+        let (generation, path, tomb, revision) = stop_after_deactivation(root);
+        let old_receipt = fs::read(&tomb).unwrap();
+        fs::write(root.join("unrelated"), b"untouched").unwrap();
+        assert!(selected(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap()
+            .is_none());
+        assert!(
+            inventory(root, RECOVERY_ID, RECOVERY_VERSION).is_err(),
+            "An outstanding removal is not a recovery offer."
+        );
+        drop(op);
+
+        let Inventory::Interrupted(found) = inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap()
+        else {
+            panic!("A stopped, exact deactivation must be distinguishable from a missing installation.");
+        };
+        assert_eq!(
+            (
+                &found.generation,
+                &found.payload,
+                &found.tomb,
+                found.revision.as_deref()
+            ),
+            (&generation, &path, &tomb, Some(revision.as_str()))
+        );
+        assert!(
+            !root.join("current.json").exists(),
+            "Inventory must not restore anything."
+        );
+        assert_eq!(fs::read(&tomb).unwrap(), old_receipt);
+
+        let op = lease(root, false).unwrap();
+        assert!(selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION).is_err());
+        for wrong in ["not a generation", "generation-0000000000000000"] {
+            assert!(restore_selection(
+                root,
+                RECOVERY_ID,
+                RECOVERY_VERSION,
+                wrong,
+                &revision,
+                |_, _| {
+                    panic!("An unreviewed generation cannot reach the move.");
+                }
+            )
+            .is_err());
+        }
+        assert_eq!(
+            restore_selection(
+                root,
+                RECOVERY_ID,
+                RECOVERY_VERSION,
+                &generation,
+                &revision,
+                |_, _| { Err(PreparationError::Canceled) }
+            ),
+            Err(PreparationError::Canceled)
+        );
+        assert_eq!(
+            restore_selection(
+                root,
+                RECOVERY_ID,
+                RECOVERY_VERSION,
+                &generation,
+                &revision,
+                |_, _| { Err("Fixture could not move the receipt.".into()) }
+            ),
+            Err("Fixture could not move the receipt.".into())
+        );
+        assert!(matches!(
+            restore_selection(root, RECOVERY_ID, RECOVERY_VERSION, &generation, &revision, |_, _| Ok(())),
+            Err(PreparationError::Failed(reason)) if reason.contains("restored selection could not be confirmed")
+        ));
+        assert_eq!(fs::read(&tomb).unwrap(), old_receipt);
+        assert!(!root.join("current.json").exists());
+
+        let calls = std::cell::Cell::new(0);
+        let result = restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            |src, dst| {
+                calls.set(calls.get() + 1);
+                assert_eq!(src, tomb);
+                assert_eq!(dst, root.join("current.json"));
+                assert!(
+                    !dst.exists(),
+                    "The app must never ask to replace an existing selection."
+                );
+                #[cfg(windows)]
+                super::super::os::restore_selection_pointer(src, dst)?;
+                #[cfg(not(windows))]
+                fs::rename(src, dst).map_err(|e| e.to_string())?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(result, (generation.clone(), path.clone()));
+        assert_eq!(calls.get(), 1);
+        assert!(!tomb.exists());
+        assert_eq!(fs::read(root.join("current.json")).unwrap(), old_receipt);
+        assert_eq!(
+            fs::read(path.join("personal.txt")).unwrap(),
+            b"leave my configuration alone"
+        );
+        assert_eq!(fs::read(root.join("unrelated")).unwrap(), b"untouched");
+        assert_eq!(
+            selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            Some(result)
+        );
+        assert!(
+            inventory(root, RECOVERY_ID, RECOVERY_VERSION).is_err(),
+            "Stamped active observations do not race a live version operation."
+        );
+        drop(op);
+        assert!(matches!(
+            inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            Inventory::Selected(_, _, active) if active == revision
+        ));
+        let _op = lease(root, false).unwrap();
+        assert!(restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            |_, _| {
+                panic!("A completed move cannot commit twice.");
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn review_is_bound_to_each_inactive_and_active_occurrence_of_the_same_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let op = lease(root, true).unwrap();
+        let (generation, original, first_tomb, first) = stop_after_deactivation(root);
+        drop(op);
+        let Inventory::Interrupted(first_offer) =
+            inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap()
+        else {
+            panic!("The first stopped removal must be bound.");
+        };
+        assert_eq!(first_offer.revision.as_deref(), Some(first.as_str()));
+
+        let op = lease(root, false).unwrap();
+        restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &first,
+            move_exact,
+        )
+        .unwrap();
+        assert!(!first_tomb.exists());
+        let current = root.join("current.json");
+        let exact_receipt = fs::read(&current).unwrap();
+
+        // The initial active review is stale despite the same selected
+        // generation and the same pointer bytes after restoring it.
+        assert!(remove(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            INITIAL_REVISION
+        )
+        .unwrap_err()
+        .contains("revision changed"));
+        assert_eq!(fs::read(&current).unwrap(), exact_receipt);
+        let stopped =
+            begin_removal(root, RECOVERY_ID, RECOVERY_VERSION, &generation, &first).unwrap();
+        let second = active_revision(root, &generation).unwrap().unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first_tomb, stopped.tomb);
+        assert_eq!(fs::read(&stopped.tomb).unwrap(), exact_receipt);
+        drop(op);
+        let Inventory::Interrupted(second_offer) =
+            inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap()
+        else {
+            panic!("The second stopped removal must still be discoverable.");
+        };
+        assert_eq!(second_offer.revision.as_deref(), Some(second.as_str()));
+
+        let _op = lease(root, false).unwrap();
+        assert!(restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &first,
+            |_, _| {
+                panic!("A stale review of the same generation must not reach the pointer mover.");
+            }
+        )
+        .is_err());
+        assert!(!current.exists());
+        assert_eq!(fs::read(&stopped.tomb).unwrap(), exact_receipt);
+        restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &second,
+            move_exact,
+        )
+        .unwrap();
+        assert!(!stopped.tomb.exists());
+        assert!(
+            remove(root, RECOVERY_ID, RECOVERY_VERSION, &generation, &first)
+                .unwrap_err()
+                .contains("revision changed")
+        );
+        assert_eq!(fs::read(&current).unwrap(), exact_receipt);
+        assert_eq!(
+            fs::read(original.join("personal.txt")).unwrap(),
+            b"leave my configuration alone"
+        );
+    }
+
+    #[test]
+    fn a_stamped_selection_is_not_reviewable_while_its_deactivation_lease_is_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let op = lease(root, true).unwrap();
+        let original = Stage::new(root)
+            .unwrap()
+            .publish(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap();
+        let Inventory::Selected(generation, observed, initial) =
+            inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap()
+        else {
+            panic!("Ordinary healthy discovery does not require the lease.");
+        };
+        assert_eq!(observed, original);
+        assert_eq!(initial, INITIAL_REVISION);
+        // Model the exact phase after durable metadata, before moving the
+        // pointer. A lock-free reader cannot advertise this new active epoch.
+        let new = "0123456789abcdef0123456789abcdef";
+        stamp_revision(root, &generation, new).unwrap();
+        assert!(inventory(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap_err()
+            .contains("another active operation"));
+        drop(op);
+        assert!(
+            matches!(inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            Inventory::Selected(g, p, r) if g == generation && p == original && r == new)
+        );
+    }
+
+    #[test]
+    fn legacy_interruption_is_visible_but_preserved_without_install_or_automatic_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let op = lease(root, true).unwrap();
+        let original = Stage::new(root)
+            .unwrap()
+            .publish(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap();
+        fs::write(original.join("personal.txt"), b"existing user preference").unwrap();
+        let (generation, _) = selected(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap()
+            .unwrap();
+        let suffix = generation.strip_prefix("generation-").unwrap();
+        let legacy = root.join(format!("removed-{suffix}.json"));
+        let current = root.join("current.json");
+        move_selection_pointer(&current, &legacy).unwrap();
+        let exact = fs::read(&legacy).unwrap();
+        drop(op);
+
+        let Inventory::Interrupted(found) = inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap()
+        else {
+            panic!("Existing same-generation legacy custody remains detectable.");
+        };
+        assert_eq!(
+            (found.generation, found.payload, found.revision),
+            (generation.clone(), original.clone(), None)
+        );
+        let _op = lease(root, false).unwrap();
+        assert!(selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap_err()
+            .contains("cannot confirm a safe restore"));
+        assert!(restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            "0123456789abcdef0123456789abcdef",
+            |_, _| {
+                panic!("Unbound legacy recovery cannot reach the mover.");
+            }
+        )
+        .is_err());
+        assert_eq!(active_revision(root, &generation).unwrap(), None);
+        assert!(!current.exists());
+        assert_eq!(fs::read(&legacy).unwrap(), exact);
+        assert_eq!(
+            fs::read(original.join("personal.txt")).unwrap(),
+            b"existing user preference"
+        );
+    }
+
+    #[test]
+    fn mismatched_or_malformed_stamp_cannot_admit_recovery_or_fresh_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let _op = lease(root, true).unwrap();
+        let (generation, payload, tomb, revision) = stop_after_deactivation(root);
+        let stamp = revision_path(root, &generation);
+        let original = fs::read(&tomb).unwrap();
+        let wrong = if revision == "0123456789abcdef0123456789abcdef" {
+            "fedcba9876543210fedcba9876543210"
+        } else {
+            "0123456789abcdef0123456789abcdef"
+        };
+        for invalid in [
+            wrong,
+            "0123456789ABCDEF0123456789ABCDEF",
+            "short",
+            "0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            fs::write(&stamp, invalid).unwrap();
+            assert!(selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION).is_err());
+            assert!(restore_selection(
+                root,
+                RECOVERY_ID,
+                RECOVERY_VERSION,
+                &generation,
+                &revision,
+                |_, _| {
+                    panic!("A malformed or mismatched stamp must never reach the mover.");
+                }
+            )
+            .is_err());
+            assert!(!root.join("current.json").exists());
+            assert_eq!(fs::read(&tomb).unwrap(), original);
+            assert_eq!(
+                fs::read(payload.join("personal.txt")).unwrap(),
+                b"leave my configuration alone"
+            );
+        }
+    }
+
+    #[test]
+    fn completed_or_recycled_removal_and_unpublished_stage_offer_no_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let op = lease(root, true).unwrap();
+        let a = Stage::new(root).unwrap();
+        fs::write(a.payload.join("retained"), b"user additions").unwrap();
+        a.publish(root, RECOVERY_ID, RECOVERY_VERSION).unwrap();
+        let (generation, _) = selected(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap()
+            .unwrap();
+        let removed = remove(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            INITIAL_REVISION,
+        )
+        .unwrap();
+        let revision = active_revision(root, &generation).unwrap().unwrap();
+        let suffix = generation.strip_prefix("generation-").unwrap();
+        assert_eq!(
+            fs::read(removed.with_extension("json")).unwrap(),
+            fs::read(removed.join("installed.json")).unwrap(),
+            "Existing readers must see the exact completed removal receipt."
+        );
+        assert!(!root
+            .join(format!("removed-{suffix}-{revision}.json"))
+            .exists());
+        let staged = Stage::new(root).unwrap();
+        fs::write(staged.work.join("in-progress"), b"not installed").unwrap();
+        drop(op);
+
+        assert!(matches!(
+            inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            Inventory::Missing
+        ));
+        let op = lease(root, false).unwrap();
+        assert_eq!(
+            selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            None
+        );
+        assert!(restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            |_, _| {
+                panic!("A completed removal is not an interrupted one.");
+            }
+        )
+        .is_err());
+        let recycled = tempfile::tempdir().unwrap();
+        let moved = recycled.path().join("manually-moved");
+        fs::rename(&removed, &moved).unwrap();
+        assert_eq!(
+            fs::read(moved.join("payload/retained")).unwrap(),
+            b"user additions"
+        );
+        assert_eq!(
+            selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            None
+        );
+        drop(op);
+        assert!(matches!(
+            inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            Inventory::Missing
+        ));
+        assert!(staged.work.join("in-progress").is_file());
+    }
+
+    #[test]
+    fn a_completed_payload_move_never_offers_restore_before_history_settles() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let op = lease(root, true).unwrap();
+        let stage = Stage::new(root).unwrap();
+        fs::write(stage.payload.join("owned-fixture.txt"), b"preserve").unwrap();
+        stage.publish(root, RECOVERY_ID, RECOVERY_VERSION).unwrap();
+        let (generation, _) = selected(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap()
+            .unwrap();
+        let transition = begin_removal(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            INITIAL_REVISION,
+        )
+        .unwrap();
+        let bytes = fs::read(&transition.tomb).unwrap();
+        let revision = active_revision(root, &generation).unwrap().unwrap();
+        fs::rename(&transition.original, &transition.retained).unwrap();
+        let history = transition.retained.with_extension("json");
+        drop(op);
+
+        assert!(!history.exists() && !transition.pointer.exists());
+        assert!(matches!(
+            inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            Inventory::Missing
+        ));
+        let _op = lease(root, false).unwrap();
+        assert!(restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            |_, _| panic!("Absent original means a completed removal, not Restore")
+        )
+        .is_err());
+        assert_eq!(
+            selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            None
+        );
+        assert_eq!(fs::read(&transition.tomb).unwrap(), bytes);
+        assert_eq!(
+            fs::read(transition.retained.join("payload/owned-fixture.txt")).unwrap(),
+            b"preserve"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn late_windows_receipts_bind_and_finalize_in_deep_local_store_without_policy_changes() {
+        use std::{
+            ffi::OsString,
+            os::windows::ffi::{OsStrExt, OsStringExt},
+            path::{Component, Prefix},
+        };
+        let sandbox = tempfile::tempdir().unwrap();
+        let mut plain = sandbox.path().to_owned();
+        if matches!(plain.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_)))
+        {
+            let plain_units: Vec<_> = plain.as_os_str().encode_wide().skip(4).collect();
+            plain = OsString::from_wide(&plain_units).into();
+        }
+        assert!(
+            matches!(plain.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        );
+        while plain.as_os_str().encode_wide().count() < 280 {
+            plain.push("owned-installation-recovery-path-fixture");
+        }
+        fs::create_dir_all(&plain).unwrap();
+        // Build only synthetic preexisting files; exercise Check, Deactivate
+        // and Restore with an ordinary (not already verbatim) long path.
+        let extended = super::super::os::extended_selection_path(&plain).unwrap();
+        let stage = Stage::new(&extended).unwrap();
+        fs::write(stage.payload.join("owned-fixture.txt"), b"preserve").unwrap();
+        let op = lease(&plain, true).unwrap();
+        stage
+            .publish(&extended, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap();
+        let Inventory::Selected(generation, payload, initial) =
+            inventory(&plain, RECOVERY_ID, RECOVERY_VERSION).unwrap()
+        else {
+            panic!("Synthetic original generation was not selected.");
+        };
+        let stopped =
+            begin_removal(&plain, RECOVERY_ID, RECOVERY_VERSION, &generation, &initial).unwrap();
+        let original_bytes = fs::read(&stopped.tomb).unwrap();
+        drop(op);
+
+        let Inventory::Interrupted(found) =
+            inventory(&plain, RECOVERY_ID, RECOVERY_VERSION).unwrap()
+        else {
+            panic!("The exact long-path attempt must be visible.");
+        };
+        let revision = found.revision.unwrap();
+        let _op = lease(&plain, false).unwrap();
+        let restored = restore_selection(
+            &plain,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            move_exact,
+        )
+        .unwrap();
+        assert_eq!(restored, (generation.clone(), payload.clone()));
+        assert_eq!(
+            fs::read(payload.join("owned-fixture.txt")).unwrap(),
+            b"preserve"
+        );
+        let kept = remove(
+            &plain,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(kept.with_extension("json")).unwrap(),
+            original_bytes
+        );
+        assert_eq!(
+            fs::read(kept.join("payload/owned-fixture.txt")).unwrap(),
+            b"preserve"
+        );
+        assert!(!plain.join("current.json").exists());
+    }
+
+    #[test]
+    fn damaged_history_without_an_original_does_not_block_admission_or_a_real_pending_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let op = lease(root, true).unwrap();
+        Stage::new(root)
+            .unwrap()
+            .publish(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap();
+        let (historical, _) = selected(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap()
+            .unwrap();
+        let retained = remove(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &historical,
+            INITIAL_REVISION,
+        )
+        .unwrap();
+        let tomb = retained.with_extension("json");
+        fs::write(&tomb, b"historical receipt was damaged").unwrap();
+        assert_eq!(
+            selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            None
+        );
+        fs::remove_dir_all(&retained).unwrap(); // Fixture-owned, already completed removal only.
+        assert_eq!(
+            selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            None
+        );
+
+        let (pending, payload, _, pending_revision) = stop_after_deactivation(root);
+        drop(op);
+        match inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap() {
+            Inventory::Interrupted(found) => {
+                assert_eq!(
+                    (found.generation, found.payload, found.revision),
+                    (pending, payload, Some(pending_revision))
+                )
+            }
+            _ => panic!("Damaged completed history must not hide a different exact recovery."),
+        }
+        let _op = lease(root, false).unwrap();
+        assert!(selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap_err()
+            .contains("interrupted removal"));
+        assert_eq!(fs::read(&tomb).unwrap(), b"historical receipt was damaged");
+    }
+
+    #[test]
+    fn ambiguous_or_changed_custody_never_commits_and_does_not_touch_active_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let op = lease(root, true).unwrap();
+        let (older, old_payload, old_tomb, old_revision) = stop_after_deactivation(root);
+        let (newer, new_payload, new_tomb, new_revision) = stop_after_deactivation(root);
+        assert_ne!(older, newer);
+        drop(op);
+
+        assert!(inventory(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap_err()
+            .contains("More than one"));
+        let op = lease(root, false).unwrap();
+        assert!(selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION).is_err());
+        let never = |_: &Path, _: &Path| {
+            panic!("Ambiguous custody or a newer selection must never invoke commit.");
+        };
+        assert!(restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &older,
+            &old_revision,
+            never
+        )
+        .is_err());
+        assert!(old_tomb.is_file() && new_tomb.is_file());
+
+        // Model a selection already present on restart (e.g. an older app
+        // repaired/reinstalled while the abandoned receipt was still there).
+        move_selection_pointer(&new_tomb, &root.join("current.json")).unwrap();
+        drop(op);
+        match inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap() {
+            Inventory::Selected(new_id, new_path, active) => {
+                assert_eq!(
+                    (new_id, new_path, active),
+                    (newer.clone(), new_payload.clone(), new_revision)
+                )
+            }
+            _ => panic!("Historic custody must not mask a healthy current pointer."),
+        }
+        let _op = lease(root, false).unwrap();
+        assert_eq!(
+            selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            Some((newer, new_payload))
+        );
+        assert!(restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &older,
+            &old_revision,
+            never
+        )
+        .is_err());
+        assert!(old_tomb.is_file() && old_payload.join("personal.txt").is_file());
+    }
+
+    #[test]
+    fn contradictory_or_malformed_removal_metadata_cannot_be_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let _op = lease(root, true).unwrap();
+        let (generation, payload, tomb, revision) = stop_after_deactivation(root);
+        let never = |_: &Path, _: &Path| {
+            panic!("Malformed removal custody cannot reach commit.");
+        };
+        let installed = payload.parent().unwrap().join("installed.json");
+        let exact = fs::read(&installed).unwrap();
+        let mut equivalent_but_edited = exact.clone();
+        equivalent_but_edited.push(b'\n');
+        fs::write(&installed, equivalent_but_edited).unwrap();
+        assert!(selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap_err()
+            .contains("receipts do not match"));
+        assert!(restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            never
+        )
+        .is_err());
+        fs::write(&installed, exact).unwrap();
+
+        let suffix = generation.strip_prefix("generation-").unwrap();
+        let retained = root.join(format!("removed-{suffix}"));
+        fs::create_dir(&retained).unwrap();
+        assert!(selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap_err()
+            .contains("Both the original and retained"));
+        assert!(restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            never
+        )
+        .is_err());
+        fs::remove_dir(retained).unwrap();
+
+        fs::write(&tomb, br#"{"schema":1,"id":"other","version":"10.2.0","generation":"generation-0000000000000000"}"#).unwrap();
+        assert!(selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap_err()
+            .contains("does not match this component"));
+        assert!(restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            never
+        )
+        .is_err());
+        fs::remove_file(&tomb).unwrap();
+        fs::create_dir(&tomb).unwrap();
+        assert!(selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap_err()
+            .contains("unexpected managed component path"));
+        assert!(restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            never
+        )
+        .is_err());
+        assert!(!root.join("current.json").exists());
+        assert_eq!(
+            fs::read(payload.join("personal.txt")).unwrap(),
+            b"leave my configuration alone"
+        );
     }
 
     #[test]
@@ -326,8 +1454,8 @@ mod tests {
             }
             let (gen, p) = selected(&d, "rocm", "10.2.0").unwrap().unwrap();
             fs::write(p.join("user-added"), b"keep").unwrap();
-            assert!(remove(&d, "rocm", "10.2.0", "generation-invalid").is_err());
-            let removed = remove(&d, "rocm", "10.2.0", &gen).unwrap();
+            assert!(remove(&d, "rocm", "10.2.0", "generation-invalid", INITIAL_REVISION).is_err());
+            let removed = remove(&d, "rocm", "10.2.0", &gen, INITIAL_REVISION).unwrap();
             assert!(current(&d, "rocm", "10.2.0").unwrap().is_none());
             assert!(!p.exists());
             assert_eq!(

@@ -978,7 +978,7 @@ mod tests {
         // first instance is waiting on its native file dialogs.
         let second = {
             let _installer = store::lease(&root, false).unwrap();
-            store::remove(&root, ID, VERSION, &old_generation).unwrap();
+            store::remove(&root, ID, VERSION, &old_generation, "initial").unwrap();
             store::Stage::new(&root)
                 .unwrap()
                 .publish(&root, ID, VERSION)
@@ -1009,7 +1009,7 @@ mod tests {
 
         drop(image);
         let _remover = store::lease(&root, false).unwrap();
-        store::remove(&root, ID, VERSION, &generation).unwrap();
+        store::remove(&root, ID, VERSION, &generation, "initial").unwrap();
         assert_eq!(std::fs::read(output).unwrap(), pfm);
     }
 
