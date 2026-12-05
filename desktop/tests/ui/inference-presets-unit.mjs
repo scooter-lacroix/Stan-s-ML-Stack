@@ -54,6 +54,39 @@ test("preserves unknown versions, corrupt records, and write failures",()=>{
   assert.equal(preset("Invalid",{argv:["--flag"]}),null);
   assert.equal(preset("Invalid",{promptFormat:"chatMl"}),null);
 });
+test("read-only name admission shares the final fresh storage rules without reserving or overwriting",()=>{
+  let raw=null,writes=0,denied=false;
+  const storage=createPresetStorage({
+    getItem(){if(denied)throw Error("Denied");return raw;},
+    setItem(_key,value){++writes;raw=value;}
+  });
+  const external=names=>JSON.stringify({version:1,presets:names.map(name=>preset(name))});
+  for (const [initial,flag,name,problem] of [
+    [external(["Existing"]),false,"eXISTING",/already used/],
+    [external(Array.from({length:presetCapacity},(_,i)=>"Choice "+i)),false,"Free name",/slots are used/],
+    ["broken JSON",false,"Free name",/could not be read/],
+    [null,true,"Free name",/unavailable/],
+    [null,false,"<invalid>",/do not identify a valid/]
+  ]) {
+    raw=initial;denied=flag;
+    const check=storage.checkSave(name);
+    assert.match(check.error,problem);
+    assert.equal(storage.save(preset(name)),check.error);
+    assert.equal(raw,initial);
+    assert.equal(writes,0);
+  }
+  raw=null;denied=false;
+  assert.equal(storage.checkSave("Racing Name").error,"");
+  assert.equal(raw,null);
+  raw=external(["racing name"]);
+  const revised=raw;
+  assert.match(storage.save(preset("Racing Name")),/already used/);
+  assert.equal(raw,revised);
+  assert.equal(writes,0);
+  assert.equal(storage.save(preset("Another name")),"");
+  assert.deepEqual(storage.read().records,[preset("racing name"),preset("Another name")]);
+  assert.equal(writes,1);
+});
 test("rejects stale runtime, CPU capacity, target and immutable model identity without substitutes",()=>{
   const input=preset();
   assert.deepEqual(restoredPreset(input,"linux",[artifact],model).settings,preset().settings);

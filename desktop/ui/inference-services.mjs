@@ -718,6 +718,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     setText(nodes.presetMessage,presetLoad&&!presetLoad.cancelled?"Checking the exact saved runtime, model and settings…":presetMessage);
   }
 
+  const presetStorageNeedsRecheck=()=>!!presetData.error||presetData.records.length>=presetCapacity;
   function paintPresetSave() {
     if(!nodes)return;
     nodes.presetSave.hidden=!presetsAvailable()||!review?.evidence||review.presetBackend?.backend!=="rustyLlama"||
@@ -725,14 +726,28 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     if(nodes.presetSave.hidden)return;
     const saving=review.presetSaving;
     nodes.presetName.disabled=!!saving;
-    const saveLocked=saving?runtimeCheck?.cancelling===true:
-      !!runtimeCheck||!!presetData.error||presetData.records.length>=presetCapacity;
+    if(presetStorageNeedsRecheck())review.presetStorageRecheck=true;
+    nodes.presetStorageRecheck.hidden=!review.presetStorageRecheck;
+    nodes.presetStorageRecheck.setAttribute("aria-disabled",String(!!runtimeCheck||!!saving));
+    const saveLocked=saving?runtimeCheck?.cancelling===true:!!runtimeCheck||presetStorageNeedsRecheck();
     nodes.presetSaveButton.setAttribute("aria-disabled",String(saveLocked));
     setText(nodes.presetSaveButton,saving?(runtimeCheck?.awaitingResult?"Waiting for result…":
       runtimeCheck?.cancelling?"Cancel requested…":"Cancel preset file check"):"Save preset");
-    if(!nodes.presetSave.hidden)setText(nodes.presetSaveStatus,review.presetMessage||
+    setText(nodes.presetSaveStatus,review.presetMessage||
       presetData.error||presetData.records.length+" of "+presetCapacity+" presets saved. "+
       (presetData.records.length>=presetCapacity?"Remove a preset before saving another.":"Use 1–40 letters, numbers, spaces, periods, underscores or hyphens."));
+  }
+
+  function recheckPresetStorage() {
+    // Keep recovery on its own control, even after success. Repeated input
+    // on it cannot accidentally start a file check or save the name.
+    if(!review?.evidence||!nodes||nodes.presetSave.hidden||!review.presetStorageRecheck||
+        runtimeCheck||review.presetSaving)return;
+    presetData=presetStorage.read();
+    review.presetMessage=presetData.error||(presetStorageNeedsRecheck()?
+      "Preset storage is still full. Remove a preset, then recheck.":
+      "Preset storage is available. Choose Save preset to continue.");
+    paintPresetSave();
   }
 
   async function savePreset() {
@@ -742,11 +757,23 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       if(runtimeCheck?.kind==="preset-save")cancelRuntime(runtimeCheck);
       return;
     }
+    if(context.blocked||blocksHostActions()){
+      pending.presetMessage="Finish the active managed operation before saving a preset. Nothing was saved.";
+      paintPresetSave();
+      return;
+    }
     const name=nodes.presetName.value.trim();
     if(!presetNameValid(name)){
       pending.presetMessage="Enter a name that starts with a letter or number.";
       paintPresetSave();
       nodes.presetName.focus();
+      return;
+    }
+    const {saved,error:ineligible}=presetStorage.checkSave(name);
+    presetData=saved;
+    if(ineligible){
+      pending.presetMessage=ineligible;
+      paintPresetSave();
       return;
     }
     pending.presetSaving=true;
@@ -1200,6 +1227,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       presetDeleteCopy:get("preset-delete-copy"),presetDeleteCancel:get("preset-delete-cancel"),
       presetDeleteConfirm:get("preset-delete-confirm"),presetMessage:get("preset-message"),
       presetSave:get("preset-save"),presetName:get("preset-name"),presetSaveButton:get("preset-save-button"),presetSaveStatus:get("preset-save-status"),
+      presetStorageRecheck:get("preset-storage-recheck"),
       settings:get("service-settings"),options:get("service-options"),error:get("launch-error"),review:get("launch-review"),
       serviceTitle:get("service-state-title"),serviceStatus:get("service-status"),serviceRecovery:get("service-recovery"),
       identity:get("service-identity"),
@@ -1237,6 +1265,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     });
     on(nodes.presetDeleteConfirm,"click",event=>{if(event.isTrusted)confirmPresetDeletion();});
     on(nodes.presetSaveButton,"click",event=>{if(event.isTrusted)void savePreset();});
+    on(nodes.presetStorageRecheck,"click",event=>{if(event.isTrusted)recheckPresetStorage();});
     on(nodes.presetName,"keydown",event=>{
       if(event.isTrusted&&event.key==="Enter"){event.preventDefault();void savePreset();}
     });

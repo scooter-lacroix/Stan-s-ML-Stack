@@ -25,6 +25,34 @@ export async function testSavedPresets({test,open,choose,role,text,model,calls,l
     assert.deepEqual(await calls(page,"inference_service_start"),[]);
     const savedState=await page.context().storageState();
 
+    const save=role(review,"Save preset"),name=role(review,"Preset name","textbox");
+    const saveStatus=review.locator("#inference-preset-save-status");
+    await name.fill("quiet CONTEXT");
+    await save.press("Enter");
+    await saveStatus.filter({hasText:"That preset name is already used. Choose a different name."}).waitFor();
+    assert.equal(await save.evaluate(node=>node===document.activeElement),true);
+    assert.equal(await name.inputValue(),"quiet CONTEXT");
+    assert.equal((await calls(page,"inference_runtime_verify")).length,1,"A known duplicate cannot run a second file check.");
+    await page.evaluate(key=>localStorage.setItem(key,"corrupt fixture preferences"),key);
+    await name.fill("Another name");
+    await save.press("Enter");
+    await saveStatus.filter({hasText:"Saved presets could not be read. The existing data was not overwritten."}).waitFor();
+    assert.equal(await page.evaluate(key=>localStorage.getItem(key),key),"corrupt fixture preferences");
+    const recheck=role(review,"Recheck preset storage");
+    await recheck.press("Enter");
+    assert.equal(await recheck.evaluate(node=>node===document.activeElement),true);
+    assert.equal(await save.isDisabled(),true);
+    await page.evaluate(({key,data})=>localStorage.setItem(key,JSON.stringify(data)),{key,data});
+    await recheck.press("Enter");
+    await saveStatus.filter({hasText:"Preset storage is available. Choose Save preset to continue."}).waitFor();
+    await recheck.press("Enter");
+    assert.equal(await recheck.evaluate(node=>node===document.activeElement),true);
+    assert.equal(await save.isEnabled(),true);
+    assert.equal(await name.inputValue(),"Another name");
+    assert.deepEqual(await page.evaluate(key=>JSON.parse(localStorage.getItem(key)),key),data);
+    assert.equal((await calls(page,"inference_runtime_verify")).length,1,"Storage recovery must not start a file check or save.");
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+
     const nextContext=await open({route:"services",width:300,height:520,forced:"active",dpr:2,presetFixture:true,storageState:savedState});
     let removedState;
     try {

@@ -145,6 +145,8 @@ function completeCase(entry,workload) {
     entry.samples.every(sample=>sample.promptTokens===workload.promptTokens&&sample.generatedTokens===workload.generateTokens);
 }
 
+const isProfileCandidate=(entry,workload)=>entry.kind==="candidate"&&completeCase(entry,workload);
+
 function caseEvidence(report) {
   const readings=report.cases.map(entry=>{
     const complete=!report.cancelled&&completeCase(entry,report.workload);
@@ -214,6 +216,9 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   // workload edit keeps the whole draft until the user explicitly resets it.
   let mount=null,inventory=[],profiles=[],selected="",draft=null,mode="baseline",param="",values=new Set();
   let loaded=false,pending=null,run=null,report=null,review=null,unavailable=null,errorMessage="",contextCorrection=false,context={};
+  // Undefined means we have no current authority receipt; null means
+  // native explicitly has no eligible report. An ID binds one report only.
+  let latestProfileRunId;
   const target=()=>inventory.find(entry=>entry.id===selected);
   const busy=()=>pending!==null||run!==null;
   const evaluationContext=()=>({target:target(),blocked:context.blocked||busy()||review!==null});
@@ -222,7 +227,10 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   const refresh=()=>action("refresh","Refresh eligible models");
   const get = name=>mount?.root.querySelector("#tuning-"+name);
   const sameVisit=visit=>visit!==null&&mount===visit&&visit.hash===location.hash;
-  const sameTarget=expected=>{const current=target();return current?.id===expected.id&&same(current?.fingerprint,expected.fingerprint);};
+  const equalTarget=(current,expected)=>current?.id===expected.id&&same(current?.fingerprint,expected.fingerprint);
+  const sameTarget=expected=>equalTarget(target(),expected);
+  const matchesReportTarget=(current,expected)=>equalTarget(current,expected)&&current.backend===expected.backend&&
+    current.modelFileBytes===expected.modelFileBytes&&current.maxContextTokens===expected.maxContextTokens;
   const ownsReviewFocus=()=>get("review")?.contains(document.activeElement)===true;
   function syncError(){
     const box=get("error");if (!box) return;
@@ -383,8 +391,15 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     const current=target();
     node.hidden=!report;
     if(!report){node.replaceChildren();return;}
-    const usable=Boolean(current&&current.id===report.target.id&&same(current.fingerprint,report.target.fingerprint));
+    const targetMatches=matchesReportTarget(current,report.target);
+    const canApply=targetMatches&&latestProfileRunId===report.id;
     const readings=caseEvidence(report);
+    const hasCandidate=readings.some(({entry,complete})=>entry.kind==="candidate"&&complete);
+    const profileNote=!current?"No verified model and runtime is available to recheck this report. Profiles cannot be applied.":
+      !targetMatches?"The currently selected model or runtime no longer matches this report. Profiles cannot be applied.":
+      hasCandidate&&!canApply?(latestProfileRunId===undefined?
+        "This report is readable, but its profile eligibility is unconfirmed. Use Refresh eligible models to check, or run a new comparison.":
+        "This is a historical report. Run a new comparable benchmark before applying a profile."):"";
     const {promptTokens,generateTokens}=report.workload;
     node.innerHTML='<h2 tabindex="-1" id="tuning-results-title">'+(report.cancelled?"Canceled benchmark":"Benchmark results")
       +'</h2><p>'+esc(report.target.model)+" · "+esc(report.target.runtime)+" · "+esc(report.target.device)+'</p>'
@@ -396,13 +411,13 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       +fingerprints.map(key=>'<div><dt>'+fingerprintLabels[key]+'</dt><dd><code>'+esc(report.target.fingerprint[key])+'</code></dd></div>').join("")+'</dl>'
       +'<p class="quiet">The model receipt identifies the source revision and file manifest. The runtime checks each model file separately; this digest is not a weight-file hash.</p></details>'
       +'<p class="quiet">Median and observed range, not a guarantee. Rates based on backend timings are shown only when present. Request timings exclude model load and warmup. Worker peak RAM includes both.</p>'
-      +(usable?"":'<p class="quiet">The currently selected model or runtime no longer matches this report. Profiles cannot be applied.</p>')
+      +(profileNote?'<p class="quiet">'+esc(profileNote)+'</p>':"")
       +readings.map((reading,index)=>{const {entry,complete}=reading;return '<article class="tuning-case"><h3>'+esc(cases[entry.kind]??"Case")+' · '+esc(statuses[entry.status]??"Not verified")
         +'</h3><p>'+esc(settings(entry.profile))+'</p><p class="quiet">'+entry.samples.length+' of '+report.workload.repeats+' measured samples.'
         +(entry.reason?" "+esc(reasons[entry.reason]??"The worker did not return a verified result."):"")
         +(!complete&&entry.status==="completed"?" Not comparable at the requested token lengths or baseline.":"")+'</p>'
         +(entry.kind==="baseline"?"":comparison(reading,readings[0]))+metricMarkup(entry)+evidenceSamples(entry)
-        +(usable&&entry.kind==="candidate"&&complete?action("apply","Review this measured profile","ghost",index):"")+'</article>';}).join("");
+        +(canApply&&entry.kind==="candidate"&&complete?action("apply","Review this measured profile","ghost",index):"")+'</article>';}).join("");
     sync();
   }
   async function load(origin=null){
@@ -422,8 +437,12 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       inventory=response.targets;unavailable=response.unavailable;
       profiles=Array.isArray(response.profiles)?response.profiles.slice(0,32):[];
       if(!target()) selected=inventory[0]?.id??"";
+      const latest=response.latestProfileRunId;
+      latestProfileRunId=response.unavailable===null&&(latest===null||id(latest))?latest:undefined;
       setParameter();accepted=true;
-    } catch(cause){if(currentRead()){inventory=[];profiles=[];unavailable="invalidEvidence";error(text(cause),contextCorrection);}}
+    } catch(cause){if(currentRead()){
+      inventory=[];profiles=[];latestProfileRunId=undefined;unavailable="invalidEvidence";error(text(cause),contextCorrection);
+    }}
     finally {
       const deliver=currentRead();
       if(pending===reading)pending=null;
@@ -468,7 +487,12 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       request={targetId:selected,workload:measured,search:mode==="sweep"
         ?{kind:"sweep",parameter:param,alternatives:[...values]}:{kind:"baseline"}};
     } else if(kind==="revert")request={kind:"revert",targetId:selected};
-    else request={kind:"useCandidate",runId:report.id,caseIndex:Number(button.dataset.index)};
+    else {
+      const index=Number(button.dataset.index),entry=report?.cases[index];
+      if(!report||report.cancelled||report.id!==latestProfileRunId||!matchesReportTarget(current,report.target)||
+        !Number.isSafeInteger(index)||!entry||!isProfileCandidate(entry,report.workload))return;
+      request={kind:"useCandidate",runId:report.id,caseIndex:index};
+    }
     // Merely looking at a plan neither owns a worker nor locks other tools.
     // Navigation discards this route's review, even if it returns later.
     const reading=pending={kind:"preview",view:mount,origin:button};
@@ -505,6 +529,9 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     const transfer=ownsReviewFocus();
     review=null;error(null);
     if(kind==="run"){
+      // Native retires its previous candidate on admission, before it can
+      // return a new report. A failed Invoke cannot tell us which happened.
+      latestProfileRunId=undefined;
       const active=run={id:plan.id,progress:null,cancelling:false};
       sync();
       const progressTitle=transfer?get("progress-title"):null;
@@ -520,12 +547,18 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
         };
         const response=await invoke("inference_tuning_run",{planId:plan.id,confirmed:true,memoryAcknowledged,progress});
         if(response?.id!==plan.id||!usableTarget(response?.target)||!same(response.target.fingerprint,plan.target.fingerprint)||
-          response.target.id!==plan.target.id||response.target.modelFileBytes!==plan.target.modelFileBytes||!Array.isArray(response.cases)||response.cases.length!==plan.cases.length||
-          !workloadMatches(response.workload,plan.workload)||
-          !response.cases.every(entry=>Array.isArray(entry.samples)&&entry.samples.length<=5)) {
+          response.target.id!==plan.target.id||response.target.backend!==plan.target.backend||response.target.modelFileBytes!==plan.target.modelFileBytes||
+          response.target.maxContextTokens!==plan.target.maxContextTokens||typeof response.cancelled!=="boolean"||
+          !Array.isArray(response.cases)||response.cases.length!==plan.cases.length||!workloadMatches(response.workload,plan.workload)||
+          !response.cases.every((entry,index)=>entry&&entry.kind===plan.cases[index]?.kind&&Object.hasOwn(statuses,entry.status)&&
+            sameProfile(entry.profile,plan.cases[index].profile)&&typeof entry.comparable==="boolean"&&
+            Array.isArray(entry.samples)&&entry.samples.length<=5&&entry.samples.every(sample=>Number.isSafeInteger(sample?.promptTokens)&&
+              Number.isSafeInteger(sample?.generatedTokens)&&sample.promptTokens>=0&&sample.generatedTokens>=0))) {
           throw new Error("No benchmark report could be verified for this plan.");
         }
-        report=response;completed=true;announce(response.cancelled?"Benchmark canceled.":"Benchmark report is ready.");
+        report=response;
+        latestProfileRunId=!response.cancelled&&response.cases.some(entry=>isProfileCandidate(entry,response.workload))?response.id:null;
+        completed=true;announce(response.cancelled?"Benchmark canceled.":"Benchmark report is ready.");
       } catch(cause){error(text(cause));}
       finally {
         let destination=null;

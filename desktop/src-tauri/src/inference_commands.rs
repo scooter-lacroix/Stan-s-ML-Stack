@@ -607,6 +607,7 @@ pub(crate) async fn inference_tuning_inventory(
         return Ok(tuning::Workspace {
             inventory: tuning::Inventory::unavailable(tuning::Unavailable::UnsupportedBackend),
             profiles: Vec::new(),
+            latest_profile_run_id: None,
         });
     }
     Ok(tuning_state(&app, &workbench, &models, &inference)

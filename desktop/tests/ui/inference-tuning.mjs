@@ -51,32 +51,45 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
       cgroupHeadroomBytes:resourceState==="pressure"?0:null,
       cgroupState:resourceState==="unknown"?"unavailable":resourceState==="pressure"?"limited":"noVisibleLimit",
       requiresAcknowledgement:resourceState!=="healthy"};
-    let seq=0,latest=null,profile=null,active=null,eligible=[target];
+    let seq=0,latest=null,recent=null,profile=null,previousProfile=null,active=null,eligible=[target];
     const fixture=window.tuningFixture={
-      empty,calls:[],previews:[],pending:()=>active!==null,
+      empty,calls:[],previews:[],profilePreviews:[],pending:()=>active!==null,
+      refuseNextRun:false,preflightNextRun:false,omitLatestProfileRun:false,
+      failAdmitted(message){
+        if(!active||!active.preflight)throw new Error("No held benchmark admission.");
+        const admitted=active;active=null;admitted.reject(message);
+      },
       setTargets(entries) {
         eligible=entries.map(([id,maxContextTokens])=>({...target,id,maxContextTokens,model:"Fixture "+id}));
       },
       changeIdentity(){target.fingerprint={...target.fingerprint,environmentSha256:"e".repeat(64)};},
-      finish({cancelled,shortened=false}){
+      finish({cancelled,shortened=false,malformed=false}){
         if(!active)throw new Error("No isolated test run");
         const finished=active;active=null;
         const samples=Array.from({length:finished.plan.workload.repeats},()=>({promptTokens:finished.plan.workload.promptTokens,generatedTokens:finished.plan.workload.generateTokens}));
-        finished.end({...finished.plan,cancelled,cases:finished.plan.cases.map((entry,index)=>({
+        const report={...finished.plan,cancelled,cases:finished.plan.cases.map((entry,index)=>({
           ...entry,status:cancelled?"cancelled":"completed",reason:cancelled?"cancelled":null,
           workerPeakRssBytes:cancelled||index===2?null:(index===0?85:80)*1048576,
           samples:cancelled?[]:shortened&&index===1?samples.map((sample,i)=>i===0
             ?{...sample,generatedTokens:sample.generatedTokens-1}:sample):samples,comparable:!cancelled,
           summary:cancelled?{}:{firstTokenMs:{count:samples.length,median:4,min:3,max:5},
             requestTokensPerSecond:{count:samples.length,median:100+index*10,min:90,max:120}}
-        }))});
+        }))};
+        recent=cancelled||shortened||!report.cases.some(entry=>entry.kind==="candidate"&&entry.comparable)?null:report;
+        finished.end(malformed?{...report,cancelled:null}:report);
       },
       invoke(command,args){
         fixture.calls.push(command);
         const copy=raw=>JSON.parse(JSON.stringify(raw));
         switch(command){
-          case "inference_tuning_inventory": return fixture.empty?{targets:[],unavailable:"noVerifiedTarget",profiles:[]}:
-            {targets:eligible.map(copy),profiles:profile?[profile]:[],unavailable:null};
+          case "inference_tuning_inventory": {
+            const forTarget=(id,fingerprint)=>!fixture.empty&&eligible.some(entry=>entry.id===id&&
+              JSON.stringify(entry.fingerprint)===JSON.stringify(fingerprint));
+            const current=recent&&forTarget(recent.target.id,recent.target.fingerprint)?recent.id:null;
+            return {targets:fixture.empty?[]:eligible.map(copy),profiles:profile&&forTarget(profile.targetId,profile.fingerprint)?[profile]:[],
+              unavailable:fixture.empty?"noVerifiedTarget":null,
+              ...(fixture.empty||fixture.omitLatestProfileRun?{}:{latestProfileRunId:current})};
+          }
           case "inference_tuning_preview": {
             const {request}=args, selected=eligible.find(item=>item.id===request.targetId);
             const {promptTokens,generateTokens,repeats}=request.workload;
@@ -93,23 +106,33 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
           case "inference_tuning_run":{
             if(!args.confirmed||args.planId!==latest?.id||args.memoryAcknowledged!==latest.memory.requiresAcknowledgement)
               throw new Error("Missing exact fixture approval or required acknowledgement");
-            args.progress.onmessage({runId:args.planId,stage:"measuring",recordedSamples:1,samplesPerCase:latest.workload.repeats,
+            if(fixture.refuseNextRun){fixture.refuseNextRun=false;throw new Error("Benchmark plan expired before admission.");}
+            recent=null;
+            const preflight=fixture.preflightNextRun;fixture.preflightNextRun=false;
+            if(!preflight)args.progress.onmessage({runId:args.planId,stage:"measuring",recordedSamples:1,samplesPerCase:latest.workload.repeats,
               caseIndex:0,caseCount:latest.cases.length});
-            return new Promise(resolve=>{active={plan:latest,end:resolve};});
+            return new Promise((resolve,reject)=>{active={plan:latest,end:resolve,reject,preflight};});
           }
           case "inference_tuning_cancel":{
             if(args.runId!==active?.plan?.id)throw new Error("Wrong active case");
             return true;
           }
           case "inference_tuning_profile_preview":{
-            if(!(args.request.kind==="useCandidate"||args.request.kind==="revert"))throw new Error("Invalid profile request");
-            if(args.request.kind==="useCandidate" && args.request.caseIndex!==1)throw new Error("Incorrect measured candidate");
-            return latest={id:"tuning-"+(++seq),target:copy(target),before:profile?.active??null,
-              after:args.request.kind==="revert"?null:fixed(4)};
+            fixture.profilePreviews.push(copy(args.request));
+            if(args.request.kind==="useCandidate"){
+              const measured=recent?.id===args.request.runId&&recent.cases[args.request.caseIndex];
+              if(!measured||measured.kind!=="candidate"||!measured.comparable)throw new Error("Incorrect measured candidate");
+              return latest={id:"tuning-"+(++seq),target:copy(recent.target),before:profile?.active??null,after:measured.profile,action:"apply"};
+            }
+            if(args.request.kind!=="revert"||!profile?.canRevert||args.request.targetId!==profile.targetId)
+              throw new Error("Invalid profile revert");
+            return latest={id:"tuning-"+(++seq),target:copy(target),before:profile.active,after:previousProfile,action:"revert"};
           }
           case "inference_tuning_profile_apply":{
             if(!args.confirmed||args.planId!==latest?.id)throw new Error("Missing exact profile approval");
-            const next={targetId:target.id,fingerprint:latest.target.fingerprint,active:latest.after,canRevert:!!latest.after};
+            const canRevert=latest.action==="apply";
+            const next={targetId:latest.target.id,fingerprint:latest.target.fingerprint,active:latest.after,canRevert};
+            previousProfile=canRevert?latest.before:null;
             profile=latest.after?next:null;return next;
           }
           default: throw new Error("Unexpected IPC "+command);
@@ -604,6 +627,75 @@ async function verifyLocalEvaluation(){
   } finally {await page.close();}
 }
 
+async function verifyProfileRunOwnership() {
+  const page=await open(600,false);
+  try {
+    const action=name=>button(page,name);
+    const comparison=async value=>{
+      const mode=page.getByRole("combobox",{name:"Test type",exact:true});
+      await mode.press("Home");
+      await mode.press("End");
+      await page.getByRole("checkbox",{name:String(value),exact:true}).press("Space");
+      await action("Review benchmark").press("Enter");
+      await page.getByRole("heading",{name:"Review isolated benchmark",exact:true}).waitFor();
+    };
+    const start=()=>action("Start reviewed benchmark").press("Enter");
+    const finish=()=>page.evaluate(()=>window.tuningFixture.finish({cancelled:false}));
+    const candidate=action("Review this measured profile");
+    const refresh=action("Refresh eligible models");
+    const profile=page.locator("#tuning-profile-settings");
+    const metrics=page.getByRole("region",{name:"Benchmark results",exact:true});
+    const unknown=metrics.getByText(/profile eligibility is unconfirmed/);
+    const historical=metrics.getByText(/This is a historical report/);
+    await model(page).waitFor();
+
+    await comparison(4);await start();
+    await page.waitForFunction(()=>window.tuningFixture.pending());await finish();await candidate.waitFor();
+    await candidate.press("Enter");
+    await action("Apply for future launch").press("Enter");
+    await profile.filter({hasText:/^CPU threads: 4$/}).waitFor();
+    await comparison(1);await action("Cancel review").press("Enter");await candidate.waitFor();
+
+    await page.evaluate(()=>{window.tuningFixture.refuseNextRun=true;});
+    await comparison(1);await start();
+    await page.getByRole("alert").getByText(/expired before admission/).waitFor();
+    await unknown.waitFor();
+    assert.equal(await candidate.count(),0);
+    await page.evaluate(()=>{window.tuningFixture.omitLatestProfileRun=true;});
+    await refresh.press("Enter");
+    await page.getByText(/Checking eligible models/).waitFor({state:"hidden"});
+    assert.equal(await candidate.count(),0,"Missing evidence cannot restore a profile action.");
+    await page.evaluate(()=>{window.tuningFixture.omitLatestProfileRun=false;});
+    await refresh.press("Enter");await candidate.waitFor();
+    assert.equal(await refresh.evaluate(node=>node===document.activeElement),true);
+
+    await page.evaluate(()=>{window.tuningFixture.preflightNextRun=true;});
+    await comparison(1);await start();
+    await page.waitForFunction(()=>window.tuningFixture.pending());
+    await action("Cancel benchmark").press("Enter");
+    await page.evaluate(()=>window.tuningFixture.failAdmitted("The benchmark was canceled."));
+    await page.getByRole("alert").getByText("The benchmark was canceled.",{exact:true}).waitFor();
+    await unknown.waitFor();
+    assert.equal(await candidate.count(),0);
+    await refresh.press("Enter");await historical.waitFor();
+    assert.equal(await candidate.count(),0);
+    await profile.filter({hasText:/^CPU threads: 4$/}).waitFor();
+    await action("Review profile revert").waitFor();
+
+    await comparison(1);await start();
+    await page.waitForFunction(()=>window.tuningFixture.pending());await finish();await candidate.waitFor();
+    await candidate.press("Enter");
+    await page.getByRole("region",{name:"Review measured profile",exact:true}).getByText("CPU threads: 1",{exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.tuningFixture.profilePreviews),
+      [{kind:"useCandidate",runId:"tuning-1",caseIndex:1},{kind:"useCandidate",runId:"tuning-6",caseIndex:1}]);
+    await action("Apply for future launch").press("Enter");
+    await profile.filter({hasText:/^CPU threads: 1$/}).waitFor();
+    await action("Review profile revert").press("Enter");
+    await action("Revert for future launch").press("Enter");
+    await profile.filter({hasText:/^CPU threads: 4$/}).waitFor();
+  } finally {await page.close();}
+}
+
 async function rewriteTargets(page,targets,tokens) {
   await page.evaluate(targets=>window.tuningFixture.setTargets(targets),targets);
   await button(page,"Refresh eligible models").press("Enter");
@@ -832,6 +924,7 @@ try {
       assert.equal(await page.evaluate(()=>window.tuningFixture.calls.filter(v=>v==="inference_tuning_run").length),1);
     }finally{await page.close();}
   }
+  await verifyProfileRunOwnership();
   await verifyLocalEvaluation();
   await verifyVariantAttribution();
   await verifyEvaluationHistoryFreshness();

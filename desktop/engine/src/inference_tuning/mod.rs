@@ -153,6 +153,11 @@ pub struct Workspace {
     #[serde(flatten)]
     pub inventory: Inventory,
     pub profiles: Vec<ProfileState>,
+    /// The latest report that can still provide a profile candidate on a
+    /// current verified target. Omitted when the snapshot cannot be read;
+    /// explicit null means there is no eligible candidate. Not authorization.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_profile_run_id: Option<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -283,21 +288,39 @@ impl InferenceTuning {
 
     pub async fn workspace(&self) -> Workspace {
         let inventory = self.inventory().await;
-        let profiles = self
+        let (profiles, latest_profile_run_id) = self
             .state()
-            .ok()
-            .and_then(|state| {
-                let entry = state.applied.as_ref()?;
-                inventory
-                    .targets
-                    .contains(&entry.target)
-                    .then(|| entry.receipt())
+            .map(|state| {
+                let profiles = state
+                    .applied
+                    .as_ref()
+                    .filter(|entry| inventory.targets.contains(&entry.target))
+                    .map(Applied::receipt)
+                    .into_iter()
+                    .collect();
+                let recent = state.recent.as_ref().filter(|run| {
+                    state.active.is_none()
+                        && !run.cancelled
+                        && inventory.targets.contains(&run.target)
+                        && run.cases.iter().any(|entry| {
+                            entry.kind == CaseKind::Candidate
+                                && entry.comparable
+                                && entry.matching(run.workload)
+                        })
+                });
+                (
+                    profiles,
+                    inventory
+                        .unavailable
+                        .is_none()
+                        .then(|| recent.map(|run| run.id.clone())),
+                )
             })
-            .into_iter()
-            .collect();
+            .unwrap_or_default();
         Workspace {
             inventory,
             profiles,
+            latest_profile_run_id,
         }
     }
 

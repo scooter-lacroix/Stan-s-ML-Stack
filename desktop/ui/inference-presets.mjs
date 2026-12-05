@@ -65,6 +65,13 @@ function decode(raw) {
   } catch {return null;}
 }
 
+function saveEligibility(saved,name) {
+  if(saved.error)return saved.error;
+  if(!presetNameValid(name))return "These choices do not identify a valid local launch preset.";
+  if(saved.records.some(item=>nameKey(item.name)===nameKey(name)))return messages.duplicate;
+  return saved.records.length>=presetCapacity?messages.full:"";
+}
+
 export function createPresetStorage(storage=defaultStorage) {
   function read() {
     let raw;
@@ -83,13 +90,16 @@ export function createPresetStorage(storage=defaultStorage) {
   }
   return {
     read,
+    checkSave(name) {
+      const saved=read();
+      return {saved,error:saveEligibility(saved,name)};
+    },
     save(value) {
       const saved=read(),preset=assertPreset(value);
-      if(saved.error)return saved.error;
-      if(!preset)return "These choices do not identify a valid local launch preset.";
-      if(saved.records.some(item=>nameKey(item.name)===nameKey(preset.name)))return messages.duplicate;
-      if(saved.records.length>=presetCapacity)return messages.full;
-      return write([...saved.records,preset]);
+      // The precheck is advisory. Read again after the asynchronous file
+      // verification and preserve any edits made since the first read.
+      const error=saveEligibility(saved,preset?.name);
+      return error||write([...saved.records,preset]);
     },
     remove(reviewed) {
       const saved=read(),expected=assertPreset(reviewed);
@@ -162,6 +172,7 @@ export const presetSaveFields=`<details class="inference-presets inference-prese
     <label for="inference-preset-name">Preset name</label>
     <input type="text" id="inference-preset-name" maxlength="40" autocomplete="off" aria-describedby="inference-preset-save-copy inference-preset-save-status">
     <button type="button" class="button secondary" id="inference-preset-save-button">Save preset</button>
+    <button type="button" class="button ghost" id="inference-preset-storage-recheck" hidden>Recheck preset storage</button>
   </div>
   <p id="inference-preset-save-status" role="status"></p>
 </details>`;

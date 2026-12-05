@@ -542,6 +542,89 @@ async fn measured_choice(tuning: &InferenceTuning) -> ProfileRequest {
 }
 
 #[tokio::test]
+async fn workspace_only_offers_the_current_completed_candidate_and_keeps_applied_profile_separate()
+{
+    let fixture = Arc::new(Fixture::default());
+    let tuning = Arc::new(InferenceTuning::new(fixture.clone()));
+    let choice = measured_choice(&tuning).await;
+    let ProfileRequest::UseCandidate { run_id: first, .. } = &choice else {
+        unreachable!("measured comparison fixture");
+    };
+    let reviewed = tuning.profile_preview(choice.clone()).await.unwrap();
+    let applied = tuning.profile_apply(&reviewed.id, true).await.unwrap();
+    let workspace = tuning.workspace().await;
+    assert_eq!(
+        workspace
+            .latest_profile_run_id
+            .as_ref()
+            .and_then(Option::as_deref),
+        Some(first.as_str())
+    );
+    assert_eq!(
+        serde_json::to_value(&workspace).unwrap()["latestProfileRunId"],
+        first.as_str()
+    );
+
+    let interrupted = tuning.preview(request()).await.unwrap();
+    assert!(tuning
+        .run(&interrupted.id, false, false, &|_| {})
+        .await
+        .is_err());
+    assert_eq!(
+        tuning
+            .workspace()
+            .await
+            .latest_profile_run_id
+            .as_ref()
+            .and_then(Option::as_deref),
+        Some(first.as_str())
+    );
+
+    let admitted = Arc::clone(&tuning);
+    let run_id = interrupted.id.clone();
+    let pause = fixture.pause_next_inventory();
+    let running = tokio::spawn(async move { admitted.run(&run_id, true, false, &|_| {}).await });
+    pause.entered().await;
+    assert_eq!(tuning.workspace().await.latest_profile_run_id, Some(None));
+    assert!(tuning.cancel(&interrupted.id));
+    assert_eq!(
+        running.await.unwrap().unwrap_err(),
+        Unavailable::Cancelled.to_string()
+    );
+    let after_cancel = tuning.workspace().await;
+    assert_eq!(after_cancel.latest_profile_run_id, Some(None));
+    assert!(serde_json::to_value(&after_cancel).unwrap()["latestProfileRunId"].is_null());
+    assert_eq!(after_cancel.profiles.len(), 1);
+    assert_eq!(after_cancel.profiles[0].active, applied.active);
+    assert!(after_cancel.profiles[0].can_revert);
+    assert!(tuning.profile_preview(choice).await.is_err());
+
+    let reviewed = tuning.preview(request()).await.unwrap();
+    let report = tuning
+        .run(&reviewed.id, true, false, &|_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        tuning.workspace().await.latest_profile_run_id,
+        Some(Some(report.id))
+    );
+
+    let mut target = fixture.target.lock().unwrap().clone();
+    target.fingerprint.environment_sha256 = "f".repeat(64);
+    *fixture.target.lock().unwrap() = target;
+    assert_eq!(tuning.workspace().await.latest_profile_run_id, Some(None));
+
+    fixture.target.lock().unwrap().max_context_tokens = 0;
+    let unavailable = tuning.workspace().await;
+    assert!(unavailable.inventory.unavailable.is_some());
+    assert!(unavailable.latest_profile_run_id.is_none());
+    assert!(serde_json::to_value(&unavailable)
+        .unwrap()
+        .get("latestProfileRunId")
+        .is_none());
+}
+
+#[tokio::test]
 async fn newest_review_wins_when_benchmark_and_profile_lookups_finish_in_reverse() {
     for older_is_benchmark in [true, false] {
         let fixture = Arc::new(Fixture::default());
