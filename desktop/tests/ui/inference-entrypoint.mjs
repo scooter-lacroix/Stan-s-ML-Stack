@@ -253,10 +253,10 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         const samples=Array.from({length:plan.workload.repeats},()=>({
           promptTokens:plan.workload.promptTokens,generatedTokens:plan.workload.generateTokens
         }));
-        if(!example)return {...entry,status:"completed",comparable:true,samples,
+        if(!example)return {...entry,status:"completed",reason:null,comparable:true,samples,effectiveContextTokens:plan.target.maxContextTokens,
           summary:{elapsedMs:metric([15,16,17])}};
         const timing=timings[index];
-        return {...entry,status:"completed",comparable:true,samples,workerPeakRssBytes:timing.rss*1048576,
+        return {...entry,status:"completed",reason:null,comparable:true,samples,effectiveContextTokens:plan.target.maxContextTokens,workerPeakRssBytes:timing.rss*1048576,
           summary:{elapsedMs:metric(timing.elapsed),firstTokenMs:metric(timing.first),
             requestTokensPerSecond:metric(timing.elapsed.map(ms=>1000*plan.workload.generateTokens/ms))}};
       });

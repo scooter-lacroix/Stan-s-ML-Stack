@@ -107,7 +107,58 @@ impl Workload {
             && (MIN_GENERATION..=MAX_GENERATION).contains(&self.generate_tokens)
             && (2..=5).contains(&self.repeats)
             // The owned runtime reserves the last live slot position.
-            && self.prompt_tokens + self.generate_tokens < target.max_context_tokens
+            && self.fits_context(target.max_context_tokens)
+    }
+
+    pub(super) fn fits_context(self, context: u32) -> bool {
+        self.prompt_tokens
+            .checked_add(self.generate_tokens)
+            .is_some_and(|sum| sum < context)
+    }
+}
+
+/// One reviewed request and the effective context from its own authenticated
+/// worker connection. A flag or an earlier request is not admission evidence.
+pub struct RequestCapacity {
+    workload: Workload,
+    configured: u32,
+    expected: Option<u32>,
+    proof: Option<Result<u32, Unavailable>>,
+}
+
+impl RequestCapacity {
+    pub(super) fn new(workload: Workload, configured: u32, expected: Option<u32>) -> Self {
+        Self {
+            workload,
+            configured,
+            expected,
+            proof: None,
+        }
+    }
+
+    pub fn workload(&self) -> Workload {
+        self.workload
+    }
+
+    pub fn attest_effective(&mut self, reported: u32) -> Result<(), Unavailable> {
+        let result = if self.proof.is_some() || reported <= 1 {
+            Err(Unavailable::EffectiveContextUnverified)
+        } else if !self.workload.fits_context(self.configured) {
+            Err(Unavailable::InvalidEvidence)
+        } else if !self.workload.fits_context(reported) {
+            Err(Unavailable::EffectiveContextTooSmall)
+        } else if self.expected.is_some_and(|baseline| baseline != reported) {
+            Err(Unavailable::EffectiveContextChanged)
+        } else {
+            Ok(reported)
+        };
+        self.proof = Some(result);
+        result.map(drop)
+    }
+
+    pub(super) fn verified_effective(&self) -> Result<u32, Unavailable> {
+        self.proof
+            .unwrap_or(Err(Unavailable::EffectiveContextUnverified))
     }
 }
 
@@ -252,6 +303,9 @@ pub enum Unavailable {
     NoVerifiedTarget,
     ReadyBaselineRequired,
     ExplicitContextRequired,
+    EffectiveContextUnverified,
+    EffectiveContextTooSmall,
+    EffectiveContextChanged,
     ActiveService,
     MemoryReviewChanged,
     UnsupportedBackend,
@@ -271,6 +325,9 @@ impl std::fmt::Display for Unavailable {
                 f,
                 "Start and stop the managed service with an explicit reviewed context size of at least {MIN_CONTEXT_TOKENS} tokens before benchmarking.",
             ),
+            Self::EffectiveContextUnverified => "The owned worker did not verify its effective context capacity.",
+            Self::EffectiveContextTooSmall => "The reviewed workload does not fit the worker's effective context while leaving one slot unused.",
+            Self::EffectiveContextChanged => "The worker's effective context changed within this benchmark. Its cases cannot be compared.",
             Self::ActiveService => "An app-owned service is active. Stop it yourself before starting an isolated benchmark.",
             Self::MemoryReviewChanged => "Memory conditions changed since this benchmark was reviewed. Review current readings before another run.",
             Self::UnsupportedBackend => "This runtime could not prove the supported benchmark protocol and parameters.",

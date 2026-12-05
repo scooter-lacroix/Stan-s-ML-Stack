@@ -151,6 +151,9 @@ pub struct CaseReport {
     pub status: CaseStatus,
     pub reason: Option<Unavailable>,
     pub samples: Vec<Reading>,
+    /// Effective context reported by every admitted request in this case.
+    /// None means no warmup or measured request returned verified evidence.
+    pub effective_context_tokens: Option<u32>,
     pub summary: Summary,
     /// Process RSS high-water mark through the last request; not an allocation
     /// counter, total system use, physical VRAM or breakdown per response.
@@ -161,6 +164,9 @@ pub struct CaseReport {
 impl CaseReport {
     pub(crate) fn matching(&self, workload: Workload) -> bool {
         self.status == CaseStatus::Completed
+            && self
+                .effective_context_tokens
+                .is_some_and(|tokens| workload.fits_context(tokens))
             && self.samples.len() == usize::from(workload.repeats)
             && self.samples.iter().all(|sample| {
                 sample.prompt_tokens == workload.prompt_tokens

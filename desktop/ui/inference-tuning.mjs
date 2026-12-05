@@ -22,12 +22,15 @@ const parameters = Object.freeze({cpuThreads:"CPU threads",gpuLayers:"GPU layers
 const backendName = Object.freeze({llamaCpp:"llama.cpp",vllm:"vLLM"});
 const cases = Object.freeze({baseline:"Baseline",candidate:"Candidate",baselineRepeat:"Baseline repeat"});
 const statuses = Object.freeze({completed:"Completed",failed:"Failed",cancelled:"Canceled",skipped:"Skipped"});
-const stages = Object.freeze({starting:"Starting the isolated worker",warmingUp:"Running one unmeasured warmup",
+const stages = Object.freeze({starting:"Starting the isolated worker",warmingUp:"Checking the worker and running one unmeasured warmup",
   measuring:"Measuring the requested workload",stopping:"Finishing cleanup before another run"});
 const reasons = Object.freeze({
   noVerifiedTarget:"No verified runtime and model can start an isolated benchmark yet.",
   readyBaselineRequired:"Start a managed Rusty Llama service with an installed model and an explicit context size. After it is ready, stop it to establish a baseline.",
   explicitContextRequired:"In the inference workspace choose an explicit context size of "+minimumContext+" tokens or more, then start and stop that service before benchmarking.",
+  effectiveContextUnverified:"The isolated worker did not prove its live context capacity. No comparison is available.",
+  effectiveContextTooSmall:"The workload does not fit the worker’s live context with one token left free. Review a shorter workload to try again.",
+  effectiveContextChanged:"The worker reported a different live context during this benchmark. The cases cannot be compared.",
   activeService:"An app-owned inference service is active. Stop it yourself before trying again.",
   memoryReviewChanged:"Memory conditions changed since review. Review the current readings before another run.",
   unsupportedBackend:"This runtime has not proved the required benchmark protocol or options.",
@@ -37,6 +40,9 @@ const reasons = Object.freeze({
   invalidEvidence:"The worker did not return complete and consistent measurements.",
   cancelled:"The benchmark was canceled."
 });
+// These reasons end the native sweep, so a later comparable case cannot belong to it.
+const cohortStops = new Set(["activeService","memoryReviewChanged","identityChanged","workerUnavailable","deadline","cancelled",
+  "effectiveContextUnverified","effectiveContextTooSmall","effectiveContextChanged"]);
 const formatter = new Intl.NumberFormat(undefined,{maximumFractionDigits:2});
 const number = value => formatter.format(value);
 const metrics = Object.freeze([
@@ -143,8 +149,23 @@ function evidenceSamples(entry) {
     +entry.samples.map(sample=>'<li>'+esc(String(sample.promptTokens))+' prompt tokens · '+esc(String(sample.generatedTokens))+' output tokens</li>').join("")+'</ol></details>';
 }
 
+function capacityReceiptConsistent(report) {
+  const {cases:entries,workload,cancelled}=report;
+  const first=entries[0],last=entries.at(-1);
+  const canCompare=!cancelled&&completeCase(first,workload)&&completeCase(last,workload)&&
+    !entries.some(entry=>cohortStops.has(entry.reason));
+  return entries.every(entry=>{
+    const observed=entry.effectiveContextTokens,status=entry.status;
+    const fits=Number.isInteger(observed)&&observed<=0xffffffff&&
+      fitsContext(workload.promptTokens,workload.generateTokens,observed);
+    if(observed===null?status==="completed"||entry.samples.length:!fits)return false;
+    return !entry.comparable||(canCompare&&completeCase(entry,workload)&&fits&&
+      observed===first.effectiveContextTokens&&observed===last.effectiveContextTokens);
+  });
+}
+
 function completeCase(entry,workload) {
-  return entry?.status==="completed"&&entry.comparable&&entry.samples.length===workload.repeats&&
+  return entry?.status==="completed"&&entry.reason===null&&entry.comparable&&entry.samples.length===workload.repeats&&
     entry.samples.every(sample=>sample.promptTokens===workload.promptTokens&&sample.generatedTokens===workload.generateTokens);
 }
 
@@ -408,6 +429,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       +readings.map((reading,index)=>{const {entry,complete}=reading;return '<article class="tuning-case"'
         +(entry.kind==="candidate"&&complete?' data-tuning-profile-candidate="'+index+'"':"")+'><h3>'+esc(cases[entry.kind]??"Case")+' · '+esc(statuses[entry.status]??"Not verified")
         +'</h3><p>'+esc(settings(entry.profile))+'</p><p class="quiet">'+entry.samples.length+' of '+receipt.workload.repeats+' measured samples.'
+        +(entry.effectiveContextTokens!==null?' Worker reported '+number(entry.effectiveContextTokens)+' context tokens for the verified requests.':'')
         +(entry.reason?" "+esc(reasons[entry.reason]??"The worker did not return a verified result."):"")
         +(!complete&&entry.status==="completed"?" Not comparable at the requested token lengths or baseline.":"")+'</p>'
         +(entry.kind==="baseline"?"":comparison(reading,readings[0]))+metricMarkup(entry)+evidenceSamples(entry)
@@ -591,7 +613,8 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
           !response.cases.every((entry,index)=>entry&&entry.kind===plan.cases[index]?.kind&&Object.hasOwn(statuses,entry.status)&&
             sameProfile(entry.profile,plan.cases[index].profile)&&typeof entry.comparable==="boolean"&&
             Array.isArray(entry.samples)&&entry.samples.length<=5&&entry.samples.every(sample=>Number.isSafeInteger(sample?.promptTokens)&&
-              Number.isSafeInteger(sample?.generatedTokens)&&sample.promptTokens>=0&&sample.generatedTokens>=0))) {
+              Number.isSafeInteger(sample?.generatedTokens)&&sample.promptTokens>=0&&sample.generatedTokens>=0))||
+          !capacityReceiptConsistent(response)) {
           throw new Error("No benchmark report could be verified for this plan.");
         }
         report=response;

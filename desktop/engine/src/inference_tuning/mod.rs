@@ -64,13 +64,14 @@ pub trait TuningSweep: Send + Sync {
 
 pub trait TuningWorker: Send {
     /// Must run the exact tokenized prompt family with no remote requests or
-    /// prompt-cache carryover. Metrics must come from actual observations.
-    fn measure(
-        &mut self,
-        workload: Workload,
+    /// prompt-cache carryover. Attest this request's effective capacity before
+    /// dispatch; metrics without that exact proof are never eligible.
+    fn measure<'a>(
+        &'a mut self,
+        request: &'a mut RequestCapacity,
         cancel: watch::Receiver<bool>,
         deadline: Instant,
-    ) -> AdapterFuture<'_, Sample>;
+    ) -> AdapterFuture<'a, Sample>;
     /// A single kernel observation before stopping one successfully measured case.
     /// No per-token monitor or background task. No data is not equivalent to zero.
     fn process_peak_rss(&mut self) -> AdapterFuture<'_, Option<u64>>;

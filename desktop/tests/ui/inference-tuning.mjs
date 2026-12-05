@@ -69,18 +69,34 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
           .map(([id,maxContextTokens])=>({...target,id,maxContextTokens,model:"Fixture "+id}));
       },
       changeIdentity(){target.fingerprint={...target.fingerprint,environmentSha256:"e".repeat(64)};},
-      finish({cancelled,shortened=false,malformed=false}){
+      finish({cancelled,shortened=false,malformed=false,capacity=null}){
         if(!active)throw new Error("No isolated test run");
         const finished=active;active=null;
         const samples=Array.from({length:finished.plan.workload.repeats},()=>({promptTokens:finished.plan.workload.promptTokens,generatedTokens:finished.plan.workload.generateTokens}));
         const report={...finished.plan,cancelled,cases:finished.plan.cases.map((entry,index)=>({
           ...entry,status:cancelled?"cancelled":"completed",reason:cancelled?"cancelled":null,
+          effectiveContextTokens:cancelled?null:finished.plan.target.maxContextTokens,
           workerPeakRssBytes:cancelled||index===2?null:(index===0?85:80)*1048576,
           samples:cancelled?[]:shortened&&index===1?samples.map((sample,i)=>i===0
-            ?{...sample,generatedTokens:sample.generatedTokens-1}:sample):samples,comparable:!cancelled,
+            ?{...sample,generatedTokens:sample.generatedTokens-1}:sample):samples,comparable:!cancelled&&!(shortened&&index===1),
           summary:cancelled?{}:{firstTokenMs:{count:samples.length,median:4,min:3,max:5},
             requestTokensPerSecond:{count:samples.length,median:100+index*10,min:90,max:120}}
         }))};
+        if(capacity){
+          for(const entry of report.cases)entry.effectiveContextTokens=512;
+          if(capacity==="stopped"){
+            Object.assign(report.cases[1],{status:"failed",reason:"effectiveContextChanged",samples:[],summary:{},
+              effectiveContextTokens:null,workerPeakRssBytes:null});
+            Object.assign(report.cases[2],{status:"skipped",reason:"effectiveContextChanged",samples:[],summary:{},
+              effectiveContextTokens:null,workerPeakRssBytes:null});
+            for(const entry of report.cases)entry.comparable=false;
+          }else if(capacity==="forged")report.cases[1].effectiveContextTokens=513;
+          else if(capacity==="forgedRepeat")report.cases[2].samples=[];
+          else if(capacity==="forgedFailure")report.cases[1].reason="workerUnavailable";
+          else if(capacity==="forgedIdentity")
+            Object.assign(report.cases[1],{status:"failed",reason:"identityChanged",samples:[],summary:{},
+              effectiveContextTokens:null,workerPeakRssBytes:null,comparable:false});
+        }
         recent=cancelled||shortened||!report.cases.some(entry=>entry.kind==="candidate"&&entry.comparable)?null:report;
         finished.end(malformed?{...report,cancelled:null}:report);
       },
@@ -641,6 +657,43 @@ async function verifyLocalEvaluation(){
   } finally {await page.close();}
 }
 
+async function verifyEffectiveCapacityReports(){
+  const page=await open(600,false);
+  try{
+    const action=name=>button(page,name);
+    const review=async()=>{
+      const mode=page.getByRole("combobox",{name:"Test type",exact:true});
+      await mode.press("Home");await mode.press("End");
+      const select=page.getByRole("checkbox",{name:"4",exact:true});
+      if(!await select.isChecked())await select.press("Space");
+      await action("Review benchmark").press("Enter");
+      await action("Start reviewed benchmark").press("Enter");
+      await page.waitForFunction(()=>window.tuningFixture.pending());
+    };
+    const finish=capacity=>page.evaluate(capacity=>window.tuningFixture.finish({cancelled:false,capacity}),capacity);
+    const proof=page.locator("#tuning-results");
+    const candidate=action("Review this measured profile");
+    await model(page).waitFor();
+    await review();await finish("stopped");
+    await proof.getByRole("heading",{name:"Candidate · Failed",exact:true}).waitFor();
+    await proof.getByText(/3 of 3 measured samples.*Worker reported 512 context tokens/).waitFor();
+    assert.equal(await candidate.count(),0,"Earlier readings remain descriptive after effective capacity changes.");
+    await action("Refresh eligible models").press("Enter");
+    assert.equal(await candidate.count(),0);
+    for(const claim of ["forged","forgedRepeat","forgedFailure","forgedIdentity"]){
+      await review();await finish(claim);
+      await page.getByRole("alert").getByText("No benchmark report could be verified for this plan.",{exact:true}).waitFor();
+      assert.equal(await candidate.count(),0,"A contradictory comparable bit cannot create profile authority.");
+    }
+    await review();await finish("uniform");
+    await candidate.waitFor();
+    assert.equal(await proof.getByText(/Worker reported 512 context tokens/).count(),3);
+    assert.deepEqual(await page.evaluate(()=>window.tuningFixture.previews.map(r=>r.workload)),
+      Array(6).fill({pattern:"prose",promptTokens:128,generateTokens:64,repeats:3}));
+    assert.deepEqual(await page.evaluate(()=>window.tuningFixture.profilePreviews),[]);
+  } finally {await page.close();}
+}
+
 async function verifyProfileRunOwnership() {
   const page=await open(600,false);
   try {
@@ -979,7 +1032,7 @@ try {
       await action("Start reviewed benchmark").click();
       await page.evaluate(()=>window.tuningFixture.finish({cancelled:false,shortened:true}));
       await summary.getByText("Incomplete or mismatched samples; do not compare this case.",{exact:true}).waitFor();
-      assert.equal(await action("Review this measured profile").count(),0,"Shortened samples cannot promote even with a stale comparable bit.");
+      assert.equal(await action("Review this measured profile").count(),0,"Shortened samples remain inspectable but cannot become a profile.");
       await page.evaluate(()=>window.tuningFixture.changeIdentity());
       await action("Refresh eligible models").click();
       await proofs.getByText(/no longer matches this report/).waitFor();
@@ -1036,6 +1089,7 @@ try {
       assert.equal(await page.evaluate(()=>window.tuningFixture.calls.filter(v=>v==="inference_tuning_run").length),1);
     }finally{await page.close();}
   }
+  await verifyEffectiveCapacityReports();
   await verifyProfileRunOwnership();
   await verifyRetainedBenchmarkEvidence();
   await verifyLocalEvaluation();

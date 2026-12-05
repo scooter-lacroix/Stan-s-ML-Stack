@@ -106,6 +106,7 @@ struct Fixture {
     memory: Mutex<MemoryState>,
     memory_reads: AtomicUsize,
     per_case_memory: Mutex<VecDeque<MemoryState>>,
+    effective_slots: Arc<Mutex<VecDeque<Option<u32>>>>,
     pause_memory_once: Mutex<Option<Arc<InventoryPause>>>,
     block: Arc<AtomicBool>,
     fail_stop: Arc<AtomicBool>,
@@ -124,6 +125,7 @@ impl Default for Fixture {
             memory: Mutex::default(),
             memory_reads: AtomicUsize::new(0),
             per_case_memory: Mutex::default(),
+            effective_slots: Arc::default(),
             pause_memory_once: Mutex::new(None),
             block: Arc::default(),
             fail_stop: Arc::default(),
@@ -151,6 +153,8 @@ impl Fixture {
 
 struct Worker {
     events: Arc<Mutex<Vec<Event>>>,
+    configured: u32,
+    effective_slots: Arc<Mutex<VecDeque<Option<u32>>>>,
     block: Arc<AtomicBool>,
     fail_stop: Arc<AtomicBool>,
     short: Arc<AtomicBool>,
@@ -241,6 +245,8 @@ impl TuningSweep for FixtureSweep<'_> {
                 .push(Event::Start(profile.value(Parameter::CpuThreads).unwrap()));
             Ok(Box::new(Worker {
                 events: self.fixture.events.clone(),
+                configured: self.target.max_context_tokens,
+                effective_slots: self.fixture.effective_slots.clone(),
                 block: self.fixture.block.clone(),
                 fail_stop: self.fixture.fail_stop.clone(),
                 short: self.fixture.short.clone(),
@@ -251,13 +257,23 @@ impl TuningSweep for FixtureSweep<'_> {
 }
 
 impl TuningWorker for Worker {
-    fn measure(
-        &mut self,
-        workload: Workload,
+    fn measure<'a>(
+        &'a mut self,
+        capacity: &'a mut RequestCapacity,
         _cancel: watch::Receiver<bool>,
         _deadline: Instant,
-    ) -> AdapterFuture<'_, Sample> {
+    ) -> AdapterFuture<'a, Sample> {
         Box::pin(async move {
+            let effective = self
+                .effective_slots
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Some(self.configured));
+            if let Some(effective) = effective {
+                capacity.attest_effective(effective)?;
+            }
+            let workload = capacity.workload();
             self.events.lock().unwrap().push(Event::Measure);
             self.touched.notify_one();
             if self.block.load(Ordering::Relaxed) {
@@ -972,4 +988,112 @@ async fn delayed_memory_observation_cannot_restore_superseded_review() {
     assert!(newest.memory.requires_acknowledgement);
     assert!(tuning.check_run_consent(&newest.id, false).is_err());
     assert!(tuning.check_run_consent(&newest.id, true).is_ok());
+}
+
+#[tokio::test]
+async fn held_configured_workload_stops_on_unusable_effective_context() {
+    for (reported, reason, dispatched) in [
+        (Some(192), Unavailable::EffectiveContextTooSmall, false),
+        (Some(1), Unavailable::EffectiveContextUnverified, false),
+        (None, Unavailable::EffectiveContextUnverified, true),
+    ] {
+        let fixture = Arc::new(Fixture::default());
+        fixture.target.lock().unwrap().max_context_tokens = 193;
+        fixture.effective_slots.lock().unwrap().push_back(reported);
+        let engine = InferenceTuning::new(fixture.clone());
+        let request = RunRequest {
+            search: Search::Baseline,
+            ..request()
+        };
+        let plan = engine.preview(request.clone()).await.unwrap();
+        let report = engine.run(&plan.id, true, false, &|_| {}).await.unwrap();
+        assert_eq!(report.workload, request.workload);
+        let case = &report.cases[0];
+        assert_eq!(case.reason, Some(reason));
+        assert_eq!(case.status, CaseStatus::Failed);
+        assert!(!case.comparable && case.samples.is_empty());
+        assert_eq!(case.effective_context_tokens, None);
+        let mut expected = vec![Event::Start(4)];
+        // A test adapter that forgot to prove capacity can still return data,
+        // but the runner must reject that data even when the counts match.
+        if dispatched {
+            expected.push(Event::Measure);
+        }
+        expected.push(Event::Stop);
+        assert_eq!(*fixture.events.lock().unwrap(), expected);
+        assert_eq!(engine.workspace().await.latest_profile_run_id, Some(None));
+    }
+}
+
+#[tokio::test]
+async fn measured_and_baseline_repeat_capacities_remain_one_cohort() {
+    for changed in [Some(1), Some(2), Some(3), Some(6), None] {
+        // Two measured repetitions plus warmup per case, three fresh workers.
+        let fixture = Arc::new(Fixture::default());
+        fixture.target.lock().unwrap().max_context_tokens = 4096;
+        let mut contexts = vec![Some(2048); 9];
+        if let Some(at) = changed {
+            contexts[at] = Some(2049);
+        }
+        *fixture.effective_slots.lock().unwrap() = contexts.into();
+        let engine = InferenceTuning::new(fixture.clone());
+        let request = RunRequest {
+            workload: Workload {
+                repeats: 2,
+                ..Workload::default()
+            },
+            search: Search::Sweep {
+                parameter: Parameter::CpuThreads,
+                alternatives: vec![2],
+            },
+            ..request()
+        };
+        let plan = engine.preview(request.clone()).await.unwrap();
+        let report = engine.run(&plan.id, true, false, &|_| {}).await.unwrap();
+        assert_eq!(report.workload, request.workload);
+        assert_eq!(report.cases.len(), 3);
+        let profile = engine
+            .profile_preview(ProfileRequest::UseCandidate {
+                run_id: report.id.clone(),
+                case_index: 1,
+            })
+            .await;
+        let workspace = engine.workspace().await;
+        if let Some(at) = changed {
+            assert!(profile.is_err());
+            assert_eq!(workspace.latest_profile_run_id, Some(None));
+            assert!(report.cases.iter().all(|entry| !entry.comparable));
+            let failed = &report.cases[at / 3];
+            assert_eq!(failed.status, CaseStatus::Failed);
+            assert_eq!(failed.reason, Some(Unavailable::EffectiveContextChanged));
+            let retained = (at % 3).saturating_sub(1);
+            assert_eq!(failed.samples.len(), retained);
+            assert_eq!(
+                failed.effective_context_tokens,
+                (at % 3 != 0).then_some(2048)
+            );
+            assert!(report.cases[..at / 3]
+                .iter()
+                .all(|entry| entry.effective_context_tokens == Some(2048)
+                    && entry.samples.len() == 2));
+            assert!(report.cases[(at / 3 + 1)..]
+                .iter()
+                .all(|entry| entry.status == CaseStatus::Skipped));
+            let events = fixture.events.lock().unwrap();
+            assert_eq!(events.iter().filter(|&&e| e == Event::Measure).count(), at);
+            assert_eq!(
+                events.iter().filter(|&&e| e == Event::Stop).count(),
+                at / 3 + 1
+            );
+        } else {
+            assert!(profile.is_ok());
+            assert_eq!(workspace.latest_profile_run_id, Some(Some(report.id)));
+            assert!(report
+                .cases
+                .iter()
+                .all(|entry| entry.effective_context_tokens == Some(2048)
+                    && entry.samples.len() == 2
+                    && entry.comparable));
+        }
+    }
 }

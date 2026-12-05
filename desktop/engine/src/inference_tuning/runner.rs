@@ -1,6 +1,6 @@
 use super::{
-    CaseKind, CaseReport, CaseStatus, Plan, Progress, RunReport, Stage, Summary, TuningBackend,
-    TuningSweep, Unavailable, REQUEST_SECONDS, RUN_SECONDS, START_SECONDS,
+    CaseKind, CaseReport, CaseStatus, Plan, Progress, RequestCapacity, RunReport, Stage, Summary,
+    TuningBackend, TuningSweep, Unavailable, REQUEST_SECONDS, RUN_SECONDS, START_SECONDS,
 };
 use std::{future::Future, time::Duration};
 use tokio::{sync::watch, time::Instant};
@@ -91,6 +91,7 @@ async fn case(
     plan: &Plan,
     index: usize,
     window: RunWindow<'_>,
+    cohort: &mut Option<u32>,
 ) -> CaseReport {
     let profile = &plan.cases[index].profile;
     let mut readings = Vec::with_capacity(usize::from(plan.workload.repeats));
@@ -99,6 +100,7 @@ async fn case(
     }
     let deadline = window.limit(START_SECONDS);
     let mut worker_peak_rss_bytes = None;
+    let mut effective_context_tokens = None;
     let result = match owned_phase(
         sweep.start(profile, window.cancel.clone(), deadline),
         interrupt_at(deadline, window.cancel.clone()),
@@ -118,13 +120,23 @@ async fn case(
                     };
                     window.emit(&plan.id, index, plan, stage, readings.len());
                     let deadline = window.limit(REQUEST_SECONDS);
+                    let mut capacity = RequestCapacity::new(
+                        plan.workload,
+                        plan.target.max_context_tokens,
+                        *cohort,
+                    );
                     let raw = bounded(
                         deadline,
                         window.cancel,
-                        worker.measure(plan.workload, window.cancel.clone(), deadline),
+                        worker.measure(&mut capacity, window.cancel.clone(), deadline),
                     )
                     .await?;
+                    let verified = capacity.verified_effective()?;
                     let measured = raw.checked(plan.workload)?;
+                    // The first admitted baseline warmup establishes the
+                    // required slot for subsequent requests and comparisons.
+                    cohort.get_or_insert(verified);
+                    effective_context_tokens = Some(verified);
                     if trial != 0 {
                         readings.push(measured);
                         window.emit(&plan.id, index, plan, Stage::Measuring, readings.len());
@@ -167,6 +179,7 @@ async fn case(
         status,
         reason: result.err(),
         summary: Summary::from_readings(&readings),
+        effective_context_tokens,
         worker_peak_rss_bytes,
         samples: readings,
         comparable: false,
@@ -181,6 +194,7 @@ fn blocked(planned: &super::CasePlan, reason: Unavailable) -> CaseReport {
         reason: Some(reason),
         samples: Vec::new(),
         summary: Summary::from_readings(&[]),
+        effective_context_tokens: None,
         worker_peak_rss_bytes: None,
         comparable: false,
     }
@@ -212,6 +226,7 @@ pub(crate) async fn run(
     )
     .await;
     let mut skip = prepared.as_ref().err().copied();
+    let mut cohort = None;
     for (index, planned) in plan.cases.iter().enumerate() {
         if *cancel.borrow() {
             skip = Some(Unavailable::Cancelled);
@@ -233,13 +248,16 @@ pub(crate) async fn run(
         let Ok(sweep) = &prepared else {
             unreachable!("a failed preparation always skips")
         };
-        let entry = case(&**sweep, &plan, index, window).await;
+        let entry = case(&**sweep, &plan, index, window, &mut cohort).await;
         if matches!(
             entry.reason,
             Some(
                 Unavailable::ActiveService
                     | Unavailable::MemoryReviewChanged
                     | Unavailable::IdentityChanged
+                    | Unavailable::EffectiveContextUnverified
+                    | Unavailable::EffectiveContextTooSmall
+                    | Unavailable::EffectiveContextChanged
                     | Unavailable::WorkerUnavailable
                     | Unavailable::Deadline
                     | Unavailable::Cancelled
@@ -251,20 +269,22 @@ pub(crate) async fn run(
         cases.push(entry);
     }
     drop(prepared);
-    let comparable_baseline = cases
-        .first()
-        .is_some_and(|baseline| baseline.matching(plan.workload))
-        && cases
-            .last()
-            .is_some_and(|last| last.matching(plan.workload));
+    let cancelled = *cancel.borrow();
+    let matching = |entry: &CaseReport| {
+        cohort.is_some()
+            && entry.effective_context_tokens == cohort
+            && entry.matching(plan.workload)
+    };
+    let comparable_baseline =
+        !cancelled && cases.first().is_some_and(matching) && cases.last().is_some_and(matching);
     for entry in &mut cases {
-        entry.comparable = comparable_baseline && entry.matching(plan.workload);
+        entry.comparable = comparable_baseline && matching(entry);
     }
     RunReport {
         id: plan.id,
         target: plan.target,
         workload: plan.workload,
-        cancelled: *cancel.borrow(),
+        cancelled,
         cases,
     }
 }
@@ -299,7 +319,7 @@ pub(crate) fn lay_out(
 #[cfg(test)]
 mod ownership_tests {
     use super::*;
-    use crate::inference_tuning::{AdapterFuture, Sample, TuningWorker, Workload};
+    use crate::inference_tuning::{AdapterFuture, Sample, TuningWorker};
     use std::{
         pin::Pin,
         sync::atomic::{AtomicBool, Ordering},
@@ -312,12 +332,12 @@ mod ownership_tests {
     }
 
     impl TuningWorker for LateWorker {
-        fn measure(
-            &mut self,
-            _: Workload,
+        fn measure<'a>(
+            &'a mut self,
+            _: &'a mut RequestCapacity,
             _: watch::Receiver<bool>,
             _: Instant,
-        ) -> AdapterFuture<'_, Sample> {
+        ) -> AdapterFuture<'a, Sample> {
             panic!("An interrupted start returned a measurable worker")
         }
 

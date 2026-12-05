@@ -1,8 +1,8 @@
 //! Bench-only transport adapter. Not a discovery path. Model/runtime/device
 //! attestation and one-process ownership are supplied by the trusted launcher.
 use super::{
-    llama_protocol, AdapterFuture, Backend, Inventory, Pattern, Profile, Sample, Target,
-    TuningBackend, TuningSweep, TuningWorker, Unavailable, Workload,
+    llama_protocol, AdapterFuture, Backend, Inventory, Pattern, Profile, RequestCapacity, Sample,
+    Target, TuningBackend, TuningSweep, TuningWorker, Unavailable,
 };
 use crate::{
     inference_http::{HttpError, JsonEndpoint, OwnedHttpGrant, OwnedTransport, SseEndpoint},
@@ -83,11 +83,13 @@ impl TuningSweep for LlamaSweep<'_> {
     }
 }
 
+type CachedPrompt = Option<(Pattern, u32, Vec<u32>)>;
+
 struct Worker {
     lease: Box<dyn OwnedLlamaLease>,
     // Immutable per workload in this case; cache only tokenizer output, not
     // inference KV state. Never retain model completion content.
-    cached: Option<(Pattern, u32, Vec<u32>)>,
+    cached: CachedPrompt,
 }
 
 fn classify(error: HttpError) -> Unavailable {
@@ -102,51 +104,85 @@ fn classify(error: HttpError) -> Unavailable {
     }
 }
 
+async fn measure_on_connection(
+    transport: &mut OwnedTransport,
+    alias: &str,
+    cached: &mut CachedPrompt,
+    capacity: &mut RequestCapacity,
+    cancel: &mut watch::Receiver<bool>,
+    deadline: Instant,
+) -> Result<Sample, Unavailable> {
+    // Check on this same owned connection before using even a cached prompt
+    // or starting the measurement clock. Nothing is polled per token.
+    let reported = transport
+        .chat_context_tokens(alias, cancel, deadline)
+        .await
+        .map_err(|error| match error {
+            HttpError::WrongService
+            | HttpError::Stopped
+            | HttpError::Canceled
+            | HttpError::Timeout => classify(error),
+            _ => Unavailable::EffectiveContextUnverified,
+        })?;
+    capacity.attest_effective(reported)?;
+    let workload = capacity.workload();
+    if !cached.as_ref().is_some_and(|(pattern, length, _)| {
+        *pattern == workload.pattern && *length == workload.prompt_tokens
+    }) {
+        let value = transport
+            .post_json(
+                JsonEndpoint::Tokenize,
+                llama_protocol::tokenize_request(workload),
+                128 * 1024,
+                cancel,
+                deadline,
+            )
+            .await
+            .map_err(classify)?;
+        let prompt = llama_protocol::prompt(&value, workload.prompt_tokens)?;
+        *cached = Some((workload.pattern, workload.prompt_tokens, prompt));
+    }
+    let prompt = &cached.as_ref().ok_or(Unavailable::InvalidEvidence)?.2;
+    let body = llama_protocol::completion_request(prompt, workload);
+    let mut completion = llama_protocol::Completion::start(Instant::now());
+    let end = transport
+        .post_sse(
+            SseEndpoint::Completion,
+            body,
+            cancel,
+            deadline,
+            |data, at| {
+                completion
+                    .observe(data, at)
+                    .map_err(|_| HttpError::Protocol)
+            },
+        )
+        .await
+        .map_err(classify)?;
+    completion.finish(end)
+}
+
 impl TuningWorker for Worker {
-    fn measure(
-        &mut self,
-        workload: Workload,
+    fn measure<'a>(
+        &'a mut self,
+        capacity: &'a mut RequestCapacity,
         mut cancel: watch::Receiver<bool>,
         deadline: Instant,
-    ) -> AdapterFuture<'_, Sample> {
+    ) -> AdapterFuture<'a, Sample> {
         Box::pin(async move {
-            let mut transport = OwnedTransport::connect(self.lease.grant(), &mut cancel, deadline)
+            let grant = self.lease.grant();
+            let mut transport = OwnedTransport::connect(grant, &mut cancel, deadline)
                 .await
                 .map_err(classify)?;
-            if !self.cached.as_ref().is_some_and(|(pattern, length, _)| {
-                *pattern == workload.pattern && *length == workload.prompt_tokens
-            }) {
-                let value = transport
-                    .post_json(
-                        JsonEndpoint::Tokenize,
-                        llama_protocol::tokenize_request(workload),
-                        128 * 1024,
-                        &mut cancel,
-                        deadline,
-                    )
-                    .await
-                    .map_err(classify)?;
-                let prompt = llama_protocol::prompt(&value, workload.prompt_tokens)?;
-                self.cached = Some((workload.pattern, workload.prompt_tokens, prompt));
-            }
-            let prompt = &self.cached.as_ref().ok_or(Unavailable::InvalidEvidence)?.2;
-            let body = llama_protocol::completion_request(prompt, workload);
-            let mut completion = llama_protocol::Completion::start(Instant::now());
-            let end = transport
-                .post_sse(
-                    SseEndpoint::Completion,
-                    body,
-                    &mut cancel,
-                    deadline,
-                    |data, at| {
-                        completion
-                            .observe(data, at)
-                            .map_err(|_| HttpError::Protocol)
-                    },
-                )
-                .await
-                .map_err(classify)?;
-            completion.finish(end)
+            measure_on_connection(
+                &mut transport,
+                grant.model_alias(),
+                &mut self.cached,
+                capacity,
+                &mut cancel,
+                deadline,
+            )
+            .await
         })
     }
 
@@ -167,6 +203,7 @@ impl TuningWorker for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inference_tuning::Workload;
     use std::{net::Ipv4Addr, time::Duration};
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -192,7 +229,12 @@ mod tests {
             stream.set_nodelay(true).unwrap();
             let mut stream = BufReader::new(stream);
             let mut line = String::new();
-            for expected in ["GET /v1/models", "POST /tokenize", "POST /completion"] {
+            for expected in [
+                "GET /v1/models",
+                "GET /props",
+                "POST /tokenize",
+                "POST /completion",
+            ] {
                 line.clear();
                 stream.read_line(&mut line).await.unwrap();
                 assert!(line.starts_with(expected), "{line:?}");
@@ -215,6 +257,11 @@ mod tests {
                 stream.read_exact(&mut request_body).await.unwrap();
                 let (body, content_type) = if expected == "GET /v1/models" {
                     (r#"{"data":[{"id":"local-fixture"}]}"#, "application/json")
+                } else if expected == "GET /props" {
+                    (
+                        r#"{"model_alias":"local-fixture","default_generation_settings":{"n_ctx":2048}}"#,
+                        "application/json",
+                    )
                 } else if expected == "POST /tokenize" {
                     let input: serde_json::Value = serde_json::from_slice(&request_body).unwrap();
                     assert_eq!(input["parse_special"], false);
@@ -269,13 +316,19 @@ mod tests {
             cached: None,
         };
         let workload = Workload::default();
+        let mut capacity = RequestCapacity::new(workload, 4096, None);
         let check = worker
-            .measure(workload, cancel, Instant::now() + Duration::from_secs(4))
+            .measure(
+                &mut capacity,
+                cancel,
+                Instant::now() + Duration::from_secs(4),
+            )
             .await
             .unwrap()
             .checked(workload)
             .unwrap();
         service.await.unwrap();
+        assert_eq!(capacity.verified_effective(), Ok(2048));
         assert!(
             check.first_token_ms.unwrap() > 0.0 && check.first_token_ms == check.first_output_ms
         );
@@ -287,3 +340,7 @@ mod tests {
         assert_eq!(worker.process_peak_rss().await.unwrap(), None);
     }
 }
+
+#[cfg(test)]
+#[path = "measure_order_tests.rs"]
+mod measure_order_tests;
