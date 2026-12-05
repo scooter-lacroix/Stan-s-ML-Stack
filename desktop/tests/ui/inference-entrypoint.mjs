@@ -191,6 +191,56 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         if(compactionFixture)chatId=null;
       }
     };
+    let detachedOrdinary=null;
+    if(compactionFixture){
+      api.holdDetachedOrdinary=()=>{
+        if(detachedOrdinary||measurement||!api.stream||!chatId)throw Error("Expected the original ordinary chat.");
+        detachedOrdinary={id:chatId,stream:api.stream,stop:null,drained:false};
+      };
+      api.admitDetachedSuccessor=()=>{
+        if(!detachedOrdinary||!api.start||current.phase!=="stopped")throw Error("The successor needs a deliberate Start after the old worker stopped.");
+        const {request,resolve}=api.start,id="b".repeat(32);
+        current={...service("ready",3,request.modelId),id};api.watch.onmessage(current);
+        api.start=null;resolve({...service("starting",0,request.modelId),id});
+      };
+      api.detachedOrdinaryStopReady=()=>Boolean(detachedOrdinary?.stop);
+      api.replyDetachedOrdinaryStop=outcome=>{
+        const pending=detachedOrdinary?.stop;
+        if(!pending)throw Error("No exact detached Stop.");
+        detachedOrdinary.stop=null;
+        if(outcome==="lost")pending.reject(Error("The old Cancel Invoke did not return."));
+        else pending.resolve(outcome);
+      };
+      api.drainDetachedOrdinary=()=>{
+        if(!detachedOrdinary||api.stream!==detachedOrdinary.stream||chatId!==detachedOrdinary.id)
+          throw Error("Only the exact old ordinary slot may drain.");
+        api.stream=null;chatId=null;detachedOrdinary.drained=true;
+      };
+      api.detachedOrdinaryEvent=kind=>{
+        const old=detachedOrdinary;
+        if(!old)throw Error("No exact old ordinary Channel.");
+        if(kind==="wrong"){
+          old.stream.events.onmessage({requestId:"chat-"+"9".repeat(32),kind:"cancelled",detail:"The local request was canceled."});
+          return;
+        }
+        if(kind==="malformed"){
+          old.stream.events.onmessage({requestId:old.id,kind:"done",finishReason:"unexpected"});
+          return;
+        }
+        if(!old.drained)throw Error("Native cleanup has not been witnessed.");
+        old.stream.events.onmessage(kind==="done"?{requestId:old.id,kind,finishReason:"stop"}:
+          {requestId:old.id,kind,detail:"The local request was canceled."});
+      };
+      api.settleDetachedOrdinaryStream=outcome=>{
+        const old=detachedOrdinary;
+        if(!old)throw Error("No exact old stream Invoke.");
+        if(outcome==="lost")old.stream.reject(Error("The old Stream Invoke did not return."));
+        else {
+          if(!old.drained)throw Error("Native cleanup has not been witnessed.");
+          old.stream.resolve(null);
+        }
+      };
+    }
     if(compactionFixture) api.conflictingChatFormat=()=>{
       // A service's verified framing is immutable. Test a conflicting
       // observation without changing the canonical fixture service.
@@ -438,7 +488,10 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         case "inference_chat_begin": {
           if(args.request.serviceId!==current?.id||current.phase!=="ready"||Object.hasOwn(args.request,"url"))break;
           const compact=args.context;
-          if(compactionFixture&&chatId)break;
+          if(compactionFixture&&chatId){
+            if(detachedOrdinary?.id===chatId)throw Error("Finish or cancel the current chat request first.");
+            break;
+          }
           if(compact&&(!compactionFixture||!["measure","sendReviewed"].includes(compact.kind)))break;
           if(api.checkChatEnvelope&&!compact) {
             const encoded=new TextEncoder().encode(JSON.stringify({model:"fixture-owner",messages:args.request.messages,
@@ -472,6 +525,10 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           return new Promise((resolve,reject)=>{api.stream={resolve,reject,events:args.events};});
         case "inference_chat_cancel":
           if(args.requestId!==chatId)return "notActive";
+          if(detachedOrdinary?.id===args.requestId) {
+            if(detachedOrdinary.stop)throw Error("The old Stop was dispatched twice.");
+            return new Promise((resolve,reject)=>{detachedOrdinary.stop={resolve,reject};});
+          }
           if(loseNextChatCancel){
             loseNextChatCancel=false;
             throw Error("The fixture Cancel did not reach native.");
@@ -2482,6 +2539,117 @@ try{
     assert.deepEqual(await calls(page,"inference_service_status"),[["inference_service_status",null]]);
     assert.deepEqual(await calls(page,"inference_chat_begin"),[]);
   });
+  for(const order of ["channel-first","invoke-first","no-valid-terminal"]){
+    await test("ordinary-abandoned-chat-drains-only-on-owned-proof-"+order,{route:"playground",ready:true,compactionFixture:true},
+      async ({page})=>{
+        const begin="inference_chat_begin",stream="inference_chat_stream",cancel="inference_chat_cancel";
+        const status=page.locator("#inference-chat-status"),route=page.locator("#inference-chat-route-status");
+        const input=prompt(page),send=task(page),error=page.locator("#inference-chat-error");
+        const bId="b".repeat(32),bModel="gguf-"+(24).toString(16).padStart(64,"0");
+        await route.filter({hasText:/Inference-Fixture-25.*Ready for prompts/}).waitFor();
+        await input.fill("Only the old runtime may see this prompt.");
+        await send.press("Enter");
+        await expectCalls(page,stream,1);
+        await fire(page,"chat","start");
+        await fire(page,"chat","delta","Only the old runtime's partial output.");
+        await text(page,"Only the old runtime's partial output.").waitFor();
+        await fire(page,"holdDetachedOrdinary");
+        const [,oldStream]= (await calls(page,stream))[0];
+        await role(page,"Open Inference services","link").press("Enter");
+        await head(page,"Inference services").waitFor();
+        await role(page,"Stop service").press("Enter");
+        await text(page.locator("#inference-service-state-title"),"Stopping").waitFor();
+        await fire(page,"service","stopped",4);
+        await text(page.locator("#inference-service-state-title"),"Stopped").waitFor();
+        assert.deepEqual(await calls(page,"inference_service_stop"),[["inference_service_stop",{id:serviceID}]]);
+        const picker=model(page),review=role(page,"Review service launch");
+        await page.waitForFunction(id=>Array.from(document.querySelector("#inference-launch-model")?.options??[]).some(row=>row.value===id),bModel);
+        await picker.press("End");
+        assert.equal(await picker.inputValue(),bModel);
+        await page.locator("#inference-launch-review:enabled").waitFor();
+        await review.press("Enter");
+        const start=role(role(page,"Review service launch","dialog"),"Start local service");
+        await page.locator("#inference-review-start:enabled").waitFor();
+        await start.press("Enter");
+        await expectCalls(page,"inference_service_start",1);
+        assert.equal((await calls(page,"inference_service_start"))[0][1].request.modelId,bModel);
+        await fire(page,"admitDetachedSuccessor");
+        await role(page,"Open Playground","link").press("Enter");
+        await head(page,"Playground").waitFor();
+        await route.filter({hasText:/Inference-Fixture-24.*Ready for prompts/}).waitFor();
+        await page.waitForFunction(()=>window.inferenceQa.detachedOrdinaryStopReady());
+        assert.deepEqual(await calls(page,cancel),[[cancel,{requestId:oldStream.requestId}]]);
+        const bPrompt="A new prompt for the new owned runtime.";
+        await input.fill(bPrompt);
+        const waiting="Waiting for the previous request to be released…";
+        const unavailable=async()=>{
+          await text(status,waiting).waitFor();
+          assert.equal(await send.getAttribute("aria-disabled"),"true");
+          assert.equal(await input.inputValue(),bPrompt);
+          assert.equal(await error.textContent(),"");
+          assert.equal((await calls(page,begin)).length,1);
+        };
+        await unavailable();
+        await fire(page,"detachedOrdinaryEvent","wrong");
+        await fire(page,"detachedOrdinaryEvent","malformed");
+        if(order==="no-valid-terminal"){
+          await fire(page,"settleDetachedOrdinaryStream","lost");
+          await settle(page);
+          await unavailable();
+          assert.equal(await focused(input),true);
+          assert.equal(await page.locator("#inference-chat-transcript li").count(),0);
+          // The existing Cancel Invoke fallback does not certify a drain.
+          // If native still owns A, an explicit B retry gets a refusal.
+          await fire(page,"replyDetachedOrdinaryStop","lost");
+          await page.waitForFunction(()=>document.querySelector("#inference-chat-send")?.getAttribute("aria-disabled")==="false");
+          await send.press("Enter");
+          await error.filter({hasText:"Finish or cancel the current chat request first."}).waitFor();
+          assert.equal(await input.inputValue(),bPrompt);
+          assert.equal(await page.locator("#inference-chat-transcript li").count(),0);
+          assert.equal((await calls(page,begin)).length,2);
+          assert.equal((await calls(page,stream)).length,1);
+          assert.deepEqual(await calls(page,cancel),[[cancel,{requestId:oldStream.requestId}]]);
+          return;
+        }
+        await fire(page,"drainDetachedOrdinary");
+        if(order==="invoke-first"){
+          await fire(page,"settleDetachedOrdinaryStream","ok");
+          await settle(page);
+          await unavailable();
+        }
+        await fire(page,"detachedOrdinaryEvent",order==="invoke-first"?"done":"cancelled");
+        await page.waitForFunction(()=>document.querySelector("#inference-chat-send")?.getAttribute("aria-disabled")==="false");
+        assert.equal(await focused(input),true);
+        await send.press("Enter");
+        await expectCalls(page,stream,2);
+        assert.deepEqual((await calls(page,begin)).at(-1),[begin,{request:{
+          serviceId:bId,messages:[{role:"user",content:bPrompt}],settings:{}
+        }}]);
+        await fire(page,"chat","start");
+        await fire(page,"chat","delta","The successor stream remains independent.");
+        await text(page,"The successor stream remains independent.").waitFor();
+        const unsent="Another draft, not yet sent.";
+        await input.fill(unsent);
+        // Duplicates for A and either late normal transport outcome must not
+        // finish B, move focus, clear its draft, or touch its release counter.
+        await fire(page,"detachedOrdinaryEvent","cancelled");
+        if(order==="channel-first")await fire(page,"settleDetachedOrdinaryStream","ok");
+        await fire(page,"chat","done",undefined,"stop");
+        await text(status,"Response finished.").waitFor();
+        if(order==="channel-first") {
+          assert.equal(await page.evaluate(()=>window.inferenceQa.detachedOrdinaryStopReady()),true);
+          await fire(page,"replyDetachedOrdinaryStop","lost");
+        } else await fire(page,"replyDetachedOrdinaryStop","stopRequested");
+        await settle(page);
+        assert.equal(await input.inputValue(),unsent);
+        assert.equal(await focused(input),true);
+        assert.equal(await error.textContent(),"");
+        assert.equal(await send.getAttribute("aria-disabled"),"false");
+        assert.equal(await page.locator("#inference-chat-transcript li").count(),2);
+        assert.equal(await text(page,"Only the old runtime's partial output.").count(),0);
+        assert.deepEqual(await calls(page,cancel),[[cancel,{requestId:oldStream.requestId}]]);
+      });
+  }
   for(const order of ["observation-first","reply-first","terminal-first","ack-only"]){
     await test("launch-authority-"+order,{route:"services",workedExample:true},async ({page})=>{
       await head(page,"Inference services").waitFor();

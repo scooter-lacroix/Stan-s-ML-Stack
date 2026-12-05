@@ -305,6 +305,36 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
       if (nodes) flush(); else collapseChunks(current);
     } else if (nodes&&!paintTimer) paintTimer=requestAnimationFrame(flush);
   }
+  function releaseAbandonedStream(ticket) {
+    if(!ticket.pending)return;
+    ticket.pending=false;
+    --releasing;
+    statePaint();
+  }
+  function stopAbandonedStream(ticket) {
+    // The old Cancel Invoke has always gated the renderer, not native chat
+    // admission. Keep that fallback without interpreting its reply as proof.
+    // This continuation owns only the ticket, not the old prompt or reply.
+    void wire.cancel(ticket.requestId).catch(()=>{}).finally(()=>releaseAbandonedStream(ticket));
+  }
+  function observeAbandonedStream(ticket,event) {
+    if(!ticket?.pending||event.measurement!==undefined)return;
+    const {kind,text,detail,finishReason}=event;
+    if(kind==="start"&&text===undefined&&detail===undefined&&finishReason===undefined) {
+      ticket.started=true;
+      return;
+    }
+    if(!ticket.started)return;
+    if(kind==="delta") {
+      if(typeof text==="string"&&text.length>0)ticket.hadOutput=true;
+      return;
+    }
+    if(text!==undefined)return;
+    const done=kind==="done"&&detail===undefined&&["stop","length","content_filter"].includes(finishReason);
+    const failed=finishReason===undefined&&boundedString(detail,600)&&detail.trim()&&
+      (kind==="failed"||kind==="cancelled"||kind==="contextRefused"&&!ticket.hadOutput);
+    if(done||failed)releaseAbandonedStream(ticket);
+  }
   function abandon() {
     const old=job;
     job=null;
@@ -314,10 +344,16 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     if (old.requestId&&!old.cancelSent) {
       old.cancelSent=true;
       ++releasing;
-      void wire.cancel(old.requestId).catch(()=>{}).finally(()=>{
-        --releasing;
-        statePaint();
-      });
+      if(old.dispatched){
+        const ticket={requestId:old.requestId,pending:true,started:old.started,hadOutput:old.received!==0};
+        old.abandonedStream=ticket;
+        stopAbandonedStream(ticket);
+      }else{
+        void wire.cancel(old.requestId).catch(()=>{}).finally(()=>{
+          --releasing;
+          statePaint();
+        });
+      }
     }
   }
   function clearMemory({keepComposer=false}={}) {
@@ -420,7 +456,11 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     if (!current.cancelWanted) statePaint();
   }
   function receive(current,event) {
-    if (job!==current||event?.requestId!==current.requestId) return;
+    if(event?.requestId!==current.requestId)return;
+    if(job!==current){
+      observeAbandonedStream(current.abandonedStream,event);
+      return;
+    }
     switch (event.kind) {
       case "start":
         if (current.started) {protocolFailure(current,"The local runtime returned duplicate stream headers.");break;}

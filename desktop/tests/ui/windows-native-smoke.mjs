@@ -17,6 +17,7 @@ const catalog = {
   ]
 };
 const hipGeneration="generation-A9z0V1q2KsA6xp7L";
+const hipAbsent={id:catalog.components[0].id,status:"notInstalled",location:null,detail:"No managed SDK is selected."};
 const findings=[
   {id:"hip-fixture",status:"present",detail:"Found native SDK files, compute was not checked.",location:"C:/Fixture/RustyStack/HIP",managedGeneration:hipGeneration,selectionRevision:"initial"},
   {id:"launcher-fixture",status:"incomplete",detail:"Native launcher files need attention."},
@@ -34,7 +35,9 @@ async function inspectComponent(page,name) {
 export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOverflow}) {
   const route=(page,name)=>page.getByRole("navigation").getByRole("link",{name,exact:true}).click();
   const countCalls=(page,name)=>page.evaluate(name=>window.fixtureCalls.filter(([called])=>called===name).length,name);
-  const page=await newPage({viewport:{width:1000,height:700}},{platform:"windows",native:catalog,nativeFindings:findings,nativeDiscoverError:true});
+  const page=await newPage({viewport:{width:1000,height:700}},{platform:"windows",native:catalog,
+    nativeFindings:findings,nativeFindingsAt:{3:[hipAbsent],4:[findings[0]]},
+    nativeDiscoverError:true,deferNativeApply:true});
   try {
     await page.goto(origin+"/");
     const picker=page.getByLabel("Execution target");
@@ -74,7 +77,11 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     await audit(page,"Windows native wide inspector");
     await screenshot(page,"library-wide-native");
     await page.setViewportSize({width:1000,height:700});
-    const install=sdkDetail.getByRole("button",{name:"Install Windows HIP SDK fixture"});
+    const install=sdkDetail.getByRole("button",{name:catalog.components[0].installLabel,exact:true});
+    assert.equal(await install.count(),0,"A registered selection cannot be reinstalled in place.");
+    const check=page.locator("#library-native-action").getByRole("button",{name:"Check this PC",exact:true});
+    await check.press("Enter");
+    await sdk.locator(".library-row-status").getByText("Not installed",{exact:true}).waitFor();
     await install.focus();
     await page.keyboard.press("Enter");
     const dialog=page.getByRole("dialog",{name:"Review native install"});
@@ -92,14 +99,20 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     await install.click();
     await page.evaluate(()=>document.querySelector("dialog [data-native-action=apply]").click());
     assert.equal(await countCalls(page,"windows_native_apply"),0,"Synthetic clicks must not confirm installs");
-    await dialog.getByRole("button",{name:"Confirm install"}).click();
+    await dialog.getByRole("button",{name:"Confirm install",exact:true}).click();
+    await page.waitForFunction(()=>typeof window.finishNativeApply==="function");
+    await page.evaluate(({generation,location})=>window.finishNativeApply({ok:true,
+      summary:"Fixture wrote approved per-user files.",managedGeneration:generation,location}),
+      {generation:hipGeneration,location:findings[0].location});
     await page.getByText("Installer reported success",{exact:true}).waitFor();
     await sdk.locator(".library-row-status").getByText("Install reported",{exact:true}).waitFor();
     assert.equal(await sdk.locator(".library-row-status").getByText("Verification passed",{exact:true}).count(),0);
     const hipVerify=sdkDetail.getByRole("button",{name:"Verify Windows HIP SDK fixture"});
     assert.equal(await hipVerify.isDisabled(),true,"Installer status cannot authorize a Verify without discovery.");
-    await page.getByRole("button",{name:"Check this PC",exact:true}).click();
+    await check.press("Enter");
     await hipVerify.click();
+    await page.waitForFunction(()=>typeof window.finishNativeApply==="function");
+    await page.evaluate(()=>window.finishNativeApply());
     await sdk.locator(".library-row-status").getByText("Verification passed",{exact:true}).waitFor();
     assert.deepEqual(await page.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="windows_native_apply")),[
       ["windows_native_apply",{id:"hip-fixture",operation:"install"}],
@@ -123,6 +136,9 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     assert.equal(await page.locator("[data-native-card]").count(),0);
     await verifyLibraryFilterStatus(page,hostLibraryFilters);
   } finally { await page.close(); }
+
+  await verifyRegisteredSelectionAfterLostInstall({newPage,origin});
+  await verifyReportedInstallRecheck({newPage,origin});
 
   const malformed=await newPage({viewport:{width:1000,height:700}},{
     platform:"windows",native:catalog,nativeFindings:findings,malformedNativeDiscoveryAt:1,
@@ -689,6 +705,196 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
 }
 
 const generation = "generation-P9z0V1q2KsA6xp7L";
+// Each page has its own fixture bridge. The fresh bridge's selected receipt
+// represents the same installation having registered before its reply was lost.
+async function verifyRegisteredSelectionAfterLostInstall({newPage,origin}) {
+  const recipe=catalog.components[0],selected=findings[0];
+  const button=(root,name)=>root.getByRole("button",{name,exact:true});
+  const check=page=>button(page.locator("#library-native-action"),"Check this PC");
+  const nativeCalls=page=>page.evaluate(()=>window.fixtureCalls.filter(([command])=>command.startsWith("windows_native_"))
+    .map(([command,args])=>args===undefined?[command]:[command,args]));
+  const active=locator=>locator.evaluate(element=>element===document.activeElement);
+  const checked=["windows_native_discover"];
+  const content=origin+"/#components";
+  const bridge={platform:"windows",smoke:false,native:{schema:1,components:[recipe]}};
+  for (const width of [600,1440]) {
+    const viewport={width,height:width===600?480:900};
+    const before=await newPage({viewport,reducedMotion:"reduce"},{...bridge,
+      nativeFindings:[hipAbsent],deferNativeApply:true});
+    try {
+      await before.goto(content);
+      await check(before).press("Enter");
+      const detail=await inspectComponent(before,recipe.name);
+      await detail.getByRole("list",{name:"Verification status",exact:true}).getByText("Not installed",{exact:true}).waitFor();
+      await button(detail,recipe.installLabel).press("Enter");
+      const review=before.getByRole("dialog",{name:"Review native install",exact:true});
+      assert.equal(await active(button(review,"Cancel")),true);
+      await button(review,"Confirm install").press("Enter");
+      await before.waitForFunction(()=>typeof window.finishNativeApply==="function");
+      await before.evaluate(()=>window.finishNativeApply("lost"));
+      const report=before.getByRole("region",{name:"Last native operation",exact:true});
+      await report.getByText("Install outcome unconfirmed",{exact:true}).waitFor();
+      assert.equal(await button(detail,recipe.installLabel).count(),0);
+      assert.deepEqual(await nativeCalls(before),[checked,["windows_native_apply",{id:recipe.id,operation:"install"}]]);
+    } finally { await before.close(); }
+
+    const after=await newPage({viewport,reducedMotion:"reduce"},{...bridge,nativeFindings:[selected],deferNativeDiscovery:true});
+    try {
+      const beginCheck=async()=>{
+        await check(after).press("Enter");
+        await after.waitForFunction(()=>typeof window.finishNativeDiscovery==="function");
+      };
+      const finishCheck=()=>after.evaluate(()=>{
+        const finish=window.finishNativeDiscovery;
+        delete window.finishNativeDiscovery;
+        finish();
+      });
+      await after.goto(content);
+      await check(after).waitFor();
+      assert.deepEqual(await nativeCalls(after),[],"A separate load must not auto-check, verify or retry an install.");
+      await beginCheck();
+      await finishCheck();
+      const detail=await inspectComponent(after,recipe.name);
+      const proof=detail.getByRole("list",{name:"Verification status",exact:true});
+      const install=button(detail,recipe.installLabel), verify=button(detail,"Verify "+recipe.name);
+      const deactivate=button(detail,"Deactivate "+recipe.name);
+      await proof.getByText("Detected",{exact:true}).waitFor();
+      assert.equal(await install.count(),0,"Do not offer a fresh install for the positive registered receipt.");
+      assert.equal(await verify.isEnabled(),true);
+      assert.equal(await deactivate.isEnabled(),true);
+      await beginCheck();
+      await proof.getByText("Last checked; refresh required",{exact:true}).waitFor();
+      assert.equal(await install.count(),0,"A pending check cannot re-expose Install for the last known registered selection.");
+      assert.equal(await verify.isDisabled(),true);
+      assert.equal(await deactivate.count(),0);
+      assert.deepEqual(await nativeCalls(after),[checked,checked],"Refresh cannot apply, verify or deactivate while pending.");
+      await finishCheck();
+      await proof.getByText("Detected",{exact:true}).waitFor();
+      assert.equal(await install.count(),0);
+      assert.equal(await verify.isEnabled(),true);
+      assert.equal(await deactivate.isEnabled(),true);
+      await verify.press("Enter");
+      await proof.getByText("Verification passed",{exact:true}).waitFor();
+      assert.equal(await install.count(),0);
+      await deactivate.press("Enter");
+      const review=after.getByRole("dialog",{name:"Review native removal",exact:true});
+      await review.getByText(selected.location,{exact:true}).waitFor();
+      await review.getByText(selected.managedGeneration,{exact:true}).waitFor();
+      assert.equal(await active(button(review,"Cancel")),true);
+      await after.keyboard.press("Escape");
+      await review.waitFor({state:"hidden"});
+      assert.equal(await active(deactivate),true);
+      await proof.getByText("Verification passed",{exact:true}).waitFor();
+      assert.deepEqual(await nativeCalls(after),[checked,checked,["windows_native_apply",
+        {id:recipe.id,operation:"verify",generation:selected.managedGeneration}]]);
+    } finally { await after.close(); }
+  }
+}
+
+async function verifyReportedInstallRecheck({newPage,origin}) {
+  const [recipe,other]=catalog.components;
+  const otherPresent={id:other.id,status:"present",location:"C:/Fixture/launcher/payload",
+    managedGeneration:"generation-B9z0V1q2KsA6xp7L",selectionRevision:"initial"};
+  const inconclusive={id:recipe.id,status:"incomplete",location:null,detail:"Fixture could not inspect the current registration."};
+  const button=(root,name)=>root.getByRole("button",{name,exact:true});
+  const readCalls=page=>page.evaluate(()=>window.fixtureCalls.filter(([name])=>name!=="startup")
+    .map(([name,args])=>args===undefined?[name]:[name,args]));
+  const checked=["windows_native_discover"];
+  for (const width of [600,1440]) {
+    const published=width===600;
+    const receipt={ok:true,location:findings[0].location,managedGeneration:hipGeneration,
+      summary:published?"Fixture registered the native SDK.":recipe.name+" is already registered.",
+      detail:published?"The initial SDK registration completed.":"No download or duplicate installation was started."};
+    const eventual=published?hipAbsent:findings[0];
+    const viewport={width,height:published?480:900},page=await newPage({viewport,reducedMotion:"reduce"},{
+      platform:"windows",smoke:false,native:catalog,nativeFindings:[hipAbsent,otherPresent],deferNativeApply:true,
+      nativeFindingsAt:{2:[inconclusive],4:[eventual]},nativeDiscoveryFailureAt:3});
+    try {
+      await page.goto(origin+"/#components");
+      const check=button(page.locator("#library-native-action"),"Check this PC");
+      const nav=page.getByRole("navigation",{name:"Workspace",exact:true});
+      const visit=async name=>{
+        await nav.getByRole("link",{name,exact:true}).press("Enter");
+        await page.getByRole("heading",{name:name==="Workspace"?"Control room":"Component library",exact:true,level:1}).waitFor();
+      };
+      await check.press("Enter");
+      const detail=await inspectComponent(page,recipe.name);
+      const proof=detail.getByRole("list",{name:"Verification status",exact:true});
+      const install=button(detail,recipe.installLabel),verify=button(detail,"Verify "+recipe.name);
+      const deactivate=button(detail,"Deactivate "+recipe.name);
+      const blocked=async()=>{
+        await proof.getByText("Install reported",{exact:true}).waitFor();
+        assert.equal(await install.count(),0,"A reported install must not offer duplicate approval.");
+        assert.equal(await deactivate.count(),0);
+        assert.equal(await verify.isDisabled(),true);
+      };
+      const review=page.getByRole("dialog",{name:"Review native install",exact:true});
+      await proof.getByText("Not installed",{exact:true}).waitFor();
+      await install.press("Enter");
+      assert.equal(await button(review,"Cancel").evaluate(node=>node===document.activeElement),true);
+      await button(review,"Confirm install").press("Enter");
+      await page.waitForFunction(()=>typeof window.finishNativeApply==="function");
+      await page.evaluate(receipt=>window.finishNativeApply(receipt),receipt);
+      const report=page.getByRole("region",{name:"Last native operation",exact:true});
+      await report.getByText("Installer reported success",{exact:true}).waitFor();
+      assert.equal(await report.getByText("Install outcome unconfirmed",{exact:true}).count(),0);
+      await blocked();
+      const requested=[checked,["windows_native_apply",{id:recipe.id,operation:"install"}]];
+      assert.deepEqual(await readCalls(page),requested);
+      await button(report,"Check this PC before verifying").press("Enter");
+      await detail.getByText(inconclusive.detail,{exact:true}).waitFor();
+      await blocked();
+      requested.push(checked);
+      assert.deepEqual(await readCalls(page),requested);
+
+      const unrelated=await inspectComponent(page,other.name);
+      await button(unrelated,"Verify "+other.name).press("Enter");
+      await page.waitForFunction(()=>typeof window.finishNativeApply==="function");
+      await page.evaluate(()=>window.finishNativeApply());
+      await unrelated.getByText("Verification passed",{exact:true}).waitFor();
+      requested.push(["windows_native_apply",{id:other.id,operation:"verify",generation:otherPresent.managedGeneration}]);
+      await inspectComponent(page,recipe.name);
+      await blocked();
+      assert.equal(await report.getByText("Installer reported success",{exact:true}).count(),0);
+
+      await visit("Workspace");
+      const target=page.locator("#view").getByRole("combobox",{name:"Execution target",exact:true});
+      assert.equal(await target.getAttribute("id"),"windows-execution-target");
+      await target.selectOption("wsl2");
+      await page.waitForFunction(()=>document.querySelector("#announcement")?.textContent===
+        "Existing WSL 2 selected. Review the connection before starting a check.");
+      await target.selectOption("native");
+      await page.waitForFunction(()=>document.querySelector("#announcement")?.textContent==="Windows (this PC) selected.");
+      await visit("Components");
+      await inspectComponent(page,recipe.name);
+      await blocked();
+      const calls=await readCalls(page);
+      assert.deepEqual(calls.slice(0,-1),requested);
+      assert.equal(calls.at(-1)?.[0],"wsl_disconnect","Switching back does not start or check WSL.");
+      requested.push(calls.at(-1));
+
+      await check.press("Enter");
+      await page.locator("#library-native-context").getByText("Fixture refresh failed.",{exact:true}).waitFor();
+      await blocked();
+      requested.push(checked);
+      await check.press("Enter");
+      await proof.getByText(published?"Not installed":"Detected",{exact:true}).waitFor();
+      requested.push(checked);
+      if (published) {
+        await install.press("Enter");
+        assert.equal(await button(review,"Cancel").evaluate(node=>node===document.activeElement),true);
+        await page.keyboard.press("Escape");
+        assert.equal(await install.evaluate(node=>node===document.activeElement),true);
+      } else {
+        assert.equal(await install.count(),0);
+        assert.equal(await verify.isEnabled(),true);
+        assert.equal(await deactivate.isEnabled(),true);
+      }
+      assert.deepEqual(await readCalls(page),requested,"Every recheck and verification is explicit, and an absent result needs fresh consent.");
+    } finally { await page.close(); }
+  }
+}
+
 const graphicsRecipe = {
   id:"amd-nr-stage",name:"AMD NR offline graphics stage",version:"1.0",category:"Gaming",
   summary:"Processes explicitly selected local PFM files.",source:"Verified component fixture",

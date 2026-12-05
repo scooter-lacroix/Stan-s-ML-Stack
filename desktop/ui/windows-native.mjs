@@ -153,7 +153,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   const recipes=recipesFrom(startup);
   const foundations=[...recipes.values()].filter(recipe=>recipe.category.toLowerCase()==="foundation");
   const guide=readGuide();
-  const verified=new Map(), recoveryRefresh=new Set(), selectionRecheck=new Set(), installRecheck=new Set();
+  const verified=new Map(), recoveryRefresh=new Set(), selectionRecheck=new Set(), installRecheck=new Map();
   let discovery=new Map(),query="",loadState="idle",loadError="",revision=0,recoveryCount=0;
   let job=null,latest=null,confirmation=null,mountedRoute=null,stageCreditsOpen=false;
   let nativeLibrary=null,nativeCategory="",libraryAction="",libraryContext="",mountedGuide=null;
@@ -185,7 +185,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (inventoryNeedsRefresh()) return {title:"Native inventory needs a refresh",detail:"A Windows component operation invalidated part of the last check. Other observations are still available in Components.",tone:"gold"};
     if (loadState==="ready" && (recoveryCount || recoveryRefresh.size)) return {title:"Native removal recovery needed",detail:"See Components for recovery evidence and what is safe to do next.",tone:"gold"};
     if (selectionRecheck.size) return {title:"Native selection needs a fresh check",detail:"Use Check this PC before taking another action on affected components.",tone:"gold"};
-    if (installRecheck.size) return {title:"Native install needs a fresh check",detail:"Use Check this PC to see the affected component’s current state before retrying.",tone:"gold"};
+    if (installRecheck.size) return {title:"Native install needs a fresh check",detail:"Use Check this PC to see the affected component’s current state before taking another action.",tone:"gold"};
     if (loadState==="ready") return {title:"Native discovery complete",detail:"Detected components are not necessarily verified. Run an individual verification where available.",tone:"ok"};
     if (recoveryRefresh.size) return {title:"Native selection needs a fresh check",detail:"Use Check this PC before taking another action on affected components.",tone:"gold"};
     return {title:"Ready to check this PC",detail:"This looks only at Windows (this PC). WSL packages do not count as Windows installations.",tone:"neutral"};
@@ -212,10 +212,17 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     }
     return status;
   }
-  const mayInstall = recipe => available && loadState!=="error" && Boolean(recipe?.installLabel && !recipe.installUnavailable && recipe.source && recipe.scope)
-    && !isRecoveryStatus(discovery.get(recipe.id)?.status) && !recoveryRefresh.has(recipe.id) &&
+  function mayInstall(recipe) {
+    if (!available || loadState==="error" || !recipe?.installLabel || recipe.installUnavailable ||
+        !recipe.source || !recipe.scope) return false;
+    const status=discovery.get(recipe.id)?.status;
+    // The installer cannot replace a registered selection. Offer its existing
+    // Verify/Deactivate actions instead of a no-op that discards discovery.
+    return status!=="present" &&
+      !isRecoveryStatus(status) && !recoveryRefresh.has(recipe.id) &&
       !selectionRecheck.has(recipe.id) && !installRecheck.has(recipe.id) &&
       (recipe.id!==graphicsId||!graphicsNeedsDiscovery);
+  }
   const checking = () => loadState==="loading" || Boolean(job);
   function managed(recipe) {
     if (loadState!=="ready") return null;
@@ -287,7 +294,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         }
         if (isRecoveryStatus(status)) recoveries++;
         // A validated recovery observation hands off to the existing recovery
-        // gate. An incomplete or blocked scan does not resolve an install.
+        // gate. An incomplete or blocked scan clears neither install hold.
         if (installPending && (status==="present" || status==="notInstalled" || hasRecoveryLocation(status))) {
           (confirmedInstalls??=[]).push(finding.id);
         }
@@ -324,7 +331,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     loadState="idle"; loadError=""; recoveryCount=0;
     // Switching to WSL discards native evidence, not the need to recheck
     // unresolved recipes on this same Windows PC. Keep only their recipe IDs;
-    // an unconfirmed Windows install likewise still needs a fresh check.
+    // an install receipt still needs a fresh check, whether reported or unknown.
     for (const [id,finding] of discovery) if (isRecoveryStatus(finding.status)) recoveryRefresh.add(id);
     discovery.clear(); verified.clear(); latest=null;
     leaveNativeReview();
@@ -332,7 +339,9 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   }
   function proofsFor(recipe) {
     if (selectionRecheck.has(recipe.id)) return [{label:"Check this PC before taking another action",tone:"gold"}];
-    if (loadState!=="ready" && discovery.has(recipe.id)) return [{label:"Last checked; refresh required",tone:"gold"}];
+    const finding=discovery.get(recipe.id), installCheck=installRecheck.get(recipe.id);
+    if (installCheck==="reported" && !isRecoveryStatus(finding?.status)) return [{label:"Install reported",tone:"gold"}];
+    if (loadState!=="ready" && finding) return [{label:"Last checked; refresh required",tone:"gold"}];
     if (recipe.id===graphicsId) {
       if(graphicsNeedsDiscovery)return [{label:"Check this PC before verifying the graphics selection",tone:"gold"}];
       const finding=managed(recipe);
@@ -345,15 +354,13 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       });
       if (checks.length) return checks;
     }
-    const finding=discovery.get(recipe.id);
-    if (installRecheck.has(recipe.id) && !isRecoveryStatus(finding?.status))
+    if (installCheck==="unconfirmed" && !isRecoveryStatus(finding?.status))
       return [{label:"Check this PC before retrying",tone:"gold"}];
     if (recoveryRefresh.has(recipe.id) && !isRecoveryStatus(finding?.status))
       return [{label:"Check this PC before taking another action",tone:"gold"}];
     const result=verified.get(proofKey(recipe));
     if (result) return [{label:result.ok?"Verification passed":result.cancellationRequested?"Verification not completed":"Verification failed",
       tone:result.ok?"ok":"gold"}];
-    if (!finding && latest?.recipe===recipe && latest.operation==="install" && latest.result.ok) return [{label:"Install reported",tone:"gold"}];
     if (!finding && latest?.recipe===recipe && latest.operation==="remove" && latest.result.ok) return [{label:"Inactive",tone:"neutral"}];
     if (!finding && loadState==="ready") return [{label:"Refresh required",tone:"gold"}];
     const state=finding?.status ?? "notChecked";
@@ -503,6 +510,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     const canceledNeedsCheck=result.cancelled && mutatesSelection(operation) &&
       (selectionRecheck.has(recipe.id)||recoveryRefresh.has(recipe.id));
     const recheck=result.retainedAfterFailure || canceledNeedsCheck ? "Check this PC before taking another action"
+      : operation==="install" && result.ok && installRecheck.get(recipe.id)==="reported" ? "Check this PC before verifying"
       : result.selectionInvalidated || (result.installUnconfirmed && installRecheck.has(recipe.id)) ||
           (mutatesSelection(operation) && !result.ok && !result.cancelled)
         ? "Check this PC before retrying" : resolvesRemoval(operation) && retainsFiles(operation) && result.ok && selectionRecheck.has(recipe.id)
@@ -981,7 +989,10 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         if (selection?.generation===args.generation&&(!graphicsOperation||sameOccurrence(selection,args)))
           verified.set(proofKey(recipe,args.backend),latest.result);
       }
-      if (latest.result.installUnconfirmed) installRecheck.add(recipe.id);
+      // Reported and uncertain attempts both need a fresh observation. The
+      // install receipt itself is not authority for the current selection.
+      if (installAttempted && latest.result.ok) installRecheck.set(recipe.id,"reported");
+      else if (latest.result.installUnconfirmed) installRecheck.set(recipe.id,"unconfirmed");
       if (installAttempted || (operation==="remove" && !latest.result.cancelled)) {
         clearVerification(recipe);
         discovery.delete(recipe.id); // The previous observation can no longer authorize an action.
