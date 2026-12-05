@@ -1,5 +1,5 @@
 // Runtime tools are loaded separately from owned-model catalogue browsing.
-import {chapter} from "./workbench.mjs";
+import {chapter,inferenceCleanupInstruction,inferenceRestartInstruction} from "./workbench.mjs";
 import {esc} from "./text.mjs";
 
 const titles=Object.freeze({services:"Inference services",playground:"Playground",tuning:"Benchmark & Tune"});
@@ -12,7 +12,8 @@ const importers=Object.freeze({
 export function createInferenceSessionRoutes({view,invoke,announce,channel,changed,style}) {
   const loads=new Map();
   let services=null,playground=null,tuning=null,current=null,active=null,context=null,stamp=0,lastActivity=null;
-  const activity=()=>tuning?.activity()??(services?.blocksHostActions()?"service":null);
+  const activity=()=>services?.needsRestart()?"restartRequired":services?.awaitsCleanup()?"cleanupPending":
+    tuning?.activity()??(services?.blocksHostActions()?"service":null);
   const busy=()=>activity()!==null;
   function activities() {
     const value=activity();
@@ -32,7 +33,8 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
     });
   }
   const serviceContext=()=>({...context,blocked:context.blocked||!!tuning?.blocksHostActions()});
-  const tuningContext=()=>({...context,blocked:context.blocked||!!services?.blocksHostActions()});
+  const tuningContext=()=>({...context,blocked:context.blocked||!!services?.blocksHostActions(),
+    blockedReason:services?.needsRestart()?inferenceRestartInstruction:services?.awaitsCleanup()?inferenceCleanupInstruction:""});
   function leave() {
     stamp++;
     active=null;
@@ -48,8 +50,12 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
   async function enter(route,token,takeChoice) {
     try {
       if(route==="tuning") {
-        const [module]=await Promise.all([load("tuning"),style("inference-tuning.css")]);
+        const [module]=await Promise.all([load("tuning"),style("inference-tuning.css"),server()]);
         if(token!==stamp)return;
+        // Benchmark & Tune can be the first inference destination. Observe
+        // the same native gate once without running a service inventory scan.
+        services.update(serviceContext());
+        void services.ensureWatch();
         tuning??=module.createInferenceTuning({invoke,channel,announce,view,changed:activities});
         current=tuning;current.mount(tuningContext());
       } else {
@@ -102,5 +108,14 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
     section.append(heading,status);view.replaceChildren(section);
     void enter(route,stamp,takeChoice);
   }
-  return {show,leave,busy};
+  async function observePrevious(readContext) {
+    await server();
+    const next=readContext();
+    if(!next.enabled||!next.cleanupPending)return;
+    context=next;
+    services.update(serviceContext());
+    activities();
+    await services.ensureWatch();
+  }
+  return {show,leave,busy,observePrevious};
 }

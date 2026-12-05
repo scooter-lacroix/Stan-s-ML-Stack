@@ -65,6 +65,8 @@ function inferenceContext() {
       "Identifying which execution boundary this desktop package can manage…";
   } else if(platform==="linux"&&sandbox==="native") {
     scope="linux";targetLabel="This native Linux app";
+    if(state.nativeInferenceSupported===false)
+      unavailableReason="This native package cannot start a managed inference service. Files in Model Library can still be verified.";
   } else if(sandbox==="flatpak") {
     scope="flatpak";targetLabel="This Flatpak app";
     unavailableReason="This Flatpak does not start inference services here or on the Linux host. You can still verify models in its private library.";
@@ -75,14 +77,16 @@ function inferenceContext() {
     scope="windows-native";targetLabel="This Windows app";
     unavailableReason="This Windows build does not start managed inference services. You can still store and verify models here.";
   }
-  const enabled=scope==="linux";
-  const blocked=Boolean(state.hostBusy||state.job||state.checkCancellationPending||state.handoff||state.launching||state.terminalReceipt||modal.open||modelRoutes.catalogBusy());
-  return {scope,enabled,targetLabel,unavailableReason,blocked,
+  const enabled=scope==="linux"&&state.nativeInferenceSupported!==false;
+  const restartRequired=state.inferenceActivity==="restartRequired",cleanupPending=state.inferenceActivity==="cleanupPending";
+  const blocked=Boolean(restartRequired||cleanupPending||state.hostBusy||state.job||state.checkCancellationPending||state.handoff||state.launching||state.terminalReceipt||modal.open||modelRoutes.catalogBusy());
+  return {scope,enabled,targetLabel,unavailableReason,blocked,restartRequired,cleanupPending,
     listModels:enabled?listInferenceModels:null,lookupModel:enabled?lookupInferenceModel:null};
 }
 const modelRoutes=createModelRoutes({view,invoke,announce,navigate,launchContext:inferenceContext,
   channel:()=>new window.__TAURI__.core.Channel(),changed:activity=>{
-    if(state.inferenceActivity!==activity){state.inferenceActivity=activity;state.inferenceBusy=activity!==null;render();}
+    if(state.inferenceActivity==="restartRequired"||state.inferenceActivity===activity)return;
+    state.inferenceActivity=activity;state.inferenceBusy=activity!==null;render();
   }});
 const inferenceNav=document.getElementById("inference-nav");
 function dismissInference(restore=false){
@@ -151,7 +155,7 @@ const state = {
   query: "",
   category: "",
   guide: emptyGuide(),
-  hostBusy:false,inferenceBusy:false,inferenceActivity:null,checkCancellationPending:false,hostCheckEvidence:null,evidenceRevision:0,
+  hostBusy:false,inferenceBusy:false,inferenceActivity:null,nativeInferenceSupported:null,checkCancellationPending:false,hostCheckEvidence:null,evidenceRevision:0,
   workspaceInventory:null,workspaceActivity:null,observedTarget:null,
   probing: false,
   job: null,
@@ -730,6 +734,12 @@ async function connect() {
     state.platform = context.platform;
     state.sandbox = context.sandbox;
     state.version = context.version;
+    state.nativeInferenceSupported=typeof context.nativeInferenceSupported==="boolean"?context.nativeInferenceSupported:null;
+    if(context.inferenceRestartRequired===true){
+      state.inferenceActivity="restartRequired";state.inferenceBusy=true;
+    } else if(context.inferenceCleanupPending===true&&state.inferenceActivity!=="restartRequired"){
+      state.inferenceActivity="cleanupPending";state.inferenceBusy=true;
+    }
     if (state.platform==="windows") {
       state.windowsTarget=readWindowsTarget();
       state.wslView=context.wslView;
@@ -754,6 +764,9 @@ async function connect() {
     // start or reconnect to a guest. Linux and Flatpak retain automatic probe.
     const probing = state.platform==="windows" ? undefined : refresh();
     if (state.platform==="windows") render();
+    // A normal cold Workspace still loads no inference code or channel.
+    // Only a replaced renderer with remaining owned work needs this observer.
+    if(state.inferenceActivity==="cleanupPending")void modelRoutes.observePreviousInference();
     // Retire only this startup's pending text. A newer scope/probe/action
     // may already own the shared live region, even if its copy is similar.
     if (waitingReceipt?.parentNode===announcement) waitingReceipt.remove();

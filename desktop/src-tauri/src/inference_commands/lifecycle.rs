@@ -1,6 +1,6 @@
 //! App-owned UI lifetime and exclusive Workbench activity. A renderer
 //! subscription is just one replaceable recipient, not a task or a grant.
-use super::{service, tuning, Snapshot};
+use super::{service, tuning, ServiceObservation, Snapshot};
 use std::{
     future::Future,
     sync::{Arc, Mutex, MutexGuard},
@@ -85,10 +85,14 @@ pub(super) fn launch_intent(mut request: service::StartRequest) -> service::Star
 
 struct View {
     lifetime: watch::Sender<bool>,
-    subscriber: Option<Channel<Snapshot>>,
+    subscriber: Option<Channel<ServiceObservation>>,
     // Saved independently of the renderer and tuning workers. A page
     // replacement can recover the exact lifecycle without adopting a service.
     last: Option<Snapshot>,
+    // The current permit owner's terminal receipt, not a previous service's
+    // historical state. It can precede a reload by one publication.
+    active_terminal: Option<Snapshot>,
+    cleanup_pending: bool,
     chat: Option<ViewChat>,
     review: Option<(ReviewKind, String)>,
     pending_launch_review: Option<String>,
@@ -103,6 +107,8 @@ impl Default for View {
             lifetime: watch::channel(false).0,
             subscriber: None,
             last: None,
+            active_terminal: None,
+            cleanup_pending: false,
             chat: None,
             review: None,
             pending_launch_review: None,
@@ -113,8 +119,39 @@ impl Default for View {
     }
 }
 
+impl View {
+    fn remember_snapshot(&mut self, snapshot: Snapshot) -> bool {
+        if self.last.as_ref().is_some_and(|last| {
+            last.0.id == snapshot.0.id && last.0.revision >= snapshot.0.revision
+        }) {
+            return false;
+        }
+        self.last = Some(snapshot);
+        true
+    }
+
+    fn observation(&self) -> ServiceObservation {
+        if self.uncertain.is_some() {
+            ServiceObservation::restart_required(self.last.clone())
+        } else if self.cleanup_pending {
+            ServiceObservation::cleanup_pending()
+        } else {
+            ServiceObservation::Current(self.last.clone())
+        }
+    }
+
+    fn delivery(&self) -> Option<(Channel<ServiceObservation>, ServiceObservation)> {
+        self.subscriber
+            .clone()
+            .map(|channel| (channel, self.observation()))
+    }
+}
+
 pub(super) struct Hub {
     view: Mutex<View>,
+    // Acquire delivery before View for publications and Activity transitions.
+    // Never hold View over a channel callback.
+    observation_delivery: Mutex<()>,
     active: watch::Sender<usize>,
 }
 
@@ -122,6 +159,7 @@ impl Default for Hub {
     fn default() -> Self {
         Self {
             view: Mutex::default(),
+            observation_delivery: Mutex::default(),
             active: watch::channel(0).0,
         }
     }
@@ -130,6 +168,12 @@ impl Default for Hub {
 impl Hub {
     fn view(&self) -> MutexGuard<'_, View> {
         self.view
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn observation_delivery(&self) -> MutexGuard<'_, ()> {
+        self.observation_delivery
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -144,6 +188,7 @@ impl Hub {
     }
 
     pub(super) fn replace_view(&self, open: bool) -> Option<String> {
+        let _ordered = self.observation_delivery();
         let mut view = self.view();
         view.lifetime.send_replace(true);
         view.subscriber = None;
@@ -152,41 +197,53 @@ impl Hub {
         view.launch_review = None;
         if open && view.shutdown == Shutdown::Open {
             view.lifetime = watch::channel(false).0;
+            view.cleanup_pending = view.uncertain.is_none() && *self.active.borrow() != 0;
         }
         view.chat.take().map(|chat| chat.id)
     }
 
     pub(super) fn observe(
         &self,
-        subscriber: Channel<Snapshot>,
-    ) -> Result<Option<Snapshot>, String> {
+        subscriber: Channel<ServiceObservation>,
+    ) -> Result<ServiceObservation, String> {
+        let _ordered = self.observation_delivery();
         let mut view = self.view();
         if *view.lifetime.borrow() {
             return Err("The local inference view is no longer available.".into());
         }
         view.subscriber = Some(subscriber);
-        Ok(view.last.clone())
+        Ok(view.observation())
     }
 
-    pub(super) fn status(&self) -> Option<Snapshot> {
-        self.view().last.clone()
+    pub(super) fn status(&self) -> ServiceObservation {
+        self.view().observation()
+    }
+
+    pub(super) fn cleanup_state(&self) -> (bool, bool) {
+        let view = self.view();
+        let restart_required = view.uncertain.is_some();
+        (restart_required, !restart_required && view.cleanup_pending)
     }
 
     pub(super) fn publish(&self, snapshot: Snapshot) {
-        let channel = {
+        let _ordered = self.observation_delivery();
+        let delivery = {
             let mut view = self.view();
-            if view.last.as_ref().is_some_and(|last| {
-                last.0.id == snapshot.0.id && last.0.revision >= snapshot.0.revision
-            }) {
+            let active_terminal = terminal(snapshot.0.phase) && *self.active.borrow() != 0;
+            if view.uncertain.is_some() || !view.remember_snapshot(snapshot) {
                 return;
             }
-            view.last = Some(snapshot.clone());
-            view.subscriber.clone()
+            if active_terminal {
+                view.active_terminal = view.last.clone();
+            }
+            if view.cleanup_pending {
+                return;
+            }
+            view.delivery()
         };
-        if let Some(channel) = channel {
-            // Tauri send failures do not own lifetime, so a failed old
-            // subscriber cannot poison a newer replacement channel.
-            let _ = channel.send(snapshot);
+        if let Some((channel, event)) = delivery {
+            // Delivery errors do not own or change the worker or view lifetime.
+            let _ = channel.send(event);
         }
     }
 
@@ -347,6 +404,7 @@ impl Hub {
         ticket: &ViewTicket,
         gate: &Arc<Semaphore>,
     ) -> Result<Activity, String> {
+        let _ordered = self.observation_delivery();
         let view = self.view();
         // The caller's original renderer must still be live while reserving
         // the shared gate. A newly created renderer never adopts this ticket.
@@ -368,6 +426,7 @@ impl Hub {
     }
 
     pub(super) fn begin_exit(&self) -> (Exit, Option<String>) {
+        let _ordered = self.observation_delivery();
         let mut view = self.view();
         match view.shutdown {
             Shutdown::Exit => return (Exit::Proceed, None),
@@ -403,15 +462,57 @@ pub(super) struct Activity {
     permit: Option<OwnedSemaphorePermit>,
 }
 impl Activity {
-    pub(super) fn protect_uncertain(mut self) {
-        let mut view = self.hub.view();
-        view.uncertain = self.permit.take();
+    pub(super) fn protect_uncertain(mut self, terminal: Option<Snapshot>) {
+        let _ordered = self.hub.observation_delivery();
+        let delivery = {
+            let mut view = self.hub.view();
+            if view.uncertain.is_some() {
+                return;
+            }
+            let Some(permit) = self.permit.take() else {
+                return;
+            };
+            // Bind any displayed process failure to this Activity alone.
+            // An absent terminal (e.g. a tuning cleanup lock) must not
+            // attach a previous interactive service's Ready or Failed state.
+            view.last = terminal;
+            view.uncertain = Some(permit);
+            view.cleanup_pending = false;
+            view.delivery()
+        };
+        if let Some((channel, event)) = delivery {
+            let _ = channel.send(event);
+        }
     }
 }
 impl Drop for Activity {
     fn drop(&mut self) {
-        drop(self.permit.take());
-        self.hub.active.send_modify(|count| *count -= 1);
+        let _ordered = self.hub.observation_delivery();
+        let delivery = {
+            let mut view = self.hub.view();
+            drop(self.permit.take());
+            let mut idle = false;
+            self.hub.active.send_modify(|count| {
+                *count -= 1;
+                idle = *count == 0;
+            });
+            if !idle {
+                return;
+            }
+            let terminal = view.active_terminal.take();
+            if !view.cleanup_pending {
+                return;
+            }
+            // A retained uncertain permit clears pending in protect_uncertain
+            // and never reaches this ordinary release path. No terminal from
+            // this Activity means there is no service to adopt after reload.
+            view.cleanup_pending = false;
+            view.last = terminal;
+            view.delivery()
+        };
+        if let Some((channel, event)) = delivery {
+            let _ = channel.send(event);
+        }
     }
 }
 
@@ -534,12 +635,193 @@ mod tests {
         drop(outside);
     }
 
+    fn service_channel(items: &Arc<Mutex<Vec<String>>>) -> Channel<ServiceObservation> {
+        use tauri::ipc::InvokeResponseBody;
+        let items = items.clone();
+        Channel::new(move |body| {
+            let InvokeResponseBody::Json(json) = body else {
+                panic!("receipt must be typed JSON")
+            };
+            items.lock().unwrap().push(json);
+            Ok(())
+        })
+    }
+
+    fn service_snapshot(revision: u64, phase: service::Phase) -> Snapshot {
+        service::Snapshot {
+            id: "owned-id".into(),
+            revision,
+            backend: service::Backend::RustyLlama,
+            model_id: "model".into(),
+            purpose: service::Purpose::Interactive,
+            phase,
+            prompt_format: None,
+            detail: "status".into(),
+            logs: Vec::new(),
+            logs_truncated: false,
+        }
+        .into()
+    }
+
+    #[test]
+    fn healthy_or_uncounted_cold_view_has_no_pending_cleanup() {
+        let hub = Arc::new(Hub::default());
+        let gate = Arc::new(Semaphore::new(1));
+        assert_eq!(hub.cleanup_state(), (false, false));
+        assert!(matches!(hub.status(), ServiceObservation::Current(None)));
+        let outside = gate.clone().try_acquire_owned().unwrap();
+        hub.replace_view(true);
+        assert_eq!(hub.cleanup_state(), (false, false));
+        assert!(matches!(hub.status(), ServiceObservation::Current(None)));
+        drop(outside);
+    }
+
+    #[test]
+    fn reload_drops_old_ready_without_a_matching_terminal_after_releasing_permit() {
+        use tauri::ipc::InvokeResponseBody;
+        let hub = Arc::new(Hub::default());
+        let gate = Arc::new(Semaphore::new(1));
+        let (revoked, active) = hub.activity(&gate).unwrap();
+        hub.publish(service_snapshot(1, service::Phase::Ready));
+        hub.replace_view(true);
+        assert!(revoked.ensure_open().is_err());
+        assert!(hub.activity(&gate).is_err());
+        assert_eq!(hub.cleanup_state(), (false, true));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let weak_hub = Arc::downgrade(&hub);
+        let copied_gate = gate.clone();
+        let callback_receipts = observed.clone();
+        let subscriber = Channel::new(move |wire| {
+            assert_eq!(
+                copied_gate.available_permits(),
+                1,
+                "signal follows actual release"
+            );
+            assert_eq!(weak_hub.upgrade().unwrap().cleanup_state(), (false, false));
+            let InvokeResponseBody::Json(json) = wire else {
+                panic!("expected the ordinary null JSON receipt");
+            };
+            callback_receipts.lock().unwrap().push(json);
+            Ok(())
+        });
+        let pending = hub.observe(subscriber).unwrap();
+        assert!(matches!(pending, ServiceObservation::CleanupPending { .. }));
+        let pending_wire = Arc::new(Mutex::new(Vec::new()));
+        service_channel(&pending_wire).send(pending).unwrap();
+        assert_eq!(
+            *pending_wire.lock().unwrap(),
+            [r#"{"kind":"cleanupPending","snapshot":null}"#]
+        );
+        hub.publish(service_snapshot(2, service::Phase::Stopping));
+        assert!(observed.lock().unwrap().is_empty());
+        assert!(matches!(
+            hub.status(),
+            ServiceObservation::CleanupPending { .. }
+        ));
+        drop(active);
+        assert_eq!(*observed.lock().unwrap(), ["null"]);
+        assert!(matches!(hub.status(), ServiceObservation::Current(None)));
+    }
+
+    #[test]
+    fn reload_preserves_only_a_terminal_from_the_still_counted_activity() {
+        for before_reload in [false, true] {
+            let hub = Arc::new(Hub::default());
+            let gate = Arc::new(Semaphore::new(1));
+            let (_, active) = hub.activity(&gate).unwrap();
+            if before_reload {
+                hub.publish(service_snapshot(2, service::Phase::Failed));
+            }
+            hub.replace_view(true);
+            assert_eq!(hub.cleanup_state(), (false, true));
+            if !before_reload {
+                hub.publish(service_snapshot(2, service::Phase::Failed));
+            }
+            assert!(matches!(
+                hub.status(),
+                ServiceObservation::CleanupPending { .. }
+            ));
+            // Settle before anyone subscribes. The new initial read cannot
+            // need a missed channel event to become current.
+            drop(active);
+            let channel = Arc::new(Mutex::new(Vec::new()));
+            assert!(matches!(
+                hub.observe(service_channel(&channel)).unwrap(),
+                ServiceObservation::Current(Some(snapshot))
+                    if snapshot.0.revision == 2 && snapshot.0.phase == service::Phase::Failed
+            ));
+            assert!(channel.lock().unwrap().is_empty());
+            assert_eq!(hub.cleanup_state(), (false, false));
+            assert_eq!(gate.available_permits(), 1);
+            // This terminal belongs to completed work, not the next owner.
+            let (_, another) = hub.activity(&gate).unwrap();
+            hub.replace_view(true);
+            drop(another);
+            assert!(matches!(hub.status(), ServiceObservation::Current(None)));
+        }
+    }
+
+    #[test]
+    fn repeated_reload_delivers_one_restart_only_to_the_current_observer() {
+        let hub = Arc::new(Hub::default());
+        let gate = Arc::new(Semaphore::new(1));
+        let (_, active) = hub.activity(&gate).unwrap();
+        let first = Arc::new(Mutex::new(Vec::new()));
+        let second = Arc::new(Mutex::new(Vec::new()));
+        let current = Arc::new(Mutex::new(Vec::new()));
+        hub.observe(service_channel(&first)).unwrap();
+        hub.replace_view(true);
+        assert!(matches!(
+            hub.observe(service_channel(&second)).unwrap(),
+            ServiceObservation::CleanupPending { .. }
+        ));
+        hub.replace_view(false);
+        hub.replace_view(true);
+        assert!(matches!(
+            hub.observe(service_channel(&current)).unwrap(),
+            ServiceObservation::CleanupPending { .. }
+        ));
+        assert_eq!(hub.cleanup_state(), (false, true));
+        active.protect_uncertain(None);
+        for retired in [&first, &second] {
+            assert!(retired.lock().unwrap().is_empty());
+        }
+        assert_eq!(
+            *current.lock().unwrap(),
+            [r#"{"kind":"restartRequired","snapshot":null}"#],
+        );
+        assert_eq!(hub.cleanup_state(), (true, false));
+        assert_eq!(gate.available_permits(), 0);
+        hub.replace_view(true);
+        assert_eq!(hub.cleanup_state(), (true, false));
+        assert!(matches!(
+            hub.status(),
+            ServiceObservation::RestartRequired { snapshot: None, .. }
+        ));
+        hub.publish(service_snapshot(3, service::Phase::Stopped));
+        assert_eq!(current.lock().unwrap().len(), 1);
+        assert_eq!(gate.available_permits(), 0);
+    }
+
     #[test]
     fn uncertain_cleanup_latches_real_mutation_gate_only_until_exit() {
         let hub = Arc::new(Hub::default());
         let gate = Arc::new(Semaphore::new(1));
+        let channel = Arc::new(Mutex::new(Vec::new()));
+        assert!(matches!(
+            hub.observe(service_channel(&channel)).unwrap(),
+            ServiceObservation::Current(None)
+        ));
         let (_, active) = hub.activity(&gate).unwrap();
-        active.protect_uncertain();
+        active.protect_uncertain(None);
+        assert_eq!(
+            *channel.lock().unwrap(),
+            [r#"{"kind":"restartRequired","snapshot":null}"#]
+        );
+        assert!(matches!(
+            hub.status(),
+            ServiceObservation::RestartRequired { snapshot: None, .. }
+        ));
         assert!(hub
             .activity(&gate)
             .err()
@@ -552,46 +834,115 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_terminal_is_published_once_and_cannot_be_replaced_or_regressed() {
+        use tauri::ipc::InvokeResponseBody;
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Restart {
+            kind: String,
+            snapshot: Terminal,
+        }
+        #[derive(serde::Deserialize)]
+        struct Terminal {
+            id: String,
+            revision: u64,
+            phase: String,
+        }
+
+        let hub = Arc::new(Hub::default());
+        let gate = Arc::new(Semaphore::new(1));
+        let original = Arc::new(Mutex::new(Vec::new()));
+        hub.observe(service_channel(&original)).unwrap();
+        let (_, activity) = hub.activity(&gate).unwrap();
+        hub.publish(service_snapshot(1, service::Phase::Ready));
+        activity.protect_uncertain(Some(service_snapshot(2, service::Phase::Failed)));
+        for late in [1, 3] {
+            hub.publish(service_snapshot(late, service::Phase::Stopped));
+        }
+        let mut unrelated = service_snapshot(1, service::Phase::Starting);
+        Arc::get_mut(&mut unrelated.0).unwrap().id = "other-id".into();
+        hub.publish(unrelated);
+        {
+            let saved = original.lock().unwrap();
+            assert_eq!(saved.len(), 2, "no ordinary failed or late event");
+            assert!(saved[0].contains(r#""phase":"ready""#));
+            let observed = InvokeResponseBody::Json(saved[1].clone())
+                .deserialize::<Restart>()
+                .unwrap();
+            assert_eq!(observed.kind, "restartRequired");
+            assert_eq!(observed.snapshot.id, "owned-id");
+            assert_eq!(observed.snapshot.revision, 2);
+            assert_eq!(observed.snapshot.phase, "failed");
+        }
+        let check = |receipt| {
+            let ServiceObservation::RestartRequired {
+                snapshot: Some(snapshot),
+                ..
+            } = receipt
+            else {
+                panic!("the native latch must be visible with its terminal receipt")
+            };
+            assert_eq!(snapshot.0.id, "owned-id");
+            assert_eq!(snapshot.0.revision, 2);
+            assert_eq!(snapshot.0.phase, service::Phase::Failed);
+        };
+        check(hub.status());
+        hub.replace_view(true);
+        let replacement = Arc::new(Mutex::new(Vec::new()));
+        check(hub.observe(service_channel(&replacement)).unwrap());
+        hub.publish(service_snapshot(4, service::Phase::Ready));
+        check(hub.status());
+        assert!(replacement.lock().unwrap().is_empty());
+        assert_eq!(original.lock().unwrap().len(), 2);
+        assert_eq!(gate.available_permits(), 0);
+    }
+
+    #[test]
+    fn uncertainty_without_its_own_terminal_cannot_adopt_a_previous_service_receipt() {
+        for historical in [service::Phase::Ready, service::Phase::Failed] {
+            let hub = Arc::new(Hub::default());
+            let gate = Arc::new(Semaphore::new(1));
+            let channel = Arc::new(Mutex::new(Vec::new()));
+            let (_, completed) = hub.activity(&gate).unwrap();
+            hub.publish(service_snapshot(5, historical));
+            drop(completed);
+            let (_, tuning) = hub.activity(&gate).unwrap();
+            hub.observe(service_channel(&channel)).unwrap();
+            tuning.protect_uncertain(None);
+            assert_eq!(
+                *channel.lock().unwrap(),
+                [r#"{"kind":"restartRequired","snapshot":null}"#],
+            );
+            assert!(matches!(
+                hub.status(),
+                ServiceObservation::RestartRequired { snapshot: None, .. }
+            ));
+        }
+    }
+
+    #[test]
     fn one_subscriber_replaces_observer_without_exposing_endpoint_or_regressing_status() {
         use tauri::ipc::InvokeResponseBody;
-        fn sink(items: &Arc<Mutex<Vec<String>>>) -> Channel<Snapshot> {
-            let items = items.clone();
-            Channel::new(move |body| {
-                let InvokeResponseBody::Json(json) = body else {
-                    panic!("receipt must be typed JSON")
-                };
-                items.lock().unwrap().push(json);
-                Ok(())
-            })
-        }
-        fn snapshot(revision: u64, phase: service::Phase) -> Snapshot {
-            service::Snapshot {
-                id: "owned-id".into(),
-                revision,
-                backend: service::Backend::RustyLlama,
-                model_id: "model".into(),
-                purpose: service::Purpose::Interactive,
-                phase,
-                prompt_format: None,
-                detail: "status".into(),
-                logs: Vec::new(),
-                logs_truncated: false,
-            }
-            .into()
-        }
         let hub = Hub::default();
         let first = Arc::new(Mutex::new(Vec::new()));
         let second = Arc::new(Mutex::new(Vec::new()));
-        assert!(hub.observe(sink(&first)).unwrap().is_none());
-        hub.publish(snapshot(1, service::Phase::Starting));
-        assert_eq!(hub.observe(sink(&second)).unwrap().unwrap().0.revision, 1);
-        hub.publish(snapshot(2, service::Phase::Ready));
-        hub.publish(snapshot(1, service::Phase::Starting));
+        let readback = Arc::new(Mutex::new(Vec::new()));
+        let empty = hub.observe(service_channel(&first)).unwrap();
+        assert!(matches!(empty, ServiceObservation::Current(None)));
+        service_channel(&readback).send(empty).unwrap();
+        assert_eq!(*readback.lock().unwrap(), ["null"]);
+        hub.publish(service_snapshot(1, service::Phase::Starting));
+        assert!(matches!(
+            hub.observe(service_channel(&second)).unwrap(),
+            ServiceObservation::Current(Some(snapshot)) if snapshot.0.revision == 1
+        ));
+        hub.publish(service_snapshot(2, service::Phase::Ready));
+        hub.publish(service_snapshot(1, service::Phase::Starting));
         assert_eq!(first.lock().unwrap().len(), 1);
         {
             let saved = second.lock().unwrap();
             assert_eq!(saved.len(), 1);
-            assert!(saved[0].contains("\"phase\":\"ready\""));
+            assert!(saved[0].contains(r#""phase":"ready""#));
             // Future internal fields (addresses, keys, aliases or telemetry)
             // may not reach the renderer without an explicit wire change.
             let observed = InvokeResponseBody::Json(saved[0].clone())
@@ -615,10 +966,16 @@ mod tests {
                 ]
             );
         }
+        hub.publish(service_snapshot(3, service::Phase::Failed));
+        assert!(second.lock().unwrap()[1].contains(r#""phase":"failed""#));
+        assert!(!second.lock().unwrap()[1].contains("restartRequired"));
         hub.replace_view(true);
-        hub.publish(snapshot(3, service::Phase::Stopped));
-        assert_eq!(second.lock().unwrap().len(), 1);
-        assert_eq!(hub.status().unwrap().0.phase, service::Phase::Stopped);
+        hub.publish(service_snapshot(4, service::Phase::Stopped));
+        assert_eq!(second.lock().unwrap().len(), 2);
+        assert!(matches!(
+            hub.status(),
+            ServiceObservation::Current(Some(snapshot)) if snapshot.0.phase == service::Phase::Stopped
+        ));
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-import {canRunChecks,checks,checkStatus,operation,quickCheckProgress} from "./presentation.mjs";
+import {canRunChecks,checks,checkStatus,inferenceGateMessage,operation,quickCheckProgress} from "./presentation.mjs";
 
 const streams = {output:"CLI output", diagnostics:"CLI diagnostics"};
 
@@ -70,6 +70,7 @@ export function createChecksView(view,route) {
           id:++generation,
           frameSection,nativeView,
           status:view.querySelector("#check-runtime"),
+          inferenceGate:null,
           buttons:view.querySelectorAll("[data-check]"),
           operation:view.querySelector("#operation"),
           statusMarkup:"",
@@ -89,6 +90,18 @@ export function createChecksView(view,route) {
       if (mount.statusMarkup !== status) {
         mount.status.innerHTML = status;
         mount.statusMarkup = status;
+      }
+      const gateMessage=inferenceGateMessage(state);
+      if(gateMessage) {
+        if(!mount.inferenceGate) {
+          mount.inferenceGate=document.createElement("p");
+          mount.inferenceGate.id="checks-inference-gate";
+          mount.inferenceGate.className="quiet";
+          mount.status.after(mount.inferenceGate);
+        }
+        if(mount.inferenceGate.textContent!==gateMessage)mount.inferenceGate.textContent=gateMessage;
+      } else if(mount.inferenceGate) {
+        mount.inferenceGate.remove();mount.inferenceGate=null;
       }
       const disabled = !canRunChecks(state);
       for (const button of mount.buttons) {

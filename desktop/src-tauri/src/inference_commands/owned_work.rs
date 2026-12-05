@@ -76,7 +76,7 @@ pub(super) async fn supervise(
     let id = updates.borrow().id.clone();
     let mut ready_witnessed = false;
     let mut closing = false;
-    loop {
+    let final_receipt = loop {
         if !closing && ticket.ensure_open().is_err() {
             closing = true;
             let _ = services.stop(&id);
@@ -99,21 +99,28 @@ pub(super) async fn supervise(
                 continue;
             }
         }
-        let finished = terminal(current.phase);
-        hub.publish(Snapshot::from(current));
-        if finished {
-            break;
+        if terminal(current.phase) {
+            // A terminal process phase alone cannot release the Workbench
+            // mutation permit. Publish only after learning its disposition.
+            break Some(Snapshot::from(current));
         }
+        hub.publish(Snapshot::from(current));
         tokio::select! {
             biased;
             _ = ticket.closed(), if !closing => {
                 closing=true;
                 let _=services.stop(&id);
             }
-            result=updates.changed()=>if result.is_err(){break;},
+            result=updates.changed()=>if result.is_err(){break None;},
         }
+    };
+    if cleanup_confirmed(&services).await {
+        if let Some(receipt) = final_receipt {
+            hub.publish(receipt);
+        }
+    } else {
+        activity.protect_uncertain(final_receipt);
     }
-    hold_until_clean(&services, activity).await;
 }
 
 pub(super) async fn run_tuning(
@@ -147,13 +154,17 @@ pub(super) async fn run_tuning(
             (&mut run).await
         }
     };
-    hold_until_clean(&services, activity).await;
+    if !cleanup_confirmed(&services).await {
+        activity.protect_uncertain(None);
+    }
     result
 }
 
-async fn hold_until_clean(services: &service::InferenceServices, activity: Activity) {
+// A bounded wait only when a native worker still owns cleanup. There is no
+// idle/polling task and no automatic recovery from an uncertain terminal.
+async fn cleanup_confirmed(services: &service::InferenceServices) -> bool {
     if !services.has_active_worker() {
-        return;
+        return true;
     }
     if let Some(mut updates) = services.current_worker_updates() {
         // The start future can be canceled before it returns its worker
@@ -164,11 +175,7 @@ async fn hold_until_clean(services: &service::InferenceServices, activity: Activ
         )
         .await;
     }
-    if services.has_active_worker() {
-        // Never release the mutation gate on an uncertain owned cleanup.
-        // There is no repeat/polling task: a clean app exit is the recovery.
-        activity.protect_uncertain();
-    }
+    !services.has_active_worker()
 }
 
 #[cfg(test)]

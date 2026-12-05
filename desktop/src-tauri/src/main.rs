@@ -112,14 +112,25 @@ struct Startup {
     catalog: &'static [engine::Component],
     #[serde(rename = "smokeRequired")]
     smoke_required: bool,
+    #[serde(rename = "nativeInferenceSupported")]
+    native_inference_supported: bool,
+    #[serde(rename = "inferenceRestartRequired")]
+    inference_restart_required: bool,
+    #[serde(rename = "inferenceCleanupPending")]
+    inference_cleanup_pending: bool,
     target: Option<engine::HostActionTarget>,
     runtime: engine::Runtime,
     capabilities: engine::Capabilities,
 }
 
 #[tauri::command]
-fn startup(state: State<'_, Workbench>) -> Result<Startup, String> {
+fn startup(
+    state: State<'_, Workbench>,
+    inference: State<'_, inference_commands::InferenceCommands>,
+) -> Result<Startup, String> {
     let host = state.host;
+    let (native_inference_supported, inference_restart_required, inference_cleanup_pending) =
+        inference.startup_state(host);
     let catalog = engine::catalog()?;
     if state.smoke {
         state.initialized.store(true, Ordering::Release);
@@ -132,6 +143,9 @@ fn startup(state: State<'_, Workbench>) -> Result<Startup, String> {
         version: env!("CARGO_PKG_VERSION"),
         catalog,
         smoke_required: state.smoke,
+        native_inference_supported,
+        inference_restart_required,
+        inference_cleanup_pending,
         target: None,
         runtime: engine::Runtime {
             available: None,

@@ -188,7 +188,7 @@ function shell(route) {
       :'<div class="model-tabs" role="group" aria-label="Library views">'
       +action("Installed","installed","secondary")+action("Downloads","downloads","secondary")
       +'<a href="#marketplace">Browse marketplace</a></div><section class="model-index" aria-labelledby="model-library-title">'
-      +'<header><h2 id="model-library-title" tabindex="-1"></h2><p id="model-store-status" role="status"></p></header><div id="model-library-results"></div></section>')
+      +'<header><h2 id="model-library-title" tabindex="-1"></h2><p id="model-store-status" role="status"></p><p id="model-launch-unavailable" class="model-target-note" hidden></p></header><div id="model-library-results"></div></section>')
     +'<section class="model-transfer" id="model-transfer" aria-label="Current model transfer" hidden></section>'
     +'<dialog class="model-review" aria-labelledby="model-review-title" aria-describedby="model-review-intro">'
     +'<h2 id="model-review-title" tabindex="-1">Review model download</h2>'
@@ -202,6 +202,7 @@ function shell(route) {
 export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}={}) {
   let mounted=null,search=null,inspect=null,operation=null,last=null,approval=null,verification=null;
   const proofs=new Map();
+  let launchAvailability=launchModel?true:null,launchReason="";
   let query="",publisher="any",tab="installed",results=null,searchError="",table=[],store="idle",storeAttempt=null;
   let libraryPage={cursor:null,history:[],next:null,legacyLimit:false},libraryRetry=null;
   let selected=null,details=null,variantId="",estimate=null,contextChoice=null;
@@ -408,7 +409,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       +'<p data-model-integrity role="status"></p><div class="actions">'+action("Verify files","verify","secondary",item.handle)
       +(launchModel?action("Choose for Services","choose","primary",item.handle):"")+'</div></li>';
   }
-  function renderProofs() {
+  function renderProofs(restoreChooseFocus=false) {
     const locked=transferBusy();
     for (const row of find("#model-library-results")?.querySelectorAll("[data-model-owned]")??[]) {
       const handle=row.dataset.modelOwned;
@@ -432,11 +433,26 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       if(button.getAttribute("aria-disabled")!==ariaDisabled)button.setAttribute("aria-disabled",ariaDisabled);
       const choose=row.querySelector('[data-model-action="choose"]');
       if (choose) {
-        const hidden=proof?.status!=="verified";
+        const hidden=launchAvailability!==true||proof?.status!=="verified";
+        const restore=restoreChooseFocus&&hidden&&!choose.hidden&&document.activeElement===choose;
         if(choose.hidden!==hidden)choose.hidden=hidden;
         if(choose.disabled!==locked)choose.disabled=locked;
+        if(restore)button.focus({preventScroll:true});
       }
     }
+  }
+
+  function renderLaunchAvailability() {
+    if(tab==="installed"&&launchAvailability===false)
+      note("#model-launch-unavailable",launchReason||"Files can be verified here. Managed inference is not available on this target.");
+    setHidden("#model-launch-unavailable",tab!=="installed"||launchAvailability!==false);
+  }
+  function setLaunchAvailability(value,ownsFocus,reason="") {
+    const changed=value!==launchAvailability;
+    if(!changed&&reason===launchReason)return;
+    launchAvailability=value;launchReason=reason;
+    renderLaunchAvailability();
+    if(changed)renderProofs(ownsFocus&&value!==true);
   }
 
   function libraryMarkup() {
@@ -466,6 +482,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     note("#model-library-title",tab==="installed"?"Installed models":"Downloads this session");
     note("#model-store-status",tab==="installed"&&store==="ready"
       ?"Page "+(libraryPage.history.length+1)+" · "+table.length+" models shown · "+localBytes()+" in listed files":"");
+    renderLaunchAvailability();
     write("#model-library-results",libraryMarkup());
     renderProofs();
   }
@@ -689,7 +706,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
         &&saved.integrity==="verified"&&sameAsset(saved.variant,target.variant));
       proofs.set(saved.handle,{status:"verified",variant:saved.variant});
       storeAttempt=null;
-      last={kind:"ready",target,message:"Verified model files were saved. Choose the model explicitly in Services to use it."};
+      last={kind:"ready",target,message:"Verified model files were saved. Choose Show installed models to find them."};
       // A new handle can sort before the current cursor, so refresh from
       // the first page instead of splicing it into a possibly full page.
       store="idle";
@@ -796,12 +813,14 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       if (verification===run) {verification=null;renderProofs();renderTransfer();}
     }
   }
-  function localLaunch(handle) {
+  function localLaunch(handle,button) {
+    if(mounted?.route!=="models"||tab!=="installed"||!mounted.node.contains(button)||
+      button.hidden||button.disabled||launchAvailability!==true||!launchModel||store!=="ready"||transferBusy())return;
     const item=table.find(model=>model.handle===handle);
-    if (!item||store!=="ready"||transferBusy()||proofs.get(handle)?.status!=="verified"||!launchModel) return;
-    void Promise.resolve().then(()=>launchModel({handle:item.handle})).catch(()=>{
-      announce("This verified model could not be selected for Services. Refresh your local library.");
-    });
+    if(!item||proofs.get(handle)?.status!=="verified")return;
+    // Check the current route and target synchronously with the verified choice.
+    try { launchModel({handle:item.handle}); }
+    catch { announce("This verified model could not be selected for Services. Refresh your local library."); }
   }
   function onClick(event) {
     if (!event.isTrusted) return;
@@ -846,7 +865,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       }
       case "verify":void verifyFiles(id);break;
       case "cancel-verify":if(verification?.handle===id)cancelVerification();break;
-      case "choose":localLaunch(id);break;
+      case "choose":localLaunch(id,button);break;
       case "review": {
         const variant=currentAsset();
         if (canReview(details,variant)) void review({...details,variant},button);
@@ -935,6 +954,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     },
     unmount,
     cancelVerification:leaveVerifiedView,
+    setLaunchAvailability,
     busy:transferBusy
   };
 }

@@ -1,5 +1,5 @@
 import {esc} from "./text.mjs";
-import {chapter,guideControls,controlRoom,noActivity,firstAnswerLink,hostGuideStorage} from "./workbench.mjs";
+import {chapter,inferenceCleanupInstruction,inferenceRestartInstruction,guideControls,controlRoom,noActivity,firstAnswerLink,hostGuideStorage} from "./workbench.mjs";
 export {esc};
 export const routes = ["overview", "components", "checks", "guide", "first-answer", "preferences", "models", "marketplace", "services", "playground", "tuning"];
 
@@ -80,7 +80,15 @@ export function canLaunch(state, action, {review=action==="install"}={}) {
   return available && !state.inferenceBusy && !state.hostBusy && !state.job && !state.checkCancellationPending && !state.launching && !state.terminalReceipt;
 }
 
+export function inferenceGateMessage(state) {
+  if (state.inferenceActivity==="restartRequired") return inferenceRestartInstruction;
+  if (state.inferenceActivity==="cleanupPending") return inferenceCleanupInstruction;
+  return "";
+}
+
 function terminalWait(state) {
+  const gate=inferenceGateMessage(state);
+  if(gate)return gate;
   if (state.inferenceBusy) return "Stop the managed service or finish the benchmark before opening a managed terminal operation.";
   if (state.job) return "Finish or cancel the current check before opening a terminal.";
   if (state.checkCancellationPending) return "Wait for the cancellation request to finish before opening a terminal.";
@@ -99,7 +107,9 @@ const checkingTarget=Object.freeze({label:"Checking execution target…",detail:
 const inferenceActivities=Object.freeze({
   benchmark:{label:"Benchmark in progress",detail:"Follow the isolated worker or request cancellation in Benchmark & Tune.",route:"tuning"},
   profile:{label:"Session profile change in progress",detail:"See whether the change completed in Benchmark & Tune.",route:"tuning"},
-  service:{label:"Local inference activity",detail:"See the managed runtime’s state and available controls in Inference services.",route:"services"}
+  service:{label:"Local inference activity",detail:"See the managed runtime’s state and available controls in Inference services.",route:"services"},
+  cleanupPending:{label:"Confirming earlier inference cleanup",detail:inferenceCleanupInstruction,route:"services"},
+  restartRequired:{label:"Restart required",detail:inferenceRestartInstruction,route:"services"}
 });
 export const overviewInventory=state=>state.probing&&state.windowsTarget==="wsl2"&&state.platform==="windows"?checkingTarget:state.workspaceInventory;
 export function overviewActivity(state) {

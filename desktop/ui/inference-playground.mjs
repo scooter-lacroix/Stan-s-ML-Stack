@@ -1,4 +1,4 @@
-import {chapter,firstAnswerPrompt} from "./workbench.mjs";
+import {chapter,firstAnswerPrompt,inferenceCleanupInstruction,inferenceRestartInstruction} from "./workbench.mjs";
 import {decodePromptFormat,promptFormatLabel} from "./inference-prompt-format.mjs";
 
 const INPUT_BUDGET=1024*1024;
@@ -40,7 +40,7 @@ function serviceIdentity(value) {
 }
 
 const markup=()=>chapter("07","Local inference","Playground",
-  "Try prompts with the model served on this device. Launch and tune the runtime in Inference services.")+
+  "Try prompts with a model served on this device. See the current service status below.")+
   `<div class="inference-playground">
     <section class="inference-chat-target" aria-labelledby="inference-chat-service-title">
       <div><p class="eyebrow">Execution target</p><h2 id="inference-chat-service-title"></h2>
@@ -148,7 +148,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     });
   }
 
-  function connected() {return context.enabled&&service?.usable===true;}
+  function connected() {return context.enabled&&!context.restartRequired&&!context.cleanupPending&&service?.usable===true;}
   function promptRoom() {
     if (transcript.length+2>HISTORY_ITEMS) return 0;
     return Math.min(INPUT_BUDGET-historyBytes,TRANSCRIPT_BUDGET-RESPONSE_BUDGET-transcriptBytes);
@@ -174,7 +174,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     if (!nodes) return;
     const available=connected(), room=promptRoom();
     setText(nodes.target,context.targetLabel||"No execution target selected");
-    setText(nodes.routeStatus,!context.enabled?(context.unavailableReason||"The Playground is not available on this target."):
+    setText(nodes.routeStatus,context.restartRequired?inferenceRestartInstruction:context.cleanupPending?inferenceCleanupInstruction:!context.enabled?(context.unavailableReason||"The Playground is not available on this target."):
       !service?"No managed local service is ready. Start one from Inference services.":
       available?service.modelLabel+" · "+service.backendLabel+" · Ready for prompts":
         service.phase==="starting"?"The managed runtime is starting. Wait for readiness before sending a prompt.":
@@ -189,7 +189,9 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     setText(nodes.cancel,job?.cancelWanted?"Cancel requested…":"Cancel response");
     if (hadCancelFocus&&nodes.cancel.hidden) (available?nodes.prompt:nodes.services).focus();
     nodes.prompt.readOnly=!available;
-    setText(nodes.promptHelp,!available?"Start a ready local service to send a prompt.":
+    setText(nodes.promptHelp,context.restartRequired?"Sending is unavailable until Rusty Stack is closed and reopened.":
+      context.cleanupPending?"Sending is unavailable until Desktop confirms that the earlier inference work stopped.":
+      !available?"Start a ready local service to send a prompt.":
       room>0?"Enter adds a new line. Choose Send prompt to run it locally.":
       "Clear the messages before sending again. If you have an unsent draft, you can keep it.");
     nodes.max.disabled=!available;
@@ -531,7 +533,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     const scope=next.scope??null;
     const enabled=next.enabled===true&&scope!==null;
     const changed=scope!==context.scope||enabled!==context.enabled;
-    context={scope,enabled,targetLabel:boundedString(next.targetLabel,180)?next.targetLabel:"",
+    context={scope,enabled,restartRequired:next.restartRequired===true,cleanupPending:next.cleanupPending===true,targetLabel:boundedString(next.targetLabel,180)?next.targetLabel:"",
       unavailableReason:boundedString(next.unavailableReason,500)?next.unavailableReason:""};
     if (changed) {
       abandon();

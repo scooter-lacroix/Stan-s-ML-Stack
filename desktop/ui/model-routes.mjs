@@ -1,5 +1,7 @@
 // The workstation does not load Model or runtime controllers, styles,
 // metadata or native listeners until an inference destination is opened.
+import {inferenceCleanupInstruction,inferenceRestartInstruction} from "./workbench.mjs";
+
 const titles=Object.freeze({models:"Model library",marketplace:"Model marketplace",services:"Inference services",
   playground:"Playground",tuning:"Benchmark & Tune"});
 const models=route=>route==="models"||route==="marketplace";
@@ -22,18 +24,21 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
     }
     return styles.get(name);
   }
+  const ownsLibrary=()=>active==="models"&&mounted==="models"&&location.hash==="#models";
   function choose({handle:value}) {
-    if(!models(active)||!handle(value)) throw Error("An active Model library selection is required.");
+    if(!ownsLibrary()||!handle(value)) return;
     const next=launchContext();
+    if(next?.enabled!==true||!next.scope||next.restartRequired||next.cleanupPending) return;
     choice={value,scope:next.scope,targetLabel:next.targetLabel};
     navigate("services");
   }
   // Carry one hint across loading and same-view retries, not route departure.
   function takeChoice() {
     if(active!=="services"||!choice)return null;
-    const {value}=choice;
+    const selected=choice,current=launchContext();
     choice=null;
-    return value;
+    return location.hash==="#services"&&current?.enabled===true&&!current.restartRequired&&!current.cleanupPending&&current.scope===selected.scope&&
+      current.targetLabel===selected.targetLabel?selected.value:null;
   }
   function loadModel() {
     catalogLoad??=Promise.all([import("./model-catalog.mjs"),style("model-catalog.css")]).then(([mod])=>
@@ -58,6 +63,8 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
   function mount(route) {
     if(active!==route)return;
     if(models(route)) {
+      catalog.setLaunchAvailability(context?.scope?context.enabled===true&&!context.restartRequired&&!context.cleanupPending:null,ownsLibrary(),
+        context?.restartRequired?inferenceRestartInstruction:context?.cleanupPending?inferenceCleanupInstruction:"");
       if(mounted!==route){catalog.mount(view,route);mounted=route;note=null;}
       describeModels();
       return;
@@ -103,6 +110,12 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
       section.append(retry);
     });
   }
-  return {show,leave,includes,busy:()=>Boolean(catalog?.busy()||runtime?.busy()),
+  async function observePreviousInference() {
+    try {
+      const controller=await loadRuntime();
+      await controller.observePrevious(launchContext);
+    } catch { /* Keep the authoritative wait visible; the Services route can retry. */ }
+  }
+  return {show,leave,includes,observePreviousInference,busy:()=>Boolean(catalog?.busy()||runtime?.busy()),
     catalogBusy:()=>catalog?.busy()??false};
 }

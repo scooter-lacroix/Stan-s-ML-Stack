@@ -2,6 +2,7 @@ import {esc} from "./text.mjs";
 
 const limit = {promptTokens:[16,8192],generateTokens:[1,512],repeats:[2,5]};
 const standardWorkload = Object.freeze({pattern:"prose",promptTokens:128,generateTokens:64,repeats:3});
+const workstationBusy="Finish the active managed host operation or stop the local service before reviewing another benchmark.";
 const standardContext = standardWorkload.promptTokens + standardWorkload.generateTokens;
 const overflowMessage = "Prompt and output exceed the verified model context limit.";
 const inRange = (value,[min,max])=>Number.isInteger(value)&&value>=min&&value<=max;
@@ -195,7 +196,7 @@ function initial() {
   return '<section class="tuning" aria-labelledby="page-title">'
     +'<header class="page-head"><p class="eyebrow">Inference performance</p><h1 id="page-title" tabindex="-1">Benchmark &amp; Tune</h1>'
     +'<p>Measure one verified local model on your workstation. Compare actual results before choosing a profile.</p></header>'
-    +'<p id="tuning-target-scope" class="quiet"></p><p id="tuning-workstation-busy" class="quiet" hidden>Finish the active managed host operation or stop the local service before reviewing another benchmark.</p>'
+    +'<p id="tuning-target-scope" class="quiet"></p><p id="tuning-workstation-busy" class="quiet" tabindex="-1" hidden>'+workstationBusy+'</p>'
     +'<p id="tuning-status" class="quiet" role="status"></p><p id="tuning-error" tabindex="-1" class="quiet" role="alert" hidden></p>'
     +'<div id="tuning-form-slot"></div><p id="tuning-profile-result" class="quiet" role="status" tabindex="-1"></p>'
     +'<section id="tuning-review" class="surface tuning-panel" aria-labelledby="tuning-review-title" hidden></section>'
@@ -319,7 +320,9 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       (localLock||Boolean(context.blocked&&node.dataset.tuningAction!=="refresh"))));
     const results=get("results");
     results.querySelectorAll("button").forEach(node=>disabled(node,node!==checking&&(localLock||Boolean(context.blocked))));
-    get("workstation-busy").hidden=!context.blocked;
+    const busyNotice=get("workstation-busy"),message=context.blockedReason||workstationBusy;
+    if(busyNotice.textContent!==message)busyNotice.textContent=message;
+    busyNotice.hidden=!context.blocked;
     const confirm=get("review")?.querySelector('[data-tuning-action="confirm"]');
     disabled(confirm,Boolean(context.blocked||review?.memory?.requiresAcknowledgement&&!review.memoryAcknowledged));
     disabled(get("memory-ack"),Boolean(context.blocked));
@@ -469,7 +472,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     status(kind==="run"?"Preparing benchmark review…":"Preparing profile review…");sync();error(null);
     try {
       const plan=await invoke(kind==="run"?"inference_tuning_preview":"inference_tuning_profile_preview",{request});
-      if(!currentRead())return;
+      if(!currentRead()||context.blockedReason)return;
       if(!id(plan?.id)||!usableTarget(plan?.target)||!same(plan.target.fingerprint,current.fingerprint)||plan.target.id!==current.id||
         (kind==="run"&&(!Array.isArray(plan.cases)||!(plan.cases.length>=1&&plan.cases.length<=5)||!workloadMatches(plan.workload,request.workload)))) {
         throw new Error("The benchmark preview was not for this verified model and runtime.");
@@ -478,13 +481,15 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       if(kind==="run"&&(!memory||plan.target.modelFileBytes!==current.modelFileBytes))
         throw new Error("The benchmark review did not contain valid memory readings for this model receipt.");
       review={plan,kind,memory,memoryAcknowledged:false,origin:button};
-    } catch(cause){if(currentRead())error(text(cause));}
+    } catch(cause){if(currentRead()&&!context.blockedReason)error(text(cause));}
     finally {
       const deliver=currentRead();
       if(pending===reading)pending=null;
       if(deliver){
+        const owned=document.activeElement===button;
+        if(owned&&context.blockedReason)get("workstation-busy")?.focus({preventScroll:true});
         button.removeAttribute("aria-disabled");
-        showReview(document.activeElement===button);
+        showReview(owned&&!context.blockedReason);
       }
     }
   }
@@ -634,6 +639,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     context=next;
     if(!sameVisit(mount))return;
     if(changedScope)get("target-scope").textContent=next.targetLabel??"";
+    if(next.blockedReason&&review){dismiss();return;}
     sync();
     if(wasBlocked&&!next.blocked&&!busy()&&!review)void load();
   }

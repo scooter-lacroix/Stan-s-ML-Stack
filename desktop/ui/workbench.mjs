@@ -2,6 +2,8 @@ import {esc} from "./text.mjs";
 import {isVerificationEvidence} from "./reports.mjs";
 
 export const firstAnswerPrompt="Explain how the CPU and GPU share work during local language-model inference. Use one example.";
+export const inferenceCleanupInstruction="Desktop is confirming that inference work from the previous view stopped. Open Inference services to check the result.";
+export const inferenceRestartInstruction="Desktop could not confirm that its inference worker stopped. Close and reopen Rusty Stack before starting another workstation operation.";
 export const firstAnswerLink='<a href="#first-answer" class="first-answer-link">First-answer walkthrough</a>';
 
 export function chapter(index,section,title,description) {

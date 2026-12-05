@@ -22,6 +22,45 @@ const CLEAN_EXIT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug)]
 pub(crate) struct Snapshot(Arc<ServiceReceipt>);
 
+// Watching and reading keep the original raw snapshot/null representation
+// except while a revoked view's work drains or cleanup latches until exit.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum ServiceObservation {
+    RestartRequired {
+        kind: ServiceObservationKind,
+        snapshot: Option<Snapshot>,
+    },
+    CleanupPending {
+        kind: ServiceObservationKind,
+        snapshot: (),
+    },
+    Current(Option<Snapshot>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ServiceObservationKind {
+    RestartRequired,
+    CleanupPending,
+}
+
+impl ServiceObservation {
+    fn restart_required(snapshot: Option<Snapshot>) -> Self {
+        Self::RestartRequired {
+            kind: ServiceObservationKind::RestartRequired,
+            snapshot,
+        }
+    }
+
+    fn cleanup_pending() -> Self {
+        Self::CleanupPending {
+            kind: ServiceObservationKind::CleanupPending,
+            snapshot: (),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ServiceReceipt {
@@ -77,6 +116,15 @@ struct Binding {
 }
 
 impl InferenceCommands {
+    pub(crate) fn startup_state(&self, host: Host) -> (bool, bool, bool) {
+        let (restart_required, cleanup_pending) = self.hub.cleanup_state();
+        (
+            owned_work::native_available(host),
+            restart_required,
+            cleanup_pending,
+        )
+    }
+
     async fn services(
         &self,
         app: &AppHandle,
@@ -290,7 +338,7 @@ pub(crate) async fn inference_preset_model_lookup(
 #[tauri::command]
 pub(crate) fn inference_service_status(
     inference: State<'_, InferenceCommands>,
-) -> Option<Snapshot> {
+) -> ServiceObservation {
     inference.hub.status()
 }
 
@@ -298,9 +346,9 @@ pub(crate) fn inference_service_status(
 /// and returns the current copy; no on-navigation watcher, polling, or task.
 #[tauri::command]
 pub(crate) fn inference_service_watch(
-    events: Channel<Snapshot>,
+    events: Channel<ServiceObservation>,
     inference: State<'_, InferenceCommands>,
-) -> Result<Option<Snapshot>, String> {
+) -> Result<ServiceObservation, String> {
     inference.hub.observe(events)
 }
 

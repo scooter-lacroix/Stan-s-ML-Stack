@@ -48,6 +48,8 @@ const slot=page=>page.locator("#inference-nav > summary");
 const selectedID="gguf-"+(25).toString(16).padStart(64,"0");
 const verifiedName="unsloth/Inference-Fixture-25";
 const serviceID="a".repeat(32);
+const cleanupInstruction="Desktop is confirming that inference work from the previous view stopped. Open Inference services to check the result.";
+const restartInstruction="Desktop could not confirm that its inference worker stopped. Close and reopen Rusty Stack before starting another workstation operation.";
 const detached="Finish any install or update you already opened in a terminal before starting. Desktop cannot see when an external terminal finishes.";
 const runtimeFileReceipt="Finished checking the pinned Rusty Llama files. Starting checks the bytes again; no service, GPU, or model was tested.";
 const runtimeFileMismatch="The fixture runtime files did not match the pinned build.";
@@ -66,7 +68,7 @@ const example=Object.freeze({
   ]
 });
 
-async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,observedTuning=false,staleLookup=false,tuneReady=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,profileFocusFixture=false,runtimeProofFixture=null,storageState}={}) {
+async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,observedTuning=false,staleLookup=false,tuneReady=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,profileFocusFixture=false,runtimeProofFixture=null,cleanupLocked=false,cleanupPending=false,holdWatchReply=false,settledBeforeWatch=false,nativeSupport=true,storageState}={}) {
   const page=await browser.newPage({viewport:{width,height},deviceScaleFactor:dpr,forcedColors:forced,colorScheme,reducedMotion:"reduce",storageState});
   const observed={page,requests:[],external:[],errors:[],route,system,width,height,dpr,forced,colorScheme,workedExample,textSize};
   page.on("pageerror",error=>observed.errors.push(error.message));
@@ -82,7 +84,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     const body=url.pathname==="/app.css"&&overrides?Buffer.concat([item.body,Buffer.from("\n"+overrides)]):item.body;
     return request.fulfill({...item,body,headers:{"Content-Security-Policy":csp}});
   });
-  await page.addInitScript(({catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example,presetFixture,profileFocusFixture,runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch})=>{
+  await page.addInitScript(({catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example,presetFixture,profileFocusFixture,runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport})=>{
     const api=window.inferenceQa={calls:[],csp:[],stream:null,start:null,run:null,watch:null,reviewOrdinal:0};
     window.addEventListener("securitypolicyviolation",event=>api.csp.push([event.effectiveDirective,event.blockedURI]));
     const windows=system==="windows"||system==="wsl2", flatpak=system==="flatpak";
@@ -109,6 +111,16 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     const service=(phase,revision,modelId=activeModel.handle,logs=[])=>({id:serviceID,phase,revision,modelId,
       detail:"",backend:"rustyLlama",purpose:"interactive",promptFormat:{format:"chatMl",provenance:"matchedModelMetadata"},logs,logsTruncated:false});
     let current=observedTuning?{...service("ready",2),purpose:"tuning"}:ready?service("ready",2):null;
+    const observation=()=>cleanupLocked?{kind:"restartRequired",snapshot:current}:
+      cleanupPending?{kind:"cleanupPending",snapshot:null}:current;
+    api.settleEarlierCleanup=()=>{cleanupPending=false;current=null;api.watch.onmessage(observation());};
+    api.requireRestart=withSnapshot=>{
+      cleanupLocked=true;cleanupPending=false;
+      current=withSnapshot?{...service("failed",3),detail:"The fixture worker exit could not be confirmed."}:null;
+      api.watch.onmessage(observation());
+    };
+    api.oldReady=()=>api.watch.onmessage(service("ready",4));
+    api.repeatObservation=()=>api.watch.onmessage(observation());
     let plan=null,baseline=tuneReady,chatOrdinal=0,chatId=null,tuningTarget;
     let profileOrdinal=0,profileState,profilePlan=null;
     const pendingProfileReads=new Map();
@@ -176,7 +188,9 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       api.calls.push([name,summary(name,args)]);
       switch(name){
         case "startup":return {platform:windows?"windows":"linux",sandbox:flatpak?"flatpak":"native",version:"0.1.0",catalog,
-          runtime:{available:null,detail:"Not checked yet"},capabilities:{},windowsNative:windows?{schema:1,components:[]}:null,smokeRequired:true};
+          runtime:{available:null,detail:"Not checked yet"},capabilities:{},windowsNative:windows?{schema:1,components:[]}:null,
+          nativeInferenceSupported:!windows&&!flatpak&&nativeSupport,inferenceRestartRequired:cleanupLocked,
+          inferenceCleanupPending:cleanupPending,smokeRequired:true};
         case "probe_runtime":return {target:scope,runtime:{available:true,detail:"Fixture host detected."},capabilities:{cargo:true,terminal:true}};
         case "ui_ready":if(args.componentCount===catalog.length)return null;break;
         case "model_list_owned":{
@@ -242,10 +256,16 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         case "inference_runtime_cancel":
           if(!presetFixture||args.id!==api.presetFilePending?.id)break;
           return true;
-        case "inference_service_status":return current;
+        case "inference_service_status":return observation();
         case "inference_service_watch":
           if(api.watch||typeof args.events?.onmessage!=="function")break;
-          api.watch=args.events;return current;
+          api.watch=args.events;
+          if(settledBeforeWatch)cleanupPending=false;
+          if(holdWatchReply){
+            const initial=observation();
+            return new Promise(resolve=>{api.replyWatch=()=>{api.replyWatch=null;resolve(initial);};});
+          }
+          return observation();
         case "inference_service_review":
           if(!models.some(item=>item.handle===args.request.modelId))break;
           api.reviewId=(++api.reviewOrdinal).toString(16).padStart(32,"0");
@@ -258,6 +278,11 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           return new Promise(resolve=>{api.start={resolve,request:args.request};});
         case "inference_service_stop":
           if(args.id!==current?.id||current.phase!=="ready")break;
+          if(api.rejectNativeStop)throw Error("The fixture Stop reply was lost.");
+          if(api.holdNativeStop){
+            const raw=service(api.holdNativeStop,current.revision+1,current.modelId);
+            return new Promise(resolve=>{api.replyNativeStop=()=>{api.replyNativeStop=null;resolve(raw);};});
+          }
           const stopping=service("stopping",current.revision+1,current.modelId);
           current=stopping;api.watch.onmessage(stopping);return stopping;
         case "inference_chat_begin":
@@ -351,7 +376,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       throw Error("Missing or malformed fixture IPC: "+name);
     }}};
   },{catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example:workedExample?example:null,presetFixture,profileFocusFixture,
-    runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch});
+    runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport});
   if(process.env.AXE_CORE)await page.addInitScript({path:process.env.AXE_CORE});
   await page.goto(origin+"/#"+route);
   try {await page.waitForFunction(()=>window.inferenceQa.calls.some(([key])=>key==="ui_ready"));}
@@ -1666,6 +1691,181 @@ try{
     assert.deepEqual(await calls(page,"inference_service_stop"),[]);
     assert.deepEqual(await calls(page,"inference_tuning_cancel"),[]);
   });
+  await test("uncertain-native-exit-keeps-workstation-locked",{route:"services",ready:true},async ({page})=>{
+    await text(page,"Ready for requests").waitFor();
+    await expectCalls(page,"inference_service_watch",1);
+    await fire(page,"requireRestart",true);
+    await head(page,"Inference services").waitFor();
+    await role(page,"Restart required","heading").waitFor();
+    await text(page,"The fixture worker exit could not be confirmed.").waitFor();
+    await text(page.locator("#inference-service-recovery"),restartInstruction).waitFor();
+    assert.equal(await page.locator("#announcement").textContent(),restartInstruction);
+    assert.equal(await role(page,"Review service launch").isDisabled(),true);
+    assert.equal(await role(page,"Stop service").count(),0);
+    await openWorkspace(page);
+    await text(page,"Restart required").waitFor();
+    await role(page,"Checks","link").press("Enter");
+    const check=page.locator('button[data-check="verify"]');
+    await check.waitFor();
+    assert.equal(await check.isDisabled(),true);
+    assert.equal(await page.locator("#checks-inference-gate").textContent(),restartInstruction);
+    const currentFocus=await page.evaluateHandle(()=>document.activeElement);
+    await fire(page,"oldReady");await fire(page,"repeatObservation");await settle(page);
+    assert.equal(await check.isDisabled(),true);
+    assert.equal(await currentFocus.evaluate(node=>node===document.activeElement),true);
+    await currentFocus.dispose();
+    await choose(page,"playground");
+    await head(page,"Playground").waitFor();
+    const prompt=page.locator("#inference-chat-prompt");
+    await prompt.waitFor();
+    await page.locator("#inference-chat-route-status").filter({hasText:restartInstruction}).waitFor();
+    assert.equal((await prompt.getAttribute("readonly"))!==null,true);
+    assert.match(await page.locator("#inference-chat-prompt-help").textContent(),/closed and reopened/);
+    assert.deepEqual(await calls(page,"inference_chat_begin"),[]);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+  });
+  for(const reverse of [false,true]){
+    await test("stop-awaits-authoritative-cleanup-"+(reverse?"watch-first":"reply-first"),
+      {route:"services",ready:true},async ({page})=>{
+        await text(page,"Ready for requests").waitFor();
+        await page.evaluate(()=>{window.inferenceQa.holdNativeStop="failed";});
+        await role(page,"Stop service").press("Enter");
+        await page.waitForFunction(()=>!!window.inferenceQa.replyNativeStop);
+        const reply=()=>fire(page,"replyNativeStop");
+        const caution=text(page,"Stop requested. Waiting for the native supervisor to confirm the result.");
+        if(!reverse){
+          await reply();await settle(page);
+          await caution.waitFor();
+          assert.equal(await role(page,"Review service launch").isDisabled(),true);
+          assert.equal(await role(page,"Stop requested…").getAttribute("aria-disabled"),"true");
+          await fire(page,"requireRestart",true);
+        } else {
+          await fire(page,"service","stopped",3);
+          await text(page,"Stopped").waitFor();
+          assert.equal(await caution.count(),0);
+          await reply();await settle(page);
+          await text(page,"Stopped").waitFor();
+        }
+        if(!reverse)await role(page,"Restart required","heading").waitFor();
+        await openWorkspace(page);
+        await role(page,"Checks","link").press("Enter");
+        const check=page.locator('button[data-check="verify"]');
+        await check.waitFor();
+        assert.equal(await check.isEnabled(),reverse);
+        assert.deepEqual(await calls(page,"inference_service_stop"),[["inference_service_stop",{id:serviceID}]]);
+        assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      });
+  }
+  await test("authoritative-clean-stop-retires-lost-stop-reply",{route:"services",ready:true},async ({page})=>{
+    await text(page,"Ready for requests").waitFor();
+    await page.evaluate(()=>{window.inferenceQa.rejectNativeStop=true;});
+    await role(page,"Stop service").press("Enter");
+    await text(page,"The fixture Stop reply was lost.").waitFor();
+    await role(page,"Refresh service status").press("Enter");
+    await expectCalls(page,"inference_service_status",1);
+    await text(page,"Stop not confirmed").waitFor();
+    await choose(page,"playground");
+    const prompt=page.locator("#inference-chat-prompt");
+    await prompt.waitFor();
+    assert.equal((await prompt.getAttribute("readonly"))!==null,true);
+    await fire(page,"service","stopped",3);
+    await choose(page,"services");
+    await text(page,"Stopped").waitFor();
+    assert.equal(await text(page,"The fixture Stop reply was lost.").count(),0);
+    assert.deepEqual(await calls(page,"inference_service_status"),[["inference_service_status",null]]);
+    assert.deepEqual(await calls(page,"inference_chat_begin"),[]);
+  });
+  await test("clean-native-exit-permits-another-reviewed-launch",{route:"services",ready:true},async ({page})=>{
+    await text(page,"Ready for requests").waitFor();
+    await fire(page,"service","failed",3);
+    await text(page,"Service failed").waitFor();
+    const picker=model(page);
+    await page.waitForFunction(()=>document.querySelector("#inference-launch-model")?.options.length>1);
+    await picker.press("Home");
+    await picker.press("ArrowDown");
+    const review=role(page,"Review service launch");
+    await review.press("Enter");
+    const dialog=role(page,"Review service launch","dialog");
+    await dialog.waitFor();
+    assert.equal(await page.locator("#inference-service-recovery").isHidden(),true);
+    await page.keyboard.press("Escape");
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+  });
+  await test("renderer-reload-reports-latched-native-exit-without-eager-inference",{cleanupLocked:true},async ({page,requests})=>{
+    await head(page,"Control room").waitFor();
+    await text(page,"Restart required").waitFor();
+    assert.equal(await page.locator("#overview-activity-detail").textContent(),restartInstruction);
+    assert.equal(requests.some(path=>/^\/(inference-|model-catalog)/.test(path)),false);
+    assert.deepEqual((await calls(page)).map(pair=>pair[0]).sort(),["probe_runtime","startup","ui_ready"]);
+    await role(page,"Checks","link").press("Enter");
+    const check=page.locator('button[data-check="verify"]');
+    await check.waitFor();
+    assert.equal(await check.isDisabled(),true);
+  });
+  for(const uncertain of [false,true]){
+    await test("renderer-reload-observes-cleanup-"+(uncertain?"late-restart":"no-snapshot"),
+      {cleanupPending:true,holdWatchReply:true},async ({page})=>{
+        await page.locator("#overview-activity-detail").filter({hasText:cleanupInstruction}).waitFor();
+        await page.waitForFunction(()=>!!window.inferenceQa.replyWatch);
+        await role(page,"Checks","link").press("Enter");
+        const check=page.locator('button[data-check="verify"]');
+        await check.waitFor();
+        assert.equal(await check.isDisabled(),true);
+        if(uncertain)await fire(page,"requireRestart",false);
+        else await fire(page,"settleEarlierCleanup");
+        // An old initial watch response can be delivered after the decisive event.
+        await fire(page,"replyWatch");await settle(page);
+        assert.equal(await check.isDisabled(),uncertain);
+        await openWorkspace(page);
+        if(uncertain)await page.locator("#overview-activity-detail").filter({hasText:restartInstruction}).waitFor();
+        else await text(page,"No checks yet").waitFor();
+        assert.equal((await calls(page,"inference_service_watch")).length,1);
+        assert.deepEqual(await calls(page,"inference_service_inventory"),[]);
+        assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      });
+  }
+  await test("renderer-registers-after-cleanup-already-settled",{cleanupPending:true,settledBeforeWatch:true},async ({page})=>{
+    await expectCalls(page,"inference_service_watch",1);
+    await text(page,"No checks yet").waitFor();
+    await role(page,"Checks","link").press("Enter");
+    const check=page.locator('button[data-check="verify"]');
+    await check.waitFor();
+    assert.equal(await check.isEnabled(),true);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+  });
+  await test("first-visit-tuning-never-adopts-a-review-after-uncertain-exit",{route:"tuning",tuneReady:true},async ({page})=>{
+    const submit=role(page,"Review benchmark");
+    const other=role(page,"Preferences","link");
+    await expectCalls(page,"inference_service_watch",1);
+    assert.deepEqual(await calls(page,"inference_service_inventory"),[]);
+    await page.evaluate(()=>{window.inferenceQa.pauseNextPreview=true;});
+    await submit.press("Enter");
+    await page.waitForFunction(()=>!!window.inferenceQa.finishRead);
+    await other.focus();
+    await fire(page,"requireRestart",false);
+    await page.locator("#tuning-workstation-busy").filter({hasText:restartInstruction}).waitFor();
+    await fire(page,"finishRead");await settle(page);
+    assert.equal(await submit.isDisabled(),true);
+    assert.equal(await page.locator("#tuning-review").isHidden(),true);
+    assert.equal(await other.evaluate(node=>node===document.activeElement),true);
+    assert.deepEqual(await calls(page,"inference_tuning_run"),[]);
+  });
+  for(const [label,system,nativeSupport] of [["flatpak","flatpak",false],["native-windows","windows",false],
+    ["remembered-wsl","wsl2",false],["other-native-linux","linux",false]]) {
+    await test("verify-only-owned-library-"+label,{route:"models",system,nativeSupport},async ({page})=>{
+      const first="gguf-"+"1".padStart(64,"0");
+      const card=page.locator('[data-model-owned="'+first+'"]');
+      const verify=role(card,"Verify files");
+      await verify.press("Enter");
+      await text(card,"Files verified this session.").waitFor();
+      await text(page,"Files can be verified here. Managed inference is not available on this target.").waitFor();
+      assert.equal(await verify.evaluate(node=>node===document.activeElement),true);
+      assert.equal(await role(card,"Choose for Services").count(),0);
+      assert.equal(new URL(page.url()).hash,"#models");
+      assert.deepEqual(await calls(page,"model_verify"),[["model_verify",{handle:first}]]);
+      assert.deepEqual((await calls(page)).filter(([name])=>name.startsWith("inference_")),[]);
+    });
+  }
   async function expectNoPendingModel(page) {
     await choose(page,"services");
     await page.waitForFunction(()=>document.getElementById("inference-launch-model")?.options.length>=25);
