@@ -70,7 +70,7 @@ code{color:var(--gold);word-break:break-word}svg.icon{display:block;flex:none;wi
 .operation progress:not([value])::-webkit-progress-bar{background:none}
 .operation .quiet{margin-top:.48rem}
 #frame-diagnostics .actions{margin-top:.8rem}
-#frame-load-status:empty{margin:0}
+#frame-load-status:empty,#native-job-cancellation:empty{margin:0}
 .frame-json{display:block; inline-size:100%; resize:vertical; font-family:ui-monospace,monospace}
 .output{color:#e9dbe6; border:1px solid #423547; background:#141017; border-radius:10px; padding:.76rem; max-height:min(28rem,60vh); overflow:auto; font-size:.78rem; white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4; margin:.7rem 0 0}
 .frame-part-metadata{margin-block:.35rem .65rem}

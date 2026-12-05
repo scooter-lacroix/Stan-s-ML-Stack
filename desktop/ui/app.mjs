@@ -84,7 +84,12 @@ function inferenceContext() {
     listModels:enabled?listInferenceModels:null,lookupModel:enabled?lookupInferenceModel:null};
 }
 const modelRoutes=createModelRoutes({view,invoke,announce,navigate,launchContext:inferenceContext,
-  channel:()=>new window.__TAURI__.core.Channel(),changed:activity=>{
+  channel:()=>new window.__TAURI__.core.Channel(),catalogActivitySettled:()=>{
+    // The catalog already paints its own view. Elsewhere the same owned
+    // operation can block workbench actions, including after navigating away.
+    const route=state.view;
+    if(route!=="models"&&route!=="marketplace"&&route===routeFromLocation())render();
+  },changed:activity=>{
     if(state.inferenceActivity==="restartRequired"||state.inferenceActivity===activity)return;
     state.inferenceActivity=activity;state.inferenceBusy=activity!==null;render();
   }});

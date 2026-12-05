@@ -247,7 +247,7 @@ const runAll = async () => {
                   resolve(outcome);
                 }};
                 window.emitNativeProgress=stage=>args.progress.onmessage(stage);
-                window.finishNativeApply=()=>nativeOperation.finish({
+                window.finishNativeApply=outcome=>nativeOperation.finish(outcome??{
                   ok:true,summary:"Fixture loaded the native runtime.",managedGeneration:request.generation,
                   ...(graphicsVerification?{selectionRevision:selected.selectionRevision}:{}),
                 });
@@ -313,11 +313,14 @@ const runAll = async () => {
                 nativeOperation.finish(config.nativeCancelResult ?? {ok:false,cancelled:true,summary:"Native fixture canceled."});
                 return true;
               };
-              if (config.deferNativeCancel) return new Promise(resolve=>{
+              if (config.deferNativeCancel) return new Promise((resolve,reject)=>{
                 if (window.finishNativeCancel) throw Error("Only one deferred fixture cancellation at a time.");
-                window.finishNativeCancel=()=>{
+                window.finishNativeCancel=(mode="deliver")=>{
                   delete window.finishNativeCancel;
-                  const accepted=deliver();
+                  if (mode==="lost") {reject(Error("Fixture cancellation acknowledgement was lost."));return null;}
+                  if (mode==="refuse") {resolve(false);return false;}
+                  const accepted=mode==="acknowledge-only"?
+                    nativeOperation?.id===args.jobId||nativeImageOperation?.id===args.jobId:deliver();
                   resolve(accepted);
                   return accepted;
                 };

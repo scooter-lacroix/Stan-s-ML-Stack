@@ -156,10 +156,25 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       api.watch.onmessage(current);
     };
     api.stale=()=>api.watch.onmessage(service("starting",1));
+    let lastLaunchRequest=null;
+    api.publishLaunchObservation=phase=>{
+      if(!lastLaunchRequest||!["ready","failed"].includes(phase))throw Error("Missing or invalid fixture launch observation.");
+      current=service(phase,3,lastLaunchRequest.modelId);
+      if(phase==="failed")current.detail="The admitted fixture worker failed its own readiness check.";
+      api.watch.onmessage(current);
+    };
+    api.finishLaunchReply=mode=>{
+      const pending=api.start;
+      if(!pending||!["lost","malformed","out-of-phase","busy"].includes(mode))throw Error("Missing or invalid fixture launch reply.");
+      api.start=null;
+      if(mode==="lost")pending.reject(Error("The fixture launch acknowledgement was lost."));
+      else if(mode==="busy")pending.reject(Error("Finish the current workstation operation, inference service or benchmark first."));
+      else pending.resolve(mode==="out-of-phase"?service("ready",3,pending.request.modelId):{id:"not-a-service-receipt"});
+    };
     api.resolveLaunch=()=>{
       const requested=api.start.request.modelId;
       current=service("ready",3,requested);api.watch.onmessage(current);
-      api.start.resolve(service("starting",1,requested));api.start=null;
+      api.start.resolve(service("starting",0,requested));api.start=null;
     };
     api.chat=(kind,text,reason)=>{
       const refusal=kind==="contextRefused";
@@ -361,7 +376,8 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           if(!api.watch||args.consent?.confirmed!==true||args.consent.reviewId!==api.reviewId||args.consent.memoryAcknowledged!==false||
             Object.hasOwn(args,"events")||args.request.backend!=="rustyLlama"||
             !models.some(item=>item.handle===args.request.modelId))break;
-          return new Promise(resolve=>{api.start={resolve,request:args.request};});
+          lastLaunchRequest=args.request;
+          return new Promise((resolve,reject)=>{api.start={resolve,reject,request:args.request};});
         case "inference_service_stop":
           if(args.id!==current?.id||current.phase!=="ready")break;
           if(api.rejectNativeStop)throw Error("The fixture Stop reply was lost.");
@@ -433,7 +449,9 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         }
         case "inference_tuning_preview": {
           const {targetId,search,workload}=args.request;
-          if(!tuningTarget||targetId!==tuningTarget.id)break;
+          if(!tuningTarget||targetId!==tuningTarget.id||!Number.isSafeInteger(workload?.promptTokens)||
+            !Number.isSafeInteger(workload?.generateTokens)||
+            workload.promptTokens+workload.generateTokens>=tuningTarget.maxContextTokens)break;
           const cases=[{kind:"baseline",profile:tuningTarget.baseline}];
           if(search.kind!=="baseline") {
             if(!(example||profileFocusFixture)||search.kind!=="sweep"||search.parameter!=="cpuThreads"||search.alternatives.length!==1||
@@ -1576,7 +1594,7 @@ try{
   await test("reviewed-workload-correction-survives-same-inventory-refresh",{route:"tuning",width:600,height:480,tuneReady:true},async ({page})=>{
     const submit=role(page,"Review benchmark"),refresh=role(page,"Refresh eligible models");
     const prompt=role(page,"Prompt length (tokens)","spinbutton"),output=role(page,"Generated length (tokens)","spinbutton");
-    const alert=page.locator("#tuning-error"),message="Prompt and output exceed the verified model context limit.";
+    const alert=page.locator("#tuning-error"),message="Prompt and output must leave one unused token in the benchmark context.";
     const inventory="inference_tuning_inventory",preview="inference_tuning_preview";
     await prompt.fill("4096");
     await output.fill("2");
@@ -1604,12 +1622,16 @@ try{
     await prompt.fill("4095");
     await alert.filter({hasText:message}).waitFor();
     await prompt.fill("4094");
+    await alert.filter({hasText:message}).waitFor();
+    await submit.press("Enter");
+    assert.deepEqual(await calls(page,preview),[],"Filling the context does not leave the worker’s final slot.");
+    await prompt.fill("4093");
     await alert.waitFor({state:"hidden"});
     assert.deepEqual(await calls(page,preview),[]);
     await submit.press("Enter");
     await page.locator("#tuning-review-title").waitFor();
     assert.deepEqual(await calls(page,preview),[[preview,{request:{targetId:"owned-inference-benchmark",
-      workload:{pattern:"prose",promptTokens:4094,generateTokens:2,repeats:3},search:{kind:"baseline"}}}]]);
+      workload:{pattern:"prose",promptTokens:4093,generateTokens:2,repeats:3},search:{kind:"baseline"}}}]]);
     assert.deepEqual(await calls(page,"inference_tuning_run"),[]);
   });
   await test("workload-correction-and-delayed-review-focus",{route:"tuning",width:600,height:480,forced:"active",tuneReady:true},async ({page})=>{
@@ -1620,10 +1642,11 @@ try{
     const held=()=>page.evaluate(()=>{window.inferenceQa.pauseNextPreview=true;});
     const waitHeld=()=>page.waitForFunction(()=>typeof window.inferenceQa.finishRead==="function");
     await prompt.fill("4096");await output.fill("512");await submit.press("Enter");
-    await text(page,"Prompt and output exceed the verified model context limit.").waitFor();
+    await text(page,"Prompt and output must leave one unused token in the benchmark context.").waitFor();
     await prompt.fill("4000");assert.equal(await alert.isVisible(),true);
-    await prompt.fill("3584");await alert.waitFor({state:"hidden"});
-    assert.equal(await prompt.inputValue(),"3584");assert.equal(await output.inputValue(),"512");
+    await prompt.fill("3584");assert.equal(await alert.isVisible(),true);
+    await prompt.fill("3583");await alert.waitFor({state:"hidden"});
+    assert.equal(await prompt.inputValue(),"3583");assert.equal(await output.inputValue(),"512");
     assert.deepEqual(await reviewCalls(),[],"Fixing the draft neither clamps it nor starts a review.");
 
     await held();await submit.press("Enter");await waitHeld();
@@ -1662,9 +1685,9 @@ try{
     assert.equal((await page.evaluate(()=>window.inferenceQa.reviewFocus)).includes("tuning-review-title"),false);
     await choose(page,"tuning");await submit.waitFor();
     assert.equal(await page.locator("#tuning-review").isHidden(),true);
-    assert.equal(await prompt.inputValue(),"3584");assert.equal(await output.inputValue(),"512");
+    assert.equal(await prompt.inputValue(),"3583");assert.equal(await output.inputValue(),"512");
     assert.deepEqual(await reviewCalls(),Array.from({length:3},()=>["inference_tuning_preview",{request:{
-      targetId:"owned-inference-benchmark",workload:{pattern:"prose",promptTokens:3584,generateTokens:512,repeats:3},search:{kind:"baseline"}}}]));
+      targetId:"owned-inference-benchmark",workload:{pattern:"prose",promptTokens:3583,generateTokens:512,repeats:3},search:{kind:"baseline"}}}]));
     assert.deepEqual(await calls(page,"inference_tuning_run"),[]);
     assert.deepEqual(await calls(page,"inference_tuning_profile_apply"),[]);
   });
@@ -2024,6 +2047,108 @@ try{
     await text(page,"Stopped").waitFor();
     assert.equal(await text(page,"The fixture Stop reply was lost.").count(),0);
     assert.deepEqual(await calls(page,"inference_service_status"),[["inference_service_status",null]]);
+    assert.deepEqual(await calls(page,"inference_chat_begin"),[]);
+  });
+  for(const order of ["observation-first","reply-first","terminal-first","ack-only"]){
+    await test("launch-authority-"+order,{route:"services",workedExample:true},async ({page})=>{
+      await head(page,"Inference services").waitFor();
+      await selectExampleModel(page);
+      const review=role(page,"Review service launch"),readyLink=role(page,"Open Playground","link");
+      const launchError=page.locator("#inference-service-error"),serviceTitle=page.locator("#inference-service-state-title");
+      await review.press("Enter");
+      const dialog=role(page,"Review service launch","dialog");
+      const start=role(dialog,"Start local service"),approved=dialog.locator("#inference-review-start:enabled");
+      await approved.waitFor();
+      await start.press("Enter");
+      await expectCalls(page,"inference_service_start",1);
+      assert.deepEqual((await calls(page,"inference_service_start"))[0][1],{
+        request:{backend:"rustyLlama",modelId:example.handle,settings:{},promptFormat:{kind:"modelMetadata"}},
+        consent:{confirmed:true,reviewId:"1".padStart(32,"0"),memoryAcknowledged:false}
+      });
+      if(order==="reply-first") {
+        await fire(page,"finishLaunchReply","lost");
+        await text(page,"Launch not confirmed").waitFor();
+        await text(launchError,"The fixture launch acknowledgement was lost.").waitFor();
+        assert.equal(await review.isDisabled(),true);
+        assert.equal(await readyLink.count(),0);
+        await choose(page,"playground");
+        const composer=prompt(page);
+        await composer.waitFor();
+        await composer.focus();
+        assert.equal(await composer.getAttribute("readonly"),"");
+        await fire(page,"publishLaunchObservation","ready");
+        await page.waitForFunction(()=>document.getElementById("inference-chat-prompt")?.readOnly===false);
+        assert.equal(await focused(composer),true,"A native observation must not move the focused draft.");
+        await choose(page,"services");
+      } else if(order==="ack-only") {
+        await fire(page,"finishLaunchReply","out-of-phase");
+        await text(page,"Launch not confirmed").waitFor();
+        await text(launchError,"The local runtime returned an unexpected launch receipt.").waitFor();
+        assert.equal(await readyLink.count(),0,"A command reply is not a native Ready observation.");
+        await role(page,"Refresh service status").press("Enter");
+        await expectCalls(page,"inference_service_status",1);
+        await page.locator("#inference-service-status").filter({hasText:/No new service was confirmed/}).waitFor();
+        assert.equal(await serviceTitle.textContent(),"Launch not confirmed");
+        assert.equal(await review.isEnabled(),true,"An explicit read may offer a fresh review without confirming the previous launch.");
+        assert.equal(await readyLink.count(),0);
+        await fire(page,"publishLaunchObservation","ready");
+      } else {
+        await fire(page,"publishLaunchObservation",order==="terminal-first"?"failed":"ready");
+        const rail=role(page,"Preferences","link");
+        await rail.focus();
+        await fire(page,"finishLaunchReply",order==="terminal-first"?"malformed":"lost");
+        await settle(page);
+        assert.equal(await focused(rail),true,"A delayed launch reply must not move focus.");
+      }
+      if(order==="terminal-first") {
+        await text(serviceTitle,"Service failed").waitFor();
+        await text(page,"The admitted fixture worker failed its own readiness check.").waitFor();
+        assert.equal(await review.isEnabled(),true);
+        assert.equal(await readyLink.count(),0);
+      } else {
+        await text(serviceTitle,"Ready for requests").waitFor();
+        await readyLink.waitFor();
+        assert.equal(await review.isDisabled(),true,"The actual service still owns the workstation.");
+      }
+      assert.equal(await launchError.textContent(),"");
+      assert.equal((await calls(page,"inference_service_start")).length,1);
+      assert.deepEqual(await calls(page,"inference_service_status"),order==="ack-only"?[["inference_service_status",null]]:[]);
+      assert.deepEqual(await calls(page,"inference_chat_begin"),[]);
+    });
+  }
+  await test("earlier-same-model-observation-is-not-the-retry-ack",{route:"services",workedExample:true},async ({page})=>{
+    await head(page,"Inference services").waitFor();
+    await selectExampleModel(page);
+    const review=role(page,"Review service launch"),dialog=role(page,"Review service launch","dialog");
+    const start=role(dialog,"Start local service"),approved=dialog.locator("#inference-review-start:enabled");
+    async function confirm(ordinal) {
+      await review.press("Enter");
+      await approved.waitFor();
+      await start.press("Enter");
+      await expectCalls(page,"inference_service_start",ordinal);
+    }
+    await confirm(1);
+    await fire(page,"finishLaunchReply","lost");
+    await text(page,"Launch not confirmed").waitFor();
+    assert.equal(await review.isDisabled(),true);
+    await role(page,"Refresh service status").press("Enter");
+    await expectCalls(page,"inference_service_status",1);
+    await page.locator("#inference-service-status").filter({hasText:/No new service was confirmed/}).waitFor();
+    await text(page,"Advanced service settings").press("Enter");
+    await role(page,"Context size","spinbutton").fill("4096");
+    await confirm(2);
+    const requests=(await calls(page,"inference_service_start")).map(([,args])=>args);
+    assert.deepEqual(requests.map(x=>x.request.modelId),[example.handle,example.handle]);
+    assert.deepEqual(requests.map(x=>x.request.settings),[{}, {contextSize:4096}]);
+    assert.notEqual(requests[0].consent.reviewId,requests[1].consent.reviewId);
+    // The earlier worker can become visible after the second review. The same
+    // model does not establish which command was admitted.
+    await fire(page,"service","ready",3);
+    await fire(page,"finishLaunchReply","busy");
+    await role(page,"Open Playground","link").waitFor();
+    await text(page.locator("#inference-service-error"),"Finish the current workstation operation, inference service or benchmark first.").waitFor();
+    assert.equal(await review.isDisabled(),true);
+    assert.equal((await calls(page,"inference_service_start")).length,2);
     assert.deepEqual(await calls(page,"inference_chat_begin"),[]);
   });
   await test("clean-native-exit-permits-another-reviewed-launch",{route:"services",ready:true},async ({page})=>{

@@ -171,6 +171,20 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
         case "model_cancel_download":
           if(!download||downloadCancel||args.reviewId!=="review-"+"e".repeat(64))break;
           return new Promise((resolve,reject)=>{downloadCancel={resolve,reject};});
+        case "inference_service_watch":
+        case "inference_service_status":
+          if(qa.catalogActivityFixture)return null;
+          break;
+        case "inference_service_inventory":
+          if(qa.catalogActivityFixture)return {nativeLocalSupported:true,backends:[]};
+          break;
+        case "inference_tuning_inventory":
+          if(!qa.catalogActivityFixture)break;
+          return {targets:[{id:"catalog-activity-fixture",backend:"llamaCpp",model:owned.repo,
+            runtime:"Pinned fixture runtime",device:"Inert fixture device",modelFileBytes:owned.variant.bytes,maxContextTokens:4096,
+            fingerprint:{modelReceiptSha256:"a".repeat(64),runtimeSha256:"b".repeat(64),
+              hardwareSha256:"c".repeat(64),environmentSha256:"d".repeat(64)},baseline:{settings:[]},parameters:[]}],
+            profiles:[],unavailable:null,latestProfileRunId:null};
         case "model_list_owned": {
           if(qa.holdLibrary)await new Promise(resolve=>{
             if(qa.releaseLibrary)throw Error("Duplicate held Model Library read.");
@@ -681,6 +695,41 @@ try {
     assert.deepEqual(await calls(page,"model_cancel_download"),Array(4).fill(sameJob));
     assert.equal((await calls(page,"model_download")).length,1);
     assert.deepEqual(await calls(page,"inference_service_start"),[]);
+  });
+
+  await test("background-catalog-terminal-releases-current-benchmark-without-starting-it",{width:600,height:480,route:"marketplace"},async({page})=>{
+    await page.evaluate(()=>{window.modelQa.catalogActivityFixture=true;});
+    await search(page,"sample");
+    await modelResult(page,repo).press("Enter");
+    await role(page,"Review download").press("Enter");
+    const dialog=page.getByRole("dialog");
+    await dialog.getByRole("checkbox").press("Space");
+    await role(dialog,"Download approved files").press("Enter");
+    await page.getByRole("region",{name:"Current model transfer",exact:true}).waitFor();
+    await keyboardChooser(page,"models");
+    for(const destination of ["marketplace","services","playground","tuning"]){
+      await page.keyboard.press("Tab");
+      assert.equal(await page.evaluate(()=>document.activeElement.dataset.route),destination);
+    }
+    await page.keyboard.press("Enter");
+    await h1(page,"Benchmark & Tune").waitFor();
+    const review=role(page,"Review benchmark");
+    const held=page.locator("#tuning-workstation-busy");
+    await held.waitFor();
+    await review.waitFor();
+    assert.equal(await review.isDisabled(),true);
+    assert.equal((await calls(page,"inference_tuning_inventory")).length,1);
+
+    const rail=role(page,"Preferences","link");
+    await rail.focus();
+    await page.evaluate(()=>window.modelQa.finish());
+    await held.waitFor({state:"hidden"});
+    await page.waitForFunction(()=>document.querySelector('[data-tuning-action="preview"]')?.disabled===false);
+    assert.equal(await rail.evaluate(node=>node===document.activeElement),true);
+    assert.equal((await calls(page,"inference_tuning_inventory")).length,2,"Only the existing eligibility refresh runs.");
+    assert.equal((await calls(page,"model_download")).length,1);
+    for(const name of ["inference_tuning_preview","inference_tuning_run","inference_service_start"])
+      assert.deepEqual(await calls(page,name),[]);
   });
 
   if(paging) {

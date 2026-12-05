@@ -132,7 +132,7 @@ impl TuningWorker for Worker {
             let prompt = &self.cached.as_ref().ok_or(Unavailable::InvalidEvidence)?.2;
             let body = llama_protocol::completion_request(prompt, workload);
             let mut completion = llama_protocol::Completion::start(Instant::now());
-            let _end = transport
+            let end = transport
                 .post_sse(
                     SseEndpoint::Completion,
                     body,
@@ -146,7 +146,7 @@ impl TuningWorker for Worker {
                 )
                 .await
                 .map_err(classify)?;
-            completion.finish()
+            completion.finish(end)
         })
     }
 
@@ -227,6 +227,7 @@ mod tests {
                     (concat!(
                         "data: {\"stop\":false,\"content\":\"one\",\"tokens\":[42]}\n\n",
                         "data: {\"stop\":true,\"tokens_evaluated\":128,\"tokens_predicted\":64,",
+                        "\"truncated\":false,\"stop_type\":\"limit\",",
                         "\"timings\":{\"prompt_n\":128,\"prompt_ms\":0.5,\"predicted_n\":63,\"predicted_ms\":1.2}}\n\n"
                     ),"text/event-stream")
                 };

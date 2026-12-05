@@ -4,7 +4,9 @@ use crate::{
         Backend as RuntimeBackend, MemoryReview, ServiceFingerprint, StoppedServiceEvidence,
         SweepInputs, TuningWorker,
     },
-    inference_tuning::{host_scope, llama_backend::OwnedLlamaLease, Profile, Target},
+    inference_tuning::{
+        explicit_benchmark_context, host_scope, llama_backend::OwnedLlamaLease, Profile, Target,
+    },
     model_store::{Format, ModelError, ModelHandle, OwnedModel},
 };
 use std::{
@@ -137,11 +139,7 @@ impl Native {
             .map_err(|_| Unavailable::WorkerUnavailable)?;
         let witness = self.baseline(services)?;
         let fp = &witness.evidence.fingerprint;
-        let context = fp
-            .settings
-            .context_size
-            .filter(|size| *size >= 17)
-            .ok_or(Unavailable::ExplicitContextRequired)?;
+        let context = explicit_benchmark_context(fp.settings.context_size)?;
         let handle =
             serde_json::from_value::<ModelHandle>(serde_json::Value::String(fp.model_id.clone()))
                 .map_err(|_| Unavailable::InvalidEvidence)?;

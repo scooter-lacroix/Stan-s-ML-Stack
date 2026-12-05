@@ -236,6 +236,73 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
       ["windows_native_apply",second],["windows_native_cancel",second]]);
   } finally { await delayed.close(); }
 
+  const ambiguousCancel=await newPage({viewport:{width:600,height:500},reducedMotion:"reduce"},{
+    platform:"windows",native:catalog,deferNativeApply:true,deferNativeCancel:true,nativeFindings:[
+      {id:"hip-fixture",status:"notInstalled",detail:"Fixture: no SDK generation."},
+      findings[1],
+    ],
+  });
+  try {
+    const page=ambiguousCancel;
+    await page.goto(origin+"/#components");
+    await page.getByRole("button",{name:"Check this PC",exact:true}).press("Enter");
+    const sdk=await inspectComponent(page,"Windows HIP SDK fixture");
+    await sdk.getByRole("button",{name:"Install Windows HIP SDK fixture",exact:true}).press("Enter");
+    await page.getByRole("dialog",{name:"Review native install",exact:true})
+      .getByRole("button",{name:"Confirm install",exact:true}).press("Enter");
+    await page.waitForFunction(()=>typeof window.emitNativeProgress==="function");
+    const meter=page.getByRole("progressbar",{name:"Native operation progress",exact:true});
+    const status=page.locator("#native-job-cancellation"),announcement=page.locator("#announcement");
+    const button=page.locator('[data-native-action="cancel"]');
+    const result=page.getByRole("region",{name:"Last native operation",exact:true});
+    const waiting=async name=>{
+      await button.filter({hasText:name}).waitFor();
+      await button.press("Enter");
+      await page.waitForFunction(()=>typeof window.finishNativeCancel==="function");
+    };
+    await page.evaluate(()=>window.emitNativeProgress({stage:"Fixture is downloading",done:1,total:3}));
+    await meter.waitFor();
+    assert.equal(await meter.getAttribute("value"),"1");
+    await waiting("Cancel native operation");
+    assert.equal(await button.getAttribute("aria-disabled"),"true");
+    await page.keyboard.press("Enter");
+    assert.equal(await countCalls(page,"windows_native_cancel"),1,"A pending Stop is never duplicated.");
+    await route(page,"Preferences");
+    const motion=page.getByRole("combobox",{name:"Motion",exact:true});
+    await motion.focus();
+    await page.evaluate(()=>window.finishNativeCancel("lost"));
+    await announcement.filter({hasText:/could not confirm/}).waitFor();
+    assert.equal(await motion.evaluate(node=>node===document.activeElement),true);
+    await page.getByRole("button",{name:"Installing · Checks",exact:true}).click();
+    await status.filter({hasText:/could not confirm/}).waitFor();
+    assert.equal(await status.getAttribute("role"),"status");
+    assert.equal(await meter.getAttribute("value"),"1");
+    assert.equal(await meter.getAttribute("max"),"3");
+    await page.evaluate(()=>window.emitNativeProgress({stage:"Fixture is still downloading",done:2,total:3}));
+    assert.equal(await meter.getAttribute("value"),"2");
+    assert.match(await status.textContent(),/could not confirm/);
+    const before=await announcement.textContent();
+    await waiting("Retry cancellation");
+    await page.evaluate(()=>window.finishNativeCancel("refuse"));
+    await status.filter({hasText:/earlier cancellation request remains unconfirmed/}).waitFor();
+    assert.equal(await announcement.textContent(),before,"An owned local result is not announced globally again.");
+    assert.equal(await meter.getAttribute("value"),"2");
+    assert.equal(await button.evaluate(node=>node===document.activeElement),true);
+    assert.equal(await result.count(),0);
+    await waiting("Retry cancellation");
+    await page.evaluate(()=>window.finishNativeCancel("acknowledge-only"));
+    await status.filter({hasText:/Waiting for the operation to finish/}).waitFor();
+    assert.equal(await result.count(),0,"True acknowledges the request, never the operation outcome.");
+    assert.equal(await meter.getAttribute("value"),"2");
+    await page.evaluate(()=>window.finishNativeApply({ok:false,cancelled:true,location:null,summary:"Native fixture canceled."}));
+    await result.getByText("Native operation canceled",{exact:true}).waitFor();
+    const jobs=await page.evaluate(()=>window.fixtureNativeJobCalls);
+    assert.equal(jobs.length,4);
+    assert.deepEqual(jobs.map(([verb])=>verb),["windows_native_apply","windows_native_cancel","windows_native_cancel","windows_native_cancel"]);
+    assert.equal(new Set(jobs.map(([,id])=>id)).size,1);
+    assert.equal(await countCalls(page,"windows_native_discover"),1);
+  } finally { await ambiguousCancel.close(); }
+
   // Cancel after confirming installation, not just at the consent dialog.
   // Invalidate the affected observation without presenting the remaining
   // records as a complete inventory or dropping unrelated recipe evidence.

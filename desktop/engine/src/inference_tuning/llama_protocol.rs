@@ -1,6 +1,7 @@
 //! Interpretation of the documented native llama.cpp completions protocol.
 //! Do not use unless the approved executable attests to that exact contract.
 use super::{BackendPhase, Sample, Unavailable, Workload, MAX_PROMPT, REQUEST_SECONDS};
+use crate::inference_http::SseEnd;
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
@@ -105,6 +106,11 @@ impl Completion {
             }
             return Ok(());
         }
+        // The pinned native server always reports this flag on its final
+        // frame. Counts can still match a fixed workload after truncation.
+        if event.get("truncated").and_then(Value::as_bool) != Some(false) {
+            return Err(Unavailable::InvalidEvidence);
+        }
         let count = |key: &str| {
             event
                 .get(key)
@@ -141,9 +147,12 @@ impl Completion {
         Ok(())
     }
 
-    /// Clean transport EOF/[DONE] alone is not completion. Native streaming
-    /// requires an explicit successful final frame carrying actual counts.
-    pub fn finish(self) -> Result<Sample, Unavailable> {
+    /// Native /completion requires both a successful final frame and clean
+    /// EOF; an OpenAI [DONE] marker can stop decoding before the actual end.
+    pub fn finish(self, end: SseEnd) -> Result<Sample, Unavailable> {
+        if end != SseEnd::Eof {
+            return Err(Unavailable::InvalidEvidence);
+        }
         self.result.ok_or(Unavailable::InvalidEvidence)
     }
 }
@@ -168,16 +177,74 @@ mod tests {
                 start + Duration::from_millis(18),
             )
             .unwrap();
-        completion.observe(br#"{"stop":true,"tokens_evaluated":128,"tokens_predicted":64,"timings":{"prompt_n":128,"prompt_ms":6,"predicted_n":63,"predicted_ms":154}}"#,
+        completion.observe(br#"{"stop":true,"tokens_evaluated":128,"tokens_predicted":64,"truncated":false,"stop_type":"limit","timings":{"prompt_n":128,"prompt_ms":6,"predicted_n":63,"predicted_ms":154}}"#,
             start+Duration::from_millis(190)).unwrap();
         let measured = completion
-            .finish()
+            .finish(SseEnd::Eof)
             .unwrap()
             .checked(Workload::default())
             .unwrap();
         assert_eq!(measured.first_token_ms, Some(11.0));
         assert_eq!(measured.first_output_ms, Some(18.0));
         assert!(measured.decode_tokens_per_second.is_some());
+    }
+
+    #[test]
+    fn matching_counts_require_non_truncated_native_terminal_and_clean_eof() {
+        let start = Instant::now();
+        let workload = Workload::default();
+        let final_frame = json!({
+            "stop": true,
+            "tokens_evaluated": workload.prompt_tokens,
+            "tokens_predicted": workload.generate_tokens,
+            "stop_type": "limit",
+            "truncated": false,
+        });
+        let observed = |terminal: &Value, valid, end| {
+            let mut completion = Completion::start(start);
+            completion
+                .observe(
+                    br#"{"stop":false,"tokens":[36],"content":"text"}"#,
+                    start + Duration::from_millis(11),
+                )
+                .unwrap();
+            assert_eq!(
+                completion.observe(
+                    terminal.to_string().as_bytes(),
+                    start + Duration::from_millis(18),
+                ),
+                if valid {
+                    Ok(())
+                } else {
+                    Err(Unavailable::InvalidEvidence)
+                }
+            );
+            completion.finish(end)
+        };
+        let reading = observed(&final_frame, true, SseEnd::Eof)
+            .unwrap()
+            .checked(workload)
+            .unwrap();
+        assert_eq!(reading.prompt_tokens, workload.prompt_tokens);
+        assert_eq!(reading.generated_tokens, workload.generate_tokens);
+        assert!(matches!(
+            observed(&final_frame, true, SseEnd::Done),
+            Err(Unavailable::InvalidEvidence)
+        ));
+
+        let mut invalid = final_frame;
+        for flag in [json!(true), json!(null), json!("false"), json!(0)] {
+            invalid["truncated"] = flag;
+            assert!(matches!(
+                observed(&invalid, false, SseEnd::Eof),
+                Err(Unavailable::InvalidEvidence)
+            ));
+        }
+        invalid.as_object_mut().unwrap().remove("truncated");
+        assert!(matches!(
+            observed(&invalid, false, SseEnd::Eof),
+            Err(Unavailable::InvalidEvidence)
+        ));
     }
 
     #[test]
@@ -190,7 +257,7 @@ mod tests {
                 start + Duration::from_millis(5),
             )
             .unwrap();
-        assert!(truncated.finish().is_err());
+        assert!(truncated.finish(SseEnd::Eof).is_err());
         assert!(prompt(&json!({"tokens":[1,-2]}), 16).is_err());
         assert_eq!(
             prompt(&json!({"tokens":[11,12]}), 16).unwrap(),

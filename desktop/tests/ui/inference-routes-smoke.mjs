@@ -230,7 +230,7 @@ async function launch(page){
   await byText(review,"This Linux machine").waitFor();
   await role(review,"Start local service").click();
   await expectCalls(page,"inference_service_start",1);
-  await call(page,"start","starting",1);
+  await call(page,"start","starting",0);
   await role(page,"Starting","heading").waitFor();
   await call(page,"event","ready",2);
   await role(page,"Ready for requests","heading").waitFor();
@@ -476,7 +476,7 @@ try{
     const [memoryLaunch]=await calls(page,"inference_service_start");
     assert.deepEqual(memoryLaunch.consent,{confirmed:true,reviewId:"1".repeat(32),memoryAcknowledged:true});
     assert.equal(memoryLaunch.request.promptFormat.acknowledged,true);
-    await page.evaluate(()=>{fixture.format={format:"llama3",provenance:"userSelected"}; fixture.start("starting",1); fixture.event("ready",2);});
+    await page.evaluate(()=>{fixture.format={format:"llama3",provenance:"userSelected"}; fixture.start("starting",0); fixture.event("ready",2);});
     await role(page,"Open Playground","link").click();
     await byText(page,"Prompt format: Llama 3 · manually selected.").waitFor();
     assert.equal(await page.getByText(/fixed ChatML|ChatML · matched/).count(),0);

@@ -6,6 +6,16 @@ pub const REQUEST_SECONDS: u64 = 45;
 pub const MAX_PROMPT: u32 = 8192;
 pub const MAX_GENERATION: u32 = 512;
 pub const MAX_TARGETS: usize = 32;
+const MIN_PROMPT: u32 = 16;
+const MIN_GENERATION: u32 = 1;
+const RESERVED_CONTEXT_TOKENS: u32 = 1;
+const MIN_CONTEXT_TOKENS: u32 = MIN_PROMPT + MIN_GENERATION + RESERVED_CONTEXT_TOKENS;
+
+pub(crate) fn explicit_benchmark_context(context: Option<u32>) -> Result<u32, Unavailable> {
+    context
+        .filter(|size| *size >= MIN_CONTEXT_TOKENS)
+        .ok_or(Unavailable::ExplicitContextRequired)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,10 +102,11 @@ impl Default for Workload {
 
 impl Workload {
     pub(crate) fn valid(self, target: &Target) -> bool {
-        (16..=MAX_PROMPT).contains(&self.prompt_tokens)
-            && (1..=MAX_GENERATION).contains(&self.generate_tokens)
+        (MIN_PROMPT..=MAX_PROMPT).contains(&self.prompt_tokens)
+            && (MIN_GENERATION..=MAX_GENERATION).contains(&self.generate_tokens)
             && (2..=5).contains(&self.repeats)
-            && self.prompt_tokens + self.generate_tokens <= target.max_context_tokens
+            // The owned runtime reserves the last live slot position.
+            && self.prompt_tokens + self.generate_tokens < target.max_context_tokens
     }
 }
 
@@ -200,7 +211,7 @@ impl Target {
             || ![&self.model, &self.runtime, &self.device]
                 .into_iter()
                 .all(|s| label(s))
-            || self.max_context_tokens < 17
+            || self.max_context_tokens < MIN_CONTEXT_TOKENS
             || self.parameters.len() > 6
             || self.baseline.settings.len() > 6
             || !self.baseline.coherent()
@@ -255,7 +266,10 @@ impl std::fmt::Display for Unavailable {
         f.write_str(match self {
             Self::NoVerifiedTarget => "No verified backend and model are eligible for an isolated benchmark.",
             Self::ReadyBaselineRequired => "Start a managed Rusty Llama service with an installed model, wait for it to be ready, then stop it cleanly to establish a baseline.",
-            Self::ExplicitContextRequired => "Start and stop the managed service with an explicit reviewed context size of at least 17 tokens before benchmarking.",
+            Self::ExplicitContextRequired => return write!(
+                f,
+                "Start and stop the managed service with an explicit reviewed context size of at least {MIN_CONTEXT_TOKENS} tokens before benchmarking.",
+            ),
             Self::ActiveService => "An app-owned service is active. Stop it yourself before starting an isolated benchmark.",
             Self::MemoryReviewChanged => "Memory conditions changed since this benchmark was reviewed. Review current readings before another run.",
             Self::UnsupportedBackend => "This runtime could not prove the supported benchmark protocol and parameters.",
@@ -367,4 +381,117 @@ impl RunRequest {
 pub enum ProfileRequest {
     UseCandidate { run_id: String, case_index: usize },
     Revert { target_id: String },
+}
+
+#[cfg(test)]
+mod workload_tests {
+    use super::*;
+
+    fn target(context: u32) -> Target {
+        Target {
+            id: "owned-fixture".into(),
+            model: "Inert verified fixture".into(),
+            backend: Backend::LlamaCpp,
+            runtime: "Pinned fixture runtime".into(),
+            device: "Inert CPU fixture".into(),
+            fingerprint: Fingerprint {
+                model_receipt_sha256: "1".repeat(64),
+                runtime_sha256: "2".repeat(64),
+                hardware_sha256: "3".repeat(64),
+                environment_sha256: "4".repeat(64),
+            },
+            max_context_tokens: context,
+            model_file_bytes: 4_096,
+            baseline: Profile::default(),
+            parameters: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rejects_workload_that_consumes_the_owner_runtimes_final_slot() {
+        let standard = Workload::default();
+        let minimum = Workload {
+            prompt_tokens: 16,
+            generate_tokens: 1,
+            repeats: 2,
+            ..standard
+        };
+        for (workload, sum) in [(standard, 192), (minimum, 17)] {
+            let request = RunRequest {
+                target_id: "owned-fixture".into(),
+                workload,
+                search: Search::Baseline,
+            };
+            assert_eq!(target(sum).verified(), sum >= MIN_CONTEXT_TOKENS);
+            assert!(target(sum + 1).verified());
+            assert!(!workload.valid(&target(sum - 1)));
+            assert!(!workload.valid(&target(sum)));
+            assert!(request.profiles(&target(sum)).is_err());
+            assert!(workload.valid(&target(sum + 1)));
+            assert_eq!(
+                request.profiles(&target(sum + 1)),
+                Ok(vec![Profile::default()])
+            );
+            assert_eq!(
+                request.workload, workload,
+                "never shorten an approved request"
+            );
+        }
+    }
+
+    #[test]
+    fn smallest_eligible_context_is_typed_and_can_run_one_complete_workload() {
+        for context in [None, Some(0), Some(16), Some(17)] {
+            assert_eq!(
+                explicit_benchmark_context(context),
+                Err(Unavailable::ExplicitContextRequired)
+            );
+        }
+        assert_eq!(explicit_benchmark_context(Some(18)), Ok(18));
+        assert_eq!(explicit_benchmark_context(Some(4_096)), Ok(4_096));
+        assert!(Unavailable::ExplicitContextRequired
+            .to_string()
+            .contains("18 tokens"));
+    }
+
+    #[test]
+    fn still_enforces_existing_caps_and_usual_supported_workloads() {
+        let usual = Workload::default();
+        assert!(usual.valid(&target(4_096)));
+        let maximum = Workload {
+            prompt_tokens: MAX_PROMPT,
+            generate_tokens: MAX_GENERATION,
+            repeats: 5,
+            ..usual
+        };
+        assert!(maximum.valid(&target(MAX_PROMPT + MAX_GENERATION + 1)));
+        for invalid in [
+            Workload {
+                prompt_tokens: u32::MAX,
+                ..usual
+            },
+            Workload {
+                generate_tokens: u32::MAX,
+                ..usual
+            },
+            Workload {
+                prompt_tokens: 15,
+                ..usual
+            },
+            Workload {
+                generate_tokens: 0,
+                ..usual
+            },
+            Workload {
+                repeats: 1,
+                ..usual
+            },
+            Workload {
+                repeats: 6,
+                ..usual
+            },
+        ] {
+            assert!(!invalid.valid(&target(u32::MAX)));
+        }
+    }
 }

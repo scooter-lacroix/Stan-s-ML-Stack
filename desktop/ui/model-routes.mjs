@@ -6,7 +6,7 @@ const titles=Object.freeze({models:"Model library",marketplace:"Model marketplac
   playground:"Playground",tuning:"Benchmark & Tune"});
 const models=route=>route==="models"||route==="marketplace";
 const handle=value=>typeof value==="string"&&/^gguf-[a-f0-9]{64}$/.test(value);
-export function createModelRoutes({view,invoke,announce,channel,navigate,launchContext,changed}) {
+export function createModelRoutes({view,invoke,announce,channel,navigate,launchContext,changed,catalogActivitySettled}) {
   const styles=new Map();
   let catalog=null,catalogLoad=null,runtime=null,runtimeLoad=null;
   let active=null,mounted=null,platform=null,sandbox=null,context=null,note=null,choice=null;
@@ -42,7 +42,7 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
   }
   function loadModel() {
     catalogLoad??=Promise.all([import("./model-catalog.mjs"),style("model-catalog.css")]).then(([mod])=>
-      catalog=mod.createModelCatalog({invoke,channel,announce,launchModel:choose})).catch(error=>{catalogLoad=null;throw error;});
+      catalog=mod.createModelCatalog({invoke,channel,announce,launchModel:choose,onActivitySettled:catalogActivitySettled})).catch(error=>{catalogLoad=null;throw error;});
     return catalogLoad;
   }
   function loadRuntime() {

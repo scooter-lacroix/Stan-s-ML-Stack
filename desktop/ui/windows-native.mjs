@@ -32,6 +32,17 @@ const imageCurves = Object.freeze({
   "gamma22-encode":"Linear to gamma 2.2 (encode)","gamma22-decode":"Gamma 2.2 to linear (decode)",
 });
 const nativeOperationSurfaces = new Set(["overview","components","checks","guide"]);
+const cancelCopy = Object.freeze({
+  idle:"",
+  requesting:"Requesting cancellation.",
+  accepted:"Cancellation requested. Waiting for the operation to finish.",
+  refused:"Windows did not accept the cancellation. Retry cancellation or wait for the result.",
+  unconfirmed:"Desktop could not confirm that Windows received the cancellation. Retry cancellation or wait for the result.",
+  previousUnconfirmed:"Windows did not accept this retry. The earlier cancellation request remains unconfirmed.",
+});
+const cancelLocked=state=>state==="requesting"||state==="accepted";
+const cancelUnconfirmed=state=>state==="unconfirmed"||state==="previousUnconfirmed";
+const mayHaveRequestedCancel=state=>cancelLocked(state)||cancelUnconfirmed(state);
 const nativeOperationCopy = Object.freeze({
   install:{start:"Installing ",wait:"Requesting the approved install…",success:"Installer reported success",failed:"Install did not finish",runningLink:"Installing",resultLink:"Install result"},
   verify:{start:"Verifying ",wait:"Running native verification…",success:"Verification passed",failed:"Verification did not pass",runningLink:"Verifying",resultLink:"Verification result"},
@@ -448,7 +459,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   function reportMarkup() {
     if (job) {
       return '<section class="surface operation" aria-label="Native operation"><p class="quiet" role="status" id="native-job-stage" tabindex="-1"></p>'
-        +'<progress aria-label="Native operation progress" hidden></progress><div class="actions">'
+        +'<progress aria-label="Native operation progress" hidden></progress><p class="quiet" role="status" aria-atomic="true" id="native-job-cancellation"></p><div class="actions">'
         +action("Cancel native operation","cancel","ghost")+'</div></section>';
     }
     if (!latest) return "";
@@ -471,13 +482,15 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         ?'The initial install runs a local check before registration. Use Verify to recheck the current installation.'
         :'Installation alone does not verify the runtime or any games. Run the available check before relying on it.')+'</p>':'')+'</section>';
   }
-  function updateProgress() {
-    if (!job) return;
-    const target=view.querySelector("#native-operation");
-    const stage=target?.querySelector("#native-job-stage");
-    const progress=target?.querySelector("progress");
-    const button=target?.querySelector('[data-native-action="cancel"]');
-    if (!stage || !progress || !button) return;
+  function currentOperationPanel() {
+    const route=currentRoute();
+    return active()&&nativeOperationSurfaces.has(route)&&mountedRoute===route?view.querySelector("#native-operation"):null;
+  }
+  function updateProgress(target) {
+    if (!job || !target) return;
+    const stage=target.querySelector("#native-job-stage");
+    const progress=target.querySelector("progress");
+    if (!stage || !progress) return;
     const counts=job.progress;
     const description=job.recipe.name+": "+(counts?.stage || nativeOperationCopy[job.operation].wait);
     if (stage.textContent!==description) stage.textContent=description;
@@ -488,13 +501,33 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       if (progress.value!==counts.done || !progress.hasAttribute("value")) progress.value=counts.done;
     }
     if (progress.hidden===determinate) progress.hidden=!determinate;
-    const cancelLabel=job.cancelAcknowledged?"Cancellation requested":job.canceling?"Requesting cancellation…":"Cancel native operation";
-    if (button.textContent!==cancelLabel) button.textContent=cancelLabel;
-    if (button.getAttribute("aria-disabled")!==String(job.canceling)) button.setAttribute("aria-disabled",String(job.canceling));
+  }
+  function paintCancellation(target,state) {
+    const status=target?.querySelector("#native-job-cancellation");
+    const button=target?.querySelector('[data-native-action="cancel"]');
+    if (!status || !button) return false;
+    const message=cancelCopy[state];
+    if (status.textContent!==message) status.textContent=message;
+    const label=state==="idle"?"Cancel native operation":state==="requesting"?"Requesting cancellation…":
+      state==="accepted"?"Cancellation requested":"Retry cancellation";
+    if (button.textContent!==label) button.textContent=label;
+    const disabled=String(cancelLocked(state));
+    if (button.getAttribute("aria-disabled")!==disabled) button.setAttribute("aria-disabled",disabled);
+    return true;
+  }
+  function showCancellation(pending,state) {
+    pending.cancelState=state;
+    if (!paintCancellation(currentOperationPanel(),state)) announce(cancelCopy[state]);
   }
   function updateOperation() {
     const target=view.querySelector("#native-operation");
-    if (target) { target.innerHTML=reportMarkup(); updateProgress(); }
+    if (target) {
+      target.innerHTML=reportMarkup();
+      if (job) {
+        updateProgress(target);
+        paintCancellation(target,job.cancelState);
+      }
+    }
   }
   function checksShell() {
     return chapter("03","Diagnostics","System checks","Inspect this Windows PC. No WSL checks are used for this target.")
@@ -788,7 +821,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     }
     const recovery=operation==="restoreSelection"?pendingRecovery(recipe):null;
     const graphicsOperation=recipe.id===graphicsId&&(operation==="verify"||operation==="image");
-    const pending={id,recipe,operation,kind:args.kind,canceling:false,cancelAcknowledged:false,progress:null};
+    const pending={id,recipe,operation,kind:args.kind,cancelState:"idle",progress:null};
     job=pending; latest=null;
     changed(nativeOperationCopy[operation].start+recipe.name+".");
     if (document.activeElement===document.body || document.activeElement===view || modal.contains(document.activeElement)) {
@@ -802,7 +835,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         const prior=job.progress;
         if (prior?.stage===next.stage && prior.done===next.done && prior.total===next.total) return;
         job.progress=next;
-        if (active() && mountedRoute) updateProgress();
+        updateProgress(currentOperationPanel());
       };
       const response=await invoke(command,{request:{...args,jobId:pending.id},progress});
       if (typeof response?.ok!=="boolean") throw Error("The Windows runtime returned an incomplete operation report.");
@@ -862,9 +895,9 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       latest={recipe,operation,kind:pending.kind,result:{ok:response.ok,summary:text(response.summary),detail:text(response.detail),location,
         generation,selectionInvalidated,selectionRevision:graphicsOperation&&response.ok?response.selectionRevision:undefined,
         cancelled:!response.ok && response.cancelled===true,
-        cancellationRequested:pending.canceling && !response.ok && !selectionInvalidated}};
+        cancellationRequested:mayHaveRequestedCancel(pending.cancelState) && !response.ok && !selectionInvalidated}};
     } catch (err) {
-      latest={recipe,operation,kind:pending.kind,result:{ok:false,detail:displayError(err),cancellationRequested:pending.canceling}};
+      latest={recipe,operation,kind:pending.kind,result:{ok:false,detail:displayError(err),cancellationRequested:mayHaveRequestedCancel(pending.cancelState)}};
     } finally {
       latest.discoveryRevision=revision;
       if (operation==="verify") {
@@ -920,21 +953,18 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     void runNative(recipe,operation,args,"windows_native_apply");
   }
   async function cancel() {
-    if (!job || job.canceling) return;
     const pending=job;
-    job.canceling=true; updateProgress(); announce("Requesting cancellation.");
-    try {
-      if (await invoke("windows_native_cancel",{jobId:pending.id})!==true) throw Error("The Windows runtime could not request cancellation.");
-      if (job!==pending) return;
-      job.cancelAcknowledged=true;
-      updateProgress();
-      announce("Cancellation requested. Waiting for the operation to finish.");
-    } catch (err) {
-      if (job!==pending) return;
-      job.canceling=false; job.cancelAcknowledged=false;
-      job.progress={stage:displayError(err)};
-      updateProgress(); announce("Unable to cancel the native operation.");
-    }
+    if (!pending || cancelLocked(pending.cancelState)) return;
+    const earlierUnconfirmed=cancelUnconfirmed(pending.cancelState);
+    showCancellation(pending,"requesting");
+    let reply;
+    try { reply=await invoke("windows_native_cancel",{jobId:pending.id}); }
+    catch { /* A dropped reply does not show whether Windows got the request. */ }
+    if (job!==pending) return;
+    // An affirmative reply only records the request. Terminal ownership and
+    // byte progress still belong to the native operation itself.
+    showCancellation(pending,reply===true?"accepted":reply===false?
+      (earlierUnconfirmed?"previousUnconfirmed":"refused"):"unconfirmed");
   }
   function handle(verb,id,control,route) {
     if (!active()) return;
@@ -952,7 +982,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (verb==="remove" && nativeOperationSurfaces.has(route)) confirmRemove(recipes.get(id),control,route);
     if (verb==="restore-selection" && nativeOperationSurfaces.has(route)) confirmRestoreSelection(recipes.get(id),control,route);
     if (verb==="image") confirmImage(recipes.get(id),control,route);
-    if (verb==="cancel") void cancel();
+    if (verb==="cancel" && currentOperationPanel()?.contains(control)) void cancel();
     if (verb==="close" && confirmation) modal.close();
     if (verb==="apply" && confirmation && modal.open && modal.contains(control)) {
       const review=confirmation;

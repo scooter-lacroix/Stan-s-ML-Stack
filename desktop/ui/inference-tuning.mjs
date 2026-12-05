@@ -5,14 +5,17 @@ const limit = {promptTokens:[16,8192],generateTokens:[1,512],repeats:[2,5]};
 const standardWorkload = Object.freeze({pattern:"prose",promptTokens:128,generateTokens:64,repeats:3});
 const workstationBusy="Finish the active managed host operation or stop the local service before reviewing another benchmark.";
 const standardContext = standardWorkload.promptTokens + standardWorkload.generateTokens;
-const overflowMessage = "Prompt and output exceed the verified model context limit.";
+const minimumContext = limit.promptTokens[0] + limit.generateTokens[0] + 1;
+const overflowMessage = "Prompt and output must leave one unused token in the benchmark context.";
 const inRange = (value,[min,max])=>Number.isInteger(value)&&value>=min&&value<=max;
+const fitsContext = (prompt,output,contextTokens)=>prompt+output<contextTokens;
 function quickWorkload(contextTokens) {
-  if(contextTokens>=standardContext)return standardWorkload;
-  // Only the preset adapts: use the standard 2:1 split where possible,
-  // keeping the backend's minimum prompt and at least one output token.
-  const promptTokens=Math.max(limit.promptTokens[0],Math.floor(contextTokens*2/3));
-  return {...standardWorkload,promptTokens,generateTokens:contextTokens-promptTokens};
+  // The owner runtime reserves the final slot. Only the preset adapts:
+  // preserve the usual split where possible without shortening manual edits.
+  const budget=contextTokens-1;
+  if(budget>=standardContext)return standardWorkload;
+  const promptTokens=Math.max(limit.promptTokens[0],Math.floor(budget*2/3));
+  return {...standardWorkload,promptTokens,generateTokens:budget-promptTokens};
 }
 const parameters = Object.freeze({cpuThreads:"CPU threads",gpuLayers:"GPU layers",batchTokens:"Batch tokens",
   microBatchTokens:"Micro-batch tokens",schedulerTokens:"Scheduler batch tokens",schedulerSequences:"Scheduler sequences"});
@@ -24,7 +27,7 @@ const stages = Object.freeze({starting:"Starting the isolated worker",warmingUp:
 const reasons = Object.freeze({
   noVerifiedTarget:"No verified runtime and model can start an isolated benchmark yet.",
   readyBaselineRequired:"Start a managed Rusty Llama service with an installed model and an explicit context size. After it is ready, stop it to establish a baseline.",
-  explicitContextRequired:"In the inference workspace choose an explicit context size of 17 tokens or more, then start and stop that service before benchmarking.",
+  explicitContextRequired:"In the inference workspace choose an explicit context size of "+minimumContext+" tokens or more, then start and stop that service before benchmarking.",
   activeService:"An app-owned inference service is active. Stop it yourself before trying again.",
   memoryReviewChanged:"Memory conditions changed since review. Review the current readings before another run.",
   unsupportedBackend:"This runtime has not proved the required benchmark protocol or options.",
@@ -75,7 +78,7 @@ function settings(profile) {
 function usableTarget(target) {
   return target && id(target.id) && Object.hasOwn(backendName,target.backend) &&
     ["model","runtime","device"].every(key=>typeof target[key]==="string"&&target[key].length>0&&target[key].length<=160) &&
-    same(target.fingerprint,target.fingerprint) && Number.isSafeInteger(target.maxContextTokens) && target.maxContextTokens>=17 &&
+    same(target.fingerprint,target.fingerprint) && Number.isSafeInteger(target.maxContextTokens) && target.maxContextTokens>=minimumContext &&
     Number.isSafeInteger(target.modelFileBytes)&&target.modelFileBytes>0 &&
     Array.isArray(target.parameters) && target.parameters.length<=6 &&
     target.parameters.every(entry=>Object.hasOwn(parameters,entry.parameter)&&Array.isArray(entry.values)&&
@@ -247,7 +250,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     // Missing or invalid fields belong to native validation. Resume the
     // known correction when the displayed workload can be compared again.
     if(!current||!inRange(prompt,limit.promptTokens)||!inRange(output,limit.generateTokens))error(null,true);
-    else if(prompt+output>current.maxContextTokens)error(overflowMessage,true);
+    else if(!fitsContext(prompt,output,current.maxContextTokens))error(overflowMessage,true);
     else error(null);
   }
   function write(name,value){
@@ -293,7 +296,9 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
         +'<input required type="number" id="tuning-'+key+'" min="'+min+'" max="'+max+'" value="'+esc(workload[key])+'"></label>').join("")
       +'<label for="tuning-mode">Test type<select id="tuning-mode">'+option("baseline","Baseline only",mode)
       +(current.parameters.length?option("sweep","Compare eligible settings",mode):"")+'</select></label></div>'
-      +'<p class="quiet">'+esc(current.runtime)+" · "+esc(current.device)+". Prompt and output together must fit "+current.maxContextTokens+' tokens on this model.</p>'
+      +'<p class="quiet">'+esc(current.runtime)+" · "+esc(current.device)+". The reviewed setup requested "+current.maxContextTokens
+        +' context tokens. For this review, prompt and output together have a '+(current.maxContextTokens-1)
+        +'-token limit, leaving the final slot free. The worker may allocate fewer tokens.</p>'
       +'<p class="quiet" id="tuning-quick-workload">'+(quick===standardWorkload?"Quick baseline: ":"Compact quick baseline: ")
         +quick.promptTokens+' prompt tokens, '+quick.generateTokens+(quick.generateTokens===1?' output token':' output tokens')
         +' and '+quick.repeats+' measured repeats. Reset uses these values; manual edits stay when you switch or refresh models.'
@@ -504,7 +509,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       if(!field?.reportValidity()||!inRange(value,range))return null;
       result[key]=value;
     }
-    if(result.promptTokens+result.generateTokens>target().maxContextTokens) {
+    if(!fitsContext(result.promptTokens,result.generateTokens,target().maxContextTokens)) {
       error(overflowMessage,true);return null;
     }
     return result;
@@ -537,6 +542,8 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
         (kind==="run"&&(!Array.isArray(plan.cases)||!(plan.cases.length>=1&&plan.cases.length<=5)||!workloadMatches(plan.workload,request.workload)))) {
         throw new Error("The benchmark preview was not for this verified model and runtime.");
       }
+      if(kind==="run"&&plan.target.maxContextTokens!==current.maxContextTokens)
+        throw new Error("The benchmark context changed before review. Refresh eligible models and review the current setup.");
       const memory=kind==="run"?memoryFacts(plan.memory,current.modelFileBytes):null;
       if(kind==="run"&&(!memory||plan.target.modelFileBytes!==current.modelFileBytes))
         throw new Error("The benchmark review did not contain valid memory readings for this model receipt.");

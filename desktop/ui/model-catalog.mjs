@@ -205,7 +205,7 @@ function shell(route) {
 }
 
 /** Route-scoped UI with a single event-driven native transfer across routes. */
-export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}={}) {
+export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,onActivitySettled=()=>{}}={}) {
   let mounted=null,search=null,inspect=null,operation=null,last=null,approval=null,verification=null;
   const proofs=new Map();
   let launchAvailability=launchModel?true:null,launchReason="";
@@ -822,6 +822,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
           (mounted?.route==="models"?find('[data-model-action="downloads"]')
             :find('[data-model-action="review"]')??find("#model-details-title"))?.focus({preventScroll:true});
         }
+        onActivitySettled();
       }
     }
   }
@@ -910,7 +911,11 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       const message=failure(error,"Stored files could not be verified. Inspect the pinned source before downloading again.");
       proofs.set(handle,{status:"error",variant:item.variant,message});
     } finally {
-      if (verification===run) {verification=null;renderProofs();renderTransfer();}
+      if (verification===run) {
+        verification=null;
+        renderProofs();renderTransfer();
+        onActivitySettled();
+      }
     }
   }
   function localLaunch(handle,button) {

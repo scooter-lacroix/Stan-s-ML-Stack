@@ -65,7 +65,8 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
         const admitted=active;active=null;admitted.reject(message);
       },
       setTargets(entries) {
-        eligible=entries.map(([id,maxContextTokens])=>({...target,id,maxContextTokens,model:"Fixture "+id}));
+        eligible=entries.filter(([,context])=>context>=18)
+          .map(([id,maxContextTokens])=>({...target,id,maxContextTokens,model:"Fixture "+id}));
       },
       changeIdentity(){target.fingerprint={...target.fingerprint,environmentSha256:"e".repeat(64)};},
       finish({cancelled,shortened=false,malformed=false}){
@@ -92,7 +93,7 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
               JSON.stringify(entry.fingerprint)===JSON.stringify(fingerprint));
             const current=recent&&forTarget(recent.target.id,recent.target.fingerprint)?recent.id:null;
             const snapshot={targets:fixture.empty?[]:eligible.map(copy),profiles:profile&&forTarget(profile.targetId,profile.fingerprint)?[profile]:[],
-              unavailable:fixture.empty?"noVerifiedTarget":null,
+              unavailable:fixture.empty?"noVerifiedTarget":eligible.length?null:"explicitContextRequired",
               ...(fixture.empty||fixture.omitLatestProfileRun?{}:{latestProfileRunId:current})};
             if(!fixture.holdInventoryOnce)return snapshot;
             fixture.holdInventoryOnce=false;
@@ -101,7 +102,7 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
           case "inference_tuning_preview": {
             const {request}=args, selected=eligible.find(item=>item.id===request.targetId);
             const {promptTokens,generateTokens,repeats}=request.workload;
-            if(!selected||promptTokens+generateTokens>selected.maxContextTokens||promptTokens<16||generateTokens<1||repeats<2)
+            if(!selected||promptTokens+generateTokens>=selected.maxContextTokens||promptTokens<16||generateTokens<1||repeats<2)
               throw new Error("Bad fixture workload or scope");
             fixture.previews.push(copy(request));
             const cases=[{kind:"baseline",profile:fixed()}];
@@ -109,7 +110,12 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
               for(const threads of request.search.alternatives)cases.push({kind:"candidate",profile:fixed(threads)});
               cases.push({kind:"baselineRepeat",profile:fixed()});
             }
-            return latest={id:"tuning-"+(++seq),target:copy(selected),cases,workload:request.workload,memory};
+            const reviewed=copy(selected);
+            if(fixture.nextReviewContext!==undefined){
+              reviewed.maxContextTokens=fixture.nextReviewContext;
+              delete fixture.nextReviewContext;
+            }
+            return latest={id:"tuning-"+(++seq),target:reviewed,cases,workload:request.workload,memory};
           }
           case "inference_tuning_run":{
             if(!args.confirmed||args.planId!==latest?.id||args.memoryAcknowledged!==latest.memory.requiresAcknowledgement)
@@ -777,17 +783,24 @@ async function verifyRetainedBenchmarkEvidence() {
 async function rewriteTargets(page,targets,tokens) {
   await page.evaluate(targets=>window.tuningFixture.setTargets(targets),targets);
   await button(page,"Refresh eligible models").press("Enter");
-  await page.getByText(new RegExp("must fit "+tokens+" tokens on this model")).waitFor();
+  await page.getByText(new RegExp("requested "+tokens+" context tokens")).waitFor();
 }
+const reservedContext=/must leave one unused token in the benchmark context/;
 async function verifyContextPresets() {
-  for (const [context,prompt,output] of [[17,16,1],[64,42,22],[128,85,43],[191,127,64],[192,128,64]]) {
+  const tooSmall=await open(600,false,"healthy",[["no-room",17]]);
+  try {
+    await tooSmall.getByText(/choose an explicit context size of 18 tokens or more/).waitFor();
+    assert.equal(await button(tooSmall,"Review benchmark").count(),0);
+    assert.deepEqual(await requested(tooSmall),[]);
+  } finally {await tooSmall.close();}
+  for (const [context,prompt,output] of [[18,16,1],[64,42,21],[128,84,43],[191,126,64],[192,127,64],[193,128,64]]) {
     const page=await open(600,false,"healthy",[["eligible",context]]);
     try {
       await model(page).waitFor();
       const expected=workloadRequest("eligible",prompt,output);
       assert.deepEqual(await suiteValues(page),[String(prompt),String(output),"3"]);
       assert.match(await page.locator("#tuning-quick-workload").textContent(),
-        new RegExp("^"+(context===192?"Quick":"Compact quick")+" baseline: "+prompt+" prompt tokens, "+output+" output tokens? and 3 measured repeats"));
+        new RegExp("^"+(context>=193?"Quick":"Compact quick")+" baseline: "+prompt+" prompt tokens, "+output+" output tokens? and 3 measured repeats"));
       await reviewWorkload(page,expected);
       await page.keyboard.press("Escape");
       await page.locator("#tuning-repeats").fill("5");
@@ -797,14 +810,14 @@ async function verifyContextPresets() {
       assert.deepEqual(await requested(page),[expected],"Reset must never issue a preview or run.");
       await reviewWorkload(page,expected);
       assert.deepEqual(await requested(page),[expected,expected]);
-      if (context===17) {
+      if (context===18) {
         await button(page,"Start reviewed benchmark").press("Enter");
         await page.getByText(/Measuring the requested workload/).waitFor();
         await page.evaluate(()=>window.tuningFixture.finish({cancelled:false}));
         const results=page.getByRole("region",{name:"Benchmark results",exact:true});
         const note=results.getByText("Requested workload: 16 prompt tokens and 1 output token. One-token results cannot show sustained throughput.",{exact:true});
         await note.waitFor();
-        await rewriteTargets(page,[["different",192]],192);
+        await rewriteTargets(page,[["different",193]],193);
         await note.waitFor();
         assert.deepEqual(await suiteValues(page),["128","64","3"]);
         assert.equal(await page.evaluate(()=>window.tuningFixture.calls.filter(command=>command==="inference_tuning_run").length),1);
@@ -812,7 +825,7 @@ async function verifyContextPresets() {
       }
     } finally {await page.close();}
   }
-  const page=await open(600,false,"healthy",[["tight",64],["wide",192]]);
+  const page=await open(600,false,"healthy",[["tight",64],["wide",193]]);
   try {
     await model(page).waitFor();
     await model(page).press("End");
@@ -820,21 +833,21 @@ async function verifyContextPresets() {
     assert.deepEqual(await suiteValues(page),["128","64","3"]);
     await model(page).press("Home");
     assert.equal(await model(page).inputValue(),"tight");
-    assert.deepEqual(await suiteValues(page),["42","22","3"]);
+    assert.deepEqual(await suiteValues(page),["42","21","3"]);
     await page.getByRole("combobox",{name:"Synthetic prompt family",exact:true}).press("End");
     await page.locator("#tuning-promptTokens").fill("65");
     await page.locator("#tuning-generateTokens").fill("2");
     await page.locator("#tuning-repeats").fill("");
-    await rewriteTargets(page,[["tight",128],["wide",192]],128);
+    await rewriteTargets(page,[["tight",128],["wide",193]],128);
     assert.deepEqual(await suiteValues(page),["65","2",""]);
     await button(page,"Review benchmark").press("Enter");
     assert.deepEqual(await requested(page),[],"A blank edited field is still blank and cannot be reviewed.");
     await page.locator("#tuning-repeats").fill("4");
-    await rewriteTargets(page,[["replacement",64],["wide",192]],64);
+    await rewriteTargets(page,[["replacement",64],["wide",193]],64);
     assert.equal(await model(page).inputValue(),"replacement");
     assert.deepEqual(await suiteValues(page),["65","2","4"]);
     await button(page,"Review benchmark").press("Enter");
-    await page.getByRole("alert").getByText(/exceed the verified model context/).waitFor();
+    await page.getByRole("alert").getByText(reservedContext).waitFor();
     assert.deepEqual(await requested(page),[],"An out-of-context draft is never silently shortened.");
     await model(page).press("End");
     assert.deepEqual(await suiteValues(page),["65","2","4"]);
@@ -854,7 +867,7 @@ async function verifyContextCorrection() {
     await model(page).waitFor();
     const prompt=page.getByLabel("Prompt length (tokens)",{exact:true});
     const output=page.getByLabel("Generated length (tokens)",{exact:true});
-    const alert=page.getByRole("alert").getByText("Prompt and output exceed the verified model context limit.",{exact:true});
+    const alert=page.getByRole("alert").getByText(reservedContext);
     await prompt.fill("191");
     await button(page,"Review benchmark").press("Enter");
     await alert.waitFor();
@@ -873,10 +886,30 @@ async function verifyContextCorrection() {
     assert.equal(await output.inputValue(),"2");
     assert.deepEqual(await requested(page),[]);
     await output.fill("1");
+    await alert.waitFor();
+    await button(page,"Review benchmark").press("Enter");
+    assert.deepEqual(await requested(page),[],"A workload that fills the requested context leaves no final slot.");
+    assert.equal(await output.inputValue(),"1");
+    await prompt.fill("190");
     await alert.waitFor({state:"hidden"});
-    const expected=workloadRequest("eligible",191,1);
+    const expected=workloadRequest("eligible",190,1);
     await reviewWorkload(page,expected);
     assert.deepEqual(await requested(page),[expected]);
+  } finally {await page.close();}
+}
+
+async function rejectShiftedReviewContext() {
+  const page=await open(600,false,"healthy",[["eligible",193]]);
+  try {
+    await model(page).waitFor();
+    await page.evaluate(()=>{window.tuningFixture.nextReviewContext=192;});
+    const preview=button(page,"Review benchmark");
+    await preview.press("Enter");
+    await page.getByRole("alert").getByText(/benchmark context changed before review/).waitFor();
+    assert.equal(await preview.evaluate(node=>node===document.activeElement),true);
+    assert.equal(await button(page,"Start reviewed benchmark").count(),0);
+    assert.deepEqual(await requested(page),[workloadRequest("eligible",128,64)]);
+    assert.equal(await page.evaluate(()=>window.tuningFixture.calls.includes("inference_tuning_run")),false);
   } finally {await page.close();}
 }
 
@@ -884,6 +917,7 @@ let empty;
 try {
   await verifyContextPresets();
   await verifyContextCorrection();
+  await rejectShiftedReviewContext();
   empty=await open(360,true);
   await empty.getByText("No verified runtime and model can start an isolated benchmark yet.",{exact:true}).waitFor();
   assert.deepEqual(await empty.evaluate(()=>window.tuningFixture.calls),["inference_tuning_inventory"]);
@@ -902,7 +936,7 @@ try {
       await accessible(page,"workload "+width);
       await page.getByLabel("Prompt length (tokens)").fill("1024");
       await action("Review benchmark").click();
-      await page.getByRole("alert").getByText(/exceed the verified model context/).waitFor();
+      await page.getByRole("alert").getByText(reservedContext).waitFor();
       await action("Reset to quick baseline").click();
       await page.getByLabel("Test type").press("End");
       await page.getByRole("checkbox",{name:"4",exact:true}).check();
