@@ -1688,6 +1688,8 @@ try{
     await test("first-answer-runtime-only-retry-"+initial,{route:"first-answer",runtimeProofFixture:"retry"},async ({page})=>{
       const runtime="inference_service_inventory",verify="inference_runtime_verify",list="model_list_owned";
       const inventory=page.locator(".inference-backend-panel");
+      const rustyLlama=role(inventory,"Runtime discovery results","list").getByRole("listitem")
+        .filter({has:text(page,"Rusty llama.cpp")});
       const retry=role(inventory,"Retry runtime discovery"),refresh=role(inventory,"Refresh inventory");
       const verifyButton=role(inventory,"Verify runtime files");
       const result=page.locator("#inference-runtime-check-status");
@@ -1701,9 +1703,9 @@ try{
       await role(page,"Check available runtimes","link").press("Enter");
       await head(page,"Inference services").waitFor();
       await page.waitForFunction(()=>typeof window.inferenceQa.finishServiceModelPage==="function");
-      if(initial==="busy") await text(inventory,"Not verified").waitFor();
+      if(initial==="busy") await text(rustyLlama,"Not verified").waitFor();
       else if(initial==="failed") await text(page,"The fixture runtime inventory could not be read.").waitFor();
-      else await text(inventory,"Not found").waitFor();
+      else await text(rustyLlama,"Not found").waitFor();
       await retry.waitFor();
       assert.equal(await retry.isEnabled(),true);
       assert.equal(await verifyButton.count(),0);
@@ -1732,13 +1734,13 @@ try{
         await head(page,"Your first local answer").waitFor();
         await role(page,"Check available runtimes","link").press("Enter");
         await head(page,"Inference services").waitFor();
-        await text(inventory,"Files found, not checked").waitFor();
+        await text(rustyLlama,"Files found, not checked").waitFor();
         assert.equal((await calls(page,runtime)).length,3,"An unmounted retry must not populate the return visit.");
         assert.deepEqual(await calls(page,verify),[]);
       }else{
         if(initial==="busy")await disclosure.focus();
         await fire(page,"completeSetupInventory");
-        await text(inventory,"Files found, not checked").waitFor();
+        await text(rustyLlama,"Files found, not checked").waitFor();
         assert.equal(await refresh.isDisabled(),true,"The combined action still waits for its model page.");
         assert.equal(await focused(initial==="busy"?disclosure:verifyButton),true);
       }
