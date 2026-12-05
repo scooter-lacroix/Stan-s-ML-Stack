@@ -362,7 +362,10 @@ pub(super) async fn apply(
     }
     let expected = if matches!(
         op,
-        Operation::Verify | Operation::Remove | Operation::RestoreSelection
+        Operation::Verify
+            | Operation::Remove
+            | Operation::RestoreSelection
+            | Operation::FinishRemoval
     ) {
         Some(generation.ok_or("Check this PC and review the exact managed generation first.")?)
     } else {
@@ -448,6 +451,34 @@ pub(super) async fn apply(
                 managed_generation: Some(generation),
             },
         });
+    }
+    if matches!(op, Operation::FinishRemoval) {
+        let expected = expected.ok_or("Missing reviewed generation.")?.to_owned();
+        let revision = reviewed_revision
+            .ok_or("Missing reviewed removal attempt.")?
+            .to_owned();
+        let finished = run_blocking(move || {
+            let _lease = lease;
+            let outcome =
+                store::finish_removal(&root, r.id, r.version, &expected, &revision, || {
+                    check_install_request(&cancel)
+                })?;
+            Ok::<_, PreparationError>((outcome, expected, revision))
+        })
+        .await;
+        let (outcome, generation, revision) = match finished {
+            Ok(finished) => finished,
+            Err(PreparationError::Canceled) => {
+                return Ok(canceled_before_publication(
+                    "The previous selection remains inactive. This attempt did not move any installation files.",
+                )
+                .into());
+            }
+            Err(PreparationError::Failed(error)) => return Err(error),
+        };
+        return Ok(ComponentOutcome::finished_removal(
+            r.name, outcome, generation, revision,
+        ));
     }
     if matches!(op, Operation::Remove) {
         let expected = expected.ok_or("Missing reviewed generation.")?.to_owned();

@@ -125,6 +125,47 @@ pub struct ComponentOutcome {
 }
 #[cfg(any(windows, test))]
 impl ComponentOutcome {
+    fn finished_removal(
+        name: &str,
+        outcome: store::FinishedRemoval,
+        generation: String,
+        revision: String,
+    ) -> Self {
+        use store::FinishedRemoval;
+        let (ok, retained, summary, detail) = match outcome {
+            FinishedRemoval::Completed(retained) => (
+                true,
+                retained,
+                format!("{name} removal completed."),
+                concat!(
+                    "The reviewed installation remains inactive. Its files were moved to the displayed ",
+                    "retained folder, not deleted. Other installations, system settings and PATH were not changed."
+                ).into(),
+            ),
+            FinishedRemoval::ReceiptPending { retained, detail } => (
+                false,
+                retained,
+                format!("{name} files retained; removal receipt unconfirmed."),
+                format!(
+                    "The installation remains inactive and its files are in the retained folder. The completed removal receipt could not be confirmed. Check this PC before taking another action: {detail}"
+                ),
+            ),
+        };
+        Self {
+            selection_revision: Some(revision),
+            invalidated_selection_revision: None,
+            invalidated_managed_generation: None,
+            result: Outcome {
+                ok,
+                summary,
+                detail,
+                location: Some(retained.display().to_string()),
+                cancelled: None,
+                managed_generation: Some(generation),
+            },
+        }
+    }
+
     fn stale_graphics_selection(generation: &str, selection_revision: &str) -> Self {
         Self {
             result: graphics_selection_changed(generation),
@@ -188,6 +229,8 @@ pub enum Operation {
     Remove,
     #[serde(rename = "restoreSelection")]
     RestoreSelection,
+    #[serde(rename = "finishRemoval")]
+    FinishRemoval,
 }
 
 #[cfg(any(windows, test))]
@@ -206,13 +249,15 @@ fn reviewed_revision<'a>(
             .ok_or("Check this PC and verify the current graphics selection.");
     }
     match (op, revision) {
-        (Operation::RestoreSelection | Operation::Remove, Some(revision))
-            if store::bound_revision(revision)
-                || matches!(op, Operation::Remove) && revision == store::INITIAL_REVISION =>
+        (
+            Operation::FinishRemoval | Operation::RestoreSelection | Operation::Remove,
+            Some(revision),
+        ) if store::bound_revision(revision)
+            || matches!(op, Operation::Remove) && revision == store::INITIAL_REVISION =>
         {
             Ok(Some(revision))
         }
-        (Operation::RestoreSelection | Operation::Remove, _) => {
+        (Operation::FinishRemoval | Operation::RestoreSelection | Operation::Remove, _) => {
             Err("Check this PC and review the current selection or removal attempt first.")
         }
         (_, None) => Ok(None),
@@ -301,7 +346,11 @@ mod availability_tests {
             reviewed_revision("rocm", Operation::Remove, Some("initial")),
             Ok(Some("initial"))
         );
-        for op in [Operation::Remove, Operation::RestoreSelection] {
+        for op in [
+            Operation::Remove,
+            Operation::RestoreSelection,
+            Operation::FinishRemoval,
+        ] {
             assert_eq!(reviewed_revision("rocm", op, Some(bound)), Ok(Some(bound)));
             for invalid in [
                 None,
@@ -315,6 +364,11 @@ mod availability_tests {
             }
         }
         assert!(reviewed_revision("rocm", Operation::RestoreSelection, Some("initial")).is_err());
+        assert!(reviewed_revision("rocm", Operation::FinishRemoval, Some("initial")).is_err());
+        assert!(matches!(
+            serde_json::from_str::<Operation>(r#""finishRemoval""#),
+            Ok(Operation::FinishRemoval)
+        ));
         for op in [Operation::Install, Operation::Verify] {
             assert_eq!(reviewed_revision("rocm", op, None), Ok(None));
             assert!(reviewed_revision("rocm", op, Some(bound)).is_err());
@@ -337,6 +391,34 @@ mod availability_tests {
         for invalid in [None, Some("INITIAL"), Some(""), Some("invalid/path")] {
             assert!(reviewed_revision(AMD_NR_STAGE_ID, Operation::Verify, invalid).is_err());
         }
+    }
+
+    #[test]
+    fn retained_removal_with_unconfirmed_receipt_has_exact_non_success_location() {
+        let generation = "generation-A9z0V1q2KsA6xp7L";
+        let revision = "12".repeat(16);
+        let path = format!(
+            "C:/Fixture/{}/removed-A9z0V1q2KsA6xp7L",
+            "owned/".repeat(125)
+        );
+        let result = ComponentOutcome::finished_removal(
+            "Fixture SDK",
+            store::FinishedRemoval::ReceiptPending {
+                retained: path.clone().into(),
+                detail: "Fixture receipt failed.".into(),
+            },
+            generation.into(),
+            revision.clone(),
+        );
+        let value = serde_json::to_value(result).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["managedGeneration"], generation);
+        assert_eq!(value["selectionRevision"], revision);
+        assert_eq!(value["location"], path);
+        assert!(!value["detail"].as_str().unwrap().contains(&path));
+        assert!(value.get("cancelled").is_none());
+        assert!(value.get("invalidatedManagedGeneration").is_none());
+        assert!(value.get("invalidatedSelectionRevision").is_none());
     }
 
     #[test]

@@ -274,6 +274,7 @@ pub(super) struct InterruptedRemoval {
     pub(super) payload: PathBuf,
     pub(super) revision: Option<String>,
     tomb: PathBuf,
+    receipt: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -366,6 +367,7 @@ fn interrupted_removal(
             payload,
             revision: revision.map(str::to_owned),
             tomb,
+            receipt: bytes,
         });
     }
     Ok(interrupted)
@@ -410,11 +412,33 @@ pub(super) fn selection_for_install(
     }
     if let Some(pending) = interrupted_removal(dir, id, version)? {
         return Err(match pending.revision {
-            Some(_) => "An interrupted removal retained this installation. Check this PC and restore the exact selection before installing again.",
+            Some(_) => "An interrupted removal retained this installation. Check this PC and review Finish removal or Restore selection before installing again.",
             None => "An older interrupted removal retained this installation. This build cannot confirm a safe restore for that receipt. No installation files were changed.",
         }.into());
     }
     Ok(None)
+}
+
+fn reviewed_interruption(
+    dir: &Path,
+    id: &str,
+    version: &str,
+    expected: &str,
+    expected_revision: &str,
+) -> Result<InterruptedRemoval, String> {
+    if !generation(expected) || !bound_revision(expected_revision) {
+        return Err("The reviewed removal generation or revision is invalid.".into());
+    }
+    let current = dir.join("current.json");
+    if path_present(&current)? {
+        return Err("A current selection already exists; no generation was replaced.".into());
+    }
+    let pending = interrupted_removal(dir, id, version)?
+        .ok_or("No interrupted removal remains. Check this PC again.")?;
+    if pending.generation != expected || pending.revision.as_deref() != Some(expected_revision) {
+        return Err("The reviewed removal selection has changed or has no bound revision. Check this PC again.".into());
+    }
+    Ok(pending)
 }
 
 /// The caller owns the exclusive version lease and provides a no-overwrite
@@ -428,18 +452,8 @@ pub(super) fn restore_selection(
     expected_revision: &str,
     commit: impl FnOnce(&Path, &Path) -> Result<(), PreparationError>,
 ) -> Result<(String, PathBuf), PreparationError> {
-    if !generation(expected) || !bound_revision(expected_revision) {
-        return Err("The reviewed removal generation or revision is invalid.".into());
-    }
+    let pending = reviewed_interruption(dir, id, version, expected, expected_revision)?;
     let current = dir.join("current.json");
-    if path_present(&current)? {
-        return Err("A current selection already exists; no generation was replaced.".into());
-    }
-    let pending = interrupted_removal(dir, id, version)?
-        .ok_or("No interrupted removal remains. Check this PC again.")?;
-    if pending.generation != expected || pending.revision.as_deref() != Some(expected_revision) {
-        return Err("The reviewed removal selection has changed or has no bound revision. Check this PC again.".into());
-    }
     if path_present(&current)? {
         return Err("A current selection already exists; no generation was replaced.".into());
     }
@@ -458,6 +472,106 @@ pub(super) fn restore_selection(
         return Err("The restored selection revision, original location or moved receipt could not be confirmed. Check this PC before trying again.".into());
     }
     Ok((generation, payload))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FinishedRemoval {
+    Completed(PathBuf),
+    ReceiptPending { retained: PathBuf, detail: String },
+}
+
+/// Finish a reviewed, already deactivated attempt. The caller owns the
+/// existing exclusive version lease. Neither failure nor success reselects it.
+pub(super) fn finish_removal(
+    dir: &Path,
+    id: &str,
+    version: &str,
+    expected: &str,
+    expected_revision: &str,
+    check: impl FnOnce() -> Result<(), PreparationError>,
+) -> Result<FinishedRemoval, PreparationError> {
+    finish_removal_with_move(
+        dir,
+        id,
+        version,
+        expected,
+        expected_revision,
+        check,
+        move_selection_pointer,
+    )
+}
+
+fn finish_removal_with_move(
+    dir: &Path,
+    id: &str,
+    version: &str,
+    expected: &str,
+    expected_revision: &str,
+    check: impl FnOnce() -> Result<(), PreparationError>,
+    mut move_no_replace: impl FnMut(&Path, &Path) -> Result<(), String>,
+) -> Result<FinishedRemoval, PreparationError> {
+    let pending = reviewed_interruption(dir, id, version, expected, expected_revision)?;
+    let Deactivated {
+        original,
+        retained,
+        tomb,
+        pointer,
+    } = Deactivated {
+        original: dir.join(&pending.generation),
+        retained: dir.join(pending.generation.replacen("generation-", "removed-", 1)),
+        tomb: pending.tomb,
+        pointer: dir.join("current.json"),
+    };
+    let history = retained.with_extension("json");
+    if path_present(&pointer)? || path_present(&retained)? || path_present(&history)? {
+        return Err(
+            "A selection or retained removal already exists; nothing was overwritten.".into(),
+        );
+    }
+    check()?;
+    // Win32 uses the existing sibling, no-replace move for both the retained
+    // directory and the receipt. This is the last point that can cancel.
+    let uncertain = |detail| {
+        format!("The retained removal could not be confirmed. No selection was restored. Check this PC before taking another action: {detail}")
+    };
+    move_no_replace(&original, &retained).map_err(uncertain)?;
+
+    let confirm_retained = || -> Result<(), String> {
+        if path_present(&original)? || path_present(&pointer)? {
+            return Err("The original directory or a current selection is still present.".into());
+        }
+        regular(&retained, true)?;
+        regular(&retained.join("payload"), true)?;
+        if receipt_bytes(&retained.join("installed.json"))? != pending.receipt
+            || active_revision(dir, &pending.generation)?.as_deref() != Some(expected_revision)
+        {
+            return Err(
+                "The retained generation receipt or removal revision does not match.".into(),
+            );
+        }
+        Ok(())
+    };
+    confirm_retained().map_err(uncertain)?;
+    let mut finalize_receipt = || -> Result<(), String> {
+        if receipt_bytes(&tomb)? != pending.receipt {
+            return Err("The pending receipt changed before it could be finalized.".into());
+        }
+        move_no_replace(&tomb, &history)?;
+        if path_present(&tomb)? || receipt_bytes(&history)? != pending.receipt {
+            return Err("The moved receipt could not be confirmed.".into());
+        }
+        Ok(())
+    };
+    if let Err(detail) = finalize_receipt() {
+        // Return a separate location only if the exact payload is still
+        // positively known to be retained and inactive.
+        if confirm_retained().is_err() {
+            return Err(uncertain(detail).into());
+        }
+        return Ok(FinishedRemoval::ReceiptPending { retained, detail });
+    }
+    confirm_retained().map_err(uncertain)?;
+    Ok(FinishedRemoval::Completed(retained))
 }
 
 struct Deactivated {
@@ -752,6 +866,303 @@ mod tests {
         .unwrap();
         let revision = active_revision(root, &generation).unwrap().unwrap();
         (generation, selected, stopped.tomb, revision)
+    }
+
+    #[test]
+    fn finish_removal_completes_only_the_pending_attempt_without_reselection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old_lease = lease(root, true).unwrap();
+        let old = Stage::new(root)
+            .unwrap()
+            .publish(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap();
+        fs::write(old.join("prior.txt"), b"previous generation").unwrap();
+        let (generation, payload, tomb, revision) = stop_after_deactivation(root);
+        let receipt = fs::read(&tomb).unwrap();
+        drop(old_lease);
+        assert!(matches!(
+            inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            Inventory::Interrupted(pending) if pending.generation == generation &&
+                pending.revision.as_deref() == Some(revision.as_str())
+        ));
+        let _lease = lease(root, false).unwrap();
+        assert!(selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap_err()
+            .contains("review Finish removal or Restore selection"));
+        assert_eq!(
+            finish_removal_with_move(
+                root,
+                RECOVERY_ID,
+                RECOVERY_VERSION,
+                &generation,
+                &revision,
+                || Err(PreparationError::Canceled),
+                |_, _| panic!("Cancel before the move must not commit.")
+            ),
+            Err(PreparationError::Canceled)
+        );
+        assert_eq!(fs::read(&tomb).unwrap(), receipt);
+        assert!(payload.exists());
+        assert!(!root.join("current.json").exists());
+
+        let (signal, cancellation) = tokio::sync::watch::channel(false);
+        let FinishedRemoval::Completed(retained) = finish_removal_with_move(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            || super::super::install_lifecycle::check_install_request(&cancellation),
+            |from, to| {
+                signal.send_replace(true); // This cannot turn a committed move into cancellation.
+                assert!(!root.join("current.json").exists());
+                move_selection_pointer(from, to)
+            },
+        )
+        .unwrap() else {
+            panic!("A late cancellation must not turn an exact completed move into a failure.");
+        };
+        assert!(*cancellation.borrow());
+        assert_eq!(fs::read(retained.with_extension("json")).unwrap(), receipt);
+        assert_eq!(
+            fs::read(retained.join("payload/personal.txt")).unwrap(),
+            b"leave my configuration alone"
+        );
+        assert_eq!(
+            fs::read(old.join("prior.txt")).unwrap(),
+            b"previous generation"
+        );
+        assert!(!tomb.exists());
+        assert!(!payload.parent().unwrap().exists());
+        assert!(!root.join("current.json").exists());
+        assert_eq!(
+            selection_for_install(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            None
+        );
+        assert!(finish_removal(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            || panic!("A completed attempt is not retryable.")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn finish_removal_fences_stale_occurrences_and_a_new_current_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let _lease = lease(root, true).unwrap();
+        let (generation, payload, _, first) = stop_after_deactivation(root);
+        let finish = |candidate: &str, revision: &str| {
+            finish_removal(
+                root,
+                RECOVERY_ID,
+                RECOVERY_VERSION,
+                candidate,
+                revision,
+                || panic!("The exact pending attempt is not authorized."),
+            )
+        };
+        restore_selection(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &first,
+            move_exact,
+        )
+        .unwrap();
+        let reselected = fs::read(root.join("current.json")).unwrap();
+        assert!(finish(&generation, &first).is_err());
+        assert_eq!(fs::read(root.join("current.json")).unwrap(), reselected);
+
+        let second =
+            begin_removal(root, RECOVERY_ID, RECOVERY_VERSION, &generation, &first).unwrap();
+        let revision = active_revision(root, &generation).unwrap().unwrap();
+        assert_ne!(revision, first);
+        assert!(finish(&generation, &first).is_err());
+        assert!(finish(&generation, INITIAL_REVISION).is_err());
+        assert!(finish("generation-0000000000000000", &revision).is_err());
+        assert_eq!(fs::read(&second.tomb).unwrap(), reselected);
+        assert!(payload.exists());
+        assert!(!second.retained.exists());
+
+        // A separately selected installation is never displaced; discovery
+        // and admission are checked anew under the existing version lease.
+        let successor = Stage::new(root)
+            .unwrap()
+            .publish(root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap();
+        fs::write(successor.join("new.txt"), b"new selection").unwrap();
+        let current = selected(root, RECOVERY_ID, RECOVERY_VERSION).unwrap();
+        assert!(finish(&generation, &revision).is_err());
+        assert_eq!(
+            selected(root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            current
+        );
+        assert_eq!(
+            fs::read(successor.join("new.txt")).unwrap(),
+            b"new selection"
+        );
+        assert_eq!(fs::read(second.tomb).unwrap(), reselected);
+        assert!(!second.retained.exists());
+    }
+
+    #[test]
+    fn finish_removal_never_reselects_on_mover_failure_or_ambiguous_completion() {
+        for fail_after_move in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let lease_handle = lease(root, true).unwrap();
+            let (generation, original, tomb, revision) = stop_after_deactivation(root);
+            let receipt = fs::read(&tomb).unwrap();
+            let retained = root.join(generation.replacen("generation-", "removed-", 1));
+            let history = retained.with_extension("json");
+            let result = finish_removal_with_move(
+                root,
+                RECOVERY_ID,
+                RECOVERY_VERSION,
+                &generation,
+                &revision,
+                || Ok(()),
+                |from, to| {
+                    if fail_after_move && from == original.parent().unwrap() {
+                        move_selection_pointer(from, to)?;
+                        // A collision happens between the payload and receipt moves.
+                        fs::write(&history, b"leave an existing receipt alone").unwrap();
+                        Ok(())
+                    } else if fail_after_move {
+                        move_selection_pointer(from, to)
+                    } else {
+                        Err("Fixture could not move the payload.".into())
+                    }
+                },
+            );
+            match (fail_after_move, result) {
+                (
+                    true,
+                    Ok(FinishedRemoval::ReceiptPending {
+                        retained: observed,
+                        detail,
+                    }),
+                ) => {
+                    assert_eq!(observed, retained);
+                    assert!(!detail.contains(&retained.display().to_string()));
+                }
+                (false, Err(PreparationError::Failed(message))) => {
+                    assert!(message.contains("retained removal could not be confirmed"));
+                    assert!(!message.contains(&retained.display().to_string()));
+                }
+                other => panic!("Unexpected outcome: {other:?}"),
+            }
+            assert!(!root.join("current.json").exists());
+            assert_eq!(fs::read(tomb).unwrap(), receipt);
+            let bytes = if fail_after_move {
+                assert!(!original.exists());
+                assert_eq!(
+                    fs::read(history).unwrap(),
+                    b"leave an existing receipt alone"
+                );
+                fs::read(retained.join("payload/personal.txt")).unwrap()
+            } else {
+                assert!(!retained.exists());
+                assert!(!history.exists());
+                fs::read(original.join("personal.txt")).unwrap()
+            };
+            assert_eq!(bytes, b"leave my configuration alone");
+            drop(lease_handle);
+            let state = inventory(root, RECOVERY_ID, RECOVERY_VERSION).unwrap();
+            assert!(if fail_after_move {
+                matches!(state, Inventory::Missing)
+            } else {
+                matches!(state, Inventory::Interrupted(pending) if pending.generation == generation)
+            });
+        }
+    }
+
+    #[test]
+    fn long_verified_retained_path_is_separate_from_the_receipt_failure_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = dir.path().to_owned();
+        for index in 0..7 {
+            root = child_dir(&root, &format!("{index}-{}", "owned".repeat(20))).unwrap();
+        }
+        let _lease = lease(&root, true).unwrap();
+        let (generation, original, tomb, revision) = stop_after_deactivation(&root);
+        let receipt = fs::read(&tomb).unwrap();
+        let expected = root.join(generation.replacen("generation-", "removed-", 1));
+        let history = expected.with_extension("json");
+        let outcome = finish_removal_with_move(
+            &root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            || Ok(()),
+            |from, to| {
+                if from == tomb {
+                    return Err("Fixture could not finalize the completed removal receipt.".into());
+                }
+                move_selection_pointer(from, to)
+            },
+        )
+        .unwrap();
+        let FinishedRemoval::ReceiptPending { retained, detail } = outcome else {
+            panic!(
+                "Failure after the exact verified move must report retained custody separately."
+            );
+        };
+        assert_eq!(retained, expected);
+        assert!(retained.display().to_string().len() > 600);
+        assert_eq!(
+            detail,
+            "Fixture could not finalize the completed removal receipt."
+        );
+        assert!(!root.join("current.json").exists());
+        assert!(!original.exists());
+        assert!(!history.exists());
+        assert_eq!(fs::read(tomb).unwrap(), receipt);
+        assert_eq!(
+            fs::read(retained.join("payload/personal.txt")).unwrap(),
+            b"leave my configuration alone"
+        );
+    }
+
+    #[test]
+    fn finish_removal_cannot_complete_when_the_mover_only_claims_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let _lease = lease(root, true).unwrap();
+        let (generation, original, tomb, revision) = stop_after_deactivation(root);
+        let calls = std::cell::Cell::new(0);
+        let result = finish_removal_with_move(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            &revision,
+            || Ok(()),
+            |_, _| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(PreparationError::Failed(_))));
+        assert_eq!(
+            calls.get(),
+            1,
+            "Do not finalize history without the payload move."
+        );
+        assert!(!root.join("current.json").exists());
+        assert!(tomb.exists());
+        assert_eq!(
+            fs::read(original.join("personal.txt")).unwrap(),
+            b"leave my configuration alone"
+        );
     }
 
     #[test]
@@ -1138,6 +1549,15 @@ mod tests {
             |_, _| {
                 panic!("Unbound legacy recovery cannot reach the mover.");
             }
+        )
+        .is_err());
+        assert!(finish_removal(
+            root,
+            RECOVERY_ID,
+            RECOVERY_VERSION,
+            &generation,
+            "0123456789abcdef0123456789abcdef",
+            || panic!("Unbound legacy recovery cannot finish removal.")
         )
         .is_err());
         assert_eq!(active_revision(root, &generation).unwrap(), None);

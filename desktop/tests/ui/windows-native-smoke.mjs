@@ -956,6 +956,136 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
   } finally { await stale.close(); }
 }
 
+// Exact desktop IPC and trusted browser input against a deliberately inert backend.
+export async function verifyNativeRemovalCompletion({newPage,origin,audit,noOverflow}) {
+  const recipe=catalog.components[0],generation=hipGeneration,selectionRevision="3e".repeat(16);
+  const localBase="C:/Fixture/RustyStack/"+Array(7).fill("long-owned-path-component-".repeat(4)).join("/")+"/HIP/";
+  const location=localBase+generation+"/payload",retained=localBase+"removed-"+generation.slice("generation-".length);
+  assert.ok(retained.length>600,"Keep the valid path outside bounded explanatory text.");
+  const finding={id:recipe.id,status:"recoveryNeeded",recoveryGeneration:generation,selectionRevision,location,
+    detail:"The previously reviewed removal kept this inactive generation in its original location."};
+  const completed={ok:true,summary:"Fixture removal confirmed.",location:retained,managedGeneration:generation,selectionRevision};
+  const outcomes={
+    completed,
+    receiptIncomplete:{...completed,ok:false,summary:"Files moved, but the removal receipt did not finish."},
+    mismatch:{...completed,selectionRevision:"3f".repeat(16)},
+    cancelled:{ok:false,cancelled:true,location:null,summary:"No files were moved."}
+  };
+  for (const [outcome,receipt] of Object.entries(outcomes)) {
+    const page=await newPage({viewport:{width:600,height:480},reducedMotion:"reduce",
+      ...(outcome==="receiptIncomplete"?{forcedColors:"active"}:{})},{platform:"windows",smoke:false,
+      native:{schema:1,components:[recipe]},nativeFindings:[finding],nativeFinishRemoval:receipt,deferNativeCancel:outcome==="cancelled"});
+    try {
+      await page.goto(origin+"/#components");
+      const button=(root,name)=>root.getByRole("button",{name,exact:true});
+      const check=button(page.locator("#library-native-action"),"Check this PC");
+      await check.press("Enter");
+      const detail=await inspectComponent(page,recipe.name);
+      const open=button(detail,"Review selection recovery"),verify=button(detail,"Verify "+recipe.name);
+      const install=button(detail,recipe.installLabel);
+      const modal=page.getByRole("dialog",{name:"Review Windows selection recovery",exact:true});
+      const cancel=button(modal,"Cancel"),restore=button(modal,"Restore selection");
+      const finish=button(modal,"Finish removal and keep files");
+      const command=name=>page.evaluate(name=>window.fixtureCalls.filter(([command])=>command===name),name);
+      const status=page.locator("#announcement");
+      const active=node=>node.evaluate(element=>document.activeElement===element);
+      await open.press("Enter");
+      await modal.waitFor();
+      assert.equal(await active(cancel),true,"Neither resolution is the default action.");
+      await modal.getByText(location,{exact:true}).waitFor();
+      await modal.getByText(generation,{exact:true}).waitFor();
+      await modal.getByText(/Nothing is deleted/).waitFor();
+      await modal.getByText(/without moving its files/).waitFor();
+      await finish.evaluate(node=>node.click());
+      assert.deepEqual(await command("windows_native_apply"),[],"Synthetic clicks cannot complete removal.");
+      if (outcome==="completed") {
+        await noOverflow(page,"Windows interrupted removal choice at 600 CSS px");
+        await audit(page,"Windows interrupted removal choice at 600 CSS px");
+        await page.evaluate(()=>{location.hash="#preferences";});
+        await page.getByRole("heading",{name:"Preferences",level:1,exact:true}).waitFor();
+        await modal.waitFor({state:"hidden"});
+        assert.deepEqual(await command("windows_native_apply"),[],"A departed review cannot run either resolution.");
+        await page.getByRole("navigation",{name:"Workspace",exact:true}).getByRole("link",{name:"Components",exact:true}).press("Enter");
+        await inspectComponent(page,recipe.name);
+        await open.press("Enter");
+        await modal.waitFor();
+      }
+      assert.equal(await active(cancel),true);
+      await page.keyboard.press("Tab");
+      assert.equal(await active(restore),true);
+      await page.keyboard.press("Tab");
+      assert.equal(await active(finish),true);
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(()=>typeof window.finishNativeApply==="function");
+      const progress=page.getByRole("region",{name:"Native operation",exact:true});
+      const report=page.getByRole("region",{name:"Last native operation",exact:true});
+      await progress.waitFor();
+      assert.equal(await report.count(),0);
+      assert.equal(await verify.isDisabled(),true);
+      assert.equal(await install.count(),0);
+      const expected=[["windows_native_apply",{id:recipe.id,operation:"finishRemoval",generation,selectionRevision}]];
+      assert.deepEqual(await command("windows_native_apply"),expected);
+      if (outcome==="cancelled") {
+        await button(progress,"Cancel native operation").press("Enter");
+        await page.waitForFunction(()=>typeof window.finishNativeCancel==="function");
+        await page.evaluate(()=>window.finishNativeCancel("acknowledge-only"));
+        await button(progress,"Cancellation requested").waitFor();
+        assert.equal(await report.count(),0,"An accepted request doesn't confirm that nothing moved.");
+      }
+      await page.evaluate(()=>window.finishNativeApply());
+      if(outcome==="completed") {
+        await report.getByText("Removal finished",{exact:true}).waitFor();
+        await report.getByText(retained,{exact:true}).waitFor();
+        assert.equal(await report.getByText(location,{exact:true}).count(),0);
+        assert.equal(await open.count(),0);
+        assert.equal(await install.count(),0);
+        assert.equal(await verify.isDisabled(),true);
+        await button(report,"Check this PC before installing again").press("Enter");
+        await install.waitFor();
+        assert.equal(await install.isEnabled(),true);
+        assert.equal(await verify.isDisabled(),true,"Completion is never a selected or verified generation.");
+      } else if (outcome==="receiptIncomplete") {
+        await report.getByText("Files retained, removal receipt incomplete",{exact:true}).waitFor();
+        await report.getByText(retained,{exact:true}).waitFor();
+        assert.equal(await report.getByText("Removal finished",{exact:true}).count(),0);
+        assert.equal(await report.getByRole("alert").count(),0,"The shared status announces once.");
+        await status.filter({hasText:"Files retained, removal receipt incomplete."}).waitFor();
+        await noOverflow(page,"Windows retained long path at 600 CSS px in forced colours");
+        await audit(page,"Windows retained long path at 600 CSS px in forced colours");
+        assert.equal(await open.count(),0);
+        assert.equal(await install.count(),0);
+        assert.equal(await verify.isDisabled(),true);
+        await button(report,"Check this PC before taking another action").press("Enter");
+        await install.waitFor();
+        assert.equal(await install.isEnabled(),true);
+      } else if (outcome==="mismatch") {
+        await report.getByText("Removal completion could not be confirmed",{exact:true}).waitFor();
+        assert.equal(await report.getByText(retained,{exact:true}).count(),0,"A different attempt cannot claim a retained location.");
+        assert.equal(await report.getByRole("alert").count(),0,"The shared status announces once.");
+        await status.filter({hasText:"Removal completion could not be confirmed."}).waitFor();
+        assert.equal(await open.count(),0);
+        assert.equal(await install.count(),0);
+        assert.equal(await verify.isDisabled(),true);
+        await button(report,"Check this PC before retrying").press("Enter");
+        await open.waitFor();
+      } else {
+        await report.getByText("Native operation canceled",{exact:true}).waitFor();
+        assert.equal(await open.isEnabled(),true,"A positively confirmed cancellation leaves the same bound attempt available.");
+        assert.equal(await install.count(),0);
+        assert.equal(await verify.isDisabled(),true);
+        const jobs=await page.evaluate(()=>window.fixtureNativeJobCalls);
+        assert.deepEqual(jobs.map(([command])=>command),["windows_native_apply","windows_native_cancel"]);
+        assert.match(jobs[0][1],/^[a-f0-9]{32}$/);
+        assert.equal(jobs[0][1],jobs[1][1]);
+      }
+      assert.deepEqual(await command("windows_native_apply"),expected,"No automatic restore, verification, or repeat.");
+      assert.equal((await command("windows_native_discover")).length,outcome==="cancelled"?1:2,
+        "Only explicitly requested discovery may run.");
+      assert.equal(await page.evaluate(()=>window.fixtureCalls.some(([name])=>name.startsWith("wsl_"))),false);
+    } finally {await page.close();}
+  }
+}
+
 export async function verifyNativeSelectionRecovery({newPage,origin,audit,noOverflow}) {
   const source=catalog.components[0],unavailable="No pinned download is offered for this fixture.";
   const generation=hipGeneration,location="C:/Fixture/RustyStack/HIP/"+generation+"/payload";

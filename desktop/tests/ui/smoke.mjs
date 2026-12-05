@@ -14,7 +14,7 @@ import {verifyRouteFocus} from "./route-focus.mjs";
 import {verifyStableRuntimeViews} from "./runtime-view.mjs";
 import {verifyTemporalAdapterRevocation,verifyTemporalStage} from "./temporal-controls.mjs";
 import {hostLibraryFilters,verifyLibraryFilterStatus,verifyLibraryReplacement} from "./library-view.mjs";
-import {verifyGraphicsSelectionOccurrence,verifyGraphicsVerificationOccurrence,verifyManagedVerificationRediscovery,verifyNativeManagement,verifyNativeReviewHistory,verifyNativeSelectionRecovery,verifyNativeStageCredits,verifyNativeWindows,verifyResidualStage} from "./windows-native-smoke.mjs";
+import {verifyGraphicsSelectionOccurrence,verifyGraphicsVerificationOccurrence,verifyManagedVerificationRediscovery,verifyNativeManagement,verifyNativeReviewHistory,verifyNativeRemovalCompletion,verifyNativeSelectionRecovery,verifyNativeStageCredits,verifyNativeWindows,verifyResidualStage} from "./windows-native-smoke.mjs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 
@@ -193,10 +193,10 @@ const runAll = async () => {
             case "windows_native_apply": {
               if (typeof args.progress?.onmessage!=="function" ||
                 !config.native?.components.some(item=>item.id===request.id) ||
-                !["install","verify","remove","restoreSelection"].includes(request.operation)) throw "Invalid native request.";
+                !["install","verify","remove","restoreSelection","finishRemoval"].includes(request.operation)) throw "Invalid native request.";
               const selected=nativeFindings.get(request.id);
               const graphicsVerification=request.id==="amd-nr-stage"&&request.operation==="verify";
-              if (request.operation==="restoreSelection") {
+              if (request.operation==="restoreSelection" || request.operation==="finishRemoval") {
                 if (Object.keys(request).sort().join(",")!=="generation,id,jobId,operation,selectionRevision" ||
                     selected?.status!=="recoveryNeeded" || selected.recoveryGeneration!==request.generation ||
                     selected.selectionRevision!==request.selectionRevision || !/^[a-f0-9]{32}$/.test(request.selectionRevision) ||
@@ -209,6 +209,15 @@ const runAll = async () => {
                     resolve(outcome);
                   }};
                   window.finishNativeApply=()=>{
+                    if (request.operation==="finishRemoval") {
+                      const result=config.nativeFinishRemoval;
+                      if (!result) throw Error("Fixture completion needs an explicit outcome.");
+                      if (result.managedGeneration===request.generation && result.selectionRevision===request.selectionRevision &&
+                          typeof result.location==="string" && result.location!==selected.location && result.cancelled===undefined)
+                        nativeFindings.delete(request.id);
+                      nativeOperation.finish(result);
+                      return;
+                    }
                     const generation=config.nativeRestoreSelectionMismatch??request.generation;
                     const selectionRevision=config.nativeRestoreRevisionMismatch??request.selectionRevision;
                     if (generation===request.generation && selectionRevision===request.selectionRevision) {
@@ -1247,6 +1256,7 @@ const runAll = async () => {
     await verifyNativeWindows({newPage,origin,audit,screenshot,noOverflow});
     await verifyNativeManagement({newPage,origin,audit,screenshot,noOverflow});
     await verifyNativeSelectionRecovery({newPage,origin,audit,noOverflow});
+    await verifyNativeRemovalCompletion({newPage,origin,audit,noOverflow});
     await verifyManagedVerificationRediscovery({newPage,origin});
     await verifyNativeReviewHistory({newPage,origin});
     await verifyResidualStage({newPage,origin,audit,screenshot,noOverflow});
