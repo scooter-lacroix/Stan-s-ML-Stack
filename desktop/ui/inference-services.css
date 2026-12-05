@@ -50,8 +50,9 @@
 .inference-service-live h2[data-phase="starting"],.inference-service-live h2[data-phase="stopping"] {color:var(--gold)}
 .inference-service-live h2[data-phase="failed"] {color:var(--red)}
 .inference-service-live .actions,.inference-service-launch .actions {margin-block-start:.75rem}
-.inference-service-live .button[aria-disabled=true],.inference-preset-save .button[aria-disabled=true] {color:var(--subtle);cursor:not-allowed}
-.inference-preset-save .button[aria-disabled=true]:active {transform:none}
+.inference-service-live .button[aria-disabled=true],.inference-preset-save .button[aria-disabled=true],
+#inference-model-pages .button[aria-disabled=true] {color:var(--subtle);cursor:not-allowed}
+.inference-preset-save .button[aria-disabled=true]:active,#inference-model-pages .button[aria-disabled=true]:active {transform:none}
 .inference-service-message {font-size:.84rem;color:var(--muted)}
 #inference-model-handoff:empty {display:none}
 #inference-launch-form {display:grid;gap:.68rem;margin-block-start:.8rem}
@@ -139,7 +140,7 @@
   .inference-service-field :is(select,input) {background:Field;color:FieldText;border-color:FieldText}
   .inference-service-field input::placeholder {color:FieldText}
   .inference-service-field :is(select,input):disabled,.inference-service-live .button[aria-disabled=true],
-  .inference-preset-save .button[aria-disabled=true] {color:GrayText}
+  .inference-preset-save .button[aria-disabled=true],#inference-model-pages .button[aria-disabled=true] {color:GrayText}
 }
 
 /* Explicit local choices live below the launch form, not in its action row. */

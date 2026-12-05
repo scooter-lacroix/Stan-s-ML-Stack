@@ -276,7 +276,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   let scopeVersion=0;
   let root=null, nodes=null, listeners=null, inventory=null, inventoryPending=null, inventoryError="";
   let runtimeCheck=null, runtimeNote="";
-  let modelsPending=null, modelsLoaded=false, modelsError="", suppliedModels;
+  let modelsPending=null, modelsLoaded=false, modelsError="", suppliedModels, pagerFocus=null;
   let modelIntent=null, modelSetupDraft=null, handoffNote="", requiresModelChoice=false,pin=null,lookupPending=null;
   let exactChoice=null, inventoryRead=0, modelsRead=0;
   let page={cursor:null,next:null,history:[]},pickerCache=null,observedModel=null,modelReceiptId=null;
@@ -658,8 +658,9 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     if(next!==null&&(!modelKey(next)||next!==models.at(-1)?.id||models.length!==24))return null;
     return {models,next};
   }
-  function refreshModels(cursor=page.cursor,history=page.history,move=false) {
+  function refreshModels(cursor=page.cursor,history=page.history,origin=null) {
     if (!context.enabled||nativeSupported===false||(!context.listModels&&!context.refreshModels)||modelsPending) return;
+    if(origin&&!ownsServiceView())return;
     const expectedScope=scopeVersion;
     const pageLoader=context.listModels, arrayLoader=context.refreshModels;
     ++modelsRead;
@@ -677,9 +678,20 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       if(scopeVersion===expectedScope)modelsError=displayError(error,"Model inventory could not be read.");
     }).finally(()=>{
       if(modelsPending!==operation)return;
-      modelsPending=null;paintSelection();
-      if(move&&(document.activeElement===document.body||nodes?.pages.contains(document.activeElement))) nodes?.model.focus();
+      const visit=listeners?.signal;
+      const owner=ownsServiceView()&&pagerFocus&&pagerFocus.visit===visit&&pagerFocus.origin===document.activeElement?
+        pagerFocus.origin:null;
+      pagerFocus=null;modelsPending=null;paintSelection();
+      // Only this repaint can retire an owned focused pager. A body that
+      // already had focus, a later visit, or a different control owns itself.
+      if(owner&&scopeVersion===expectedScope&&listeners?.signal===visit&&ownsServiceView()&&
+          (document.activeElement===owner||document.activeElement===document.body)){
+        const next=[nodes.model,nodes.prevPage,nodes.nextPage,nodes.refresh,nodes.serviceTitle].find(control=>
+          !control.disabled&&control.isConnected&&!control.closest("[hidden]"));
+        next?.focus();
+      }
     });
+    pagerFocus=origin&&origin===document.activeElement?{origin,visit:listeners.signal}:null;
     modelsPending=operation;paintSelection();
     return operation;
   }
@@ -1021,6 +1033,15 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     }
   }
 
+  function paintPagerControl(control,unavailable) {
+    const pending=!!modelsPending,pendingOrigin=pending&&pagerFocus?.origin===control;
+    // The initiating keyboard target stays focusable, not actionable,
+    // even if an owned status update temporarily locks the same form.
+    control.disabled=!pendingOrigin&&(unavailable||pending);
+    const current=control.getAttribute("aria-disabled");
+    if(pendingOrigin&&current!=="true")control.setAttribute("aria-disabled","true");
+    else if(!pendingOrigin&&current!==null)control.removeAttribute("aria-disabled");
+  }
   function paintSelection() {
     if (!nodes) return;
     const enabled=context.enabled&&nativeSupported!==false, locked=blocksHostActions()||!enabled||context.blocked||!!runtimeCheck||!!presetLoad;
@@ -1075,15 +1096,21 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     nodes.backend.disabled=locked||!backends.length;
     nodes.model.disabled=locked||!!modelsPending||!!lookupPending||!compatible.length;
     nodes.pages.hidden=!context.listModels||!!modelsError||(!page.history.length&&!page.next);
-    nodes.prevPage.disabled=locked||!!modelsPending||!!lookupPending||!!modelsError||!page.history.length;
-    nodes.nextPage.disabled=locked||!!modelsPending||!!lookupPending||!!modelsError||!page.next;
+    const pagerLocked=locked||!!lookupPending||!!modelsError;
+    paintPagerControl(nodes.prevPage,pagerLocked||!page.history.length);
+    paintPagerControl(nodes.nextPage,pagerLocked||!page.next);
     if(!nodes.pages.hidden)setText(nodes.pageSummary,"Page "+(page.history.length+1)+" · "+context.models.length+" listed model receipts");
     nodes.modelHelp.textContent=modelsPending||lookupPending?"Reading owned model metadata…":modelsError?
       modelsError+(exact?" Only this selected model’s saved metadata was read. Desktop checks the files at launch.":""):!chosen?"Select a managed runtime first.":
       !modelsLoaded?"No owned model inventory has been read yet.":
-      context.models.length===0?"No owned local models are visible on this target. Use the model library before starting.":
+      context.models.length===0?(page.history.length?"No model receipts are listed on this page. Return to the previous page or refresh the inventory.":
+        "No owned local models are visible on this target. Use the model library before starting."):
       compatible.length===0?"No approved local model matches this runtime. Check the model library for compatible formats.":
       "Only owned local models approved for this runtime are listed.";
+    if(modelsError&&!nodes.form.hidden){
+      if(nodes.refresh.getAttribute("aria-describedby")!=="inference-model-help")
+        nodes.refresh.setAttribute("aria-describedby","inference-model-help");
+    }else if(nodes.refresh.hasAttribute("aria-describedby"))nodes.refresh.removeAttribute("aria-describedby");
     optionsPaint(chosen);
     for (const control of nodes.options.querySelectorAll("[data-inference-option]")) control.disabled=locked;
     nodes.review.disabled=locked||!!inventoryPending||!watchRegistered||!statusKnown||!!statusError||launchNeedsRecheck()||
@@ -1347,7 +1374,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         nodes.logs.open=false;
       }
       inventoryError="";setStatusError();statusKnown=false;safeDraft.clear();
-      modelsPending=null;modelsError="";modelsLoaded=false;desiredBackend="";desiredModel="";suppliedModels=undefined;
+      modelsPending=null;pagerFocus=null;modelsError="";modelsLoaded=false;desiredBackend="";desiredModel="";suppliedModels=undefined;
       requiresModelChoice=false;
       if (modelIntent?.scope&&(modelIntent.scope!==scope||modelIntent.targetLabel!==targetLabel)) {
         modelIntent=null;
@@ -1460,10 +1487,10 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       if (event.isTrusted&&chosen?.options.some(entry=>entry.key===option)) safeDraft.set(chosen.backend+":"+option,event.target.value);
     });
     on(nodes.prevPage,"click",event=>{
-      if(event.isTrusted&&!nodes.prevPage.disabled)void refreshModels(page.history.at(-1),page.history.slice(0,-1),true);
+      if(event.isTrusted&&!nodes.prevPage.disabled)void refreshModels(page.history.at(-1),page.history.slice(0,-1),nodes.prevPage);
     });
     on(nodes.nextPage,"click",event=>{
-      if(event.isTrusted&&!nodes.nextPage.disabled)void refreshModels(page.next,[...page.history,page.cursor],true);
+      if(event.isTrusted&&!nodes.nextPage.disabled)void refreshModels(page.next,[...page.history,page.cursor],nodes.nextPage);
     });
     on(nodes.refresh,"click",event=>{
       if(!event.isTrusted||!ownsServiceView()||nodes.refresh.disabled)return;
@@ -1499,7 +1526,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     // rendered model selection remains available, including off-page models.
     if(root&&modelIntent){modelIntent=null;lookupPending=null;handoffNote="";}
     retireExactChoice();
-    presetLoad=null;presetDelete=null;
+    presetLoad=null;presetDelete=null;pagerFocus=null;
     listeners?.abort();
     listeners=null;
     root=null;nodes=null;

@@ -116,6 +116,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     const observation=()=>cleanupLocked?{kind:"restartRequired",snapshot:current}:
       cleanupPending?{kind:"cleanupPending",snapshot:null}:current;
     api.settleEarlierCleanup=()=>{cleanupPending=false;current=null;api.watch.onmessage(observation());};
+    api.observeEarlierCleanupForPager=()=>{cleanupPending=true;current=null;api.watch.onmessage(observation());};
     api.requireRestart=withSnapshot=>{
       cleanupLocked=true;cleanupPending=false;
       current=withSnapshot?{...service("failed",3),detail:"The fixture worker exit could not be confirmed."}:null;
@@ -294,7 +295,20 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
             code:"storage",message:"The private model store could not be safely read or updated; no existing model is overwritten."};
           const rows=args.request.cursor?models.filter(item=>item.handle>args.request.cursor):models;
           const items=rows.slice(0,24);
-          return {items,nextCursor:rows.length>24?items.at(-1).handle:null};
+          const result={items,nextCursor:rows.length>24?items.at(-1).handle:null};
+          if(api.holdServiceModelPage&&location.hash==="#services"){
+            api.holdServiceModelPage=false;
+            return new Promise((resolve,reject)=>{
+              api.finishServiceModelPage=mode=>{
+                api.finishServiceModelPage=null;
+                if(mode==="failed")reject({code:"storage",message:"The fixture local model page could not be read."});
+                else if(mode==="empty")resolve({items:[],nextCursor:null});
+                else if(mode==="healthy")resolve(result);
+                else reject(Error("Unknown fixture page mode."));
+              };
+            });
+          }
+          return result;
         }
         case "model_verify":{
           const row=models.find(item=>item.handle===args.handle);
@@ -931,6 +945,77 @@ try{
     await page.keyboard.press("Escape");
     assert.deepEqual(await calls(page,"inference_service_start"),[]);
   });
+
+  for(const scenario of [
+    {mode:"failed",width:600,height:480,forced:"active"},
+    {mode:"empty",width:1440,height:900},
+  ]){
+    const {mode}=scenario;
+    await test("services-keyboard-pager-"+mode,{route:"services",...scenario},async ({page})=>{
+      const read="model_list_owned",next=role(page,"Next model page"),previous=role(page,"Previous model page");
+      const refresh=role(page,"Refresh inventory"),picker=model(page),help=page.locator("#inference-model-help");
+      const cursor="gguf-"+"18".padStart(64,"0");
+      const begin=async (origin,reads)=>{
+        await origin.and(page.locator("button:enabled:not([aria-disabled=true])")).waitFor();
+        await page.evaluate(()=>{window.inferenceQa.holdServiceModelPage=true;});
+        await origin.press("Enter");
+        await page.waitForFunction(()=>typeof window.inferenceQa.finishServiceModelPage==="function");
+        assert.equal(await origin.evaluate(el=>el===document.activeElement&&!el.disabled&&
+          el.getAttribute("aria-disabled")==="true"&&getComputedStyle(el).cursor==="not-allowed"),true);
+        await page.keyboard.press("Enter");
+        assert.equal((await calls(page,read)).length,reads,"An occupied pager can't submit again.");
+      };
+      await expectCalls(page,read,1);
+      await next.waitFor();
+      await begin(next,2);
+      await fire(page,"finishServiceModelPage",mode);
+      if(mode==="failed"){
+        await help.filter({hasText:"The fixture local model page could not be read."}).waitFor();
+        assert.equal(await refresh.evaluate(el=>el===document.activeElement&&
+          el.getAttribute("aria-describedby")==="inference-model-help"),true);
+        assert.equal(await next.isHidden(),true);
+        await page.keyboard.press("Enter");
+      }else{
+        await help.filter({hasText:"No model receipts are listed on this page."}).waitFor();
+        assert.equal(await previous.evaluate(el=>el===document.activeElement&&!el.disabled),true);
+        assert.equal(await next.isDisabled(),true);
+        await begin(previous,3);
+        await fire(page,"finishServiceModelPage","healthy");
+      }
+      await text(page,"Page 1 · 24 listed model receipts").waitFor();
+      assert.equal(await refresh.getAttribute("aria-describedby"),null);
+      if(mode==="empty")assert.equal(await picker.evaluate(el=>el===document.activeElement&&!el.disabled),true);
+      assert.deepEqual(await calls(page,read),[null,cursor,null].map(cursor=>[read,{request:{cursor}}]));
+
+      // A separate healthy completion proves explicit navigation still works
+      // and a user who left the originating control is not moved back.
+      await begin(next,4);
+      await page.keyboard.press("Shift+Tab");
+      const kept=await page.evaluateHandle(()=>document.activeElement);
+      assert.equal(await kept.evaluate(el=>el!==document.body&&el.id!=="inference-next-models"),true);
+      await fire(page,"finishServiceModelPage","healthy");
+      await text(page,"Page 2 · 1 listed model receipts").waitFor();
+      assert.equal(await kept.evaluate(el=>el===document.activeElement),true);
+      await kept.dispose();
+      const cursors=[null,cursor,null,cursor];
+      if(mode==="empty"){
+        await begin(previous,5);
+        await fire(page,"observeEarlierCleanupForPager");
+        await role(page,"Confirming earlier inference cleanup","heading").waitFor();
+        assert.equal(await previous.evaluate(el=>el===document.activeElement&&!el.disabled&&el.getAttribute("aria-disabled")==="true"),true);
+        await page.keyboard.press("Enter");
+        assert.equal((await calls(page,read)).length,5);
+        await fire(page,"finishServiceModelPage","healthy");
+        await text(page,"Page 1 · 24 listed model receipts").waitFor();
+        assert.equal(await refresh.evaluate(el=>el===document.activeElement&&!el.disabled),true);
+        assert.equal(await picker.isDisabled(),true);
+        assert.equal(await role(page,"Review service launch").isDisabled(),true);
+        cursors.push(null);
+      }
+      assert.deepEqual(await calls(page,read),cursors.map(cursor=>[read,{request:{cursor}}]));
+      assert.deepEqual((await calls(page)).filter(([name])=>/^(model_verify|model_download|inference_service_review|inference_service_start)$/.test(name)),[]);
+    });
+  }
 
   await test("owned-paged-service-chat-tuning",{width:1440,height:900},async state=>{
     const {page,requests}=state;
