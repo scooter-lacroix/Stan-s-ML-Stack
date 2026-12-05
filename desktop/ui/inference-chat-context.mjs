@@ -52,6 +52,8 @@ function readMeasurement(value,expectedTokens,noteBytes) {
 }
 const finiteText=(value,fallback)=>typeof value==="string"&&value.trim()?value.slice(0,600):fallback;
 const unchanged="No messages were changed.";
+const invalidStop="The stop receipt did not match the active measurement. "+unchanged;
+const confirmedStop=Object.freeze({detail:"Measurement canceled. "+unchanged});
 function describe(result) {
   const before=result.inputBefore===null ?
     "The original exceeds Desktop’s safe request limit, so its token count was not measured." :
@@ -142,10 +144,18 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
     operation=null;
     if(display){
       restoreStopFocus();
-      o.review.result=o.cancelWanted?null:terminal.result??null;
-      o.review.detail=o.review.result?describe(o.review.result):
-        terminal.result?"Measurement finished before it could be stopped. "+unchanged:terminal.detail??"";
-      o.review.error=terminal.error??"";
+      o.review.result=o.cancelWanted||o.stopConflict?null:terminal.result??null;
+      if(o.stopConflict){
+        // A later exact terminal on an explicit retry may resolve the stop,
+        // but it cannot make a proposal from contradictory evidence usable.
+        const resolved=terminal===confirmedStop;
+        o.review.detail=resolved?"Measurement canceled after an inconsistent stop receipt. "+unchanged:"";
+        o.review.error=resolved?"":invalidStop;
+      }else{
+        o.review.detail=o.review.result?describe(o.review.result):
+          terminal.result?"Measurement finished before it could be stopped. "+unchanged:terminal.detail??"";
+        o.review.error=terminal.error??"";
+      }
       paint();
     }
     changed();
@@ -162,7 +172,7 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
       const result=readMeasurement(value.measurement,o.responseTokens,o.noteBytes);
       o.terminal=result?{result}:{error:"The local runtime returned an invalid token measurement. "+unchanged};
     } else if(value.kind==="cancelled"&&o.started) {
-      o.terminal={detail:"Measurement canceled. "+unchanged};
+      o.terminal=confirmedStop;
     } else if(value.kind==="failed"&&o.started){
       o.terminal={error:finiteText(value.detail,"The local runtime could not measure this conversation.")+" "+unchanged};
     } else {
@@ -170,17 +180,28 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
     }
     if(o.settled)finish(o,o.terminal);
   }
+  function finishDeferredFailure(o) {
+    if(scoped(o)&&o.deferredFailure)finish(o,o.deferredFailure);
+  }
   async function stop(o) {
     if(!scoped(o)||o.cancelWanted)return;
     o.cancelWanted=true;
     if(visible(o))paint();
     if(!o.requestId)return;
+    o.stopInFlight=true;
     try{
       const outcome=await wire.cancel(o.requestId);
       if(!scoped(o))return;
       if(outcome==="releasedBeforeStream"){
-        if(o.streamOpened)throw new Error("The stop receipt did not match the active measurement.");
-        finish(o,{detail:"Measurement canceled. "+unchanged});
+        // IPC may have dispatched before the native worker claimed its
+        // reservation. Only the owned native start/terminal can contradict
+        // an exact release of an as-yet unclaimed reservation.
+        if(!o.started&&!o.terminal)finish(o,confirmedStop);
+        else {
+          o.stopConflict=true;
+          o.cancelWanted=false;
+          if(visible(o)){o.review.error=invalidStop;paint();}
+        }
       } else if(outcome==="notActive"&&visible(o)){
         o.cancelWanted=false;
         o.review.error="The local runtime did not confirm the stop. Wait for the result or try stopping again.";
@@ -191,6 +212,11 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
         o.cancelWanted=false;
         o.review.error=finiteText(typeof failure==="string"?failure:failure?.message,"The local runtime did not confirm the stop.");
         paint();
+      }
+    }finally{
+      if(scoped(o)){
+        o.stopInFlight=false;
+        finishDeferredFailure(o);
       }
     }
   }
@@ -210,8 +236,9 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
     }
     r.choice={keep,note};
     r.detail="Measuring on the selected local runtime. This does not generate a reply.";
-    const o={review:r,requestId:null,terminal:null,cancelWanted:false,started:false,streamOpened:false,
-      settled:false,timer:undefined,responseTokens:settings.maxTokens??512,noteBytes:bytes(note)};
+    const o={review:r,requestId:null,terminal:null,cancelWanted:false,started:false,stopInFlight:false,
+      stopConflict:false,deferredFailure:null,settled:false,timer:undefined,
+      responseTokens:settings.maxTokens??512,noteBytes:bytes(note)};
     operation=o;
     paint();changed();
     try{
@@ -222,11 +249,10 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
       if(!scoped(o))return;
       if(o.cancelWanted||!visible(o)){
         const outcome=await wire.cancel(o.requestId);
-        finish(o,outcome==="releasedBeforeStream"?{detail:"Measurement canceled. "+unchanged}:
+        finish(o,outcome==="releasedBeforeStream"?confirmedStop:
           {error:"The reserved measurement was not confirmed as stopped. "+unchanged});
         return;
       }
-      o.streamOpened=true;
       await wire.stream(o.requestId,value=>event(o,value));
       if(!scoped(o))return;
       o.settled=true;
@@ -235,8 +261,15 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
         finish(o,{error:"The local runtime ended without a measurement result. "+unchanged});
       },terminalGraceMs);
     }catch(failure){
-      finish(o,{error:finiteText(typeof failure==="string"?failure:failure?.message,
-        "The local runtime could not complete the measurement.")+" "+unchanged});
+      if(!scoped(o))return;
+      const terminal={error:finiteText(typeof failure==="string"?failure:failure?.message,
+        "The local runtime could not complete the measurement.")+" "+unchanged};
+      if(o.stopInFlight&&!o.started&&!o.terminal){
+        // A rejected start may be the result of releasing its reservation.
+        // Wait only the normal terminal grace for the already-sent stop.
+        o.deferredFailure=terminal;
+        o.timer=setTimeout(()=>finishDeferredFailure(o),terminalGraceMs);
+      }else finish(o,terminal);
     }
   }
   function dismiss(restore=true) {

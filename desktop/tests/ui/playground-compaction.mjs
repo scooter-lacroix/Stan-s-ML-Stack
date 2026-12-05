@@ -355,6 +355,42 @@ export async function testPlaygroundCompaction({test,role,text,calls,fire,expect
     assert.equal(await focused(role(page,"Open Inference services","link")),true);
   });
 
+  await test("compact-stop-trusts-exact-unclaimed-reservation-release-in-both-orders",
+    initial,async ({page})=>{
+    await exchange(page,1,"Keep the earlier instruction.","Keep it in the local review.");
+    await prompt(page).fill("Preserve my unsent draft.");
+    await settings(page);
+    const previous=await messages(page).allTextContents();
+    for(const [ordinal,first] of [[2,"receipt"],[3,"stream rejection"]]){
+      await fire(page,"holdUnclaimedMeasure");
+      await review(page,"Keep this explicit note.",ordinal);
+      await role(panel(page),"Stop measurement").press("Enter");
+      await expectCalls(page,cancel,ordinal-1);
+      assert.deepEqual((await calls(page,cancel)).at(-1),[cancel,{requestId:"chat-"+String(ordinal).padStart(32,"0")}]);
+      if(first==="receipt"){
+        await fire(page,"releaseUnclaimedCancel");
+        await measured(page).filter({hasText:"Measurement canceled. No messages were changed."}).waitFor();
+        await fire(page,"rejectUnclaimedMeasure");
+      } else {
+        await fire(page,"rejectUnclaimedMeasure");
+        await settle(page);
+        assert.equal(await problem(page).textContent(),"");
+        assert.equal(await role(panel(page),"Stop requested…").getAttribute("aria-disabled"),"true");
+        await fire(page,"releaseUnclaimedCancel");
+      }
+      await measured(page).filter({hasText:"Measurement canceled. No messages were changed."}).waitFor();
+      assert.equal(await problem(page).textContent(),"");
+      assert.equal(await apply(page).count(),0);
+      assert.equal(await undo(page).count(),0);
+      assert.equal(await focused(measure(page)),true);
+      await page.keyboard.press("Escape");
+      assert.equal(await focused(trigger(page)),true);
+      assert.deepEqual(await messages(page).allTextContents(),previous);
+      assert.equal(await prompt(page).inputValue(),"Preserve my unsent draft.");
+      assert.equal(await role(page,"Maximum response tokens","spinbutton").inputValue(),"64");
+    }
+  });
+
   await test("compact-dismissal-waits-for-exact-reservation-release-and-held-stream-stop",
     initial,async ({page})=>{
     await exchange(page,1,"Keep earlier instructions.","Earlier answer.");

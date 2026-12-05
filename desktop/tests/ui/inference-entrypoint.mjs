@@ -167,6 +167,19 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       api.watch.onmessage({...current,revision:current.revision+1,
         promptFormat:{format:"llama3",provenance:"userSelected"}});
     };
+    let nextUnclaimedMeasure=false,heldUnclaimed=null,measurement=false;
+    if(compactionFixture){
+      api.holdUnclaimedMeasure=()=>{if(heldUnclaimed)throw Error("A fixture stream is still held.");nextUnclaimedMeasure=true;};
+      const settleUnclaimed=edge=>{
+        const finish=heldUnclaimed?.[edge];
+        if(!finish)throw Error("The held fixture has no "+edge+" edge.");
+        heldUnclaimed[edge]=null;
+        if(!heldUnclaimed.reject&&!heldUnclaimed.cancel)heldUnclaimed=null;
+        finish(edge==="reject"?Error("The fixture reservation was released before the worker could claim it."):"releasedBeforeStream");
+      };
+      api.rejectUnclaimedMeasure=()=>settleUnclaimed("reject");
+      api.releaseUnclaimedCancel=()=>settleUnclaimed("cancel");
+    }
     if(compactionFixture) api.finishContext=(measurement,defer=false)=>{
       const {events,resolve}=api.stream;
       const id=chatId;
@@ -310,6 +323,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           const compact=args.context;
           if(compactionFixture&&chatId)break;
           if(compact&&(!compactionFixture||!["measure","sendReviewed"].includes(compact.kind)))break;
+          measurement=compact?.kind==="measure";
           chatId="chat-"+String(++chatOrdinal).padStart(32,"0");
           const reservation={requestId:chatId};
           if(compact?.kind==="measure"&&api.holdContextBegin){
@@ -320,10 +334,18 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         }
         case "inference_chat_stream":
           if(args.requestId!==chatId||api.stream||typeof args.events?.onmessage!=="function")break;
+          if(measurement&&nextUnclaimedMeasure){
+            nextUnclaimedMeasure=false;
+            return new Promise((_,reject)=>{heldUnclaimed={id:chatId,reject,cancel:null};});
+          }
           return new Promise(resolve=>{api.stream={resolve,events:args.events};});
         case "inference_chat_cancel":
           if(args.requestId!==chatId)return "notActive";
           if(api.stream)return "stopRequested";
+          if(heldUnclaimed?.id===chatId){
+            chatId=null;
+            return new Promise(resolve=>{heldUnclaimed.cancel=resolve;});
+          }
           if(compactionFixture)chatId=null;
           return "releasedBeforeStream";
         case "inference_tuning_inventory": {
