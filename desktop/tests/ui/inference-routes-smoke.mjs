@@ -2,13 +2,14 @@
 import assert from "node:assert/strict";
 import {mkdir,readFile} from "node:fs/promises";
 import {createRequire} from "node:module";
-import {fixtureBrowserOptions} from "./chromium-sandbox.mjs";
+import {fixtureBrowserOptions,createFixtureSandboxWitness} from "./chromium-sandbox.mjs";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 
 const mode=process.env.BROWSER_ENGINE||"chromium";
 const browser=await createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||"playwright")[mode].launch(
   fixtureBrowserOptions(mode));
+const witnessFixtureSandbox=createFixtureSandboxWitness(mode,browser);
 const dir=fileURLToPath(new URL("../../ui/",import.meta.url));
 const assets=new Map();
 for(const file of ["app.css","inference-services.css","inference-playground.css","inference-services.mjs",
@@ -198,6 +199,7 @@ async function open(hash,options={}){
   if(process.env.AXE_CORE)await page.addInitScript({path:process.env.AXE_CORE});
   await page.goto(origin+"/"+query+"#"+hash);
   await page.locator("#page-title").waitFor();
+  await witnessFixtureSandbox();
   return {page,errors};
 }
 async function audit(page){
@@ -542,6 +544,8 @@ try{
     assert.equal((await calls(page,"inference_chat_begin"))[2].messages.some(row=>row.content==="A partial response."),false);
     await byText(page,"Response canceled.").waitFor();
     assert.equal(await prompt(page).inputValue(),"","Cancel may not refill a deliberately emptied next draft.");
+    await byText(list,"Canceled before allocation").waitFor();
+    await byText(list,/This prompt was not sent to the local runtime/).waitFor();
     await role(page,"Clear conversation").click();
     const clear=role(page,"Clear this conversation?","dialog");
     assert.equal(await role(clear,"Keep conversation").evaluate(node=>node===document.activeElement),true);
@@ -620,7 +624,8 @@ try{
     const {page,errors}=await open("services");
     try {
       await launch(page);await role(page,"Open Playground","link").click();
-      await prompt(page).fill("Scope cancellation for the pending fixture stream");
+      const text="Scope cancellation for the pending fixture stream";
+      await prompt(page).fill(text);
       await send(page).press("Enter");
       await expectCalls(page,"inference_chat_stream",1);
       await call(page,"replyToChatCancel","deferred");
@@ -635,6 +640,10 @@ try{
       await byText(page,"Response canceled.").waitFor();
       if(!streamFirst) await call(page,"rejectStream");
       assert.equal(await page.locator("#inference-chat-error").textContent(),"");
+      assert.equal(await prompt(page).inputValue(),text);
+      assert.equal(await prompt(page).evaluate(node=>node===document.activeElement),true);
+      assert.equal(await page.locator("#inference-chat-transcript li").count(),0);
+      assert.equal(await send(page).getAttribute("aria-disabled"),"false","A released reservation does not use conversation room.");
       assert.deepEqual(await calls(page,"inference_chat_cancel"),await calls(page,"inference_chat_stream"));
       assert.deepEqual(errors,[]);
     }finally{await page.close();}

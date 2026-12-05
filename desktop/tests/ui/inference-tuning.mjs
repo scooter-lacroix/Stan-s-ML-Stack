@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {createRequire} from "node:module";
-import {fixtureBrowserOptions} from "./chromium-sandbox.mjs";
+import {fixtureBrowserOptions,createFixtureSandboxWitness} from "./chromium-sandbox.mjs";
 
 const {chromium,webkit}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||"playwright");
 const modules=["inference-tuning.mjs","inference-eval.mjs","inference-tuning.css","text.mjs"];
@@ -27,8 +27,9 @@ assets.set("/fixture.mjs",{type:"text/javascript",data:
 ' window.tuningFixture.reenter=()=>{view.unmount();view.mount();};window.tuningFixture.block=value=>view.update({blocked:value});'
 });
 const origin="http://rusty-tuning.test";
-const browser=process.env.TUNING_TEST_ENGINE==="wpe"?await webkit.launch():
-  await chromium.launch(fixtureBrowserOptions());
+const engine=process.env.TUNING_TEST_ENGINE==="wpe"?"wpe":"chromium";
+const browser=engine==="wpe"?await webkit.launch():await chromium.launch(fixtureBrowserOptions());
+const witnessFixtureSandbox=createFixtureSandboxWitness(engine,browser);
 
 async function open(width,empty,resourceState="healthy",targetChoices=null) {
   const page=await browser.newPage({viewport:{width,height:640},reducedMotion:"reduce"});
@@ -228,6 +229,8 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
     if(targetChoices)fixture.setTargets(targetChoices);
   },{empty,resourceState,targetChoices});
   await page.goto(origin);
+  await page.locator("#page-title").waitFor();
+  await witnessFixtureSandbox();
   return page;
 }
 

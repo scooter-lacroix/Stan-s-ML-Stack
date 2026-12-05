@@ -436,9 +436,53 @@ async function verifyHostGuideWelcomeStorage(newPage,origin,catalog) {
       assert.equal(await notice.textContent(),guideSaveFailure);
       await link(page,"Guided setup").press("Enter");
       await lesson(page,"Choose where your tools run").waitFor();
-      await link(page,"Workspace").press("Enter");
-      await notice.waitFor();
-      assert.equal(await notice.textContent(),guideSaveFailure);
+      const workspace=link(page,"Workspace");
+      assert.equal(await workspace.getAttribute("href"),"#overview");
+      const probe=await workspace.evaluateHandle(control=>{
+        const signal=new AbortController(),events=[];
+        const route=()=>location.hash==="#overview"?"workspace":location.hash==="#guide"?"guide":"other";
+        const record=value=>{if(events.length<8)events.push(value);};
+        const on=(type,callback)=>window.addEventListener(type,callback,{signal:signal.signal});
+        // Observe only this synthetic fixture's reviewed control and Enter.
+        for(const type of ["keydown","keyup","click"])on(type,event=>{
+          if(event.isTrusted&&event.target===control&&(type==="click"||event.key==="Enter"))
+            record({type,route:route(),focused:control===document.activeElement,prevented:event.defaultPrevented});
+        });
+        on("hashchange",()=>record({type:"hashchange",route:route()}));
+        return {
+          dispose:()=>signal.abort(),
+          snapshot(){
+            const note=document.querySelector("#overview-guide-storage");
+            const row=document.querySelector("#overview-guide-row");
+            const style=note&&getComputedStyle(note);
+            return {route:route(),current:control.getAttribute("aria-current")==="page",
+              mounted:document.querySelector("#view")?.getAttribute("aria-label")==="Control room",
+              activeView:document.activeElement?.id==="view",notice:note?{
+                linked:!!row?.getAttribute("aria-describedby")?.split(" ").includes(note.id),
+                hidden:!!note.closest("[hidden]"),styleAllowsVisibility:style.display!=="none"&&style.visibility!=="hidden",
+              }:null,events:[...events]};
+          },
+        };
+      });
+      let failure=null;
+      try {
+        await workspace.press("Enter");
+        // Run these in one wait budget. If it fails, distinguish missing
+        // keyboard/fragment navigation from a lost or unpainted notice.
+        await Promise.all([page.waitForURL(url=>url.hash==="#overview"),lesson(page,"Control room").waitFor(),
+          page.locator('a[data-route="overview"][aria-current="page"]').waitFor(),notice.waitFor()]);
+        assert.equal(await notice.textContent(),guideSaveFailure);
+        assert.equal(await storedCheckpoint(page,scope),null);
+      } catch(error) {
+        const receipt=await probe.evaluate(value=>value.snapshot()).catch(()=>null);
+        failure=new Error("Host Guide Welcome return ("+scope+"): "+JSON.stringify(receipt),{cause:error});
+      }
+      const cleanup=[];
+      try {await probe.evaluate(value=>value.dispose());} catch(error) {cleanup.push(error);}
+      try {await probe.dispose();} catch(error) {cleanup.push(error);}
+      if(failure&&cleanup.length)throw new AggregateError([failure,...cleanup],failure.message);
+      if(failure)throw failure;
+      if(cleanup.length)throw new AggregateError(cleanup,"Host Guide return observation cleanup failed.");
       assert.deepEqual(await calls(page),platform==="windows"?["startup"]:["startup","probe_runtime"]);
 
       await page.reload();

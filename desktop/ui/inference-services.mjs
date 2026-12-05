@@ -281,7 +281,11 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   let page={cursor:null,next:null,history:[]},pickerCache=null,observedModel=null,modelReceiptId=null;
   let nativeSupported=null,watchRegistered=false,watchPending=null;
   const retired=new Set();
-  let statusRead=null, statusError="", statusKnown=false, snapshot=null, receiptChanges=0, stopping=null, launch=null;
+  let statusRead=null, statusError="", statusReadFailure=false, statusKnown=false, snapshot=null, receiptChanges=0, stopping=null, launch=null;
+  function setStatusError(message="",readFailure=false) {
+    statusError=message;
+    statusReadFailure=readFailure;
+  }
   let desiredBackend="",desiredModel="",stopFailure=null;
   let review=null, selectionKey="", settingsKey="", rowsKey="", paintedModels=null, logReceipt=null;
   const subscribers=new Set();
@@ -325,10 +329,10 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       modelLabel:modelLabel(modelId,observedModel?.id===modelId?[observedModel]:selectedModels()),backendLabel:backendLabels[backend]};
   }
   function blocksHostActions() {return needsRestart()||awaitsCleanup()||launch?.pending===true||stopping!==null||activeSnapshot(snapshot);}
-  function take(value,attempt=null) {
-    return needsRestart()||takeSnapshot(decodeServiceSnapshot(value),attempt);
+  function take(value,attempt=null,watch=false) {
+    return needsRestart()||takeSnapshot(decodeServiceSnapshot(value),attempt,true,watch);
   }
-  function takeSnapshot(next,attempt=null,present=true) {
+  function takeSnapshot(next,attempt=null,present=true,watch=false) {
     if (!next||retired.has(next.id)) return false;
     if (attempt) {
       if (attempt!==launch||next.purpose!=="interactive"||next.backend!==attempt.request.backend||next.modelId!==attempt.request.modelId||
@@ -353,20 +357,25 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     snapshot=next;
     ++receiptChanges;
     if (!present) return true;
+    // Only an accepted, advancing watch snapshot can restore a failed
+    // status read; stale receipts and other errors don't get that authority.
+    const recoveredRead=watch&&statusReadFailure;
+    if(recoveredRead)setStatusError();
     const stopSettled=stopping?.id===next.id&&(next.phase==="stopped"||next.phase==="failed");
     if(stopSettled)stopping=null;
     if(stopFailure&&(stopFailure.id!==next.id||next.phase==="stopping"||next.phase==="stopped"||next.phase==="failed"))
       stopFailure=null;
     if (stopSettled||activeSnapshot(next)!==activeSnapshot(prior)) {paintSelection();onBusyChange();}
     const phaseChanged=next.id!==prior?.id||next.phase!==prior?.phase;
-    if(phaseChanged||next.detail!==prior?.detail)paintStatus();else logPaint();
-    if (phaseChanged) {
+    if(phaseChanged||recoveredRead||next.detail!==prior?.detail)paintStatus();else logPaint();
+    if (phaseChanged||recoveredRead) {
       const interactive=next.purpose==="interactive";
-      if(interactive)refreshModelReceipt(next);
+      if(interactive&&phaseChanged)refreshModelReceipt(next);
       notice();
       // Tuning owns its progress and result announcements. This observer
       // still reports the worker but must not describe it as a chat service.
-      if(interactive)announce(phaseLabels[next.phase]+". "+phaseCopy[next.phase]);
+      if(interactive)announce(phaseChanged?phaseLabels[next.phase]+". "+phaseCopy[next.phase]:
+        "Local service status confirmed again.");
     }
     return true;
   }
@@ -382,7 +391,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     // This reports the actual Workbench gate. A snapshot is historical while
     // restart is required; late ordinary status cannot unlock the workspace.
     workbenchGate="restartRequired";stopping=null;stopFailure=null;
-    statusError="";statusKnown=true;
+    setStatusError();statusKnown=true;
     if(exact) {
       const attempt=launch?.pending&&exact.id!==snapshot?.id&&exact.id!==launch.previousId?launch:null;
       takeSnapshot(exact,attempt,false);
@@ -407,12 +416,16 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         snapshot=null;++receiptChanges;onBusyChange();
       }
     } else if(!take(result)) {
-      statusError="The local runtime returned an unexpected service receipt.";
+      setStatusError("The local runtime returned an unexpected service receipt.");
       return null;
     }
-    statusError="";statusKnown=true;
+    setStatusError();statusKnown=true;
     releasePreviousView();
     return currentService();
+  }
+  function ignoreWatchUpdate() {
+    if(!statusReadFailure)setStatusError("An unexpected local service update was ignored.");
+    paint();
   }
   function ensureWatch() {
     if (!context.enabled||nativeSupported===false) return Promise.resolve(null);
@@ -426,12 +439,11 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         if(takeRecovery(value)||needsRestart()||retired.has(value?.id))return;
         if(launch?.pending&&value?.id!==snapshot?.id) {
           if(value?.id===launch.previousId)return;
-          if(!take(value,launch)) {statusError="An unexpected local service update was ignored.";paint();}
+          if(!take(value,launch,true))ignoreWatchUpdate();
         } else if(value===null&&awaitsCleanup()) {
           applyStatus(null,receiptChanges);
-        } else if(!take(value)) {
-          statusError="An unexpected local service update was ignored.";paint();
-        } else releasePreviousView();
+        } else if(!take(value,null,true))ignoreWatchUpdate();
+        else releasePreviousView();
       };
       return invoke("inference_service_watch",{events});
     }).then(result=>{
@@ -439,7 +451,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       watchRegistered=true;
       return applyStatus(result,before);
     },error=>{
-      if(expectedScope===scopeVersion)statusError=displayError(error,"Could not observe the owned service. Try refreshing.");
+      if(expectedScope===scopeVersion)setStatusError(displayError(error,"Could not observe the owned service. Try refreshing."));
       return null;
     }).finally(()=>{
       if(watchPending===operation){watchPending=null;paint();notice();}
@@ -455,7 +467,8 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const operation=Promise.resolve().then(()=>invoke("inference_service_status")).then(result=>{
       return expectedScope===scopeVersion?applyStatus(result,before):null;
     },error=>{
-      if (expectedScope===scopeVersion) statusError=displayError(error,"The current service state could not be read.");
+      if(expectedScope===scopeVersion&&before===receiptChanges&&!needsRestart())
+        setStatusError(displayError(error,"The current service state could not be read."),true);
       return null;
     }).finally(()=>{
       if (statusRead===operation) {statusRead=null;paint();notice();}
@@ -931,14 +944,16 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const interactive=snapshot?.purpose==="interactive"?snapshot:null;
     const phase=interactive?.phase??"",waitingForStop=stopping!==null&&phase!=="stopping";
     setText(nodes.serviceTitle,restart?"Restart required":cleanup?"Confirming earlier inference cleanup":tuning?"Benchmark worker active":
-      stopFailure?"Stop not confirmed":waitingForStop?"Stop requested":interactive?phaseLabels[phase]:launch?.pending?"Launch requested":
+      stopFailure?"Stop not confirmed":waitingForStop?"Stop requested":statusReadFailure?"Service status unavailable":
+      interactive?phaseLabels[phase]:launch?.pending?"Launch requested":
       statusRead||watchPending?"Checking service status…":statusError?"Service status unavailable":"No service running");
-    const displayPhase=stopFailure||waitingForStop?"stopping":phase;
+    const displayPhase=stopFailure||waitingForStop?"stopping":statusReadFailure?"":phase;
     if (nodes.serviceTitle.dataset.phase!==displayPhase) nodes.serviceTitle.dataset.phase=displayPhase;
     setText(nodes.serviceStatus,restart?(phase==="failed"?interactive.detail:""):cleanup?"":
       tuning?"A separate tuning run owns this runtime. It does not accept Playground prompts.":
       stopFailure?"Request Stop again or wait for the native supervisor to confirm the result.":
       waitingForStop?"Stop requested. Waiting for the native supervisor to confirm the result.":
+      statusReadFailure?"Refresh service status or wait for the local runtime to confirm it.":
       interactive?(interactive.detail||phaseCopy[phase]):launch?.pending?
         "Waiting for the local runtime to confirm the process.":"Only a ready service can be used from the Playground.");
     if(restart||cleanup)setText(nodes.serviceRecovery,restart?inferenceRestartInstruction:inferenceCleanupInstruction);
@@ -1068,15 +1083,15 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const {reviewId}=approved.evidence;
     const memoryAcknowledged=nodes.memoryAck.checked;
     launch=attempt;
-    statusError="";
+    setStatusError();
     paint();
     nodes?.serviceTitle.focus();
     onBusyChange();
     try {
       const result=await invoke("inference_service_start",{request:attempt.request,consent:{confirmed:true,reviewId,memoryAcknowledged}});
-      if(launch===attempt&&!take(result,attempt))statusError="The local runtime returned an unexpected launch receipt.";
+      if(launch===attempt&&!take(result,attempt))setStatusError("The local runtime returned an unexpected launch receipt.");
     } catch(error) {
-      if(launch===attempt)statusError=displayError(error,"The local service could not be started.");
+      if(launch===attempt)setStatusError(displayError(error,"The local service could not be started."));
     } finally {
       if(launch===attempt){launch=null;paint();onBusyChange();}
     }
@@ -1085,7 +1100,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     if (needsRestart()||awaitsCleanup()||!context.enabled||!activeSnapshot(snapshot)||snapshot.purpose!=="interactive"||stopping||snapshot.phase==="stopping") return;
     const {id,modelId,backend}=snapshot, expectedScope=scopeVersion;
     const request=stopping={id};
-    statusError="";stopFailure=null;
+    setStatusError();stopFailure=null;
     paintStatus();notice();onBusyChange();
     const pending=()=>scopeVersion===expectedScope&&stopping===request;
     try {
@@ -1129,7 +1144,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         nodes.logNote.textContent="";
         nodes.logs.open=false;
       }
-      inventoryError="";statusError="";statusKnown=false;safeDraft.clear();
+      inventoryError="";setStatusError();statusKnown=false;safeDraft.clear();
       modelsPending=null;modelsError="";modelsLoaded=false;desiredBackend="";desiredModel="";suppliedModels=undefined;
       requiresModelChoice=false;
       if (modelIntent?.scope&&(modelIntent.scope!==scope||modelIntent.targetLabel!==targetLabel)) {

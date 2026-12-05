@@ -360,11 +360,14 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     } else {
       const hasPartial=reply.content.trim().length>0;
       const restoreDraft=!hasPartial&&!draft&&!current.draftEdited;
+      const unclaimed=kind==="releasedBeforeStream";
+      const canceled=unclaimed||kind==="cancelled";
       reply.note=hasPartial?"Partial response. It will not be sent as conversation history.":
+        unclaimed?"This prompt was not sent to the local runtime. It was kept here because you changed the draft.":
         kind==="contextRefused"&&!restoreDraft?"Rejected prompt kept here, not used as conversation context.":
         "No response was added to conversation history.";
-      status=kind==="cancelled"?"Response canceled.":"";
-      if(kind==="cancelled")error="";
+      status=canceled?"Response canceled.":"";
+      if(canceled)error="";
       else if(kind==="contextRefused")error=detail+" Shorten the prompt or lower Maximum response tokens."+
         (canReview()?" You can also compact earlier exchanges.":"");
       else error=detail||"The local runtime did not return a complete response. Check the service and try again.";
@@ -372,7 +375,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
       // Discard provisional rows only when the prompt is back in its
       // original editor. A newer or deliberately empty draft must stay,
       // leaving the rejected prompt readable (but out of model history).
-      const removeProvisional=kind==="contextRefused"||(current.keepUndo&&current.keepUndo===undoCompact);
+      const removeProvisional=unclaimed||kind==="contextRefused"||(current.keepUndo&&current.keepUndo===undoCompact);
       if(removeProvisional&&restoreDraft&&current.received===0&&
         transcript.at(-2)===current.user&&transcript.at(-1)===reply){
         transcript.length-=2;
@@ -484,7 +487,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
         if (current.started) throw new Error("The local runtime returned inconsistent cancellation evidence.");
         // There was no stream to emit a terminal event. The exact native
         // reservation was released; opening the stream may now reject.
-        end(current,"cancelled");
+        end(current,"releasedBeforeStream");
       }
       // An already-streaming stop request still needs a terminal event.
     } catch (failure) {
@@ -556,7 +559,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
         const outcome=await wire.cancel(current.requestId);
         if (job===current) {
           if (outcome!=="releasedBeforeStream") throw new Error("The reserved request was not confirmed as released.");
-          end(current,"cancelled");
+          end(current,"releasedBeforeStream");
         }
       } catch(failure) {
         if (job===current) end(current,"failed",shortError(failure,"The reserved request could not be released. Check the service before trying again."));

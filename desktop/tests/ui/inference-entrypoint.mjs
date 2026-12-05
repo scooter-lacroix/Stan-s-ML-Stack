@@ -6,7 +6,7 @@ import {testPlaygroundCompaction} from "./playground-compaction.mjs";
 import {createHash} from "node:crypto";
 import {mkdir,readdir,readFile,writeFile} from "node:fs/promises";
 import {createRequire} from "node:module";
-import {fixtureBrowserOptions} from "./chromium-sandbox.mjs";
+import {fixtureBrowserOptions,createFixtureSandboxWitness} from "./chromium-sandbox.mjs";
 import {release} from "node:os";
 import {join,resolve} from "node:path";
 import {fileURLToPath} from "node:url";
@@ -16,6 +16,7 @@ const ui=join(root,"desktop/ui"), out=resolve(process.env.QA_OUTPUT??"inference-
 const engine=process.env.PLAYWRIGHT_ENGINE||"chromium";
 const browser=await createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||"playwright")[engine].launch(
   fixtureBrowserOptions(engine));
+const witnessFixtureSandbox=createFixtureSandboxWitness(engine,browser);
 const cfg=JSON.parse(await readFile(join(root,"desktop/src-tauri/tauri.conf.json")));
 const manifest=JSON.parse(await readFile(join(root,"rusty-stack/src/core/fixtures/baseline_manifest.json")));
 const csp=cfg.app.security.csp;
@@ -122,6 +123,14 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     };
     api.oldReady=()=>api.watch.onmessage(service("ready",4));
     api.repeatObservation=()=>api.watch.onmessage(observation());
+    let holdServiceStatus=false;
+    api.holdServiceStatus=()=>{holdServiceStatus=true;};
+    api.deliverStatusFailure=()=>{
+      if(!api.rejectServiceStatus)throw Error("No held service status reply.");
+      const reject=api.rejectServiceStatus;api.rejectServiceStatus=null;
+      reject(Error("The fixture service status read failed."));
+    };
+    api.foreignReady=revision=>api.watch.onmessage({...service("ready",revision),id:"f".repeat(32)});
     let plan=null,baseline=tuneReady,chatOrdinal=0,chatId=null,tuningTarget;
     let profileOrdinal=0,profileState,profilePlan=null;
     const pendingProfileReads=new Map();
@@ -289,7 +298,12 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         case "inference_runtime_cancel":
           if(!presetFixture||args.id!==api.presetFilePending?.id)break;
           return true;
-        case "inference_service_status":return observation();
+        case "inference_service_status":
+          if(holdServiceStatus){
+            holdServiceStatus=false;
+            return new Promise((_,reject)=>{api.rejectServiceStatus=reject;});
+          }
+          return observation();
         case "inference_service_watch":
           if(api.watch||typeof args.events?.onmessage!=="function")break;
           api.watch=args.events;
@@ -438,6 +452,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
   try {await page.waitForFunction(()=>window.inferenceQa.calls.some(([key])=>key==="ui_ready"));}
   catch {throw Error("The actual desktop startup did not finish: "+JSON.stringify({system,route,errors:observed.errors,
     ipc:await page.evaluate(()=>window.inferenceQa?.calls),status:await page.locator("#announcement").textContent()}));}
+  result.browserSandbox??=await witnessFixtureSandbox();
   await settle(page);
   return observed;
 }
@@ -1748,6 +1763,47 @@ try{
     assert.deepEqual(await calls(page,"inference_service_stop"),[]);
     assert.deepEqual(await calls(page,"inference_tuning_cancel"),[]);
   });
+  await test("service-status-failure-and-owned-watch-have-ordered-authority",
+    {route:"services",ready:true},async ({page})=>{
+    const refresh=role(page,"Refresh service status");
+    const play=role(page,"Open Playground","link");
+    const error=page.locator("#inference-service-error");
+    const nextReply=()=>page.waitForFunction(()=>!!window.inferenceQa.rejectServiceStatus);
+    const requestStatus=async()=>{
+      await fire(page,"holdServiceStatus");await refresh.press("Enter");await nextReply();
+    };
+    await play.waitFor();
+    await requestStatus();
+    await fire(page,"service","ready",3);
+    await fire(page,"deliverStatusFailure");
+    await page.waitForFunction(()=>!document.querySelector("#inference-status-refresh").disabled);
+    assert.equal(await play.isVisible(),true);
+    assert.equal(await error.textContent(),"");
+
+    await requestStatus();
+    await fire(page,"deliverStatusFailure");
+    await text(page,"Service status unavailable").waitFor();
+    assert.equal(await error.textContent(),"The fixture service status read failed.");
+    assert.equal(await play.count(),0);
+    await fire(page,"repeatObservation");
+    await fire(page,"foreignReady",5);
+    assert.equal(await play.count(),0,"Duplicate or other-owner observations cannot restore failed readiness.");
+    assert.equal(await error.textContent(),"The fixture service status read failed.");
+
+    await requestStatus();
+    await choose(page,"playground");
+    assert.equal(await prompt(page).getAttribute("readonly"),"");
+    await prompt(page).focus();
+    await fire(page,"service","ready",4);
+    await page.waitForFunction(()=>!document.querySelector("#inference-chat-prompt").readOnly);
+    assert.equal(await prompt(page).evaluate(node=>node===document.activeElement),true);
+    await fire(page,"deliverStatusFailure");
+    await settle(page);
+    assert.equal(await prompt(page).getAttribute("readonly"),null,"Late failure cannot eclipse the newer owned Ready again.");
+    assert.deepEqual(await calls(page,"inference_service_status"),Array.from({length:3},()=>["inference_service_status",null]));
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+    assert.deepEqual(await calls(page,"inference_chat_begin"),[]);
+  });
   await test("uncertain-native-exit-keeps-workstation-locked",{route:"services",ready:true},async ({page})=>{
     await text(page,"Ready for requests").waitFor();
     await expectCalls(page,"inference_service_watch",1);
@@ -1978,8 +2034,8 @@ try{
     assert.deepEqual(await calls(page,"inference_service_start"),[]);
   });
 }finally{
-  await writeFile(join(out,engine+"-inference-entrypoint.json"),JSON.stringify(result,null,2));
-  await browser.close();
+  try {await writeFile(join(out,engine+"-inference-entrypoint.json"),JSON.stringify(result,null,2));}
+  finally {await browser.close();}
 }
 console.log(engine,result.cases.length,"production entrypoint cases;",result.issues.length,"findings");
 for(const issue of result.issues)console.log(JSON.stringify(issue));

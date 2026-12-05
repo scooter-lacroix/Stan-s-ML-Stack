@@ -93,7 +93,8 @@ jobs:
         run: |
           cargo test --locked --test install_options_cli
           cargo test --locked --lib install_options::tests::actual_tui_prefills_after_load_without_persisting_reviewed_values
-      - name: Exercise Chromium UI interactions and axe accessibility
+      - id: desktop_chromium
+        name: Verify pinned Chromium for workbench browser QA
         # Earlier independent failures still fail this required job.
         if: ${{ !cancelled() && steps.desktop_source.outcome == 'success' && steps.desktop_node.outcome == 'success' }}
         run: |
@@ -116,8 +117,15 @@ jobs:
             printf '%s\n' "Stock Jammy cannot load the pinned Chromium Headless Shell:" "$loader" >&2
             exit 1
           fi
+          printf 'path=%s\n' "$qa" >> "$GITHUB_OUTPUT"
+      - name: Exercise Chromium workbench UI and axe accessibility
+        if: ${{ !cancelled() && steps.desktop_source.outcome == 'success' && steps.desktop_node.outcome == 'success' && steps.desktop_chromium.outcome == 'success' }}
+        env:
+          QA_BROWSER: ${{ steps.desktop_chromium.outputs.path }}
+        run: |
           unset CHROMIUM_BIN
-          export PLAYWRIGHT_MODULE="$qa/node_modules/playwright" AXE_CORE="$qa/node_modules/axe-core/axe.min.js"
+          export PLAYWRIGHT_BROWSERS_PATH="$QA_BROWSER/browsers"
+          export PLAYWRIGHT_MODULE="$QA_BROWSER/node_modules/playwright" AXE_CORE="$QA_BROWSER/node_modules/axe-core/axe.min.js"
           node desktop/tests/ui/smoke.mjs
           node desktop/tests/ui/operations-smoke.mjs
           node desktop/tests/ui/preferences-smoke.mjs
@@ -126,9 +134,19 @@ jobs:
           node desktop/tests/ui/amd-nr-launcher-availability.mjs
           python3 -B desktop/packaging/qa/models_installed.test.py
           python3 -B desktop/packaging/qa/marketplace_installed.test.py
-          python3 -B desktop/packaging/qa/inference_installed.test.py
           node desktop/tests/ui/model-catalog.mjs
           EXPECT_PAGING=1 node desktop/tests/ui/models-entrypoint.mjs "$GITHUB_WORKSPACE" "$RUNNER_TEMP/models-entrypoint"
+      - name: Verify independent confined inference browser fixtures
+        # Failure of the workbench browser fixtures still fails the job.
+        # Each inference Browser witnesses an early owned Linux renderer independently.
+        if: ${{ !cancelled() && steps.desktop_source.outcome == 'success' && steps.desktop_node.outcome == 'success' && steps.desktop_chromium.outcome == 'success' }}
+        env:
+          QA_BROWSER: ${{ steps.desktop_chromium.outputs.path }}
+        run: |
+          unset CHROMIUM_BIN
+          export PLAYWRIGHT_BROWSERS_PATH="$QA_BROWSER/browsers"
+          export PLAYWRIGHT_MODULE="$QA_BROWSER/node_modules/playwright" AXE_CORE="$QA_BROWSER/node_modules/axe-core/axe.min.js"
+          python3 -B desktop/packaging/qa/inference_installed.test.py
           QA_OUTPUT="$RUNNER_TEMP/inference-entrypoint" node desktop/tests/ui/inference-entrypoint.mjs
           node desktop/tests/ui/inference-routes-smoke.mjs
           node desktop/tests/ui/inference-tuning.mjs

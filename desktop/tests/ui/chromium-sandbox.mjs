@@ -131,3 +131,18 @@ export async function verifyLinuxChromiumSandbox(browser) {
     try { await session.detach(); } catch (error) { if (verified) throw error; }
   }
 }
+
+// Verify one early owned renderer sample in each independently launched
+// fixture Browser, after its first local page exists and before test input.
+// This proves neither later renderer generations nor installed-app custody.
+export function createFixtureSandboxWitness(engine,browser) {
+  let proof;
+  return async()=>{
+    if(engine!=="chromium"||process.platform!=="linux")return;
+    proof??=verifyLinuxChromiumSandbox(browser).then(result=>{
+      console.log("Owned inference Chromium renderer sample: "+JSON.stringify(result));
+      return result;
+    });
+    return proof;
+  };
+}
