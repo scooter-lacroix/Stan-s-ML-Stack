@@ -263,9 +263,15 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       api.run.resolve({id:plan.id,target:plan.target,workload:plan.workload,cancelled:false,cases});
       api.run=null;
     };
+    // Keep the escape-heavy test prompt out of the durable browser receipt.
+    const largeChatAttempt=(name,args)=>{
+      if(name!=="inference_chat_begin"||!api.checkChatEnvelope||
+         !args.request.messages.some(message=>message.content.length>=1024*1024))return null;
+      return {request:{...args.request,messages:args.request.messages.map(({role,content})=>({role,characters:content.length}))}};
+    };
     const summary=(name,args)=>name==="inference_service_watch"||(runtimeProofFixture&&name==="inference_runtime_verify")?
       {channel:typeof args.events?.onmessage==="function"}:
-      name==="model_verify"?{handle:args.handle}:name==="inference_chat_stream"?{requestId:args.requestId}:name==="inference_tuning_run"?{planId:args.planId,confirmed:args.confirmed,memoryAcknowledged:args.memoryAcknowledged}:args??null;
+      name==="model_verify"?{handle:args.handle}:name==="inference_chat_stream"?{requestId:args.requestId}:name==="inference_tuning_run"?{planId:args.planId,confirmed:args.confirmed,memoryAcknowledged:args.memoryAcknowledged}:largeChatAttempt(name,args)??args??null;
     const fileCheckReply=(kind,events,id,value)=>{
       if(api.holdFileReply!==kind){events.onmessage({id});return value;}
       api.holdFileReply=null;
@@ -401,6 +407,20 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           const compact=args.context;
           if(compactionFixture&&chatId)break;
           if(compact&&(!compactionFixture||!["measure","sendReviewed"].includes(compact.kind)))break;
+          if(api.checkChatEnvelope&&!compact) {
+            const encoded=new TextEncoder().encode(JSON.stringify({model:"fixture-owner",messages:args.request.messages,
+              stream:true,n:1,max_tokens:args.request.settings.maxTokens??512,temperature:args.request.settings.temperature}));
+            if(encoded.byteLength>2*1024*1024) {
+              const message="The encoded local chat exceeds the 2 MiB request envelope. Shorten the history; no response was generated.";
+              if(api.holdNextEnvelopeFailure) {
+                api.holdNextEnvelopeFailure=false;
+                return new Promise((_,reject)=>{api.failHeldEnvelope=()=>{
+                  api.failHeldEnvelope=null;reject(message);
+                };});
+              }
+              throw message;
+            }
+          }
           measurement=compact?.kind==="measure";
           chatId="chat-"+String(++chatOrdinal).padStart(32,"0");
           const reservation={requestId:chatId};
@@ -704,6 +724,75 @@ async function reviewStartsAtHeading(dialog) {
 try{
   await testPlaygroundCompaction({test,role,text,calls,fire,expectCalls,settle});
   await testSavedPresets({test,open,choose,role,text,model,calls,layout,snap,origin,selectedID,verifiedName});
+  await test("playground-reservation-rejection-does-not-fill-the-conversation",{route:"playground",ready:true},async ({page})=>{
+    const editor=prompt(page), send=task(page);
+    const error=page.locator("#inference-chat-error"), feed=page.locator("#inference-chat-transcript");
+    const row=role=>feed.locator('[data-role="'+role+'"]');
+    const begins="inference_chat_begin", streams="inference_chat_stream", cancels="inference_chat_cancel";
+    const refused="The encoded local chat exceeds the 2 MiB request envelope. Shorten the history; no response was generated.";
+    await page.getByText(/Inference-Fixture-25.*Ready for prompts/).waitFor();
+    await page.evaluate(()=>{window.inferenceQa.checkChatEnvelope=true;});
+    await text(page,"Response settings for this request").press("Enter");
+    const maximum=role(page,"Maximum response tokens","spinbutton");
+    const temperature=role(page,"Temperature","spinbutton");
+    await maximum.fill("8");await temperature.fill("0.25");
+    const limit=1024*1024, oversized=String.fromCharCode(92).repeat(limit), settings={maxTokens:8,temperature:0.25};
+    await editor.fill(oversized);
+    for(let index=1;index<=4;index++){
+      assert.equal(await send.getAttribute("aria-disabled"),"false");
+      await send.press("Enter");
+      await expectCalls(page,begins,index);
+      await error.filter({hasText:refused}).waitFor();
+      assert.equal(await error.textContent(),refused);
+      assert.equal(await editor.evaluate((node,bytes)=>node.value.length===bytes&&!node.value.replaceAll(String.fromCharCode(92),""),limit),true);
+      assert.equal(await row("user").count(),0);
+      assert.equal(await row("assistant").count(),0);
+      assert.deepEqual(await calls(page,streams),[]);
+      assert.deepEqual(await calls(page,cancels),[]);
+    }
+    assert.deepEqual(await calls(page,begins),Array.from({length:4},()=>[begins,{request:{
+      serviceId:serviceID,messages:[{role:"user",characters:limit}],settings}}]));
+
+    await page.evaluate(()=>{window.inferenceQa.holdNextEnvelopeFailure=true;});
+    await send.press("Enter");
+    await page.waitForFunction(()=>!!window.inferenceQa.failHeldEnvelope);
+    const edited="A shorter question I intentionally edited.";
+    await editor.fill(edited);
+    await fire(page,"failHeldEnvelope");
+    await error.filter({hasText:refused}).waitFor();
+    assert.equal(await editor.inputValue(),edited);
+    await text(feed,"Desktop did not send this prompt for generation. It was kept here because you changed the draft.").waitFor();
+    assert.equal(await row("user").count(),1);
+    assert.equal(await maximum.inputValue(),"8");
+    assert.equal(await temperature.inputValue(),"0.25");
+    assert.deepEqual(await calls(page,streams),[]);
+    assert.deepEqual(await calls(page,cancels),[]);
+    await send.press("Enter");
+    await expectCalls(page,streams,1);
+    assert.deepEqual((await calls(page,begins)).at(-1),[begins,{request:{serviceId:serviceID,
+      messages:[{role:"user",content:edited}],settings}}]);
+    await fire(page,"chat","start");
+    await fire(page,"chat","delta","A completed local fixture response.");
+    await fire(page,"chat","done",null,"stop");
+    await text(feed,"A completed local fixture response.").waitFor();
+    await text(page,"Response finished.").waitFor();
+
+    await editor.fill("One more local question.");
+    await send.press("Enter");
+    await expectCalls(page,streams,2);
+    assert.deepEqual((await calls(page,begins)).at(-1),[begins,{request:{serviceId:serviceID,messages:[
+      {role:"user",content:edited},{role:"assistant",content:"A completed local fixture response."},
+      {role:"user",content:"One more local question."}],settings}}]);
+    await fire(page,"chat","start");
+    await fire(page,"chat","delta","An actual partial fixture response.");
+    await fire(page,"chat","failed");
+    await text(feed,"An actual partial fixture response.").waitFor();
+    await text(feed,"Partial response. It will not be sent as conversation history.").waitFor();
+    assert.equal(await row("user").count(),3);
+    assert.equal(await row("assistant").count(),3);
+    assert.equal((await calls(page,begins)).length,7,"Only the seven deliberate submissions may reserve.");
+    assert.deepEqual(await calls(page,cancels),[]);
+  });
   for(const width of [1440,600]) {
     const label="worked-example-"+width;
     await test(label,{route:"services",width,height:width===1440?900:480,workedExample:true},async ({page})=>{

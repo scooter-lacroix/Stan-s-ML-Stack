@@ -365,8 +365,10 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
       const restoreDraft=!hasPartial&&!draft&&!current.draftEdited;
       const unclaimed=kind==="releasedBeforeStream"||kind==="reservationAbsent";
       const canceled=kind==="releasedBeforeStream"||kind==="cancelled";
+      const reservationFailed=kind==="reservationFailed";
       reply.note=hasPartial?"Partial response. It will not be sent as conversation history.":
         unclaimed?"This prompt was not sent to the local runtime. It was kept here because you changed the draft.":
+        reservationFailed?"Desktop did not send this prompt for generation. It was kept here because you changed the draft.":
         kind==="contextRefused"&&!restoreDraft?"Rejected prompt kept here, not used as conversation context.":
         "No response was added to conversation history.";
       status=canceled?"Response canceled.":unclaimed?"No active reservation was found. Desktop did not send this prompt.":"";
@@ -378,7 +380,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
       // Discard provisional rows only when the prompt is back in its
       // original editor. A newer or deliberately empty draft must stay,
       // leaving the rejected prompt readable (but out of model history).
-      const removeProvisional=unclaimed||kind==="contextRefused"||(current.keepUndo&&current.keepUndo===undoCompact);
+      const removeProvisional=unclaimed||reservationFailed||kind==="contextRefused"||(current.keepUndo&&current.keepUndo===undoCompact);
       if(removeProvisional&&restoreDraft&&current.received===0&&
         transcript.at(-2)===current.user&&transcript.at(-1)===reply){
         transcript.length-=2;
@@ -558,7 +560,9 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     ++releasing;
     try {current.requestId=await wire.reserve(request,action);}
     catch (failure) {
-      if (job===current) end(current,"failed",shortError(failure,"The local service could not start the request."));
+      // A lost reservation reply can leave an expiring native reservation,
+      // but this controller has not invoked the response stream.
+      if (job===current) end(current,"reservationFailed",shortError(failure,"The local service could not start the request."));
       return;
     } finally {--releasing;statePaint();}
     if (current.abandoned) {
