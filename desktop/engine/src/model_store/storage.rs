@@ -538,7 +538,7 @@ fn reparse(metadata: &fs::Metadata) -> bool {
         metadata.file_type().is_symlink()
     }
 }
-fn dir_present(path: &Path) -> Result<bool> {
+pub(crate) fn dir_present(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() && !reparse(&meta) => Ok(true),
         Err(e) if not_found(&e) => Ok(false),
@@ -552,7 +552,7 @@ fn existing_dir(path: &Path) -> Result<Option<PathBuf>> {
     validate_dir_chain(path)?;
     Ok(Some(path.to_owned()))
 }
-fn validate_dir_chain(path: &Path) -> Result<()> {
+pub(crate) fn validate_dir_chain(path: &Path) -> Result<()> {
     for p in path.ancestors().filter(|p| p.is_absolute()) {
         if !dir_present(p)? {
             return Err(storage_err());
@@ -574,7 +574,7 @@ fn ensure_tree(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn prepare_app_data(path: &Path) -> Result<()> {
+pub(crate) fn prepare_app_data(path: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         ensure_tree(path)?;
@@ -590,7 +590,7 @@ fn prepare_app_data(path: &Path) -> Result<()> {
         owned_dir(path)
     }
 }
-fn check_app_data(path: &Path) -> Result<()> {
+pub(crate) fn check_app_data(path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         private_dir(path)
@@ -611,7 +611,7 @@ fn check_app_data(path: &Path) -> Result<()> {
         Ok(())
     }
 }
-fn private_dir(path: &Path) -> Result<()> {
+pub(crate) fn private_dir(path: &Path) -> Result<()> {
     if !dir_present(path)? {
         return Err(storage_err());
     }

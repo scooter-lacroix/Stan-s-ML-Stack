@@ -56,6 +56,7 @@ enum Shutdown {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReviewKind {
     Benchmark,
+    Evaluation,
     Profile,
 }
 

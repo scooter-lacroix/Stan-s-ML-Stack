@@ -1,4 +1,5 @@
 import {esc} from "./text.mjs";
+import {createModelEvaluation} from "./inference-eval.mjs";
 
 const limit = {promptTokens:[16,8192],generateTokens:[1,512],repeats:[2,5]};
 const standardWorkload = Object.freeze({pattern:"prose",promptTokens:128,generateTokens:64,repeats:3});
@@ -204,7 +205,8 @@ function initial() {
     +'<h2 id="tuning-progress-title" tabindex="-1">Benchmark in progress</h2><p id="tuning-progress-text" role="status"></p>'
     +'<progress id="tuning-progress-count" aria-label="Recorded measurement samples"></progress><div class="actions">'
     +action("cancel","Cancel benchmark")+'</div></section>'
-    +'<section id="tuning-results" class="surface tuning-panel" aria-labelledby="tuning-results-title" hidden></section></section>';
+    +'<section id="tuning-results" class="surface tuning-panel" aria-labelledby="tuning-results-title" hidden></section>'
+    +'<details class="surface tuning-panel" id="tuning-evaluation"><summary>Model evaluation and local leaderboard</summary></details></section>';
 }
 
 export function createInferenceTuning({invoke,channel,announce=()=>{},view,changed=()=>{}}) {
@@ -214,7 +216,9 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   let loaded=false,pending=null,run=null,report=null,review=null,unavailable=null,errorMessage="",contextCorrection=false,context={};
   const target=()=>inventory.find(entry=>entry.id===selected);
   const busy=()=>pending!==null||run!==null;
-  const activity=()=>run?"benchmark":pending?.kind==="apply"?"profile":null;
+  const evaluationContext=()=>({target:target(),blocked:context.blocked||busy()||review!==null});
+  const evaluation=createModelEvaluation({invoke,channel,announce,changed:()=>{sync();changed();}});
+  const activity=()=>run||evaluation.activity()?"benchmark":pending?.kind==="apply"?"profile":null;
   const refresh=()=>action("refresh","Refresh eligible models");
   const get = name=>mount?.root.querySelector("#tuning-"+name);
   const sameVisit=visit=>visit!==null&&mount===visit&&visit.hash===location.hash;
@@ -312,7 +316,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   }
   function sync(){
     if(!mount)return;
-    const primary=get("form-slot"),localLock=busy()||review!==null;
+    const primary=get("form-slot"),localLock=busy()||review!==null||evaluation.locksTuning();
     const checking=pending?.kind==="preview"||pending?.kind==="inventory"?pending.origin:null;
     // Keep the exact action keyboard-reachable while its read is pending.
     // The existing pending guard still rejects all duplicate activations.
@@ -328,6 +332,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     disabled(get("memory-ack"),Boolean(context.blocked));
     const bar=get("progress");
     bar.hidden=!run;
+    evaluation.update(evaluationContext());
     if(run) {
       const note=run.progress;
       get("progress-text").textContent=run.cancelling?"Cancellation requested. Waiting for local work to stop."
@@ -593,7 +598,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     if(name==="cancel"){void cancel();return;}
     if(name==="dismiss"){dismiss();return;}
     if(name==="confirm"){void confirm();return;}
-    if(busy()||review)return;
+    if(busy()||review||evaluation.locksTuning())return;
     if(name==="refresh")void load(button);
     else if(name==="defaults"&&target()){
       draft=null;error(null);setParameter();updateForm();
@@ -608,7 +613,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     draft[key]=value;
   }
   function input(event){
-    if(!event.isTrusted||busy()||context.blocked)return;
+    if(!event.isTrusted||busy()||context.blocked||evaluation.locksTuning())return;
     if(review){
       if(review.memory?.requiresAcknowledgement&&event.target===get("memory-ack")){
         review.memoryAcknowledged=event.target.checked;sync();
@@ -654,6 +659,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       view.innerHTML=initial();
       const root=view.querySelector(".tuning");
       mount={root,events,hash:location.hash};
+      evaluation.mount(get("evaluation"),evaluationContext());
       get("target-scope").textContent=context.targetLabel??"";
       root.addEventListener("click",click,{signal:events.signal});
       root.addEventListener("input",input,{signal:events.signal});
@@ -663,11 +669,12 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       if(contextCorrection)error(null,true);
       updateForm();showReview();showReport();sync();syncError();
       if(pending?.kind==="apply")presentProfile(pending.target,pending.message);
-      if(!busy()&&!review)void load();
+      if(!busy()&&!review&&!evaluation.activity())void load();
     },
     unmount(){
       if(!mount)return;
       mount.events.abort();mount=null;
+      evaluation.unmount();
       review=null;
       if(pending?.kind!=="apply")pending=null;
     },

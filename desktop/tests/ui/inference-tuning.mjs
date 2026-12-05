@@ -4,7 +4,7 @@ import {createRequire} from "node:module";
 import {fixtureBrowserOptions} from "./chromium-sandbox.mjs";
 
 const {chromium,webkit}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||"playwright");
-const modules=["inference-tuning.mjs","inference-tuning.css","text.mjs"];
+const modules=["inference-tuning.mjs","inference-eval.mjs","inference-tuning.css","text.mjs"];
 const assets=new Map(await Promise.all(modules.map(async name=>["/"+name,{
   type:name.endsWith(".css")?"text/css":"text/javascript",
   data:await readFile(new URL("../../ui/"+name,import.meta.url)),
@@ -23,7 +23,8 @@ async function accessible(page,state){
 assets.set("/",{type:"text/html",data:'<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Inference fixture</title><link rel="stylesheet" href="/inference-tuning.css"><script type="module" src="/fixture.mjs"></script></head><body><main id="view"></main></body></html>'});
 assets.set("/fixture.mjs",{type:"text/javascript",data:
 ' import {createInferenceTuning} from "/inference-tuning.mjs";'+
-' const view=createInferenceTuning({invoke(...args){return window.tuningFixture.invoke(...args)},channel:()=>({}),view:document.getElementById("view")});view.mount();'
+' const view=createInferenceTuning({invoke(...args){return window.tuningFixture.invoke(...args)},channel:()=>({}),view:document.getElementById("view")});view.mount();'+
+' window.tuningFixture.reenter=()=>{view.unmount();view.mount();};window.tuningFixture.block=value=>view.update({blocked:value});'
 });
 const origin="http://rusty-tuning.test";
 const browser=process.env.TUNING_TEST_ENGINE==="wpe"?await webkit.launch():
@@ -114,6 +115,84 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
         }
       }
     };
+    // Offline fixture: these receipts exist only inside this routed browser test.
+    const taskIds=["sum-positive","negative-magnitude","garden-plan","dashboard-markup","landing-markup",
+      "gallery-markup","watertight-box","arrival-motion","market-data"];
+    const categories=["code","code","planning","html","html","html","geometry","motion","data"];
+    const counts=[8,8,4,3,3,3,4,5,4];
+    const suite={version:"test-only local fixture",sha256:"f".repeat(64),
+      tasks:taskIds.map((id,i)=>({id,label:id,category:categories[i],checks:counts[i]}))};
+    let evaluation=null,evalRun=null,stored=null,refusals=1,holdEvalPreview=false,waitingPreview=null;
+    const damagedCursor="00000000000000000200-"+"b".repeat(32);
+    let historyMode="healthy";
+    fixture.setHistoryMode=mode=>{historyMode=mode;};
+    fixture.holdEvaluationPreview=()=>{holdEvalPreview=true;};
+    fixture.releaseEvaluationPreview=()=>{ waitingPreview?.(evaluation);waitingPreview=null;holdEvalPreview=false;};
+    const exactEval=()=>{
+      if(!evaluation)throw new Error("No exact evaluation preview");
+      return evaluation;
+    };
+    fixture.finishEvaluation=(state,save="saved",refusedContextTokens=null)=>{
+      if(!evalRun)throw new Error("No evaluation fixture is active.");
+      const pending=evalRun;evalRun=null;
+      const {plan}=pending, fp=plan.target.fingerprint;
+      const receipt={
+        id:"00000000000000000123-"+"a".repeat(32),startedMs:123,model:plan.target.model,state,cause:null,workerPeakRssBytes:1000,refusedContextTokens,
+        identity:{origin:"ownedRustyLlama",suiteSha256:plan.suiteSha256,framing:plan.framing,sourceRevision:"b".repeat(40),
+          runtimeSha256:fp.runtimeSha256,modelSha256:fp.modelReceiptSha256,tuningHardwareSha256:fp.hardwareSha256,
+          environmentSha256:fp.environmentSha256,hostScopeSha256:"c".repeat(64),requestedContextTokens:plan.target.maxContextTokens,
+           effectiveContextTokens:refusedContextTokens===null?plan.target.maxContextTokens:null,
+          configuration:"{}",repeats:plan.repeats,protocol:"fixture-only"},
+        cases:state==="completed"?Array.from({length:plan.requests},(_,i)=>({taskId:taskIds[i%9],repeat:Math.floor(i/9)+1,
+          reading:{score:{passed:counts[i%9],checks:counts[i%9]},inputTokens:32,outputTokens:64,elapsedUs:3000,firstTextUs:1000},unavailable:null})):[],
+      };
+      if(state==="completed"&&save==="saved")stored=receipt;
+      pending.end({reviewId:plan.id,report:receipt,storage:save});
+    };
+    const tuningInvoke=fixture.invoke.bind(fixture);
+    fixture.invoke=(command,args)=>{
+      if(!command.startsWith("inference_eval_"))return tuningInvoke(command,args);
+      fixture.calls.push(command);
+      switch(command){
+        case "inference_eval_preview":{
+          const selected=eligible.find(item=>item.id===args.request.targetId);
+          if(!selected||![2,3].includes(args.request.repeats))throw new Error("Bad evaluation review");
+          const repeats=args.request.repeats;
+          evaluation={id:"eval-"+(++seq).toString(16).padStart(32,"0"),target:selected,suiteSha256:suite.sha256,framing:"reviewedChatMl",
+            repeats,requests:9*repeats,outputTokenBudgetPerRequest:512,maxOperationSeconds:1403,
+            comparableHostAvailable:true,memory};
+          return holdEvalPreview?new Promise(end=>{waitingPreview=end;}):evaluation;
+        }
+        case "inference_eval_run":{
+          const plan=exactEval();
+          if(!args.confirmed||args.reviewId!==plan.id||args.memoryAcknowledged!==plan.memory.requiresAcknowledgement||evalRun)
+            throw new Error("Incorrect evaluation consent or overlapping run.");
+          args.events.onmessage({id:plan.id+"stale",stage:"recording",recorded:plan.requests,total:plan.requests});
+          args.events.onmessage({id:plan.id,stage:"running",recorded:1,total:plan.requests});
+          return new Promise(end=>{evalRun={end,plan};});
+        }
+        case "inference_eval_cancel":{
+          if(!evalRun||args.reviewId!==evalRun.plan.id)throw new Error("Wrong active evaluation");
+          return --refusals<0;
+        }
+        case "inference_eval_history":{
+          if(historyMode==="unsafeDirectory")throw new Error("The app-owned evaluation history directory could not be safely read.");
+          const {before,compareTo}=args.request;
+          if((before!==null&&before!==damagedCursor)||(compareTo!==null&&compareTo!==stored?.id))
+            throw new Error("Wrong history scope");
+          if(historyMode==="damaged"&&before===null&&compareTo===null)
+            return {suite,page:{before:damagedCursor,reports:[],excludedReceipts:12,ranking:null,comparisonIssue:null}};
+          const excludedReceipts=historyMode==="healthy"?0:3;
+          const comparisonIssue=historyMode==="staleAnchor"&&compareTo!==null?"anchorUnavailable":null;
+          return {suite,page:{before:null,reports:stored?[stored]:[],excludedReceipts,comparisonIssue,ranking:compareTo&&!comparisonIssue?{
+            cohortAnchor:stored.id,matchingCompleteRuns:1,excludedReceipts,entries:[{id:stored.id,model:stored.model,
+              modelSha256:stored.identity.modelSha256,passed:84,checks:84}],
+          }:null}};
+        }
+        default:throw new Error("Unexpected evaluation command");
+      }
+    };
+
     if(targetChoices)fixture.setTargets(targetChoices);
   },{empty,resourceState,targetChoices});
   await page.goto(origin);
@@ -136,6 +215,115 @@ async function reviewWorkload(page,expected) {
   assert.equal(await page.evaluate(()=>window.tuningFixture.calls.some(command=>
     ["inference_tuning_run","inference_tuning_profile_apply"].includes(command))),false);
 }
+async function verifyLocalEvaluation(){
+  const page=await open(600,false,"pressure");
+  try{
+    const panel=page.locator("#tuning-evaluation"),
+      summary=panel.locator(":scope > summary"),
+      preview=button(page,"Review evaluation"),
+      start=button(page,"Start reviewed evaluation");
+    await model(page).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.tuningFixture.calls.filter(c=>c.startsWith("inference_eval_"))),[]);
+    await summary.press("Enter");
+    const rounds=panel.getByRole("combobox",{name:"Measured rounds"});
+    await rounds.selectOption("3");
+    await page.evaluate(()=>window.tuningFixture.holdEvaluationPreview());
+    await preview.press("Enter");
+    await panel.getByText(/Reviewing the selected local model/).waitFor();
+    await page.evaluate(()=>{window.tuningFixture.block(true);window.tuningFixture.releaseEvaluationPreview();});
+    await panel.getByText(/The run setup changed during review/).waitFor();
+    await page.evaluate(()=>window.tuningFixture.block(false));
+    await preview.press("Enter");
+    await panel.getByRole("heading",{name:"Review this model evaluation"}).waitFor();
+    await panel.getByText(/27 measured requests/).waitFor();
+    await page.evaluate(()=>window.tuningFixture.block(true));
+    await panel.getByText(/This review is no longer valid/).waitFor();
+    assert.equal(await panel.locator("#eval-status").evaluate(node=>node===document.activeElement),true);
+    await page.evaluate(()=>window.tuningFixture.block(false));
+    await preview.press("Enter");
+    await panel.getByText(/27 measured requests/).waitFor();
+    assert.equal(await button(page,"Review benchmark").isDisabled(),true);
+    assert.equal(await start.isDisabled(),true);
+    assert.equal(await page.evaluate(()=>window.tuningFixture.calls.includes("inference_eval_run")),false);
+    const ack=panel.getByRole("checkbox",{name:"I understand the memory advisory and want to continue."});
+    await ack.press("Space");
+    assert.equal(await start.isEnabled(),true);
+    await start.press("Enter");
+    await panel.getByText(/1 \/ 27 task attempts/).waitFor();
+    assert.equal(await page.locator("#eval-progress-title").evaluate(node=>node===document.activeElement),true);
+    // First refusal cannot unlock tuning or claim a successful cancel.
+    await button(page,"Cancel evaluation").press("Enter");
+    await panel.getByText(/Stop was not confirmed/).waitFor();
+    assert.match(await panel.getByRole("alert").textContent(),/Stop was not confirmed/);
+    assert.equal(await button(page,"Review benchmark").isDisabled(),true);
+    await button(page,"Cancel evaluation").press("Enter");
+    await panel.getByText(/Stop requested. The app is still waiting/).waitFor();
+    assert.equal(await button(page,"Review benchmark").isDisabled(),true);
+    await page.evaluate(()=>window.tuningFixture.reenter());
+    const pendingStop=button(page,"Stop requested");
+    await pendingStop.waitFor();
+    await pendingStop.focus();
+    await page.evaluate(()=>window.tuningFixture.finishEvaluation("canceled","notSaved"));
+    assert.equal(await panel.locator("#eval-result-title").evaluate(node=>node===document.activeElement),true,
+      "a remounted focused stop hands off to the current result");
+    await panel.getByText(/Canceled · Not saved in desktop history/).waitFor();
+    await button(page,"Review benchmark").waitFor();
+    assert.equal(await button(page,"Review benchmark").isEnabled(),true);
+    await rounds.selectOption("2");
+    await preview.press("Enter");
+    await ack.press("Space");
+    await start.press("Enter");
+    await panel.getByText(/1 \/ 18 task attempts/).waitFor();
+    await summary.focus();
+    await page.evaluate(()=>window.tuningFixture.finishEvaluation("completed"));
+    await panel.getByText(/Completed · Saved in desktop history/).waitFor();
+    assert.equal(await summary.evaluate(node=>node===document.activeElement),true,"a moved focus is not stolen");
+    const history=button(page,"Show local history");
+    await history.press("Enter");
+    await panel.getByRole("heading",{name:"Local evaluation history"}).waitFor();
+    await panel.locator("#eval-history ol summary").press("Enter");
+    await button(page,"Compare against this run’s scope").press("Enter");
+    await panel.getByRole("heading",{name:"Comparable run leaderboard"}).waitFor();
+    await panel.getByText(/1 verified matching complete runs/).waitFor();
+    await accessible(page,"Model evaluation results and local leaderboard");
+    await preview.press("Enter");
+    await ack.press("Space");
+    await start.press("Enter");
+    await page.evaluate(()=>window.tuningFixture.finishEvaluation("incomplete","saved",512));
+    await panel.getByText(/Context requested: 1024 tokens. Worker reported 512 tokens. No task was submitted/).waitFor();
+    await panel.locator("#eval-result").getByText(/Not ranked/).waitFor();
+    assert.equal(await panel.locator("#eval-result").getByText(/rubric checks passed/).count(),0);
+    await page.evaluate(()=>window.tuningFixture.setHistoryMode("damaged"));
+    await history.press("Enter");
+    await panel.getByText("No receipts on this page could be verified.",{exact:true}).waitFor();
+    await panel.getByText(/12 receipts on this page were excluded/).waitFor();
+    assert.equal(await panel.locator("#eval-history ol li").count(),0);
+    await button(page,"Older results").press("Enter");
+    await panel.getByText(/3 receipts on this page were excluded/).waitFor();
+    await panel.locator("#eval-history ol summary").press("Enter");
+    await button(page,"Compare against this run’s scope").press("Enter");
+    const board=panel.getByRole("region",{name:"Comparable run leaderboard"});
+    await board.getByText(/3 receipts were excluded.*scope is unknown/).waitFor();
+    await board.getByText(/best verified runs; local history is incomplete/).waitFor();
+    await board.getByText(/84 of 84 checks/).waitFor();
+    await page.evaluate(()=>window.tuningFixture.setHistoryMode("staleAnchor"));
+    await panel.locator("#eval-history ol summary").press("Enter");
+    await button(page,"Compare against this run’s scope").press("Enter");
+    await panel.getByText("The selected comparison receipt could not be verified. No ranking was made.",{exact:true}).first().waitFor();
+    assert.equal(await board.count(),0);
+    assert.equal(await panel.locator("#eval-history ol summary").count(),1);
+    await page.evaluate(()=>window.tuningFixture.setHistoryMode("unsafeDirectory"));
+    await history.press("Enter");
+    await panel.getByText(/history directory could not be safely read/).waitFor();
+    assert.equal(await panel.locator("#eval-history").isVisible(),false);
+    const counts=await page.evaluate(()=>window.tuningFixture.calls.filter(c=>c.startsWith("inference_eval_")));
+    assert.deepEqual(counts,["inference_eval_preview","inference_eval_preview","inference_eval_preview","inference_eval_run","inference_eval_cancel","inference_eval_cancel",
+      "inference_eval_preview","inference_eval_run","inference_eval_history","inference_eval_history",
+      "inference_eval_preview","inference_eval_run","inference_eval_history","inference_eval_history",
+      "inference_eval_history","inference_eval_history","inference_eval_history"]);
+  } finally {await page.close();}
+}
+
 async function rewriteTargets(page,targets,tokens) {
   await page.evaluate(targets=>window.tuningFixture.setTargets(targets),targets);
   await button(page,"Refresh eligible models").press("Enter");
@@ -364,6 +552,7 @@ try {
       assert.equal(await page.evaluate(()=>window.tuningFixture.calls.filter(v=>v==="inference_tuning_run").length),1);
     }finally{await page.close();}
   }
+  await verifyLocalEvaluation();
   console.log("Benchmark & Tune owned-worker UI fixture passed: no eligible target, bounds, explicit preview, focus and Escape, optional evidence, apply/revert, stale identity, cancellation and compact/wide layout.");
 } finally {
   await empty?.close();

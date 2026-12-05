@@ -175,6 +175,13 @@ impl OwnedHttpGrant {
         self
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn prompt_format_proof(
+        &self,
+    ) -> Option<crate::inference_service::PromptFormatProof> {
+        self.prompt_format
+    }
+
     pub(crate) fn fixed_system_preamble(&self) -> Option<&'static str> {
         self.prompt_format
             .and_then(crate::inference_service::PromptFormatProof::fixed_system_preamble)
@@ -304,6 +311,31 @@ impl OwnedTransport {
         transport
             .verify_alias(grant.model_alias(), cancel, deadline)
             .await?;
+        Ok(transport)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn verified_in_memory(
+        io: tokio::io::DuplexStream,
+        alias: &str,
+        ended: watch::Receiver<bool>,
+        cancel: &mut watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> Result<Self, HttpError> {
+        let Wired {
+            host,
+            sender,
+            driver,
+        } = handshake(io, header::HeaderValue::from_static("fixture.invalid")).await?;
+        let mut transport = Self {
+            host,
+            target: Target::TcpFixture(1), // no connect, target is never opened
+            bearer: header::HeaderValue::from_static("Bearer fixture-local"),
+            ended,
+            sender,
+            connection: driver,
+        };
+        transport.verify_alias(alias, cancel, deadline).await?;
         Ok(transport)
     }
 

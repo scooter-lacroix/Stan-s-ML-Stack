@@ -49,3 +49,13 @@
 @media (forced-colors:active) {
   .tuning-tradeoffs li,.tuning-tradeoffs li:first-child {border-color:CanvasText}
 }
+
+#tuning-evaluation > summary {font-size:1.15rem;font-weight:650;cursor:pointer}
+.evaluation-inner {margin-block-start:.6rem;min-inline-size:0}
+.evaluation-inner > section {border-block-start:1px solid var(--line);margin-block:.85rem;padding-block-start:.75rem}
+.evaluation-inner button[aria-disabled="true"] {cursor:not-allowed}
+.evaluation-inner :is(select,progress) {max-inline-size:100%}
+.evaluation-evidence {padding-inline-start:1.2rem}
+.evaluation-evidence > li {margin-block:.55rem;overflow-wrap:anywhere}
+.evaluation-identity dd {overflow-wrap:anywhere}
+.evaluation-inner [tabindex="-1"] {scroll-margin-block-start:.85rem}

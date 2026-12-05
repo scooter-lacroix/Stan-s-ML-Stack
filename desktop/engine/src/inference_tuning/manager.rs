@@ -48,6 +48,15 @@ impl ManagerAuthority {
         InferenceTuning::new(Arc::new(LlamaBenchmark(self.clone())))
     }
 
+    pub(crate) async fn evaluation_target(
+        &self,
+    ) -> Result<(super::Target, crate::inference_service::PromptFormatProof), Unavailable> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        return self.native.evaluation_target(&self.services).await;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        Err(Unavailable::UnsupportedBackend)
+    }
+
     /// Invoke from the service's typed Interactive Ready event only. Ignore
     /// an event after that generation stops or ceases to be the owned ready
     /// service. Native scope is not a proof of actual GPU selection or VRAM.

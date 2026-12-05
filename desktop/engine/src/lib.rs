@@ -5,6 +5,7 @@ mod host;
 #[cfg(unix)]
 mod host_env;
 pub mod inference_chat;
+pub mod inference_eval;
 pub mod inference_http;
 pub mod inference_service;
 pub mod inference_tuning;

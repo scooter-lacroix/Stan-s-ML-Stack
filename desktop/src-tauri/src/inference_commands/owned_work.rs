@@ -162,7 +162,7 @@ pub(super) async fn run_tuning(
 
 // A bounded wait only when a native worker still owns cleanup. There is no
 // idle/polling task and no automatic recovery from an uncertain terminal.
-async fn cleanup_confirmed(services: &service::InferenceServices) -> bool {
+pub(super) async fn cleanup_confirmed(services: &service::InferenceServices) -> bool {
     if !services.has_active_worker() {
         return true;
     }

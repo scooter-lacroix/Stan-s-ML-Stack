@@ -8,7 +8,7 @@ mod gguf;
 mod hub;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod launch_view;
-mod storage;
+pub(crate) mod storage;
 mod verification;
 #[cfg(windows)]
 mod win_storage;

@@ -174,6 +174,14 @@ impl Native {
         })
     }
 
+    pub(super) async fn evaluation_target(
+        &self,
+        services: &Arc<InferenceServices>,
+    ) -> Result<(Target, crate::inference_service::PromptFormatProof), Unavailable> {
+        let eligible = self.eligible(services).await?;
+        Ok((eligible.target, eligible.evidence.fingerprint.prompt_format))
+    }
+
     pub(super) async fn prepare<'a>(
         &'a self,
         services: &'a Arc<InferenceServices>,

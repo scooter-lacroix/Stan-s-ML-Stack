@@ -1,5 +1,6 @@
 //! Local-window commands only. The renderer describes a typed workload, not
 //! a native process, filesystem path, URL, credential, or host/WSL target.
+pub(crate) mod evaluation;
 mod file_checks;
 mod lifecycle;
 mod owned_work;
@@ -113,6 +114,7 @@ pub(crate) struct InferenceCommands {
 struct Binding {
     authority: Arc<tuning::ManagerAuthority>,
     tuning: tuning::InferenceTuning,
+    eval: rusty_stack_desktop_engine::inference_eval::Evaluation,
 }
 
 impl InferenceCommands {
@@ -157,7 +159,11 @@ impl InferenceCommands {
                 let authority =
                     tuning::ManagerAuthority::new(host, services.clone(), models.clone());
                 let tuning = authority.tuning();
-                Arc::new(Binding { authority, tuning })
+                Arc::new(Binding {
+                    authority,
+                    tuning,
+                    eval: Default::default(),
+                })
             })
             .await
     }
