@@ -107,7 +107,10 @@ function evidence(phase,revision,logs=[],clipped=false){
 }
 fixture.start=(phase,revision)=>{snapshot=evidence(phase,revision);start(snapshot);};
 fixture.event=(phase,revision,logs,clipped,stale)=>{const next=evidence(phase,revision,logs,clipped);if(!stale)snapshot=next;serviceEvent(next);};
-fixture.stop=(phase,revision)=>{snapshot=evidence(phase,revision);stop(snapshot);};
+fixture.stop=(phase,revision)=>{
+  // A raw Stop reply never updates the ordered observation/status state.
+  const reply=stop;stop=null;reply(evidence(phase,revision));
+};
 fixture.list=found=>{context={...context,models:found?[model]:[]};services.update(context);};
 fixture.setupHandoff=()=>{
   context={...context,models:[model],refreshModels:()=>{
@@ -369,6 +372,12 @@ try{
     assert.equal(await role(page,"Stop requested…").getAttribute("aria-disabled"),"true");
     assert.equal(await role(page,"Open Playground","link").count(),0);
     await call(page,"stop","stopped",4);
+    await role(page,"Stop requested","heading").waitFor();
+    assert.equal(await role(page,"Stopped","heading").count(),0,"The command reply is not native cleanup proof.");
+    assert.equal(await page.evaluate(()=>fixture.active()),true);
+    assert.equal(await role(page,"Review service launch").isDisabled(),true);
+    assert.equal(await role(page,"Open Playground","link").count(),0);
+    await call(page,"event","stopped",4);
     await role(page,"Stopped","heading").waitFor();
     assert.equal(await page.evaluate(()=>fixture.active()),false);
     assert.deepEqual(await calls(page,"inference_service_stop"),[{id:ids.id}]);

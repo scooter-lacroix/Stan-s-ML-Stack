@@ -929,14 +929,16 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         "The benchmark worker is no longer active.");
     }
     const interactive=snapshot?.purpose==="interactive"?snapshot:null;
-    setText(nodes.serviceTitle,restart?"Restart required":cleanup?"Confirming earlier inference cleanup":tuning?"Benchmark worker active":stopFailure?"Stop not confirmed":interactive?phaseLabels[interactive.phase]:launch?.pending?"Launch requested":
+    const phase=interactive?.phase??"",waitingForStop=stopping!==null&&phase!=="stopping";
+    setText(nodes.serviceTitle,restart?"Restart required":cleanup?"Confirming earlier inference cleanup":tuning?"Benchmark worker active":
+      stopFailure?"Stop not confirmed":waitingForStop?"Stop requested":interactive?phaseLabels[phase]:launch?.pending?"Launch requested":
       statusRead||watchPending?"Checking service status…":statusError?"Service status unavailable":"No service running");
-    const phase=interactive?.phase??"",displayPhase=stopFailure?"stopping":phase;
+    const displayPhase=stopFailure||waitingForStop?"stopping":phase;
     if (nodes.serviceTitle.dataset.phase!==displayPhase) nodes.serviceTitle.dataset.phase=displayPhase;
     setText(nodes.serviceStatus,restart?(phase==="failed"?interactive.detail:""):cleanup?"":
       tuning?"A separate tuning run owns this runtime. It does not accept Playground prompts.":
       stopFailure?"Request Stop again or wait for the native supervisor to confirm the result.":
-      stopping&&phase!=="stopping"?"Stop requested. Waiting for the native supervisor to confirm the result.":
+      waitingForStop?"Stop requested. Waiting for the native supervisor to confirm the result.":
       interactive?(interactive.detail||phaseCopy[phase]):launch?.pending?
         "Waiting for the local runtime to confirm the process.":"Only a ready service can be used from the Playground.");
     if(restart||cleanup)setText(nodes.serviceRecovery,restart?inferenceRestartInstruction:inferenceCleanupInstruction);
