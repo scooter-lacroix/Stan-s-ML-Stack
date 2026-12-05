@@ -457,7 +457,11 @@ impl Chats {
             slot.take();
             CancelOutcome::ReleasedBeforeStream
         } else {
-            active.cancel.send_replace(true);
+            active.cancel.send_if_modified(|pending| {
+                let changed = !*pending;
+                *pending = true;
+                changed
+            });
             CancelOutcome::StopRequested
         }
     }
@@ -466,6 +470,21 @@ impl Chats {
         id: &str,
         mut emit: F,
     ) -> Result<(), String> {
+        // A final event lets the renderer send its next prompt. Publish it
+        // only after the owned work has ended and its exact slot is free.
+        let terminal = self.run_to_terminal(id, &mut emit).await?;
+        if emit(terminal) {
+            Ok(())
+        } else {
+            Err("The local chat view closed before the final receipt.".into())
+        }
+    }
+
+    async fn run_to_terminal(
+        &self,
+        id: &str,
+        emit: &mut impl FnMut(ChatEvent) -> bool,
+    ) -> Result<ChatEvent, String> {
         let (pending, cancel) = {
             let mut slot = self
                 .slot
@@ -517,19 +536,14 @@ impl Chats {
                     .await
                 }
                 .await;
-                let terminal = match result {
+                return Ok(match result {
                     Ok(measurement) => {
                         let mut terminal = ChatEvent::new(id, Kind::Measured);
                         terminal.measurement = Some(measurement);
                         terminal
                     }
                     Err(error) => ChatEvent::failure(id, error),
-                };
-                return if emit(terminal) {
-                    Ok(())
-                } else {
-                    Err("The conversation review closed before its final receipt.".into())
-                };
+                });
             }
         };
         let batch = delivery::Batch::default();
@@ -589,18 +603,14 @@ impl Chats {
         if !alive {
             return Err("The local chat view closed; the request was canceled.".into());
         }
-        let terminal = match result {
+        Ok(match result {
             Ok(reason) => {
                 let mut terminal = ChatEvent::new(id, Kind::Done);
                 terminal.finish_reason = Some(reason);
                 terminal
             }
             Err(error) => ChatEvent::failure(id, error),
-        };
-        if !emit(terminal) {
-            return Err("The local chat view closed before the final receipt.".into());
-        }
-        Ok(())
+        })
     }
 }
 

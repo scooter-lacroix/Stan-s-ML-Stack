@@ -505,7 +505,18 @@ async fn chat_cancel_outcome_distinguishes_release_from_claimed_stream() {
                 if event.kind == Kind::Start {
                     // Start means the slot was claimed, but the native client
                     // has not yet opened a connection.
+                    let mut stop = {
+                        let slot = chats
+                            .slot
+                            .try_lock()
+                            .expect("kept the slot locked at Start");
+                        slot.as_ref().unwrap().cancel.subscribe()
+                    };
                     assert_eq!(chats.cancel(&active), CancelOutcome::StopRequested);
+                    assert!(stop.has_changed().unwrap());
+                    assert!(*stop.borrow_and_update());
+                    assert_eq!(chats.cancel(&active), CancelOutcome::StopRequested);
+                    assert!(!stop.has_changed().unwrap());
                     assert!(chats.begin_wire_fixture(prompt(), grant.clone()).is_err());
                 }
                 events.push(event);
@@ -953,3 +964,74 @@ async fn admitted_unix_peer_gets_only_the_generation_bound_chat_format() {
 }
 
 mod context;
+#[tokio::test]
+async fn response_cancel_terminal_releases_slot_before_delivery() {
+    check_canceled_terminal_release(None).await;
+}
+
+#[tokio::test]
+async fn measurement_cancel_terminal_releases_slot_before_delivery() {
+    check_canceled_terminal_release(Some(super::ContextAction::Measure {
+        prior_note: None,
+        replacement_note: "preserve the prior decision".into(),
+        keep_exchanges: 0,
+    }))
+    .await;
+}
+
+async fn check_canceled_terminal_release(context: Option<super::ContextAction>) {
+    bounded(async {
+        let chats = Chats::default();
+        let (_service_live, ended) = watch::channel(false);
+        // At Start the actual native slot is claimed. Stop before the
+        // biased transport guard can poll a socket; no listener is needed.
+        let grant =
+            OwnedHttpGrant::new(1, "fixture-model".into(), "fixture-key".into(), ended).unwrap();
+        let id = if let Some(action) = context {
+            chats.begin_context(
+                request(vec![
+                    message(Role::User, "original decision"),
+                    message(Role::Assistant, "acknowledged"),
+                    message(Role::User, PROMPT),
+                ]),
+                grant.clone(),
+                action,
+            )
+        } else {
+            chats.begin(prompt(), grant.clone())
+        }
+        .unwrap()
+        .request_id;
+        let mut successor = None;
+        let mut observed = Vec::new();
+        chats
+            .stream(&id, |receipt| {
+                assert_eq!(receipt.request_id, id);
+                match receipt.kind {
+                    Kind::Start => {
+                        assert_eq!(chats.cancel(&id), CancelOutcome::StopRequested);
+                        assert!(chats.begin(prompt(), grant.clone()).is_err());
+                    }
+                    Kind::Cancelled => {
+                        assert_eq!(receipt.detail, Some(HttpError::Canceled.detail()));
+                        assert_eq!(chats.cancel(&id), CancelOutcome::NotActive);
+                        successor = Some(chats.begin(prompt(), grant.clone()).unwrap().request_id);
+                    }
+                    _ => panic!("unexpected pre-I/O terminal witness envelope"),
+                }
+                observed.push(receipt.kind);
+                true
+            })
+            .await
+            .unwrap();
+        assert_eq!(observed, [Kind::Start, Kind::Cancelled]);
+        let successor = successor.unwrap();
+        assert_ne!(id, successor);
+        assert_eq!(chats.cancel(&id), CancelOutcome::NotActive);
+        assert_eq!(
+            chats.cancel(&successor),
+            CancelOutcome::ReleasedBeforeStream
+        );
+    })
+    .await;
+}

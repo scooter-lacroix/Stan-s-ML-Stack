@@ -391,6 +391,109 @@ export async function testPlaygroundCompaction({test,role,text,calls,fire,expect
     }
   });
 
+  for(const isMeasurement of [false,true]){
+    await test(isMeasurement?"compact-explicit-stop-can-retry-the-same-unclaimed-measurement":
+      "playground-explicit-stop-can-retry-the-same-unclaimed-prompt",initial,async ({page})=>{
+      await exchange(page,1,"An earlier instruction.","The exact earlier reply.");
+      await settings(page);
+      const draft="Keep the unsent draft.";
+      await prompt(page).fill(draft);
+      const before=await messages(page).allTextContents();
+      const stop=isMeasurement?role(panel(page),"Stop measurement"):role(page,"Cancel response");
+      const issue=isMeasurement?problem(page):page.locator("#inference-chat-error");
+      for(const [ordinal,absent] of [[2,false],[3,true]]){
+        await fire(page,"holdNextChatBegin");
+        if(isMeasurement){
+          await trigger(page).press("Enter");
+          await note(page).fill("Keep the earlier instruction.");
+          await measure(page).press("Enter");
+        }else await submit(page).press("Enter");
+        await expectCalls(page,send,ordinal);
+        await stop.press("Enter");
+        assert.equal((await calls(page,cancel)).length,(ordinal-2)*2,"An unknown ID cannot be canceled.");
+        await fire(page,"loseNextChatCancel");
+        await fire(page,"resolveContextBegin");
+        await issue.filter({hasText:"The fixture Cancel did not reach native."}).waitFor();
+        assert.equal(await stop.getAttribute("aria-disabled"),"false");
+        assert.equal(await focused(stop),true);
+        assert.equal((await calls(page,stream)).length,1,"An unconfirmed release must not open a stream.");
+        if(isMeasurement)await measure(page).press("Enter");else await submit(page).press("Enter");
+        assert.equal((await calls(page,send)).length,ordinal,"The unresolved reservation must not be replaced.");
+        if(absent)await fire(page,"expirePendingChat");
+        await stop.press("Enter");
+        await stop.waitFor({state:"hidden"});
+        const id="chat-"+String(ordinal).padStart(32,"0");
+        assert.deepEqual((await calls(page,cancel)).slice(-2),[[cancel,{requestId:id}],[cancel,{requestId:id}]]);
+        const receipt=isMeasurement?measured(page):out(page);
+        const copy=await receipt.textContent();
+        assert.ok(absent?copy.includes("No active")&&!copy.includes("canceled"):copy.includes("canceled"));
+        assert.deepEqual(await messages(page).allTextContents(),before);
+        if(isMeasurement){
+          assert.equal(await note(page).inputValue(),"Keep the earlier instruction.");
+          assert.equal(await apply(page).count(),0);
+          await page.keyboard.press("Escape");
+        }
+        assert.equal(await prompt(page).inputValue(),draft);
+        assert.equal(await role(page,"Maximum response tokens","spinbutton").inputValue(),"64");
+      }
+      await submit(page).press("Enter");
+      await expectCalls(page,stream,2);
+      await fire(page,"chat","start");
+      await fire(page,"chat","cancelled");
+    });
+  }
+
+  await test("compact-stop-intent-is-not-reversed-by-late-success-after-native-absence",initial,async ({page})=>{
+    await exchange(page,1,"Keep this instruction.","The earlier output.");
+    await prompt(page).fill("Unsent draft.");
+    const before=await messages(page).allTextContents();
+    await review(page,"Keep this instruction.",2);
+    const receipt=response({responseTokens:512,contextTokens:1024});
+    await fire(page,"queueContextTerminal","measured",receipt);
+    await role(panel(page),"Stop measurement").press("Enter");
+    await problem(page).filter({hasText:"did not confirm the stop"}).waitFor();
+    await fire(page,"deliverQueuedContext");
+    assert.equal(await apply(page).count(),0,"A channel event alone cannot authorize Apply.");
+    await fire(page,"settleContextInvoke",true);
+    await measured(page).filter({hasText:"Measurement finished before it could be stopped."}).waitFor();
+    assert.equal(await apply(page).count(),0);
+    assert.deepEqual(await messages(page).allTextContents(),before);
+    assert.equal(await prompt(page).inputValue(),"Unsent draft.");
+    await measure(page).press("Enter");
+    await expectCalls(page,stream,3);
+    await fire(page,"finishContext",receipt);
+    await apply(page).waitFor();
+  });
+
+  await test("compact-trusts-exact-cancelled-terminal-in-both-lost-Invoke-orders",initial,async ({page})=>{
+    await exchange(page,1,"Keep this instruction.","The earlier output.");
+    await prompt(page).fill("Unsent draft.");
+    const before=await messages(page).allTextContents();
+    await trigger(page).press("Enter");
+    await note(page).fill("Keep this instruction.");
+    for(const [ordinal,terminalFirst] of [[2,true],[3,false]]){
+      await measure(page).press("Enter");
+      await expectCalls(page,stream,ordinal);
+      await role(panel(page),"Stop measurement").press("Enter");
+      await expectCalls(page,cancel,ordinal-1);
+      await fire(page,"queueContextTerminal","cancelled");
+      if(terminalFirst)await fire(page,"deliverQueuedContext");
+      await fire(page,"settleContextInvoke",false);
+      if(!terminalFirst){
+        // Let the rejected Invoke reach the renderer before the queued
+        // terminal, without sleeping or changing the production grace.
+        await settle(page);
+        assert.equal(await role(panel(page),"Stop requested…").isVisible(),true);
+        await fire(page,"deliverQueuedContext");
+      }
+      await measured(page).filter({hasText:"Measurement canceled. No messages were changed."}).waitFor();
+      assert.equal(await problem(page).textContent(),"");
+      assert.equal(await apply(page).count(),0);
+      assert.deepEqual(await messages(page).allTextContents(),before);
+      assert.equal(await prompt(page).inputValue(),"Unsent draft.");
+    }
+  });
+
   await test("compact-dismissal-waits-for-exact-reservation-release-and-held-stream-stop",
     initial,async ({page})=>{
     await exchange(page,1,"Keep earlier instructions.","Earlier answer.");

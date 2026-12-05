@@ -177,6 +177,31 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         promptFormat:{format:"llama3",provenance:"userSelected"}});
     };
     let nextUnclaimedMeasure=false,heldUnclaimed=null,measurement=false;
+    let holdNextChatBegin=false,loseNextChatCancel=false;
+    if(compactionFixture){
+      api.holdNextChatBegin=()=>{holdNextChatBegin=true;};
+      api.loseNextChatCancel=()=>{loseNextChatCancel=true;};
+      api.expirePendingChat=()=>{
+        if(!chatId||api.stream||heldUnclaimed)throw Error("No pending fixture reservation to expire.");
+        chatId=null;
+      };
+      api.queueContextTerminal=(kind,value)=>{
+        if(!measurement||!api.stream||!chatId||api.deliverQueuedContext||api.settleContextInvoke||
+           !["measured","cancelled"].includes(kind))
+          throw Error("No exact fixture measurement or a previous delivery is still held.");
+        const {events,resolve,reject}=api.stream,id=chatId;
+        events.onmessage({requestId:id,kind:"start"});
+        api.stream=null;chatId=null;
+        api.deliverQueuedContext=()=>{
+          api.deliverQueuedContext=null;
+          events.onmessage({requestId:id,kind,measurement:value});
+        };
+        api.settleContextInvoke=ok=>{
+          api.settleContextInvoke=null;
+          if(ok)resolve(null);else reject(Error("The fixture stream Invoke acknowledgement was lost."));
+        };
+      };
+    }
     if(compactionFixture){
       api.holdUnclaimedMeasure=()=>{if(heldUnclaimed)throw Error("A fixture stream is still held.");nextUnclaimedMeasure=true;};
       const settleUnclaimed=edge=>{
@@ -340,8 +365,8 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           measurement=compact?.kind==="measure";
           chatId="chat-"+String(++chatOrdinal).padStart(32,"0");
           const reservation={requestId:chatId};
-          if(compact?.kind==="measure"&&api.holdContextBegin){
-            api.holdContextBegin=false;
+          if(holdNextChatBegin||(compact?.kind==="measure"&&api.holdContextBegin)){
+            holdNextChatBegin=false;api.holdContextBegin=false;
             return new Promise(resolve=>{api.resolveContextBegin=()=>{api.resolveContextBegin=null;resolve(reservation);};});
           }
           return reservation;
@@ -352,9 +377,13 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
             nextUnclaimedMeasure=false;
             return new Promise((_,reject)=>{heldUnclaimed={id:chatId,reject,cancel:null};});
           }
-          return new Promise(resolve=>{api.stream={resolve,events:args.events};});
+          return new Promise((resolve,reject)=>{api.stream={resolve,reject,events:args.events};});
         case "inference_chat_cancel":
           if(args.requestId!==chatId)return "notActive";
+          if(loseNextChatCancel){
+            loseNextChatCancel=false;
+            throw Error("The fixture Cancel did not reach native.");
+          }
           if(api.stream)return "stopRequested";
           if(heldUnclaimed?.id===chatId){
             chatId=null;

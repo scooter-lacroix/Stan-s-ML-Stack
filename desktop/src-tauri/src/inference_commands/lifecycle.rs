@@ -1,6 +1,6 @@
 //! App-owned UI lifetime and exclusive Workbench activity. A renderer
 //! subscription is just one replaceable recipient, not a task or a grant.
-use super::{service, tuning, ServiceObservation, Snapshot};
+use super::{chat::CancelOutcome, service, tuning, ServiceObservation, Snapshot};
 use std::{
     future::Future,
     sync::{Arc, Mutex, MutexGuard},
@@ -366,6 +366,28 @@ impl Hub {
             .ok_or("This chat is unavailable or already streaming in this window.")?;
         chat.streaming = true;
         Ok(ticket)
+    }
+
+    pub(super) fn cancel_chat(
+        &self,
+        id: &str,
+        cancel_owned: impl FnOnce(&str) -> CancelOutcome,
+    ) -> CancelOutcome {
+        let owns = self.view().chat.as_ref().is_some_and(|chat| chat.id == id);
+        if !owns {
+            return CancelOutcome::NotActive;
+        }
+
+        // The engine also requires this exact ID. Do not nest the view
+        // lock with the engine slot lock or let a late A clear a new B.
+        let outcome = cancel_owned(id);
+        if outcome != CancelOutcome::StopRequested {
+            self.finish_chat(id);
+        }
+        // A claimed stream's task (or view teardown) still owns the ID
+        // until its terminal. A retry must not pretend it is inactive
+        // just because the first acknowledgement may have been lost.
+        outcome
     }
 
     pub(super) fn finish_chat(&self, id: &str) -> bool {
@@ -1009,6 +1031,75 @@ mod tests {
         assert!(!hub.finish_chat("chat-a"));
         assert!(hub.claim_chat_stream("chat-b").is_ok());
         assert!(hub.finish_chat("chat-b"));
+    }
+
+    #[test]
+    fn cancel_accepts_an_exact_claimed_retry_without_releasing_stream_ownership() {
+        let hub = Hub::default();
+        let ticket = hub.ticket().unwrap();
+        hub.register_chat(&ticket, "claimed").unwrap();
+        let _stream = hub.claim_chat_stream("claimed").unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                hub.cancel_chat("claimed", |id| {
+                    assert_eq!(id, "claimed");
+                    CancelOutcome::StopRequested
+                }),
+                CancelOutcome::StopRequested
+            );
+            assert!(hub.claim_chat_stream("claimed").is_err());
+        }
+
+        assert!(hub.finish_chat("claimed"));
+        assert_eq!(
+            hub.cancel_chat("claimed", |_| panic!("finished request reached the engine")),
+            CancelOutcome::NotActive
+        );
+    }
+
+    #[test]
+    fn released_or_expired_chat_keeps_no_record_even_after_hub_dispatch() {
+        for (id, result) in [
+            ("unclaimed", CancelOutcome::ReleasedBeforeStream),
+            ("expired", CancelOutcome::NotActive),
+        ] {
+            let hub = Hub::default();
+            hub.register_chat(&hub.ticket().unwrap(), id).unwrap();
+            let _dispatch = hub.claim_chat_stream(id).unwrap();
+            assert_eq!(hub.cancel_chat(id, |_| result), result);
+            assert!(hub.claim_chat_stream(id).is_err());
+            assert_eq!(hub.replace_view(true), None);
+            hub.register_chat(&hub.ticket().unwrap(), "successor")
+                .unwrap();
+            assert_eq!(
+                hub.cancel_chat(id, |_| panic!("stale request reached the engine")),
+                CancelOutcome::NotActive
+            );
+            assert!(hub.claim_chat_stream("successor").is_ok());
+        }
+    }
+
+    #[test]
+    fn old_release_cannot_clear_a_new_view_while_the_engine_is_canceling() {
+        let hub = Hub::default();
+        hub.register_chat(&hub.ticket().unwrap(), "old").unwrap();
+        let outcome = hub.cancel_chat("old", |id| {
+            drop(
+                hub.view
+                    .try_lock()
+                    .expect("held the view across engine cancel"),
+            );
+            assert_eq!(hub.replace_view(true).as_deref(), Some(id));
+            hub.register_chat(&hub.ticket().unwrap(), "current")
+                .unwrap();
+            CancelOutcome::ReleasedBeforeStream
+        });
+        assert_eq!(outcome, CancelOutcome::ReleasedBeforeStream);
+        assert_eq!(
+            hub.cancel_chat("old", |_| panic!("retired request reached the engine")),
+            CancelOutcome::NotActive
+        );
+        assert!(hub.claim_chat_stream("current").is_ok());
     }
 
     #[test]

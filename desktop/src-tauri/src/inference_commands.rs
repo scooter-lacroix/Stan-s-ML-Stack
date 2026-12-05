@@ -575,10 +575,9 @@ pub(crate) fn inference_chat_cancel(
     request_id: String,
     inference: State<'_, InferenceCommands>,
 ) -> chat::CancelOutcome {
-    if !inference.hub.finish_chat(&request_id) {
-        return chat::CancelOutcome::NotActive;
-    }
-    inference.chats.cancel(&request_id)
+    inference
+        .hub
+        .cancel_chat(&request_id, |id| inference.chats.cancel(id))
 }
 
 async fn tuning_state(

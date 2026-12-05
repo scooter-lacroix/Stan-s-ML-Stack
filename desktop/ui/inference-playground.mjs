@@ -179,6 +179,8 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
   function setText(node,value) {if (node.textContent!==value) node.textContent=value;}
   function requestStatus(current) {
     if (current.cancelWanted) return current.requestId ? "Requesting cancellation…" : "Canceling as soon as the runtime assigns a request…";
+    if (!current.dispatched&&current.requestId)
+      return "Desktop has not sent the prompt. Retry canceling its reservation or stop the service.";
     if (current.terminalTimer!==undefined) return "Waiting for the final response result…";
     if (current.received) return "Receiving response…";
     return current.started ? "Preparing the local response…" : "Reserving a local request…";
@@ -360,14 +362,14 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     } else {
       const hasPartial=reply.content.trim().length>0;
       const restoreDraft=!hasPartial&&!draft&&!current.draftEdited;
-      const unclaimed=kind==="releasedBeforeStream";
-      const canceled=unclaimed||kind==="cancelled";
+      const unclaimed=kind==="releasedBeforeStream"||kind==="reservationAbsent";
+      const canceled=kind==="releasedBeforeStream"||kind==="cancelled";
       reply.note=hasPartial?"Partial response. It will not be sent as conversation history.":
         unclaimed?"This prompt was not sent to the local runtime. It was kept here because you changed the draft.":
         kind==="contextRefused"&&!restoreDraft?"Rejected prompt kept here, not used as conversation context.":
         "No response was added to conversation history.";
-      status=canceled?"Response canceled.":"";
-      if(canceled)error="";
+      status=canceled?"Response canceled.":unclaimed?"No active reservation was found. Desktop did not send this prompt.":"";
+      if(canceled||unclaimed)error="";
       else if(kind==="contextRefused")error=detail+" Shorten the prompt or lower Maximum response tokens."+
         (canReview()?" You can also compact earlier exchanges.":"");
       else error=detail||"The local runtime did not return a complete response. Check the service and try again.";
@@ -466,18 +468,23 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
         protocolFailure(current,"The local runtime returned an unexpected stream event.");
     }
   }
-  async function cancel(current) {
+  function cancel(current) {
     if (!current||job!==current||current.cancelWanted) return;
     current.cancelWanted=true;
     error="";
     statePaint();
-    if (!current.requestId) return;
-    const previouslyAcknowledged=current.cancelSent;
+    if (current.requestId) void requestCancellation(current);
+  }
+  async function requestCancellation(current) {
+    const previousSend=current.cancelSent;
     current.cancelSent=true;
     try {
       const outcome=await wire.cancel(current.requestId);
       if (job!==current) return;
       if (outcome==="notActive") {
+        // With no stream dispatched here, there is no reply to wait for.
+        // Absence is not positively acknowledged cancellation.
+        if (!current.dispatched) {end(current,"reservationAbsent");return;}
         current.cancelWanted=false;
         error=cancelUnconfirmed;
         // Native reported no matching request to cancel. This is neither a
@@ -488,11 +495,13 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
         // There was no stream to emit a terminal event. The exact native
         // reservation was released; opening the stream may now reject.
         end(current,"releasedBeforeStream");
+      } else if (!current.dispatched) {
+        throw new Error("The runtime reported a stream Desktop did not open. Its reservation was not confirmed as released.");
       }
       // An already-streaming stop request still needs a terminal event.
     } catch (failure) {
       if (job===current) {
-        current.cancelWanted=false;current.cancelSent=previouslyAcknowledged;
+        current.cancelWanted=false;current.cancelSent=previousSend;
         error=shortError(failure,"Cancellation was not confirmed. Try again or stop the service.");
         statePaint();
       }
@@ -530,7 +539,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     if (params===null) {error="Check the response settings before sending.";statePaint();return;}
     const user={role:"user",content,note:"",bytes:promptBytes}, reply={role:"assistant",content:"",note:"",bytes:0};
     const current={user,reply,prompt:content,promptBytes,requestId:null,chunks:[],segments:[],painted:0,received:0,
-      started:false,cancelWanted:false,cancelSent:false,abandoned:false,draftEdited:false,terminalTimer:undefined,
+      started:false,dispatched:false,cancelWanted:false,cancelSent:false,abandoned:false,draftEdited:false,terminalTimer:undefined,
       keepUndo:undoCompact};
     job=current;
     transcript.push(user,reply);
@@ -551,21 +560,20 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
       if (job===current) end(current,"failed",shortError(failure,"The local service could not start the request."));
       return;
     } finally {--releasing;statePaint();}
-    if (current.abandoned||current.cancelWanted) {
-      current.cancelSent=true;
+    if (current.abandoned) {
       ++releasing;
-      if (job===current) statePaint();
-      try {
-        const outcome=await wire.cancel(current.requestId);
-        if (job===current) {
-          if (outcome!=="releasedBeforeStream") throw new Error("The reserved request was not confirmed as released.");
-          end(current,"releasedBeforeStream");
-        }
-      } catch(failure) {
-        if (job===current) end(current,"failed",shortError(failure,"The reserved request could not be released. Check the service before trying again."));
-      } finally {--releasing;statePaint();}
+      try {await wire.cancel(current.requestId);}
+      catch { /* The old view no longer owns a retry control. */ }
+      finally {--releasing;statePaint();}
       return;
     }
+    if (current.cancelWanted) {
+      // An uncertain release leaves this exact request available for an
+      // explicit retry. Neither that retry nor this branch opens a stream.
+      await requestCancellation(current);
+      return;
+    }
+    current.dispatched=true;
     try {
       await wire.stream(current.requestId,event=>receive(current,event));
       // Invoke and the queued channel callback can arrive in either order.
