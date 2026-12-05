@@ -522,13 +522,12 @@ pub(crate) async fn inference_chat_begin(
     let connection = service
         .ready_connection(&request.service_id)
         .map_err(|error| error.to_string())?;
-    if context.is_some()
-        && (connection.backend() != service::Backend::RustyLlama
-            || connection.fingerprint().source_revision != service::RUSTY_LLAMA_SOURCE_REVISION
-            || connection.fingerprint().artifact_sha256 != service::RUSTY_LLAMA_ARCHIVE_SHA256)
+    if connection.backend() != service::Backend::RustyLlama
+        || connection.fingerprint().source_revision != service::RUSTY_LLAMA_SOURCE_REVISION
+        || connection.fingerprint().artifact_sha256 != service::RUSTY_LLAMA_ARCHIVE_SHA256
     {
         return Err(
-            "The active runtime is not qualified to measure a conversation context.".into(),
+            "The active runtime is not qualified for measured local Playground requests.".into(),
         );
     }
     let grant = connection

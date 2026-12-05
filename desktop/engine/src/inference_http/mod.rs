@@ -53,7 +53,7 @@ impl HttpError {
     Self::Unauthorized=>"The service did not accept the private session credential.",
     Self::Unprotected=>"The owned runtime did not protect the private API. No prompt was sent.",
     Self::Refused=>"The local runtime declined this request. Check the model’s chat template, context and settings.",
-    Self::ContextTooLarge=>"The reviewed context and requested reply do not fit this runtime. Shorten your draft or reply limit, or review a smaller context. No response was generated.",
+    Self::ContextTooLarge=>"The complete prompt and requested reply do not fit this runtime. No response was generated.",
     Self::WrongService=>"The local endpoint did not prove the expected owned service and model. No prompt was sent.",
     Self::Protocol=>"The local runtime returned an unrecognized response.",
     Self::Incomplete=>"The local stream ended without a complete result.",

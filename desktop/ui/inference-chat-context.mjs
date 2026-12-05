@@ -17,7 +17,7 @@ export const contextDialog=`
         <details id="inference-chat-compact-inspect">
           <summary>Review older exchanges before replacing them</summary>
           <label for="inference-chat-compact-original">Select an exchange to read</label>
-          <select id="inference-chat-compact-original"></select>
+          <select id="inference-chat-compact-original" disabled></select>
           <div id="inference-chat-compact-old-turns" hidden>
             <p><strong>You</strong></p><p id="inference-chat-compact-old-user"></p>
             <p><strong>Assistant</strong></p><p id="inference-chat-compact-old-reply"></p>
@@ -73,34 +73,38 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
   const fresh=r=>review===r&&nodes?.dialog.open&&current(r.snapshot);
   const scoped=o=>operation===o;
   const visible=o=>scoped(o)&&fresh(o.review);
+  function syncInspectionChoices() {
+    const {history,minKeep}=review.snapshot;
+    const keep=nodes.keep.valueAsNumber,total=history.length/2;
+    const count=integer(keep,minKeep)&&keep<total?total-keep:0;
+    if(count===nodes.inspectionRows)return;
+    nodes.inspectionRows=count;
+    nodes.inspectedIndex=null;
+    const list=document.createDocumentFragment();
+    // A details disclosure opens before its toggle event. Prepare only
+    // bounded choice labels so the very first native selection can work.
+    if(count){
+      const option=(label,value)=>{
+        const element=document.createElement("option");
+        element.value=value;element.textContent=label;
+        return element;
+      };
+      list.append(option("Choose an exchange",""));
+      for(let index=0;index<count;index++)list.append(option("Exchange "+(index+1),String(index)));
+    }
+    nodes.original.replaceChildren(list);
+    nodes.original.disabled=!count;
+  }
   function paintInspection() {
     if(!nodes||!review)return;
-    const {history}=review.snapshot;
-    const keep=nodes.keep.valueAsNumber;
-    const total=history.length/2;
-    const count=nodes.inspect.open&&integer(keep,review.snapshot.minKeep)&&keep<total?total-keep:0;
-    // Visiting the closed review adds no copies of long messages. Even while
-    // reading, keep only the one explicitly selected exchange in the DOM.
-    if(count!==nodes.inspectionRows){
-      nodes.inspectionRows=count;
-      nodes.inspectedIndex=null;
-      const list=document.createDocumentFragment();
-      if(count){
-        const option=(label,value)=>{
-          const element=document.createElement("option");
-          element.value=value;element.textContent=label;
-          return element;
-        };
-        list.append(option("Choose an exchange",""));
-        for(let index=0;index<count;index++)list.append(option("Exchange "+(index+1),String(index)));
-      }
-      nodes.original.replaceChildren(list);
-    }
     const selected=nodes.original.value;
-    const index=selected===""?-1:Number(selected);
-    const valid=index>=0&&index<count;
+    if(!nodes.inspect.open&&selected!=="")nodes.original.value="";
+    const index=nodes.inspect.open&&selected!==""?Number(selected):-1;
     if(nodes.inspectedIndex===index)return;
     nodes.inspectedIndex=index;
+    const valid=index>=0&&index<nodes.inspectionRows;
+    const {history}=review.snapshot;
+    // Never copy message text until an exchange in an open review is selected.
     nodes.olderTurns.hidden=!valid;
     nodes.olderUser.textContent=valid?history[index*2].content:"";
     nodes.olderReply.textContent=valid?history[index*2+1].content:"";
@@ -127,7 +131,6 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
     nodes.apply.setAttribute("aria-disabled",String(!canEdit));
     if (nodes.result.textContent!==review.detail)nodes.result.textContent=review.detail;
     if (nodes.error.textContent!==review.error)nodes.error.textContent=review.error;
-    if(nodes.inspect.open)paintInspection();
   }
   function restoreStopFocus() {
     if(document.activeElement===nodes?.cancel)nodes.measure.focus({preventScroll:true});
@@ -242,7 +245,8 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
     review=null;
     if(nodes?.dialog.open)nodes.dialog.close();
     if(nodes){nodes.note.value="";nodes.inspect.open=false;nodes.olderTurns.hidden=true;
-      nodes.olderUser.textContent="";nodes.olderReply.textContent="";nodes.original.replaceChildren();nodes.inspectionRows=0;nodes.inspectedIndex=null;}
+      nodes.olderUser.textContent="";nodes.olderReply.textContent="";nodes.original.replaceChildren();
+      nodes.original.disabled=true;nodes.inspectionRows=0;nodes.inspectedIndex=null;}
     if(restore){
       if(nodes?.trigger.hidden)focusAfterInvalidation();
       else nodes?.trigger.focus({preventScroll:true});
@@ -259,6 +263,7 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
     nodes.keep.max=String(total-1);
     nodes.keep.value=String(Math.max(snapshot.minKeep,Math.min(3,total-1)));
     nodes.note.value=snapshot.priorNote??"";
+    syncInspectionChoices();
     nodes.input.textContent=snapshot.draft.trim()?
       "The count includes your unsent draft and response limit. Your draft is not sent for generation.":
       'No draft is entered. The count uses “'+previewPrompt+'” as a sample prompt; your eventual prompt may differ.';
@@ -279,7 +284,9 @@ export function createChatContextReview({wire,bytes,current,adopt,changed,focusA
       olderTurns:get("old-turns"),olderUser:get("old-user"),olderReply:get("old-reply"),inspectionRows:0,inspectedIndex:null};
     const on=(node,name,listener)=>node.addEventListener(name,listener,{signal});
     for(const field of [nodes.keep,nodes.note])on(field,"input",e=>{
-      if(e.isTrusted&&review&&!operation){clearPreview(review);paint();}
+      if(!e.isTrusted||!review||operation)return;
+      if(field===nodes.keep){syncInspectionChoices();paintInspection();}
+      clearPreview(review);paint();
     });
     on(nodes.inspect,"toggle",paintInspection);
     on(nodes.original,"change",e=>{if(e.isTrusted)paintInspection();});

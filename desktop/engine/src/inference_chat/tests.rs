@@ -281,7 +281,7 @@ async fn authenticated_same_socket_yields_fragmented_utf8_before_the_server_can_
                 message(Role::User, PROMPT),
             ])
         };
-        let id = chats.begin(requested, grant).unwrap().request_id;
+        let id = chats.begin_wire_fixture(requested, grant).unwrap().request_id;
         let (reached, await_first_delta) = oneshot::channel();
         let server_flow = async {
             let mut socket = server.accept().await;
@@ -348,7 +348,10 @@ async fn done_and_finish_reason_are_both_required_and_invalid_utf8_is_not_replac
         ] {
             let chats = Chats::default();
             let (server, grant, _ended) = Server::bind().await;
-            let id = chats.begin(prompt(), grant).unwrap().request_id;
+            let id = chats
+                .begin_wire_fixture(prompt(), grant)
+                .unwrap()
+                .request_id;
             let server_flow = async {
                 let mut socket = server.accept().await;
                 server.verified_post(&mut socket).await;
@@ -388,7 +391,10 @@ async fn identity_refusals_and_redirects_never_send_unverified_prompts_or_echo_d
             redirect.set_nonblocking(true).unwrap();
             let chats = Chats::default();
             let (server, grant, _ended) = Server::bind().await;
-            let id = chats.begin(prompt(), grant).unwrap().request_id;
+            let id = chats
+                .begin_wire_fixture(prompt(), grant)
+                .unwrap()
+                .request_id;
             let server_flow = async {
                 let mut socket = server.accept().await;
                 if during_post {
@@ -426,7 +432,10 @@ async fn verified_model_connection_closure_is_not_an_invitation_to_reconnect() {
     bounded(async {
         let chats = Chats::default();
         let (server, grant, _ended) = Server::bind().await;
-        let id = chats.begin(prompt(), grant).unwrap().request_id;
+        let id = chats
+            .begin_wire_fixture(prompt(), grant)
+            .unwrap()
+            .request_id;
         let server_flow = async {
             let mut socket = server.accept().await;
             reply_json(
@@ -472,9 +481,15 @@ async fn chat_cancel_outcome_distinguishes_release_from_claimed_stream() {
         // No socket fixture is started. Both cancellations precede HTTP I/O.
         let grant =
             OwnedHttpGrant::new(1, "fixture-model".into(), "fixture-key".into(), ended).unwrap();
-        let released = chats.begin(prompt(), grant.clone()).unwrap().request_id;
+        let released = chats
+            .begin_wire_fixture(prompt(), grant.clone())
+            .unwrap()
+            .request_id;
         assert_eq!(chats.cancel(&released), CancelOutcome::ReleasedBeforeStream);
-        let active = chats.begin(prompt(), grant.clone()).unwrap().request_id;
+        let active = chats
+            .begin_wire_fixture(prompt(), grant.clone())
+            .unwrap()
+            .request_id;
         assert_ne!(active, released);
         assert_eq!(chats.cancel(&released), CancelOutcome::NotActive);
         assert!(chats
@@ -491,7 +506,7 @@ async fn chat_cancel_outcome_distinguishes_release_from_claimed_stream() {
                     // Start means the slot was claimed, but the native client
                     // has not yet opened a connection.
                     assert_eq!(chats.cancel(&active), CancelOutcome::StopRequested);
-                    assert!(chats.begin(prompt(), grant.clone()).is_err());
+                    assert!(chats.begin_wire_fixture(prompt(), grant.clone()).is_err());
                 }
                 events.push(event);
                 true
@@ -507,7 +522,10 @@ async fn chat_cancel_outcome_distinguishes_release_from_claimed_stream() {
             Some(HttpError::Canceled.detail()),
         );
         assert_eq!(chats.cancel(&active), CancelOutcome::NotActive);
-        let successor = chats.begin(prompt(), grant).unwrap().request_id;
+        let successor = chats
+            .begin_wire_fixture(prompt(), grant)
+            .unwrap()
+            .request_id;
         assert_eq!(
             chats.cancel(&successor),
             CancelOutcome::ReleasedBeforeStream
@@ -521,10 +539,16 @@ async fn one_reservation_and_stream_at_a_time_stale_id_cannot_cancel_successor()
     bounded(async {
         let chats = Chats::default();
         let (server, grant, _ended) = Server::bind().await;
-        let stale = chats.begin(prompt(), grant.clone()).unwrap().request_id;
-        assert!(chats.begin(prompt(), grant.clone()).is_err());
+        let stale = chats
+            .begin_wire_fixture(prompt(), grant.clone())
+            .unwrap()
+            .request_id;
+        assert!(chats.begin_wire_fixture(prompt(), grant.clone()).is_err());
         assert_eq!(chats.cancel(&stale), CancelOutcome::ReleasedBeforeStream);
-        let id = chats.begin(prompt(), grant.clone()).unwrap().request_id;
+        let id = chats
+            .begin_wire_fixture(prompt(), grant.clone())
+            .unwrap()
+            .request_id;
         assert_ne!(stale, id);
         assert_eq!(chats.cancel(&stale), CancelOutcome::NotActive);
         assert!(chats
@@ -544,7 +568,7 @@ async fn one_reservation_and_stream_at_a_time_stale_id_cannot_cancel_successor()
         };
         let control = async {
             active.await.unwrap();
-            assert!(chats.begin(prompt(), grant.clone()).is_err());
+            assert!(chats.begin_wire_fixture(prompt(), grant.clone()).is_err());
             assert!(chats
                 .stream(&id, |_| panic!("second stream emitted a receipt"))
                 .await
@@ -554,7 +578,10 @@ async fn one_reservation_and_stream_at_a_time_stale_id_cannot_cancel_successor()
         };
         let ((), (), events) = tokio::join!(server_flow, control, collect(&chats, &id));
         assert_eq!(require_terminal(&events, &id, Kind::Done), None);
-        let successor = chats.begin(prompt(), grant).unwrap().request_id;
+        let successor = chats
+            .begin_wire_fixture(prompt(), grant)
+            .unwrap()
+            .request_id;
         assert_eq!(
             chats.cancel(&successor),
             CancelOutcome::ReleasedBeforeStream
@@ -569,7 +596,10 @@ async fn closing_view_at_start_never_opens_a_socket_and_releases_the_reservation
     bounded(async {
         let chats = Chats::default();
         let (server, grant, _ended) = Server::bind().await;
-        let id = chats.begin(prompt(), grant.clone()).unwrap().request_id;
+        let id = chats
+            .begin_wire_fixture(prompt(), grant.clone())
+            .unwrap()
+            .request_id;
         let mut seen = 0;
         let error = chats
             .stream(&id, |event| {
@@ -583,7 +613,10 @@ async fn closing_view_at_start_never_opens_a_socket_and_releases_the_reservation
         assert_eq!(seen, 1);
         assert_eq!(error, "The local chat view closed before sending.");
         assert_eq!(chats.cancel(&id), CancelOutcome::NotActive);
-        let successor = chats.begin(prompt(), grant).unwrap().request_id;
+        let successor = chats
+            .begin_wire_fixture(prompt(), grant)
+            .unwrap()
+            .request_id;
         assert_eq!(
             chats.cancel(&successor),
             CancelOutcome::ReleasedBeforeStream
@@ -607,7 +640,7 @@ async fn cancellation_closed_view_and_service_lifecycle_stop_active_io() {
             let chats = Chats::default();
             let (server, grant, ended) = Server::bind().await;
             let ended = Mutex::new(Some(ended));
-            let id = chats.begin(prompt(), grant.clone()).unwrap().request_id;
+            let id = chats.begin_wire_fixture(prompt(), grant.clone()).unwrap().request_id;
             let (reached, await_first_delta) = oneshot::channel();
             let server_flow = async {
                 let mut socket = server.accept().await;
@@ -660,7 +693,7 @@ async fn cancellation_closed_view_and_service_lifecycle_stop_active_io() {
                 }
             }
             assert_eq!(chats.cancel(&id), CancelOutcome::NotActive);
-            let successor = chats.begin(prompt(), grant).unwrap().request_id;
+            let successor = chats.begin_wire_fixture(prompt(), grant).unwrap().request_id;
             assert_eq!(chats.cancel(&successor), CancelOutcome::ReleasedBeforeStream);
             no_public_diagnostics(&events, &server);
             no_connection(&server.listener.into_std().unwrap());
@@ -854,7 +887,10 @@ async fn admitted_unix_peer_gets_only_the_generation_bound_chat_format() {
         .unwrap()
         .with_prompt_format(proof);
         let chats = Chats::default();
-        let id = chats.begin(prompt(), grant).unwrap().request_id;
+        let id = chats
+            .begin_wire_fixture(prompt(), grant)
+            .unwrap()
+            .request_id;
         let serve = async {
             let (wire, _) = server.accept().await.unwrap();
             let mut wire = BufReader::new(wire);

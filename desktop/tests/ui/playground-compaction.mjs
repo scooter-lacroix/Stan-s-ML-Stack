@@ -72,8 +72,14 @@ export async function testPlaygroundCompaction({test,role,text,calls,fire,expect
     await reviewGeometry(page);
     assert.equal(await role(panel(page),"Recent exchanges to keep","spinbutton").inputValue(),"1");
     const inspection=panel(page).locator("#inference-chat-compact-inspect summary");
+    const inspectionSelect=panel(page).locator("#inference-chat-compact-original");
+    assert.deepEqual(await inspectionSelect.evaluate(node=>Array.from(node.options,option=>option.value)),["","0"],
+      "The review must have its choices ready even before the disclosure opens.");
+    assert.equal(await panel(page).locator("#inference-chat-compact-old-user").textContent(),"");
     await inspection.press("Enter");
-    await role(panel(page),"Select an exchange to read","combobox").press("End");
+    const originalPicker=role(panel(page),"Select an exchange to read","combobox");
+    await originalPicker.press("End");
+    assert.equal(await originalPicker.inputValue(),"0","The first trusted selection must reach the oldest exchange.");
     await text(panel(page),old).waitFor();
     await text(panel(page),oldReply).waitFor();
     assert.equal(await text(panel(page),recent).count(),0);
@@ -215,6 +221,102 @@ export async function testPlaygroundCompaction({test,role,text,calls,fire,expect
       {role:"assistant",content:"Reply 4"},
       {role:"user",content:"Keep this separate draft."},
     ]);
+    await fire(page,"chat","start");
+    await fire(page,"chat","cancelled");
+  });
+
+  const capacityRefusal="The complete prompt and requested reply do not fit this runtime. No response was generated.";
+
+  await test("ordinary-capacity-refusal-restores-unedited-draft-and-allows-explicit-smaller-retry",
+    {...initial,width:600,height:480},async ({page})=>{
+    const older="Earlier choice.";
+    const prior="Earlier exact response.";
+    const original="First line of my draft.\nRemember the Unicode café.";
+    const target=role(page,"Maximum response tokens","spinbutton");
+    const issue=page.locator("#inference-chat-error");
+    await exchange(page,1,older,prior);
+    await settings(page);
+    await prompt(page).fill(original);
+    await submit(page).press("Enter");
+    await expectCalls(page,stream,2);
+    await fire(page,"chat","start");
+    await out(page).filter({hasText:"Preparing the local response…"}).waitFor();
+    await fire(page,"chat","contextRefused",capacityRefusal);
+    await issue.filter({hasText:capacityRefusal}).waitFor();
+    assert.equal(await messages(page).count(),2,"Only the pair without a generated response is retracted.");
+    assert.equal(await prompt(page).inputValue(),original);
+    assert.equal(await target.inputValue(),"64");
+    assert.equal(await role(page,"Temperature","spinbutton").inputValue(),"0.75");
+    await target.fill("32");
+    await submit(page).press("Enter");
+    await expectCalls(page,stream,3);
+    const requests=await entries(page);
+    const request={serviceId:requests[1].request.serviceId,messages:[
+      {role:"user",content:older},{role:"assistant",content:prior},{role:"user",content:original}
+    ],settings:{maxTokens:64,temperature:0.75}};
+    assert.deepEqual(requests[1],{request});
+    assert.deepEqual(requests[2],{request:{...request,settings:{...request.settings,maxTokens:32}}});
+    await fire(page,"chat","start");
+    await fire(page,"chat","delta","Reply only after the explicit smaller setting.");
+    await fire(page,"chat","done",undefined,"stop");
+    await out(page).filter({hasText:"Response finished."}).waitFor();
+    assert.equal(await messages(page).count(),4);
+  });
+
+  await test("capacity-refusal-preserves-a-newer-or-deliberately-empty-draft-and-excludes-rejected-text",
+    initial,async ({page})=>{
+    await exchange(page,1,"Original choice.","Original response.");
+    await settings(page);
+    for(const [index,replacement] of ["A newer draft.",""].entries()){
+      const rejected="Refused original "+index+".\nDo not lose this text.";
+      await prompt(page).fill(rejected);
+      await submit(page).press("Enter");
+      await expectCalls(page,stream,index+2);
+      await fire(page,"chat","start");
+      // Editing and then erasing is an intentional empty draft, not the
+      // provisional blank left by the original Send action.
+      await prompt(page).fill(replacement||"Erase this draft next.");
+      if(!replacement)await prompt(page).fill("");
+      await fire(page,"chat","contextRefused",capacityRefusal);
+      await page.locator("#inference-chat-error").filter({hasText:capacityRefusal}).waitFor();
+      assert.equal(await prompt(page).inputValue(),replacement);
+      assert.equal(await focused(prompt(page)),true);
+      await text(page,rejected.replace("\n"," ")).waitFor();
+      assert.equal(await messages(page).count(),4+2*index);
+    }
+    await prompt(page).fill("Safe separate request.");
+    await submit(page).press("Enter");
+    await expectCalls(page,stream,4);
+    assert.deepEqual((await entries(page)).at(-1).request.messages,[
+      {role:"user",content:"Original choice."},{role:"assistant",content:"Original response."},
+      {role:"user",content:"Safe separate request."},
+    ]);
+    await fire(page,"chat","start");
+    await fire(page,"chat","cancelled");
+  });
+
+  await test("a-contradictory-fit-refusal-after-real-fragments-keeps-partial-and-refuses-history",
+    initial,async ({page})=>{
+    const fragment="A partial answer was already received.";
+    const issue=page.locator("#inference-chat-error");
+    await prompt(page).fill("The original prompt.");
+    await submit(page).press("Enter");
+    await expectCalls(page,stream,1);
+    const [[,{requestId}]]=await calls(page,stream);
+    await fire(page,"chat","start");
+    await fire(page,"chat","delta",fragment);
+    await fire(page,"chat","contextRefused",capacityRefusal);
+    await issue.filter({hasText:"could not verify that it refused before generation"}).waitFor();
+    await text(page,fragment).waitFor();
+    await text(page,"Partial response. It will not be sent as conversation history.").waitFor();
+    assert.doesNotMatch(await issue.textContent(),/No response was generated/);
+    await expectCalls(page,cancel,1);
+    assert.deepEqual(await calls(page,cancel),[[cancel,{requestId}]]);
+    await prompt(page).fill("Only this next question.");
+    await page.waitForFunction(()=>document.querySelector("#inference-chat-send")?.getAttribute("aria-disabled")==="false");
+    await submit(page).press("Enter");
+    await expectCalls(page,stream,2);
+    assert.deepEqual((await entries(page)).at(-1).request.messages,[{role:"user",content:"Only this next question."}]);
     await fire(page,"chat","start");
     await fire(page,"chat","cancelled");
   });

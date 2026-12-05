@@ -153,8 +153,10 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       api.start.resolve(service("starting",1,requested));api.start=null;
     };
     api.chat=(kind,text,reason)=>{
-      api.stream.events.onmessage({requestId:chatId,kind,text,detail:kind==="failed"?"Fixture transport stopped.":undefined,finishReason:reason});
-      if(kind==="done"||kind==="failed"||kind==="cancelled"){
+      const refusal=kind==="contextRefused";
+      api.stream.events.onmessage({requestId:chatId,kind,text:refusal?undefined:text,
+        detail:refusal?text:kind==="failed"?"Fixture transport stopped.":undefined,finishReason:reason});
+      if(kind==="done"||kind==="failed"||kind==="cancelled"||refusal){
         api.stream.resolve(null);api.stream=null;
         if(compactionFixture)chatId=null;
       }

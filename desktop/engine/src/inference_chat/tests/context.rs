@@ -256,7 +256,7 @@ async fn context_recounts_exact_bytes_at_send_and_refuses_unqualified_or_nonfitt
                     Some(HttpError::Protocol.detail())
                 ),
                 "full" => assert_eq!(
-                    require_terminal(&events, &id, Kind::Failed),
+                    require_terminal(&events, &id, Kind::ContextRefused),
                     Some(HttpError::ContextTooLarge.detail())
                 ),
                 "fit" => {
@@ -357,6 +357,112 @@ async fn context_can_replace_the_only_complete_exchange_without_inventing_a_turn
             false
         );
         no_connection(&server.listener.into_std().unwrap());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn context_ordinary_desktop_send_counts_exact_bytes_and_never_generates_on_refusal() {
+    bounded(async {
+        let chats = Chats::default();
+        let (server, grant, _ended) = Server::bind().await;
+        for (requested, count, kind, why) in [
+            (
+                None,
+                63,
+                Kind::ContextRefused,
+                Some(HttpError::ContextTooLarge),
+            ),
+            (
+                Some(32),
+                64,
+                Kind::ContextRefused,
+                Some(HttpError::ContextTooLarge),
+            ),
+            (Some(32), 0, Kind::Failed, Some(HttpError::Protocol)),
+            (Some(32), 63, Kind::Done, None),
+        ] {
+            let mut request = prompt();
+            request.settings.max_tokens = requested;
+            let id = chats.begin(request, grant.clone()).unwrap().request_id;
+            let service = async {
+                let mut socket = server.accept().await;
+                server.context_props(&mut socket, true).await;
+                let count_input = server.context_count(&mut socket).await;
+                let payload: Value = serde_json::from_slice(&count_input).unwrap();
+                assert_eq!(payload["model"], server.alias.as_ref());
+                assert_eq!(
+                    payload["messages"],
+                    json!([{"role":"user","content":PROMPT}])
+                );
+                assert_eq!(payload["max_tokens"], requested.unwrap_or(512));
+                reply_json(
+                    &mut socket,
+                    "200 OK",
+                    "",
+                    &json!({"object":"response.input_tokens","input_tokens":count}),
+                )
+                .await;
+                if kind == Kind::Done {
+                    let sent = server
+                        .read_request(
+                            &mut socket,
+                            "POST /v1/chat/completions HTTP/1.1",
+                            "text/event-stream",
+                        )
+                        .await;
+                    assert_eq!(sent, count_input);
+                    socket.get_mut().write_all(START).await.unwrap();
+                    chunk(&mut socket, FINISH).await;
+                    chunk(&mut socket, DONE).await;
+                }
+                closed(&mut socket).await;
+            };
+            let ((), events) = tokio::join!(service, collect(&chats, &id));
+            assert_eq!(
+                require_terminal(&events, &id, kind),
+                why.map(HttpError::detail)
+            );
+            no_public_diagnostics(&events, &server);
+            assert!(events.iter().all(|value| value.measurement.is_none()));
+        }
+        no_connection(&server.listener.into_std().unwrap());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn context_ordinary_desktop_stop_or_cancel_during_count_does_not_admit_sse() {
+    bounded(async {
+        for stop_service in [false, true] {
+            let chats = Chats::default();
+            let (server, grant, ended) = Server::bind().await;
+            let mut request = prompt();
+            request.settings.max_tokens = Some(32);
+            let id = chats.begin(request, grant).unwrap().request_id;
+            let service = async {
+                let mut socket = server.accept().await;
+                server.context_props(&mut socket, true).await;
+                assert!(!server.context_count(&mut socket).await.is_empty());
+                if stop_service {
+                    ended.send_replace(true);
+                } else {
+                    assert_eq!(chats.cancel(&id), CancelOutcome::StopRequested);
+                }
+                // No successor POST may arrive on this connection, even
+                // while the local server itself has not closed it.
+                closed(&mut socket).await;
+            };
+            let ((), events) = tokio::join!(service, collect(&chats, &id));
+            let (kind, why) = if stop_service {
+                (Kind::Failed, HttpError::Stopped)
+            } else {
+                (Kind::Cancelled, HttpError::Canceled)
+            };
+            assert_eq!(require_terminal(&events, &id, kind), Some(why.detail()));
+            assert!(events.iter().all(|event| event.measurement.is_none()));
+            no_connection(&server.listener.into_std().unwrap());
+        }
     })
     .await;
 }

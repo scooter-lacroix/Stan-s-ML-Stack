@@ -26,6 +26,7 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(45 * 60);
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_MESSAGES: usize = 128;
 const MAX_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_RESPONSE_TOKENS: u32 = 512;
 const NOTE_TITLE: &str = "Earlier conversation note (user reviewed):\n";
 const NOTE_END: &str = "\n\nNext original turn:\n";
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -45,6 +46,11 @@ pub struct Message {
 pub struct Settings {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
+}
+impl Settings {
+    fn response_tokens(&self) -> u32 {
+        self.max_tokens.unwrap_or(DEFAULT_RESPONSE_TOKENS)
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -210,7 +216,7 @@ impl ChatRequest {
                 messages,
                 stream: true,
                 n: 1,
-                max_tokens: self.settings.max_tokens.unwrap_or(512),
+                max_tokens: self.settings.response_tokens(),
                 temperature: self.settings.temperature,
             },
         )
@@ -239,6 +245,7 @@ pub enum Kind {
     Delta,
     Done,
     Measured,
+    ContextRefused,
     Failed,
     Cancelled,
 }
@@ -269,10 +276,10 @@ impl ChatEvent {
     }
 
     fn failure(id: &str, error: HttpError) -> Self {
-        let kind = if error == HttpError::Canceled {
-            Kind::Cancelled
-        } else {
-            Kind::Failed
+        let kind = match error {
+            HttpError::Canceled => Kind::Cancelled,
+            HttpError::ContextTooLarge => Kind::ContextRefused,
+            _ => Kind::Failed,
         };
         let mut event = Self::new(id, kind);
         event.detail = Some(error.detail());
@@ -320,18 +327,38 @@ impl Drop for Cleanup<'_> {
     }
 }
 impl Chats {
+    /// Use the same verified runtime slot admission for ordinary and
+    /// compacted Desktop replies. Neither caller can request unchecked IO.
     pub fn begin(
         &self,
         request: ChatRequest,
         grant: OwnedHttpGrant,
     ) -> Result<Reservation, String> {
         self.reserve(grant, |grant| {
+            let response_tokens = request.settings.response_tokens();
             Ok(Work::Reply {
                 body: request
                     .prepare(grant.model_alias(), grant.fixed_system_preamble())?
                     .into(),
-                review_response_tokens: None,
+                response_tokens,
             })
+        })
+    }
+
+    // Transport unit tests can isolate the later wire behavior. This
+    // entry and Work variant are absent in all product builds.
+    #[cfg(test)]
+    fn begin_wire_fixture(
+        &self,
+        request: ChatRequest,
+        grant: OwnedHttpGrant,
+    ) -> Result<Reservation, String> {
+        self.reserve(grant, |grant| {
+            Ok(Work::WireFixture(
+                request
+                    .prepare(grant.model_alias(), grant.fixed_system_preamble())?
+                    .into(),
+            ))
         })
     }
 
@@ -467,11 +494,13 @@ impl Chats {
             return Err("The local chat view closed before sending.".into());
         }
         let mut canceled = cancel.subscribe();
-        let (body, review_response_tokens) = match work {
+        let (body, fit_response_tokens) = match work {
             Work::Reply {
                 body,
-                review_response_tokens,
-            } => (body, review_response_tokens),
+                response_tokens,
+            } => (body, Some(response_tokens)),
+            #[cfg(test)]
+            Work::WireFixture(body) => (body, None),
             Work::Measure(prepared) => {
                 let deadline = Instant::now() + context::DEADLINE;
                 let result = async {
@@ -505,13 +534,13 @@ impl Chats {
         let source = async {
             let transcript = async {
                 let deadline = Instant::now()
-                    + if review_response_tokens.is_some() {
+                    + if fit_response_tokens.is_some() {
                         context::DEADLINE
                     } else {
                         REQUEST_DEADLINE
                     };
                 let mut http = OwnedTransport::connect(&grant, &mut canceled, deadline).await?;
-                let deadline = if let Some(tokens) = review_response_tokens {
+                let deadline = if let Some(tokens) = fit_response_tokens {
                     context::check_send(
                         &mut http,
                         grant.model_alias(),

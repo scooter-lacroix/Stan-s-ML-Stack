@@ -30,8 +30,10 @@ pub enum ContextAction {
 pub(super) enum Work {
     Reply {
         body: Bytes,
-        review_response_tokens: Option<u32>,
+        response_tokens: u32,
     },
+    #[cfg(test)]
+    WireFixture(Bytes),
     Measure(Comparison),
 }
 
@@ -51,7 +53,7 @@ impl Work {
         alias: &str,
         preamble: Option<&str>,
     ) -> Result<Self, String> {
-        let response_tokens = request.settings.max_tokens.unwrap_or(512);
+        let response_tokens = request.settings.response_tokens();
         match action {
             ContextAction::SendReviewed { note } => Ok(Self::Reply {
                 body: request
@@ -65,7 +67,7 @@ impl Work {
                     .map_err(|error| error.to_string())?
                     .bytes
                     .into(),
-                review_response_tokens: Some(response_tokens),
+                response_tokens,
             }),
             ContextAction::Measure {
                 prior_note,

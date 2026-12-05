@@ -181,7 +181,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     if (current.cancelWanted) return current.requestId ? "Requesting cancellation…" : "Canceling as soon as the runtime assigns a request…";
     if (current.terminalTimer!==undefined) return "Waiting for the final response result…";
     if (current.received) return "Receiving response…";
-    return current.started ? "Waiting for the first text from the local model…" : "Reserving a local request…";
+    return current.started ? "Preparing the local response…" : "Reserving a local request…";
   }
   function conversationStatus(room) {
     if (job) return requestStatus(job);
@@ -359,14 +359,21 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
       error="";
     } else {
       const hasPartial=reply.content.trim().length>0;
+      const restoreDraft=!hasPartial&&!draft&&!current.draftEdited;
       reply.note=hasPartial?"Partial response. It will not be sent as conversation history.":
+        kind==="contextRefused"&&!restoreDraft?"Rejected prompt kept here, not used as conversation context.":
         "No response was added to conversation history.";
       status=kind==="cancelled"?"Response canceled.":"";
-      error=kind==="cancelled"?"":detail||"The local runtime did not return a complete response. Check the service and try again.";
-      if (!hasPartial&&!draft&&!current.draftEdited) draft=current.prompt;
-      // No reply began for this reviewed context. Drop only its provisional
-      // rows, not the earlier conversation or its still-valid Undo.
-      if(current.keepUndo&&current.keepUndo===undoCompact&&current.received===0&&
+      if(kind==="cancelled")error="";
+      else if(kind==="contextRefused")error=detail+" Shorten the prompt or lower Maximum response tokens."+
+        (canReview()?" You can also compact earlier exchanges.":"");
+      else error=detail||"The local runtime did not return a complete response. Check the service and try again.";
+      if (restoreDraft) draft=current.prompt;
+      // Discard provisional rows only when the prompt is back in its
+      // original editor. A newer or deliberately empty draft must stay,
+      // leaving the rejected prompt readable (but out of model history).
+      const removeProvisional=kind==="contextRefused"||(current.keepUndo&&current.keepUndo===undoCompact);
+      if(removeProvisional&&restoreDraft&&current.received===0&&
         transcript.at(-2)===current.user&&transcript.at(-1)===reply){
         transcript.length-=2;
         transcriptBytes-=current.promptBytes;
@@ -440,6 +447,11 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
         else if (["stop","length"].includes(event.finishReason)) end(current,event.finishReason);
         else if (event.finishReason==="content_filter") end(current,"failed","The local runtime filtered the response.");
         else protocolFailure(current,"The local runtime returned an unrecognized response finish reason.");
+        break;
+      case "contextRefused":
+        if(!current.started||current.received!==0||!boundedString(event.detail,600)||!event.detail.trim()){
+          protocolFailure(current,"The runtime could not verify that it refused before generation.");
+        } else end(current,"contextRefused",event.detail);
         break;
       case "failed":
         end(current,"failed",boundedString(event.detail,600)?event.detail:"");
