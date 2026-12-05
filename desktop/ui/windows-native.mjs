@@ -57,6 +57,7 @@ function outcomeTitle(operation,result,kind) {
   if (result.cancelled) return operation==="image" ? "Image operation canceled" : "Native operation canceled";
   if (result.selectionInvalidated) return "Component selection changed";
   if (result.retainedAfterFailure) return "Files retained, removal receipt incomplete";
+  if (result.installUnconfirmed) return "Install outcome unconfirmed";
   return copy.failed;
 }
 const steps = ["Choose where to run","Check this PC","Review native setup","Verify and discover software"];
@@ -147,7 +148,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   const recipes=recipesFrom(startup);
   const foundations=[...recipes.values()].filter(recipe=>recipe.category.toLowerCase()==="foundation");
   const guide=readGuide();
-  const verified=new Map(), recoveryRefresh=new Set(), selectionRecheck=new Set();
+  const verified=new Map(), recoveryRefresh=new Set(), selectionRecheck=new Set(), installRecheck=new Set();
   let discovery=new Map(),query="",loadState="idle",loadError="",revision=0,recoveryCount=0;
   let job=null,latest=null,confirmation=null,mountedRoute=null,stageCreditsOpen=false;
   let nativeLibrary=null,nativeCategory="",libraryAction="",libraryContext="",mountedGuide=null;
@@ -179,6 +180,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (inventoryNeedsRefresh()) return {title:"Native inventory needs a refresh",detail:"A Windows component operation invalidated part of the last check. Other observations are still available in Components.",tone:"gold"};
     if (loadState==="ready" && (recoveryCount || recoveryRefresh.size)) return {title:"Native selection recovery needed",detail:"See Components for recovery evidence and what is safe to do next.",tone:"gold"};
     if (selectionRecheck.size) return {title:"Native selection needs a fresh check",detail:"Use Check this PC before taking another action on affected components.",tone:"gold"};
+    if (installRecheck.size) return {title:"Native install needs a fresh check",detail:"Use Check this PC to see the affected component’s current state before retrying.",tone:"gold"};
     if (loadState==="ready") return {title:"Native discovery complete",detail:"Detected components are not necessarily verified. Run an individual verification where available.",tone:"ok"};
     if (recoveryRefresh.size) return {title:"Native selection needs a fresh check",detail:"Use Check this PC before taking another action on affected components.",tone:"gold"};
     return {title:"Ready to check this PC",detail:"This looks only at Windows (this PC). WSL packages do not count as Windows installations.",tone:"neutral"};
@@ -207,7 +209,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
   }
   const mayInstall = recipe => available && loadState!=="error" && Boolean(recipe?.installLabel && !recipe.installUnavailable && recipe.source && recipe.scope)
     && !isRecoveryStatus(discovery.get(recipe.id)?.status) && !recoveryRefresh.has(recipe.id) &&
-      !selectionRecheck.has(recipe.id) &&
+      !selectionRecheck.has(recipe.id) && !installRecheck.has(recipe.id) &&
       (recipe.id!==graphicsId||!graphicsNeedsDiscovery);
   const checking = () => loadState==="loading" || Boolean(job);
   function managed(recipe) {
@@ -257,7 +259,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       if (request!==revision || !active()) return;
       if (!Array.isArray(report?.components) || report.components.length!==recipes.size) throw Error("The Windows runtime returned an incomplete discovery report.");
       const next=new Map();
-      let recoveries=0;
+      let recoveries=0, confirmedInstalls;
       for (const finding of report.components) {
         if (!recipes.has(finding?.id) || next.has(finding.id) || !Object.hasOwn(observedLabels,finding.status) || finding.status==="notChecked") {
           throw Error("The Windows runtime returned an invalid discovery report.");
@@ -265,7 +267,10 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         const location=fileLocation(finding.location),generation=managedGeneration(finding.managedGeneration);
         const recoveryGeneration=managedGeneration(finding.recoveryGeneration), selectionRevision=finding.selectionRevision;
         const {status}=finding;
-        const blocked=status==="recoveryBlocked";
+        const blocked=status==="recoveryBlocked", installPending=installRecheck.has(finding.id);
+        if (installPending && status==="notInstalled" && finding.location!==null) {
+          throw Error("The Windows runtime returned an invalid discovery report.");
+        }
         if (status==="present"
           ? !location || !generation || !isActiveSelectionRevision(selectionRevision) ||
             finding.recoveryGeneration!==undefined
@@ -276,6 +281,11 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
           throw Error("The Windows runtime returned an invalid discovery report.");
         }
         if (isRecoveryStatus(status)) recoveries++;
+        // A validated recovery observation hands off to the existing recovery
+        // gate. An incomplete or blocked scan does not resolve an install.
+        if (installPending && (status==="present" || status==="notInstalled" || hasRecoveryLocation(status))) {
+          (confirmedInstalls??=[]).push(finding.id);
+        }
         next.set(finding.id,{status,detail:text(finding.detail),location,generation,recoveryGeneration,selectionRevision});
       }
       const graphics=next.get(graphicsId);
@@ -289,12 +299,15 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
           recoveryRefresh.delete(id);
         }
       }
+      // Do not clear the fence while processing a partially invalid report.
+      if (confirmedInstalls) for (const id of confirmedInstalls) installRecheck.delete(id);
       discovery=next;
       recoveryCount=recoveries;
       loadState="ready";
       changed(recoveryRefresh.size
         ? "Native Windows discovery complete. Selection recovery still needs a check."
         : selectionRecheck.size ? "Native Windows discovery complete. The changed selection still needs a check."
+        : installRecheck.size ? "Native discovery could not confirm the affected component’s current state. Check this PC again before retrying."
         : "Native Windows discovery complete.");
     } catch (err) {
       if (request!==revision || !active()) return;
@@ -305,7 +318,8 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     revision++;
     loadState="idle"; loadError=""; recoveryCount=0;
     // Switching to WSL discards native evidence, not the need to recheck
-    // unresolved recipes on this same Windows PC. Keep only their recipe IDs.
+    // unresolved recipes on this same Windows PC. Keep only their recipe IDs;
+    // an unconfirmed Windows install likewise still needs a fresh check.
     for (const [id,finding] of discovery) if (isRecoveryStatus(finding.status)) recoveryRefresh.add(id);
     discovery.clear(); verified.clear(); latest=null;
     leaveNativeReview();
@@ -327,6 +341,8 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
       if (checks.length) return checks;
     }
     const finding=discovery.get(recipe.id);
+    if (installRecheck.has(recipe.id) && !isRecoveryStatus(finding?.status))
+      return [{label:"Check this PC before retrying",tone:"gold"}];
     if (recoveryRefresh.has(recipe.id) && !isRecoveryStatus(finding?.status))
       return [{label:"Check this PC before taking another action",tone:"gold"}];
     const result=verified.get(proofKey(recipe));
@@ -470,12 +486,13 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     const {recipe,operation,result,kind}=latest;
     const title=outcomeTitle(operation,result,kind);
     const detail=result.summary || result.detail || "The Windows runtime supplied no further details.";
-    // The shared status announces recovery and exact stale-selection results.
-    // Keep the visible treatment without a second live announcer.
+    // The shared status announces recovery, uncertain installs and exact stale
+    // selections. Keep the visible treatment without a second live announcer.
     const outcome=banner(title,recipe.name+": "+detail,"",!result.ok&&!result.cancelled,
-      {alert:!resolvesRemoval(operation)&&!result.selectionInvalidated});
+      {alert:!resolvesRemoval(operation)&&!result.selectionInvalidated&&!result.installUnconfirmed});
     const recheck=result.retainedAfterFailure ? "Check this PC before taking another action"
-      : result.selectionInvalidated || mutatesSelection(operation)&&!result.ok&&!result.cancelled
+      : result.selectionInvalidated || (result.installUnconfirmed && installRecheck.has(recipe.id)) ||
+          (mutatesSelection(operation) && !result.ok && !result.cancelled)
         ? "Check this PC before retrying" : operation==="finishRemoval" && result.ok && selectionRecheck.has(recipe.id)
           ? "Check this PC before installing again" : "";
     return '<section class="native-result" id="native-job-result" aria-label="Last native operation" tabindex="-1">'+outcome
@@ -838,6 +855,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
     if (document.activeElement===document.body || document.activeElement===view || modal.contains(document.activeElement)) {
       view.querySelector("#native-job-stage")?.focus();
     }
+    let installAttempted=false;
     try {
       const progress=channel();
       progress.onmessage = value => {
@@ -848,6 +866,7 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         job.progress=next;
         updateProgress(currentOperationPanel());
       };
+      installAttempted=operation==="install";
       const response=await invoke(command,{request:{...args,jobId:pending.id},progress});
       if (typeof response?.ok!=="boolean") throw Error("The Windows runtime returned an incomplete operation report.");
       const location=fileLocation(response.location);
@@ -911,16 +930,22 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
           retainedAfterFailure=true;
         }
       }
-      if (mutatesSelection(operation) && response.cancelled===true &&
+      if (operation==="install" && response.ok &&
+          (!location || !generation || response.cancelled!==undefined || response.selectionRevision!==undefined)) {
+        throw Error("The Windows runtime did not confirm the installed generation and location.");
+      }
+      if ((operation==="install" || mutatesSelection(operation)) && response.cancelled===true &&
           (response.ok || response.managedGeneration!==undefined || response.selectionRevision!==undefined || response.location!==null)) {
         throw Error("The Windows runtime returned an inconsistent selection cancellation receipt.");
       }
       latest={recipe,operation,kind:pending.kind,result:{ok:response.ok,summary:text(response.summary),detail:text(response.detail),location,
+        installUnconfirmed:installAttempted && !response.ok && response.cancelled!==true,
         generation,selectionInvalidated,retainedAfterFailure,selectionRevision:graphicsOperation&&response.ok?response.selectionRevision:undefined,
         cancelled:!response.ok && response.cancelled===true,
         cancellationRequested:mayHaveRequestedCancel(pending.cancelState) && !response.ok && !selectionInvalidated && !retainedAfterFailure}};
     } catch (err) {
-      latest={recipe,operation,kind:pending.kind,result:{ok:false,detail:displayError(err),cancellationRequested:mayHaveRequestedCancel(pending.cancelState)}};
+      latest={recipe,operation,kind:pending.kind,result:{ok:false,detail:displayError(err),
+        installUnconfirmed:installAttempted,cancellationRequested:mayHaveRequestedCancel(pending.cancelState)}};
     } finally {
       latest.discoveryRevision=revision;
       if (operation==="verify") {
@@ -928,7 +953,8 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         if (selection?.generation===args.generation&&(!graphicsOperation||sameOccurrence(selection,args)))
           verified.set(proofKey(recipe,args.backend),latest.result);
       }
-      if (operation==="install" || (operation==="remove" && !latest.result.cancelled)) {
+      if (latest.result.installUnconfirmed) installRecheck.add(recipe.id);
+      if (installAttempted || (operation==="remove" && !latest.result.cancelled)) {
         clearVerification(recipe);
         discovery.delete(recipe.id); // The previous observation can no longer authorize an action.
         if (operation==="remove" && !latest.result.ok) recoveryRefresh.add(recipe.id);

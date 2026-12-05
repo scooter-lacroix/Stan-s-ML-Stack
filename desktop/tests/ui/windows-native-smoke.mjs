@@ -371,6 +371,110 @@ export async function verifyNativeWindows({newPage,origin,audit,screenshot,noOve
     assert.equal(await countCalls(page,"probe_runtime"),0);
   } finally { await interruptedInstall.close(); }
 
+  // An admitted install can lose its completion reply. A nonconforming
+  // cancellation receipt is not proof of cleanup either. Retry is a new
+  // reviewed action only after the exact Windows recipe is checked.
+  for (const width of [600,1440]) {
+    const previous={id:"launcher-fixture",status:"present",detail:"Fixture: other managed launcher.",
+      location:"C:/Fixture/RustyStack/Launcher",managedGeneration:"generation-Q9z0V1q2KsA6xp7L",selectionRevision:"initial"};
+    const gone={id:"hip-fixture",status:"notInstalled",location:null,detail:"Fixture: no SDK selection."};
+    const present={...findings[0],detail:"Fixture: SDK selection observed, not verified."};
+    const clean=width===600?gone:present;
+    const page=await newPage({viewport:{width,height:width===600?480:900},reducedMotion:"reduce"},{
+      platform:"windows",native:catalog,deferNativeApply:true,nativeFindings:[gone,previous],
+      nativeDiscoveryFailureAt:3,malformedNativeDiscoveryAt:5,
+      nativeFindingsAt:{
+        2:[{id:"hip-fixture",status:"incomplete",location:null,detail:"Fixture: the SDK state is still inconclusive."}],
+        4:[{...gone,location:"C:/Fixture/ConflictingSelection"}],5:[clean],6:[clean],
+      },
+    });
+    try {
+      await page.goto(origin+"/#components");
+      const check=page.getByRole("button",{name:"Check this PC",exact:true});
+      await check.press("Enter");
+      await page.locator('[data-native-card="hip-fixture"]').getByText("Not installed",{exact:true}).waitFor();
+      const sdk=await inspectComponent(page,"Windows HIP SDK fixture");
+      const start=sdk.getByRole("button",{name:"Install Windows HIP SDK fixture",exact:true});
+      const dialog=page.getByRole("dialog",{name:"Review native install",exact:true});
+      await start.press("Enter");
+      await dialog.getByRole("button",{name:"Confirm install",exact:true}).press("Enter");
+      const stop=page.getByRole("button",{name:"Cancel native operation",exact:true});
+      await stop.focus();
+      const announcement=page.locator("#announcement");
+      if (width===1440) {
+        await route(page,"Preferences");
+        const motion=page.getByRole("combobox",{name:"Motion",exact:true});
+        await motion.focus();
+        await page.evaluate(()=>window.finishNativeApply({ok:false,cancelled:true,
+          location:"C:/Fixture/Unconfirmed",managedGeneration:"generation-A9z0V1q2KsA6xp7L"}));
+        await announcement.filter({hasText:"Install outcome unconfirmed."}).waitFor();
+        assert.equal(await motion.evaluate(node=>node===document.activeElement),true,"A late receipt cannot take focus off this route.");
+        await page.getByRole("button",{name:"Install result · Checks",exact:true}).click();
+      } else {
+        await page.evaluate(()=>window.finishNativeApply("lost"));
+      }
+      const report=page.getByRole("region",{name:"Last native operation",exact:true});
+      await report.getByText("Install outcome unconfirmed",{exact:true}).waitFor();
+      assert.equal(await report.getByText("Native operation canceled",{exact:true}).count(),0);
+      assert.equal(await report.getByRole("alert").count(),0,"The shared status is the only live terminal announcement.");
+      if (width===600) assert.equal(await report.evaluate(node=>node===document.activeElement),true);
+      await audit(page,"Windows unresolved native install "+width);
+      await route(page,"Components");
+      await inspectComponent(page,"Windows HIP SDK fixture");
+      assert.equal(await start.count(),0);
+      assert.equal(await sdk.getByRole("button",{name:"Verify Windows HIP SDK fixture",exact:true}).isDisabled(),true);
+      const other=await inspectComponent(page,"Standalone launcher fixture");
+      assert.equal(await other.getByRole("button",{name:"Verify Standalone launcher fixture",exact:true}).isEnabled(),true);
+      assert.equal(await countCalls(page,"windows_native_discover"),1,"No automatic rescan after an unknown outcome.");
+      const retry=report.getByRole("button",{name:"Check this PC before retrying",exact:true});
+      const stayedBlocked=async()=>{
+        await inspectComponent(page,"Windows HIP SDK fixture");
+        assert.equal(await start.count(),0);
+        assert.equal(await countCalls(page,"windows_native_apply"),1,"Nothing reissued the admitted operation.");
+      };
+      await retry.press("Enter");
+      await announcement.filter({hasText:/could not confirm the affected component/}).waitFor();
+      await stayedBlocked();
+      await retry.press("Enter");
+      await page.getByText("Fixture refresh failed.",{exact:true}).first().waitFor();
+      await stayedBlocked();
+      await retry.press("Enter");
+      await page.getByText("The Windows runtime returned an invalid discovery report.",{exact:true}).first().waitFor(); // conflicting location is not absence
+      await stayedBlocked();
+      await retry.press("Enter");
+      await announcement.filter({hasText:"Native Windows discovery failed."}).waitFor(); // invalid later row
+      await stayedBlocked();
+      if (width===600) {
+        await route(page,"Workspace");
+        const target=page.getByLabel("Execution target");
+        await target.selectOption("wsl2");
+        await announcement.filter({hasText:/Existing WSL 2 selected/}).waitFor();
+        assert.equal(await retry.count(),0,"Windows operation evidence is not rendered in WSL.");
+        await target.selectOption("native");
+        await announcement.filter({hasText:"Windows (this PC) selected."}).waitFor();
+        await route(page,"Components");
+        await stayedBlocked();
+      }
+      await check.press("Enter");
+      await announcement.filter({hasText:"Native Windows discovery complete."}).waitFor();
+      await inspectComponent(page,"Windows HIP SDK fixture");
+      assert.equal(await retry.count(),0,"A historical receipt no longer demands a settled recheck.");
+      if (width===600) {
+        await start.press("Enter");
+        await dialog.waitFor(); // actual new consent, not implicit retry
+        await page.keyboard.press("Escape");
+        await dialog.waitFor({state:"hidden"});
+      } else {
+        assert.equal(await sdk.getByRole("button",{name:"Verify Windows HIP SDK fixture",exact:true}).isEnabled(),true);
+      }
+      assert.equal(await countCalls(page,"windows_native_apply"),1);
+      assert.equal(await countCalls(page,"windows_native_discover"),6);
+      assert.equal(await countCalls(page,"probe_runtime"),0);
+      assert.equal(await countCalls(page,"wsl_request_connection"),0);
+      assert.equal(await countCalls(page,"wsl_disconnect"),width===600?1:0);
+    } finally { await page.close(); }
+  }
+
   const cancelOutcomes=[
     {result:{ok:false,summary:"Attachment check refused."},headline:"Verification did not pass",unconfirmed:true},
     {result:{ok:true,summary:"Verification completed before the cancellation took effect.",managedGeneration:hipGeneration},

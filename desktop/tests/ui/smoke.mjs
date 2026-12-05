@@ -248,12 +248,13 @@ const runAll = async () => {
                   location:null,invalidatedManagedGeneration:request.generation};
                 throw "Fixture generation changed since review.";
               }
-              if (config.deferNativeApply) return new Promise(resolve => {
+              if (config.deferNativeApply) return new Promise((resolve,reject) => {
                 nativeOperation={id:request.jobId,finish:outcome=>{
                   nativeOperation=null;
                   delete window.finishNativeApply;
                   delete window.emitNativeProgress;
-                  resolve(outcome);
+                  if (request.operation==="install" && outcome==="lost") reject(Error("Fixture lost the install reply."));
+                  else resolve(outcome);
                 }};
                 window.emitNativeProgress=stage=>args.progress.onmessage(stage);
                 window.finishNativeApply=outcome=>nativeOperation.finish(outcome??{
@@ -319,7 +320,7 @@ const runAll = async () => {
                   return true;
                 }
                 if (nativeOperation?.id!==args.jobId) return false;
-                nativeOperation.finish(config.nativeCancelResult ?? {ok:false,cancelled:true,summary:"Native fixture canceled."});
+                nativeOperation.finish(config.nativeCancelResult ?? {ok:false,cancelled:true,location:null,summary:"Native fixture canceled."});
                 return true;
               };
               if (config.deferNativeCancel) return new Promise((resolve,reject)=>{
