@@ -208,6 +208,7 @@ function shell(route) {
 export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,onActivitySettled=()=>{}}={}) {
   let mounted=null,search=null,inspect=null,operation=null,last=null,approval=null,verification=null;
   const proofs=new Map();
+  let installedVisit=null;
   let launchAvailability=launchModel?true:null,launchReason="";
   let query="",publisher="any",tab="installed",results=null,searchError="",table=[],store="idle",storeAttempt=null;
   let libraryPage={cursor:null,history:[],next:null,legacyLimit:false},libraryRetry=null,libraryRefresh=null;
@@ -216,6 +217,8 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
   const safeCall = (name,args)=>Promise.resolve().then(()=>invoke(name,args));
   const find = selector=>mounted?.node.querySelector(selector);
   const isMarketplace=()=>mounted?.route==="marketplace";
+  const ownsMount=()=>mounted!==null&&mounted.hash===location.hash;
+  const ownsInstalled=()=>ownsMount()&&mounted.route==="models"&&tab==="installed";
   const currentAsset = ()=>details?.variants.find(variant=>variant.id===variantId);
   const transferBusy = ()=>Boolean(operation||verification);
   function write(selector,markup) { const node=find(selector); if (node) node.innerHTML=markup; }
@@ -490,6 +493,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
           :'<div class="actions">'+action("Review resume","resume","secondary")+'</div>')+'</div>';
     }
     if (store==="loading") return '<p class="model-empty">Checking your local model library…</p>';
+    if (store==="superseded") return '<div class="actions model-retry">'+action("Retry local library","refresh","secondary")+'</div>';
     if (store==="error") {
       const recovery=libraryRecovery();
       return '<p class="model-empty model-warn">The local model library could not be read.</p>'
@@ -508,10 +512,14 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
   }
   function renderLibraryStatus() {
     if (mounted?.route!=="models") return;
+    if(tab==="installed"&&store==="superseded"){
+      note("#model-store-status","An earlier library read is no longer current. Retry to check your library.");return;
+    }
     if(tab!=="installed"||store!=="ready"){note("#model-store-status","");return;}
     const page="Page "+(libraryPage.history.length+1)+" · "+table.length+" models shown · "+localBytes()+" in listed files";
     const refresh=libraryRefresh==="pending"?" · Refreshing the first page after download."
-      :libraryRefresh==="error"?" · The model was saved, but the first page could not be refreshed. Use Refresh library to retry.":"";
+      :libraryRefresh==="error"?" · The model was saved, but the first page could not be refreshed. Use Refresh library to retry."
+      :libraryRefresh==="superseded"?" · An earlier read is no longer current. Use Refresh library to check again.":"";
     note("#model-store-status",page+refresh);
   }
   function renderLibrary() {
@@ -616,10 +624,16 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
   }
 
   async function readLibrary(target={cursor:null,history:[],focus:false}) {
-    if (storeAttempt||verification) return;
+    if (!ownsInstalled()||storeAttempt||verification) return;
     const started={};
     const focusMount=target.focus?mounted:null;
-    const retain=target.keepPage===true&&store==="ready";
+    const hadPage=store==="ready",retain=target.keepPage===true&&hadPage;
+    const visit=installedVisit;
+    const current=()=>visit===installedVisit&&ownsInstalled();
+    const superseded=()=>{
+      store=hadPage?"ready":"superseded";
+      libraryRefresh=hadPage?"superseded":null;
+    };
     storeAttempt=started;
     libraryRetry=target;
     let saved=null;
@@ -632,32 +646,37 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       renderLibrary();
     }
     try {
-      const raw=await safeCall("model_list_owned",{request:{cursor:target.cursor}});
+      // The route can depart after queuing, before the actual Invoke.
+      const raw=await Promise.resolve().then(()=>storeAttempt===started&&current()
+        ?invoke("model_list_owned",{request:{cursor:target.cursor}}):started);
       if (storeAttempt!==started) return;
+      if(raw===started||!current()){superseded();return;}
       const page=ownedPage(raw,target.cursor);
       for (const item of page.items) {
         const proof=proofs.get(item.handle);
         if (proof&&!sameAsset(proof.variant,item.variant)) proofs.delete(item.handle);
       }
-      if(retain&&mounted?.route==="models"&&tab==="installed")saved=captureLibraryView(table);
+      if(retain)saved=captureLibraryView(table);
       table=page.items;
       libraryPage={cursor:target.cursor,history:target.history,next:page.next,legacyLimit:page.legacyLimit};
       libraryRefresh=null;store="ready";
     } catch {
       if (storeAttempt!==started) return;
-      if(retain)libraryRefresh="error";
+      if(!current())superseded();
+      else if(retain)libraryRefresh="error";
       else store="error";
     } finally {
       if (storeAttempt===started) {
         storeAttempt=null;
-        if(retain){
-          if(saved){renderLibrary();restoreLibraryView(saved);}
-          else {renderLibraryStatus();renderProofs();}
-        } else {
-          renderLibrary();
-          if(focusMount&&mounted===focusMount&&mounted.route==="models"&&mounted.hash===location.hash&&
-              tab==="installed"&&document.activeElement===document.body) {
-            find(store==="error"?'[data-model-action="refresh"]':"#model-library-title")?.focus();
+        if(ownsInstalled()){
+          if(retain){
+            if(saved){renderLibrary();restoreLibraryView(saved);}
+            else {renderLibraryStatus();renderProofs();}
+          } else {
+            renderLibrary();
+            if(focusMount===mounted&&current()&&document.activeElement===document.body) {
+              find(store==="error"?'[data-model-action="refresh"]':"#model-library-title")?.focus();
+            }
           }
         }
       }
@@ -792,7 +811,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
   async function startTransfer() {
     const active=approval;
     const consent=find("#model-download-consent");
-    if (!active?.modal.open||!active.canDownload||!consent?.checked||transferBusy()) return;
+    if (!ownsMount()||!active?.modal.open||!active.canDownload||!consent?.checked||transferBusy()) return;
     const {receipt,target}=active;
     const job={target,reviewId:receipt.reviewId,tick:null,cancelPending:false,cancelReply:null};
     operation=job;last=null;
@@ -818,7 +837,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       last={kind:"ready",target,message:"Verified model files were saved. Choose Show installed models to find them."};
       // A new handle can sort before the current cursor. Keep an already
       // open page usable until its replacement first page is verified.
-      refreshOpenLibrary=mounted?.route==="models"&&tab==="installed"&&store==="ready";
+      refreshOpenLibrary=ownsInstalled()&&store==="ready";
       if(!refreshOpenLibrary){store="idle";libraryRefresh=null;}
       announce("Verified model files saved.");
     } catch (error) {
@@ -827,17 +846,24 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       announce(message);
     } finally {
       if (operation===job) {
-        const cancelWasFocused=find("#model-transfer")?.contains(document.activeElement);
+        const visible=ownsMount()?mounted:null;
+        const priorFocus=document.activeElement;
+        const cancelWasFocused=visible?.transfer===job&&find("#model-transfer")?.contains(priorFocus);
         operation=null;
-        renderTransfer();
-        if(refreshOpenLibrary)void readLibrary({cursor:null,history:[],keepPage:true});
-        else if(mounted?.route==="models"&&tab==="installed"){
-          if(store==="idle")void readLibrary();
-          else renderProofs(); // A failed or cancelled transfer did not replace the stored page.
-        } else renderLibrary();
-        if (cancelWasFocused) {
-          (mounted?.route==="models"?find('[data-model-action="downloads"]')
-            :find('[data-model-action="review"]')??find("#model-details-title"))?.focus({preventScroll:true});
+        if(visible){
+          renderTransfer();
+          if(refreshOpenLibrary)void readLibrary({cursor:null,history:[],keepPage:true});
+          else if(ownsInstalled()){
+            if(store==="idle")void readLibrary();
+            else renderProofs(); // A failed or cancelled transfer did not replace the stored page.
+          } else renderLibrary();
+          // The exact mounted transfer may release focus when its control is
+          // removed, but a raw route departure cannot trigger a handoff.
+          if(cancelWasFocused&&mounted===visible&&ownsMount()&&
+              (document.activeElement===priorFocus||document.activeElement===document.body)){
+            (visible.route==="models"?find('[data-model-action="downloads"]')
+              :find('[data-model-action="review"]')??find("#model-details-title"))?.focus({preventScroll:true});
+          }
         }
         onActivitySettled();
       }
@@ -957,8 +983,11 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     if (!button||button.getAttribute("aria-disabled")==="true") return;
     const action=button.dataset.modelAction,id=button.dataset.modelId;
     if (tabs.has(action)) {
-      if(action!==tab&&tab==="installed")leaveVerifiedView();
-      tab=action;renderLibrary();if(tab==="installed"&&store==="idle") void readLibrary();return;
+      if(action!==tab){
+        if(tab==="installed")leaveVerifiedView();
+        tab=action;installedVisit=tab==="installed"?{}:null;
+      }
+      renderLibrary();if(tab==="installed"&&store==="idle") void readLibrary();return;
     }
     switch (action) {
       case "inspect":void seeModel(id);break;
@@ -1062,7 +1091,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     leaveVerifiedView();
     closeApproval();
     comparison=null;capacityFilter="all";
-    mounted=null;
+    mounted=null;installedVisit=null;
     prior.events.abort();
   }
   return {
@@ -1071,6 +1100,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       unmount();
       const events=new AbortController(), options={signal:events.signal};
       mounted={node,route,events,transfer:null,hash:location.hash};
+      installedVisit=route==="models"&&tab==="installed"?{}:null;
       node.innerHTML=shell(route);
       for (const [name,handler] of [["click",onClick],["change",onChange],["submit",onSubmit]]) node.addEventListener(name,handler,options);
       // Native close events may be queued after a subsequent keypress. Release

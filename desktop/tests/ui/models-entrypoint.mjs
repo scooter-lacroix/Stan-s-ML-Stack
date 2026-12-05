@@ -945,6 +945,75 @@ try {
     assert.deepEqual((await calls(page)).filter(([key])=>/^(model_(download|verify|cancel_verify)|inference_)/.test(key)),[]);
   });
   else receipts.pagingNote="Current integrated source exposes only a native owned-array DTO; cursor UI qualification requires the integrated paging slice.";
+
+  if(paging) for(const [reply,width,height] of [["success",600,480],["failure",1440,900]]){
+    await test("owned-paging-disregards-departed-installed-"+reply,{width,height,route:"models",library:many},async ({page})=>{
+      const installed=role(page,"Installed"),downloads=role(page,"Downloads"),next=role(page,"Next page");
+      const title=heading(page,"Installed models");
+      const cards=page.locator("[data-model-owned]");
+      const retained=page.locator('[data-model-owned="'+many[1].handle+'"]');
+      const second=page.locator('[data-model-owned="'+many[24].handle+'"]');
+      const choose=role(retained,"Choose for Services"),verify=role(retained,"Verify files");
+      const status=page.locator("#model-store-status");
+      const listCalls=()=>calls(page,"model_list_owned");
+      const focused=locator=>locator.evaluate(node=>document.activeElement===node);
+      const firstRead=["model_list_owned",{request:{cursor:null}}];
+      const nextRead=["model_list_owned",{request:{cursor:many[23].handle}}];
+
+      await title.waitFor();
+      await next.waitFor();
+      assert.equal(await cards.count(),24);
+      await verify.press("Enter");
+      await retained.getByText("Files verified this session.",{exact:true}).waitFor();
+      await choose.waitFor();
+
+      // Hold only the exact next-page reply. User navigation below still
+      // goes through Chromium's trusted keyboard and the same Browser CSP.
+      await control(page,"holdLibrary",true);
+      await next.press("Enter");
+      await page.waitForFunction(()=>typeof window.modelQa.releaseLibrary==="function");
+      assert.deepEqual(await listCalls(),[firstRead,nextRead]);
+      assert.equal(await second.count(),0);
+      await downloads.press("Enter");
+      await heading(page,"Downloads this session").waitFor();
+      await page.getByText(/^No transfers in this session\./).waitFor();
+      assert.equal(await downloads.getAttribute("aria-pressed"),"true");
+      assert.equal(await focused(downloads),true);
+      await installed.press("Enter");
+      await title.waitFor();
+      assert.equal(await installed.getAttribute("aria-pressed"),"true");
+      assert.equal(await focused(installed),true);
+      assert.equal(await page.evaluate(()=>location.hash),"#models");
+      assert.deepEqual(await listCalls(),[firstRead,nextRead],"Returning to Installed does not replace the physical pending read.");
+
+      await page.evaluate(failed=>{
+        window.modelQa.failLibrary=failed;
+        window.modelQa.releaseLibrary();
+      },reply==="failure");
+      const current=status.filter({hasText:/An earlier read is no longer current\. Use Refresh library to check again\./});
+      await current.waitFor();
+      assert.match(await current.textContent(),/^Page 1 · 24 models shown · /);
+      assert.equal(await cards.count(),24);
+      assert.equal(await second.count(),0);
+      await retained.getByText("Files verified this session.",{exact:true}).waitFor();
+      assert.equal(await choose.isVisible(),true);
+      assert.equal(await role(page,"Retry local library").count(),0);
+      assert.equal(await role(page,"Return to last loaded page").count(),0);
+      assert.equal(await focused(installed),true);
+      assert.deepEqual(await listCalls(),[firstRead,nextRead],"Neither a late success nor a late failure silently changes or rereads the page.");
+
+      // Only a new explicit Next may use that cursor on this Installed visit.
+      await control(page,"failLibrary",false);
+      await next.press("Enter");
+      await second.waitFor();
+      assert.equal(await cards.count(),1);
+      assert.match(await status.textContent(),/^Page 2 · 1 models shown · /);
+      assert.equal(await focused(title),true);
+      assert.deepEqual((await calls(page)).filter(([name])=>/^(model_|inference_)/.test(name)),[
+        firstRead,["model_verify",{handle:many[1].handle}],nextRead,nextRead
+      ]);
+    });
+  }
   }
 }finally{
   await writeFile(join(output,engine+"-models-entrypoint.json"),JSON.stringify(receipts,null,2));
