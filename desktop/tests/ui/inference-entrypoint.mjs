@@ -345,7 +345,9 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           return row;
         }
         case "inference_service_inventory":{
-          const setupFixture=runtimeProofFixture==="missing";
+          const retryFixture=runtimeProofFixture==="retry";
+          if(retryFixture&&api.failRuntimeDiscovery)throw Error("The fixture runtime inventory could not be read.");
+          const setupFixture=runtimeProofFixture==="missing"||retryFixture;
           const receipt={nativeLocalSupported:true,backends:[api.reportBusyRuntime&&api.presetFilePending||setupFixture&&api.setupRuntimeBusy?
             {...artifact,state:"unverified",detail:"Rusty Llama files are already being checked. Try again when that check finishes.",provenance:null,options:[]}:
             setupFixture&&!api.setupRuntimeDetected?
@@ -363,7 +365,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         }
         case "inference_runtime_verify":{
           if(typeof args.events?.onmessage!=="function")break;
-          if(runtimeProofFixture==="detected"){
+          if(runtimeProofFixture==="detected"||runtimeProofFixture==="retry"){
             const id=(++api.reviewOrdinal).toString(16).padStart(32,"0");
             if(api.runtimeProofMismatch){
               args.events.onmessage({id});
@@ -1682,6 +1684,73 @@ try{
     assert.deepEqual(await calls(page,command),[[command,{channel:true}],[command,{channel:true}]]);
     assert.deepEqual((await calls(page)).filter(([name])=>/^(inference_service_(review|start)|model_(search|download)|open_host_terminal)/.test(name)),[]);
   });
+  for(const initial of ["missing","busy","failed","departed"]) {
+    await test("first-answer-runtime-only-retry-"+initial,{route:"first-answer",runtimeProofFixture:"retry"},async ({page})=>{
+      const runtime="inference_service_inventory",verify="inference_runtime_verify",list="model_list_owned";
+      const inventory=page.locator(".inference-backend-panel");
+      const retry=role(inventory,"Retry runtime discovery"),refresh=role(inventory,"Refresh inventory");
+      const verifyButton=role(inventory,"Verify runtime files");
+      const result=page.locator("#inference-runtime-check-status");
+      const disclosure=role(page,"Find runtime components","link");
+      await page.evaluate(initial=>{
+        const api=window.inferenceQa;
+        api.holdServiceModelPage=true;
+        api.setupRuntimeBusy=initial==="busy";
+        api.failRuntimeDiscovery=initial==="failed";
+      },initial);
+      await role(page,"Check available runtimes","link").press("Enter");
+      await head(page,"Inference services").waitFor();
+      await page.waitForFunction(()=>typeof window.inferenceQa.finishServiceModelPage==="function");
+      if(initial==="busy") await text(inventory,"Not verified").waitFor();
+      else if(initial==="failed") await text(page,"The fixture runtime inventory could not be read.").waitFor();
+      else await text(inventory,"Not found").waitFor();
+      await retry.waitFor();
+      assert.equal(await retry.isEnabled(),true);
+      assert.equal(await verifyButton.count(),0);
+      assert.deepEqual(await calls(page,list),[[list,{request:{cursor:null}}]]);
+      assert.deepEqual(await calls(page,runtime),[[runtime,null]]);
+      assert.deepEqual(await calls(page,verify),[]);
+      await page.evaluate(()=>{
+        const api=window.inferenceQa;
+        api.failRuntimeDiscovery=false;api.setupRuntimeBusy=false;api.setupRuntimeDetected=true;
+        api.holdSetupInventory=true;
+      });
+      await retry.press("Enter");
+      await page.waitForFunction(()=>typeof window.inferenceQa.completeSetupInventory==="function");
+      await text(page,"Looking for managed runtime files…").waitFor();
+      assert.equal(await retry.getAttribute("aria-disabled"),"true");
+      assert.equal(await focused(retry),true);
+      await page.keyboard.press("Enter");
+      assert.equal((await calls(page,runtime)).length,2,"The same pending retry cannot dispatch again.");
+      assert.equal((await calls(page,list)).length,1,"Retry does not evict, repeat, or await the model page.");
+      assert.deepEqual(await calls(page,verify),[]);
+      if(initial==="departed"){
+        await page.evaluate(()=>{
+          location.hash="#first-answer";
+          window.inferenceQa.completeSetupInventory();
+        });
+        await head(page,"Your first local answer").waitFor();
+        await role(page,"Check available runtimes","link").press("Enter");
+        await head(page,"Inference services").waitFor();
+        await text(inventory,"Files found, not checked").waitFor();
+        assert.equal((await calls(page,runtime)).length,3,"An unmounted retry must not populate the return visit.");
+        assert.deepEqual(await calls(page,verify),[]);
+      }else{
+        if(initial==="busy")await disclosure.focus();
+        await fire(page,"completeSetupInventory");
+        await text(inventory,"Files found, not checked").waitFor();
+        assert.equal(await refresh.isDisabled(),true,"The combined action still waits for its model page.");
+        assert.equal(await focused(initial==="busy"?disclosure:verifyButton),true);
+      }
+      await verifyButton.press("Enter");
+      await result.filter({hasText:runtimeFileReceipt}).waitFor();
+      assert.deepEqual(await calls(page,verify),[[verify,{channel:true}]]);
+      assert.equal((await calls(page,list)).length,1);
+      await page.evaluate(()=>window.inferenceQa.finishServiceModelPage("healthy"));
+      await page.locator("#inference-inventory-refresh:enabled").waitFor();
+      assert.deepEqual((await calls(page)).filter(([name])=>/^(inference_service_(review|start)|inference_model_lookup|model_(search|download)|open_host_terminal)/.test(name)),[]);
+    });
+  }
   for(const [state,ready] of [["missing",false],["detected",true]]) {
     await test("first-answer-no-runtime-proof-"+(ready?"busy":state),{route:"first-answer",runtimeProofFixture:state,ready},async ({page})=>{
       const layer=page.locator(".first-answer-steps > li").first();
@@ -2673,6 +2742,22 @@ try{
     assert.deepEqual(await calls(page,"model_verify"),[["model_verify",{handle:selectedID}]]);
     assert.deepEqual((await calls(page)).filter(([name])=>/^inference_(runtime_verify|service_review|service_start)/.test(name)),[]);
   }
+  await test("first-run-runtime-only-retry-does-not-split-an-exact-model-handoff",modelSetupFixture,async ({page})=>{
+    await page.evaluate(()=>{window.inferenceQa.holdServiceModelPage=true;});
+    await chooseVerifiedFixtureModel(page);
+    await page.waitForFunction(()=>typeof window.inferenceQa.finishServiceModelPage==="function");
+    const inventory=page.locator(".inference-backend-panel");
+    await text(inventory,"Not found").waitFor();
+    await expectCalls(page,"inference_model_lookup",1);
+    assert.equal(await role(inventory,"Retry runtime discovery").count(),0);
+    assert.equal(await role(inventory,"Refresh inventory").isDisabled(),true);
+    assert.equal(await role(page,"Review service launch").isDisabled(),true);
+    await page.evaluate(()=>window.inferenceQa.finishServiceModelPage("healthy"));
+    await text(page,setupMessage).waitFor();
+    assert.deepEqual(await calls(page,"inference_model_lookup"),[exactSetupLookup]);
+    assert.deepEqual(await calls(page,"inference_service_review"),[]);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+  });
   await test("first-run-services-refresh-keeps-exact-off-page-model",{...modelSetupFixture,width:600},async ({page})=>{
     await beginMissingRuntimeSetup(page);
     await page.evaluate(()=>{window.inferenceQa.setupRuntimeDetected=true;});

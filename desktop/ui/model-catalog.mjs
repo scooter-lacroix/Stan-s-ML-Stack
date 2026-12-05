@@ -144,6 +144,10 @@ function sameAsset(left,right) {
       return file.name===other.name&&file.sha256===other.sha256&&file.bytes===other.bytes;
     });
 }
+function sameOwnedRecord(left,right) {
+  return left===right || left.handle===right.handle&&left.repo===right.repo&&left.revision===right.revision&&
+    left.license===right.license&&sameAsset(left.variant,right.variant);
+}
 function reviewFacts(value,target) {
   const base=identity(value);
   const variant=asset(value.variant);
@@ -221,6 +225,18 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
   const ownsInstalled=()=>ownsMount()&&mounted.route==="models"&&tab==="installed";
   const currentAsset = ()=>details?.variants.find(variant=>variant.id===variantId);
   const transferBusy = ()=>Boolean(operation||verification);
+  const refreshingInstalled=()=>tab==="installed"&&libraryRefresh==="pending";
+  const savedModel=()=>last?.kind==="ready"?last.item:null;
+  function visibleOwnedModel(handle) {
+    if (!ownsMount()||mounted.route!=="models") return null;
+    if (tab==="installed") return store==="ready"?table.find(item=>item.handle===handle):null;
+    const saved=savedModel();
+    return saved?.handle===handle?saved:null;
+  }
+  function modelProof(item) {
+    const proof=proofs.get(item.handle);
+    return proof&&sameOwnedRecord(proof.item,item)?proof:null;
+  }
   function write(selector,markup) { const node=find(selector); if (node) node.innerHTML=markup; }
   function note(selector,text) { const node=find(selector); if (node&&node.textContent!==text) node.textContent=text; }
   function setHidden(selector,value) { const node=find(selector); if (node&&node.hidden!==value) node.hidden=value; }
@@ -420,10 +436,13 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
   }
   function renderProofs(restoreChooseFocus=false) {
     if(mounted?.route!=="models"||mounted.hash!==location.hash)return;
-    const locked=transferBusy(),refreshing=libraryRefresh==="pending";
-    for (const row of find("#model-library-results")?.querySelectorAll("[data-model-owned]")??[]) {
+    const locked=transferBusy(),refreshing=refreshingInstalled();
+    const rows=find("#model-library-results")?.querySelectorAll("[data-model-owned]")??[];
+    const saved=tab==="downloads"?savedModel():null;
+    for (const [index,row] of rows.entries()) {
       const handle=row.dataset.modelOwned;
-      const proof=proofs.get(handle);
+      const item=tab==="installed"?table[index]:saved;
+      const proof=item?.handle===handle?modelProof(item):null;
       const status=row.querySelector("[data-model-integrity]");
       const checking=verification?.handle===handle;
       const cancel=checking?verification.cancel:null;
@@ -462,9 +481,10 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
   }
 
   function renderLaunchAvailability() {
-    if(tab==="installed"&&launchAvailability===false)
+    const unavailable=launchAvailability===false&&(tab==="installed"||Boolean(savedModel()));
+    if(unavailable)
       note("#model-launch-unavailable",launchReason||"Files can be verified here. Managed inference is not available on this target.");
-    setHidden("#model-launch-unavailable",tab!=="installed"||launchAvailability!==false);
+    setHidden("#model-launch-unavailable",!unavailable);
   }
   function setLaunchAvailability(value,ownsFocus,reason="") {
     const changed=value!==launchAvailability;
@@ -488,9 +508,11 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     if (tab==="downloads") {
       if (operation) return '<p class="model-empty">A transfer is active. Its progress and cancel control are below.</p>';
       if (!last) return '<p class="model-empty">No transfers in this session. In Marketplace, review the same pinned variant to check whether a saved partial can resume.</p>';
+      if (last.kind==="ready") return '<div class="model-download-last"><p>Verified model files were saved in this session.</p>'
+        +'<ul class="model-results">'+card(last.item)+'</ul><div class="actions">'
+        +action("Show installed models","installed","secondary")+'</div></div>';
       return '<div class="model-download-last"><h3>'+esc(last.target.repo)+'</h3><p>'+esc(last.message)+'</p>'
-        +(last.kind==="ready"?'<div class="actions">'+action("Show installed models","installed","secondary")+'</div>'
-          :'<div class="actions">'+action("Review resume","resume","secondary")+'</div>')+'</div>';
+        +'<div class="actions">'+action("Review resume","resume","secondary")+'</div></div>';
     }
     if (store==="loading") return '<p class="model-empty">Checking your local model library…</p>';
     if (store==="superseded") return '<div class="actions model-retry">'+action("Retry local library","refresh","secondary")+'</div>';
@@ -652,9 +674,21 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       if (storeAttempt!==started) return;
       if(raw===started||!current()){superseded();return;}
       const page=ownedPage(raw,target.cursor);
+      const recent=savedModel(), recentProof=recent?modelProof(recent):null;
       for (const item of page.items) {
         const proof=proofs.get(item.handle);
-        if (proof&&!sameAsset(proof.variant,item.variant)) proofs.delete(item.handle);
+        if (proof&&!sameOwnedRecord(proof.item,item)) proofs.delete(item.handle);
+      }
+      if (recentProof?.status==="verified") {
+        const listed=page.items.find(item=>item.handle===recent.handle);
+        // An off-page record is not missing. Only an admitted page whose
+        // sorted range covers this handle can contradict the saved receipt.
+        const covers=!page.legacyLimit && (!target.cursor||recent.handle>target.cursor) &&
+          (!page.next||recent.handle<=page.next);
+        if (listed?!sameOwnedRecord(recent,listed):covers) {
+          proofs.set(recent.handle,{status:"error",item:recent,
+            message:"The library no longer confirms this exact saved record. Verify the files before choosing it."});
+        }
       }
       if(retain)saved=captureLibraryView(table);
       table=page.items;
@@ -832,9 +866,9 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       const saved=owned(raw);
       requireFacts(saved.repo===target.repo&&saved.revision===target.revision&&saved.license===target.license
         &&saved.integrity==="verified"&&sameAsset(saved.variant,target.variant));
-      proofs.set(saved.handle,{status:"verified",variant:saved.variant});
+      proofs.set(saved.handle,{status:"verified",item:saved});
       storeAttempt=null;
-      last={kind:"ready",target,message:"Verified model files were saved. Choose Show installed models to find them."};
+      last={kind:"ready",item:saved};
       // A new handle can sort before the current cursor. Keep an already
       // open page usable until its replacement first page is verified.
       refreshOpenLibrary=ownsInstalled()&&store==="ready";
@@ -918,14 +952,13 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     cancelVerification(true);
   }
   async function verifyFiles(handle) {
-    const item=table.find(model=>model.handle===handle);
-    if (mounted?.route!=="models"||mounted.hash!==location.hash||!item||store!=="ready"||
-        libraryRefresh==="pending"||transferBusy()) return;
+    const item=visibleOwnedModel(handle);
+    if (!item||refreshingInstalled()||transferBusy()) return;
     // Reuse the visit's disposal signal without retaining its detached DOM.
-    const visit=mounted.events.signal;
+    const visit=mounted.events.signal, originTab=tab;
     const run={handle,id:null,cancel:null,cancelUncertain:false,cancelError:"",abandoned:false};
     const ownsResult=()=>verification===run&&!run.abandoned&&!visit.aborted&&
-      mounted?.events.signal===visit&&mounted.hash===location.hash;
+      mounted?.events.signal===visit&&originTab===tab&&visibleOwnedModel(handle)===item;
     verification=run;
     proofs.delete(handle);
     renderProofs();renderTransfer();
@@ -943,22 +976,21 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       // The exact result belongs to this Invoke, not to the independently
       // delivered ID used only for canceling the active native read.
       // Its owned row already announces the outcome; do not publish it twice.
-      requireFacts(checked.handle===handle&&checked.repo===item.repo&&checked.revision===item.revision
-        &&checked.license===item.license&&checked.integrity==="verified"&&sameAsset(checked.variant,item.variant));
+      requireFacts(checked.integrity==="verified"&&sameOwnedRecord(checked,item));
       if(run.cancel||run.cancelUncertain) {
         // Only a definite refusal with no earlier uncertainty permits this
         // run's exact success to unlock Services after a stop request.
         const message=run.cancel==="accepted"?"The file check finished before cancellation took effect. Verify again to use its result."
           :run.cancelUncertain?"The file check finished, but cancellation could not be confirmed. Verify again to use its result."
           :"The file check finished before cancellation was confirmed. Verify again to use its result.";
-        proofs.set(handle,{status:"error",variant:item.variant,message});
+        proofs.set(handle,{status:"error",item,message});
       } else {
-        proofs.set(handle,{status:"verified",variant:item.variant});
+        proofs.set(handle,{status:"verified",item});
       }
     } catch (error) {
       if(!ownsResult())return;
       const message=failure(error,"Stored files could not be verified. Inspect the pinned source before downloading again.");
-      proofs.set(handle,{status:"error",variant:item.variant,message});
+      proofs.set(handle,{status:"error",item,message});
     } finally {
       if (verification===run) {
         verification=null;
@@ -968,11 +1000,10 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     }
   }
   function localLaunch(handle,button) {
-    if(mounted?.route!=="models"||tab!=="installed"||!mounted.node.contains(button)||
-      button.hidden||button.disabled||launchAvailability!==true||!launchModel||store!=="ready"||
-      libraryRefresh==="pending"||transferBusy())return;
-    const item=table.find(model=>model.handle===handle);
-    if(!item||proofs.get(handle)?.status!=="verified")return;
+    const item=visibleOwnedModel(handle);
+    if(!item||!mounted.node.contains(button)||button.hidden||button.disabled||
+      launchAvailability!==true||!launchModel||refreshingInstalled()||transferBusy()||
+      modelProof(item)?.status!=="verified")return;
     // Check the current route and target synchronously with the verified choice.
     try { launchModel({handle:item.handle}); }
     catch { announce("This verified model could not be selected for Services. Refresh your local library."); }
@@ -984,7 +1015,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     const action=button.dataset.modelAction,id=button.dataset.modelId;
     if (tabs.has(action)) {
       if(action!==tab){
-        if(tab==="installed")leaveVerifiedView();
+        leaveVerifiedView();
         tab=action;installedVisit=tab==="installed"?{}:null;
       }
       renderLibrary();if(tab==="installed"&&store==="idle") void readLibrary();return;

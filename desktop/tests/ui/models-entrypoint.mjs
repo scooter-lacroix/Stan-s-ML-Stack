@@ -173,10 +173,17 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
           return new Promise((resolve,reject)=>{downloadCancel={resolve,reject};});
         case "inference_service_watch":
         case "inference_service_status":
-          if(qa.catalogActivityFixture)return null;
+          if(qa.catalogActivityFixture||qa.recentDownloadFixture)return null;
           break;
         case "inference_service_inventory":
+          if(qa.recentDownloadFixture)return {nativeLocalSupported:true,backends:[
+            {backend:"rustyLlama",state:"missing",detail:"No pinned runtime in this fixture.",provenance:null,options:[]}
+          ]};
           if(qa.catalogActivityFixture)return {nativeLocalSupported:true,backends:[]};
+          break;
+        case "inference_model_lookup":
+          if(qa.recentDownloadFixture&&args.modelId===owned.handle)
+            return qa.rows.find(row=>row.handle===args.modelId)??null;
           break;
         case "inference_tuning_inventory":
           if(!qa.catalogActivityFixture)break;
@@ -691,7 +698,8 @@ try {
     await page.evaluate(()=>window.modelQa.finish());
     await transfer.waitFor({state:"hidden"});
     await role(page,"Downloads").press("Enter");
-    await page.getByText("Verified model files were saved. Choose Show installed models to find them.",{exact:true}).waitFor();
+    await page.getByText("Verified model files were saved in this session.",{exact:true}).waitFor();
+    await page.locator('[data-model-owned="'+owned.handle+'"]').getByText("Files verified this session.",{exact:true}).waitFor();
     const sameJob=["model_cancel_download",{reviewId:"review-"+"e".repeat(64)}];
     assert.deepEqual(await calls(page,"model_cancel_download"),Array(4).fill(sameJob));
     assert.equal((await calls(page,"model_download")).length,1);
@@ -760,6 +768,70 @@ try {
       window.modelQa.failLibrary=fails;window.modelQa.releaseLibrary();
     },fails);
     const firstPage=["model_list_owned",{request:{cursor:null}}];
+
+    for(const outcome of ["choose","invalidate"]) {
+      const competing=many.slice(0,24);
+      await test("recent-download-"+outcome+"-without-paging",{width:600,height:480,route:"marketplace",
+        library:competing},async ({page})=>{
+        await control(page,"recentDownloadFixture",true);
+        await startTransferFromMarket(page);
+        await page.locator("#model-store-status").filter({hasText:"Page 1 · 24 models shown"}).waitFor();
+        assert.equal(await role(page,"Next page").count(),0);
+        await page.evaluate(rows=>window.modelQa.finish(rows),[...competing,owned]);
+        await role(page,"Next page").waitFor();
+        const receipt=page.locator('[data-model-owned="'+owned.handle+'"]');
+        assert.equal(await receipt.count(),0,"The just-saved exact file sorts beyond the first page.");
+        const libraryTabs=page.getByRole("group",{name:"Library views",exact:true});
+        const installed=role(libraryTabs,"Installed"),downloads=role(libraryTabs,"Downloads");
+        await downloads.press("Enter");
+        await heading(receipt,repo).waitFor();
+        const choose=role(receipt,"Choose for Services");
+        const proof=receipt.getByRole("status");
+        await proof.getByText("Files verified this session.",{exact:true}).waitFor();
+        await summary(receipt).press("Enter");
+        await receipt.getByText(revision,{exact:true}).waitFor();
+        assert.equal(await choose.getAttribute("data-model-id"),owned.handle);
+        assert.deepEqual(await calls(page,"model_list_owned"),[firstPage,firstPage]);
+        assert.deepEqual(await calls(page,"model_verify"),[],"Displaying the genuine download receipt needs no second hash.");
+        assert.deepEqual(await calls(page,"inference_model_lookup"),[]);
+        if (outcome==="invalidate") {
+          // Only a newly admitted covering page can contradict the saved
+          // receipt. The first page with a later cursor did not do that.
+          await control(page,"rows",competing);
+          await installed.press("Enter");
+          await role(page,"Next page").waitFor();
+          await role(page,"Refresh library").press("Enter");
+          await role(page,"Next page").waitFor({state:"hidden"});
+          await downloads.press("Enter");
+          await proof.getByText(/no longer confirms this exact saved record/).waitFor();
+          await choose.waitFor({state:"hidden"});
+          const verify=role(receipt,"Verify files");
+          assert.equal(await verify.getAttribute("aria-disabled"),"false");
+          assert.deepEqual(await calls(page,"model_list_owned"),[firstPage,firstPage,firstPage]);
+          await control(page,"rows",[...competing,owned]);
+          await verify.press("Enter");
+          await proof.getByText("Files verified this session.",{exact:true}).waitFor();
+          assert.equal(await focused(verify),true);
+          await choose.waitFor();
+          assert.deepEqual(await calls(page,"model_verify"),[["model_verify",{handle:owned.handle}]]);
+          assert.deepEqual(await calls(page,"inference_model_lookup"),[]);
+        } else {
+          await fit(page,"recent-download-exact-card");
+          await choose.evaluate(node=>node.click());
+          assert.deepEqual(await calls(page,"inference_model_lookup"),[],"Synthetic clicks do not make a selection.");
+          await choose.press("Enter");
+          await h1(page,"Inference services").waitFor();
+          await page.getByText(/Rusty Llama is not installed on this target. Your model choice is kept/).waitFor();
+          assert.deepEqual(await calls(page,"inference_model_lookup"),[["inference_model_lookup",{modelId:owned.handle}]]);
+          assert.ok((await calls(page,"model_list_owned")).every(([,args])=>args.request.cursor===null),
+            "The exact continuation must not walk the library pages.");
+          assert.deepEqual(await calls(page,"model_verify"),[]);
+        }
+        assert.deepEqual(await calls(page,"inference_service_start"),[]);
+        assert.deepEqual(await calls(page,"inference_service_review"),[]);
+        assert.equal((await calls(page,"model_download")).length,1);
+      });
+    }
 
     await test("download-refresh-retains-focused-pinned-files-and-retries",{width:600,height:480,route:"marketplace",
       library:[...many.slice(0,24),oldModel]},async ({page})=>{

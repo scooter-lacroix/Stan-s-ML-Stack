@@ -34,6 +34,7 @@ const EMPTY_MODELS=Object.freeze([]);
 const activeSnapshot=snapshot=>snapshot!==null&&["starting","ready","stopping"].includes(snapshot.phase);
 const activeBenchmark=snapshot=>snapshot?.purpose==="tuning"&&activeSnapshot(snapshot);
 const runtimeCancelNoMatch="No active check matched this cancellation. Waiting for the original result.";
+const discardedRuntimeRetry=Symbol("departed runtime retry");
 const modelLabel=(id,models)=>{
   const model=models.find(item=>item.id===id);
   return model?model.label+" · "+model.variant:"Owned model "+id.slice(-12);
@@ -275,7 +276,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   let context={scope:null,targetLabel:"",enabled:false,unavailableReason:"",models:EMPTY_MODELS,blocked:false};
   let scopeVersion=0;
   let root=null, nodes=null, listeners=null, inventory=null, inventoryPending=null, inventoryError="";
-  let runtimeCheck=null, runtimeNote="";
+  let runtimeCheck=null, runtimeNote="",runtimeRetryVisit=null;
   let modelsPending=null, modelsLoaded=false, modelsError="", suppliedModels, pagerFocus=null;
   let modelIntent=null, modelSetupDraft=null, handoffNote="", requiresModelChoice=false,pin=null,lookupPending=null;
   let exactChoice=null, inventoryRead=0, modelsRead=0;
@@ -573,13 +574,31 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     statusRead=operation;paint();
     return operation;
   }
-  async function refreshInventory() {
-    if (!context.enabled||inventoryPending) return;
+  function permitsRuntimeRetry() {
+    // An exact model handoff binds its current runtime and model reads
+    // together. Only an independent runtime recovery can bypass that read.
+    return ownsServiceView()&&context.scope==="linux"&&context.enabled&&nativeSupported!==false&&
+      !context.blocked&&!blocksHostActions()&&!review&&!runtimeCheck&&!presetLoad&&
+      !lookupPending&&!modelIntent&&!modelSetupDraft&&!exactChoice;
+  }
+  function canRetryRuntimeAlone() {
+    if(!modelsPending||inventoryPending||!permitsRuntimeRetry())return false;
+    const state=inventory?.find(row=>row.backend==="rustyLlama")?.state;
+    return Boolean(inventoryError)||state==="missing"||state==="unverified";
+  }
+  async function refreshInventory(retryVisit=null) {
+    if (!context.enabled||inventoryPending||retryVisit&&!canRetryRuntimeAlone()) return;
     ++inventoryRead;
     const expectedScope=scopeVersion;
-    inventoryError="";
-    const operation=Promise.resolve().then(()=>invoke("inference_service_inventory")).then(payload=>{
-      if (expectedScope!==scopeVersion) return;
+    if(!retryVisit)inventoryError="";
+    const ownsRetry=()=>!retryVisit||(runtimeRetryVisit===retryVisit&&listeners?.signal===retryVisit&&
+      !retryVisit.aborted&&permitsRuntimeRetry());
+    const operation=Promise.resolve().then(()=>{
+      if(retryVisit&&(expectedScope!==scopeVersion||!ownsRetry()))return discardedRuntimeRetry;
+      return invoke("inference_service_inventory");
+    }).then(payload=>{
+      if (expectedScope!==scopeVersion||payload===discardedRuntimeRetry||!ownsRetry()) return;
+      inventoryError="";
       const next=decodeServiceInventory(payload);
       if (!next) {inventory=null;inventoryError="The local runtime returned an unexpected inventory.";return;}
       inventory=next;
@@ -588,11 +607,23 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         if(!nativeSupported)retireModelHandoff();
       }
     },error=>{
-      if (expectedScope===scopeVersion) {inventory=null;inventoryError=displayError(error,"Runtime discovery could not finish.");}
+      if (expectedScope===scopeVersion&&ownsRetry()) {inventory=null;inventoryError=displayError(error,"Runtime discovery could not finish.");}
     }).finally(()=>{
-      if (inventoryPending===operation) {inventoryPending=null;paint();}
+      if(inventoryPending!==operation)return;
+      const focused=retryVisit&&listeners?.signal===retryVisit&&ownsServiceView()&&document.activeElement===nodes.refresh?nodes:null;
+      inventoryPending=null;runtimeRetryVisit=null;
+      if(retryVisit&&!ownsServiceView())return;
+      paint();
+      // A successful read can leave ordinary Refresh disabled by the model
+      // page. Move from the owned retry only, not from another control/visit.
+      if(focused&&focused===nodes&&focused.refresh.disabled&&listeners?.signal===retryVisit&&ownsServiceView()&&
+          (document.activeElement===focused.refresh||document.activeElement===document.body)){
+        const check=!focused.runtimeCheck.hidden&&focused.runtimeAction.getAttribute("aria-disabled")==="false";
+        (check?focused.runtimeAction:focused.serviceTitle).focus({preventScroll:true});
+      }
     });
     inventoryPending=operation;
+    runtimeRetryVisit=retryVisit;
     paint();
     await operation;
   }
@@ -1079,13 +1110,20 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     setText(nodes.launchTitle,enabled?"Start a local service":"Your model library");
     nodes.launchIntro.hidden=!enabled;
     nodes.runtimeComponents.hidden=!enabled;
+    const retrying=runtimeRetryVisit!==null&&runtimeRetryVisit===listeners?.signal&&ownsServiceView();
+    const retry=retrying||canRetryRuntimeAlone();
     nodes.inventoryStatus.textContent=!enabled||needsRestart()||awaitsCleanup()?"":
       context.blocked?"Finish the active managed workstation operation before starting a service.":
+      retrying?"Looking for managed runtime files…":
       inventoryError|| (inventoryPending?"Looking for managed runtime files…":inventory===null?"Runtime inventory is not loaded.":
         inventory.some(canReviewRuntime)?"Choose a runtime to see compatible owned models.":"No verified runtimes were found on this target.");
     nodes.form.hidden=!enabled;
     nodes.backendPanel.hidden=!context.enabled;
-    nodes.refresh.disabled=!enabled||!!inventoryPending||!!modelsPending||!!lookupPending||!!runtimeCheck||!!presetLoad;
+    nodes.refresh.disabled=!retry&&(!enabled||!!inventoryPending||!!modelsPending||!!lookupPending||!!runtimeCheck||!!presetLoad);
+    setText(nodes.refresh,retry?"Retry runtime discovery":"Refresh inventory");
+    const refreshState=nodes.refresh.getAttribute("aria-disabled");
+    if(retrying&&refreshState!=="true")nodes.refresh.setAttribute("aria-disabled","true");
+    else if(!retrying&&refreshState!==null)nodes.refresh.removeAttribute("aria-disabled");
     const backends=inventory?.filter(canReviewRuntime)??[];
     nodes.runtimeCheck.hidden=!enabled||!backends.some(item=>item.backend==="rustyLlama");
     nodes.runtimeAction.setAttribute("aria-disabled",String(runtimeCheck?runtimeCheck.cancelling:locked||!!inventoryPending));
@@ -1392,7 +1430,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       presetLoad=null;presetDelete=null;presetMessage="";
       closeReview(false);
       abandonRuntime();
-      inventory=null;inventoryPending=null;statusRead=null;snapshot=null;launch=null;launchIssue=null;stopping=null;stopFailure=null;
+      inventory=null;inventoryPending=null;runtimeRetryVisit=null;statusRead=null;snapshot=null;launch=null;launchIssue=null;stopping=null;stopFailure=null;
       logReceipt=null;
       pin=null;pickerCache=null;observedModel=null;modelReceiptId=null;lookupPending=null;retired.clear();
       page={cursor:null,next:null,history:[]};
@@ -1522,7 +1560,13 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       if(event.isTrusted&&!nodes.nextPage.disabled)void refreshModels(page.next,[...page.history,page.cursor],nodes.nextPage);
     });
     on(nodes.refresh,"click",event=>{
-      if(!event.isTrusted||!ownsServiceView()||nodes.refresh.disabled)return;
+      if(!event.isTrusted||!ownsServiceView()||nodes.refresh.disabled||
+          nodes.refresh.getAttribute("aria-disabled")==="true")return;
+      if(canRetryRuntimeAlone()){
+        runtimeNote="";
+        void refreshInventory(listeners.signal);
+        return;
+      }
       const recheck=currentExactChoice()?.model.id;
       retireExactChoice();
       runtimeNote="";
@@ -1557,7 +1601,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     retireExactChoice();
     presetLoad=null;presetDelete=null;pagerFocus=null;
     listeners?.abort();
-    listeners=null;
+    listeners=null;runtimeRetryVisit=null;
     root=null;nodes=null;
   }
   return {mount,update,unmount,ensureWatch,refreshStatus,currentService,subscribeService,blocksHostActions,selectModel,
