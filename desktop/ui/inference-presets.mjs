@@ -154,6 +154,7 @@ export const presetsSection=`<details class="inference-presets" id="inference-pr
       <button type="button" class="button secondary" id="inference-preset-load">Load preset</button>
       <button type="button" class="button ghost" id="inference-preset-delete">Review preset deletion</button>
     </div>
+    <p class="quiet" id="inference-preset-inventory-notice" role="status" hidden>The model inventory could not be read. Use Refresh inventory, then choose Load preset again.</p>
   </div>
   <div id="inference-preset-delete-review" class="inference-preset-delete-review" role="group" aria-labelledby="inference-preset-delete-copy" hidden>
     <p id="inference-preset-delete-copy"></p>

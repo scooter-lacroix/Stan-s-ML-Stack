@@ -166,6 +166,154 @@ export async function testSavedPresets({test,open,choose,role,text,model,calls,l
       assert.deepEqual(nextContext.external,[]);
     } finally {await nextContext.page.close();}
 
+    for(const [route,width] of [["overview",600],["services",1440]]) {
+      const blocked=await open({route,width,height:620,presetFixture:true,storageState:savedState});
+      const target=blocked.page, contextSize=role(target,"Context size","spinbutton");
+      const load=role(target,"Load preset"),refresh=role(target,"Refresh inventory");
+      const presetPicker=role(target,"Saved preset","combobox"),deleteReview=role(target,"Review preset deletion");
+      const notice=target.locator("#inference-preset-inventory-notice");
+      let previousModel="";
+      try {
+        if(route==="services") {
+          await text(target,"Files found, not checked").waitFor();
+          await model(target).locator("option").nth(1).waitFor({state:"attached"});
+          await model(target).press("Home");
+          await model(target).press("ArrowDown");
+          previousModel=await model(target).inputValue();
+          assert.match(previousModel,/^gguf-[a-f0-9]{64}$/);
+          assert.notEqual(previousModel,selectedID);
+        }
+        await target.evaluate(()=>{window.inferenceQa.failServiceModelCollection=true;});
+        if(route==="overview")await choose(target,"services");
+        else await refresh.press("Enter");
+        await notice.waitFor({state:"attached"});
+        await text(target,"Files found, not checked").waitFor();
+        await text(target,"Advanced service settings").press("Enter");
+        await contextSize.fill("8192");
+        await text(target,"Saved launch presets").press("Enter");
+        await presetPicker.press("End");
+        await notice.waitFor({state:"visible"});
+        assert.equal(await presetPicker.evaluate(node=>node===document.activeElement),true);
+        await target.keyboard.press("Tab");
+        assert.equal(await deleteReview.evaluate(node=>node===document.activeElement),true,
+          "Keyboard skips the unavailable Load without disabling independent preset deletion.");
+        assert.equal(await notice.getAttribute("role"),"status");
+        assert.match(await notice.textContent(),/Refresh inventory, then choose Load preset again/);
+        assert.equal(await load.isDisabled(),true);
+        assert.equal(await role(target,"Review service launch").isDisabled(),true);
+        assert.equal(await deleteReview.isEnabled(),true);
+        for(const name of ["inference_runtime_verify","inference_preset_model_lookup","inference_service_review","inference_service_start"])
+          assert.deepEqual(await calls(target,name),[]);
+        await target.evaluate(()=>{
+          window.inferenceQa.failServiceModelCollection=false;
+          window.inferenceQa.holdServiceModelPage=true;
+        });
+        await refresh.press("Enter");
+        await target.waitForFunction(()=>typeof window.inferenceQa.finishServiceModelPage==="function");
+        await notice.waitFor({state:"hidden"});
+        assert.equal(await load.isDisabled(),true,"Pending inventory is not yet an eligible preset Load.");
+        assert.deepEqual(await calls(target,"inference_runtime_verify"),[]);
+        assert.deepEqual(await calls(target,"inference_preset_model_lookup"),[]);
+        await target.evaluate(()=>window.inferenceQa.finishServiceModelPage("healthy"));
+        await model(target).locator("option").nth(1).waitFor({state:"attached"});
+        assert.equal(await model(target).inputValue(),previousModel);
+        assert.equal(await contextSize.inputValue(),"8192");
+        assert.deepEqual(await calls(target,"inference_runtime_verify"),[]);
+        assert.deepEqual(await calls(target,"inference_preset_model_lookup"),[]);
+        await target.waitForFunction(()=>document.getElementById("inference-preset-load")?.disabled===false);
+        await load.press("Enter");
+        await text(target,"Loaded “Quiet context” into the form. Choose a prompt format and review before starting.").waitFor();
+        assert.equal(await load.evaluate(node=>node===document.activeElement),true,"A completed Load does not steal its origin's focus.");
+        assert.equal(await model(target).inputValue(),selectedID);
+        assert.equal(await contextSize.inputValue(),"2048");
+        assert.equal((await calls(target,"inference_runtime_verify")).length,1);
+        assert.deepEqual(await calls(target,"inference_preset_model_lookup"),[["inference_preset_model_lookup",{request:data.presets[0].model}]]);
+        for(const name of ["inference_service_review","inference_service_start","model_download"])
+          assert.deepEqual(await calls(target,name),[]);
+        assert.deepEqual(await target.evaluate(key=>JSON.parse(localStorage.getItem(key)),key),data);
+        assert.deepEqual(blocked.errors,[]);
+        assert.deepEqual(blocked.external,[]);
+      } finally {await target.close();}
+    }
+
+    for(const [phase,width] of [["runtime",600],["lookup",1440]]) {
+      const pending=await open({route:"services",width,height:620,presetFixture:true,storageState:savedState});
+      const target=pending.page, contextSize=role(target,"Context size","spinbutton");
+      const load=role(target,"Load preset");
+      const format=role(target,"Conversation format","combobox");
+      const prepare=async()=>{
+        await text(target,"Saved launch presets").press("Enter");
+        await role(target,"Saved preset","combobox").press("End");
+        await target.waitForFunction(()=>document.getElementById("inference-preset-load")?.disabled===false);
+      };
+      try {
+        await text(target,"Files found, not checked").waitFor();
+        await model(target).locator("option").nth(1).waitFor({state:"attached"});
+        await model(target).press("End");
+        const previousModel=await model(target).inputValue();
+        assert.match(previousModel,/^gguf-[a-f0-9]{64}$/);
+        assert.notEqual(previousModel,selectedID);
+        await text(target,"Advanced service settings").press("Enter");
+        await contextSize.fill("8192");
+        await text(target,"Advanced prompt format").press("Enter");
+        await format.press("End");
+        assert.equal(await format.inputValue(),"llama3");
+        await prepare();
+        await target.evaluate(phase=>{
+          const api=window.inferenceQa;
+          if(phase==="runtime"){api.holdPresetCheck=true;return;}
+          // Hold only the already validated typed fixture reply for this exact lookup.
+          const core=window.__TAURI__.core, invoke=core.invoke;
+          core.invoke=(name,args)=>{
+            const response=invoke(name,args);
+            if(name!=="inference_preset_model_lookup")return response;
+            core.invoke=invoke;
+            return response.then(result=>new Promise(resolve=>{
+              api.finishPresetLookup=()=>{api.finishPresetLookup=null;resolve(result);};
+            }));
+          };
+        },phase);
+        await load.press("Enter");
+        await target.waitForFunction(phase=>phase==="runtime"?
+          typeof window.inferenceQa.presetFilePending?.finish==="function":
+          typeof window.inferenceQa.finishPresetLookup==="function",phase);
+        await target.evaluate(phase=>{
+          const api=window.inferenceQa;
+          location.hash="#playground";
+          if(!document.getElementById("inference-preset-load")||location.hash!=="#playground")
+            throw Error("The obsolete Services view must still be mounted before queued hashchange.");
+          // Resolve in the same browser task; its reactions can precede hashchange.
+          if(phase==="runtime"){api.holdPresetCheck=false;api.presetFilePending.finish();}
+          else api.finishPresetLookup();
+        },phase);
+        await target.locator("#inference-preset-load").waitFor({state:"detached"});
+        await role(target,"Local conversation","heading").waitFor();
+        await choose(target,"services");
+        await text(target,"Files found, not checked").waitFor();
+        await model(target).locator("option").nth(1).waitFor({state:"attached"});
+        assert.equal(await model(target).inputValue(),previousModel);
+        assert.equal(await target.locator("#inference-tune-contextSize").inputValue(),"8192");
+        assert.equal(await format.inputValue(),"llama3");
+        assert.equal(await text(target,"Loaded “Quiet context” into the form. Choose a prompt format and review before starting.").count(),0);
+        assert.equal((await calls(target,"inference_runtime_verify")).length,1);
+        const expectedLookup=["inference_preset_model_lookup",{request:data.presets[0].model}];
+        assert.deepEqual(await calls(target,"inference_preset_model_lookup"),phase==="runtime"?[]:[expectedLookup]);
+        await prepare();
+        await load.press("Enter");
+        await text(target,"Loaded “Quiet context” into the form. Choose a prompt format and review before starting.").waitFor();
+        assert.equal(await model(target).inputValue(),selectedID);
+        assert.equal(await target.locator("#inference-tune-contextSize").inputValue(),"2048");
+        assert.equal(await format.inputValue(),"");
+        assert.equal((await calls(target,"inference_runtime_verify")).length,2);
+        assert.deepEqual(await calls(target,"inference_preset_model_lookup"),phase==="runtime"?[expectedLookup]:[expectedLookup,expectedLookup]);
+        for(const name of ["inference_service_review","inference_service_start","model_download"])
+          assert.deepEqual(await calls(target,name),[]);
+        assert.deepEqual(await target.evaluate(key=>JSON.parse(localStorage.getItem(key)),key),data);
+        assert.deepEqual(pending.errors,[]);
+        assert.deepEqual(pending.external,[]);
+      } finally {await target.close();}
+    }
+
     const reopened=await open({route:"services",width:600,height:480,presetFixture:true,storageState:removedState});
     try {
       await text(reopened.page,"Saved launch presets").press("Enter");

@@ -362,6 +362,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   let observedBenchmarkActive=false;
   let presetData={records:[],error:""},presetChoice="",presetList=null,presetLoad=null,presetDelete=null,presetMessage="";
   const presetsAvailable=()=>context.scope==="linux"&&context.enabled&&nativeSupported===true;
+  const presetModelPageReady=()=>modelsLoaded&&!modelsPending&&!modelsError;
   const notice=()=>{
     const publicSnapshot=currentService();
     for (const listener of subscribers) listener(publicSnapshot);
@@ -903,7 +904,9 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const unseen=!!presetData.error||!presetList.length;
     nodes.presetChoice.disabled=unseen||!!presetLoad||!!presetDelete;
     nodes.presetLoad.disabled=presetLoad?presetLoad.cancelled:unseen||!presetChoice||!!presetDelete||!!review||!!runtimeCheck||
-      !!inventoryPending||!!modelsPending||!!lookupPending||blocksHostActions()||context.blocked;
+      !!inventoryPending||!presetModelPageReady()||!!lookupPending||blocksHostActions()||context.blocked;
+    const hideInventoryNotice=!modelsError||!!modelsPending;
+    if(nodes.presetInventoryNotice.hidden!==hideInventoryNotice)nodes.presetInventoryNotice.hidden=hideInventoryNotice;
     setText(nodes.presetLoad,presetLoad?(presetLoad.cancelled?"Cancel requested…":"Cancel preset load"):"Load preset");
     nodes.presetDelete.disabled=unseen||!presetChoice||!!presetLoad||!!presetDelete;
     nodes.presetDeleteReview.hidden=!presetDelete;
@@ -1020,7 +1023,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   }
 
   async function loadPreset() {
-    if(nodes?.presetLoad.disabled||!presetsAvailable())return;
+    if(!ownsServiceView()||nodes.presetLoad.disabled||!presetsAvailable())return;
     if(presetLoad){
       presetLoad.cancelled=true;
       presetMessage="Preset load canceled. No settings were changed.";
@@ -1028,6 +1031,9 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       paintPresets();
       return;
     }
+    // An error in the ordinary page suppresses ordinary form choices. Do
+    // not hash a runtime or stage a hidden draft for some future refresh.
+    if(!presetModelPageReady())return;
     presetData=presetStorage.read();
     const preset=presetData.records.find(item=>item.name===presetChoice);
     if(!preset){
@@ -1035,13 +1041,19 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       paintPresets();
       return;
     }
-    const attempt={scope:scopeVersion,nodes};
+    const attempt={scope:scopeVersion,nodes,modelRead:modelsRead};
     presetLoad=attempt;
     paintSelection();
-    const valid=()=>presetLoad===attempt&&!attempt.cancelled&&nodes===attempt.nodes&&scopeVersion===attempt.scope&&presetsAvailable();
+    // The URL can leave Services before the queued route handler unmounts
+    // it. A completed read may not apply a draft to that departing visit.
+    const valid=()=>ownsServiceView()&&presetLoad===attempt&&!attempt.cancelled&&nodes===attempt.nodes&&
+      scopeVersion===attempt.scope&&presetsAvailable();
+    const sameModelPage=()=>attempt.modelRead===modelsRead&&presetModelPageReady();
+    const changedPage="The model inventory changed during the check. No settings were loaded. Choose Load preset again when the inventory is available.";
     try {
       const {verified,error}=await readVerifiedRuntime("preset-load");
       if(!valid())return;
+      if(!sameModelPage()){presetMessage=changedPage;return;}
       if(!verified){
         presetMessage=error||"The runtime was not verified. The preset was not loaded.";
         return;
@@ -1054,6 +1066,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       if(runtimeError){presetMessage=runtimeError;return;}
       const receipt=await invoke("inference_preset_model_lookup",{request:preset.model}).catch(()=>null);
       if(!valid())return;
+      if(!sameModelPage()){presetMessage=changedPage;return;}
       if(context.blocked||blocksHostActions()){
         presetMessage="Another operation became active. The preset was not loaded.";
         return;
@@ -1085,8 +1098,10 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     } finally {
       if(presetLoad===attempt){
         presetLoad=null;
-        paintSelection();
-        if(nodes===attempt.nodes&&document.activeElement===document.body&&!nodes.presetLoad.disabled)nodes.presetLoad.focus();
+        if(ownsServiceView()){
+          paintSelection();
+          if(nodes===attempt.nodes&&document.activeElement===document.body&&!nodes.presetLoad.disabled) nodes.presetLoad.focus();
+        }
       }
     }
   }
@@ -1486,6 +1501,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       presetLoad:get("preset-load"),presetDelete:get("preset-delete"),presetDeleteReview:get("preset-delete-review"),
       presetDeleteCopy:get("preset-delete-copy"),presetDeleteCancel:get("preset-delete-cancel"),
       presetDeleteConfirm:get("preset-delete-confirm"),presetMessage:get("preset-message"),
+      presetInventoryNotice:get("preset-inventory-notice"),
       presetSave:get("preset-save"),presetName:get("preset-name"),presetSaveButton:get("preset-save-button"),presetSaveStatus:get("preset-save-status"),
       presetStorageRecheck:get("preset-storage-recheck"),
       settings:get("service-settings"),options:get("service-options"),error:get("launch-error"),review:get("launch-review"),
