@@ -120,8 +120,9 @@ export async function verifyTemporalAdapterRevocation({newPage,origin}) {
     await stage.getByText("Direct3D GPU verified",{exact:true}).waitFor();
     await open.click();
     assert.equal(await dialog.getByRole("option",{name:"Direct3D GPU",exact:true}).isDisabled(),false);
-    const operations=await page.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="windows_native_apply")
-      .map(([,args])=>[args.operation,args.backend]));
-    assert.deepEqual(operations,[["verify","warp"],["verify","hardware"],["verify","hardware"]]);
+    const operations=await page.evaluate(()=>window.fixtureCalls.filter(([name])=>name==="windows_native_apply"));
+    assert.deepEqual(operations,["warp","hardware","hardware"].map(backend=>[
+      "windows_native_apply",{id:finding.id,operation:"verify",generation,selectionRevision:finding.selectionRevision,backend},
+    ]));
   } finally { await page.close(); }
 }

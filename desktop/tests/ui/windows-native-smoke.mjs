@@ -529,6 +529,10 @@ const graphicsFinding = {
   location:"C:/Users/Fixture/AppData/Local/Rusty Stack/components/amd-nr-stage/"+generation,managedGeneration:generation,selectionRevision:"initial"
 };
 const graphicsCatalog = {...catalog,components:[...catalog.components,graphicsRecipe]};
+const graphicsVerifyRequest = (selected,backend) => ({
+  id:selected.id,operation:"verify",generation:selected.managedGeneration,
+  selectionRevision:selected.selectionRevision,backend,
+});
 
 export async function verifyNativeReviewHistory({newPage,origin}) {
   const nativeInstall=catalog.components[0];
@@ -573,7 +577,7 @@ export async function verifyNativeReviewHistory({newPage,origin}) {
       }
       const prior=await actions();
       assert.deepEqual(prior.map(([name])=>name),["windows_native_discover",...(softwareCheck?["windows_native_apply"]:[])]);
-      if(softwareCheck)assert.deepEqual(prior[1][1],{id:recipe.id,operation:"verify",generation,backend:"warp"});
+      if(softwareCheck)assert.deepEqual(prior[1][1],graphicsVerifyRequest(observed,"warp"));
 
       await open(details);
       await page.goBack();
@@ -680,7 +684,7 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     await exact(stage,proof.warpOnlyBadge);
     assert.equal(await stage.getByText(proof.hardwareBadge,{exact:true}).count(),0);
     assert.deepEqual(await calls(page,"windows_native_apply"),[
-      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,selectionRevision:"initial",backend:"warp"}]
+      ["windows_native_apply",graphicsVerifyRequest(graphicsFinding,"warp")]
     ]);
     assert.equal(await page.getByRole("button",{name:spec.use,exact:true}).count(),1);
 
@@ -727,8 +731,8 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     await stage.getByText("Direct3D GPU verified",{exact:true}).waitFor();
     await stage.getByText("WARP (software) verified",{exact:true}).waitFor();
     assert.deepEqual(await calls(page,"windows_native_apply"),[
-      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,selectionRevision:"initial",backend:"warp"}],
-      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,selectionRevision:"initial",backend:"hardware"}],
+      ["windows_native_apply",graphicsVerifyRequest(graphicsFinding,"warp")],
+      ["windows_native_apply",graphicsVerifyRequest(graphicsFinding,"hardware")],
     ]);
     await use.click();
     assert.equal(await image.getByLabel("Processing device").inputValue(),"warp","WARP stays the default when both checks pass");
@@ -844,8 +848,8 @@ export async function verifyNativeManagement({newPage,origin,audit,screenshot,no
     assert.equal(await use.count(),0);
     assert.equal(await remove.count(),0);
     assert.deepEqual(await calls(page,"windows_native_apply"),[
-      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,selectionRevision:"initial",backend:"warp"}],
-      ["windows_native_apply",{id:graphicsRecipe.id,operation:"verify",generation,selectionRevision:"initial",backend:"hardware"}],
+      ["windows_native_apply",graphicsVerifyRequest(graphicsFinding,"warp")],
+      ["windows_native_apply",graphicsVerifyRequest(graphicsFinding,"hardware")],
       ["windows_native_apply",{id:graphicsRecipe.id,operation:"remove",generation,selectionRevision:"initial"}],
     ]);
     assert.equal((await calls(page,"probe_runtime")).length,0);
@@ -1299,7 +1303,7 @@ export async function verifyGraphicsSelectionOccurrence({newPage,origin}) {
     await use.press("Enter");
     await page.evaluate(()=>window.restoreSameGraphicsInFixture());
     await apply.press("Enter");
-    await result.getByText("Check this PC and verify the selected stage again.",{exact:true}).waitFor();
+    await result.getByText("No result was published. Check this PC, then verify a backend for the current installation.",{exact:true}).waitFor();
     assert.equal(await use.count(),0,"A typed selection refusal retires the stale WARP proof immediately.");
     assert.equal(await result.getByText(location,{exact:true}).count(),0);
     await scan.press("Enter");
@@ -1308,7 +1312,7 @@ export async function verifyGraphicsSelectionOccurrence({newPage,origin}) {
     await recovery.getByRole("button",{name:"Restore selection",exact:true}).press("Enter");
     await page.waitForFunction(()=>typeof window.finishNativeApply==="function");
     await page.evaluate(()=>window.finishNativeApply());
-    await result.getByRole("heading",{name:"Selection restored",exact:true}).waitFor();
+    await result.getByText("Selection restored",{exact:true}).waitFor();
     assert.equal(await use.count(),0,"Restoring the occurrence is not a Verify receipt.");
     assert.equal(await card.getByText("Check this PC before verifying the graphics selection",{exact:true}).count(),0);
     await verify.press("Enter");
@@ -1323,10 +1327,64 @@ export async function verifyGraphicsSelectionOccurrence({newPage,origin}) {
     await use.press("Enter");
     await apply.press("Enter");
     await result.getByText(location,{exact:true}).waitFor();
-    assert.deepEqual((await calls()).map(([name,wire])=>[name,wire.generation,wire.selectionRevision]),[
-      ["windows_native_image",generation,"initial"],["windows_native_image",generation,next],
-      ["windows_native_image",generation,next]]);
+    const image = selectionRevision => ["windows_native_image",{
+      generation,selectionRevision,kind:"mix",backend:"warp",settings:{detail:0.65,colour:0.25},
+    }];
+    assert.deepEqual(await calls(),[image("initial"),image(next),image(next)]);
   } finally {await page.close();}
+}
+
+export async function verifyGraphicsVerificationOccurrence({newPage,origin}) {
+  const next="8".repeat(32);
+  const native={schema:1,components:[graphicsRecipe]};
+  const cases=[{selectionRevision:undefined},{selectionRevision:"A".repeat(32)},{}];
+  for (const overrides of cases) {
+    const malformed=Object.hasOwn(overrides,"selectionRevision");
+    const page=await newPage({viewport:{width:1000,height:700}},{
+      platform:"windows",native,nativeFindings:[{...graphicsFinding,...overrides}],
+      rotatedGraphicsSelection:next,smoke:false,
+    });
+    try {
+      await page.goto(origin+"/#components");
+      const scan=page.locator("#library-native-action").getByRole("button",{name:"Check this PC",exact:true});
+      await scan.press("Enter");
+      const card=await inspectComponent(page,graphicsRecipe.name);
+      const verify=card.getByRole("button",{name:"Verify "+graphicsRecipe.name,exact:true});
+      const use=card.getByRole("button",{name:"Use native graphics stage",exact:true});
+      const nativeCalls=()=>page.evaluate(()=>window.fixtureCalls.filter(([command])=>command.startsWith("windows_native_")));
+      if (malformed) {
+        await page.locator("#library-native-context").getByText("Native discovery failed",{exact:true}).waitFor();
+        assert.equal(await verify.isDisabled(),true);
+        assert.equal(await use.count(),0);
+        assert.deepEqual((await nativeCalls()).map(([command])=>command),["windows_native_discover"]);
+        continue;
+      }
+      await verify.press("Enter");
+      await card.getByText("WARP (software) verified",{exact:true}).waitFor();
+      await page.evaluate(()=>window.restoreSameGraphicsInFixture());
+      await card.getByRole("button",{name:"Verify Direct3D GPU",exact:true}).press("Enter");
+      await page.getByRole("region",{name:"Last native operation",exact:true})
+        .getByText("No result was published. Check this PC, then verify a backend for the current installation.",{exact:true}).waitFor();
+      assert.equal(await use.count(),0,"A stale Verify must revoke the old WARP action too.");
+      assert.equal(await card.getByText("WARP (software) verified",{exact:true}).count(),0);
+      assert.equal(await verify.isDisabled(),true);
+      await scan.press("Enter");
+      await card.getByText("Detected",{exact:true}).waitFor();
+      assert.equal(await use.count(),0,"Discovery alone is not a fresh Verify.");
+      await verify.press("Enter");
+      await card.getByText("WARP (software) verified",{exact:true}).waitFor();
+      assert.equal(await use.isEnabled(),true);
+      const requests=await nativeCalls();
+      assert.deepEqual(requests.map(([command])=>command),[
+        "windows_native_discover","windows_native_apply","windows_native_apply","windows_native_discover","windows_native_apply",
+      ]);
+      assert.deepEqual(requests.filter(([command])=>command==="windows_native_apply"),[
+        ["windows_native_apply",graphicsVerifyRequest(graphicsFinding,"warp")],
+        ["windows_native_apply",graphicsVerifyRequest(graphicsFinding,"hardware")],
+        ["windows_native_apply",graphicsVerifyRequest({...graphicsFinding,selectionRevision:next},"warp")],
+      ]);
+    } finally {await page.close();}
+  }
 }
 
 export async function verifyNativeStageCredits({newPage,origin,audit,noOverflow}) {

@@ -45,8 +45,9 @@ let context={scope:"linux",targetLabel:"This Linux machine",enabled:!location.se
   unavailableReason:"No native runtime is available.",models:location.search.includes("empty")?[]:[model]};
 let snapshot=null, serviceEvent,start,stop,stream,streamReject,streamRequest,chatEvent,beginPending,delay=false,seq=0;
 let chatCancelReply=null,finishChatCancel=null;
-const argsToReport=(command,args)=>["inference_service_start","inference_chat_begin"].includes(command)?args.request:
-  command==="inference_chat_stream"?{requestId:args.requestId}:args;
+const argsToReport=(command,args)=>command==="inference_chat_begin"?args.request:
+  command==="inference_chat_stream"?{requestId:args.requestId}:
+  command==="inference_service_watch"?{channel:typeof args?.events?.onmessage==="function"}:args;
 async function invoke(command,args) {
   fixture.calls.push([command,argsToReport(command,args)]);
   if(command==="inference_service_inventory")return inventory;
@@ -58,15 +59,22 @@ async function invoke(command,args) {
     if(cancelReply==="error")throw Error("Fixture cancellation receipt unavailable.");
     return cancelReply;
   }
-  if(command==="inference_service_status")return snapshot;
-  if(command==="inference_service_watch"){serviceEvent=args.events.onmessage;return snapshot;}
+  if(command==="inference_service_status"&&args===undefined)return snapshot;
+  if(command==="inference_service_watch"&&!serviceEvent&&
+    Object.keys(args??{}).join(",")==="events"&&typeof args.events.onmessage==="function"){
+    serviceEvent=args.events.onmessage;return snapshot;
+  }
   if(command==="inference_service_review")return {reviewId:"1".repeat(32),effectiveSettings:args.request.settings,memory:{
     modelFileBytes:4096,hostAvailableBytes:location.search.includes("memory-pressure")?2048:8192,cgroupHeadroomBytes:null,
     cgroupState:"noVisibleLimit",requiresAcknowledgement:location.search.includes("memory-pressure")}};
-  if(command==="inference_service_start"&&args.consent?.confirmed===true&&args.consent.reviewId==="1".repeat(32)&&
-    args.consent.memoryAcknowledged===location.search.includes("memory-pressure")&&!Object.hasOwn(args,"events"))
-    return new Promise(resolve=>{start=resolve;});
-  if(command==="inference_service_stop")return new Promise(resolve=>{stop=resolve;});
+  if(command==="inference_service_start"&&serviceEvent&&args.consent?.confirmed===true&&args.consent.reviewId==="1".repeat(32)&&
+    args.consent.memoryAcknowledged===location.search.includes("memory-pressure")&&
+    Object.keys(args).sort().join(",")==="consent,request"&&args.request?.backend==="rustyLlama"&&
+    context.models.some(item=>item.handle===args.request.modelId))
+    return new Promise(resolve=>{start={resolve,modelId:args.request.modelId};});
+  if(command==="inference_service_stop"&&serviceEvent&&Object.keys(args??{}).join(",")==="id"&&
+    args.id===snapshot?.id&&snapshot.purpose==="interactive"&&!stop)
+    return new Promise(resolve=>{stop=resolve;});
   if(command==="inference_chat_begin"){
     const value={requestId:"chat-"+String(++seq).padStart(32,"0")};
     if(delay)return new Promise(resolve=>{beginPending=()=>resolve(value);});
@@ -101,11 +109,21 @@ function render(){
   root.focus({preventScroll:true});
 }
 window.addEventListener("hashchange",render);
-function evidence(phase,revision,logs=[],clipped=false){
-  return {id:fixture.id,revision,phase,purpose:"interactive",backend:"rustyLlama",modelId:fixture.model,detail:"",promptFormat:fixture.format??{format:"chatMl",provenance:"matchedModelMetadata"},
-    endpoint:{origin:"http://127.0.0.1:8888/private",modelAlias:"not exposed"},logs,logsTruncated:clipped};
+function evidence(phase,revision,logs=[],clipped=false,modelId=snapshot?.modelId??fixture.model){
+  return {id:fixture.id,revision,phase,purpose:"interactive",backend:"rustyLlama",modelId,detail:"",
+    promptFormat:fixture.format??{format:"chatMl",provenance:"matchedModelMetadata"},logs,logsTruncated:clipped};
 }
-fixture.start=(phase,revision)=>{snapshot=evidence(phase,revision);start(snapshot);};
+fixture.start=(phase,revision)=>{
+  const pending=start;
+  start=null;
+  snapshot=evidence(phase,revision,[],false,pending.modelId);
+  serviceEvent(snapshot);
+  pending.resolve(snapshot);
+};
+fixture.unknownTransportFields=()=>serviceEvent({...snapshot,revision:snapshot.revision+1,
+  logs:[{stream:"stderr",text:"Fixture <b>literal</b>"}],logsTruncated:true,
+  endpoint:{origin:"http://127.0.0.1:8888/private",modelAlias:"not exposed"},
+});
 fixture.event=(phase,revision,logs,clipped,stale)=>{const next=evidence(phase,revision,logs,clipped);if(!stale)snapshot=next;serviceEvent(next);};
 fixture.stop=(phase,revision)=>{
   // A raw Stop reply never updates the ordered observation/status state.
@@ -356,12 +374,16 @@ try{
     await call(page,"list",true);
     await launch(page);
     const ids=await page.evaluate(()=>({id:fixture.id,model:fixture.model}));
-    assert.deepEqual(await calls(page,"inference_service_start"),[{backend:"rustyLlama",modelId:ids.model,settings:{contextSize:8192},promptFormat:{kind:"modelMetadata"}}]);
+    assert.deepEqual(await calls(page,"inference_service_watch"),[{channel:true}]);
+    assert.deepEqual(await calls(page,"inference_service_start"),[{
+      request:{backend:"rustyLlama",modelId:ids.model,settings:{contextSize:8192},promptFormat:{kind:"modelMetadata"}},
+      consent:{confirmed:true,reviewId:"1".repeat(32),memoryAcknowledged:false},
+    }]);
     assert.equal(await page.evaluate(()=>fixture.active()),true);
     await call(page,"event","starting",1,[],false,true);
     await role(page,"Ready for requests","heading").waitFor();
-    assert.equal(await page.getByText(/127.0.0.1|not exposed/).count(),0);
-    await call(page,"event","ready",3,[{stream:"stderr",text:"Fixture <b>literal</b>"}],true);
+    await call(page,"unknownTransportFields");
+    assert.equal(await page.getByText(/127\.0\.0\.1|not exposed/).count(),0);
     assert.equal(await page.locator("#inference-service-log-tail").textContent(),"");
     await byText(page,"Recent process logs").press("Enter");
     await byText(page,"[stderr] Fixture <b>literal</b>").waitFor();
@@ -449,7 +471,9 @@ try{
     await audit(page);
     await start.press("Enter");
     await expectCalls(page,"inference_service_start",1);
-    assert.equal((await calls(page,"inference_service_start"))[0].promptFormat.acknowledged,true);
+    const [memoryLaunch]=await calls(page,"inference_service_start");
+    assert.deepEqual(memoryLaunch.consent,{confirmed:true,reviewId:"1".repeat(32),memoryAcknowledged:true});
+    assert.equal(memoryLaunch.request.promptFormat.acknowledged,true);
     await page.evaluate(()=>{fixture.format={format:"llama3",provenance:"userSelected"}; fixture.start("starting",1); fixture.event("ready",2);});
     await role(page,"Open Playground","link").click();
     await byText(page,"Prompt format: Llama 3 · manually selected.").waitFor();
