@@ -58,6 +58,8 @@ pub struct Ranking {
 pub struct RankedRun {
     pub id: String,
     pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_variant: Option<crate::model_store::ModelVariantProvenance>,
     pub model_sha256: String,
     pub passed: u16,
     pub checks: u16,
@@ -110,6 +112,10 @@ fn validate(report: &Report, id: &str) -> bool {
         || report.model.is_empty()
         || report.model.len() > 160
         || report.model.chars().any(char::is_control)
+        || report
+            .model_variant
+            .as_ref()
+            .is_some_and(|variant| !variant.valid())
         || report
             .cause
             .as_ref()
@@ -373,6 +379,7 @@ mod native {
                         RankedRun {
                             id: report.id,
                             model: report.model,
+                            model_variant: report.model_variant,
                             model_sha256: report.identity.model_sha256,
                             passed,
                             checks,
@@ -512,6 +519,7 @@ mod tests {
             id: format!("{n:020}-{:032x}", n),
             started_ms: n,
             model: model.into(),
+            model_variant: None,
             identity: Identity {
                 origin: Origin::OwnedRustyLlama,
                 suite_sha256: "a".repeat(64),
@@ -588,6 +596,81 @@ mod tests {
             .unwrap();
         assert_eq!(previous.reports.len(), 21 - PAGE);
         assert_eq!(previous.reports.last().unwrap(), &seed);
+    }
+
+    #[tokio::test]
+    async fn variant_receipts_round_trip_same_cohort_without_relabeling_legacy() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("app");
+        let history = History::new(app.clone());
+        let title = "example/Model";
+        let mut prior = report(1, title);
+        prior.identity.suite_sha256 = "0".repeat(64);
+        let mut q4 = report(2, title);
+        let mut q8 = report(3, title);
+        for (row, quant, digest) in [(&mut q4, "Q4_K_M", "1"), (&mut q8, "Q8_0", "2")] {
+            row.identity.model_sha256 = digest.repeat(64);
+            row.model_variant = Some(serde_json::from_value(serde_json::json!({
+                "repository": title, "revision": "3".repeat(40), "entryFile": format!("Model-{quant}.gguf"),
+                "fileCount": 1, "filenameQuantization": quant,
+            })).unwrap());
+        }
+        for row in [&prior, &q4, &q8] {
+            assert_eq!(history.save(row).await, SaveState::Saved);
+        }
+        let receipt_bytes =
+            fs::read(app.join(DIRECTORY).join(format!("{}.json", prior.id))).unwrap();
+        let legacy: serde_json::Value = serde_json::from_slice(&receipt_bytes).unwrap();
+        assert!(legacy.get("modelVariant").is_none());
+
+        let mut malformed = q4.clone();
+        malformed.started_ms = 4;
+        malformed.id = format!("{:020}-{:032x}", 4, 4);
+        malformed.model_variant = Some(
+            serde_json::from_value(serde_json::json!({
+                "repository": title, "revision": "3".repeat(40), "entryFile": "Model-Q4_K_M.gguf",
+                "fileCount": 1, "filenameQuantization": "Q8_0",
+            }))
+            .unwrap(),
+        );
+        assert_eq!(history.save(&malformed).await, SaveState::NotSaved);
+        let invalid_path = app.join(DIRECTORY).join(format!("{}.json", malformed.id));
+        let bytes = serde_json::to_vec(&malformed).unwrap();
+        fs::write(&invalid_path, &bytes).unwrap();
+        fs::set_permissions(&invalid_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let reopened = History::new(app.clone());
+        let ranking = reopened
+            .page(HistoryRequest {
+                before: None,
+                compare_to: Some(q4.id.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(ranking.reports, [q8.clone(), q4.clone(), prior.clone()]);
+        assert_eq!(ranking.excluded_receipts, 1);
+        let ranked = ranking.ranking.unwrap();
+        assert_eq!(ranked.matching_complete_runs, 2);
+        assert_eq!(ranked.entries[0].model_variant, q8.model_variant);
+        assert_eq!(ranked.entries[1].model_variant, q4.model_variant);
+        assert_eq!(ranked.entries[0].model_sha256, q8.identity.model_sha256);
+        assert_eq!(ranked.entries[1].model_sha256, q4.identity.model_sha256);
+        let legacy = reopened
+            .page(HistoryRequest {
+                before: None,
+                compare_to: Some(prior.id.clone()),
+            })
+            .await
+            .unwrap()
+            .ranking
+            .unwrap();
+        assert_eq!(legacy.matching_complete_runs, 1);
+        assert!(legacy.entries[0].model_variant.is_none());
+        assert_eq!(
+            fs::read(app.join(DIRECTORY).join(format!("{}.json", prior.id))).unwrap(),
+            receipt_bytes
+        );
+        assert_eq!(fs::read(invalid_path).unwrap(), bytes);
     }
 
     #[tokio::test]

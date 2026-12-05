@@ -5,7 +5,7 @@ use crate::{
         SweepInputs, TuningWorker,
     },
     inference_tuning::{host_scope, llama_backend::OwnedLlamaLease, Profile, Target},
-    model_store::{Format, ModelError, ModelHandle},
+    model_store::{Format, ModelError, ModelHandle, OwnedModel},
 };
 use std::{
     sync::{
@@ -119,6 +119,17 @@ impl Native {
         services: &Arc<InferenceServices>,
         checkpoint: impl Fn() -> Result<(), Unavailable>,
     ) -> Result<Eligible, Unavailable> {
+        self.eligible_projected(services, checkpoint, |_| Ok(()))
+            .await
+            .map(|(eligible, ())| eligible)
+    }
+
+    async fn eligible_projected<T>(
+        &self,
+        services: &Arc<InferenceServices>,
+        checkpoint: impl Fn() -> Result<(), Unavailable>,
+        project: impl FnOnce(&OwnedModel) -> Result<T, Unavailable>,
+    ) -> Result<(Eligible, T), Unavailable> {
         checkpoint()?;
         let _permit = self
             .checking
@@ -156,11 +167,14 @@ impl Native {
             return Err(Unavailable::IdentityChanged);
         }
         let target = target(&witness.evidence, &metadata, scope, context)?;
-        Ok(Eligible {
-            evidence: witness.evidence,
-            target,
-            handle,
-        })
+        Ok((
+            Eligible {
+                evidence: witness.evidence,
+                target,
+                handle,
+            },
+            project(&metadata)?,
+        ))
     }
 
     pub(super) async fn inventory(
@@ -177,9 +191,28 @@ impl Native {
     pub(super) async fn evaluation_target(
         &self,
         services: &Arc<InferenceServices>,
-    ) -> Result<(Target, crate::inference_service::PromptFormatProof), Unavailable> {
-        let eligible = self.eligible(services).await?;
-        Ok((eligible.target, eligible.evidence.fingerprint.prompt_format))
+    ) -> Result<
+        (
+            Target,
+            crate::inference_service::PromptFormatProof,
+            ModelVariantProvenance,
+        ),
+        Unavailable,
+    > {
+        let (eligible, variant) = self
+            .eligible_projected(
+                services,
+                || Ok(()),
+                |model| {
+                    ModelVariantProvenance::from_owned(model).ok_or(Unavailable::InvalidEvidence)
+                },
+            )
+            .await?;
+        Ok((
+            eligible.target,
+            eligible.evidence.fingerprint.prompt_format,
+            variant,
+        ))
     }
 
     pub(super) async fn prepare<'a>(

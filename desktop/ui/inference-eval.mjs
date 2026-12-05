@@ -21,6 +21,25 @@ const framing=Object.freeze({recognizedChatMl:"Verified ChatML with the model’
   reviewedChatMl:"Reviewed ChatML without a system preamble",reviewedLlama3:"Reviewed Llama 3 without a system preamble"});
 const int=(n,lower,upper)=>Number.isSafeInteger(n)&&n>=lower&&n<=upper;
 const hash=n=>typeof n==="string"&&/^[a-f0-9]{64}$/.test(n);
+const modelRevision=n=>typeof n==="string"&&/^[a-f0-9]{40}$/.test(n);
+const repo=n=>typeof n==="string"&&/^[a-zA-Z0-9_.-]{1,96}\/[a-zA-Z0-9_.-]{1,96}$/.test(n);
+const entryFile=n=>typeof n==="string"&&/^[a-zA-Z0-9_.-]{1,123}\.gguf$/.test(n);
+function validVariant(value) {
+  return value&&repo(value.repository)&&modelRevision(value.revision)&&entryFile(value.entryFile)&&
+    int(value.fileCount,1,64)&&(value.filenameQuantization===null||
+      typeof value.filenameQuantization==="string"&&/^[A-Z0-9_]{1,8}$/.test(value.filenameQuantization));
+}
+function sameVariant(a,b) {
+  return validVariant(a)&&validVariant(b)&&a.repository===b.repository&&a.revision===b.revision&&
+    a.entryFile===b.entryFile&&a.fileCount===b.fileCount&&a.filenameQuantization===b.filenameQuantization;
+}
+function variantCaption(model,variant,manifest) {
+  const title=variant?variant.repository+" · "+variant.entryFile+
+    (variant.fileCount>1?" (first of "+variant.fileCount+" files)":"")+
+    (variant.filenameQuantization?" · "+variant.filenameQuantization+" (filename label)":""):
+    model+" · variant not recorded";
+  return title+" · receipt "+manifest.slice(0,12);
+}
 const historyId=n=>typeof n==="string"&&/^[0-9]{20}-[a-f0-9]{32}$/.test(n);
 const reviewId=n=>typeof n==="string"&&/^eval-[a-f0-9]{32}$/.test(n);
 const errorText=n=>typeof n==="string"?n:typeof n?.message==="string"?n.message:"The local evaluation did not return a usable response.";
@@ -36,7 +55,8 @@ function reportScore(report) {
 function validReport(report) {
   const id=report?.identity;
   if(!historyId(report?.id)||!int(report.startedMs,0,8640000000000000)||
-    typeof report.model!=="string"||report.model.length>160||!Object.hasOwn(states,report.state)||!id||
+    typeof report.model!=="string"||report.model.length>160||
+    (report.modelVariant!=null&&!validVariant(report.modelVariant))||!Object.hasOwn(states,report.state)||!id||
     !["ownedRustyLlama","fixture"].includes(id.origin)||!hash(id.suiteSha256)||!Object.hasOwn(framing,id.framing)||
     !hash(id.modelSha256)||!hash(id.runtimeSha256)||!hash(id.tuningHardwareSha256)||
     !hash(id.environmentSha256)||(id.hostScopeSha256!==null&&!hash(id.hostScopeSha256))||
@@ -44,7 +64,7 @@ function validReport(report) {
     (id.effectiveContextTokens!==null&&id.effectiveContextTokens!==id.requestedContextTokens)||
     (report.refusedContextTokens!==null&&(!int(report.refusedContextTokens,2,0xFFFFFFFF)||
       report.refusedContextTokens===id.requestedContextTokens))||![2,3].includes(id.repeats)||
-    typeof id.sourceRevision!=="string"||!/^[a-f0-9]{40}$/.test(id.sourceRevision)||
+    !modelRevision(id.sourceRevision)||
     typeof id.protocol!=="string"||id.protocol.length>256||typeof id.configuration!=="string"||id.configuration.length>512||
     (report.cause!==null&&(typeof report.cause!=="string"||report.cause.length>320))||
     (report.workerPeakRssBytes!==null&&!int(report.workerPeakRssBytes,1,Number.MAX_SAFE_INTEGER))||
@@ -60,7 +80,7 @@ function validReport(report) {
 
 function exactReview(plan,target,repeats) {
   const fp=target.fingerprint,seen=plan?.target?.fingerprint;
-  return reviewId(plan?.id)&&plan.target.id===target.id&&plan.target.backend==="llamaCpp"&&
+  return reviewId(plan?.id)&&validVariant(plan.modelVariant)&&plan.target.id===target.id&&plan.target.backend==="llamaCpp"&&
     plan.target.maxContextTokens===target.maxContextTokens&&plan.target.model===target.model&&
     Object.keys(fp).every(key=>hash(fp[key])&&fp[key]===seen?.[key])&&hash(plan.suiteSha256)&&
     Object.hasOwn(framing,plan.framing)&&plan.repeats===repeats&&plan.requests===9*repeats&&plan.outputTokenBudgetPerRequest===512&&
@@ -80,6 +100,7 @@ function validMemory(memory){
 function exactResult(value,plan) {
   const report=value?.report,id=report?.identity,fp=plan.target.fingerprint;
   return value?.reviewId===plan.id&&Object.hasOwn(storage,value.storage)&&validReport(report)&&
+    sameVariant(report.modelVariant,plan.modelVariant)&&
     id.origin==="ownedRustyLlama"&&id.suiteSha256===plan.suiteSha256&&id.framing===plan.framing&&id.repeats===plan.repeats&&id.requestedContextTokens===plan.target.maxContextTokens&&
     id.modelSha256===fp.modelReceiptSha256&&id.runtimeSha256===fp.runtimeSha256&&
     id.tuningHardwareSha256===fp.hardwareSha256&&id.environmentSha256===fp.environmentSha256&&
@@ -93,10 +114,18 @@ function summarize(values) {
   const f=n=>fmt.format(n/1000)+" ms";
   return f(median)+" median · "+f(sorted[0])+" to "+f(sorted.at(-1))+" · "+values.length+" samples";
 }
+function rankEntry(run) {
+  const variant=run.modelVariant;
+  return '<li><details><summary class="evaluation-model-proof">'+esc(variantCaption(run.model,variant,run.modelSha256))+
+    ' · '+run.passed+' of '+run.checks+' checks</summary><dl class="tuning-fingerprint evaluation-identity">'+
+    '<div><dt>Model repository revision</dt><dd>'+esc(variant?.revision??"Not recorded in this receipt")+
+    '</dd></div><div><dt>Model receipt SHA-256</dt><dd>'+esc(run.modelSha256)+'</dd></div></dl></details></li>';
+}
 function detail(report,description) {
   const score=reportScore(report);
   const ids=Array.from(new Set(report.cases.map(row=>row.taskId)));
-  return '<p><strong>'+esc(states[report.state])+'</strong> · '+esc(report.identity.origin==="fixture"?"Fixture evidence only. "+description:description)
+  return '<p class="evaluation-model-proof">'+esc(variantCaption(report.model,report.modelVariant,report.identity.modelSha256))+
+    '</p><p><strong>'+esc(states[report.state])+'</strong> · '+esc(report.identity.origin==="fixture"?"Fixture evidence only. "+description:description)
     +(score?" · "+score[0]+" of "+score[1]+" rubric checks passed."+(report.identity.hostScopeSha256?"":" Not ranked: no matching host scope was verified."):" · Not ranked.")
     +'</p>'+(report.cause?'<p>'+esc(report.cause)+'</p>':"")
     +(report.refusedContextTokens===null?"":'<p>Context requested: '+report.identity.requestedContextTokens+
@@ -111,8 +140,11 @@ function detail(report,description) {
           esc(issues[c.unavailable]??"No usable reading"))+'</li>').join("")+'</ul></li>';
     }).join("")+'</ul></details>':"")
     +'<details><summary>Reproducibility identity</summary><dl class="tuning-fingerprint evaluation-identity">'+[
-      ["Suite SHA-256",report.identity.suiteSha256],["Pinned source revision",report.identity.sourceRevision],
+      ["Suite SHA-256",report.identity.suiteSha256],["Pinned runtime source revision",report.identity.sourceRevision],
       ["Runtime SHA-256",report.identity.runtimeSha256],["Model receipt SHA-256",report.identity.modelSha256],
+      ["Model repository revision",report.modelVariant?.revision??"Not recorded in this receipt"],
+      ["Quantization hint",report.modelVariant?.filenameQuantization?
+        report.modelVariant.filenameQuantization+" (filename label, not a tensor inspection)":"Not established from the filename"],
       ["Observed boot scope",report.identity.hostScopeSha256??"Unavailable; not ranked"],["Observed hardware scope",report.identity.tuningHardwareSha256],
       ["Launch environment",report.identity.environmentSha256],["Backend launch options",report.identity.configuration],
       ["Prompt framing",framing[report.identity.framing]],
@@ -180,8 +212,10 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
     if(!review){panel.hidden=true;panel.replaceChildren();return;}
     const {plan}=review;
     const memory=n=>n===null?"not observed":fmt.format(n/1048576)+" MiB";
-    panel.innerHTML='<h3 id="eval-review-title" tabindex="-1">Review this model evaluation</h3><p>'+esc(plan.target.model)+' · '+esc(plan.target.runtime)+" · "+esc(framing[plan.framing])+
-      '</p><p>'+plan.requests+' measured requests across nine tasks, plus one unscored warm-up. Reserve '+plan.outputTokenBudgetPerRequest+
+    panel.innerHTML='<h3 id="eval-review-title" tabindex="-1">Review this model evaluation</h3>'+
+      '<p class="evaluation-model-proof">'+esc(variantCaption(plan.target.model,plan.modelVariant,plan.target.fingerprint.modelReceiptSha256))+'</p>'+
+      '<p class="quiet evaluation-model-proof">Model repository revision: '+esc(plan.modelVariant.revision)+
+      '</p><p>'+esc(plan.target.runtime)+" · "+esc(framing[plan.framing])+'</p><p>'+plan.requests+' measured requests across nine tasks, plus one unscored warm-up. Reserve '+plan.outputTokenBudgetPerRequest+
       ' output tokens per request, plus the runtime’s final reserved context token. The app checks the effective context after starting the reviewed worker. Allow about '+Math.ceil(plan.maxOperationSeconds/60)+' minutes for the reviewed request budget; local verification or cleanup may take longer. Starting it may use significant memory.</p>'+
       '<p class="quiet">Local model files: '+esc(memory(plan.memory.modelFileBytes))+'; observed available RAM: '+esc(memory(plan.memory.hostAvailableBytes))+
       '; app group headroom: '+esc(plan.memory.cgroupState==="noVisibleLimit"?"no visible limit":memory(plan.memory.cgroupHeadroomBytes))+
@@ -212,7 +246,8 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
       (page.comparisonIssue?'<p>'+esc(comparisonIssues[page.comparisonIssue])+'</p>':"")+
       '<details><summary>Fixed suite: '+esc(page.suite.version)+'</summary><p>These tasks verify only observable constraints, not visual quality, accessibility, general intelligence or game performance.</p><ul>'+
       page.suite.tasks.map(task=>'<li>'+esc(formats[task.category])+': '+esc(task.label)+' ('+task.checks+' checks)</li>').join("")+'</ul></details>'+
-      (page.reports.length?'<ol class="evaluation-evidence">'+page.reports.map(report=>'<li><details><summary>'+esc(report.model)+
+      (page.reports.length?'<ol class="evaluation-evidence">'+page.reports.map(report=>'<li><details><summary>'+
+        esc(variantCaption(report.model,report.modelVariant,report.identity.modelSha256))+
         ' · '+esc(friendlyDate(report.startedMs))+' · '+esc(states[report.state])+'</summary>'+detail(report,"Saved on this device.")+
         (reportScore(report)&&report.identity.hostScopeSha256?'<button class="button ghost" type="button" data-eval="rank" data-id="'+report.id+'">Compare against this run’s scope</button>':"")+
         '</details></li>').join("")+'</ol>':page.excludedReceipts?
@@ -222,7 +257,7 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
         ' verified matching complete runs. '+(rankWarning?
           "Showing the best verified runs; local history is incomplete. ":
           "Showing the highest verified rubric scores for this recorded scope. ")+'This is not a speed or general-quality ranking. Equal scores are ties.</p>'+(rankWarning?'<p>'+esc(rankWarning)+'</p>':"")+'<ul>'+
-        entries.map(run=>'<li>'+esc(run.model)+' · '+run.passed+' of '+run.checks+' checks · <small>'+esc(run.modelSha256.slice(0,12))+'</small></li>').join("")+'</ul></section>':"");
+        entries.map(rankEntry).join("")+'</ul></section>':"");
   }
   function closeReview(invalidated=false){
     if(!review)return;
@@ -252,7 +287,7 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
         r!==null&&(r?.cohortAnchor!==nextAnchor||!int(r.matchingCompleteRuns,1,Number.MAX_SAFE_INTEGER)||
         !int(r.excludedReceipts,0,Number.MAX_SAFE_INTEGER)||!Array.isArray(r.entries)||
         r.entries.length!==Math.min(12,r.matchingCompleteRuns)||!r.entries.every(row=>historyId(row.id)&&typeof row.model==="string"&&
-          hash(row.modelSha256)&&int(row.checks,1,1000)&&int(row.passed,0,row.checks))))throw new Error("The comparable run receipt could not be verified.");
+          row.model.length<=160&&(row.modelVariant==null||validVariant(row.modelVariant))&&hash(row.modelSha256)&&int(row.checks,1,1000)&&int(row.passed,0,row.checks))))throw new Error("The comparable run receipt could not be verified.");
       const move=origin&&document.activeElement===origin;
       page={...p,suite:s};cursor=before;anchor=r?nextAnchor:null;
       drawHistory();

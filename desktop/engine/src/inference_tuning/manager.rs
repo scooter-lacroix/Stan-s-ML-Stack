@@ -9,7 +9,7 @@ use crate::{
         InferenceServices, MemoryApproval, ServiceError, ServiceModel, ServiceSettings,
         StartRequest, StartedService,
     },
-    model_store::ModelStore,
+    model_store::{ModelStore, ModelVariantProvenance},
     Host,
 };
 use std::sync::Arc;
@@ -50,7 +50,14 @@ impl ManagerAuthority {
 
     pub(crate) async fn evaluation_target(
         &self,
-    ) -> Result<(super::Target, crate::inference_service::PromptFormatProof), Unavailable> {
+    ) -> Result<
+        (
+            super::Target,
+            crate::inference_service::PromptFormatProof,
+            ModelVariantProvenance,
+        ),
+        Unavailable,
+    > {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         return self.native.evaluation_target(&self.services).await;
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]

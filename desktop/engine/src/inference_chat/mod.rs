@@ -26,6 +26,8 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(45 * 60);
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_MESSAGES: usize = 128;
 const MAX_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+// Preserve the existing blank-field default in both the HTTP request and
+// its context reservation; this is not the model's context capacity.
 const DEFAULT_RESPONSE_TOKENS: u32 = 512;
 const NOTE_TITLE: &str = "Earlier conversation note (user reviewed):\n";
 const NOTE_END: &str = "\n\nNext original turn:\n";

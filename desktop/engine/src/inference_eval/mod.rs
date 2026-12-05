@@ -8,6 +8,7 @@ pub use history::{History, HistoryPage, HistoryRequest, SaveState};
 pub use protocol::{CaseFailure, Framing, Reading};
 pub use tasks::{Category, Score};
 
+use crate::model_store::ModelVariantProvenance;
 use crate::{
     inference_service::{MemoryReview, RUSTY_LLAMA_SOURCE_REVISION},
     inference_tuning::{
@@ -71,6 +72,7 @@ pub struct ReviewRequest {
 pub struct Review {
     pub id: String,
     pub target: Target,
+    model_variant: ModelVariantProvenance,
     pub suite_sha256: String,
     pub framing: Framing,
     pub repeats: u8,
@@ -184,6 +186,8 @@ pub struct Report {
     pub id: String,
     pub started_ms: u64,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_variant: Option<ModelVariantProvenance>,
     pub identity: Identity,
     pub state: State,
     pub cause: Option<String>,
@@ -314,7 +318,7 @@ impl Evaluation {
         if !REPEATS.contains(&request.repeats) {
             return Err("Choose two or three full measured rounds.".into());
         }
-        let (target, proof) = authority
+        let (target, proof, model_variant) = authority
             .evaluation_target()
             .await
             .map_err(|error| error.to_string())?;
@@ -332,6 +336,7 @@ impl Evaluation {
         let review = Review {
             id: id.clone(),
             target,
+            model_variant,
             suite_sha256: suite().sha256,
             framing,
             repeats: request.repeats,
@@ -427,6 +432,7 @@ impl Evaluation {
             id,
             started_ms,
             model: review.target.model.clone(),
+            model_variant: Some(review.model_variant.clone()),
             identity: Identity::from_review(&review)?,
             state: State::Failed,
             cause: None,
@@ -676,6 +682,7 @@ mod tests {
             id: "fixture-no-save".into(),
             started_ms: 0,
             model: "Fixture not a real model".into(),
+            model_variant: None,
             identity: Identity {
                 origin: Origin::Fixture,
                 suite_sha256: suite().sha256,

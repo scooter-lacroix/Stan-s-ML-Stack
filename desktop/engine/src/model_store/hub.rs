@@ -543,6 +543,63 @@ fn quantization(label: &str) -> Option<String> {
     .find(|q| upper.ends_with(q) && upper.as_bytes().get(upper.len() - q.len()).is_some())
     .map(str::to_owned)
 }
+/// Human-readable source provenance for an already admitted local manifest.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ModelVariantProvenance {
+    repository: String,
+    revision: String,
+    entry_file: String,
+    file_count: u8,
+    filename_quantization: Option<String>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn exact_filename_quantization(entry_file: &str, file_count: u8) -> Option<String> {
+    let label = split_shard(entry_file)
+        .filter(|(_, part, total)| *part == 1 && *total == usize::from(file_count))
+        .map(|(group, _, _)| group)
+        .unwrap_or_else(|| entry_file.strip_suffix(".gguf").unwrap_or(entry_file));
+    let quant = quantization(label)?;
+    // The existing Hub hint accepts any suffix. This stored label needs
+    // a separate token; do not interpret Foo-NOTQ4_K_M as Q4_K_M.
+    let prefix = label.get(..label.len() - quant.len())?;
+    (prefix.is_empty()
+        || prefix
+            .as_bytes()
+            .last()
+            .is_some_and(|c| matches!(c, b'-' | b'_' | b'.')))
+    .then_some(quant)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl ModelVariantProvenance {
+    pub(crate) fn from_owned(model: &OwnedModel) -> Option<Self> {
+        // Never use cached quantization/label fields: the manifest hash
+        // attests its repository, revision and ordered file identities.
+        let entry_file = artifact_leaf(&model.variant.files.first()?.name);
+        let file_count = u8::try_from(model.variant.files.len()).ok()?;
+        let record = Self {
+            repository: model.repo.clone(),
+            revision: model.revision.clone(),
+            entry_file: entry_file.to_owned(),
+            file_count,
+            filename_quantization: exact_filename_quantization(entry_file, file_count),
+        };
+        record.valid().then_some(record)
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        repo_ok(&self.repository)
+            && hex(&self.revision, 40)
+            && !self.entry_file.contains('/')
+            && artifact_ok(&self.entry_file)
+            && (1..=64).contains(&self.file_count)
+            && self.filename_quantization
+                == exact_filename_quantization(&self.entry_file, self.file_count)
+    }
+}
+
 fn variant_page(
     tree: Vec<TreeFile>,
     more: bool,
@@ -614,6 +671,53 @@ pub(crate) fn variant_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn owned_provenance_uses_bound_filename_instead_of_cached_quant_or_path() {
+        let model: OwnedModel = serde_json::from_value(serde_json::json!({
+            "handle": format!("gguf-{}", "b".repeat(64)),
+            "repo": "example/Model",
+            "revision": "c".repeat(40),
+            "license": "apache-2.0",
+            "integrity": "notChecked",
+            "storageScope": "appUserData",
+            "variant": {
+                "id": format!("variant-{}", "b".repeat(64)),
+                "label": "cached label must not be used",
+                "format": "gguf",
+                "bytes": 48,
+                "downloadable": true,
+                "quantization": "Q8_0",
+                "files": [
+                    {"name": "variant-folder/Model-Q4_K_M-00001-of-00002.gguf", "bytes":24, "sha256":"a".repeat(64)},
+                    {"name": "variant-folder/Model-Q4_K_M-00002-of-00002.gguf", "bytes":24, "sha256":"d".repeat(64)}
+                ],
+            },
+        })).unwrap();
+        let proof = ModelVariantProvenance::from_owned(&model).unwrap();
+        assert_eq!(proof.entry_file, "Model-Q4_K_M-00001-of-00002.gguf");
+        assert_eq!(proof.file_count, 2);
+        assert_eq!(proof.filename_quantization.as_deref(), Some("Q4_K_M"));
+        let wire = serde_json::to_string(&proof).unwrap();
+        for forbidden in [
+            "variant-folder",
+            "cached label",
+            "Q8_0",
+            "license",
+            "appUserData",
+        ] {
+            assert!(!wire.contains(forbidden));
+        }
+        for file in [
+            "Some-NOTQ4_K_M.gguf",
+            "Other.gguf",
+            "Model-Q4_K_M-00001-of-00003.gguf",
+        ] {
+            assert_eq!(exact_filename_quantization(file, 2), None);
+        }
+        assert!(proof.valid());
+    }
+
     #[test]
     fn endpoint_allowlist_and_names() {
         let path = "/unsloth/model/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/safe.gguf";

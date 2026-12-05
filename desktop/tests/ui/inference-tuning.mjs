@@ -122,7 +122,10 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
     const counts=[8,8,4,3,3,3,4,5,4];
     const suite={version:"test-only local fixture",sha256:"f".repeat(64),
       tasks:taskIds.map((id,i)=>({id,label:id,category:categories[i],checks:counts[i]}))};
+    const modelVariant={repository:"example/Registered-Model",revision:"a".repeat(40),entryFile:"registered-Q4_K_M.gguf",
+      fileCount:1,filenameQuantization:"Q4_K_M"};
     let evaluation=null,evalRun=null,stored=null,refusals=1,holdEvalPreview=false,waitingPreview=null;
+    fixture.evaluationPreviews=[];
     const damagedCursor="00000000000000000200-"+"b".repeat(32);
     let historyMode="healthy";
     fixture.setHistoryMode=mode=>{historyMode=mode;};
@@ -132,12 +135,14 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
       if(!evaluation)throw new Error("No exact evaluation preview");
       return evaluation;
     };
-    fixture.finishEvaluation=(state,save="saved",refusedContextTokens=null)=>{
+    fixture.finishEvaluation=(state,save="saved",refusedContextTokens=null,swapVariant=false)=>{
       if(!evalRun)throw new Error("No evaluation fixture is active.");
       const pending=evalRun;evalRun=null;
       const {plan}=pending, fp=plan.target.fingerprint;
       const receipt={
-        id:"00000000000000000123-"+"a".repeat(32),startedMs:123,model:plan.target.model,state,cause:null,workerPeakRssBytes:1000,refusedContextTokens,
+        id:"00000000000000000123-"+"a".repeat(32),startedMs:123,model:plan.target.model,modelVariant:swapVariant?
+          {...plan.modelVariant,entryFile:"registered-Q8_0.gguf",filenameQuantization:"Q8_0"}:plan.modelVariant,
+        state,cause:null,workerPeakRssBytes:1000,refusedContextTokens,
         identity:{origin:"ownedRustyLlama",suiteSha256:plan.suiteSha256,framing:plan.framing,sourceRevision:"b".repeat(40),
           runtimeSha256:fp.runtimeSha256,modelSha256:fp.modelReceiptSha256,tuningHardwareSha256:fp.hardwareSha256,
           environmentSha256:fp.environmentSha256,hostScopeSha256:"c".repeat(64),requestedContextTokens:plan.target.maxContextTokens,
@@ -146,7 +151,7 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
         cases:state==="completed"?Array.from({length:plan.requests},(_,i)=>({taskId:taskIds[i%9],repeat:Math.floor(i/9)+1,
           reading:{score:{passed:counts[i%9],checks:counts[i%9]},inputTokens:32,outputTokens:64,elapsedUs:3000,firstTextUs:1000},unavailable:null})):[],
       };
-      if(state==="completed"&&save==="saved")stored=receipt;
+      if(state==="completed"&&save==="saved"&&!swapVariant)stored=receipt;
       pending.end({reviewId:plan.id,report:receipt,storage:save});
     };
     const tuningInvoke=fixture.invoke.bind(fixture);
@@ -158,7 +163,9 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
           const selected=eligible.find(item=>item.id===args.request.targetId);
           if(!selected||![2,3].includes(args.request.repeats))throw new Error("Bad evaluation review");
           const repeats=args.request.repeats;
-          evaluation={id:"eval-"+(++seq).toString(16).padStart(32,"0"),target:selected,suiteSha256:suite.sha256,framing:"reviewedChatMl",
+          fixture.evaluationPreviews.push({...args.request});
+          evaluation={id:"eval-"+(++seq).toString(16).padStart(32,"0"),target:selected,modelVariant,
+            suiteSha256:suite.sha256,framing:"reviewedChatMl",
             repeats,requests:9*repeats,outputTokenBudgetPerRequest:512,maxOperationSeconds:1403,
             comparableHostAvailable:true,memory};
           return holdEvalPreview?new Promise(end=>{waitingPreview=end;}):evaluation;
@@ -182,11 +189,23 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
             throw new Error("Wrong history scope");
           if(historyMode==="damaged"&&before===null&&compareTo===null)
             return {suite,page:{before:damagedCursor,reports:[],excludedReceipts:12,ranking:null,comparisonIssue:null}};
+          if(historyMode==="variants"&&stored){
+            const alt={...stored,id:"00000000000000000124-"+"b".repeat(32),startedMs:124,
+              modelVariant:{...modelVariant,entryFile:"registered-Q8_0.gguf",filenameQuantization:"Q8_0"},
+              identity:{...stored.identity,modelSha256:"d".repeat(64)}};
+            const legacy={...stored,id:"00000000000000000122-"+"c".repeat(32),startedMs:122,
+              identity:{...stored.identity,suiteSha256:"e".repeat(64)}};
+            delete legacy.modelVariant;
+            return {suite,page:{before:null,reports:[alt,stored,legacy],excludedReceipts:0,comparisonIssue:null,
+              ranking:compareTo?{cohortAnchor:stored.id,matchingCompleteRuns:2,excludedReceipts:0,
+                entries:[alt,stored].map(row=>({id:row.id,model:row.model,modelVariant:row.modelVariant,
+                  modelSha256:row.identity.modelSha256,passed:84,checks:84}))}:null}};
+          }
           const excludedReceipts=historyMode==="healthy"?0:3;
           const comparisonIssue=historyMode==="staleAnchor"&&compareTo!==null?"anchorUnavailable":null;
           return {suite,page:{before:null,reports:stored?[stored]:[],excludedReceipts,comparisonIssue,ranking:compareTo&&!comparisonIssue?{
             cohortAnchor:stored.id,matchingCompleteRuns:1,excludedReceipts,entries:[{id:stored.id,model:stored.model,
-              modelSha256:stored.identity.modelSha256,passed:84,checks:84}],
+              modelVariant:stored.modelVariant,modelSha256:stored.identity.modelSha256,passed:84,checks:84}],
           }:null}};
         }
         default:throw new Error("Unexpected evaluation command");
@@ -215,6 +234,47 @@ async function reviewWorkload(page,expected) {
   assert.equal(await page.evaluate(()=>window.tuningFixture.calls.some(command=>
     ["inference_tuning_run","inference_tuning_profile_apply"].includes(command))),false);
 }
+async function verifyVariantAttribution() {
+  const page=await open(600,false,"pressure");
+  try{
+    const panel=page.locator("#tuning-evaluation"),review=panel.locator("#eval-review"),result=panel.locator("#eval-result");
+    const title=panel.locator(":scope > summary");
+    const runReview=async()=>{
+      await button(page,"Review evaluation").press("Enter");
+      await review.getByText(/example\/Registered-Model.*registered-Q4_K_M\.gguf.*filename label/).waitFor();
+      await review.getByText(/Model repository revision: a{40}/).waitFor();
+      await review.getByRole("checkbox",{name:"I understand the memory advisory and want to continue."}).press("Space");
+      await button(page,"Start reviewed evaluation").press("Enter");
+      await panel.getByText(/1 \/ 18 task attempts/).waitFor();
+    };
+    await model(page).waitFor();
+    await title.press("Enter");
+    await runReview();
+    await page.evaluate(()=>window.tuningFixture.finishEvaluation("completed","saved",null,true));
+    await panel.locator("#eval-error").filter({hasText:"No result was verified for the reviewed model and suite."}).waitFor();
+    assert.equal(await result.isVisible(),false,"An unsolicited, otherwise plausible variant is not the reviewed result.");
+    await runReview();
+    await page.evaluate(()=>window.tuningFixture.finishEvaluation("completed"));
+    await result.getByText(/example\/Registered-Model.*registered-Q4_K_M\.gguf.*filename label/).waitFor();
+    await page.evaluate(()=>window.tuningFixture.setHistoryMode("variants"));
+    await button(page,"Show local history").press("Enter");
+    const history=panel.locator("#eval-history");
+    await history.locator("ol summary").filter({hasText:"variant not recorded"}).waitFor();
+    const q4=history.locator("ol summary").filter({hasText:"registered-Q4_K_M.gguf"});
+    await q4.press("Enter");
+    const owned=q4.locator("xpath=..");
+    await owned.getByRole("button",{name:"Compare against this run’s scope",exact:true}).press("Enter");
+    const rank=panel.getByRole("region",{name:"Comparable run leaderboard"});
+    await rank.getByText(/2 verified matching complete runs/).waitFor();
+    for(const [name,digest] of [["Q4_K_M","a"],["Q8_0","d"]]){
+      const ranked=rank.locator("summary").filter({hasText:"registered-"+name+".gguf"});
+      await ranked.press("Enter");
+      await ranked.locator("xpath=..").getByText(new RegExp("^"+digest+"{64}$")).waitFor();
+    }
+    await accessible(page,"Variant proof distinguishes two exact manifests for one repository");
+  }finally{await page.close();}
+}
+
 async function verifyLocalEvaluation(){
   const page=await open(600,false,"pressure");
   try{
@@ -226,10 +286,15 @@ async function verifyLocalEvaluation(){
     assert.deepEqual(await page.evaluate(()=>window.tuningFixture.calls.filter(c=>c.startsWith("inference_eval_"))),[]);
     await summary.press("Enter");
     const rounds=panel.getByRole("combobox",{name:"Measured rounds"});
-    await rounds.selectOption("3");
+    // Playwright selectOption dispatches synthetic DOM events rather
+    // than trusted native input. Exercise the real keyboard contract.
+    await rounds.press("End");
+    assert.equal(await rounds.inputValue(),"3");
     await page.evaluate(()=>window.tuningFixture.holdEvaluationPreview());
     await preview.press("Enter");
     await panel.getByText(/Reviewing the selected local model/).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.tuningFixture.evaluationPreviews.at(-1)),
+      {targetId:"local-model",repeats:3});
     await page.evaluate(()=>{window.tuningFixture.block(true);window.tuningFixture.releaseEvaluationPreview();});
     await panel.getByText(/The run setup changed during review/).waitFor();
     await page.evaluate(()=>window.tuningFixture.block(false));
@@ -269,8 +334,12 @@ async function verifyLocalEvaluation(){
     await panel.getByText(/Canceled · Not saved in desktop history/).waitFor();
     await button(page,"Review benchmark").waitFor();
     assert.equal(await button(page,"Review benchmark").isEnabled(),true);
-    await rounds.selectOption("2");
+    await rounds.press("Home");
+    assert.equal(await rounds.inputValue(),"2");
     await preview.press("Enter");
+    await panel.getByText(/18 measured requests/).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.tuningFixture.evaluationPreviews.at(-1)),
+      {targetId:"local-model",repeats:2});
     await ack.press("Space");
     await start.press("Enter");
     await panel.getByText(/1 \/ 18 task attempts/).waitFor();
@@ -553,6 +622,7 @@ try {
     }finally{await page.close();}
   }
   await verifyLocalEvaluation();
+  await verifyVariantAttribution();
   console.log("Benchmark & Tune owned-worker UI fixture passed: no eligible target, bounds, explicit preview, focus and Escape, optional evidence, apply/revert, stale identity, cancellation and compact/wide layout.");
 } finally {
   await empty?.close();

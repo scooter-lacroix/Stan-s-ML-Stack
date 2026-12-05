@@ -3,6 +3,7 @@
 pub(crate) mod chat_metadata;
 mod compare;
 pub use compare::{CompareRequest, ComparisonPackaging, PlanningBasis, VariantComparison};
+pub(crate) use hub::ModelVariantProvenance;
 mod download;
 mod gguf;
 mod hub;
