@@ -754,6 +754,13 @@ impl Stage {
             &mut fs::File::create_new(self.dir.path().join("installed.json"))
                 .map_err(|e| e.to_string())?,
         )?;
+        // tempfile's Windows persist sends both sibling paths directly to
+        // Win32. Stage the pointer in the same directory with the verbatim
+        // prefix used for revision receipts; leave the payload path unchanged.
+        #[cfg(windows)]
+        let extended_root = super::os::extended_selection_path(root)?;
+        #[cfg(windows)]
+        let root = extended_root.as_path();
         let mut pointer = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
         save(pointer.as_file_mut())?;
         if let Err(error) = check() {
@@ -1082,6 +1089,98 @@ mod tests {
                 matches!(state, Inventory::Interrupted(pending) if pending.generation == generation)
             });
         }
+    }
+
+    #[test]
+    fn long_publication_can_cancel_or_replace_without_moving_the_previous_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = dir.path().to_owned();
+        #[cfg(windows)]
+        {
+            use std::{
+                ffi::OsString,
+                os::windows::ffi::{OsStrExt, OsStringExt},
+                path::{Component, Prefix},
+            };
+            // Drive the normal unprefixed production entry even if tempfile
+            // is given a verbatim TEMP path by this host.
+            if matches!(root.components().next(), Some(Component::Prefix(p))
+                if matches!(p.kind(), Prefix::VerbatimDisk(_)))
+            {
+                let ordinary: Vec<_> = root.as_os_str().encode_wide().skip(4).collect();
+                root = OsString::from_wide(&ordinary).into();
+            }
+        }
+        for index in 0..7 {
+            root = child_dir(&root, &format!("{index}-{}", "owned".repeat(20))).unwrap();
+        }
+        let pointer = root.join("current.json");
+        assert!(pointer.display().to_string().len() > 600);
+        #[cfg(windows)]
+        assert!(
+            matches!(
+                root.components().next(),
+                Some(std::path::Component::Prefix(prefix))
+                    if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+            ),
+            "exercise Stage with the ordinary Windows path, not a pre-prefixed fixture"
+        );
+        let _lease = lease(&root, true).unwrap();
+        let first = Stage::new(&root).unwrap();
+        fs::write(first.payload.join("previous.txt"), b"old user files").unwrap();
+        let old = first.publish(&root, RECOVERY_ID, RECOVERY_VERSION).unwrap();
+        let receipt = fs::read(&pointer).unwrap();
+        assert_eq!(
+            current(&root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            Some(old.clone())
+        );
+
+        let pending = Stage::new(&root).unwrap();
+        let unpublished = pending.dir.path().to_owned();
+        let checkpoints = std::cell::Cell::new(0);
+        assert_eq!(
+            pending.finish(&root, RECOVERY_ID, RECOVERY_VERSION, Ok(()), || {
+                let seen = checkpoints.get();
+                checkpoints.set(seen + 1);
+                if seen == 0 {
+                    Ok(())
+                } else {
+                    Err(PreparationError::Canceled)
+                }
+            }),
+            Ok(None)
+        );
+        assert_eq!(checkpoints.get(), 2);
+        assert_eq!(fs::read(&pointer).unwrap(), receipt);
+        assert!(!unpublished.exists());
+        assert_eq!(
+            current(&root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            Some(old.clone())
+        );
+
+        let newest = Stage::new(&root).unwrap();
+        fs::write(newest.payload.join("new.txt"), b"new generation").unwrap();
+        let expected = newest.payload.clone();
+        let published = newest
+            .publish(&root, RECOVERY_ID, RECOVERY_VERSION)
+            .unwrap();
+        assert_eq!(
+            published, expected,
+            "the returned payload path must not be rewritten"
+        );
+        assert_eq!(
+            current(&root, RECOVERY_ID, RECOVERY_VERSION).unwrap(),
+            Some(expected)
+        );
+        assert_ne!(fs::read(&pointer).unwrap(), receipt);
+        assert_eq!(
+            fs::read(old.join("previous.txt")).unwrap(),
+            b"old user files"
+        );
+        assert_eq!(
+            fs::read(published.join("new.txt")).unwrap(),
+            b"new generation"
+        );
     }
 
     #[test]
