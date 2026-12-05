@@ -169,6 +169,10 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
           if(args.request?.reviewId!=="review-"+"e".repeat(64)||args.request.confirmed!==true||!args.progress?.onmessage)break;
           return new Promise((resolve,reject)=>{download={resolve,reject,progress:args.progress};});
         case "model_list_owned": {
+          if(qa.holdLibrary)await new Promise(resolve=>{
+            if(qa.releaseLibrary)throw Error("Duplicate held Model Library read.");
+            qa.releaseLibrary=()=>{delete qa.releaseLibrary;qa.holdLibrary=false;resolve();};
+          });
           if(qa.failLibrary)throw {code:"storage"};
           if(!paging)return qa.rows;
           if(!args?.request||!Object.hasOwn(args.request,"cursor"))break;
@@ -186,11 +190,11 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
       }
       throw Error("Unexpected or malformed fixture IPC: "+name);
     }}};
-    qa.finish=()=>{
+    qa.finish=(rows=[owned])=>{
       if(!download)throw Error("No requested fixture download.");
       download.progress.onmessage({reviewId:"review-"+"e".repeat(64),stage:"verifying",bytes:owned.variant.bytes,
         totalBytes:owned.variant.bytes,resumedBytes:0});
-      qa.rows=[owned];
+      qa.rows=rows;
       download.resolve(owned);download=null;
     };
   },{catalog,platform,sandbox,detail,list,owned,library,failLibrary,paging});
@@ -599,6 +603,94 @@ try {
     await fit(page,"typed-market-flow-owned");
     await evidence(page,"typed-market-flow-owned");
   });
+
+  if(paging) {
+    const oldModel={...many.at(-1),handle:"gguf-"+"d".repeat(64),variant:{...variant,id:"variant-"+"d".repeat(64)}};
+    const startTransferFromMarket=async page=>{
+      await search(page,"sample");
+      await modelResult(page,repo).press("Enter");
+      await role(page,"Review download").press("Enter");
+      const dialog=page.getByRole("dialog");
+      await dialog.getByRole("checkbox").press("Space");
+      await role(dialog,"Download approved files").press("Enter");
+      await page.waitForFunction(()=>window.modelQa.calls.some(([id])=>id==="model_download"));
+      await role(page,"Open model library","link").press("Enter");
+      await h1(page,"Model library").waitFor();
+    };
+    const oldRow=page=>page.locator('[data-model-owned="'+oldModel.handle+'"]');
+    const summary=(row,level=1)=>row.locator(level===1?":scope > details > summary":":scope > details > details > summary");
+    const focused=locator=>locator.evaluate(node=>node===document.activeElement);
+    const cursor=locator=>locator.evaluate(node=>getComputedStyle(node).cursor);
+    const filesOpen=row=>row.locator("details").evaluateAll(nodes=>nodes.map(node=>node.open));
+    const finishAndHold=async(page,rows)=>{
+      await page.evaluate(rows=>{window.modelQa.holdLibrary=true;window.modelQa.finish(rows);},rows);
+      await page.waitForFunction(()=>typeof window.modelQa.releaseLibrary==="function");
+      await page.locator("#model-store-status").filter({hasText:/Refreshing the first page after download/}).waitFor();
+    };
+    const release=async(page,fails=false)=>page.evaluate(fails=>{
+      window.modelQa.failLibrary=fails;window.modelQa.releaseLibrary();
+    },fails);
+    const firstPage=["model_list_owned",{request:{cursor:null}}];
+
+    await test("download-refresh-retains-focused-pinned-files-and-retries",{width:600,height:480,route:"marketplace",
+      library:[...many.slice(0,24),oldModel]},async ({page})=>{
+      await startTransferFromMarket(page);
+      await role(page,"Next page").press("Enter");
+      const row=oldRow(page),verification=role(row,"Verify files");
+      await summary(row).press("Enter");
+      await summary(row,2).press("Enter");
+      const pageTwo=page.locator("#model-store-status").filter({hasText:/Page 2/});
+      assert.equal(await focused(summary(row,2)),true);
+      assert.deepEqual(await filesOpen(row),[true,true]);
+      await finishAndHold(page,[owned,oldModel]);
+      await pageTwo.waitFor();
+      assert.equal(await focused(summary(row,2)),true);
+      assert.deepEqual(await filesOpen(row),[true,true]);
+      assert.equal(await role(page,"Previous page").getAttribute("aria-disabled"),"true");
+      assert.equal(await verification.getAttribute("aria-disabled"),"true");
+      assert.equal(await cursor(verification),"wait");
+      await release(page,true);
+      await pageTwo.filter({hasText:/first page could not be refreshed/}).waitFor();
+      assert.equal(await verification.getAttribute("aria-disabled"),"false");
+      assert.notEqual(await cursor(verification),"wait");
+      assert.equal(await focused(summary(row,2)),true);
+      assert.deepEqual(await filesOpen(row),[true,true]);
+      await control(page,"holdLibrary",true);
+      await role(page,"Refresh library").press("Enter");
+      await page.waitForFunction(()=>typeof window.modelQa.releaseLibrary==="function");
+      await page.keyboard.press("Shift+Tab");
+      assert.equal(await focused(verification),true);
+      await page.keyboard.press("Shift+Tab");
+      assert.equal(await focused(summary(row,2)),true);
+      await release(page);
+      await page.locator("#model-store-status").filter({hasText:/Page 1 · 2 models shown/}).waitFor();
+      assert.deepEqual(await page.locator("[data-model-owned]").evaluateAll(rows=>rows.map(row=>row.dataset.modelOwned)),
+        [owned.handle,oldModel.handle]);
+      assert.equal(await focused(summary(row,2)),true);
+      assert.deepEqual(await filesOpen(row),[true,true]);
+      assert.deepEqual(await calls(page,"model_list_owned"),[firstPage,
+        ["model_list_owned",{request:{cursor:many[23].handle}}],firstPage,firstPage]);
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+    });
+
+    await test("download-refresh-does-not-transfer-focus-to-a-replaced-pinned-file",{width:600,height:480,route:"marketplace",
+      forcedColors:"active",library:[oldModel]},async ({page})=>{
+      await startTransferFromMarket(page);
+      const row=oldRow(page);
+      await summary(row).press("Enter");
+      assert.equal(await focused(summary(row)),true);
+      const replacement={...oldModel,variant:{...oldModel.variant,
+        files:[{...oldModel.variant.files[0],sha256:"1".repeat(64)}]}};
+      await finishAndHold(page,[owned,replacement]);
+      assert.equal(await page.evaluate(()=>matchMedia("(forced-colors: active)").matches),true);
+      assert.equal(await cursor(role(row,"Verify files")),"wait");
+      await release(page);
+      await page.locator("#model-store-status").filter({hasText:/Page 1 · 2 models shown/}).waitFor();
+      assert.equal(await focused(heading(page,"Installed models")),true);
+      assert.deepEqual(await filesOpen(row),[false,false]);
+      assert.deepEqual(await calls(page,"model_list_owned"),[firstPage,firstPage]);
+    });
+  }
 
   await test("blocked-flatpak",{width:600,height:480,sandbox:"flatpak",route:"marketplace"},async ({page})=>{
     await page.getByText(/This Flatpak is offline by design/).waitFor();

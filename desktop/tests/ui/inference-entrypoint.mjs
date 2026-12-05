@@ -251,6 +251,13 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     const summary=(name,args)=>name==="inference_service_watch"||(runtimeProofFixture&&name==="inference_runtime_verify")?
       {channel:typeof args.events?.onmessage==="function"}:
       name==="model_verify"?{handle:args.handle}:name==="inference_chat_stream"?{requestId:args.requestId}:name==="inference_tuning_run"?{planId:args.planId,confirmed:args.confirmed,memoryAcknowledged:args.memoryAcknowledged}:args??null;
+    const fileCheckReply=(kind,events,id,value)=>{
+      if(api.holdFileReply!==kind){events.onmessage({id});return value;}
+      api.holdFileReply=null;
+      return new Promise(resolve=>{
+        api.heldFileReply={kind,id,finish:()=>resolve(value),sendId:()=>events.onmessage({id})};
+      });
+    };
     window.__TAURI__={core:{Channel:class{},async invoke(name,args){
       api.calls.push([name,summary(name,args)]);
       switch(name){
@@ -269,11 +276,14 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         case "model_verify":{
           const row=models.find(item=>item.handle===args.handle);
           if(row&&typeof args.events?.onmessage==="function") {
-            args.events.onmessage({id:"3".repeat(32)});
-            return {...row,integrity:"verified"};
+            const id=(api.modelFileOrdinal=(api.modelFileOrdinal??2)+1).toString(16).padStart(32,"0");
+            return fileCheckReply("model",args.events,id,{...row,integrity:"verified"});
           }
           break;
         }
+        case "model_cancel_verify":
+          if(api.heldFileReply?.kind==="model"&&args.id===api.heldFileReply.id)return false;
+          break;
         case "inference_model_lookup":{
           const row=models.find(item=>item.handle===args.modelId);
           if(staleLookup)throw Error("The selected owned entry is no longer present.");
@@ -303,9 +313,12 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         case "inference_runtime_verify":{
           if(typeof args.events?.onmessage!=="function")break;
           if(runtimeProofFixture==="detected"){
-            args.events.onmessage({id:(++api.reviewOrdinal).toString(16).padStart(32,"0")});
-            if(api.runtimeProofMismatch)throw Error(runtimeFileMismatch);
-            return {...artifact,detail:runtimeFileReceipt};
+            const id=(++api.reviewOrdinal).toString(16).padStart(32,"0");
+            if(api.runtimeProofMismatch){
+              args.events.onmessage({id});
+              throw Error(runtimeFileMismatch);
+            }
+            return fileCheckReply("runtime",args.events,id,{...artifact,detail:runtimeFileReceipt});
           }
           if(!presetFixture)break;
           const id=(api.presetFileOrdinal=(api.presetFileOrdinal??0)+1).toString(16).padStart(32,"0");
@@ -321,6 +334,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           return verified;
         }
         case "inference_runtime_cancel":
+          if(api.heldFileReply?.kind==="runtime"&&args.id===api.heldFileReply.id)return false;
           if(!presetFixture||args.id!==api.presetFilePending?.id)break;
           return true;
         case "inference_service_status":
@@ -1218,6 +1232,80 @@ try{
       await snap(page,label+"-mock-reply");
     });
   }
+  await test("runtime-file-final-does-not-wait-for-its-cancel-hint",{route:"services",runtimeProofFixture:"detected"},async ({page})=>{
+    const check=page.locator("#inference-runtime-check-action");
+    const note=page.locator("#inference-runtime-check-status");
+    const invoke="inference_runtime_verify",cancel="inference_runtime_cancel";
+    async function begin(){
+      await page.locator('#inference-runtime-check-action[aria-disabled="false"]').waitFor();
+      await page.evaluate(()=>{
+        window.inferenceQa.heldFileReply=null;
+        window.inferenceQa.holdFileReply="runtime";
+      });
+      await check.press("Enter");
+      await page.waitForFunction(()=>window.inferenceQa.heldFileReply?.kind==="runtime");
+    }
+    async function finishBeforeHint(expected){
+      await page.evaluate(()=>window.inferenceQa.heldFileReply.finish());
+      await note.filter({hasText:expected}).waitFor();
+      assert.equal(await note.textContent(),expected);
+      await page.evaluate(async()=>{
+        window.inferenceQa.heldFileReply.sendId();
+        await new Promise(resolve=>requestAnimationFrame(resolve));
+      });
+      assert.equal(await note.textContent(),expected);
+      assert.equal(await focused(check),true);
+      assert.deepEqual(await calls(page,cancel),[]);
+    }
+    await begin();
+    await finishBeforeHint(runtimeFileReceipt);
+    await text(page.locator("#inference-backend-list"),"Files found, not checked").waitFor();
+    await begin();
+    await check.press("Enter");
+    await note.filter({hasText:"Cancel requested"}).waitFor();
+    await finishBeforeHint("The files matched before cancellation took effect. No service was started.");
+    assert.deepEqual(await calls(page,invoke),[[invoke,{channel:true}],[invoke,{channel:true}]]);
+    assert.deepEqual((await calls(page)).filter(([name])=>/^(inference_service_(review|start)|model_(search|download))/.test(name)),[]);
+  });
+  await test("model-file-final-does-not-wait-for-its-cancel-hint",{route:"models"},async ({page})=>{
+    const handle="gguf-"+"1".padStart(64,"0");
+    const row=page.locator('[data-model-owned="'+handle+'"]');
+    const check=row.locator('[data-model-action="verify"],[data-model-action="cancel-verify"]');
+    const result=row.locator("[data-model-integrity]");
+    const choose=row.locator('[data-model-action="choose"]');
+    const invoke="model_verify",cancel="model_cancel_verify";
+    async function begin(){
+      await row.locator('[data-model-action="verify"][aria-disabled="false"]').waitFor();
+      await page.evaluate(()=>{
+        window.inferenceQa.heldFileReply=null;
+        window.inferenceQa.holdFileReply="model";
+      });
+      await check.press("Enter");
+      await page.waitForFunction(()=>window.inferenceQa.heldFileReply?.kind==="model");
+    }
+    async function finishBeforeHint(expected){
+      await page.evaluate(()=>window.inferenceQa.heldFileReply.finish());
+      await result.filter({hasText:expected}).waitFor();
+      assert.equal(await result.textContent(),expected);
+      await page.evaluate(async()=>{
+        window.inferenceQa.heldFileReply.sendId();
+        await new Promise(resolve=>requestAnimationFrame(resolve));
+      });
+      assert.equal(await result.textContent(),expected);
+      assert.equal(await focused(check),true);
+      assert.deepEqual(await calls(page,cancel),[]);
+    }
+    await begin();
+    await finishBeforeHint("Files verified this session.");
+    await choose.waitFor();
+    await begin();
+    await check.press("Enter");
+    await result.filter({hasText:"Requesting cancellation"}).waitFor();
+    await finishBeforeHint("The file check finished before cancellation was confirmed. Verify again to use its result.");
+    assert.equal(await choose.isVisible(),false);
+    assert.deepEqual(await calls(page,invoke),[[invoke,{handle}],[invoke,{handle}]]);
+    assert.deepEqual((await calls(page)).filter(([name])=>/^(inference_service_(review|start)|model_(search|download))/.test(name)),[]);
+  });
   await test("first-answer-discovery-is-not-runtime-file-proof",{route:"first-answer",runtimeProofFixture:"detected"},async ({page})=>{
     const layer=page.locator(".first-answer-steps > li").first();
     const lesson=layer.locator(":scope > .first-answer-lesson");

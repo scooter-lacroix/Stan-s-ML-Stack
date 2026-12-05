@@ -204,7 +204,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
   const proofs=new Map();
   let launchAvailability=launchModel?true:null,launchReason="";
   let query="",publisher="any",tab="installed",results=null,searchError="",table=[],store="idle",storeAttempt=null;
-  let libraryPage={cursor:null,history:[],next:null,legacyLimit:false},libraryRetry=null;
+  let libraryPage={cursor:null,history:[],next:null,legacyLimit:false},libraryRetry=null,libraryRefresh=null;
   let selected=null,details=null,variantId="",estimate=null,contextChoice=null;
   let formatFilter="all",comparison=null,capacityFilter="all",compareTools=null;
   const safeCall = (name,args)=>Promise.resolve().then(()=>invoke(name,args));
@@ -410,7 +410,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       +(launchModel?action("Choose for Services","choose","primary",item.handle):"")+'</div></li>';
   }
   function renderProofs(restoreChooseFocus=false) {
-    const locked=transferBusy();
+    const locked=transferBusy(),refreshing=libraryRefresh==="pending";
     for (const row of find("#model-library-results")?.querySelectorAll("[data-model-owned]")??[]) {
       const handle=row.dataset.modelOwned;
       const proof=proofs.get(handle);
@@ -429,7 +429,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       const label=checking?(cancel==="accepted"?"Cancel requested…"
         :cancel==="pending"?"Requesting cancellation…":"Cancel file check"):"Verify files";
       if(button.textContent!==label)button.textContent=label;
-      const ariaDisabled=String(checking?Boolean(cancel):locked);
+      const ariaDisabled=String(checking?Boolean(cancel):locked||refreshing);
       if(button.getAttribute("aria-disabled")!==ariaDisabled)button.setAttribute("aria-disabled",ariaDisabled);
       const choose=row.querySelector('[data-model-action="choose"]');
       if (choose) {
@@ -437,8 +437,17 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
         const restore=restoreChooseFocus&&hidden&&!choose.hidden&&document.activeElement===choose;
         if(choose.hidden!==hidden)choose.hidden=hidden;
         if(choose.disabled!==locked)choose.disabled=locked;
+        const unavailable=String(locked||refreshing);
+        if(choose.getAttribute("aria-disabled")!==unavailable)choose.setAttribute("aria-disabled",unavailable);
         if(restore)button.focus({preventScroll:true});
       }
+    }
+    // Keep reading controls available during a transfer, but never replace
+    // an active check's Cancel control or overlap an automatic page read.
+    const busy=String(refreshing||Boolean(verification));
+    for(const button of find("#model-library-results")?.querySelectorAll(
+      '[data-model-action="next-page"],[data-model-action="previous-page"],[data-model-action="refresh-current"]')??[]){
+      if(button.getAttribute("aria-disabled")!==busy)button.setAttribute("aria-disabled",busy);
     }
   }
 
@@ -476,15 +485,61 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
         :"No managed model files are recorded here. Start by finding a model in the marketplace.")+'</p>';
     return pager+legacyNote+results+'<div class="actions">'+action("Refresh library","refresh-current","ghost")+'</div>';
   }
+  function renderLibraryStatus() {
+    if (mounted?.route!=="models") return;
+    if(tab!=="installed"||store!=="ready"){note("#model-store-status","");return;}
+    const page="Page "+(libraryPage.history.length+1)+" · "+table.length+" models shown · "+localBytes()+" in listed files";
+    const refresh=libraryRefresh==="pending"?" · Refreshing the first page after download."
+      :libraryRefresh==="error"?" · The model was saved, but the first page could not be refreshed. Use Refresh library to retry.":"";
+    note("#model-store-status",page+refresh);
+  }
   function renderLibrary() {
     if (mounted?.route!=="models") return;
     for (const group of tabs) find('[data-model-action="'+group+'"]').setAttribute("aria-pressed",String(tab===group));
     note("#model-library-title",tab==="installed"?"Installed models":"Downloads this session");
-    note("#model-store-status",tab==="installed"&&store==="ready"
-      ?"Page "+(libraryPage.history.length+1)+" · "+table.length+" models shown · "+localBytes()+" in listed files":"");
     renderLaunchAvailability();
     write("#model-library-results",libraryMarkup());
+    renderLibraryStatus();
     renderProofs();
+  }
+  function libraryControls(row) {
+    // One pinned record disclosure, its nested file details, then the two
+    // owned actions. The file-check button keeps its identity while stopping.
+    return [...row.querySelectorAll("summary"),row.querySelector('[data-model-action="verify"],[data-model-action="cancel-verify"]'),
+      row.querySelector('[data-model-action="choose"]')];
+  }
+  function captureLibraryView(previous) {
+    const results=find("#model-library-results");
+    const active=document.activeElement;
+    const items=new Map(previous.map(item=>[item.handle,item]));
+    const rows=new Map();
+    for (const row of results?.querySelectorAll("[data-model-owned]")??[]) {
+      const item=items.get(row.dataset.modelOwned);
+      if(!item)continue;
+      const open=[...row.querySelectorAll("details")].map(detail=>detail.open);
+      const focus=libraryControls(row).indexOf(active);
+      if(open.includes(true)||focus!==-1)rows.set(item.handle,{item,open,focus});
+    }
+    return {mount:mounted,active:results?.contains(active)?active:null,
+      refresh:active===results?.querySelector('[data-model-action="refresh-current"]'),rows};
+  }
+  function restoreLibraryView(saved) {
+    if(!saved||mounted!==saved.mount||tab!=="installed")return;
+    const items=new Map(table.map(item=>[item.handle,item]));
+    let target=saved.refresh?find('[data-model-action="refresh-current"]'):null;
+    for (const row of find("#model-library-results")?.querySelectorAll("[data-model-owned]")??[]) {
+      const prior=saved.rows.get(row.dataset.modelOwned),item=items.get(row.dataset.modelOwned);
+      if(!prior||!item||item.repo!==prior.item.repo||item.revision!==prior.item.revision||
+         item.license!==prior.item.license||!sameAsset(item.variant,prior.item.variant))continue;
+      row.querySelectorAll("details").forEach((detail,index)=>{if(prior.open[index])detail.open=true;});
+      if(prior.focus!==-1)target=libraryControls(row)[prior.focus];
+    }
+    // Only reclaim focus that this exact replacement retired. An outside
+    // move (even a synchronous one during replacement) gets no handoff.
+    const active=document.activeElement;
+    if(!saved.active||(active!==saved.active&&active!==document.body))return;
+    if(!target||target.disabled||target.closest("[hidden]"))target=find("#model-library-title");
+    target?.focus({preventScroll:true});
   }
   function transferMarkup(job) {
     const tick=job.tick;
@@ -525,12 +580,20 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
   }
 
   async function readLibrary(target={cursor:null,history:[],focus:false}) {
-    if (storeAttempt) return;
+    if (storeAttempt||verification) return;
     const started={};
+    const retain=target.keepPage===true&&store==="ready";
     storeAttempt=started;
     libraryRetry=target;
-    store="loading";
-    renderLibrary();
+    let saved=null;
+    if(retain){
+      libraryRefresh="pending";
+      renderLibraryStatus();renderProofs();
+    } else {
+      libraryRefresh=null;
+      store="loading";
+      renderLibrary();
+    }
     try {
       const raw=await safeCall("model_list_owned",{request:{cursor:target.cursor}});
       if (storeAttempt!==started) return;
@@ -539,18 +602,25 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
         const proof=proofs.get(item.handle);
         if (proof&&!sameAsset(proof.variant,item.variant)) proofs.delete(item.handle);
       }
+      if(retain&&mounted?.route==="models"&&tab==="installed")saved=captureLibraryView(table);
       table=page.items;
       libraryPage={cursor:target.cursor,history:target.history,next:page.next,legacyLimit:page.legacyLimit};
-      store="ready";
+      libraryRefresh=null;store="ready";
     } catch {
       if (storeAttempt!==started) return;
-      store="error";
+      if(retain)libraryRefresh="error";
+      else store="error";
     } finally {
       if (storeAttempt===started) {
         storeAttempt=null;
-        renderLibrary();
-        if (target.focus&&mounted?.route==="models"&&tab==="installed"&&document.activeElement===document.body) {
-          find(store==="error"?'[data-model-action="refresh"]':"#model-library-title")?.focus();
+        if(retain){
+          if(saved){renderLibrary();restoreLibraryView(saved);}
+          else {renderLibraryStatus();renderProofs();}
+        } else {
+          renderLibrary();
+          if(target.focus&&mounted?.route==="models"&&tab==="installed"&&document.activeElement===document.body) {
+            find(store==="error"?'[data-model-action="refresh"]':"#model-library-title")?.focus();
+          }
         }
       }
     }
@@ -692,6 +762,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     renderTransfer();renderLibrary();
     find("#model-transfer")?.scrollIntoView({block:"nearest"});
     announce("Model download started.");
+    let refreshOpenLibrary=false;
     try {
       const progress=channel();
       progress.onmessage=value=>{
@@ -707,9 +778,10 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       proofs.set(saved.handle,{status:"verified",variant:saved.variant});
       storeAttempt=null;
       last={kind:"ready",target,message:"Verified model files were saved. Choose Show installed models to find them."};
-      // A new handle can sort before the current cursor, so refresh from
-      // the first page instead of splicing it into a possibly full page.
-      store="idle";
+      // A new handle can sort before the current cursor. Keep an already
+      // open page usable until its replacement first page is verified.
+      refreshOpenLibrary=mounted?.route==="models"&&tab==="installed"&&store==="ready";
+      if(!refreshOpenLibrary){store="idle";libraryRefresh=null;}
       announce("Verified model files saved.");
     } catch (error) {
       const message=failure(error,"The download did not finish. Review the same pinned files to check for a resumable partial.");
@@ -719,8 +791,12 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       if (operation===job) {
         const cancelWasFocused=find("#model-transfer")?.contains(document.activeElement);
         operation=null;
-        renderTransfer();renderLibrary();
-        if (mounted?.route==="models"&&tab==="installed"&&store==="idle") void readLibrary();
+        renderTransfer();
+        if(refreshOpenLibrary)void readLibrary({cursor:null,history:[],keepPage:true});
+        else if(mounted?.route==="models"&&tab==="installed"){
+          if(store==="idle")void readLibrary();
+          else renderProofs(); // A failed or cancelled transfer did not replace the stored page.
+        } else renderLibrary();
         if (cancelWasFocused) {
           (mounted?.route==="models"?find('[data-model-action="downloads"]')
             :find('[data-model-action="review"]')??find("#model-details-title"))?.focus({preventScroll:true});
@@ -743,7 +819,8 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     }
   }
   async function requestVerificationCancel(run) {
-    const accepted=await safeCall("model_cancel_verify",{id:run.id}).catch(()=>null);
+    const accepted=await Promise.resolve().then(()=>verification===run
+      ?invoke("model_cancel_verify",{id:run.id}):null).catch(()=>null);
     if(verification!==run)return;
     if(accepted===true)run.cancel="accepted";
     else {
@@ -775,7 +852,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
   }
   async function verifyFiles(handle) {
     const item=table.find(model=>model.handle===handle);
-    if (!item||store!=="ready"||transferBusy()) return;
+    if (!item||store!=="ready"||libraryRefresh==="pending"||transferBusy()) return;
     const run={handle,id:null,cancel:null,cancelUncertain:false,cancelError:"",abandoned:false};
     verification=run;
     proofs.delete(handle);
@@ -790,7 +867,9 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       const raw=await safeCall("model_verify",{handle,events});
       if(run.abandoned)return;
       const checked=owned(raw);
-      requireFacts(run.id&&checked.handle===handle&&checked.repo===item.repo&&checked.revision===item.revision
+      // The exact result belongs to this Invoke, not to the independently
+      // delivered ID used only for canceling the active native read.
+      requireFacts(checked.handle===handle&&checked.repo===item.repo&&checked.revision===item.revision
         &&checked.license===item.license&&checked.integrity==="verified"&&sameAsset(checked.variant,item.variant));
       if(run.cancel||run.cancelUncertain) {
         // Only a definite refusal with no earlier uncertainty permits this
@@ -815,7 +894,8 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
   }
   function localLaunch(handle,button) {
     if(mounted?.route!=="models"||tab!=="installed"||!mounted.node.contains(button)||
-      button.hidden||button.disabled||launchAvailability!==true||!launchModel||store!=="ready"||transferBusy())return;
+      button.hidden||button.disabled||launchAvailability!==true||!launchModel||store!=="ready"||
+      libraryRefresh==="pending"||transferBusy())return;
     const item=table.find(model=>model.handle===handle);
     if(!item||proofs.get(handle)?.status!=="verified")return;
     // Check the current route and target synchronously with the verified choice.
@@ -851,7 +931,10 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       case "estimate":void readEstimate();break;
       case "refresh":void readLibrary({...libraryRetry,cursor:libraryRetry?.cursor??null,history:libraryRetry?.history??[],focus:true});break;
       case "refresh-current":
-        if (store==="ready") void readLibrary({cursor:libraryPage.cursor,history:libraryPage.history,focus:true});
+        if(store==="ready") {
+          if(libraryRefresh==="error")void readLibrary(libraryRetry);
+          else void readLibrary({cursor:libraryPage.cursor,history:libraryPage.history,focus:true});
+        }
         break;
       case "previous-page":{
         const {history}=libraryPage;

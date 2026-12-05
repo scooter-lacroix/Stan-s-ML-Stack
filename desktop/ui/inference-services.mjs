@@ -502,7 +502,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     paintSelection();
   }
   function cancelRuntime(check) {
-    if(!check)return;
+    if(!check||check.settled)return;
     if(check.awaitingResult){
       // Closing a pending Save review moves the same exact check's feedback
       // to the inventory. It never retries a rejected cancellation.
@@ -514,7 +514,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     showRuntimeCancellation(check,"Cancel requested. Waiting for the file check to finish.");
     if(!check.id||check.cancelSent)return;
     check.cancelSent=true;
-    void Promise.resolve().then(()=>invoke("inference_runtime_cancel",{id:check.id})).then(accepted=>{
+    void Promise.resolve().then(()=>check.settled?null:invoke("inference_runtime_cancel",{id:check.id})).then(accepted=>{
       if(check!==runtimeCheck||accepted===true)return;
       if(accepted!==false)throw new Error("Unrecognized runtime cancellation reply");
       // No eligible active check matched the exact ID. Its original command
@@ -539,21 +539,23 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   }
   async function readVerifiedRuntime(kind) {
     if(runtimeCheck)return {error:"A runtime file check is already in progress."};
-    const check={kind,id:null,cancelling:false,cancelSent:false,discard:false,awaitingResult:false};
+    const check={kind,id:null,cancelling:false,cancelSent:false,discard:false,awaitingResult:false,settled:false};
     runtimeCheck=check;
     runtimeNote="Checking the exact installed files…";
     paintSelection();
     try {
       const events=createChannel();
       events.onmessage=value=>{
-        if(check.id||!serviceKey(value?.id))return;
+        if(check.settled||check.id||!serviceKey(value?.id))return;
         check.id=value.id;
         if(check.discard)cancelRuntime(check);
       };
       const raw=await invoke("inference_runtime_verify",{events});
       if(runtimeCheck!==check)return {};
       const [verified]=decodeServiceInventory({backends:[raw]})??[];
-      if(!check.id||verified?.backend!=="rustyLlama"||verified.state!=="available"||
+      // The result belongs to this Invoke. The independent channel only
+      // supplies the exact ID for Cancel and may be delivered later.
+      if(verified?.backend!=="rustyLlama"||verified.state!=="available"||
           verified.provenance?.verification!=="pinnedArtifact"||!verified.provenance.artifactSha256) {
         runtimeNote="The runtime did not return a verified file receipt.";
         return {error:runtimeNote};
@@ -571,6 +573,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       runtimeNote=displayError(error,"Runtime file verification could not finish.");
       return {error:runtimeNote};
     } finally {
+      check.settled=true;
       if(runtimeCheck===check){runtimeCheck=null;paintSelection();}
     }
   }
