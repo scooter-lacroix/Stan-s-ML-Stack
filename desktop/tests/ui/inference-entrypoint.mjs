@@ -254,8 +254,8 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     const fileCheckReply=(kind,events,id,value)=>{
       if(api.holdFileReply!==kind){events.onmessage({id});return value;}
       api.holdFileReply=null;
-      return new Promise(resolve=>{
-        api.heldFileReply={kind,id,finish:()=>resolve(value),sendId:()=>events.onmessage({id})};
+      return new Promise((resolve,reject)=>{
+        api.heldFileReply={kind,id,finish:()=>resolve(value),fail:()=>reject({code:"integrity"}),sendId:()=>events.onmessage({id})};
       });
     };
     window.__TAURI__={core:{Channel:class{},async invoke(name,args){
@@ -1283,8 +1283,25 @@ try{
       await check.press("Enter");
       await page.waitForFunction(()=>window.inferenceQa.heldFileReply?.kind==="model");
     }
-    async function finishBeforeHint(expected){
-      await page.evaluate(()=>window.inferenceQa.heldFileReply.finish());
+    async function finishBeforeHint(expected,fail=false){
+      assert.equal(await result.getAttribute("role"),"status");
+      await result.evaluate((local,failed)=>{
+        const global=document.querySelector("#announcement");
+        const changes={local:[],global:[]};
+        const watch=(node,values)=>{
+          const observer=new MutationObserver(()=>values.push(node.textContent));
+          observer.observe(node,{childList:true,subtree:true});
+          return observer;
+        };
+        const witnesses=[watch(local,changes.local),watch(global,changes.global)];
+        window.inferenceQa.readCheckFeedback=()=>{
+          witnesses.forEach(observer=>observer.disconnect());
+          delete window.inferenceQa.readCheckFeedback;
+          return changes;
+        };
+        const held=window.inferenceQa.heldFileReply;
+        if(failed)held.fail();else held.finish();
+      },fail);
       await result.filter({hasText:expected}).waitFor();
       assert.equal(await result.textContent(),expected);
       await page.evaluate(async()=>{
@@ -1294,6 +1311,7 @@ try{
       assert.equal(await result.textContent(),expected);
       assert.equal(await focused(check),true);
       assert.deepEqual(await calls(page,cancel),[]);
+      assert.deepEqual(await page.evaluate(()=>window.inferenceQa.readCheckFeedback()),{local:[expected],global:[]});
     }
     await begin();
     await finishBeforeHint("Files verified this session.");
@@ -1303,7 +1321,10 @@ try{
     await result.filter({hasText:"Requesting cancellation"}).waitFor();
     await finishBeforeHint("The file check finished before cancellation was confirmed. Verify again to use its result.");
     assert.equal(await choose.isVisible(),false);
-    assert.deepEqual(await calls(page,invoke),[[invoke,{handle}],[invoke,{handle}]]);
+    await begin();
+    await finishBeforeHint("A file did not match its reviewed digest. It cannot be used. Review the pinned source and try again.",true);
+    assert.equal(await choose.isVisible(),false);
+    assert.deepEqual(await calls(page,invoke),[[invoke,{handle}],[invoke,{handle}],[invoke,{handle}]]);
     assert.deepEqual((await calls(page)).filter(([name])=>/^(inference_service_(review|start)|model_(search|download))/.test(name)),[]);
   });
   await test("first-answer-discovery-is-not-runtime-file-proof",{route:"first-answer",runtimeProofFixture:"detected"},async ({page})=>{

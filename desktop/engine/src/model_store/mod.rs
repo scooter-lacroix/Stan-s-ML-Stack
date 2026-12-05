@@ -31,10 +31,22 @@ const CACHE_ENTRIES: usize = 8;
 const MODEL_VERIFY_BASE: Duration = Duration::from_secs(90);
 const MODEL_VERIFY_BUDGET_BPS: u64 = 16 * 1024 * 1024;
 
+struct PendingReview {
+    plan: DownloadPlan,
+    created: Instant,
+    revoked: bool,
+}
+
+impl PendingReview {
+    fn matches(&self, id: &ReviewId) -> bool {
+        self.plan.review_id == *id && self.created.elapsed() < REVIEW_VALID
+    }
+}
+
 #[derive(Default)]
 struct Session {
     details: VecDeque<ModelDetails>,
-    review: Option<(DownloadPlan, Instant)>,
+    review: Option<PendingReview>,
     active: Option<(ReviewId, Arc<AtomicBool>)>,
 }
 struct Inner {
@@ -196,7 +208,11 @@ impl ModelStore {
                 owned,
                 storage_scope: StorageScope::current(),
             };
-            inner.session()?.review = Some((plan.clone(), Instant::now()));
+            inner.session()?.review = Some(PendingReview {
+                plan: plan.clone(),
+                created: Instant::now(),
+                revoked: false,
+            });
             Ok(plan)
         })
         .await
@@ -218,15 +234,24 @@ impl ModelStore {
         let cancel = Arc::new(AtomicBool::new(false));
         let plan = {
             let mut session = inner.session()?;
+            let matching = session
+                .review
+                .as_ref()
+                .filter(|review| review.matches(&request.review_id));
+            // Cancel and admission share this lock. An accepted cancellation
+            // of the unspent review must stop even a later-arriving invocation
+            // before constructing an HTTP client, staging or acquiring a lease.
+            if matching.is_some_and(|review| review.revoked) {
+                session.review = None;
+                return Err(download::canceled());
+            }
             if session.active.is_some() {
                 return Err(busy());
             }
-            if !session.review.as_ref().is_some_and(|(plan, at)| {
-                plan.review_id == request.review_id && at.elapsed() < REVIEW_VALID
-            }) {
+            if matching.is_none() {
                 return Err(stale());
             }
-            let (plan, _) = session.review.take().ok_or_else(stale)?;
+            let plan = session.review.take().ok_or_else(stale)?.plan;
             if plan.free_bytes < plan.required_bytes {
                 return Err(err(
                     "diskSpace",
@@ -259,12 +284,22 @@ impl ModelStore {
     }
 
     pub fn cancel_download(&self, review_id: &ReviewId) -> Result<bool> {
-        let state = self.inner.session()?;
+        let mut state = self.inner.session()?;
         if let Some((id, cancel)) = &state.active {
             if id == review_id {
                 cancel.store(true, Ordering::Release);
                 return Ok(true);
             }
+        }
+        if let Some(review) = state
+            .review
+            .as_mut()
+            .filter(|review| review.matches(review_id))
+        {
+            // Keep only the current, expiring review. A newer review cannot
+            // inherit this decision, even when it covers the same model.
+            review.revoked = true;
+            return Ok(true);
         }
         Ok(false)
     }

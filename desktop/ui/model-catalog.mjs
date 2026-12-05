@@ -761,7 +761,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     closeApproval();
     renderTransfer();renderLibrary();
     find("#model-transfer")?.scrollIntoView({block:"nearest"});
-    announce("Model download started.");
+    announce("Model download requested.");
     let refreshOpenLibrary=false;
     try {
       const progress=channel();
@@ -869,6 +869,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       const checked=owned(raw);
       // The exact result belongs to this Invoke, not to the independently
       // delivered ID used only for canceling the active native read.
+      // Its owned row already announces the outcome; do not publish it twice.
       requireFacts(checked.handle===handle&&checked.repo===item.repo&&checked.revision===item.revision
         &&checked.license===item.license&&checked.integrity==="verified"&&sameAsset(checked.variant,item.variant));
       if(run.cancel||run.cancelUncertain) {
@@ -878,16 +879,13 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
           :run.cancelUncertain?"The file check finished, but cancellation could not be confirmed. Verify again to use its result."
           :"The file check finished before cancellation was confirmed. Verify again to use its result.";
         proofs.set(handle,{status:"error",variant:item.variant,message});
-        announce(message);
       } else {
         proofs.set(handle,{status:"verified",variant:item.variant});
-        announce("Stored model files verified.");
       }
     } catch (error) {
       if(run.abandoned)return;
       const message=failure(error,"Stored files could not be verified. Inspect the pinned source before downloading again.");
       proofs.set(handle,{status:"error",variant:item.variant,message});
-      announce(message);
     } finally {
       if (verification===run) {verification=null;renderProofs();renderTransfer();}
     }

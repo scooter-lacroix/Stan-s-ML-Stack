@@ -429,11 +429,8 @@ fn serde_never_admits_paths_or_unknown_fields() {
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn review_is_exact_expiring_and_never_downloads_without_explicit_consent() {
-    let temporary = tempfile::tempdir().unwrap();
+async fn private_download_review(store: &ModelStore) -> DownloadPlan {
     let p = plan(&[g(b"llama", 0, 1)]);
-    let desktop = ModelStore::new(temporary.path()).unwrap();
     let details = ModelDetails {
         repo: p.repo.clone(),
         revision: p.revision.clone(),
@@ -445,19 +442,29 @@ async fn review_is_exact_expiring_and_never_downloads_without_explicit_consent()
         variants: vec![p.variant.clone()],
         truncated: false,
     };
-    desktop.inner.session().unwrap().details.push_front(details);
+    store.inner.session().unwrap().details.push_front(details);
     let request = DownloadReviewRequest {
         repo: p.repo,
         revision: p.revision,
         variant_id: p.variant.id.clone(),
     };
+    let review = store.review_download(request).await.unwrap();
+    assert_eq!(review.variant, p.variant);
+    review
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn review_is_exact_expiring_and_never_downloads_without_explicit_consent() {
+    let temporary = tempfile::tempdir().unwrap();
+    let desktop = ModelStore::new(temporary.path()).unwrap();
     assert!(
         desktop.inner.hub.get().is_none(),
         "managed library startup does not initialize HTTP"
     );
     assert!(!temporary.path().join("models-v1").exists());
-    let review = desktop.review_download(request).await.unwrap();
-    assert_eq!(review.variant, p.variant);
+    let review = private_download_review(&desktop).await;
+    let no_transport = desktop.inner.storage.lease().unwrap();
     let unconfirmed = DownloadRequest {
         review_id: review.review_id.clone(),
         confirmed: false,
@@ -474,15 +481,16 @@ async fn review_is_exact_expiring_and_never_downloads_without_explicit_consent()
         review_id: ReviewId::from_digest(&"0".repeat(64)),
         confirmed: true,
     };
+    assert!(!desktop.cancel_download(&unknown.review_id).unwrap());
     assert_eq!(
         desktop.download(unknown, |_| true).await.unwrap_err().code,
         "reviewRequired"
     );
-    assert!(!desktop.cancel_download(&review.review_id).unwrap());
     {
         let mut session = desktop.inner.session().unwrap();
-        session.review.as_mut().unwrap().1 = Instant::now() - REVIEW_VALID;
+        session.review.as_mut().unwrap().created = Instant::now() - REVIEW_VALID;
     }
+    assert!(!desktop.cancel_download(&review.review_id).unwrap());
     assert_eq!(
         desktop
             .download(
@@ -497,6 +505,7 @@ async fn review_is_exact_expiring_and_never_downloads_without_explicit_consent()
             .code,
         "reviewRequired"
     );
+    drop(no_transport);
     assert!(desktop
         .list_owned(OwnedModelsRequest::default())
         .await
@@ -506,7 +515,7 @@ async fn review_is_exact_expiring_and_never_downloads_without_explicit_consent()
     let advice = desktop
         .recommend(
             RecommendRequest {
-                variant_id: p.variant.id,
+                variant_id: review.variant.id,
                 context_tokens: 8192,
             },
             RuntimeFacts {
@@ -882,4 +891,139 @@ async fn comparison_uses_only_the_cached_revision_and_never_creates_a_store_or_t
     assert!(app.inner.hub.get().is_none());
     assert!(app.inner.session().unwrap().review.is_none());
     assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancel_download_revokes_a_fresh_review_before_the_worker_is_polled() {
+    use std::sync::atomic::AtomicUsize;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = ModelStore::new(directory.path()).unwrap();
+    let review = private_download_review(&store).await;
+    // A benign second store lease prevents accidental transport/staging
+    // even on the unfixed implementation; it encounters "busy" downstream.
+    let other_store_lease = store.inner.storage.lease().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let worker_count = count.clone();
+    let download = store.download(
+        DownloadRequest {
+            review_id: review.review_id.clone(),
+            confirmed: true,
+        },
+        move |_| {
+            worker_count.fetch_add(1, Ordering::Relaxed);
+            false
+        },
+    );
+    let accepted = store.cancel_download(&review.review_id).unwrap();
+    let duplicate = store.cancel_download(&review.review_id).unwrap();
+    let outcome = download.await.unwrap_err();
+    assert_eq!(
+        (
+            accepted,
+            duplicate,
+            outcome.code,
+            store.inner.hub.get().is_some()
+        ),
+        (true, true, "cancelled", false)
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    assert!(!store
+        .inner
+        .storage
+        .stage(&review.variant.id.handle())
+        .exists());
+    assert!(!store.cancel_download(&review.review_id).unwrap());
+    assert_eq!(
+        store
+            .download(
+                DownloadRequest {
+                    review_id: review.review_id,
+                    confirmed: true
+                },
+                |_| false
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "reviewRequired"
+    );
+    drop(other_store_lease);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn revoking_a_review_never_stops_an_unrelated_active_worker_or_a_newer_review() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ModelStore::new(directory.path()).unwrap();
+    let prior = private_download_review(&store).await;
+    let no_transport = store.inner.storage.lease().unwrap();
+    let active_id = ReviewId::from_digest(&"1".repeat(64));
+    let active_flag = Arc::new(AtomicBool::new(false));
+    // The session has another exact active ticket; no worker or socket is
+    // created. A cancellation of the pending review cannot borrow that flag.
+    store.inner.session().unwrap().active = Some((active_id.clone(), active_flag.clone()));
+    assert!(store.cancel_download(&prior.review_id).unwrap());
+    assert!(!active_flag.load(Ordering::Acquire));
+    assert_eq!(
+        store
+            .download(
+                DownloadRequest {
+                    review_id: prior.review_id.clone(),
+                    confirmed: true
+                },
+                |_| false
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "cancelled"
+    );
+    {
+        let state = store.inner.session().unwrap();
+        assert_eq!(state.active.as_ref().unwrap().0, active_id);
+    }
+    assert!(store.cancel_download(&active_id).unwrap());
+    assert!(active_flag.load(Ordering::Acquire));
+    store.inner.session().unwrap().active = None;
+    drop(no_transport);
+    let superseded = private_download_review(&store).await;
+    assert!(store.cancel_download(&superseded.review_id).unwrap());
+    let newer = private_download_review(&store).await;
+    let _no_transport = store.inner.storage.lease().unwrap();
+    assert_ne!(prior.review_id, newer.review_id);
+    assert_ne!(superseded.review_id, newer.review_id);
+    assert!(!store.cancel_download(&prior.review_id).unwrap());
+    assert!(!store.cancel_download(&superseded.review_id).unwrap());
+    assert_eq!(
+        store
+            .download(
+                DownloadRequest {
+                    review_id: superseded.review_id,
+                    confirmed: true
+                },
+                |_| false
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "reviewRequired"
+    );
+    assert!(
+        !store
+            .inner
+            .session()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap()
+            .revoked
+    );
+    assert!(store.inner.hub.get().is_none());
+    assert!(!store
+        .inner
+        .storage
+        .stage(&newer.variant.id.handle())
+        .exists());
 }
