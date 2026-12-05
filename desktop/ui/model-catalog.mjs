@@ -9,6 +9,12 @@ const formats = Object.freeze({gguf:"GGUF",safetensors:"Safetensors",unknown:"Fo
 const accessLabels = Object.freeze({public:"Public",gated:"Requires publisher access",unverified:"Access not confirmed"});
 const storageNames=Object.freeze({appLocalData:"This app’s Windows Local AppData",appUserData:"This app’s Linux user data"});
 const phases = Object.freeze({downloading:"Downloading files",verifying:"Checking file integrity",complete:"Finalizing local record"});
+const cancelFeedback=Object.freeze({
+  accepted:"Cancel requested; waiting for the runtime.",
+  refused:"The runtime did not accept cancellation. The transfer may already be finishing.",
+  unknown:"Cancellation could not be confirmed. The transfer may still be running.",
+  refusedAfterUnknown:"The runtime did not accept this retry. The earlier cancellation request is still unconfirmed."
+});
 const failures = Object.freeze({
   cancelled:"Download canceled. Review the same files again to check whether a saved partial can resume.",
   verifyCancelled:"File check canceled. No new verification was recorded.",
@@ -541,15 +547,23 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     if(!target||target.disabled||target.closest("[hidden]"))target=find("#model-library-title");
     target?.focus({preventScroll:true});
   }
+  const cancelLocked=job=>job.cancelPending||job.cancelReply==="accepted";
+  const cancelLabel=job=>job.cancelReply&&job.cancelReply!=="accepted"?"Retry cancellation":"Cancel download";
+  function transferStage(job) {
+    if(job.cancelPending)return "Waiting for cancellation…";
+    if(job.cancelReply==="accepted")return cancelFeedback.accepted;
+    const stage=job.tick?phases[job.tick.stage]:"Preparing download";
+    return job.cancelReply?stage+". "+cancelFeedback[job.cancelReply]:stage;
+  }
   function transferMarkup(job) {
     const tick=job.tick;
     const progress = tick?'<progress aria-label="Download bytes" max="'+tick.totalBytes+'" value="'+tick.bytes+'"></progress>'
       :'<progress aria-label="Download bytes"></progress>';
-    return '<h2>'+esc(job.target.repo)+'</h2><p id="model-transfer-stage" role="status">'+esc(job.cancelPending
-      ?"Waiting for cancellation…":job.cancelled?"Cancel requested; waiting for the runtime.":tick?phases[tick.stage]:"Preparing download")+'</p>'
+    return '<h2>'+esc(job.target.repo)+'</h2><p id="model-transfer-stage" role="status">'+esc(transferStage(job))+'</p>'
       +'<div id="model-transfer-progress">'+progress+'</div><p id="model-transfer-bytes" class="small-copy">'
       +(tick?size(tick.bytes)+" of "+size(tick.totalBytes)+(tick.resumedBytes?" · "+size(tick.resumedBytes)+" resumed":""):"")+'</p>'
-      +action("Cancel download","cancel","secondary");
+      +'<button type="button" class="button secondary" data-model-action="cancel" aria-disabled="'
+      +cancelLocked(job)+'">'+cancelLabel(job)+'</button>';
   }
   function renderTransfer() {
     const panel=find("#model-transfer");
@@ -562,7 +576,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     setDisabled('[data-model-action="resume"]',transferBusy());
   }
   function renderProgress(job) {
-    if (job!==operation||!mounted) return;
+    if (job!==operation||!mounted||mounted.hash!==location.hash) return;
     renderTransfer();
     const tick=job.tick;
     const progress=find("#model-transfer-progress progress");
@@ -571,12 +585,19 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       if (!progress.hasAttribute("value")||progress.value!==tick.bytes) progress.value=tick.bytes;
       note("#model-transfer-bytes",size(tick.bytes)+" of "+size(tick.totalBytes)+(tick.resumedBytes?" · "+size(tick.resumedBytes)+" resumed":""));
     }
-    note("#model-transfer-stage",job.cancelPending?"Waiting for cancellation…":job.cancelled
-      ?"Cancel requested; waiting for the runtime.":tick?phases[tick.stage]:"Preparing download");
-    // Keep focused cancel control in the tree whilst its request settles.
+    note("#model-transfer-stage",transferStage(job));
+  }
+  function renderCancellation(job) {
+    if(!mounted||mounted.hash!==location.hash)return false;
+    renderProgress(job);
+    // Keep the same possible focus owner; change its accessible name and
+    // admission only on a Cancel transition, not on every byte count.
     const cancel=find('[data-model-action="cancel"]');
-    const disabled=String(job.cancelPending||job.cancelled);
+    const disabled=String(cancelLocked(job)),label=cancelLabel(job);
     if (cancel&&cancel.getAttribute("aria-disabled")!==disabled) cancel.setAttribute("aria-disabled",disabled);
+    if (cancel&&cancel.textContent!==label) cancel.textContent=label;
+    const status=mounted.transfer===job?find("#model-transfer-stage"):null;
+    return Boolean(status?.isConnected&&!status.closest('[hidden],[inert],[aria-hidden="true"]'));
   }
 
   async function readLibrary(target={cursor:null,history:[],focus:false}) {
@@ -756,7 +777,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
     const consent=find("#model-download-consent");
     if (!active?.modal.open||!active.canDownload||!consent?.checked||transferBusy()) return;
     const {receipt,target}=active;
-    const job={target,reviewId:receipt.reviewId,tick:null,cancelPending:false,cancelled:false};
+    const job={target,reviewId:receipt.reviewId,tick:null,cancelPending:false,cancelReply:null};
     operation=job;last=null;
     closeApproval();
     renderTransfer();renderLibrary();
@@ -806,17 +827,19 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
   }
   async function cancelTransfer() {
     const job=operation;
-    if (!job||job.cancelPending||job.cancelled) return;
-    job.cancelPending=true;renderProgress(job);
-    try {
-      const accepted=await safeCall("model_cancel_download",{reviewId:job.reviewId});
-      if (operation===job&&accepted===true) job.cancelled=true;
-      else if (operation===job) announce("The runtime has not confirmed cancellation.");
-    } catch {
-      if (operation===job) announce("Could not request cancellation. The transfer may still be running.");
-    } finally {
-      if (operation===job) {job.cancelPending=false;renderProgress(job);}
-    }
+    if (!job||cancelLocked(job)) return;
+    job.cancelPending=true;renderCancellation(job);
+    const accepted=await Promise.resolve().then(()=>operation===job
+      ?invoke("model_cancel_download",{reviewId:job.reviewId}):null).catch(()=>null);
+    if(operation!==job)return;
+    const earlierUnknown=job.cancelReply==="unknown"||job.cancelReply==="refusedAfterUnknown";
+    job.cancelReply=accepted===true?"accepted":accepted===false
+      ?earlierUnknown?"refusedAfterUnknown":"refused":"unknown";
+    job.cancelPending=false;
+    // The current transfer panel owns the announcement whenever it can show
+    // this exact job. Departing, off-route or hidden panels cannot announce it.
+    if(!renderCancellation(job))
+      announce(cancelFeedback[job.cancelReply]+" Open Model Library to see the current transfer.");
   }
   async function requestVerificationCancel(run) {
     const accepted=await Promise.resolve().then(()=>verification===run
@@ -1013,7 +1036,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel}=
       if (!routes.has(route)||mounted?.node===node&&mounted.route===route) return;
       unmount();
       const events=new AbortController(), options={signal:events.signal};
-      mounted={node,route,events,transfer:null};
+      mounted={node,route,events,transfer:null,hash:location.hash};
       node.innerHTML=shell(route);
       for (const [name,handler] of [["click",onClick],["change",onChange],["submit",onSubmit]]) node.addEventListener(name,handler,options);
       // Native close events may be queued after a subsequent keypress. Release

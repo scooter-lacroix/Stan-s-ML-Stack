@@ -386,38 +386,69 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     status(moveFocus?"":"Review ready. Continue to the review below.");
     sync();
   }
-  function showReport(){
-    const node=get("results");if(!node)return;
-    const current=target();
-    node.hidden=!report;
-    if(!report){node.replaceChildren();return;}
-    const targetMatches=matchesReportTarget(current,report.target);
-    const canApply=targetMatches&&latestProfileRunId===report.id;
-    const readings=caseEvidence(report);
-    const hasCandidate=readings.some(({entry,complete})=>entry.kind==="candidate"&&complete);
-    const profileNote=!current?"No verified model and runtime is available to recheck this report. Profiles cannot be applied.":
-      !targetMatches?"The currently selected model or runtime no longer matches this report. Profiles cannot be applied.":
-      hasCandidate&&!canApply?(latestProfileRunId===undefined?
-        "This report is readable, but its profile eligibility is unconfirmed. Use Refresh eligible models to check, or run a new comparison.":
-        "This is a historical report. Run a new comparable benchmark before applying a profile."):"";
-    const {promptTokens,generateTokens}=report.workload;
-    node.innerHTML='<h2 tabindex="-1" id="tuning-results-title">'+(report.cancelled?"Canceled benchmark":"Benchmark results")
-      +'</h2><p>'+esc(report.target.model)+" · "+esc(report.target.runtime)+" · "+esc(report.target.device)+'</p>'
+  function mountReport(node,receipt){
+    const readings=caseEvidence(receipt);
+    const {promptTokens,generateTokens}=receipt.workload;
+    node.innerHTML='<h2 tabindex="-1" id="tuning-results-title">'+(receipt.cancelled?"Canceled benchmark":"Benchmark results")
+      +'</h2><p>'+esc(receipt.target.model)+" · "+esc(receipt.target.runtime)+" · "+esc(receipt.target.device)+'</p>'
       +'<p class="quiet">Requested workload: '+promptTokens+' prompt tokens and '+generateTokens
         +(generateTokens===1?' output token. One-token results cannot show sustained throughput.':' output tokens. Rates describe requests of these lengths only.')
         +(generateTokens>1&&promptTokens+generateTokens<standardContext?' Short requests do not establish sustained throughput.':'')+'</p>'
       +tradeoffs(readings)
       +'<details><summary>Exact model, runtime, hardware and environment fingerprints</summary><dl class="tuning-fingerprint">'
-      +fingerprints.map(key=>'<div><dt>'+fingerprintLabels[key]+'</dt><dd><code>'+esc(report.target.fingerprint[key])+'</code></dd></div>').join("")+'</dl>'
+      +fingerprints.map(key=>'<div><dt>'+fingerprintLabels[key]+'</dt><dd><code>'+esc(receipt.target.fingerprint[key])+'</code></dd></div>').join("")+'</dl>'
       +'<p class="quiet">The model receipt identifies the source revision and file manifest. The runtime checks each model file separately; this digest is not a weight-file hash.</p></details>'
       +'<p class="quiet">Median and observed range, not a guarantee. Rates based on backend timings are shown only when present. Request timings exclude model load and warmup. Worker peak RAM includes both.</p>'
-      +(profileNote?'<p class="quiet">'+esc(profileNote)+'</p>':"")
-      +readings.map((reading,index)=>{const {entry,complete}=reading;return '<article class="tuning-case"><h3>'+esc(cases[entry.kind]??"Case")+' · '+esc(statuses[entry.status]??"Not verified")
-        +'</h3><p>'+esc(settings(entry.profile))+'</p><p class="quiet">'+entry.samples.length+' of '+report.workload.repeats+' measured samples.'
+      +'<p class="quiet" id="tuning-report-eligibility" hidden></p>'
+      +readings.map((reading,index)=>{const {entry,complete}=reading;return '<article class="tuning-case"'
+        +(entry.kind==="candidate"&&complete?' data-tuning-profile-candidate="'+index+'"':"")+'><h3>'+esc(cases[entry.kind]??"Case")+' · '+esc(statuses[entry.status]??"Not verified")
+        +'</h3><p>'+esc(settings(entry.profile))+'</p><p class="quiet">'+entry.samples.length+' of '+receipt.workload.repeats+' measured samples.'
         +(entry.reason?" "+esc(reasons[entry.reason]??"The worker did not return a verified result."):"")
         +(!complete&&entry.status==="completed"?" Not comparable at the requested token lengths or baseline.":"")+'</p>'
         +(entry.kind==="baseline"?"":comparison(reading,readings[0]))+metricMarkup(entry)+evidenceSamples(entry)
-        +(canApply&&entry.kind==="candidate"&&complete?action("apply","Review this measured profile","ghost",index):"")+'</article>';}).join("");
+        +'</article>';}).join("");
+    return {receipt,note:node.querySelector("#tuning-report-eligibility"),candidates:[...node.querySelectorAll("[data-tuning-profile-candidate]")],
+      canApply:false};
+  }
+  function syncReportEligibility(visit,rendered) {
+    const {receipt,note,candidates}=rendered,current=target();
+    const targetMatches=matchesReportTarget(current,receipt.target);
+    const canApply=targetMatches&&latestProfileRunId===receipt.id;
+    const message=!current?"No verified model and runtime is available to recheck this report. Profiles cannot be applied.":
+      !targetMatches?"The currently selected model or runtime no longer matches this report. Profiles cannot be applied.":
+      candidates.length&&!canApply?(latestProfileRunId===undefined?
+        "This report is readable, but its profile eligibility is unconfirmed. Use Refresh eligible models to check, or run a new comparison.":
+        "This is a historical report. Run a new comparable benchmark before applying a profile."):"";
+    if(note.textContent!==message)note.textContent=message;
+    if(note.hidden!==!message)note.hidden=!message;
+    if(rendered.canApply===canApply)return;
+    rendered.canApply=canApply;
+    const priorFocus=!canApply&&document.hasFocus()?document.activeElement:null;
+    let removedFocusedAction=false;
+    for(const candidate of candidates) {
+      if(canApply)candidate.insertAdjacentHTML("beforeend",action("apply","Review this measured profile","ghost",candidate.dataset.tuningProfileCandidate));
+      else {
+        const button=candidate.querySelector('[data-tuning-action="apply"]');
+        if(button&&button===priorFocus)removedFocusedAction=true;
+        button?.remove();
+      }
+    }
+    if(removedFocusedAction&&sameVisit(visit)&&document.activeElement===document.body){
+      const title=get("results-title");
+      title?.focus({preventScroll:true});
+      revealFocus(title);
+    }
+  }
+  function showReport(){
+    const node=get("results"),visit=mount;
+    if(!node)return;
+    const hidden=!report;
+    if(node.hidden!==hidden)node.hidden=hidden;
+    if(!report){if(visit.renderedReport){node.replaceChildren();visit.renderedReport=null;}return;}
+    // Eligibility can change without any new measurement. Keep the exact
+    // evidence and the user's reading position for this mounted receipt.
+    if(visit.renderedReport?.receipt!==report)visit.renderedReport=mountReport(node,report);
+    syncReportEligibility(visit,visit.renderedReport);
     sync();
   }
   async function load(origin=null){

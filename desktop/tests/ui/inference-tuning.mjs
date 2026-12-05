@@ -51,10 +51,15 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
       cgroupHeadroomBytes:resourceState==="pressure"?0:null,
       cgroupState:resourceState==="unknown"?"unavailable":resourceState==="pressure"?"limited":"noVisibleLimit",
       requiresAcknowledgement:resourceState!=="healthy"};
-    let seq=0,latest=null,recent=null,profile=null,previousProfile=null,active=null,eligible=[target];
+    let seq=0,latest=null,recent=null,profile=null,previousProfile=null,active=null,eligible=[target],pendingInventory=null;
     const fixture=window.tuningFixture={
       empty,calls:[],previews:[],profilePreviews:[],pending:()=>active!==null,
-      refuseNextRun:false,preflightNextRun:false,omitLatestProfileRun:false,
+      refuseNextRun:false,preflightNextRun:false,omitLatestProfileRun:false,holdInventoryOnce:false,
+      inventoryHeld:()=>pendingInventory!==null,
+      releaseInventory(){
+        if(!pendingInventory)throw new Error("No eligible model snapshot held.");
+        const ready=pendingInventory;pendingInventory=null;ready();
+      },
       failAdmitted(message){
         if(!active||!active.preflight)throw new Error("No held benchmark admission.");
         const admitted=active;active=null;admitted.reject(message);
@@ -86,9 +91,12 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
             const forTarget=(id,fingerprint)=>!fixture.empty&&eligible.some(entry=>entry.id===id&&
               JSON.stringify(entry.fingerprint)===JSON.stringify(fingerprint));
             const current=recent&&forTarget(recent.target.id,recent.target.fingerprint)?recent.id:null;
-            return {targets:fixture.empty?[]:eligible.map(copy),profiles:profile&&forTarget(profile.targetId,profile.fingerprint)?[profile]:[],
+            const snapshot={targets:fixture.empty?[]:eligible.map(copy),profiles:profile&&forTarget(profile.targetId,profile.fingerprint)?[profile]:[],
               unavailable:fixture.empty?"noVerifiedTarget":null,
               ...(fixture.empty||fixture.omitLatestProfileRun?{}:{latestProfileRunId:current})};
+            if(!fixture.holdInventoryOnce)return snapshot;
+            fixture.holdInventoryOnce=false;
+            return new Promise(resolve=>{pendingInventory=()=>resolve(snapshot);});
           }
           case "inference_tuning_preview": {
             const {request}=args, selected=eligible.find(item=>item.id===request.targetId);
@@ -696,6 +704,76 @@ async function verifyProfileRunOwnership() {
   } finally {await page.close();}
 }
 
+async function verifyRetainedBenchmarkEvidence() {
+  const page=await open(600,false);
+  try {
+    const action=name=>button(page,name);
+    const review=async value=>{
+      const mode=page.getByRole("combobox",{name:"Test type",exact:true});
+      await mode.press("Home");await mode.press("End");
+      await page.getByRole("checkbox",{name:String(value),exact:true}).press("Space");
+      await action("Review benchmark").press("Enter");
+      await page.getByRole("heading",{name:"Review isolated benchmark",exact:true}).waitFor();
+      await action("Start reviewed benchmark").press("Enter");
+      await page.waitForFunction(()=>window.tuningFixture.pending());
+    };
+    const finish=()=>page.evaluate(()=>window.tuningFixture.finish({cancelled:false}));
+    const result=page.getByRole("region",{name:"Benchmark results",exact:true});
+    const fingerprints=result.locator(":scope > details > summary");
+    const samples=result.getByRole("article").filter({has:page.getByRole("heading",{name:"Candidate · Completed",exact:true})})
+      .locator("summary").filter({hasText:"Observed prompt and output lengths"});
+    const oldApply=action("Review this measured profile");
+    const assertReading=()=>page.evaluate(()=> {
+      const [fingerprints,samples]=window.tuningFixture.reading;
+      return fingerprints.isConnected&&samples.isConnected&&fingerprints.parentElement.open&&
+        samples.parentElement.open&&document.activeElement===samples;
+    });
+    const refreshAndRead=async()=>{
+      await page.evaluate(()=>{window.tuningFixture.holdInventoryOnce=true;});
+      await action("Refresh eligible models").press("Enter");
+      await page.waitForFunction(()=>window.tuningFixture.inventoryHeld());
+      await samples.focus();
+      await page.evaluate(()=>window.tuningFixture.releaseInventory());
+      await page.locator("#tuning-status").filter({hasText:/Checking eligible models/}).waitFor({state:"hidden"});
+      assert.equal(await assertReading(),true);
+    };
+    await model(page).waitFor();
+    await review(4);await finish();await oldApply.waitFor();
+    await fingerprints.press("Enter");await samples.press("Enter");
+    await page.evaluate(()=>{
+      const report=document.querySelector("#tuning-results");
+      const candidate=report.querySelector('[data-tuning-action="apply"]').closest("article");
+      window.tuningFixture.reading=[report.querySelector(":scope > details > summary"),
+        candidate.querySelector(".tuning-samples > summary")];
+    });
+
+    await refreshAndRead();
+    await oldApply.waitFor();
+    await page.evaluate(()=>{window.tuningFixture.preflightNextRun=true;});
+    await review(1);await action("Cancel benchmark").press("Enter");await samples.focus();
+    await page.evaluate(()=>window.tuningFixture.failAdmitted("The benchmark was canceled."));
+    await result.getByText(/profile eligibility is unconfirmed/).waitFor();
+    assert.equal(await assertReading(),true);
+    assert.equal(await oldApply.count(),0);
+
+    await refreshAndRead();
+    await result.getByText(/This is a historical report/).waitFor();
+    await page.evaluate(()=>window.tuningFixture.changeIdentity());
+    await refreshAndRead();
+    await result.getByText(/no longer matches this report/).waitFor();
+    assert.equal(await oldApply.count(),0);
+    assert.deepEqual(await page.evaluate(()=>window.tuningFixture.profilePreviews),[]);
+
+    await review(1);await finish();
+    await oldApply.waitFor();
+    assert.equal(await page.evaluate(()=>window.tuningFixture.reading.every(node=>!node.isConnected)),true);
+    assert.equal(await fingerprints.evaluate(node=>node.parentElement.open),false);
+    await oldApply.press("Enter");
+    assert.deepEqual(await page.evaluate(()=>window.tuningFixture.profilePreviews),
+      [{kind:"useCandidate",runId:"tuning-3",caseIndex:1}]);
+  } finally {await page.close();}
+}
+
 async function rewriteTargets(page,targets,tokens) {
   await page.evaluate(targets=>window.tuningFixture.setTargets(targets),targets);
   await button(page,"Refresh eligible models").press("Enter");
@@ -925,6 +1003,7 @@ try {
     }finally{await page.close();}
   }
   await verifyProfileRunOwnership();
+  await verifyRetainedBenchmarkEvidence();
   await verifyLocalEvaluation();
   await verifyVariantAttribution();
   await verifyEvaluationHistoryFreshness();

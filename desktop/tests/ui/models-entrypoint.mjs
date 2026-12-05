@@ -105,7 +105,7 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
   });
   await page.addInitScript(({catalog,platform,sandbox,detail,list,owned,library,failLibrary,paging})=>{
     const qa=window.modelQa={calls:[],violations:[],consent:"normal",mode:"normal",rows:library,failLibrary,wrongPage:false};
-    let download;
+    let download,downloadCancel;
     // Renderer-only metadata. No gigabyte payload is allocated or transferred.
     const sample=(template,id,label,quant,bytes)=>({...template,id,label,bytes,quantization:quant,
       files:[{name:quant+".gguf",bytes,sha256:"a".repeat(64)}]});
@@ -168,6 +168,9 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
         case "model_download":
           if(args.request?.reviewId!=="review-"+"e".repeat(64)||args.request.confirmed!==true||!args.progress?.onmessage)break;
           return new Promise((resolve,reject)=>{download={resolve,reject,progress:args.progress};});
+        case "model_cancel_download":
+          if(!download||downloadCancel||args.reviewId!=="review-"+"e".repeat(64))break;
+          return new Promise((resolve,reject)=>{downloadCancel={resolve,reject};});
         case "model_list_owned": {
           if(qa.holdLibrary)await new Promise(resolve=>{
             if(qa.releaseLibrary)throw Error("Duplicate held Model Library read.");
@@ -190,6 +193,18 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
       }
       throw Error("Unexpected or malformed fixture IPC: "+name);
     }}};
+    qa.downloadCancelPending=()=>!!downloadCancel;
+    qa.replyDownloadCancel=value=>{
+      if(!downloadCancel)throw Error("No pending fixture cancellation.");
+      const pending=downloadCancel;downloadCancel=null;
+      if(value==="lost")pending.reject(Error("Fixture cancellation reply lost."));
+      else pending.resolve(value);
+    };
+    qa.progressDownload=(bytes,stage="downloading")=>{
+      if(!download)throw Error("No requested fixture download.");
+      download.progress.onmessage({reviewId:"review-"+"e".repeat(64),stage,bytes,
+        totalBytes:owned.variant.bytes,resumedBytes:0});
+    };
     qa.finish=(rows=[owned])=>{
       if(!download)throw Error("No requested fixture download.");
       download.progress.onmessage({reviewId:"review-"+"e".repeat(64),stage:"verifying",bytes:owned.variant.bytes,
@@ -602,6 +617,70 @@ try {
     assert.deepEqual(await calls(page,"model_verify"),[["model_verify",{handle:owned.handle}]]);
     await fit(page,"typed-market-flow-owned");
     await evidence(page,"typed-market-flow-owned");
+  });
+
+  await test("download-cancel-retry-keeps-owned-progress-and-truthful-outcome",{width:600,height:480,route:"marketplace"},async({page})=>{
+    await search(page,"sample");
+    await modelResult(page,repo).press("Enter");
+    await role(page,"Review download").press("Enter");
+    const dialog=page.getByRole("dialog");
+    await dialog.getByRole("checkbox").press("Space");
+    await role(dialog,"Download approved files").press("Enter");
+    const transfer=page.getByRole("region",{name:"Current model transfer",exact:true});
+    const status=transfer.getByRole("status");
+    const global=page.locator("#announcement");
+    const progress=transfer.getByRole("progressbar",{name:"Download bytes",exact:true});
+    await status.filter({hasText:"Preparing download"}).waitFor();
+    await page.evaluate(()=>window.modelQa.progressDownload(1024));
+    assert.equal(await progress.getAttribute("value"),"1024");
+
+    const before=await global.textContent();
+    const cancel=role(transfer,"Cancel download"),retry=role(transfer,"Retry cancellation");
+    const startCancel=async button=>{
+      await button.press("Enter");
+      await page.waitForFunction(()=>window.modelQa.downloadCancelPending());
+      await status.filter({hasText:"Waiting for cancellation…"}).waitFor();
+      assert.equal(await button.getAttribute("aria-disabled"),"true");
+    };
+    await startCancel(cancel);
+    await page.keyboard.press("Enter");
+    assert.equal((await calls(page,"model_cancel_download")).length,1);
+    await page.evaluate(()=>window.modelQa.replyDownloadCancel(false));
+    await status.filter({hasText:/The runtime did not accept cancellation/}).waitFor();
+    assert.equal(await retry.evaluate(el=>el===document.activeElement),true);
+    assert.equal(await global.textContent(),before);
+    await page.evaluate(()=>window.modelQa.progressDownload(2048,"verifying"));
+    assert.equal(await progress.getAttribute("value"),"2048");
+    await status.filter({hasText:/Checking file integrity.*did not accept cancellation/}).waitFor();
+
+    await startCancel(retry);
+    await page.evaluate(()=>window.modelQa.replyDownloadCancel("lost"));
+    await status.filter({hasText:/Cancellation could not be confirmed/}).waitFor();
+    await role(page,"Open model library","link").press("Enter");
+    await h1(page,"Model library").waitFor();
+    await status.filter({hasText:/Checking file integrity.*Cancellation could not be confirmed/}).waitFor();
+    assert.equal(await progress.getAttribute("value"),"2048");
+
+    await startCancel(retry);
+    await role(page,"Preferences","link").press("Enter");
+    await h1(page,"Preferences").waitFor();
+    await page.evaluate(()=>window.modelQa.replyDownloadCancel(false));
+    await global.filter({hasText:/earlier cancellation request is still unconfirmed.*Open Model Library/}).waitFor();
+    await keyboardChooser(page,"models");await page.keyboard.press("Enter");
+    await h1(page,"Model library").waitFor();
+    await status.filter({hasText:/earlier cancellation request is still unconfirmed/}).waitFor();
+    await startCancel(retry);
+    await page.evaluate(()=>window.modelQa.replyDownloadCancel(true));
+    await status.filter({hasText:/Cancel requested; waiting for the runtime/}).waitFor();
+    assert.equal(await role(transfer,"Cancel download").getAttribute("aria-disabled"),"true");
+    await page.evaluate(()=>window.modelQa.finish());
+    await transfer.waitFor({state:"hidden"});
+    await role(page,"Downloads").press("Enter");
+    await page.getByText("Verified model files were saved. Choose Show installed models to find them.",{exact:true}).waitFor();
+    const sameJob=["model_cancel_download",{reviewId:"review-"+"e".repeat(64)}];
+    assert.deepEqual(await calls(page,"model_cancel_download"),Array(4).fill(sameJob));
+    assert.equal((await calls(page,"model_download")).length,1);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
   });
 
   if(paging) {
