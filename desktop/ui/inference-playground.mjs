@@ -7,6 +7,7 @@ const TRANSCRIPT_BUDGET=6*1024*1024;
 const HISTORY_ITEMS=128;
 const CHUNKS_PER_SEGMENT=256;
 const DELIVERY_GRACE_MS=4000;
+const cancelUnconfirmed="The local runtime did not confirm cancellation. The request may have already ended.";
 const SERVICE_ID=/^[a-f0-9]{32}$/;
 const REQUEST_ID=/^chat-[a-f0-9]{32}$/;
 const ELIGIBLE_PHASES=["starting","ready","stopping","stopped","failed"];
@@ -154,6 +155,12 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     return connected()&&!job&&!releasing&&draft.length>0&&!transcriptFull();
   }
   function setText(node,value) {if (node.textContent!==value) node.textContent=value;}
+  function requestStatus(current) {
+    if (current.cancelWanted) return current.requestId ? "Requesting cancellation…" : "Canceling as soon as the runtime assigns a request…";
+    if (current.terminalTimer!==undefined) return "Waiting for the final response result…";
+    if (current.received) return "Receiving response…";
+    return current.started ? "Waiting for the first text from the local model…" : "Reserving a local request…";
+  }
   function statePaint() {
     if (!nodes) return;
     const available=connected();
@@ -165,8 +172,8 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
           "This local service cannot accept prompts. Check Inference services.");
     nodes.template.hidden=!available||!service.format;
     if (!nodes.template.hidden) setText(nodes.template,"Prompt format: "+promptFormatLabel(service.format)+".");
-    setText(nodes.status,!job&&releasing?"Waiting for the previous request to be released…":
-      !job&&transcriptFull()?"The conversation is full. Clear it to start another.":status);
+    setText(nodes.status,job?requestStatus(job):releasing?"Waiting for the previous request to be released…":
+      transcriptFull()?"The conversation is full. Clear it to start another.":status);
     setText(nodes.error,error);
     const hadCancelFocus=document.activeElement===nodes.cancel;
     nodes.cancel.hidden=!job;
@@ -236,8 +243,11 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     } else if (nodes&&!paintTimer) paintTimer=requestAnimationFrame(flush);
   }
   async function cancelNative(requestId) {
-    const accepted=await invoke("inference_chat_cancel",{requestId});
-    if (accepted!==true) throw new Error("The local runtime did not confirm cancellation. The request may have already ended.");
+    const outcome=await invoke("inference_chat_cancel",{requestId});
+    if (outcome!=="releasedBeforeStream"&&outcome!=="stopRequested"&&outcome!=="notActive") {
+      throw new Error(cancelUnconfirmed);
+    }
+    return outcome;
   }
   function abandon() {
     const old=job;
@@ -296,7 +306,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
         "No response was added to conversation history.";
       status=kind==="cancelled"?"Response canceled.":"";
       error=kind==="cancelled"?"":detail||"The local runtime did not return a complete response. Check the service and try again.";
-      if (!hasPartial&&!draft) draft=current.prompt;
+      if (!hasPartial&&!draft&&!current.draftEdited) draft=current.prompt;
     }
     if (nodes) {
       if (nodes.prompt.value!==draft) nodes.prompt.value=draft;
@@ -317,14 +327,20 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     }
     end(current,"failed",detail);
   }
+  function waitForTerminal(current,missing) {
+    if (job!==current) return;
+    current.terminalTimer=setTimeout(()=>{
+      if (job===current) missing();
+    },DELIVERY_GRACE_MS);
+    if (!current.cancelWanted) statePaint();
+  }
   function receive(current,event) {
     if (job!==current||event?.requestId!==current.requestId) return;
     switch (event.kind) {
       case "start":
         if (current.started) {protocolFailure(current,"The local runtime returned duplicate stream headers.");break;}
         current.started=true;
-        status="Waiting for the first text from the local model…";
-        statePaint();
+        if (!current.cancelWanted) statePaint();
         break;
       case "delta": {
         if (!current.started||!boundedString(event.text,RESPONSE_BUDGET)) {
@@ -337,11 +353,9 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
           protocolFailure(current,"The response exceeded the supported size. The partial response was kept.");
           break;
         }
-        if (!current.received) {
-          status="Receiving response…";
-          statePaint();
-        }
+        const first=!current.received;
         current.received+=bytes;
+        if (first&&!current.cancelWanted) statePaint();
         current.chunks.push(event.text);
         queuePaint(current);
         break;
@@ -365,16 +379,30 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
   async function cancel(current) {
     if (!current||job!==current||current.cancelWanted) return;
     current.cancelWanted=true;
-    status=current.requestId?"Requesting cancellation…":"Canceling as soon as the runtime assigns a request…";
+    error="";
     statePaint();
     if (!current.requestId) return;
+    const previouslyAcknowledged=current.cancelSent;
     current.cancelSent=true;
     try {
-      await cancelNative(current.requestId);
-      // Do not report completion before the channel confirms cancellation.
+      const outcome=await cancelNative(current.requestId);
+      if (job!==current) return;
+      if (outcome==="notActive") {
+        current.cancelWanted=false;
+        error=cancelUnconfirmed;
+        // Native reported no matching request to cancel. This is neither a
+        // lost reply nor a terminal result. Leave any further retry explicit.
+        statePaint();
+      } else if (outcome==="releasedBeforeStream") {
+        if (current.started) throw new Error("The local runtime returned inconsistent cancellation evidence.");
+        // There was no stream to emit a terminal event. The exact native
+        // reservation was released; opening the stream may now reject.
+        end(current,"cancelled");
+      }
+      // An already-streaming stop request still needs a terminal event.
     } catch (failure) {
       if (job===current) {
-        current.cancelWanted=false;current.cancelSent=false;
+        current.cancelWanted=false;current.cancelSent=previouslyAcknowledged;
         error=shortError(failure,"Cancellation was not confirmed. Try again or stop the service.");
         statePaint();
       }
@@ -408,14 +436,14 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     if (params===null) {error="Check the response settings before sending.";statePaint();return;}
     const user={role:"user",content,note:""}, reply={role:"assistant",content:"",note:""};
     const current={reply,prompt:content,promptBytes,requestId:null,chunks:[],segments:[],painted:0,received:0,
-      started:false,cancelWanted:false,cancelSent:false,abandoned:false,terminalTimer:undefined};
+      started:false,cancelWanted:false,cancelSent:false,abandoned:false,draftEdited:false,terminalTimer:undefined};
     job=current;
     transcript.push(user,reply);
     transcriptBytes+=promptBytes;
     appendWhileFollowing(()=>{
       showItem(user);showItem(reply);
       draft="";nodes.prompt.value="";
-      error="";status="Reserving a local request…";
+      error="";
       statePaint();
     });
 
@@ -436,9 +464,13 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     if (current.abandoned||current.cancelWanted) {
       current.cancelSent=true;
       ++releasing;
+      if (job===current) statePaint();
       try {
-        await cancelNative(current.requestId);
-        if (job===current) end(current,"cancelled");
+        const outcome=await cancelNative(current.requestId);
+        if (job===current) {
+          if (outcome!=="releasedBeforeStream") throw new Error("The reserved request was not confirmed as released.");
+          end(current,"cancelled");
+        }
       } catch(failure) {
         if (job===current) end(current,"failed",shortError(failure,"The reserved request could not be released. Check the service before trying again."));
       } finally {--releasing;statePaint();}
@@ -448,13 +480,15 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
       const channel=createChannel();
       channel.onmessage=event=>receive(current,event);
       await invoke("inference_chat_stream",{requestId:current.requestId,events:channel});
-      // Invoke and the queued channel callback can be delivered in either order.
-      // This one-shot timeout is only armed after native stream completion.
-      if (job===current) current.terminalTimer=setTimeout(()=>{
-        if (job===current) protocolFailure(current,"The response stream ended without a final result. Any partial text was kept.");
-      },DELIVERY_GRACE_MS);
+      // Invoke and the queued channel callback can arrive in either order.
+      waitForTerminal(current,()=>protocolFailure(current,"The response stream ended without a final result. Any partial text was kept."));
     } catch(failure) {
-      if (job===current) protocolFailure(current,shortError(failure,"The local response connection ended. Any partial text was kept."));
+      if (job!==current) return;
+      const detail=shortError(failure,"The local response connection ended. Any partial text was kept.");
+      // A Cancel may have released the reservation before the stream opened.
+      // Wait for exact native evidence or the same bounded terminal delivery.
+      if (current.cancelWanted) waitForTerminal(current,()=>protocolFailure(current,detail));
+      else protocolFailure(current,detail);
     }
   }
   function closeDialog(restore=true) {
@@ -495,7 +529,14 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
       nodes.feed.scrollTop=nodes.feed.scrollHeight;
       syncJump();
     });
-    on(nodes.prompt,"input",event=>{if(event.isTrusted){draft=nodes.prompt.value;statePaint();}});
+    on(nodes.prompt,"input",event=>{
+      if (!event.isTrusted) return;
+      draft=nodes.prompt.value;
+      // The failed request owns only the blank it created at Send, not a
+      // subsequent draft the user intentionally erased.
+      if (job) job.draftEdited=true;
+      statePaint();
+    });
     on(nodes.max,"input",event=>{if(event.isTrusted) settings.max=nodes.max.value;});
     on(nodes.temperature,"input",event=>{if(event.isTrusted) settings.temperature=nodes.temperature.value;});
     on(nodes.form,"submit",event=>{event.preventDefault();if(event.isTrusted) void send();});

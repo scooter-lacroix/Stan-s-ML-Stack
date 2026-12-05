@@ -164,6 +164,15 @@ impl ChatEvent {
         }
     }
 }
+/// An acknowledgement about the exact reservation, not a stream terminal event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CancelOutcome {
+    NotActive,
+    ReleasedBeforeStream,
+    StopRequested,
+}
+
 struct Pending {
     grant: OwnedHttpGrant,
     payload: Vec<u8>,
@@ -250,19 +259,20 @@ impl Chats {
         });
         Ok(Reservation { request_id: id })
     }
-    pub fn cancel(&self, id: &str) -> bool {
+    pub fn cancel(&self, id: &str) -> CancelOutcome {
         let Ok(mut slot) = self.slot.lock() else {
-            return false;
+            return CancelOutcome::NotActive;
         };
         let Some(active) = slot.as_ref().filter(|v| v.id == id) else {
-            return false;
+            return CancelOutcome::NotActive;
         };
         if active.pending.is_some() {
             slot.take();
+            CancelOutcome::ReleasedBeforeStream
         } else {
             active.cancel.send_replace(true);
+            CancelOutcome::StopRequested
         }
-        true
     }
     pub async fn stream<F: FnMut(ChatEvent) -> bool>(
         &self,

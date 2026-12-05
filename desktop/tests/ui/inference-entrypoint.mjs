@@ -264,7 +264,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         case "inference_chat_stream":
           if(args.requestId!==chatId||api.stream||typeof args.events?.onmessage!=="function")break;
           return new Promise(resolve=>{api.stream={resolve,events:args.events};});
-        case "inference_chat_cancel":return args.requestId===chatId;
+        case "inference_chat_cancel":return args.requestId===chatId?(api.stream?"stopRequested":"releasedBeforeStream"):"notActive";
         case "inference_tuning_inventory": {
           if(current?.phase==="ready"||current?.phase==="stopping")return {targets:[],profiles:[],unavailable:"activeService"};
           if(current?.phase==="stopped")baseline=true;

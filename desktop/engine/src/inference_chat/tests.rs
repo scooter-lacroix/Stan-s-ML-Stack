@@ -1,8 +1,8 @@
 //! Native loopback contract: the fixture accepts exactly one TCP stream and
 //! parses its actual HTTP bytes. It has no HTTP client, DNS or remote endpoint.
 use super::{
-    wire::Finish, ChatEvent, ChatRequest, Chats, HttpError, Kind, Message, OwnedHttpGrant, Role,
-    Settings, MAX_INPUT_BYTES,
+    wire::Finish, CancelOutcome, ChatEvent, ChatRequest, Chats, HttpError, Kind, Message,
+    OwnedHttpGrant, Role, Settings, MAX_INPUT_BYTES,
 };
 use serde_json::{json, Value};
 use std::{
@@ -329,7 +329,7 @@ async fn authenticated_same_socket_yields_fragmented_utf8_before_the_server_can_
         assert_eq!(require_terminal(&events, &id, Kind::Done), None);
         assert_eq!(events.last().unwrap().finish_reason, Some(Finish::Stop));
         assert_eq!(serde_json::to_value(&events[2]).unwrap()["finishReason"], "stop");
-        assert!(!chats.cancel(&id));
+        assert_eq!(chats.cancel(&id), CancelOutcome::NotActive);
         no_public_diagnostics(&events, &server);
         no_connection(&server.listener.into_std().unwrap());
     }).await;
@@ -453,6 +453,69 @@ async fn verified_model_connection_closure_is_not_an_invitation_to_reconnect() {
     .await;
 }
 
+#[test]
+fn chat_cancel_outcome_serializes_as_exact_string() {
+    for (outcome, wire) in [
+        (CancelOutcome::NotActive, "notActive"),
+        (CancelOutcome::ReleasedBeforeStream, "releasedBeforeStream"),
+        (CancelOutcome::StopRequested, "stopRequested"),
+    ] {
+        assert_eq!(serde_json::to_value(outcome).unwrap(), json!(wire));
+    }
+}
+
+#[tokio::test]
+async fn chat_cancel_outcome_distinguishes_release_from_claimed_stream() {
+    bounded(async {
+        let chats = Chats::default();
+        let (_service_live, ended) = watch::channel(false);
+        // No socket fixture is started. Both cancellations precede HTTP I/O.
+        let grant =
+            OwnedHttpGrant::new(1, "fixture-model".into(), "fixture-key".into(), ended).unwrap();
+        let released = chats.begin(prompt(), grant.clone()).unwrap().request_id;
+        assert_eq!(chats.cancel(&released), CancelOutcome::ReleasedBeforeStream);
+        let active = chats.begin(prompt(), grant.clone()).unwrap().request_id;
+        assert_ne!(active, released);
+        assert_eq!(chats.cancel(&released), CancelOutcome::NotActive);
+        assert!(chats
+            .stream(&released, |_| panic!(
+                "released reservation emitted an event"
+            ))
+            .await
+            .is_err());
+
+        let mut events = Vec::new();
+        chats
+            .stream(&active, |event| {
+                if event.kind == Kind::Start {
+                    // Start means the slot was claimed, but the native client
+                    // has not yet opened a connection.
+                    assert_eq!(chats.cancel(&active), CancelOutcome::StopRequested);
+                    assert!(chats.begin(prompt(), grant.clone()).is_err());
+                }
+                events.push(event);
+                true
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            events.iter().map(|event| event.kind).collect::<Vec<_>>(),
+            [Kind::Start, Kind::Cancelled],
+        );
+        assert_eq!(
+            require_terminal(&events, &active, Kind::Cancelled),
+            Some(HttpError::Canceled.detail()),
+        );
+        assert_eq!(chats.cancel(&active), CancelOutcome::NotActive);
+        let successor = chats.begin(prompt(), grant).unwrap().request_id;
+        assert_eq!(
+            chats.cancel(&successor),
+            CancelOutcome::ReleasedBeforeStream
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn one_reservation_and_stream_at_a_time_stale_id_cannot_cancel_successor() {
     bounded(async {
@@ -460,10 +523,10 @@ async fn one_reservation_and_stream_at_a_time_stale_id_cannot_cancel_successor()
         let (server, grant, _ended) = Server::bind().await;
         let stale = chats.begin(prompt(), grant.clone()).unwrap().request_id;
         assert!(chats.begin(prompt(), grant.clone()).is_err());
-        assert!(chats.cancel(&stale));
+        assert_eq!(chats.cancel(&stale), CancelOutcome::ReleasedBeforeStream);
         let id = chats.begin(prompt(), grant.clone()).unwrap().request_id;
         assert_ne!(stale, id);
-        assert!(!chats.cancel(&stale));
+        assert_eq!(chats.cancel(&stale), CancelOutcome::NotActive);
         assert!(chats
             .stream(&stale, |_| panic!("stale reservation emitted a receipt"))
             .await
@@ -486,13 +549,16 @@ async fn one_reservation_and_stream_at_a_time_stale_id_cannot_cancel_successor()
                 .stream(&id, |_| panic!("second stream emitted a receipt"))
                 .await
                 .is_err());
-            assert!(!chats.cancel(&stale));
+            assert_eq!(chats.cancel(&stale), CancelOutcome::NotActive);
             release.send(()).unwrap();
         };
         let ((), (), events) = tokio::join!(server_flow, control, collect(&chats, &id));
         assert_eq!(require_terminal(&events, &id, Kind::Done), None);
         let successor = chats.begin(prompt(), grant).unwrap().request_id;
-        assert!(chats.cancel(&successor));
+        assert_eq!(
+            chats.cancel(&successor),
+            CancelOutcome::ReleasedBeforeStream
+        );
         no_connection(&server.listener.into_std().unwrap());
     })
     .await;
@@ -516,8 +582,12 @@ async fn closing_view_at_start_never_opens_a_socket_and_releases_the_reservation
             .unwrap_err();
         assert_eq!(seen, 1);
         assert_eq!(error, "The local chat view closed before sending.");
-        assert!(!chats.cancel(&id));
-        assert!(chats.cancel(&chats.begin(prompt(), grant).unwrap().request_id));
+        assert_eq!(chats.cancel(&id), CancelOutcome::NotActive);
+        let successor = chats.begin(prompt(), grant).unwrap().request_id;
+        assert_eq!(
+            chats.cancel(&successor),
+            CancelOutcome::ReleasedBeforeStream
+        );
         no_connection(&server.listener.into_std().unwrap());
     })
     .await;
@@ -566,7 +636,7 @@ async fn cancellation_closed_view_and_service_lifecycle_stop_active_io() {
                 await_first_delta.await.unwrap();
                 match stop {
                     Stop::Cancel => {
-                        assert!(chats.cancel(&id));
+                        assert_eq!(chats.cancel(&id), CancelOutcome::StopRequested);
                     }
                     Stop::ServiceStopped => { ended.lock().unwrap().as_ref().unwrap().send_replace(true); }
                     Stop::ServiceDropped => drop(ended.lock().unwrap().take()),
@@ -589,8 +659,9 @@ async fn cancellation_closed_view_and_service_lifecycle_stop_active_io() {
                     assert_eq!(require_terminal(&events, &id, kind), Some(detail.detail()));
                 }
             }
-            assert!(!chats.cancel(&id));
-            assert!(chats.cancel(&chats.begin(prompt(), grant).unwrap().request_id));
+            assert_eq!(chats.cancel(&id), CancelOutcome::NotActive);
+            let successor = chats.begin(prompt(), grant).unwrap().request_id;
+            assert_eq!(chats.cancel(&successor), CancelOutcome::ReleasedBeforeStream);
             no_public_diagnostics(&events, &server);
             no_connection(&server.listener.into_std().unwrap());
         }

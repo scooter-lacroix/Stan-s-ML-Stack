@@ -43,7 +43,8 @@ const inventory={...(presetCancel?{nativeLocalSupported:true}:{}),backends:[
   {backend:"vllm",state:"unverified",detail:"Managed vLLM was not verified.",provenance:null,options:[]}]};
 let context={scope:"linux",targetLabel:"This Linux machine",enabled:!location.search.includes("unavailable"),
   unavailableReason:"No native runtime is available.",models:location.search.includes("empty")?[]:[model]};
-let snapshot=null, serviceEvent,start,stop,stream,chatEvent,beginPending,delay=false,seq=0;
+let snapshot=null, serviceEvent,start,stop,stream,streamReject,streamRequest,chatEvent,beginPending,delay=false,seq=0;
+let chatCancelReply=null,finishChatCancel=null;
 const argsToReport=(command,args)=>["inference_service_start","inference_chat_begin"].includes(command)?args.request:
   command==="inference_chat_stream"?{requestId:args.requestId}:args;
 async function invoke(command,args) {
@@ -71,10 +72,19 @@ async function invoke(command,args) {
     if(delay)return new Promise(resolve=>{beginPending=()=>resolve(value);});
     return value;
   }
-  if(command==="inference_chat_stream"){chatEvent=args.events.onmessage;return new Promise(resolve=>{stream=resolve;});}
-  if(command==="inference_chat_cancel")return true;
+  if(command==="inference_chat_stream"){
+    streamRequest=args.requestId;chatEvent=args.events.onmessage;
+    return new Promise((resolve,reject)=>{stream=resolve;streamReject=reject;});
+  }
+  if(command==="inference_chat_cancel"){
+    const exact="chat-"+String(seq).padStart(32,"0");
+    if(args.requestId!==exact)return "notActive";
+    if(chatCancelReply==="deferred")return new Promise(resolve=>{finishChatCancel=resolve;});
+    return chatCancelReply??(streamRequest===exact?"stopRequested":"releasedBeforeStream");
+  }
   throw Error("Unexpected fixture command "+command);
 }
+fixture.replyToChatCancel=value=>{chatCancelReply=value;};
 const options={invoke,createChannel:()=>({}),announce:value=>{document.querySelector("#announcement").textContent=value;}};
 const services=createInferenceServices(options);
 const play=createInferencePlayground({...options,currentService:services.currentService,subscribeService:services.subscribeService,
@@ -127,7 +137,9 @@ fixture.parity=()=>{
 };
 fixture.retarget=()=>{context={scope:"windows-native",targetLabel:"This Windows PC",enabled:false};services.update(context);play.update(context);};
 fixture.active=services.blocksHostActions;
-fixture.resolveStream=()=>{stream();stream=null;};
+fixture.resolveStream=()=>{stream();stream=null;streamReject=null;};
+fixture.rejectStream=()=>{streamReject("Fixture reservation was released before the stream opened.");stream=null;streamReject=null;};
+fixture.finishChatCancel=()=>{const reply=finishChatCancel;finishChatCancel=null;reply("releasedBeforeStream");};
 fixture.chat=(kind,text)=>{chatEvent({requestId:"chat-"+String(seq).padStart(32,"0"),kind,text,detail:"Fixture failure.",finishReason:kind==="done"?"stop":undefined});
   if(["done","failed","cancelled"].includes(kind)&&stream)fixture.resolveStream();};
 fixture.delay=()=>{delay=true;};
@@ -463,9 +475,19 @@ try{
     assert.deepEqual((await calls(page,"inference_chat_begin"))[1].messages.map(row=>row.content),
       ["First prompt <b>literal</b>","source <img src=x>\nsecond line","Second prompt"]);
     await call(page,"chat","start");await call(page,"chat","delta","A partial response.");
+    await call(page,"replyToChatCancel","notActive");
     await role(page,"Cancel response").press("Enter");
     await expectCalls(page,"inference_chat_cancel",1);
+    const cancelError=page.locator("#inference-chat-error");
+    await cancelError.filter({hasText:/did not confirm cancellation/}).waitFor();
+    assert.equal(await page.locator("#inference-chat-status").textContent(),"Receiving response…");
+    await call(page,"replyToChatCancel",null);
+    await role(page,"Cancel response").press("Enter");
+    await expectCalls(page,"inference_chat_cancel",2);
     await byText(page,"Requesting cancellation…").waitFor();
+    assert.equal(await cancelError.textContent(),"");
+    const [,activeStream]=await calls(page,"inference_chat_stream");
+    assert.deepEqual(await calls(page,"inference_chat_cancel"),[activeStream,activeStream]);
     await call(page,"chat","cancelled");
     await byText(page,"Response canceled.").waitFor();
     await byText(page,"Partial response. It will not be sent as conversation history.").waitFor();
@@ -474,11 +496,13 @@ try{
     await prompt(page).fill("Canceled before allocation");
     await call(page,"delay");await send(page).click();
     await expectCalls(page,"inference_chat_begin",3);
+    await prompt(page).fill("Next unsent question");await prompt(page).fill("");
     await role(page,"Cancel response").click();await call(page,"allocate");
-    await expectCalls(page,"inference_chat_cancel",2);
+    await expectCalls(page,"inference_chat_cancel",3);
     assert.equal((await calls(page,"inference_chat_stream")).length,2);
     assert.equal((await calls(page,"inference_chat_begin"))[2].messages.some(row=>row.content==="A partial response."),false);
     await byText(page,"Response canceled.").waitFor();
+    assert.equal(await prompt(page).inputValue(),"","Cancel may not refill a deliberately emptied next draft.");
     await role(page,"Clear conversation").click();
     const clear=role(page,"Clear this conversation?","dialog");
     await role(clear,"Keep conversation").press("Escape");
@@ -491,13 +515,36 @@ try{
     await expectCalls(page,"inference_chat_stream",3);
     await call(page,"chat","start");await call(page,"chat","delta","Old response");
     await call(page,"retarget");
-    await expectCalls(page,"inference_chat_cancel",3);
+    await expectCalls(page,"inference_chat_cancel",4);
     assert.notEqual(await prompt(page).getAttribute("readonly"),null);
     assert.equal(await list.count(),0);
     await call(page,"chat","delta","Late old data");
     assert.equal(await page.getByText(/Late old data/).count(),0);
     assert.deepEqual(await page.evaluate(()=>Object.keys(localStorage)),[]);
     assert.deepEqual(errors,[]);await page.close();
+  }
+  for(const streamFirst of [false,true]) {
+    const {page,errors}=await open("services");
+    try {
+      await launch(page);await role(page,"Open Playground","link").click();
+      await prompt(page).fill("Scope cancellation for the pending fixture stream");
+      await send(page).press("Enter");
+      await expectCalls(page,"inference_chat_stream",1);
+      await call(page,"replyToChatCancel","deferred");
+      await role(page,"Cancel response").press("Enter");
+      await expectCalls(page,"inference_chat_cancel",1);
+      if(streamFirst) {
+        await call(page,"rejectStream");
+        await byText(page,"Requesting cancellation…").waitFor();
+        assert.equal(await page.locator("#inference-chat-error").textContent(),"");
+      }
+      await call(page,"finishChatCancel");
+      await byText(page,"Response canceled.").waitFor();
+      if(!streamFirst) await call(page,"rejectStream");
+      assert.equal(await page.locator("#inference-chat-error").textContent(),"");
+      assert.deepEqual(await calls(page,"inference_chat_cancel"),await calls(page,"inference_chat_stream"));
+      assert.deepEqual(errors,[]);
+    }finally{await page.close();}
   }
   console.log(mode+" inference Services and Playground passed: owned target/model, readiness/liveness, consent/retry, bounded plain text, cancellation, focus, reflow and a11y.");
 }finally{await browser.close();}
