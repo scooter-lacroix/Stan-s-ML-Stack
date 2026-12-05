@@ -471,6 +471,16 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     if(changed)renderProofs(ownsFocus&&value!==true);
   }
 
+  function libraryRecovery() {
+    if (store!=="error"||!libraryRetry) return null;
+    const {cursor,history}=libraryPage;
+    // Keep only the cursor, not a failed page or its old actions. The
+    // recovery must read the previously loaded page again before showing it.
+    if (cursor!==libraryRetry.cursor) return {cursor,history,label:"Return to last loaded page"};
+    if (history.length) return {cursor:history.at(-1),history:history.slice(0,-1),label:"Try previous library page"};
+    return null;
+  }
+
   function libraryMarkup() {
     if (tab==="downloads") {
       if (operation) return '<p class="model-empty">A transfer is active. Its progress and cancel control are below.</p>';
@@ -480,8 +490,12 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
           :'<div class="actions">'+action("Review resume","resume","secondary")+'</div>')+'</div>';
     }
     if (store==="loading") return '<p class="model-empty">Checking your local model library…</p>';
-    if (store==="error") return '<p class="model-empty model-warn">The local model library could not be read.</p>'
-      +'<div class="actions model-retry">'+action("Retry local library","refresh","secondary")+'</div>';
+    if (store==="error") {
+      const recovery=libraryRecovery();
+      return '<p class="model-empty model-warn">The local model library could not be read.</p>'
+        +'<div class="actions model-retry">'+action("Retry local library","refresh","secondary")
+        +(recovery?action(recovery.label,"recover-library-page","ghost"):"")+'</div>';
+    }
     const {history,next,legacyLimit}=libraryPage;
     const pager=(history.length||next)?'<nav class="model-page-actions actions" aria-label="Model library pages">'
       +(history.length?action("Previous page","previous-page","secondary"):"")
@@ -604,6 +618,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
   async function readLibrary(target={cursor:null,history:[],focus:false}) {
     if (storeAttempt||verification) return;
     const started={};
+    const focusMount=target.focus?mounted:null;
     const retain=target.keepPage===true&&store==="ready";
     storeAttempt=started;
     libraryRetry=target;
@@ -640,7 +655,8 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
           else {renderLibraryStatus();renderProofs();}
         } else {
           renderLibrary();
-          if(target.focus&&mounted?.route==="models"&&tab==="installed"&&document.activeElement===document.body) {
+          if(focusMount&&mounted===focusMount&&mounted.route==="models"&&mounted.hash===location.hash&&
+              tab==="installed"&&document.activeElement===document.body) {
             find(store==="error"?'[data-model-action="refresh"]':"#model-library-title")?.focus();
           }
         }
@@ -963,6 +979,12 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       }
       case "estimate":void readEstimate();break;
       case "refresh":void readLibrary({...libraryRetry,cursor:libraryRetry?.cursor??null,history:libraryRetry?.history??[],focus:true});break;
+      case "recover-library-page": {
+        if (mounted?.route!=="models"||mounted.hash!==location.hash||tab!=="installed") break;
+        const recovery=libraryRecovery();
+        if (recovery) void readLibrary({cursor:recovery.cursor,history:recovery.history,focus:true});
+        break;
+      }
       case "refresh-current":
         if(store==="ready") {
           if(libraryRefresh==="error")void readLibrary(libraryRetry);

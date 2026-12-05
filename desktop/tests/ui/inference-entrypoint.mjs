@@ -290,6 +290,8 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         case "ui_ready":if(args.componentCount===catalog.length)return null;break;
         case "model_list_owned":{
           if(!Object.hasOwn(args?.request??{},"cursor"))break;
+          if(api.failServiceModelCollection&&location.hash==="#services")throw {
+            code:"storage",message:"The private model store could not be safely read or updated; no existing model is overwritten."};
           const rows=args.request.cursor?models.filter(item=>item.handle>args.request.cursor):models;
           const items=rows.slice(0,24);
           return {items,nextCursor:rows.length>24?items.at(-1).handle:null};
@@ -2596,6 +2598,133 @@ try{
     await expectNoPendingModel(page);
     assert.deepEqual(await calls(page,"inference_model_lookup"),[exactSetupLookup]);
     assert.equal(await page.locator("#inference-model-handoff").textContent(),"");
+  });
+  const collectionError="The private model store could not be safely read or updated; no existing model is overwritten.";
+  const inspectedModelHelp=page=>page.locator("#inference-model-help");
+  const handoffReview=page=>role(page,"Review service launch");
+  async function expectExactChoiceWithUnreadableCollection(page,id){
+    await text(page,collectionError+" Only this selected model’s saved metadata was read. Desktop checks the files at launch.").waitFor();
+    assert.equal(await model(page).inputValue(),id);
+    assert.deepEqual(await model(page).locator("option").evaluateAll(options=>options.map(option=>option.value)),["",id]);
+    assert.equal(await handoffReview(page).isEnabled(),true);
+  }
+  await test("exact-library-choice-survives-unrelated-collection-failure",{route:"models"},async ({page})=>{
+    await page.evaluate(()=>{window.inferenceQa.failServiceModelCollection=true;});
+    await chooseVerifiedFixtureModel(page);
+    await expectExactChoiceWithUnreadableCollection(page,selectedID);
+    assert.deepEqual(await calls(page,"model_verify"),[["model_verify",{handle:selectedID}]]);
+    assert.deepEqual(await calls(page,"inference_model_lookup"),[["inference_model_lookup",{modelId:selectedID}]]);
+    assert.deepEqual(await calls(page,"inference_service_review"),[]);
+    await handoffReview(page).press("Enter");
+    const dialog=role(page,"Review service launch","dialog");
+    await text(dialog,verifiedName).waitFor();
+    await page.waitForFunction(()=>window.inferenceQa.calls.filter(([name])=>name==="inference_service_review").length===1);
+    assert.equal((await calls(page,"inference_service_review"))[0][1].request.modelId,selectedID);
+    await page.keyboard.press("Escape");
+    await page.evaluate(()=>{window.inferenceQa.holdNextModelLookup=true;});
+    await role(page,"Refresh inventory").press("Enter");
+    await page.waitForFunction(()=>!!window.inferenceQa.completeModelLookup);
+    assert.equal(await model(page).inputValue(),"");
+    assert.equal(await handoffReview(page).isDisabled(),true);
+    assert.equal(await role(page,"Refresh inventory").isDisabled(),true);
+    await fire(page,"completeModelLookup");
+    await expectExactChoiceWithUnreadableCollection(page,selectedID);
+    await page.evaluate(id=>{window.inferenceQa.setupRemovedHandle=id;},selectedID);
+    await role(page,"Refresh inventory").press("Enter");
+    await text(page,"Could not confirm that exact Model library choice. Recheck it in Model Library before reviewing a launch.").waitFor();
+    assert.equal(await model(page).inputValue(),"");
+    assert.equal(await handoffReview(page).isDisabled(),true);
+    assert.deepEqual(await calls(page,"inference_model_lookup"),Array.from({length:3},()=>["inference_model_lookup",{modelId:selectedID}]));
+    assert.equal((await calls(page,"inference_service_review")).length,1);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+  });
+  await test("exact-library-choice-launch-requires-current-review-and-explicit-consent",{route:"models"},async ({page})=>{
+    await page.evaluate(()=>{window.inferenceQa.failServiceModelCollection=true;});
+    await chooseVerifiedFixtureModel(page);
+    await expectExactChoiceWithUnreadableCollection(page,selectedID);
+    await handoffReview(page).press("Enter");
+    const dialog=role(page,"Review service launch","dialog"), start=role(dialog,"Start local service");
+    const readyToConfirm=()=>page.locator("#inference-review-start:enabled").waitFor();
+    await dialog.waitFor();
+    await readyToConfirm();
+    await page.goBack();
+    await head(page,"Model library").waitFor();
+    assert.equal(await dialog.count(),0);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+    const card=page.locator('[data-model-owned="'+selectedID+'"]');
+    await role(card,"Choose for Services").press("Enter");
+    await expectExactChoiceWithUnreadableCollection(page,selectedID);
+    await handoffReview(page).press("Enter");
+    await dialog.waitFor();
+    await readyToConfirm();
+    const reviewed={backend:"rustyLlama",modelId:selectedID,settings:{},promptFormat:{kind:"modelMetadata"}};
+    assert.deepEqual(await calls(page,"inference_service_review"),Array.from({length:2},()=>["inference_service_review",{request:reviewed}]));
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+    await start.press("Enter");
+    await expectCalls(page,"inference_service_start",1);
+    assert.deepEqual(await calls(page,"inference_service_start"),[["inference_service_start",{request:reviewed,
+      consent:{confirmed:true,reviewId:"2".padStart(32,"0"),memoryAcknowledged:false}}]]);
+    await fire(page,"resolveLaunch");
+    await role(page,"Ready for requests","heading").waitFor();
+    assert.equal((await calls(page,"inference_service_start")).length,1);
+    assert.deepEqual(await calls(page,"inference_runtime_verify"),[]);
+  });
+  await test("exact-library-choice-review-cannot-save-or-survive-cleanup",{route:"models",presetFixture:true},async ({page})=>{
+    await page.evaluate(()=>{window.inferenceQa.failServiceModelCollection=true;});
+    await chooseVerifiedFixtureModel(page);
+    await expectExactChoiceWithUnreadableCollection(page,selectedID);
+    const stored=()=>page.evaluate(()=>localStorage.getItem("rusty-stack.inference-presets.v1"));
+    const before=await stored();
+    await handoffReview(page).press("Enter");
+    const dialog=role(page,"Review service launch","dialog");
+    const start=role(dialog,"Start local service");
+    await page.locator("#inference-review-start:enabled").waitFor();
+    assert.equal(await dialog.locator("#inference-preset-save").isHidden(),true);
+    await start.focus();
+    assert.equal(await focused(start),true);
+    await page.evaluate(()=>{
+      const watch=window.inferenceQa.watch;
+      watch.onmessage({kind:"cleanupPending",snapshot:null});
+      watch.onmessage(null);
+    });
+    await dialog.waitFor({state:"hidden"});
+    await inspectedModelHelp(page).filter({hasText:collectionError}).waitFor();
+    assert.equal(await model(page).inputValue(),"");
+    assert.equal(await handoffReview(page).isDisabled(),true);
+    assert.equal(await focused(page.locator("#inference-service-state-title")),true);
+    assert.equal(await stored(),before);
+    assert.deepEqual(await calls(page,"inference_runtime_verify"),[]);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+  });
+  await test("failed-model-collection-retains-only-the-current-exact-library-choice",{route:"models",width:1000,height:700},async ({page})=>{
+    await page.evaluate(()=>{
+      window.inferenceQa.failServiceModelCollection=true;
+      window.inferenceQa.holdNextModelLookup=true;
+    });
+    await chooseVerifiedFixtureModel(page);
+    await page.waitForFunction(()=>!!window.inferenceQa.completeModelLookup);
+    await page.evaluate(()=>{
+      window.inferenceQa.finishDepartedChoice=window.inferenceQa.completeModelLookup;
+      window.inferenceQa.completeModelLookup=null;
+    });
+    await choose(page,"models");
+    await role(page,"Previous page").press("Enter");
+    const first="gguf-"+"1".padStart(64,"0");
+    const card=page.locator('[data-model-owned="'+first+'"]');
+    await role(card,"Verify files").press("Enter");
+    await role(card,"Choose for Services").press("Enter");
+    await expectExactChoiceWithUnreadableCollection(page,first);
+    await fire(page,"finishDepartedChoice");
+    await settle(page);
+    assert.equal(await model(page).inputValue(),first);
+    assert.deepEqual(await calls(page,"inference_model_lookup"),[selectedID,first].map(modelId=>["inference_model_lookup",{modelId}]));
+    await choose(page,"playground");
+    await choose(page,"services");
+    await inspectedModelHelp(page).filter({hasText:collectionError}).waitFor();
+    assert.equal(await inspectedModelHelp(page).textContent(),collectionError);
+    assert.equal(await model(page).inputValue(),"");
+    assert.equal(await handoffReview(page).isDisabled(),true);
+    assert.deepEqual((await calls(page)).filter(([name])=>/^inference_service_(review|start)$/.test(name)),[]);
   });
   await test("stale-owned-handoff",{width:600,route:"models",staleLookup:true},async ({page})=>{
     await chooseVerifiedFixtureModel(page);

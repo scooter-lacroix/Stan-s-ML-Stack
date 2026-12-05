@@ -194,6 +194,7 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
           if(!paging)return qa.rows;
           if(!args?.request||!Object.hasOwn(args.request,"cursor"))break;
           const cursor=args.request.cursor;
+          if(qa.failedLibraryCursor===cursor)throw {code:"storage"};
           const remaining=cursor?qa.rows.filter(row=>row.handle>cursor):qa.rows;
           const items=remaining.slice(0,24);
           return {items:qa.wrongPage?[...items].reverse():items,nextCursor:remaining.length>24?items.at(-1).handle:null};
@@ -893,6 +894,55 @@ try {
     await heading(page,"unsloth/Audit-Model-1").waitFor();
     assert.deepEqual((await calls(page,"model_list_owned")).at(-1),["model_list_owned",{request:{cursor:null}}]);
     await evidence(page,"owned-paging");
+  });
+  if(paging) await test("owned-paging-read-error-recovery",{width:600,height:480,route:"models",library:many},async ({page})=>{
+    const retry=role(page,"Retry local library");
+    const recover=role(page,"Return to last loaded page");
+    const previous=role(page,"Try previous library page");
+    const bad=many[23].handle;
+    const cursors=async()=> (await calls(page,"model_list_owned")).map(([,args])=>args.request.cursor);
+    const ready=heading(page,"Installed models");
+    const cards=page.locator("[data-model-owned]");
+    async function holdRecovery(button){
+      await control(page,"holdLibrary",true);
+      await button.press("Enter");
+      await page.waitForFunction(()=>Boolean(window.modelQa.releaseLibrary));
+      assert.equal(await cards.count(),0,"No unrefreshed model rows or actions are shown.");
+      await page.evaluate(()=>window.modelQa.releaseLibrary());
+      await heading(page,"unsloth/Audit-Model-1").waitFor();
+      assert.equal(await ready.evaluate(node=>node===document.activeElement),true);
+      assert.equal(await cards.count(),24);
+    }
+
+    await role(page,"Next page").waitFor();
+    await control(page,"failedLibraryCursor",bad);
+    await role(page,"Next page").press("Enter");
+    await recover.waitFor();
+    assert.equal(await cards.count(),0);
+    assert.deepEqual(await cursors(),[null,bad]);
+    await retry.press("Enter");
+    await recover.waitFor();
+    assert.deepEqual(await cursors(),[null,bad,bad],"Retry still requests only the failed page.");
+
+    await page.getByRole("link",{name:"Workspace",exact:true}).press("Enter");
+    await h1(page,"Control room").waitFor();
+    await keyboardChooser(page,"models");
+    await page.keyboard.press("Enter");
+    await recover.waitFor();
+    assert.deepEqual(await cursors(),[null,bad,bad],"Reopening does not silently read or replace the rejected page.");
+    await holdRecovery(recover);
+    assert.deepEqual(await cursors(),[null,bad,bad,null]);
+
+    await control(page,"failedLibraryCursor",false);
+    await role(page,"Next page").press("Enter");
+    await heading(page,"unsloth/Audit-Model-25").waitFor();
+    await control(page,"failedLibraryCursor",bad);
+    await role(page,"Refresh library").press("Enter");
+    await previous.waitFor();
+    assert.equal(await recover.count(),0,"Don't offer the same failed cursor as the recovery route.");
+    await holdRecovery(previous);
+    assert.deepEqual(await cursors(),[null,bad,bad,null,bad,bad,null]);
+    assert.deepEqual((await calls(page)).filter(([key])=>/^(model_(download|verify|cancel_verify)|inference_)/.test(key)),[]);
   });
   else receipts.pagingNote="Current integrated source exposes only a native owned-array DTO; cursor UI qualification requires the integrated paging slice.";
   }
