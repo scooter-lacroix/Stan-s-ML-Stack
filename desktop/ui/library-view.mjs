@@ -51,7 +51,7 @@ export function createLibrary(root, details) {
   dock.append(inspector);
   const rows=new Map();
   let opened=null, body="";
-  let optionsKey="", allRowsVisible=true;
+  let optionsKey="", appliedTerm="", appliedCategory="", visible=0, filterDirty=false;
 
   function dockInspector() {
     const row=rows.get(opened)?.card;
@@ -93,7 +93,7 @@ export function createLibrary(root, details) {
   function dismiss() {
     const origin=rows.get(opened);
     select(null,false);
-    const target=origin&&!origin.card.hidden?origin.button:search;
+    const target=origin?.visible?origin.button:search;
     target.focus();
   }
 
@@ -126,14 +126,17 @@ export function createLibrary(root, details) {
       if (inspector.parentNode!==dock) dock.append(inspector);
       list.innerHTML=items.map(item=>rowMarkup(item,selected)).join("");
       rows.clear();
+      const options=new Map();
       for (const [position,item] of items.entries()) {
         const card=list.children[position];
-        rows.set(item.id,{item,title:item.title,search:item.search,card,
-          button:card.querySelector("button"),checkbox:card.querySelector("[data-component]")});
+        rows.set(item.id,{item,title:item.title,search:item.search,category:item.category,card,
+          button:card.querySelector("button"),checkbox:card.querySelector("[data-component]"),visible:true});
+        options.set(item.category,item.label);
       }
-      // New rows are visible; only filter changes their hidden state.
-      allRowsVisible=true;
-      const options=new Map(items.map(item=>[item.category,item.label]));
+      // New owned rows are visible; filter is their only hidden-state writer.
+      appliedTerm=appliedCategory="";
+      filterDirty=false;
+      visible=rows.size;
       const key=JSON.stringify([...options]);
       if (key!==optionsKey) {
         const current=category.value;
@@ -154,9 +157,13 @@ export function createLibrary(root, details) {
     update(item) {
       const row=rows.get(item.id);
       if (!row) return;
-      const previous=row.item.status;
+      const previous=row.item;
       row.item=item;
-      if (previous!==item.status) row.card.querySelector(".library-row-status").textContent=item.status||"Not reported";
+      if (row.category!==item.category) {
+        row.category=item.category;
+        filterDirty=true;
+      }
+      if (previous.status!==item.status) row.card.querySelector(".library-row-status").textContent=item.status||"Not reported";
     },
     filter(query, value, emptyMessage) {
       let chosenCategory=category.value;
@@ -166,15 +173,26 @@ export function createLibrary(root, details) {
       }
       const term=query.trim().toLowerCase();
       const total=rows.size;
-      let visible=total;
-      if (chosenCategory || term || !allRowsVisible) {
-        visible=0;
-        for (const row of rows.values()) {
-          const match=(!chosenCategory||row.item.category===chosenCategory)&&(!term||row.search.includes(term));
-          if (row.card.hidden===match) row.card.hidden=!match;
-          if (match) visible++;
+      if (filterDirty || term!==appliedTerm || chosenCategory!==appliedCategory) {
+        if (chosenCategory || term || visible!==total) {
+          // An extended normalized term and a category that did not broaden
+          // cannot reveal a previously hidden row in this same definition.
+          const narrowing=!filterDirty && term.startsWith(appliedTerm) &&
+            (!appliedCategory || chosenCategory===appliedCategory);
+          visible=0;
+          for (const row of rows.values()) {
+            if (narrowing && !row.visible) continue;
+            const match=(!chosenCategory||row.category===chosenCategory)&&(!term||row.search.includes(term));
+            if (row.visible!==match) {
+              row.card.hidden=!match;
+              row.visible=match;
+            }
+            if (match) visible++;
+          }
         }
-        allRowsVisible=visible===total;
+        appliedTerm=term;
+        appliedCategory=chosenCategory;
+        filterDirty=false;
       }
       const found=visible>0;
       if (empty.hidden!==found) empty.hidden=found;
@@ -183,7 +201,7 @@ export function createLibrary(root, details) {
       // catalog, the separate empty-state guidance is the source of truth.
       const count=total?visible+" of "+total+" shown":"";
       if (tally.textContent!==count) tally.textContent=count;
-      if (!allRowsVisible && opened && rows.get(opened).card.hidden) {
+      if (visible!==total && opened && !rows.get(opened).visible) {
         const relocate=inspector.contains(document.activeElement);
         select(null,false);
         if (relocate) search.focus({preventScroll:true});

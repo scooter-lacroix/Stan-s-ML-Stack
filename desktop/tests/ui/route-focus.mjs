@@ -266,36 +266,46 @@ function observeCatalogVisibility() {
     throw Error("The browser's normal row visibility accessor is unavailable.");
   const view=document.getElementById("view");
   let sample=null;
+  const owns=row=>row.parentElement?.id==="catalog-list" && view.contains(row) && row.hasAttribute("data-library-row");
+  const observeInput=event=>{
+    if (!sample || event.target.id!=="catalog-search" || !view.contains(event.target)) return;
+    sample.inputs++;
+    if (event.isTrusted) sample.trustedInputs++;
+  };
+  view.addEventListener("input",observeInput,true);
   Object.defineProperty(rowPrototype,"hidden",{
     ...hidden,get(){
-      const list=this.parentElement;
-      if (sample && list?.id==="catalog-list" && view.contains(list) && this.hasAttribute("data-library-row")) sample.reads++;
+      if (sample && owns(this)) sample.reads++;
       return hidden.get.call(this);
+    },set(value){
+      if (sample && owns(this)) sample.writes++;
+      hidden.set.call(this,value);
     }
   });
   return {
-    arm(){
-      if (sample || view.getAttribute("aria-label")!=="Control room" || view.querySelector("#catalog-list"))
-        throw Error("The previous catalog was not retired before the keyboard transition.");
-      sample={reads:0};
+    arm(mode="entry"){
+      const list=view.querySelector("#catalog-list");
+      const label=view.getAttribute("aria-label");
+      if (sample || !(mode==="entry"?label==="Control room"&&!list:label==="Component library"&&list))
+        throw Error("The old or current library was not owned at the expected transition.");
+      sample={reads:0,writes:0,inputs:0,trustedInputs:0};
     },
     take(){
       const list=view.querySelector("#catalog-list");
       const visible=list?.querySelector("[data-library-row]:not([hidden])");
       const invisible=list?.querySelector("[data-library-row][hidden]");
-      if (!sample || !visible) throw Error("No newly owned catalog was observed.");
-      const {reads}=sample;
-      // Prove the accessor works on the actual rows, and exclude these test
-      // reads from the product count. In the filtered case check both states.
-      const visibleHidden=visible.hidden;
-      const invisibleHidden=invisible?invisible.hidden:null;
-      const calibrated=!visibleHidden && (!invisible || invisibleHidden===true) &&
-        sample.reads-reads===(invisible?2:1);
+      if (!sample || !(visible||invisible)) throw Error("No owned catalog was observed.");
+      const counters={...sample};
+      // Prove the accessor works on the actual rows and exclude these
+      // test reads from the product count in both visibility states.
+      const calibrated=(!visible||visible.hidden===false) && (!invisible||invisible.hidden===true)
+        && sample.reads-counters.reads===Number(Boolean(visible))+Number(Boolean(invisible));
       sample=null;
-      return {reads,calibrated};
+      return {...counters,calibrated};
     },
     stop(){
       sample=null;
+      view.removeEventListener("input",observeInput,true);
       if (own) Object.defineProperty(rowPrototype,"hidden",own);
       else delete rowPrototype.hidden;
     }
@@ -318,7 +328,7 @@ async function verifyComponentsVisibilityCustody(page,origin,width,height) {
     await page.getByRole("main",{name:titles[name],exact:true}).waitFor();
     assert.equal(await main.evaluate(node=>node===document.activeElement),true);
   }
-  async function entry(expected,reads) {
+  async function entry(expected,writes) {
     await route("components").focus();
     await witness.evaluate(probe=>probe.arm());
     await page.keyboard.press("Enter");
@@ -329,14 +339,30 @@ async function verifyComponentsVisibilityCustody(page,origin,width,height) {
       return view.getAttribute("aria-label")==="Component library" &&
         Boolean(view.querySelector("#catalog-list > [data-library-row]"));
     });
-    assert.deepEqual(await witness.evaluate(probe=>probe.take()),{reads,calibrated:true});
+    assert.deepEqual(await witness.evaluate(probe=>probe.take()),{reads:0,writes,inputs:0,trustedInputs:0,calibrated:true});
     assert.equal(await main.evaluate(node=>node===document.activeElement),true);
     assert.equal(await visible(),expected);
     assert.equal(await tally.textContent(),expected+" of 22 shown");
   }
+  async function typing(press,expected,writes) {
+    await witness.evaluate(probe=>probe.arm("typing"));
+    await press();
+    assert.deepEqual(await witness.evaluate(probe=>probe.take()),{reads:0,writes,inputs:1,trustedInputs:1,calibrated:true});
+    assert.equal(await visible(),expected);
+    assert.equal(await tally.textContent(),expected+" of 22 shown");
+    assert.equal(await search.evaluate(node=>node===document.activeElement),true);
+  }
   try {
     await entry(22,0);
-    await search.pressSequentially("rocm");
+    await search.focus();
+    await typing(()=>page.keyboard.insertText("rocm"),2,20);
+    await search.press("ControlOrMeta+a");
+    await typing(()=>page.keyboard.press("Backspace"),22,20);
+    for (const [key,shown,writes] of [["r",18,4],["o",4,14],["c",2,2],["m",2,0]]) {
+      await typing(()=>page.keyboard.press(key),shown,writes);
+    }
+    await typing(()=>page.keyboard.press("Space"),2,0); // Equal normalized filter.
+    await typing(()=>page.keyboard.press("Backspace"),2,0);
     await category.press("ArrowDown");
     assert.equal(await category.inputValue(),"Foundation");
     await checked.press("Space");
@@ -345,8 +371,8 @@ async function verifyComponentsVisibilityCustody(page,origin,width,height) {
     await page.keyboard.press("-");
     assert.equal(await tally.textContent(),"1 of 22 shown");
     await open("overview");
-    // An active filter must still read the 22 new rows and the selected row.
-    await entry(1,23);
+    // An active filter still hides the same 21 newly created rows.
+    await entry(1,21);
     assert.equal(await search.inputValue(),"rocm-");
     assert.equal(await category.inputValue(),"Foundation");
     assert.equal(await page.locator("#library-hidden-selected").textContent(),"1 selection is hidden by filters.");
@@ -372,7 +398,7 @@ async function verifyComponentsVisibilityCustody(page,origin,width,height) {
     assert.equal(await tally.textContent(),"22 of 22 shown");
     assert.equal(await page.locator("#library-hidden-selected").isHidden(),true);
     await open("overview");
-    await entry(22,1); // Only the selected row needs a visibility read.
+    await entry(22,0);
     assert.equal(await checked.isChecked(),true);
     assert.equal(await page.locator("#selection-count").textContent(),"1 selected across all filters");
   } finally {

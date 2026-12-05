@@ -878,7 +878,7 @@ async function refresh(allowWslReview=false) {
 
 function renderHiddenSelection({hiddenSelected,rows}) {
   let hidden=0;
-  for (const id of state.selected) if (rows.get(id)?.card.hidden) hidden++;
+  for (const id of state.selected) if (rows.get(id)?.visible===false) hidden++;
   if (hiddenSelected.hidden!==(hidden===0)) hiddenSelected.hidden=hidden===0;
   if (hidden) writeText(hiddenSelected,hidden+(hidden===1?" selection is":" selections are")+" hidden by filters.");
 }
@@ -919,7 +919,7 @@ function validateCatalogSelection() {
 }
 
 function legacyComponentDetails(entry) {
-  const dependencies=entry.dependencies.map(id=>catalogMount.titles.get(id)||id);
+  const dependencies=entry.dependencies.map(id=>catalogMount.rows.get(id)?.title||id);
   return '<p class="library-detail-summary">Recorded by the bundled manifest. This is not a report of the current installation.</p>'
     +libraryFacts([["Component ID",entry.id],["Catalog version",entry.version||"Not reported"],
       ["Category",entry.label],["Validation tier",entry.validationTier||"Not reported"],
@@ -940,7 +940,7 @@ function syncCatalog() {
     });
     const library=createLibrary(view,legacyComponentDetails);
     catalogMount={
-      library,rows:library.rows,source:null,titles:new Map(),notice:"",conflicted:false,
+      library,rows:library.rows,source:null,notice:"",conflicted:false,
       status:view.querySelector("#catalog-status"),count:view.querySelector("#selection-count"),
       conflict:view.querySelector("#selection-conflict"),hiddenSelected:view.querySelector("#library-hidden-selected"),
       clear:view.querySelector('[data-action="clear"]'),review:view.querySelector('[data-terminal="update"]'),
@@ -949,12 +949,10 @@ function syncCatalog() {
   const mount=catalogMount;
   if (mount.source!==state.catalog) {
     const items=indexCatalog(state.catalog);
-    if (state.startup==="ready") {
-      const titles=new Map(items.map(item=>[item.id,item.title]));
-      for (const id of state.selected) if (!titles.has(id)) state.selected.delete(id);
-      mount.titles=titles;
-    }
     mount.library.replace(items,state.selected);
+    if (state.startup==="ready") {
+      for (const id of state.selected) if (!mount.rows.has(id)) state.selected.delete(id);
+    }
     if (state.category&&!items.some(item=>item.category===state.category)) state.category="";
     mount.source=state.catalog;
     validateCatalogSelection();
