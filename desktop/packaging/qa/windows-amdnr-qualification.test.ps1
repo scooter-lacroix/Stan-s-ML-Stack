@@ -19,7 +19,8 @@ function Import-QualificationDefinitions([string] $File,[string[]] $Names) {
 }
 $functions=Import-QualificationDefinitions 'windows-amdnr-qualification.ps1' @(
     'Get-QualificationFailureCode','Get-QualificationExactTextPattern','Get-QualificationWarpFailure','Assert-QualificationSelection',
-    'Read-QualificationReceipt','Assert-QualificationPlain','Get-QualificationHash','Assert-QualificationCollisionOutcome')
+    'Read-QualificationReceipt','Assert-QualificationPlain','Get-QualificationHash','Assert-QualificationCollisionOutcome',
+    'Find-QualificationRegisteredInspector')
 . ([scriptblock]::Create($functions -join [Environment]::NewLine))
 $functions=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Wait-QualificationState','Resolve-QualificationFilenameRole',
     'Get-QualificationFilenameLeaf','Test-QualificationFilenameName','New-QualificationFilenameOutline',
@@ -58,6 +59,42 @@ try {
     Wait-QualificationState { $false } 'installed-foreground-unavailable' 0
     throw 'Expected the unobserved foreground to fail closed.'
 } catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'installed-foreground-unavailable' }
+
+
+# Only the registered discovery state owns the enabled Verify Button. Use the
+# actual qualification function with inert name/role/ownership boundaries.
+& {
+    $expectedRecipe='AMDNR image stages'
+    $expectedInstall='Install bundled image stages'
+    $expectedVerify="Verify $expectedRecipe"
+    $button='fixture-button'
+    $ownedInspector=[pscustomobject]@{owned=$true}
+    function Find-QualificationInspector([string] $Name,[string] $Child) {
+        if ($state.scope -and $Name -ceq $expectedRecipe -and $Child -ceq $expectedVerify) {
+            return $ownedInspector
+        }
+        return $null
+    }
+    function Find-QualificationNamed([object] $Root,[string] $Name,[object] $Kind) {
+        if (-not [object]::ReferenceEquals($Root,$ownedInspector)) { throw 'Fixture lookup escaped the inspector.' }
+        if ($Name -ceq 'amd-nr-stage' -and $state.identity) { return $true }
+        if ($Name -ceq 'Detected' -and $state.detected) { return $true }
+        if ($Name -ceq $expectedInstall -and $Kind -ceq $button -and $state.install) { return $true }
+        if ($Name -ceq $expectedVerify -and $Kind -ceq $button -and $state.verifyButton) {
+            return [pscustomobject]@{Current=[pscustomobject]@{IsEnabled=$state.enabled}}
+        }
+        return $null
+    }
+    $registered=@{scope=$true;identity=$true;detected=$true;install=$false;verifyButton=$true;enabled=$true}
+    foreach ($wrong in @(@{},@{detected=$false;install=$true},@{scope=$false},@{identity=$false},
+        @{install=$true},@{verifyButton=$false},@{enabled=$false})) {
+        $state=$registered.Clone()
+        foreach ($key in $wrong.Keys) { $state[$key]=$wrong[$key] }
+        $found=Find-QualificationRegisteredInspector $expectedRecipe $expectedInstall $expectedVerify $button
+        if ($wrong.Count -eq 0) { Assert-QualificationCase ([object]::ReferenceEquals($found,$ownedInspector)) $true }
+        else { Assert-QualificationCase ($null -eq $found) $true }
+    }
+}
 
 # 1001 can occur on unrelated controls or on the right native edit under
 # the right combo. Only the owned relationship is significant.
@@ -299,4 +336,4 @@ foreach ($unexpected in @(
     Assert-QualificationCase ($null -eq (Get-QualificationWarpFailure $unexpected $warpRecipe)) $true
 }
 Assert-QualificationCase (Get-QualificationFailureCode ([Exception]::new('warp-verification-returned-failure'))) 'warp-verification-returned-failure'
-Write-Output 'Internal AMDNR QA privacy, exact WARP receipt, owned filename role/scope, scoped wait, picker closure and distinct-byte no-overwrite oracle passed.'
+Write-Output 'Internal AMDNR QA privacy, registered discovery, exact WARP receipt, owned filename role/scope, scoped wait, picker closure and distinct-byte no-overwrite oracle passed.'

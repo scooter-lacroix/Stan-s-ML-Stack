@@ -162,6 +162,17 @@ function Find-QualificationInspector([string] $Name,[string] $Child) {
         (Find-QualificationNamed $scope $Child)) { return $scope }
     return $null
 }
+function Find-QualificationRegisteredInspector {
+    param([string] $Name,[string] $InstallLabel,[string] $VerifyLabel,[object] $ButtonKind)
+    # A registered selection must expose Verify, not the absent-state Install.
+    $scope=Find-QualificationInspector $Name $VerifyLabel
+    if ($null -eq $scope -or -not (Find-QualificationNamed $scope 'amd-nr-stage') -or
+        -not (Find-QualificationNamed $scope 'Detected') -or
+        (Find-QualificationNamed $scope $InstallLabel $ButtonKind)) { return $null }
+    $verify=Find-QualificationNamed $scope $VerifyLabel $ButtonKind
+    if ($null -ne $verify -and $verify.Current.IsEnabled) { return $scope }
+    return $null
+}
 function Assert-QualificationImageScope {
     param([System.Windows.Automation.AutomationElement] $Dialog)
     $spec=$qualificationContract.image
@@ -393,11 +404,13 @@ try {
 
     Enter-QualificationControl (Find-QualificationNamed $automation 'Check this PC') 'Check this PC'
     $step='verify-installed-discovery-state'
+    $verifyName="Verify $name"
     $card=Wait-QualificationState {
-        $found=Find-QualificationInspector $name $install
-        if ($null -ne $found -and (Find-QualificationNamed $found 'Detected')) { $found }
-    } 'installed-managed-state-not-witnessed'
+        param($stageName,$installLabel,$verifyLabel)
+        Find-QualificationRegisteredInspector $stageName $installLabel $verifyLabel ([System.Windows.Automation.ControlType]::Button)
+    } 'installed-managed-state-not-witnessed' -QualificationProbeArgs @($name,$install,$verifyName)
     if (Find-QualificationNamed $card 'Use native graphics stage') { throw 'operation-unlocked-before-verifying' }
+    Assert-QualificationSelection $cursor $selected.generation $selectedHash
     $phase='warp-verification'
     $step='activate-exact-warp-verification'
     $receipt.warpObservation=[ordered]@{backend='warp'; keySubmitted=$false; progressObserved=$false;
@@ -405,7 +418,7 @@ try {
         warpBadgeInApp=$false; hardwareBadgeInApp=$false; verifyTitleStillEnabled=$false;
         readback='not-attempted'; failure=$null}
     try {
-        Enter-QualificationControl (Find-QualificationNamed $card "Verify $name") "Verify $name"
+        Enter-QualificationControl (Find-QualificationNamed $card $verifyName ([System.Windows.Automation.ControlType]::Button)) $verifyName
         $receipt.warpObservation.keySubmitted=$true
         $step='await-exact-verification-result'
         $labels=$qualificationContract.report
