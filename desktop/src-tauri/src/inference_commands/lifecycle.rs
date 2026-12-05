@@ -692,6 +692,11 @@ mod tests {
 
     #[test]
     fn final_service_observation_only_arrives_with_workbench_admission_restored() {
+        #[derive(serde::Deserialize)]
+        struct ObservedPhase {
+            phase: String,
+        }
+
         let hub = Arc::new(Hub::default());
         let gate = Arc::new(Semaphore::new(1));
         let (_ticket, activity) = hub.activity(&gate).unwrap();
@@ -699,12 +704,11 @@ mod tests {
         let captured = observations.clone();
         let observing_gate = gate.clone();
         hub.observe(Channel::new(move |body| {
-            let receipt = body.deserialize::<serde_json::Value>().unwrap();
-            let phase = receipt["phase"].as_str().unwrap().to_owned();
+            let receipt = body.deserialize::<ObservedPhase>().unwrap();
             captured
                 .lock()
                 .unwrap()
-                .push((phase, observing_gate.available_permits()));
+                .push((receipt.phase, observing_gate.available_permits()));
             Ok(())
         }))
         .unwrap();
