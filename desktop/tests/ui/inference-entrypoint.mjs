@@ -2717,6 +2717,70 @@ try{
       assert.deepEqual(await calls(page,"inference_chat_begin"),[]);
     });
   }
+
+  for(const width of [600,1440]){
+    await test("an-unsubmitted-launch-review-cannot-outlive-its-services-view-"+width,
+      {route:"services",workedExample:true,width},async ({page})=>{
+        const review=role(page,"Review service launch");
+        const dialog=role(page,"Review service launch","dialog");
+        const ready=dialog.locator("#inference-review-start:enabled");
+        const start=role(dialog,"Start local service");
+        const raw=async route=>{
+          await page.evaluate(route=>history.replaceState(history.state,"","#"+route),route);
+          assert.equal(await page.evaluate(()=>location.hash),"#"+route);
+          // The accepted router visit has not rendered the new route yet.
+          assert.equal(await page.locator("#page-title").textContent(),"Inference services");
+        };
+        await selectExampleModel(page);
+        await page.locator("#inference-launch-review:enabled").waitFor();
+        await raw("overview");
+        await review.press("Enter");
+        await settle(page);
+        assert.deepEqual(await calls(page,"inference_service_review"),[]);
+        assert.deepEqual(await calls(page,"inference_service_start"),[]);
+        assert.equal(await dialog.count(),0,"The stale visible control did not open a native review.");
+        await raw("services");
+        await review.press("Enter");
+        await ready.waitFor();
+        await expectCalls(page,"inference_service_review",1);
+        await raw("overview");
+        assert.equal(await dialog.isVisible(),true);
+        assert.equal(await start.isEnabled(),true);
+        await start.press("Enter");
+        await settle(page);
+        assert.deepEqual(await calls(page,"inference_service_start"),[]);
+        assert.equal(await dialog.isVisible(),true,"A stale confirmation did not consume the old modal.");
+        await raw("services");
+        await page.evaluate(()=>{location.hash="#overview";});
+        await head(page,"Control room").waitFor();
+        assert.equal(await dialog.count(),0,"Committed route departure retires the old modal.");
+        await choose(page,"services");
+        await head(page,"Inference services").waitFor();
+        await page.locator("#inference-launch-review:enabled").waitFor();
+        assert.equal(await model(page).inputValue(),example.handle,"The already chosen last-page model is retained.");
+        assert.equal(await role(page,"Next model page").isDisabled(),true);
+        assert.equal((await calls(page,"model_list_owned")).length,2);
+        await review.press("Enter");
+        await ready.waitFor();
+        await expectCalls(page,"inference_service_review",2);
+        await start.press("Enter");
+        await expectCalls(page,"inference_service_start",1);
+        assert.deepEqual((await calls(page,"inference_service_start"))[0][1],{
+          request:{backend:"rustyLlama",modelId:example.handle,settings:{},promptFormat:{kind:"modelMetadata"}},
+          consent:{confirmed:true,reviewId:"2".padStart(32,"0"),memoryAcknowledged:false}
+        });
+        await page.evaluate(()=>{location.hash="#overview";});
+        await head(page,"Control room").waitFor();
+        await fire(page,"resolveLaunch");
+        await choose(page,"services");
+        await text(page.locator("#inference-service-state-title"),"Ready for requests").waitFor();
+        assert.deepEqual(await calls(page,"inference_service_stop"),[]);
+        assert.deepEqual(await calls(page,"inference_chat_begin"),[]);
+        assert.equal((await calls(page,"inference_service_start")).length,1);
+    });
+  }
+
+
   await test("earlier-same-model-observation-is-not-the-retry-ack",{route:"services",workedExample:true},async ({page})=>{
     await head(page,"Inference services").waitFor();
     await selectExampleModel(page);

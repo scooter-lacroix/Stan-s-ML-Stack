@@ -1262,7 +1262,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   }
   function paint() {paintSelection();paintStatus();}
   async function reviewLaunch() {
-    if (!nodes||nodes.review.disabled||blocksHostActions()||review) return;
+    if (!ownsServiceView()||nodes.review.disabled||blocksHostActions()||review) return;
     const chosen=backend(), selected=chosen&&model(chosen);
     const exact=currentExactChoice();
     if (!selected||(modelsError&&exact?.model!==selected)) return;
@@ -1352,6 +1352,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     }
   }
   async function start() {
+    if (!ownsServiceView()) return;
     const approved=review;
     if (!approved||nodes?.reviewStart.disabled) return;
     if(approved.exact&&currentExactChoice()!==approved.exact){closeStaleExactReview(approved);return;}
