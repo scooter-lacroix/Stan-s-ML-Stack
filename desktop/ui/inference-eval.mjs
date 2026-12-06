@@ -394,7 +394,8 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
     }finally{if(pending===request)pending=null;if(current(v))controls();}
   }
   async function preview(origin){
-    if(!ready()||pending||review||active)return;
+    // A hash change can precede the old pane's teardown.
+    if(!current(visit)||!ready()||pending||review||active)return;
     const v=visit,target=context.target,selected=rounds,request={kind:"preview"};pending=request;
     fail(null);write("status","Reviewing the selected local model…");controls();changed();
     try{
@@ -415,7 +416,7 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
   }
   async function start(origin){
     const plan=review?.plan;
-    if(!plan||!ready()||active||context.target.id!==plan.target.id)return;
+    if(!current(visit)||!plan||!ready()||active||context.target.id!==plan.target.id)return;
     const memoryAcknowledged=get("ack")?.checked===true;
     if(plan.memory.requiresAcknowledgement&&!memoryAcknowledged)return;
     const focused=origin===document.activeElement;

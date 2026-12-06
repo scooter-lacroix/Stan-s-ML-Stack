@@ -542,6 +542,71 @@ async function verifyEvaluationHistoryFreshness(){
   }finally{await page.close();}
 }
 
+async function verifyEvaluationRouteAdmission(){
+  for(const width of [600,1440]){
+    const pressure=width===600,page=await open(width,false,pressure?"pressure":"healthy");
+    try{
+      const panel=page.locator("#tuning-evaluation"),review=panel.locator("#eval-review");
+      const summary=panel.locator(":scope > summary"),preview=button(page,"Review evaluation");
+      const start=button(page,"Start reviewed evaluation");
+      const commands=()=>page.evaluate(()=>window.tuningFixture.calls.filter(c=>c.startsWith("inference_eval_")));
+      const originalHash=await page.evaluate(()=>location.hash);
+      assert.notEqual(originalHash,"#overview");
+      const restoreHash=()=>page.evaluate(hash=>{location.hash=hash;},originalHash);
+      async function departWith(control){
+        // The trusted click is already targeted at the old pane. Update the
+        // raw hash in its capture phase, before the delegated action.
+        await control.evaluate(node=>{
+          window.tuningFixture.evalDeparture=null;
+          node.addEventListener("click",event=>{
+            location.hash="overview";
+            window.tuningFixture.evalDeparture={trusted:event.isTrusted,attached:node.isConnected,hash:location.hash};
+          },{capture:true,once:true});
+        });
+        await control.press("Enter");
+        assert.deepEqual(await page.evaluate(()=>window.tuningFixture.evalDeparture),
+          {trusted:true,attached:true,hash:"#overview"});
+      }
+
+      await summary.press("Enter");
+      await page.waitForFunction(()=>{
+        const control=document.querySelector('#tuning-evaluation button[data-eval="preview"]');
+        return control&&!control.disabled&&control.getAttribute("aria-disabled")==="false";
+      });
+      await departWith(preview);
+      assert.deepEqual(await commands(),[],"Departing Preview does not request a native review.");
+      assert.equal(await review.isVisible(),false);
+      await restoreHash();
+      await preview.press("Enter");
+      await review.getByRole("heading",{name:"Review this model evaluation",exact:true}).waitFor();
+      await review.getByText(/^18 measured requests/).waitFor();
+      assert.deepEqual(await commands(),["inference_eval_preview"]);
+      if(pressure)await review.getByRole("checkbox",{name:"I understand the memory advisory and want to continue.",exact:true}).press("Space");
+      assert.equal(await start.isEnabled(),true);
+      await departWith(start);
+      assert.deepEqual(await commands(),["inference_eval_preview"],"Departing Start never dispatches the reviewed full run.");
+      assert.equal(await review.isVisible(),true,"The raw departure alone does not erase the unsubmitted review.");
+      await restoreHash();
+      assert.deepEqual(await commands(),["inference_eval_preview"],"Returning does not start a run.");
+      await start.press("Enter");
+      await panel.getByText(/1 \/ 18 task attempts/).waitFor();
+      assert.deepEqual(await commands(),["inference_eval_preview","inference_eval_run"]);
+
+      // Only the initial admission is route-bound. The existing typed
+      // result must settle even when the admitted run finishes off-route.
+      await page.evaluate(()=>{
+        location.hash="overview";
+        window.tuningFixture.finishEvaluation("completed");
+      });
+      await restoreHash();
+      await page.evaluate(()=>window.tuningFixture.reenter());
+      if(!await panel.evaluate(node=>node.open))await summary.press("Enter");
+      await panel.locator("#eval-result").getByText("Completed · Saved in desktop history. · 84 of 84 rubric checks passed.",{exact:true}).waitFor();
+      assert.deepEqual(await commands(),["inference_eval_preview","inference_eval_run"]);
+    }finally{await page.close();}
+  }
+}
+
 async function verifyLocalEvaluation(){
   const page=await open(600,false,"pressure");
   try{
@@ -1092,6 +1157,7 @@ try {
   await verifyEffectiveCapacityReports();
   await verifyProfileRunOwnership();
   await verifyRetainedBenchmarkEvidence();
+  await verifyEvaluationRouteAdmission();
   await verifyLocalEvaluation();
   await verifyVariantAttribution();
   await verifyEvaluationHistoryFreshness();
