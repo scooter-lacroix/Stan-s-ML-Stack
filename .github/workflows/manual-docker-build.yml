@@ -8,7 +8,7 @@ on:
         required: true
         default: '0.1.4-secure'
       update_latest:
-        description: 'Update latest tag?'
+        description: 'Update latest and rocm-latest tags?'
         required: true
         default: true
         type: boolean
@@ -44,12 +44,18 @@ jobs:
             exit 1
           fi
 
+          if [[ "$VERSION" == latest || "$VERSION" == rocm-latest ||
+                "$CUSTOM_TAG" == latest || "$CUSTOM_TAG" == rocm-latest ]]; then
+            echo "::error::latest and rocm-latest are reserved; use update_latest to publish them"
+            exit 1
+          fi
+
           image=bartholemewii/stans-ml-stack
           tags="$image:$VERSION"
           if [[ "$UPDATE_LATEST" == true ]]; then
             tags="$tags,$image:latest,$image:rocm-latest"
           fi
-          if [[ -n "$CUSTOM_TAG" ]]; then
+          if [[ -n "$CUSTOM_TAG" && "$CUSTOM_TAG" != "$VERSION" ]]; then
             tags="$tags,$image:$CUSTOM_TAG"
           fi
           printf 'tags=%s\n' "$tags" >> "$GITHUB_OUTPUT"
