@@ -48,3 +48,66 @@ To investigate performance on your own machine, open **Checks → Measure frame 
 - Exercise UI at 600×480, 768×600, 1180×790 and 1920×1080; keyboard-only, 200% text/zoom, reduced motion, interrupted/resumed guide, missing → ready, errors, selection → confirmation → handoff, verify status and cancellation. Preserve actual captures and distinguish web-renderer tests from a packaged native launch.
 - Record frame time p50/p95/p99/max and >16.67/33.3 ms counts for active interactions on identified hardware/backend; idle CPU and RSS (including WebView subprocesses), peak workload RSS and the effect of compositing. No synthetic SLO “pass” from missing samples. 60 Hz smoothness is the target, not a claim about all devices or external process times. Measure bounded Rust operations separately from WSL startup, filesystem, network or package-manager latency.
 - For each package, record source commit, build/run IDs, exact artifact name/hash, and an installed/expanded WebView→Rust handshake. Distinguish a disabled feature, untested OS/GPU or blocked environment from verified behavior.
+
+### Optional Linux Python workspace
+
+On a supported native Linux x86-64 build, open **Guided setup → Prepare your workspace**,
+**System checks**, or **Prepare a Python workspace** on Overview. An explicit local
+check reviews one named destination (`~/.mlstack/envs/desktop-workspace`) and the
+supported system Python's offline venv/pip tools. **Prepare reviewed workspace**
+creates only that new named environment. It does not select a CLI default, install
+drivers, manage a system Python, or add ML packages. A present or partial environment
+is not replaced. Creating Python is optional for local model inference; use the
+separate First Answer workflow for the pinned runtime, model and actual reply.
+
+Older CLI verification reports use `ml-stack-core` for an optional historical Python
+wrapper or checkout; that one result does not establish modern component readiness.
+Keep each installed library or framework and its own functional verification separate.
+
+On an eligible ordinary Linux x86-64 machine, the opt-in
+`cargo test --locked -p rusty-stack-desktop-engine --test linux_python_workspace -- --ignored --exact public_review_prepare_and_reopen`
+uses the production system-Python policy and a fresh temporary home. A refused
+preflight is not a pass. The separate, explicitly selected pinned interpreter
+fixture exercises process and filesystem behavior; it cannot certify the host
+or override the product's interpreter selection.
+
+### Serve one local model to a text client
+
+On supported native Linux x86-64, start your verified model in **Inference
+services** and wait for **Ready**. You can try it in Playground before you
+switch it to serving. In **Serve to local apps**, leave port **8080** selected
+or choose an available port from 1024 through 65535. Select the client protocols you want. The existing Messages and Chat Completions selection does not enable Responses; choose **OpenAI Responses compatibility only** or the explicitly listed three-protocol option to add it. **Review local serving**
+does not open a port. Confirm the exact model, port and APIs to switch this worker
+to Serve. If the port is occupied, nothing else is stopped and Rusty Stack
+does not silently choose another port.
+
+Configure your local app using the port shown in Services. Use the model name `rusty-stack` and the key you deliberately reveal in Services. Rusty Stack never copies the key for you or returns it in status. A key belongs only to this session; don't put it in URLs, logs or issues.
+
+| Client | Base URL at the default port | Full request path | Authentication |
+| --- | --- | --- | --- |
+| OpenAI Chat Completions | `http://127.0.0.1:8080/v1` | `POST /v1/chat/completions` | `Authorization: Bearer <session key>` |
+| OpenAI Responses (stateless text) | `http://127.0.0.1:8080/v1` | `POST /v1/responses` | `Authorization: Bearer <session key>` |
+| Anthropic Messages | `http://127.0.0.1:8080` | `POST /v1/messages` | `x-api-key: <session key>` and `anthropic-version: 2023-06-01` |
+
+Both accept JSON. For OpenAI, the base URL ends in **/v1**, not **/v1/chat/completions**; the client adds the remainder. A minimal Chat Completions body is:
+
+```json
+{"model":"rusty-stack","max_completion_tokens":32,"messages":[{"role":"user","content":"Say hello."}]}
+```
+
+For Messages use `max_tokens` instead. The stateless **Responses** create call instead takes one nonempty text string and requires an explicit `store: false`:
+
+```json
+{"model":"rusty-stack","input":"Say hello.","store":false,"max_output_tokens":64}
+```
+
+It uses the reviewed worker’s Chat count and generation together. The worker's actual terminal distinguishes a natural finish from an output-cap stop, even when the token counts match. It never forwards to the fork's native Responses serializer. The optional output cap is 16–32768 tokens (default 512); the request still must fit the model's measured context. `usage` is null: the worker cannot supply the complete cache-write/reasoning breakdown. `store:false` means there is no stored response object or conversation to fetch; it is not a promise that model caches or diagnostic logs do not exist.
+
+These are **nonstreaming text** subsets. Unselected protocols, tools, media, browser origins and LAN serving are not supported. Responses does not support instruction overrides, previous-response IDs, stored conversations or retrieval. Earlier Messages-only, Chat-only and Messages-plus-Chat approvals retain exactly their previous scope. Playground is paused while this worker serves.
+Choose **Stop serving** and refresh the same session's status: no longer
+listening is not the same as the worker having stopped. If cleanup cannot
+be confirmed, do not try to reuse that worker or assume another service is
+ready. A new local session requires a fresh service launch, review and key.
+
+For the separate packaged-app/real-client acceptance procedure and its
+limits, see the [Messages qualification](packaging/qa/local-serve/ACCEPTANCE.md), [Chat Completions client test and installed gate](packaging/qa/local-serve/openai-client/ACTUAL-RUST-BRIDGE.md), and [stateless Responses qualification](packaging/qa/local-serve/openai-client/RESPONSES-ACCEPTANCE.md).

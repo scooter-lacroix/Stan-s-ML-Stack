@@ -182,5 +182,8 @@ pub struct RunReport {
     pub target: Target,
     pub workload: Workload,
     pub cancelled: bool,
+    /// This exact target lost its previously applied override and all rollback
+    /// authority. False means no applied profile was removed by this run.
+    pub invalidated_profile: bool,
     pub cases: Vec<CaseReport>,
 }

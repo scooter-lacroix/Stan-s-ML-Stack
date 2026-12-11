@@ -20,10 +20,26 @@ function verifyReport(value,expectedMode) {
   for (const item of value.items) {
     if (!item || !recordId(seen,item.component_id) || typeof item.label !== "string" || !item.label.trim() || typeof item.installed !== "boolean") return null;
     if (item.installed) detected++;
-    items.push({label:item.label, installed:item.installed});
+    // This stable CLI id probes a historical Python import/checkout. The
+    // aggregate counters stay as reported, but are not modern Core readiness.
+    items.push(item.component_id==="ml-stack-core"
+      ?{label:"Legacy Python wrapper",installed:item.installed,legacyWrapper:true}
+      :{label:item.label,installed:item.installed});
   }
   if (detected !== value.passed || value.all_passed !== (value.failed === 0)) return null;
   return {kind:"verify", items, detected, missing:value.failed};
+}
+
+// Raw CLI totals still validate its exit code. Desktop describes the optional
+// historical wrapper independently instead of reporting the whole stack missing.
+export function componentSummary(report){
+  if(report?.kind!=="verify"||!Array.isArray(report.items))return null;
+  const legacy=report.items.find(item=>item.legacyWrapper===true);if(!legacy)return null;
+  const others=report.items.filter(item=>item!==legacy),present=others.filter(item=>item.installed).length;
+  const missing=others.length-present,wrapper="Optional legacy wrapper "+(legacy.installed?"detected":"not detected");
+  return {title:missing?"Components not detected":legacy.installed?"Component check finished":"Optional wrapper not detected",
+    checked:others.length,present,missing,summary:(others.length?present+" of "+others.length+" other checked items detected.":"No modern component was checked.")+" "+wrapper+".",
+    wrapper};
 }
 
 function scanReport(value) {

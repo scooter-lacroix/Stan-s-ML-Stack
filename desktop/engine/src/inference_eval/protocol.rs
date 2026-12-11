@@ -8,7 +8,7 @@ use tokio::{sync::watch, time::Instant};
 
 pub(super) const OUTPUT_TOKENS: u32 = 512;
 pub(super) const REQUEST_SECONDS: u64 = 45;
-const RESPONSE_BYTES: usize = 32 * 1024;
+pub(super) const RESPONSE_BYTES: usize = 32 * 1024;
 const TOKEN_RESPONSE_BYTES: usize = 128 * 1024;
 const INPUT_TOKEN_LIMIT: usize = 8192;
 
@@ -210,6 +210,19 @@ fn frame(grant: &OwnedHttpGrant, reviewed: Framing, input: &str) -> Result<Strin
 fn frame(_grant: &OwnedHttpGrant, _reviewed: Framing, _input: &str) -> Result<String, CaseFailure> {
     Err(CaseFailure::Transport)
 }
+/// The fixed suite needs the reviewed context exactly. An optional verified
+/// file declaration independently bounds what the pinned owner can report.
+#[derive(Clone, Copy)]
+pub(super) struct ExpectedSlot {
+    pub requested: u32,
+    pub trained: Option<u32>,
+}
+impl ExpectedSlot {
+    pub fn possible(self, slot: u32) -> bool {
+        self.trained.is_none_or(|trained| slot <= trained)
+    }
+}
+
 pub(super) struct Attempt {
     pub effective_context: Option<u32>,
     pub result: Result<Reading, CaseFailure>,
@@ -230,7 +243,7 @@ pub(super) async fn measure(
     grant: &OwnedHttpGrant,
     task: &Task,
     reviewed: Framing,
-    requested_context: u32,
+    expected: ExpectedSlot,
     mut cancel: watch::Receiver<bool>,
     deadline: Instant,
 ) -> Attempt {
@@ -247,19 +260,19 @@ pub(super) async fn measure(
         grant.model_alias(),
         task,
         prompt,
-        requested_context,
+        expected,
         &mut cancel,
         deadline,
     )
     .await
 }
 
-async fn measure_on_connection(
+pub(super) async fn measure_on_connection(
     owned: &mut OwnedTransport,
     alias: &str,
     task: &Task,
     prompt: String,
-    requested_context: u32,
+    expected: ExpectedSlot,
     cancel: &mut watch::Receiver<bool>,
     deadline: Instant,
 ) -> Attempt {
@@ -270,7 +283,12 @@ async fn measure_on_connection(
         Ok(effective) => effective,
         Err(error) => return Attempt::unavailable(transport_failure(error)),
     };
-    let result = if effective != requested_context {
+    if !expected.possible(effective) {
+        // Do not turn an impossible same-value response into verified
+        // capacity. The request did not reach tokenization or generation.
+        return Attempt::unavailable(CaseFailure::ContextChanged);
+    }
+    let result = if effective != expected.requested {
         Err(CaseFailure::ContextChanged)
     } else {
         generate_checked(owned, task, prompt, effective, cancel, deadline).await
@@ -419,6 +437,16 @@ mod tests {
                 observed: None,
                 error: Some(CaseFailure::Protocol),
             },
+            // Even a matching request + fresh authenticated response cannot
+            // outrank the exact model's lower trained ceiling.
+            Scenario {
+                props: props(4096),
+                status: "200 OK",
+                tokenize: false,
+                complete: false,
+                observed: None,
+                error: Some(CaseFailure::ContextChanged),
+            },
             Scenario {
                 props: props(545),
                 status: "401 Unauthorized",
@@ -472,10 +500,20 @@ mod tests {
                     response.to_owned(),
                 ));
             }
-            let requested = if scenario.error == Some(CaseFailure::Context) {
-                544
+            let expected = if scenario.props["default_generation_settings"]["n_ctx"] == 4096 {
+                ExpectedSlot {
+                    requested: 4096,
+                    trained: Some(2048),
+                }
             } else {
-                545
+                ExpectedSlot {
+                    requested: if scenario.error == Some(CaseFailure::Context) {
+                        544
+                    } else {
+                        545
+                    },
+                    trained: Some(8192),
+                }
             };
             let server = tokio::spawn(async move {
                 let mut owned = BufReader::new(server);
@@ -543,7 +581,7 @@ mod tests {
                 "fixture-model",
                 &TASKS[0],
                 "known test".into(),
-                requested,
+                expected,
                 &mut cancel,
                 deadline,
             )

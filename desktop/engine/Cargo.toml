@@ -15,10 +15,13 @@ path = "build_support/attestation.rs"
 bytes = "1"
 getrandom = "0.4"
 http-body-util = "0.1"
+httparse = "1"
 hyper = { version = "1", features = ["client", "http1"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+subtle = "2"
+zeroize = "1"
 tempfile = "3"
 ureq = { version = "=3.3.0", default-features = false, features = ["rustls"] }
 tokio = { version = "1", features = ["process", "fs", "io-util", "net", "time", "sync", "macros", "rt-multi-thread"] }
@@ -28,6 +31,8 @@ libc = "0.2"
 
 # The production HTTP adapter is constructed only in the supported Linux transport.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+flate2 = "1"
+tar = { version = "0.4.46", default-features = false }
 hyper-util = { version = "0.1", features = ["tokio"] }
 
 [target.'cfg(windows)'.dependencies]

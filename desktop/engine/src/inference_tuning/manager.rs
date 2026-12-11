@@ -27,6 +27,12 @@ impl InteractivePlan {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ContextReview {
+    Benchmark,
+    ModelEvaluation,
+}
+
 pub struct ManagerAuthority {
     services: Arc<InferenceServices>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -62,6 +68,44 @@ impl ManagerAuthority {
         return self.native.evaluation_target(&self.services).await;
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         Err(Unavailable::UnsupportedBackend)
+    }
+
+    pub(crate) fn prepare_evaluation<'a>(
+        &'a self,
+        target: &'a super::Target,
+        memory: MemoryApproval,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        deadline: tokio::time::Instant,
+    ) -> AdapterFuture<'a, Box<dyn OwnedLlamaSweep + 'a>> {
+        self.prepare_for(
+            target,
+            ContextReview::ModelEvaluation,
+            memory,
+            cancel,
+            deadline,
+        )
+    }
+
+    fn prepare_for<'a>(
+        &'a self,
+        target: &'a super::Target,
+        intent: ContextReview,
+        memory: MemoryApproval,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        deadline: tokio::time::Instant,
+    ) -> AdapterFuture<'a, Box<dyn OwnedLlamaSweep + 'a>> {
+        Box::pin(async move {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            return self
+                .native
+                .prepare(&self.services, target, intent, memory, cancel, deadline)
+                .await;
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            {
+                let _ = (target, intent, memory, cancel, deadline);
+                Err(Unavailable::UnsupportedBackend)
+            }
+        })
     }
 
     /// Invoke from the service's typed Interactive Ready event only. Ignore
@@ -148,18 +192,7 @@ impl OwnedLlamaAuthority for ManagerAuthority {
         cancel: tokio::sync::watch::Receiver<bool>,
         deadline: tokio::time::Instant,
     ) -> AdapterFuture<'a, Box<dyn OwnedLlamaSweep + 'a>> {
-        Box::pin(async move {
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            return self
-                .native
-                .prepare(&self.services, target, memory, cancel, deadline)
-                .await;
-            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-            {
-                let _ = (target, memory, cancel, deadline);
-                Err(Unavailable::UnsupportedBackend)
-            }
-        })
+        self.prepare_for(target, ContextReview::Benchmark, memory, cancel, deadline)
     }
 }
 

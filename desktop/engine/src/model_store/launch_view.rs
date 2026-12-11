@@ -116,6 +116,12 @@ pub(crate) struct ModelLaunchView {
 }
 
 impl ModelLaunchView {
+    /// Observed while hashing the very same retained files the worker receives.
+    /// This is a declaration in the file, not the worker's per-slot context.
+    pub(crate) fn model_training_context(&self) -> (Option<u32>, bool) {
+        self.model.training_context.facts()
+    }
+
     pub(crate) fn entrypoint(&self) -> &Path {
         // Construction rejects empty receipt/file inventories.
         &self.aliases[0].path

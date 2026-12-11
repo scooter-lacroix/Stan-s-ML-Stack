@@ -75,16 +75,14 @@ impl Native {
         let Ok(mut slot) = self.witness.lock() else {
             return;
         };
+        let evidence = connection.baseline_evidence(id);
         if services
             .ready_connection(id)
             .ok()
-            .is_some_and(|live| live.fingerprint() == connection.fingerprint())
+            .is_some_and(|live| live.baseline_evidence(id) == evidence)
         {
             *slot = Some(Witness {
-                evidence: StoppedServiceEvidence {
-                    service_id: id.to_owned(),
-                    fingerprint: connection.fingerprint().clone(),
-                },
+                evidence,
                 hardware: scope.hardware,
             });
         }
@@ -113,15 +111,17 @@ impl Native {
     }
 
     async fn eligible(&self, services: &Arc<InferenceServices>) -> Result<Eligible, Unavailable> {
-        self.eligible_checked(services, || Ok(())).await
+        self.eligible_checked(services, ContextReview::Benchmark, || Ok(()))
+            .await
     }
 
     async fn eligible_checked(
         &self,
         services: &Arc<InferenceServices>,
+        review: ContextReview,
         checkpoint: impl Fn() -> Result<(), Unavailable>,
     ) -> Result<Eligible, Unavailable> {
-        self.eligible_projected(services, checkpoint, |_| Ok(()))
+        self.eligible_projected(services, review, checkpoint, |_| Ok(()))
             .await
             .map(|(eligible, ())| eligible)
     }
@@ -129,6 +129,7 @@ impl Native {
     async fn eligible_projected<T>(
         &self,
         services: &Arc<InferenceServices>,
+        review: ContextReview,
         checkpoint: impl Fn() -> Result<(), Unavailable>,
         project: impl FnOnce(&OwnedModel) -> Result<T, Unavailable>,
     ) -> Result<(Eligible, T), Unavailable> {
@@ -140,6 +141,7 @@ impl Native {
         let witness = self.baseline(services)?;
         let fp = &witness.evidence.fingerprint;
         let context = explicit_benchmark_context(fp.settings.context_size)?;
+        review.accept_context(&witness.evidence)?;
         let handle =
             serde_json::from_value::<ModelHandle>(serde_json::Value::String(fp.model_id.clone()))
                 .map_err(|_| Unavailable::InvalidEvidence)?;
@@ -179,11 +181,14 @@ impl Native {
         &self,
         services: &Arc<InferenceServices>,
     ) -> Result<Inventory, Unavailable> {
-        let current = self.eligible(services).await?;
-        Ok(Inventory {
-            targets: vec![current.target],
-            unavailable: None,
-        })
+        // One stopped-target observation serves both surfaces. A throughput-only
+        // conflict never turns into evaluation authority, another model scan or a
+        // selectable speed target. Evaluation requalifies independently on review.
+        let current = self
+            .eligible_checked(services, ContextReview::ModelEvaluation, || Ok(()))
+            .await?;
+        let speed = target::verify_benchmark_context(&current.evidence);
+        Ok(Inventory::for_stopped_target(current.target, speed))
     }
 
     pub(super) async fn evaluation_target(
@@ -200,6 +205,7 @@ impl Native {
         let (eligible, variant) = self
             .eligible_projected(
                 services,
+                ContextReview::ModelEvaluation,
                 || Ok(()),
                 |model| {
                     ModelVariantProvenance::from_owned(model).ok_or(Unavailable::InvalidEvidence)
@@ -217,13 +223,14 @@ impl Native {
         &'a self,
         services: &'a Arc<InferenceServices>,
         requested: &Target,
+        intent: ContextReview,
         memory: MemoryApproval,
         cancel: watch::Receiver<bool>,
         deadline: Instant,
     ) -> Result<Box<dyn OwnedLlamaSweep + 'a>, Unavailable> {
         let mut stop = cancel.clone();
         let checkpoint = || preparation_checkpoint(&cancel, deadline);
-        let current = drain_preflight(self.eligible_checked(services, checkpoint), async {
+        let current = drain_preflight(self.eligible_checked(services, intent, checkpoint), async {
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|flag| *flag) => Unavailable::Cancelled,
@@ -278,6 +285,7 @@ impl Native {
             owner: self,
             services,
             reviewed: current,
+            intent,
             inputs,
             memory,
         }))
@@ -328,10 +336,29 @@ impl Native {
     }
 }
 
+impl ContextReview {
+    fn accept_context(self, evidence: &StoppedServiceEvidence) -> Result<(), Unavailable> {
+        match self {
+            Self::Benchmark => target::verify_benchmark_context(evidence),
+            // This particular prior observation is not an evaluation admission.
+            // The fixed suite verifies the configured context on every worker request.
+            Self::ModelEvaluation => Ok(()),
+        }
+    }
+    fn accept_profile(self, baseline: &Profile, requested: &Profile) -> Result<(), Unavailable> {
+        if self == Self::ModelEvaluation && baseline != requested {
+            Err(Unavailable::InvalidEvidence)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 struct Sweep<'a> {
     owner: &'a Native,
     services: &'a Arc<InferenceServices>,
     reviewed: Eligible,
+    intent: ContextReview,
     inputs: SweepInputs,
     memory: MemoryApproval,
 }
@@ -348,9 +375,13 @@ impl OwnedLlamaSweep for Sweep<'_> {
             // owned inputs retain the model whose verified bytes matched
             // the reviewed target; there is no separate RAM eligibility gate.
             let checkpoint = || preparation_checkpoint(&cancel, deadline);
+            // This bypasses only the speed review's prior-slot constraints.
+            // Evaluation may never request an alternative launch profile.
+            self.intent
+                .accept_profile(&self.reviewed.target.baseline, profile)?;
             let current = self
                 .owner
-                .eligible_checked(self.services, checkpoint)
+                .eligible_checked(self.services, self.intent, checkpoint)
                 .await?;
             if current.target != self.reviewed.target || current.evidence != self.reviewed.evidence
             {

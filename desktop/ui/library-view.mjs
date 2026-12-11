@@ -58,7 +58,7 @@ class LibraryRow {
   }
 }
 
-export function createLibrary(root, details) {
+export function createLibrary(root, details, detailChanged = null) {
   const list=root.querySelector("#catalog-list");
   const empty=root.querySelector("#catalog-empty");
   const tally=root.querySelector("#library-results-count");
@@ -97,8 +97,10 @@ export function createLibrary(root, details) {
       +'<button type="button" class="library-close" data-library-close id="library-close">Close details</button></header>'
       +details(row.item) : '<div class="library-unselected"><h2 id="library-inspector-title">Component details</h2>'
       +'<p>Choose a component to see its details.</p></div>';
-    if (next!==body) { inspector.innerHTML=next; body=next; }
+    const changed=next!==body;
+    if (changed) { inspector.innerHTML=next; body=next; }
     dockInspector();
+    if (changed && detailChanged) detailChanged(inspector,row?.item);
   }
 
   function select(id, moveFocus) {
@@ -136,6 +138,7 @@ export function createLibrary(root, details) {
 
   return {
     rows,
+    open(id) { if (!rows.get(id)?.visible) return false; select(id,true); return true; },
     replace(items, selected) {
       // Restore focus to the same control when it still exists, never to
       // a different component after the manifest removes the active one.

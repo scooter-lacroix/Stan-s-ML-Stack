@@ -1,5 +1,6 @@
 import {inferenceCleanupInstruction,inferenceRestartInstruction,chapter,firstAnswerLink} from "./workbench.mjs";
 import {esc} from "./text.mjs";
+import {createLocalServe,localServeMarkup} from "./local-serve.mjs";
 import {promptFormatFields,requestedPromptFormat,reviewPromptFormat,confirmedPromptFormat,
   decodePromptFormat,promptFormatLabel} from "./inference-prompt-format.mjs";
 import {createPresetStorage,makePreset,presetCapacity,presetModelError,presetNameValid,presetRuntimeError,
@@ -207,7 +208,7 @@ const base=()=>chapter("06","Local inference","Inference services",
       </form>
       ${presetsSection}
       <nav class="inference-service-help" aria-label="Prepare local inference">
-        <a href="#models">Open model library</a><a href="#components" id="inference-runtime-components">Find runtime components</a>
+        <a href="#models">Open model library</a><a href="#components" id="inference-runtime-components">Review Rusty Llama setup</a>
       </nav>
     </section>
     <div class="inference-service-side">
@@ -233,6 +234,7 @@ const base=()=>chapter("06","Local inference","Inference services",
         <pre tabindex="0" aria-label="Recent process log tail" id="inference-service-log-tail"></pre>
       </details>
     </section>
+    ${localServeMarkup}
     <section class="inference-backend-panel" aria-labelledby="inference-backends-title">
       <header><div><p class="eyebrow">Read-only discovery</p><h2 id="inference-backends-title">Runtime inventory</h2></div>
       <button class="button ghost" type="button" id="inference-inventory-refresh">Refresh inventory</button></header>
@@ -300,6 +302,11 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   const awaitsCleanup=()=>!needsRestart()&&workbenchGate!=="settled"&&
     (workbenchGate==="cleanupPending"||context.cleanupPending===true);
   const ownsServiceView=()=>nodes!==null&&location.hash==="#services";
+  const localServe=createLocalServe({
+    invoke,ownsView:ownsServiceView,
+    canReview:()=>!context.blocked&&!needsRestart()&&!awaitsCleanup(),
+    onOwnershipChange:()=>{paint();notice();onBusyChange();}
+  });
   const canKeepSetupDraft=next=>next.scope==="linux"&&next.enabled===true&&nativeSupported!==false&&
     !next.restartRequired&&!next.cleanupPending&&!needsRestart()&&!awaitsCleanup();
   function clearSetupDraft() {
@@ -336,6 +343,13 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   function sameSetupTarget(next) {
     return Boolean(modelSetupDraft&&canKeepSetupDraft(next)&&next.scope===modelSetupDraft.scope&&
       next.targetLabel===modelSetupDraft.targetLabel);
+  }
+  function rememberReviewedSetupVisit() {
+    // A trusted explicit detour can carry only a non-authoritative form hint.
+    // Never infer a missing runtime from a slow lookup or retain its result.
+    if(modelSetupDraft||!ownsServiceView()||!canKeepSetupDraft(context)||!modelIntent||
+      modelIntent.scope!==context.scope||modelIntent.targetLabel!==context.targetLabel||!modelKey(modelIntent.handle))return;
+    modelSetupDraft={handle:modelIntent.handle,scope:context.scope,targetLabel:context.targetLabel};
   }
   function allowSetupChecks(readContext) {
     if(!modelSetupDraft||location.hash!=="#components"||!sameSetupTarget(readContext()))return false;
@@ -391,13 +405,16 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       paintStatus();notice();
     },()=>{ /* Keep the typed model suffix if no exact metadata remains. */ });
   }
-  function currentService() {
+  function currentService() {return serviceView(false);}
+  function serviceView(forServe) {
     if (!context.enabled||snapshot?.purpose!=="interactive") return null;
     const {id,revision,backend,modelId,phase,detail}=snapshot;
-    return {id,revision,backend,modelId,phase,detail,promptFormat:snapshot.promptFormat,scope:context.scope,usable:phase==="ready"&&!stopping&&!stopFailure&&!statusError&&!awaitsAcknowledgedLaunch()&&!needsRestart()&&!awaitsCleanup(),
+    const serveManaged=!forServe&&phase!=="stopped"&&phase!=="failed"&&localServe.blocksWorker(id);
+    return {id,revision,backend,modelId,phase,detail,promptFormat:snapshot.promptFormat,scope:context.scope,
+      ...(serveManaged?{serveManaged}:{}),usable:!serveManaged&&phase==="ready"&&!stopping&&!stopFailure&&!statusError&&!awaitsAcknowledgedLaunch()&&!needsRestart()&&!awaitsCleanup(),
       modelLabel:modelLabel(modelId,observedModel?.id===modelId?[observedModel]:selectedModels()),backendLabel:backendLabels[backend]};
   }
-  function blocksHostActions() {return needsRestart()||awaitsCleanup()||awaitsAcknowledgedLaunch()||launch?.pending===true||stopping!==null||activeSnapshot(snapshot);}
+  function blocksHostActions() {return needsRestart()||awaitsCleanup()||localServe.blocksHostActions()||awaitsAcknowledgedLaunch()||launch?.pending===true||stopping!==null||activeSnapshot(snapshot);}
   const matchesLaunch=(next,attempt)=>next?.purpose==="interactive"&&next.backend===attempt.request.backend&&
     next.modelId===attempt.request.modelId&&next.id!==attempt.previousId&&(!attempt.id||next.id===attempt.id);
   const confirmsLaunch=(next,attempt)=>(!attempt.needsAck||attempt.id!==null)&&matchesLaunch(next,attempt);
@@ -1221,9 +1238,11 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         "The benchmark worker is no longer active.");
     }
     const interactive=snapshot?.purpose==="interactive"?snapshot:null;
+    const serveManaged=interactive?.phase!=="stopped"&&interactive?.phase!=="failed"&&localServe.blocksWorker(interactive?.id);
     const phase=interactive?.phase??"",waitingForStop=stopping!==null&&phase!=="stopping";
     const unobservedLaunch=launchIssue&&!activeSnapshot(interactive),handoff=awaitsAcknowledgedLaunch();
     setText(nodes.serviceTitle,restart?"Restart required":cleanup?"Confirming earlier inference cleanup":tuning?"Benchmark worker active":
+      serveManaged?"Worker reserved for local serving":
       stopFailure?"Stop not confirmed":waitingForStop?"Stop requested":statusReadFailure?"Service status unavailable":
       handoff?"Waiting for the new service":unobservedLaunch?"Launch not confirmed":interactive?phaseLabels[phase]:launch?.pending?"Launch requested":
       statusRead||watchPending?"Checking service status…":statusError?"Service status unavailable":"No service running");
@@ -1231,6 +1250,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     if (nodes.serviceTitle.dataset.phase!==displayPhase) nodes.serviceTitle.dataset.phase=displayPhase;
     setText(nodes.serviceStatus,restart?(phase==="failed"?interactive.detail:""):cleanup?"":
       tuning?"A separate tuning run owns this runtime. It does not accept Playground prompts.":
+      serveManaged?"Check the Serve panel for the exact session and how to stop it.":
       stopFailure?"Request Stop again or wait for the native supervisor to confirm the result.":
       waitingForStop?"Stop requested. Waiting for the native supervisor to confirm the result.":
       statusReadFailure?"Refresh service status or wait for the local runtime to confirm it.":
@@ -1250,15 +1270,16 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       setText(nodes.serviceModel,currentService().modelLabel);
     }
     const hadStopFocus=document.activeElement===nodes.stop;
-    nodes.stop.hidden=restart||cleanup||handoff||!activeSnapshot(interactive);
+    nodes.stop.hidden=restart||cleanup||handoff||serveManaged||!activeSnapshot(interactive);
     nodes.stop.setAttribute("aria-disabled",String(stopping!==null||phase==="stopping"));
     setText(nodes.stop,stopping?"Stop requested…":"Stop service");
     if (hadStopFocus&&nodes.stop.hidden) nodes.serviceTitle.focus();
     nodes.statusRefresh.hidden=!context.enabled||(!snapshot&&!statusError&&!launchIssue&&!cleanup);
     nodes.statusRefresh.disabled=!!statusRead||!!watchPending;
-    nodes.play.hidden=restart||cleanup||handoff||phase!=="ready"||stopping||!!stopFailure||!!statusError;
+    nodes.play.hidden=restart||cleanup||handoff||serveManaged||phase!=="ready"||stopping||!!stopFailure||!!statusError;
     nodes.logs.hidden=!interactive;
     logPaint();
+    localServe.update(serviceView(true),context.enabled&&context.scope==="linux"&&nativeSupported===true);
   }
   function paint() {paintSelection();paintStatus();}
   async function reviewLaunch() {
@@ -1411,7 +1432,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     }
   }
   async function stop() {
-    if (needsRestart()||awaitsCleanup()||awaitsAcknowledgedLaunch()||!context.enabled||!activeSnapshot(snapshot)||snapshot.purpose!=="interactive"||stopping||snapshot.phase==="stopping") return;
+    if (needsRestart()||awaitsCleanup()||localServe.blocksWorker(snapshot?.id)||awaitsAcknowledgedLaunch()||!context.enabled||!activeSnapshot(snapshot)||snapshot.purpose!=="interactive"||stopping||snapshot.phase==="stopping") return;
     const {id,modelId,backend}=snapshot, expectedScope=scopeVersion;
     const request=stopping={id};
     setStatusError();stopFailure=null;
@@ -1531,6 +1552,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     presetData=presetStorage.read();
     presetList=null;
     listeners=new AbortController();
+    localServe.mount(root.querySelector("#local-serve"));
     const on=(element,event,handler)=>element.addEventListener(event,handler,{signal:listeners.signal});
     on(nodes.presetChoice,"change",event=>{
       if(!event.isTrusted)return;
@@ -1616,6 +1638,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     }
   }
   function unmount() {
+    localServe.unmount();
     closeReview(false);
     abandonRuntime();
     // Discard only an unfinished library handoff for this view. The last
@@ -1628,5 +1651,5 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     root=null;nodes=null;
   }
   return {mount,update,unmount,ensureWatch,refreshStatus,currentService,subscribeService,blocksHostActions,selectModel,
-    leaveForSetup,allowSetupChecks,setupChecksActive,resumeSetupModel,needsRestart,awaitsCleanup};
+    leaveForSetup,rememberReviewedSetupVisit,allowSetupChecks,setupChecksActive,resumeSetupModel,needsRestart,awaitsCleanup};
 }

@@ -390,3 +390,31 @@ async fn no_windows_approval_prevents_host_entrypoints_from_resolving_a_guest() 
     .expect("must fail before creating a guest terminal");
     assert_eq!(error, WSL_REVIEW_REQUIRED);
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn native_owner_update_refuses_preview_and_launch_before_resolving_a_terminal() {
+    let mixed = || HostActionRequest::Update {
+        components: vec!["llama-cpp".into(), "pytorch".into()],
+    };
+    let msg = preview_host_action(Host::Linux, None, &mixed())
+        .await
+        .unwrap_err();
+    assert!(msg.contains("component inspector"));
+    assert_eq!(
+        open_host_terminal(Host::Linux, None, mixed(), true, HostActionTarget::Linux {})
+            .await
+            .err()
+            .expect("bulk update must not open a terminal"),
+        msg
+    );
+    assert!(preserve_owner_runtime(Host::Flatpak, &mixed()).is_ok());
+    assert!(preserve_owner_runtime(Host::Windows, &mixed()).is_ok());
+    assert!(preserve_owner_runtime(
+        Host::Linux,
+        &HostActionRequest::Update {
+            components: vec!["pytorch".into()]
+        }
+    )
+    .is_ok());
+}

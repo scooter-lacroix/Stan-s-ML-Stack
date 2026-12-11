@@ -16,6 +16,8 @@ mod fork_payload;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod owner_install;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod readiness;
 
 use crate::Host;
@@ -42,6 +44,8 @@ pub struct ReadyConnection {
     fingerprint: Arc<ServiceFingerprint>,
     grant: crate::inference_http::OwnedHttpGrant,
     invalidation: watch::Receiver<bool>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    observed_slot_context_tokens: Option<u32>,
 }
 
 impl ReadyConnection {
@@ -60,6 +64,17 @@ impl ReadyConnection {
             .clone()
             .with_prompt_format(self.fingerprint.prompt_format))
     }
+    /// Capture the identity to compare with the eventual exact stop receipt.
+    /// This does not itself prove worker cleanup or publish a stopped baseline.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn baseline_evidence(&self, service_id: &str) -> StoppedServiceEvidence {
+        StoppedServiceEvidence {
+            service_id: service_id.to_owned(),
+            fingerprint: self.fingerprint.as_ref().clone(),
+            observed_slot_context_tokens: self.observed_slot_context_tokens,
+        }
+    }
+
     pub fn invalidated(&self) -> watch::Receiver<bool> {
         self.invalidation.clone()
     }
@@ -86,7 +101,7 @@ struct Slot {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     cleanup_uncertain: bool,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    ready_fingerprint: Option<Arc<ServiceFingerprint>>,
+    ready_baseline: Option<StoppedServiceEvidence>,
 }
 
 impl Slot {
@@ -376,6 +391,36 @@ impl InferenceServices {
             .map(|slot| slot.snapshots.subscribe())
     }
 
+    /// Check only the exact managed owner release in this process namespace.
+    /// No model, fallback executable, device, or service is opened by this check.
+    pub async fn check_runtime_dependencies(
+        &self,
+        stop: watch::Receiver<bool>,
+    ) -> Result<RuntimeDependencyCheck, ServiceError> {
+        if support(self.host, Backend::RustyLlama).is_err() {
+            return Ok(RuntimeDependencyState::Unsupported.into());
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let permit = self
+                .verification
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ServiceError::Busy(RUNTIME_CHECK_BUSY.into()))?;
+            if self.has_active_worker() {
+                return Err(ServiceError::Busy(
+                    "Stop the local service before checking runtime dependencies.".into(),
+                ));
+            }
+            linux::dependency_check::check(self.home.clone(), stop, permit).await
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = stop;
+            Ok(RuntimeDependencyState::Unsupported.into())
+        }
+    }
+
     pub fn has_active_worker(&self) -> bool {
         self.shared.lock().as_ref().is_some_and(Slot::busy)
     }
@@ -414,6 +459,46 @@ impl InferenceServices {
         Err(ServiceError::Unavailable(
             "No qualified native Rusty Llama release.".into(),
         ))
+    }
+
+    /// Confirm cleanup of the already-stopped exact interactive worker
+    /// before releasing a local external request reservation.
+    pub(crate) async fn wait_after_stopping_messages(&self, id: &str) -> Result<(), ServiceError> {
+        let mut updates = {
+            let state = self.shared.lock();
+            let Some(slot) = state.as_ref() else {
+                return Ok(());
+            };
+            let snapshot = slot.snapshots.borrow();
+            // A replacement can only be admitted after confirmed cleanup.
+            // Do not watch or stop that unrelated worker.
+            if snapshot.id != id {
+                return Ok(());
+            }
+            if snapshot.purpose != Purpose::Interactive
+                || (snapshot.phase != Phase::Stopping && !snapshot.phase.is_terminal())
+            {
+                return Err(stale_service());
+            }
+            slot.snapshots.subscribe()
+        };
+        updates
+            .wait_for(|snapshot| snapshot.phase.is_terminal())
+            .await
+            .map_err(|_| stale_service())?;
+        let state = self.shared.lock();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if state
+            .as_ref()
+            .is_some_and(|slot| slot.snapshots.borrow().id == id && slot.cleanup_uncertain)
+        {
+            return Err(ServiceError::Failed(
+                "The exact local worker cleanup could not be confirmed.".into(),
+            ));
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let _ = state;
+        Ok(())
     }
 
     /// Backend-only. Never serialize the address, secret, or watch receiver
@@ -648,7 +733,7 @@ impl InferenceServices {
             stop: cancel,
             connection: None,
             cleanup_uncertain: false,
-            ready_fingerprint: None,
+            ready_baseline: None,
         });
         Ok(Initial {
             started: StartedService { initial, updates },
@@ -852,6 +937,64 @@ fn hex_bytes(bits: &[u8]) -> String {
     text
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+impl InferenceServices {
+    /// Independent state-machine only fixture: creates no socket or process.
+    pub(crate) fn fixture_serve_ready(&self) -> (String, watch::Receiver<bool>) {
+        let format = PromptFormatProof::explicit_fixture(BuiltInPromptFormat::ChatMl);
+        let Initial { started, stop } = self
+            .admit(
+                Backend::RustyLlama,
+                "test-model".into(),
+                Purpose::Interactive,
+                None,
+                format,
+            )
+            .unwrap();
+        let id = started.initial.id;
+        let fingerprint = Arc::new(ServiceFingerprint {
+            source_revision: RUSTY_LLAMA_SOURCE_REVISION,
+            artifact_sha256: RUSTY_LLAMA_ARCHIVE_SHA256,
+            model_id: "test-model".into(),
+            model_training_context_tokens: None,
+            model_training_context_unverified: false,
+            settings: ServiceSettings::default(),
+            prompt_format: format,
+            gpu_scope_sha256: "fixture-only".into(),
+        });
+        let grant = crate::inference_http::OwnedHttpGrant::new(
+            1,
+            "fixture".into(),
+            "fixture".into(),
+            stop.clone(),
+        )
+        .unwrap();
+        let mut state = self.shared.lock();
+        let slot = state.as_mut().unwrap();
+        slot.connection = Some(ReadyConnection {
+            backend: Backend::RustyLlama,
+            fingerprint,
+            grant,
+            invalidation: stop.clone(),
+            observed_slot_context_tokens: None,
+        });
+        slot.snapshots
+            .send_modify(|status| status.phase = Phase::Ready);
+        (id, stop)
+    }
+
+    pub(crate) fn fixture_serve_cleanup(&self, exact: &str, uncertain: bool) {
+        let mut state = self.shared.lock();
+        let slot = state.as_mut().unwrap();
+        assert_eq!(slot.snapshots.borrow().id, exact);
+        slot.connection = None;
+        slot.stop.send_replace(true);
+        slot.cleanup_uncertain = uncertain;
+        slot.snapshots
+            .send_modify(|status| status.phase = Phase::Stopped);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -949,6 +1092,54 @@ mod tests {
                 worker.drain_after_interrupt().await.unwrap();
                 assert!(!*replacement.stop.borrow());
                 assert_eq!(service.status().unwrap().phase, Phase::Starting);
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn messages_cleanup_never_releases_an_uncertain_or_new_owned_worker() {
+        for uncertain in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let service = InferenceServices::new(Host::Linux, home.path().into());
+            let prompt = PromptFormatProof::explicit_fixture(BuiltInPromptFormat::ChatMl);
+            let spawn_fixture = || {
+                service.admit(
+                    Backend::RustyLlama,
+                    "fixture".into(),
+                    Purpose::Interactive,
+                    None,
+                    prompt,
+                )
+            };
+            let initial = spawn_fixture().unwrap();
+            let exact = initial.started.initial.id.clone();
+            assert!(service.wait_after_stopping_messages(&exact).await.is_err());
+            assert!(!*initial.stop.borrow());
+            service.stop(&exact).unwrap();
+            let waiter = service.wait_after_stopping_messages(&exact);
+            tokio::pin!(waiter);
+            std::future::poll_fn(|cx| {
+                use std::future::Future;
+                assert!(waiter.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert!(matches!(spawn_fixture(), Err(ServiceError::Busy(_))));
+            {
+                let mut state = service.shared.lock();
+                let slot = state.as_mut().unwrap();
+                slot.cleanup_uncertain = uncertain;
+                slot.snapshots.send_modify(|s| s.phase = Phase::Failed);
+            }
+            assert_eq!(waiter.await.is_err(), uncertain);
+            if let Ok(replacement) = spawn_fixture() {
+                assert!(!uncertain);
+                service.wait_after_stopping_messages(&exact).await.unwrap();
+                assert!(!*replacement.stop.borrow());
+                assert_eq!(service.status().unwrap().phase, Phase::Starting);
+            } else {
+                assert!(uncertain);
             }
         }
     }

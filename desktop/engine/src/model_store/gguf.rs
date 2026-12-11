@@ -1,5 +1,5 @@
 //! Only the bounded metadata required to establish text GGUF and split identity.
-//! The optional text-chat observation compares only bounded metadata bytes.
+//! The optional chat and training-context observations use only the verified header.
 //! No model template, tensor, tokenizer, or remote configuration is executed.
 use super::{
     chat_metadata::{ChatMetadata, Scan, TEMPLATE_LIMIT},
@@ -10,6 +10,45 @@ use std::io::{self, Read};
 const HEADER_LIMIT: u64 = 64 * 1024 * 1024;
 fn format_err() -> ModelError {
     err("format","The verified bytes did not contain the reviewed supported GGUF architecture or shard identity.")
+}
+
+/// Only a positive GGUF_TYPE_UINT32 from the supported llama architecture is
+/// evidence. Missing is different from conflicting or malformed. A secondary
+/// shard may omit the key, but cannot introduce or override the main shard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum TrainingContext {
+    #[default]
+    Absent,
+    Declared(u32),
+    Ambiguous,
+}
+impl TrainingContext {
+    fn record(&mut self, value: Option<u32>) {
+        *self = match (*self, value) {
+            (Self::Absent, Some(value @ 1..)) if i32::try_from(value).is_ok() => {
+                Self::Declared(value)
+            }
+            _ => Self::Ambiguous,
+        };
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn corroborate(self, later: Self) -> Self {
+        if later == Self::Absent || self == later {
+            self
+        } else {
+            Self::Ambiguous
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn facts(self) -> (Option<u32>, bool) {
+        match self {
+            Self::Absent => (None, false),
+            Self::Declared(tokens) => (Some(tokens), false),
+            Self::Ambiguous => (None, true),
+        }
+    }
 }
 
 struct Scanner<R>(R);
@@ -88,8 +127,8 @@ pub(super) fn verify_identity(
     file: impl Read,
     index: usize,
     shards: usize,
-    observe_chat: bool,
-) -> Result<ChatMetadata> {
+    observe_launch: bool,
+) -> Result<(ChatMetadata, TrainingContext)> {
     let mut reader = Scanner(std::io::BufReader::with_capacity(
         16 * 1024,
         file.take(HEADER_LIMIT),
@@ -107,6 +146,7 @@ pub(super) fn verify_identity(
     let mut split_number = None;
     let mut split_count = None;
     let mut chat = Scan::new();
+    let mut context = TrainingContext::Absent;
     for _ in 0..pairs {
         let key = reader.string(256)?;
         let kind = reader.u32()?;
@@ -126,7 +166,15 @@ pub(super) fn verify_identity(
             b"general.architecture" | b"general.type" | b"split.no" | b"split.count" => {
                 return Err(format_err())
             }
-            b"tokenizer.chat_template" if observe_chat => {
+            b"llama.context_length" if observe_launch => {
+                if kind == 4 {
+                    context.record(Some(reader.u32()?));
+                } else {
+                    context.record(None);
+                    reader.skip_value(kind, 0)?;
+                }
+            }
+            b"tokenizer.chat_template" if observe_launch => {
                 if kind == 8 {
                     let len = reader.u64()?;
                     if len == 0 || len > TEMPLATE_LIMIT as u64 {
@@ -142,25 +190,25 @@ pub(super) fn verify_identity(
                     reader.skip_value(kind, 0)?;
                 }
             }
-            key if observe_chat && key.starts_with(b"tokenizer.chat_template.") => {
+            key if observe_launch && key.starts_with(b"tokenizer.chat_template.") => {
                 chat.evidence_unambiguous = false;
                 reader.skip_value(kind, 0)?;
             }
-            b"tokenizer.ggml.bos_token_id" if observe_chat && kind == 4 => {
+            b"tokenizer.ggml.bos_token_id" if observe_launch && kind == 4 => {
                 if chat.bos.replace(reader.u32()?).is_some() {
                     chat.evidence_unambiguous = false;
                 }
             }
-            b"tokenizer.ggml.eos_token_id" if observe_chat && kind == 4 => {
+            b"tokenizer.ggml.eos_token_id" if observe_launch && kind == 4 => {
                 if chat.eos.replace(reader.u32()?).is_some() {
                     chat.evidence_unambiguous = false;
                 }
             }
-            b"tokenizer.ggml.bos_token_id" | b"tokenizer.ggml.eos_token_id" if observe_chat => {
+            b"tokenizer.ggml.bos_token_id" | b"tokenizer.ggml.eos_token_id" if observe_launch => {
                 chat.evidence_unambiguous = false;
                 reader.skip_value(kind, 0)?;
             }
-            b"tokenizer.ggml.tokens" if observe_chat && kind == 9 => {
+            b"tokenizer.ggml.tokens" if observe_launch && kind == 9 => {
                 let element = reader.u32()?;
                 let count = reader.u64()?;
                 if count > 2_000_000 {
@@ -186,7 +234,7 @@ pub(super) fn verify_identity(
                     chat.evidence_unambiguous = false;
                 }
             }
-            b"tokenizer.ggml.tokens" if observe_chat => {
+            b"tokenizer.ggml.tokens" if observe_launch => {
                 chat.evidence_unambiguous = false;
                 reader.skip_value(kind, 0)?;
             }
@@ -206,7 +254,7 @@ pub(super) fn verify_identity(
     } else if split_number.is_some_and(|n| n != 0) || split_count.is_some_and(|n| n != 1) {
         return Err(format_err());
     }
-    Ok(chat.finish())
+    Ok((chat.finish(), context))
 }
 
 fn token_is<R: Read, const N: usize>(reader: &mut Scanner<R>, expected: &[u8; N]) -> Result<bool> {
@@ -262,20 +310,22 @@ mod tests {
         let code = b"{% never executed %}\nexample";
         let exact = synthetic(&[code], b"<|im_end|>", 2);
         assert_eq!(
-            verify_identity(exact.as_slice(), 0, 1, true).unwrap(),
+            verify_identity(exact.as_slice(), 0, 1, true).unwrap().0,
             ChatMetadata::Declared {
                 sha256: Sha256::digest(code).into(),
                 smol_framing: true
             }
         );
         assert_eq!(
-            verify_identity(exact.as_slice(), 0, 1, false).unwrap(),
+            verify_identity(exact.as_slice(), 0, 1, false).unwrap().0,
             ChatMetadata::Missing
         );
         for (bytes, eos) in [(b"ordinary".as_slice(), 2), (b"<|im_end|>".as_slice(), 1)] {
             let incompatible = synthetic(&[code], bytes, eos);
             assert!(matches!(
-                verify_identity(incompatible.as_slice(), 0, 1, true).unwrap(),
+                verify_identity(incompatible.as_slice(), 0, 1, true)
+                    .unwrap()
+                    .0,
                 ChatMetadata::Declared {
                     smol_framing: false,
                     ..
@@ -284,18 +334,20 @@ mod tests {
         }
         let base = synthetic(&[], b"<|im_end|>", 2);
         assert_eq!(
-            verify_identity(base.as_slice(), 0, 1, true).unwrap(),
+            verify_identity(base.as_slice(), 0, 1, true).unwrap().0,
             ChatMetadata::Missing
         );
         let duplicate = synthetic(&[code, code], b"<|im_end|>", 2);
         assert_eq!(
-            verify_identity(duplicate.as_slice(), 0, 1, true).unwrap(),
+            verify_identity(duplicate.as_slice(), 0, 1, true).unwrap().0,
             ChatMetadata::Unrecognized
         );
         let oversized = vec![b'x'; TEMPLATE_LIMIT + 1];
         let with_large_template = synthetic(&[&oversized], b"<|im_end|>", 2);
         assert_eq!(
-            verify_identity(with_large_template.as_slice(), 0, 1, true).unwrap(),
+            verify_identity(with_large_template.as_slice(), 0, 1, true)
+                .unwrap()
+                .0,
             ChatMetadata::Unrecognized
         );
         assert!(verify_identity(&exact[..exact.len() - 1], 0, 1, true).is_err());

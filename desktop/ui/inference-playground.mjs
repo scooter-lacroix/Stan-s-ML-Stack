@@ -36,7 +36,7 @@ function serviceIdentity(value) {
     !ELIGIBLE_PHASES.includes(value.phase)||!boundedString(value.modelLabel,400)||!boundedString(value.backendLabel,80)) return null;
   const format=decodePromptFormat(value.promptFormat);
   return {id:value.id,modelId:value.modelId,modelLabel:value.modelLabel,backendLabel:value.backendLabel,
-    phase:value.phase,backend:value.backend,format,usable:value.phase==="ready"&&value.usable!==false&&format!==null};
+    phase:value.phase,backend:value.backend,format,serveManaged:value.serveManaged===true,usable:value.phase==="ready"&&value.usable!==false&&format!==null};
 }
 
 const markup=()=>chapter("07","Local inference","Playground",
@@ -205,6 +205,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     setText(nodes.target,context.targetLabel||"No execution target selected");
     setText(nodes.routeStatus,context.restartRequired?inferenceRestartInstruction:context.cleanupPending?inferenceCleanupInstruction:!context.enabled?(context.unavailableReason||"The Playground is not available on this target."):
       !service?"No managed local service is ready. Start one from Inference services.":
+      service.serveManaged?"This model is reserved for local serving. Check the Serve panel in Inference services.":
       available?service.modelLabel+" · "+service.backendLabel+" · Ready for prompts":
         service.phase==="starting"?"The managed runtime is starting. Wait for readiness before sending a prompt.":
           "This local service cannot accept prompts. Check Inference services.");
@@ -220,6 +221,7 @@ export function createInferencePlayground({invoke,announce=()=>{},createChannel,
     nodes.prompt.readOnly=!available;
     setText(nodes.promptHelp,context.restartRequired?"Sending is unavailable until Rusty Stack is closed and reopened.":
       context.cleanupPending?"Sending is unavailable until Desktop confirms that the earlier inference work stopped.":
+      service?.serveManaged?"Playground is paused until the local Serve session is settled.":
       !available?"Start a ready local service to send a prompt.":
       room>0?"Enter adds a new line. Choose Send prompt to run it locally.":
       canReview()?"Compact earlier exchanges or clear the messages to make room. You can keep your draft.":

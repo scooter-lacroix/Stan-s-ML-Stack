@@ -1,5 +1,6 @@
 use super::{
     chat_metadata::ChatMetadata,
+    gguf::TrainingContext,
     hub::{artifact_leaf, artifact_ok, downloadable_license, lower_hex, repo_ok, variant_id},
     wire::*,
 };
@@ -257,6 +258,8 @@ impl Storage {
         let shard_count = model.variant.files.len();
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let mut chat_metadata = ChatMetadata::default();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let mut training_context = TrainingContext::Absent;
         let files = model
             .variant
             .files
@@ -267,9 +270,9 @@ impl Storage {
                 let file = regular_open(&dir.join(artifact_leaf(&f.name)), false, false)?;
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 let stamp = super::launch_view::ShardStamp::initial(&file)?;
-                let observe_chat = cfg!(all(target_os = "linux", target_arch = "x86_64"));
-                let (file, _chat) =
-                    verify_file_impl(file, f, index, shard_count, &canceled, observe_chat)
+                let observe_launch = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+                let (file, (_chat, _context)) =
+                    verify_file_impl(file, f, index, shard_count, &canceled, observe_launch)
                         .map_err(|error| {
                             if error.code == "cancelled" {
                                 super::verification::canceled()
@@ -280,6 +283,11 @@ impl Storage {
                 local_check(&canceled)?;
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
+                    training_context = if index == 0 {
+                        _context
+                    } else {
+                        training_context.corroborate(_context)
+                    };
                     chat_metadata = if index == 0 {
                         _chat
                     } else {
@@ -305,6 +313,8 @@ impl Storage {
             _files: files,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             chat_metadata,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            training_context,
         })
     }
     pub(crate) fn publish(&self, stage: &Path, model: &OwnedModel) -> Result<()> {
@@ -404,9 +414,9 @@ fn verify_file_impl(
     index: usize,
     shard_count: usize,
     canceled: impl Fn() -> bool,
-    observe_chat: bool,
-) -> Result<(File, ChatMetadata)> {
-    let metadata = verify_open_file(&file, planned, index, shard_count, canceled, observe_chat)?;
+    observe_launch: bool,
+) -> Result<(File, (ChatMetadata, TrainingContext))> {
+    let metadata = verify_open_file(&file, planned, index, shard_count, canceled, observe_launch)?;
     Ok((file, metadata))
 }
 
@@ -418,8 +428,8 @@ pub(super) fn verify_open_file(
     index: usize,
     shard_count: usize,
     canceled: impl Fn() -> bool,
-    observe_chat: bool,
-) -> Result<ChatMetadata> {
+    observe_launch: bool,
+) -> Result<(ChatMetadata, TrainingContext)> {
     if canceled() {
         return Err(super::download::canceled());
     }
@@ -472,7 +482,7 @@ pub(super) fn verify_open_file(
         },
         index,
         shard_count,
-        observe_chat,
+        observe_launch,
     );
     if canceled() {
         return Err(super::download::canceled());

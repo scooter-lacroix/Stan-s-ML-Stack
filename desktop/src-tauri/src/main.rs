@@ -114,6 +114,8 @@ struct Startup {
     smoke_required: bool,
     #[serde(rename = "nativeInferenceSupported")]
     native_inference_supported: bool,
+    #[serde(rename = "nativePythonWorkspaceSupported")]
+    native_python_workspace_supported: bool,
     #[serde(rename = "inferenceRestartRequired")]
     inference_restart_required: bool,
     #[serde(rename = "inferenceCleanupPending")]
@@ -143,6 +145,8 @@ fn startup(
         version: env!("CARGO_PKG_VERSION"),
         catalog,
         smoke_required: state.smoke,
+        native_python_workspace_supported: cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && host == engine::Host::Linux,
         native_inference_supported,
         inference_restart_required,
         inference_cleanup_pending,
@@ -552,7 +556,17 @@ fn main() {
             models::model_verify,
             models::model_cancel_verify,
             inference_commands::inference_service_inventory,
+            inference_commands::owner_install::inference_owner_install_review,
+            inference_commands::owner_install::inference_owner_install,
+            inference_commands::owner_install::inference_owner_install_discard,
+            inference_commands::owner_install::inference_owner_install_cancel,
             inference_commands::inference_runtime_verify,
+            inference_commands::inference_runtime_dependencies,
+            inference_commands::core_workspace::core_python_workspace_review,
+            inference_commands::core_workspace::core_python_workspace_prepare,
+            inference_commands::core_workspace::core_python_workspace_cancel,
+            inference_commands::core_workspace::core_python_workspace_discard,
+            inference_commands::inference_runtime_dependencies_cancel,
             inference_commands::inference_runtime_cancel,
             inference_commands::inference_model_lookup,
             inference_commands::inference_preset_model_lookup,
@@ -561,6 +575,12 @@ fn main() {
             inference_commands::inference_service_review,
             inference_commands::inference_service_start,
             inference_commands::inference_service_stop,
+            inference_commands::local_serve::local_serve_review,
+            inference_commands::local_serve::local_serve_discard,
+            inference_commands::local_serve::local_serve_start,
+            inference_commands::local_serve::local_serve_status,
+            inference_commands::local_serve::local_serve_reveal,
+            inference_commands::local_serve::local_serve_stop,
             inference_commands::inference_chat_begin,
             inference_commands::inference_chat_stream,
             inference_commands::inference_chat_cancel,

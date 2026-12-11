@@ -16,7 +16,16 @@ const comparisonIssues=Object.freeze({anchorUnavailable:"The selected comparison
 const exclusion=(count,scope)=>count===1?"1 receipt"+scope+" was excluded because it could not be verified.":
   count+" receipts"+scope+" were excluded because they could not be verified.";
 const formats=Object.freeze({code:"Code behavior",planning:"Planning",html:"Static HTML structure",
-  geometry:"3D geometry",motion:"Motion keyframes",data:"Structured data"});
+  geometry:"3D geometry",motion:"Motion keyframes",data:"Structured data",agentic:"Agentic planning"});
+// Closed native schemas used for validation, not sources of task text.
+const legacyVersion="rusty-local-eval/1",liveVersion="rusty-local-eval/2",liveSchema="agenticTenV2";
+const legacyTasks=[
+  ["sum-positive","code",8],["negative-magnitude","code",8],["garden-plan","planning",4],
+  ["dashboard-markup","html",3],["landing-markup","html",3],["gallery-markup","html",3],
+  ["watertight-box","geometry",4],["arrival-motion","motion",5],["market-data","data",4]
+];
+const liveTasks=[...legacyTasks,["preview-recovery","agentic",6]];
+const roundChoices=[2,3],outputBudget=512;
 const framing=Object.freeze({recognizedChatMl:"Verified ChatML with the model’s fixed system preamble",
   reviewedChatMl:"Reviewed ChatML without a system preamble",reviewedLlama3:"Reviewed Llama 3 without a system preamble"});
 const int=(n,lower,upper)=>Number.isSafeInteger(n)&&n>=lower&&n<=upper;
@@ -79,6 +88,42 @@ function restoreHistory(panel,view,canFocus) {
   (same??panel.querySelector("#eval-history-title"))?.focus();
 }
 
+function matchRoster(tasks,policy,withInputs) {
+  if(!Array.isArray(tasks)||tasks.length!==policy.length)return false;
+  const seen=new Set();
+  return policy.every(([id,category,checks],index)=>{
+    const task=tasks[index];
+    if(task?.id!==id||task.category!==category||task.checks!==checks||typeof task.label!=="string"||
+      !task.label.trim()||task.label.length>96||/[\u0000-\u001f\u007f]/.test(task.label))return false;
+    if(!withInputs)return true;
+    if(!hash(task.inputSha256)||seen.has(task.inputSha256))return false;
+    seen.add(task.inputSha256);return true;
+  });
+}
+function fixedPolicy(identity) {
+  const workload=identity.fixedWorkload;
+  if(workload===undefined)return legacyTasks;
+  const inputs=workload?.inputSha256;
+  return workload?.schema===liveSchema&&Array.isArray(inputs)&&inputs.length===liveTasks.length&&
+    new Set(inputs).size===inputs.length&&inputs.every(hash)?liveTasks:null;
+}
+function matchInputs(identity,tasks) {
+  const actual=identity.fixedWorkload?.inputSha256;
+  return identity.fixedWorkload?.schema===liveSchema&&actual?.length===tasks.length&&
+    tasks.every((task,index)=>task.inputSha256===actual[index]);
+}
+function listTasks(tasks) {
+  return '<ul class="evaluation-evidence">'+tasks.map(task=>'<li>'+esc(formats[task.category])+': '+esc(task.label)
+    +' ('+task.checks+' checks)</li>').join("")+'</ul>';
+}
+function inputDigestDetails(digests,roster,receipt=null) {
+  if(!digests)return '<p class="quiet">Per-task input SHA-256 digests were not recorded for this legacy run.</p>';
+  return '<details'+historyPart(receipt&&"inputs:"+receipt)+'><summary>Per-task input SHA-256 digests</summary>'
+    +'<p class="quiet">These identify the exact fixed task text in execution order, not the runtime’s system wrapper or any model answer.'
+    +(roster?'':' This receipt uses the recorded task IDs.')+'</p><dl class="tuning-fingerprint">'
+    +digests.map((digest,index)=>'<div><dt>'+esc(roster?.[index]?.label??liveTasks[index][0])
+      +'</dt><dd><code>'+esc(digest)+'</code></dd></div>').join("")+'</dl></details>';
+}
 function reportScore(report) {
   if(report.state!=="completed"||report.identity.origin!=="ownedRustyLlama"||!report.cases.length||
     report.identity.effectiveContextTokens!==report.identity.requestedContextTokens||report.refusedContextTokens!==null)return null;
@@ -86,27 +131,31 @@ function reportScore(report) {
     ?[result[0]+c.reading.score.passed,result[1]+c.reading.score.checks]:null,[0,0]);
 }
 function validReport(report) {
-  const id=report?.identity;
+  const id=report?.identity,policy=id&&fixedPolicy(id);
   if(!historyId(report?.id)||!int(report.startedMs,0,8640000000000000)||
     typeof report.model!=="string"||report.model.length>160||
-    (report.modelVariant!=null&&!validVariant(report.modelVariant))||!Object.hasOwn(states,report.state)||!id||
+    (report.modelVariant!=null&&!validVariant(report.modelVariant))||!Object.hasOwn(states,report.state)||!policy||
     !["ownedRustyLlama","fixture"].includes(id.origin)||!hash(id.suiteSha256)||!Object.hasOwn(framing,id.framing)||
     !hash(id.modelSha256)||!hash(id.runtimeSha256)||!hash(id.tuningHardwareSha256)||
     !hash(id.environmentSha256)||(id.hostScopeSha256!==null&&!hash(id.hostScopeSha256))||
-    !int(id.requestedContextTokens,514,0xFFFFFFFF)||
+    !int(id.requestedContextTokens,outputBudget+2,0xFFFFFFFF)||
     (id.effectiveContextTokens!==null&&id.effectiveContextTokens!==id.requestedContextTokens)||
     (report.refusedContextTokens!==null&&(!int(report.refusedContextTokens,2,0xFFFFFFFF)||
-      report.refusedContextTokens===id.requestedContextTokens))||![2,3].includes(id.repeats)||
+      report.refusedContextTokens===id.requestedContextTokens))||!roundChoices.includes(id.repeats)||
     !modelRevision(id.sourceRevision)||
     typeof id.protocol!=="string"||id.protocol.length>256||typeof id.configuration!=="string"||id.configuration.length>512||
     (report.cause!==null&&(typeof report.cause!=="string"||report.cause.length>320))||
     (report.workerPeakRssBytes!==null&&!int(report.workerPeakRssBytes,1,Number.MAX_SAFE_INTEGER))||
-    !Array.isArray(report.cases)||report.cases.length>27)return false;
-  return report.cases.every(c=>{
-    if(!c||typeof c.taskId!=="string"||!c.taskId.match(/^[a-z][a-z-]{0,47}$/)||!int(c.repeat,1,id.repeats))return false;
-    const n=c.reading;if(n===null)return Object.hasOwn(issues,c.unavailable);
-    return c.unavailable===null&&int(n?.score?.checks,1,32)&&int(n?.score?.passed,0,n.score.checks)&&
-      id.effectiveContextTokens!==null&&int(n.inputTokens,1,id.effectiveContextTokens-513)&&int(n.outputTokens,1,511)&&
+    !Array.isArray(report.cases)||report.cases.length>policy.length*id.repeats)return false;
+  const complete=report.state==="completed";
+  if(complete&&(report.cases.length!==policy.length*id.repeats||
+    id.effectiveContextTokens===null||report.refusedContextTokens!==null))return false;
+  return report.cases.every((c,index)=>{
+    const [taskId,,checks]=policy[index%policy.length];
+    if(c?.taskId!==taskId||c.repeat!==Math.floor(index/policy.length)+1)return false;
+    const n=c.reading;if(n===null)return !complete&&Object.hasOwn(issues,c.unavailable);
+    return c.unavailable===null&&n?.score?.checks===checks&&int(n?.score?.passed,0,checks)&&
+      id.effectiveContextTokens!==null&&int(n.inputTokens,1,id.effectiveContextTokens-outputBudget-1)&&int(n.outputTokens,1,outputBudget-1)&&
       int(n.firstTextUs,1,45000000)&&int(n.elapsedUs,n.firstTextUs,45000000);
   });
 }
@@ -116,7 +165,9 @@ function exactReview(plan,target,repeats) {
   return reviewId(plan?.id)&&validVariant(plan.modelVariant)&&plan.target.id===target.id&&plan.target.backend==="llamaCpp"&&
     plan.target.maxContextTokens===target.maxContextTokens&&plan.target.model===target.model&&
     Object.keys(fp).every(key=>hash(fp[key])&&fp[key]===seen?.[key])&&hash(plan.suiteSha256)&&
-    Object.hasOwn(framing,plan.framing)&&plan.repeats===repeats&&plan.requests===9*repeats&&plan.outputTokenBudgetPerRequest===512&&
+    plan.suiteVersion===liveVersion&&plan.tasksPerRound===liveTasks.length&&matchRoster(plan.tasks,liveTasks,true)&&
+    Object.hasOwn(framing,plan.framing)&&roundChoices.includes(repeats)&&plan.repeats===repeats&&
+    plan.requests===plan.tasksPerRound*repeats&&plan.outputTokenBudgetPerRequest===outputBudget&&
     int(plan.maxOperationSeconds,1,2000)&&plan.memory?.modelFileBytes===target.modelFileBytes&&
     validMemory(plan.memory)&&typeof plan.comparableHostAvailable==="boolean";
 }
@@ -134,7 +185,8 @@ function exactResult(value,plan) {
   const report=value?.report,id=report?.identity,fp=plan.target.fingerprint;
   return value?.reviewId===plan.id&&Object.hasOwn(storage,value.storage)&&validReport(report)&&
     sameVariant(report.modelVariant,plan.modelVariant)&&
-    id.origin==="ownedRustyLlama"&&id.suiteSha256===plan.suiteSha256&&id.framing===plan.framing&&id.repeats===plan.repeats&&id.requestedContextTokens===plan.target.maxContextTokens&&
+    id.origin==="ownedRustyLlama"&&id.suiteSha256===plan.suiteSha256&&matchInputs(id,plan.tasks)&&
+    id.framing===plan.framing&&id.repeats===plan.repeats&&id.requestedContextTokens===plan.target.maxContextTokens&&
     id.modelSha256===fp.modelReceiptSha256&&id.runtimeSha256===fp.runtimeSha256&&
     id.tuningHardwareSha256===fp.hardwareSha256&&id.environmentSha256===fp.environmentSha256&&
     report.model===plan.target.model&&(report.state!=="completed"||report.cases.length===plan.requests&&!!reportScore(report));
@@ -155,7 +207,7 @@ function rankEntry(run,anchor) {
     '<div><dt>Model repository revision</dt><dd>'+esc(variant?.revision??"Not recorded in this receipt")+
     '</dd></div><div><dt>Model receipt SHA-256</dt><dd>'+esc(run.modelSha256)+'</dd></div></dl></details></li>';
 }
-function detail(report,description,receipt=null) {
+function detail(report,description,receipt=null,roster=null) {
   const score=reportScore(report);
   const ids=Array.from(new Set(report.cases.map(row=>row.taskId)));
   return '<p class="evaluation-model-proof">'+esc(variantCaption(report.model,report.modelVariant,report.identity.modelSha256))+
@@ -168,12 +220,14 @@ function detail(report,description,receipt=null) {
     +'. Timing is descriptive for the observed worker, not a device comparison. The executing GPU, GPU memory and device utilization are not independently measured. Two or three repeats do not establish latency percentiles.</p>'
     +(ids.length?'<details'+historyPart(receipt&&"cases:"+receipt)+'><summary>Per-task evidence</summary><ul class="evaluation-evidence">'+ids.map(id=>{
       const rows=report.cases.filter(c=>c.taskId===id),samples=rows.map(c=>c.reading).filter(Boolean);
-      return '<li><strong>'+esc(id.replaceAll("-"," "))+'</strong><br>Request time: '+esc(summarize(samples.map(s=>s.elapsedUs)))+
+      const label=roster?.find(task=>task.id===id)?.label??id.replaceAll("-"," ");
+      return '<li><strong>'+esc(label)+'</strong><br>Request time: '+esc(summarize(samples.map(s=>s.elapsedUs)))+
       '<br>First text: '+esc(summarize(samples.map(s=>s.firstTextUs)))+'<ul>'+rows.map(c=>'<li>Round '+c.repeat+': '+
         (c.reading?c.reading.score.passed+" / "+c.reading.score.checks+" checks; "+c.reading.inputTokens+" input and "+c.reading.outputTokens+" output tokens":
           esc(issues[c.unavailable]??"No usable reading"))+'</li>').join("")+'</ul></li>';
     }).join("")+'</ul></details>':"")
     +'<details'+historyPart(receipt&&"identity:"+receipt)+'><summary>Reproducibility identity</summary><dl class="tuning-fingerprint evaluation-identity">'+[
+      ["Recorded workload",report.identity.fixedWorkload?"10-task suite with simulated preview recovery":"Legacy nine-task suite"],
       ["Suite SHA-256",report.identity.suiteSha256],["Pinned runtime source revision",report.identity.sourceRevision],
       ["Runtime SHA-256",report.identity.runtimeSha256],["Model receipt SHA-256",report.identity.modelSha256],
       ["Model repository revision",report.modelVariant?.revision??"Not recorded in this receipt"],
@@ -185,7 +239,8 @@ function detail(report,description,receipt=null) {
       ["Protocol",report.identity.protocol],["Requested context (tokens)",String(report.identity.requestedContextTokens)],
       ["Matching live context (tokens)",report.identity.effectiveContextTokens===null?"Not verified":String(report.identity.effectiveContextTokens)],
       ["Refused live context (tokens)",report.refusedContextTokens===null?"No capacity mismatch reported":String(report.refusedContextTokens)]
-    ].map(([key,value])=>'<div><dt>'+key+'</dt><dd>'+esc(value)+'</dd></div>').join("")+'</dl></details>';
+    ].map(([key,value])=>'<div><dt>'+key+'</dt><dd>'+esc(value)+'</dd></div>').join("")+'</dl>'
+    +inputDigestDetails(report.identity.fixedWorkload?.inputSha256,roster,receipt)+'</details>';
 }
 
 function shell() {
@@ -215,13 +270,15 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
     write("error",reason);node.hidden=!reason;
     if(focus&&!node.hidden)node.focus();
   };
-  const validTarget=t=>t?.backend==="llamaCpp"&&int(t.maxContextTokens,514,0xFFFFFFFF);
+  const exceedsTraining=t=>t?.modelTrainingContextTokens!=null&&t.maxContextTokens>t.modelTrainingContextTokens;
+  const validTarget=t=>t?.backend==="llamaCpp"&&int(t.maxContextTokens,outputBudget+2,0xFFFFFFFF)&&!exceedsTraining(t);
   const ready=()=>validTarget(context.target)&&!context.blocked;
   function controls(){
     if(!root())return;
     const target=context.target;
     write("model",target?target.model+" · "+target.maxContextTokens+" reviewed context tokens"+
-      (validTarget(target)?".":". Choose a larger context in Services and establish a new stopped baseline for evaluation."):
+      (validTarget(target)?(context.evaluationOnly?". Speed tuning is unavailable. This evaluation checks its own live context.":"."):
+        exceedsTraining(target)?". Choose a context within the verified model training limit in Services and establish a new stopped baseline.":". Choose a larger context in Services and establish a new stopped baseline for evaluation."):
       "Start the verified local runtime with an explicit context in Inference services, then stop it cleanly and refresh eligible models.");
     field(act("preview"),Boolean(!ready()||active||review||pending&&pending.kind!=="preview"));
     const preview=act("preview");if(preview){
@@ -256,8 +313,12 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
     panel.innerHTML='<h3 id="eval-review-title" tabindex="-1">Review this model evaluation</h3>'+
       '<p class="evaluation-model-proof">'+esc(variantCaption(plan.target.model,plan.modelVariant,plan.target.fingerprint.modelReceiptSha256))+'</p>'+
       '<p class="quiet evaluation-model-proof">Model repository revision: '+esc(plan.modelVariant.revision)+
-      '</p><p>'+esc(plan.target.runtime)+" · "+esc(framing[plan.framing])+'</p><p>'+plan.requests+' measured requests across nine tasks, plus one unscored warm-up. Reserve '+plan.outputTokenBudgetPerRequest+
+      '</p><p>'+esc(plan.target.runtime)+" · "+esc(framing[plan.framing])+'</p><p>'+plan.requests+' measured requests: '+
+      plan.tasksPerRound+' tasks × '+plan.repeats+' rounds, plus one unscored warm-up. Reserve '+plan.outputTokenBudgetPerRequest+
       ' output tokens per request, plus the runtime’s final reserved context token. The app checks the effective context after starting the reviewed worker. Allow about '+Math.ceil(plan.maxOperationSeconds/60)+' minutes for the reviewed request budget; local verification or cleanup may take longer. Starting it may use significant memory.</p>'+
+      '<p class="quiet">The Agentic task scores a text plan for recovering a simulated artifact preview. No tools are called, no preview is opened, and model-generated HTML and code are not rendered or run.</p>'+
+      '<details><summary>Review the '+plan.tasksPerRound+' fixed tasks and checks</summary>'+listTasks(plan.tasks)
+      +inputDigestDetails(plan.tasks.map(task=>task.inputSha256),plan.tasks)+'</details>'+
       '<p class="quiet">Local model files: '+esc(memory(plan.memory.modelFileBytes))+'; observed available RAM: '+esc(memory(plan.memory.hostAvailableBytes))+
       '; app group headroom: '+esc(plan.memory.cgroupState==="noVisibleLimit"?"no visible limit":memory(plan.memory.cgroupHeadroomBytes))+
       '. This is not a fit or VRAM guarantee. '+(plan.comparableHostAvailable?"Run comparisons are scoped to a matching observed local boot and configuration.":
@@ -270,7 +331,7 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
   function drawResult(){
     const slot=get("result");if(!slot)return;
     slot.hidden=!last;
-    slot.innerHTML=last?'<h3 id="eval-result-title" tabindex="-1">Latest evaluation result</h3>'+detail(last.report,storage[last.storage]):"";
+    slot.innerHTML=last?'<h3 id="eval-result-title" tabindex="-1">Latest evaluation result</h3>'+detail(last.report,storage[last.storage],null,last.tasks):"";
   }
   function friendlyDate(date){return new Date(date).toLocaleString();}
   function drawHistoryFreshness(){
@@ -298,11 +359,13 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
       button("history-refresh","Refresh this history view")+'</div>'+
       (pageWarning?'<p>'+esc(pageWarning)+'</p>':"")+
       (page.comparisonIssue?'<p>'+esc(comparisonIssues[page.comparisonIssue])+'</p>':"")+
-      '<details'+historyPart("suite:"+page.suite.sha256)+'><summary>Fixed suite: '+esc(page.suite.version)+'</summary><p>These tasks verify only observable constraints, not visual quality, accessibility, general intelligence or game performance.</p><ul>'+
-      page.suite.tasks.map(task=>'<li>'+esc(formats[task.category])+': '+esc(task.label)+' ('+task.checks+' checks)</li>').join("")+'</ul></details>'+
+      '<details'+historyPart("suite:"+page.suite.sha256)+'><summary>Current fixed suite: '+esc(page.suite.version)+'</summary><p>These tasks verify only observable constraints, not visual quality, accessibility, general intelligence or game performance. Saved results retain the checks for their own recorded suite.</p>'+
+      listTasks(page.suite.tasks)+'</details>'+
       (page.reports.length?'<ol class="evaluation-evidence">'+page.reports.map(report=>'<li><details'+historyPart("receipt:"+report.id)+'><summary>'+
         esc(variantCaption(report.model,report.modelVariant,report.identity.modelSha256))+
-        ' · '+esc(friendlyDate(report.startedMs))+' · '+esc(states[report.state])+'</summary>'+detail(report,"Saved on this device.",report.id)+
+        ' · '+esc(friendlyDate(report.startedMs))+' · '+esc(states[report.state])+'</summary>'+
+        detail(report,report.identity.fixedWorkload?"Saved on this device.":"Saved on this device with the legacy nine-task suite.",
+          report.id,report.identity.suiteSha256===page.suite.sha256?page.suite.tasks:null)+
         (reportScore(report)&&report.identity.hostScopeSha256?'<button class="button ghost" type="button" data-eval="rank" data-id="'+report.id+'"'+
           historyPart("compare:"+report.id)+'>Compare against this run’s scope</button>':"")+
         '</details></li>').join("")+'</ol>':page.excludedReceipts?
@@ -362,9 +425,11 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
     try{
       if(failure)throw failure.cause;
       const s=value?.suite,p=value?.page;
-      if(!s||typeof s.version!=="string"||!hash(s.sha256)||!Array.isArray(s.tasks)||s.tasks.length!==9||
-        !s.tasks.every(t=>Object.hasOwn(formats,t.category)&&typeof t.label==="string"&&int(t.checks,1,32))||
-        !Array.isArray(p?.reports)||p.reports.length>12||!p.reports.every(validReport)||
+      const live=s?.version===liveVersion,policy=live?liveTasks:s?.version===legacyVersion?legacyTasks:null;
+      if(!policy||!hash(s.sha256)||!matchRoster(s.tasks,policy,live)||
+        !Array.isArray(p?.reports)||p.reports.length>12||!p.reports.every(report=>validReport(report)&&
+          (report.identity.suiteSha256!==s.sha256||
+           (live?matchInputs(report.identity,s.tasks):report.identity.fixedWorkload===undefined)))||
         !int(p.excludedReceipts,0,12-p.reports.length)||
         !(p.before===null||historyId(p.before))||
         !(p.comparisonIssue===null||Object.hasOwn(comparisonIssues,p.comparisonIssue)))throw new Error("The local history did not return verified receipts.");
@@ -436,7 +501,7 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
       };
       const receipt=await invoke("inference_eval_run",{reviewId:plan.id,confirmed:true,memoryAcknowledged,events});
       if(!exactResult(receipt,plan))throw new Error("No result was verified for the reviewed model and suite.");
-      last=receipt;
+      last={...receipt,tasks:plan.tasks};
       if(receipt.storage!=="notSaved"){
         historyPublication={storage:receipt.storage};
         drawHistoryFreshness();

@@ -335,7 +335,11 @@ dialog h2{font-size:1.55rem;line-height:1.13;letter-spacing:-.04em}
 .first-answer-steps>li::marker{color:var(--red);font-weight:650;font-variant-numeric:tabular-nums}
 .first-answer-lesson{display:flex;align-items:start;justify-content:space-between;flex-wrap:wrap;gap:.52rem 1.2rem}
 .first-answer-lesson>div{min-inline-size:0;flex:1 1 25rem}
-.first-answer-lesson>.button{max-inline-size:100%;white-space:normal}
+.first-answer-lesson>.button,.first-dependency-panel .button{max-inline-size:100%;white-space:normal}
+.first-answer-lesson>.first-dependency-panel{flex:1 1 18rem;max-inline-size:36rem}
+.first-dependency-panel .actions{display:flex;flex-wrap:wrap;gap:.45rem}
+.first-dependency-panel .first-answer-link{display:inline-block;margin-block-start:.4rem}
+.first-answer button[aria-disabled="true"]{border-style:dashed}
 .first-answer-steps details{margin-block-start:.55rem;font-size:.82rem}
 .first-answer-steps summary{display:flex;align-items:center;gap:.5rem;list-style:none;cursor:pointer;color:var(--muted);width:fit-content;max-inline-size:100%;min-block-size:1.75rem}
 .first-answer-steps summary::-webkit-details-marker{display:none}

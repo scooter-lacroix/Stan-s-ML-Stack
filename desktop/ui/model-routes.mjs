@@ -125,6 +125,7 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
   }
   return {show,leave,includes,observePreviousInference,busy:()=>Boolean(catalog?.busy()||runtime?.busy()),
     catalogBusy:()=>catalog?.busy()??false,
+    rememberReviewedSetupVisit:()=>runtime?.rememberReviewedSetupVisit(),
     allowSetupChecks:()=>runtime?.allowSetupChecks(launchContext)??false,
     setupChecksActive:()=>runtime?.setupChecksActive(launchContext)??false};
 }

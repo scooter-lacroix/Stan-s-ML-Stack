@@ -1,0 +1,17 @@
+{
+  "identifier": "local-core-python-workspace",
+  "description": "The main Linux window may review and prepare the fixed named per-user Python workspace using local offline inputs. It cannot choose an executable, command, name, environment or destination.",
+  "local": true,
+  "windows": [
+    "main"
+  ],
+  "platforms": [
+    "linux"
+  ],
+  "permissions": [
+    "allow-core-python-workspace-review",
+    "allow-core-python-workspace-prepare",
+    "allow-core-python-workspace-cancel",
+    "allow-core-python-workspace-discard"
+  ]
+}

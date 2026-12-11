@@ -81,6 +81,8 @@ async fn stopped_reviewed_identity_is_exact_and_fresh_scope_mismatch_never_launc
         source_revision: RUSTY_LLAMA_SOURCE_REVISION,
         artifact_sha256: RUSTY_LLAMA_ARCHIVE_SHA256,
         model_id: id.clone(),
+        model_training_context_tokens: None,
+        model_training_context_unverified: false,
         settings: ServiceSettings::default(),
         gpu_scope_sha256: generation_scope.clone(),
         prompt_format: template_fixture(),
@@ -96,8 +98,9 @@ async fn stopped_reviewed_identity_is_exact_and_fresh_scope_mismatch_never_launc
         )
         .unwrap(),
         invalidation: runner.lease.stop.clone(),
+        observed_slot_context_tokens: None,
     };
-    assert!(runner.publish_ready(grant.clone()));
+    assert!(runner.publish_ready(grant.clone(), Some(2048)));
     assert!(service.latest_ready_stopped().is_none());
     service.stop(&first.started.initial.id).unwrap();
     runner.finish(
@@ -108,6 +111,7 @@ async fn stopped_reviewed_identity_is_exact_and_fresh_scope_mismatch_never_launc
     let receipt = service.latest_ready_stopped().unwrap();
     assert_eq!(receipt.service_id, first.started.initial.id);
     assert_eq!(receipt.fingerprint, fingerprint);
+    assert_eq!(receipt.observed_slot_context_tokens, Some(2048));
     assert!(grant.owned_http_grant().is_err());
 
     let request = super::super::StartRequest {
@@ -195,6 +199,50 @@ async fn stopped_reviewed_identity_is_exact_and_fresh_scope_mismatch_never_launc
             cleanup_uncertain: false
         })
     ));
+    // A subsequent Interactive generation discards the old stop receipt.
+    // A Ready observation on a generation whose reap is unconfirmed is
+    // not transferable to a future benchmark (even with identical options).
+    let second = service
+        .admit(
+            backend,
+            id,
+            super::super::Purpose::Interactive,
+            None,
+            template_fixture(),
+        )
+        .unwrap();
+    assert!(service.latest_ready_stopped().is_none());
+    let mut unread_logs = LogTail::default();
+    let uncertain = Runner {
+        lease: RunLease {
+            memory: None,
+            id: second.started.initial.id.clone(),
+            shared: service.shared.clone(),
+            stop: second.stop.clone(),
+            expected_scope: None,
+            prompt_format: template_fixture(),
+        },
+        logs: &mut unread_logs,
+    };
+    let candidate = ReadyConnection {
+        grant: OwnedHttpGrant::new(
+            12345,
+            "new-inert-alias".into(),
+            "new-inert-key".into(),
+            second.stop.clone(),
+        )
+        .unwrap(),
+        invalidation: second.stop,
+        ..grant
+    };
+    assert!(uncertain.publish_ready(candidate, Some(3072)));
+    service.stop(&second.started.initial.id).unwrap();
+    uncertain.finish(
+        Phase::Stopped,
+        "Unconfirmed cleanup (fixture).".into(),
+        true,
+    );
+    assert!(service.latest_ready_stopped().is_none());
 }
 
 #[tokio::test]

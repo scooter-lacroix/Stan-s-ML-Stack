@@ -220,7 +220,7 @@ async fn bounded<T>(f: impl std::future::Future<Output = T>) -> T {
 async fn readiness_requires_private_api_and_exact_model_in_one_owned_connection() {
     bounded(async {
         for (mode, expected) in [
-            ("ready", Ok(true)),
+            ("ready", Ok(crate::inference_http::ReadyProbe::Ready(None))),
             ("wrong-model", Err(HttpError::WrongService)),
             ("unprotected", Err(HttpError::Unprotected)),
         ] {

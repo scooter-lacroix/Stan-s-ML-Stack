@@ -10,6 +10,9 @@ pub mod inference_http;
 pub mod inference_service;
 pub mod inference_tuning;
 mod install_options;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod linux_python_workspace;
+pub mod local_serve;
 pub mod model_store;
 mod process;
 mod terminal;

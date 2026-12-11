@@ -589,6 +589,90 @@ pub(crate) fn verified_fd_fixture(root: &std::path::Path, shards: usize) -> Veri
     storage.resolve(&handle).unwrap()
 }
 
+// Keep manufacturer/model-card context separate from what actually passed the
+// current SHA and GGUF checks. No model kernels or templates run in these tests.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn only_hashed_primary_gguf_declaration_can_bound_a_worker() {
+    fn shard(index: usize, shards: usize, declarations: &[(u32, u32)]) -> Vec<u8> {
+        let mut base = g(b"llama", index, shards);
+        let tensor =
+            base.split_off(base.len() - b"synthetic data only, not loadable tensors".len());
+        let old_pairs = u64::from_le_bytes(base[16..24].try_into().unwrap());
+        base[16..24].copy_from_slice(&(old_pairs + declarations.len() as u64).to_le_bytes());
+        for &(kind, value) in declarations {
+            metadata_string(&mut base, b"llama.context_length");
+            base.extend(kind.to_le_bytes());
+            base.extend(value.to_le_bytes());
+        }
+        base.extend(tensor);
+        base
+    }
+    type Entries = &'static [(u32, u32)];
+    type Facts = (Option<u32>, bool);
+    let cases: &[(Entries, Entries, Facts)] = &[
+        (&[(4, 2048)], &[], (Some(2048), false)),
+        (&[(4, 2048)], &[(4, 2048)], (Some(2048), false)),
+        (&[], &[], (None, false)),
+        (&[], &[(4, 2048)], (None, true)),
+        (&[(4, 2048)], &[(4, 4096)], (None, true)),
+        (&[(4, 2048), (4, 2048)], &[], (None, true)),
+        (&[(4, 0)], &[], (None, true)),
+        (&[(5, 2048)], &[], (None, true)),
+        (&[(4, i32::MAX as u32)], &[], (Some(i32::MAX as u32), false)),
+        (&[(4, i32::MAX as u32 + 1)], &[], (None, true)),
+    ];
+    for (primary, secondary, expected) in cases {
+        let (_root, storage) = fixture_storage();
+        let bytes = vec![shard(0, 2, primary), shard(1, 2, secondary)];
+        let reviewed = plan(&bytes);
+        assert_eq!(reviewed.variant.context_length, Some(4096));
+        let handle = reviewed.variant.id.handle();
+        let fixture = Fixture {
+            bytes,
+            requests: RefCell::default(),
+            tag: TAG,
+            override_byte: false,
+        };
+        download::execute(
+            &storage,
+            &fixture,
+            reviewed,
+            &AtomicBool::new(false),
+            &|_| true,
+        )
+        .unwrap();
+        let verified = storage.resolve(&handle).unwrap();
+        assert_eq!(verified.training_context.facts(), *expected);
+        let dir = verified.entrypoint().to_owned();
+        let view = verified.into_launch_view().unwrap();
+        assert_eq!(view.model_training_context(), *expected);
+        // A change to the same length after a successful observation cannot
+        // obtain a fresh file-backed declaration unless the full SHA still matches.
+        let mut f = std::fs::OpenOptions::new().write(true).open(dir).unwrap();
+        use std::io::{Seek, SeekFrom};
+        f.seek(SeekFrom::End(-1)).unwrap();
+        f.write_all(&[0xFF]).unwrap();
+        assert_eq!(storage.resolve(&handle).err().unwrap().code, "integrity");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires the exact separately held, 105454144-byte pinned SmolLM2 GGUF"]
+fn exact_smollm2_file_declares_8192_tokens_in_the_verified_stream() {
+    let path =
+        std::env::var_os("RUSTY_QA_SMOLLM2_CONTEXT_GGUF").expect("provide the pinned QA file");
+    let file = File::open(path).unwrap();
+    let planned = ModelFile {
+        name: "SmolLM2-135M-Instruct-Q4_K_M.gguf".into(),
+        bytes: 105_454_144,
+        sha256: "ed5fa30c487b282ec156c29062f1222e5c20875a944ac98289dbd242e947f747".into(),
+    };
+    let (_, context) = storage::verify_open_file(&file, &planned, 0, 1, || false, true).unwrap();
+    assert_eq!(context.facts(), (Some(8192), false));
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
 async fn saved_model_identity_requires_the_exact_owned_variant_and_revision_offline() {

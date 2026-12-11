@@ -1,13 +1,13 @@
 //! Startup retry uses the same process-attested transport as chat and tuning.
 use super::{ReadyConnection, ServiceError};
-use crate::inference_http::{HttpError, OwnedTransport};
+use crate::inference_http::{HttpError, OwnedTransport, ReadyProbe};
 use std::time::Duration;
 use tokio::time::{self, Instant};
 
 pub(super) async fn wait(
     connection: ReadyConnection,
     deadline: Instant,
-) -> Result<(), ServiceError> {
+) -> Result<Option<u32>, ServiceError> {
     let grant = connection.owned_http_grant()?;
     let mut stop = connection.invalidated();
     let mut retry = Duration::from_millis(120);
@@ -15,8 +15,8 @@ pub(super) async fn wait(
         loop {
             let attempt = (Instant::now() + Duration::from_secs(2)).min(deadline);
             match OwnedTransport::check_ready(&grant, &mut stop, attempt).await {
-                Ok(true) => return Ok(()),
-                Ok(false) | Err(HttpError::Unavailable | HttpError::Timeout) => {}
+                Ok(ReadyProbe::Ready(observed)) => return Ok(observed),
+                Ok(ReadyProbe::Pending) | Err(HttpError::Unavailable | HttpError::Timeout) => {}
                 Err(HttpError::Stopped | HttpError::Canceled) => {
                     return Err(ServiceError::Canceled(
                         "The owned inference process stopped during startup.".into(),

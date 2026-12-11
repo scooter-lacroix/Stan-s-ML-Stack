@@ -66,14 +66,15 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
       },
       setTargets(entries) {
         eligible=entries.filter(([,context])=>context>=18)
-          .map(([id,maxContextTokens])=>({...target,id,maxContextTokens,model:"Fixture "+id}));
+          .map(([id,maxContextTokens,tokens])=>({...target,id,maxContextTokens,...tokens,model:"Fixture "+id}));
       },
       changeIdentity(){target.fingerprint={...target.fingerprint,environmentSha256:"e".repeat(64)};},
-      finish({cancelled,shortened=false,malformed=false,capacity=null}){
+      finish({cancelled,shortened=false,malformed=false,capacity=null,invalidatedProfile,nativeRetirement=false}){
         if(!active)throw new Error("No isolated test run");
         const finished=active;active=null;
         const samples=Array.from({length:finished.plan.workload.repeats},()=>({promptTokens:finished.plan.workload.promptTokens,generatedTokens:finished.plan.workload.generateTokens}));
-        const report={...finished.plan,cancelled,cases:finished.plan.cases.map((entry,index)=>({
+        const report={...finished.plan,cancelled,...(invalidatedProfile===undefined?{}:{invalidatedProfile}),
+          cases:finished.plan.cases.map((entry,index)=>({
           ...entry,status:cancelled?"cancelled":"completed",reason:cancelled?"cancelled":null,
           effectiveContextTokens:cancelled?null:finished.plan.target.maxContextTokens,
           workerPeakRssBytes:cancelled||index===2?null:(index===0?85:80)*1048576,
@@ -91,12 +92,23 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
               effectiveContextTokens:null,workerPeakRssBytes:null});
             for(const entry of report.cases)entry.comparable=false;
           }else if(capacity==="forged")report.cases[1].effectiveContextTokens=513;
+          else if(capacity==="wrongUniform")for(const entry of report.cases)entry.effectiveContextTokens=513;
+          else if(capacity==="refusedWithoutProof"){
+            report.cases.forEach((entry,index)=>Object.assign(entry,{status:index?"skipped":"failed",
+              reason:"effectiveContextUnverified",effectiveContextTokens:null,samples:[],summary:{},comparable:false}));
+          } else if(capacity==="partialBeforeDrift"){
+            Object.assign(report.cases[1],{status:"failed",reason:"workerUnavailable",samples:samples.slice(0,1)});
+            Object.assign(report.cases[2],{status:"skipped",reason:"workerUnavailable",effectiveContextTokens:null,samples:[],summary:{}});
+            for(const entry of report.cases)entry.comparable=false;
+          }
           else if(capacity==="forgedRepeat")report.cases[2].samples=[];
           else if(capacity==="forgedFailure")report.cases[1].reason="workerUnavailable";
+          else if(capacity==="forgedNewTarget")report.target={...report.target,modelTrainingContextTokens:1024};
           else if(capacity==="forgedIdentity")
             Object.assign(report.cases[1],{status:"failed",reason:"identityChanged",samples:[],summary:{},
               effectiveContextTokens:null,workerPeakRssBytes:null,comparable:false});
         }
+        if(nativeRetirement){profile=null;previousProfile=null;}
         recent=cancelled||shortened||!report.cases.some(entry=>entry.kind==="candidate"&&entry.comparable)?null:report;
         finished.end(malformed?{...report,cancelled:null}:report);
       },
@@ -127,9 +139,9 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
               cases.push({kind:"baselineRepeat",profile:fixed()});
             }
             const reviewed=copy(selected);
-            if(fixture.nextReviewContext!==undefined){
-              reviewed.maxContextTokens=fixture.nextReviewContext;
-              delete fixture.nextReviewContext;
+            if(fixture.nextReviewFacts){
+              Object.assign(reviewed,fixture.nextReviewFacts);
+              delete fixture.nextReviewFacts;
             }
             return latest={id:"tuning-"+(++seq),target:reviewed,cases,workload:request.workload,memory};
           }
@@ -171,15 +183,22 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
     };
     // Offline fixture: these receipts exist only inside this routed browser test.
     const taskIds=["sum-positive","negative-magnitude","garden-plan","dashboard-markup","landing-markup",
-      "gallery-markup","watertight-box","arrival-motion","market-data"];
-    const categories=["code","code","planning","html","html","html","geometry","motion","data"];
-    const counts=[8,8,4,3,3,3,4,5,4];
-    const suite={version:"test-only local fixture",sha256:"f".repeat(64),
-      tasks:taskIds.map((id,i)=>({id,label:id,category:categories[i],checks:counts[i]}))};
+      "gallery-markup","watertight-box","arrival-motion","market-data","preview-recovery"];
+    const categories=["code","code","planning","html","html","html","geometry","motion","data","agentic"];
+    const counts=[8,8,4,3,3,3,4,5,4,6];
+    const roster=taskIds.map((id,i)=>({id,label:id==="preview-recovery"?"Recover a simulated artifact preview":id,
+      category:categories[i],checks:counts[i],inputSha256:(i+1).toString(16).padStart(64,"0")}));
+    const suite={version:"rusty-local-eval/2",sha256:"f".repeat(64),tasks:roster,repeats:[2,3]};
+    const rankRow=row=>{
+      const checks=row.cases.reduce((total,c)=>total+c.reading.score.checks,0);
+      return {id:row.id,model:row.model,modelVariant:row.modelVariant,modelSha256:row.identity.modelSha256,
+        passed:checks,checks};
+    };
     const modelVariant={repository:"example/Registered-Model",revision:"a".repeat(40),entryFile:"registered-Q4_K_M.gguf",
       fileCount:1,filenameQuantization:"Q4_K_M"};
     let evaluation=null,evalRun=null,stored=null,refusals=1,holdEvalPreview=false,waitingPreview=null;
     fixture.evaluationPreviews=[];
+    fixture.nextEvaluationReview=null;
     const damagedCursor="00000000000000000200-"+"b".repeat(32);
     let historyMode="healthy",holdHistory=false,snapshotHistory=false,resumeHistory=null;
     const savedHistoryFixture=[];
@@ -208,7 +227,7 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
       if(!evaluation)throw new Error("No exact evaluation preview");
       return evaluation;
     };
-    fixture.finishEvaluation=(state,save="saved",refusedContextTokens=null,swapVariant=false)=>{
+    fixture.finishEvaluation=(state,save="saved",refusedContextTokens=null,swapVariant=false,workloadDrift=false)=>{
       if(!evalRun)throw new Error("No evaluation fixture is active.");
       const pending=evalRun;evalRun=null;
       const {plan}=pending, fp=plan.target.fingerprint;
@@ -222,11 +241,17 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
           runtimeSha256:fp.runtimeSha256,modelSha256:fp.modelReceiptSha256,tuningHardwareSha256:fp.hardwareSha256,
           environmentSha256:fp.environmentSha256,hostScopeSha256:"c".repeat(64),requestedContextTokens:plan.target.maxContextTokens,
            effectiveContextTokens:refusedContextTokens===null?plan.target.maxContextTokens:null,
-          configuration:"{}",repeats:plan.repeats,protocol:"fixture-only"},
-        cases:state==="completed"?Array.from({length:plan.requests},(_,i)=>({taskId:taskIds[i%9],repeat:Math.floor(i/9)+1,
-          reading:{score:{passed:counts[i%9],checks:counts[i%9]},inputTokens:32,outputTokens:64,elapsedUs:3000,firstTextUs:1000},unavailable:null})):[],
+          configuration:"{}",repeats:plan.repeats,protocol:"fixture-only",
+          fixedWorkload:{schema:"agenticTenV2",inputSha256:plan.tasks.map((task,index)=>
+            workloadDrift&&index===plan.tasksPerRound-1?"9".repeat(64):task.inputSha256)}},
+        cases:state==="completed"?Array.from({length:plan.requests},(_,i)=>{
+          const task=plan.tasks[i%plan.tasksPerRound];
+          return {taskId:task.id,repeat:Math.floor(i/plan.tasksPerRound)+1,
+            reading:{score:{passed:task.checks,checks:task.checks},inputTokens:32,outputTokens:64,elapsedUs:3000,firstTextUs:1000},
+            unavailable:null};
+        }):[],
       };
-      if(state==="completed"&&save==="saved"&&!swapVariant){
+      if(state==="completed"&&save==="saved"&&!swapVariant&&!workloadDrift){
         stored=receipt;
         if(historyMode==="freshness")savedHistoryFixture.push(receipt);
       }
@@ -242,10 +267,17 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
           if(!selected||![2,3].includes(args.request.repeats))throw new Error("Bad evaluation review");
           const repeats=args.request.repeats;
           fixture.evaluationPreviews.push({...args.request});
+          const tasks=roster.map(task=>({...task})),tasksPerRound=tasks.length,requests=tasksPerRound*repeats;
           evaluation={id:"eval-"+(++seq).toString(16).padStart(32,"0"),target:selected,modelVariant,
-            suiteSha256:suite.sha256,framing:"reviewedChatMl",
-            repeats,requests:9*repeats,outputTokenBudgetPerRequest:512,maxOperationSeconds:1403,
+            suiteVersion:suite.version,suiteSha256:suite.sha256,framing:"reviewedChatMl",tasksPerRound,tasks,
+            repeats,requests,outputTokenBudgetPerRequest:512,maxOperationSeconds:180+45*(requests+1)+8,
             comparableHostAvailable:true,memory};
+          const mutate=fixture.nextEvaluationReview;fixture.nextEvaluationReview=null;
+          if(mutate==="legacy")Object.assign(evaluation,{suiteVersion:"rusty-local-eval/1",
+            tasksPerRound:9,requests:9*repeats,tasks:tasks.slice(0,9)});
+          else if(mutate==="count")evaluation.requests--;
+          else if(mutate==="order")tasks.push(tasks.shift());
+          else if(mutate==="missingHash")delete tasks.at(-1).inputSha256;
           return holdEvalPreview?new Promise(end=>{waitingPreview=end;}):evaluation;
         }
         case "inference_eval_run":{
@@ -273,10 +305,10 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
               if(before!==null||(compareTo!==null&&!reports.some(row=>row.id===compareTo)))throw new Error("Wrong freshness history scope");
               return {suite,page:{before:null,reports,excludedReceipts:0,comparisonIssue:null,ranking:compareTo?
                 {cohortAnchor:compareTo,matchingCompleteRuns:reports.length,excludedReceipts:0,
-                  entries:reports.map(row=>({id:row.id,model:row.model,modelVariant:row.modelVariant,
-                    modelSha256:row.identity.modelSha256,passed:84,checks:84}))}:null}};
+                  entries:reports.map(rankRow)}:null}};
             }
-            const alternative=historyMode==="variants"&&compareTo==="00000000000000000124-"+"b".repeat(32);
+            const alternatives=["00000000000000000124-"+"b".repeat(32),"00000000000000000122-"+"c".repeat(32)];
+            const alternative=historyMode==="variants"&&alternatives.includes(compareTo);
             if((before!==null&&before!==damagedCursor)||(compareTo!==null&&compareTo!==stored?.id&&!alternative))
               throw new Error("Wrong history scope");
             if(historyMode==="damaged"&&before===null&&compareTo===null)
@@ -285,19 +317,19 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
               const alt={...stored,id:"00000000000000000124-"+"b".repeat(32),startedMs:124,
                 modelVariant:{...modelVariant,entryFile:"registered-Q8_0.gguf",filenameQuantization:"Q8_0"},
                 identity:{...stored.identity,modelSha256:"d".repeat(64)}};
-              const legacy={...stored,id:"00000000000000000122-"+"c".repeat(32),startedMs:122,
-                identity:{...stored.identity,suiteSha256:"e".repeat(64)}};
-              delete legacy.modelVariant;
+              const legacy={...stored,id:alternatives[1],startedMs:122,
+                identity:{...stored.identity,suiteSha256:"e".repeat(64)},
+                cases:stored.cases.filter(c=>c.taskId!=="preview-recovery")};
+              delete legacy.modelVariant;delete legacy.identity.fixedWorkload;
+              const matching=compareTo===legacy.id?[legacy]:[alt,stored];
               return {suite,page:{before:null,reports:[alt,stored,legacy],excludedReceipts:0,comparisonIssue:null,
-                ranking:compareTo?{cohortAnchor:compareTo,matchingCompleteRuns:2,excludedReceipts:0,
-                  entries:[alt,stored].map(row=>({id:row.id,model:row.model,modelVariant:row.modelVariant,
-                    modelSha256:row.identity.modelSha256,passed:84,checks:84}))}:null}};
+                ranking:compareTo?{cohortAnchor:compareTo,matchingCompleteRuns:matching.length,excludedReceipts:0,
+                  entries:matching.map(rankRow)}:null}};
             }
             const excludedReceipts=historyMode==="healthy"?0:3;
             const comparisonIssue=historyMode==="staleAnchor"&&compareTo!==null?"anchorUnavailable":null;
             return {suite,page:{before:null,reports:stored?[stored]:[],excludedReceipts,comparisonIssue,ranking:compareTo&&!comparisonIssue?{
-              cohortAnchor:stored.id,matchingCompleteRuns:1,excludedReceipts,entries:[{id:stored.id,model:stored.model,
-                modelVariant:stored.modelVariant,modelSha256:stored.identity.modelSha256,passed:84,checks:84}],
+              cohortAnchor:stored.id,matchingCompleteRuns:1,excludedReceipts,entries:[rankRow(stored)],
             }:null}};
           });
         }
@@ -350,7 +382,7 @@ async function verifyVariantAttribution() {
       await review.getByText(/Model repository revision: a{40}/).waitFor();
       await review.getByRole("checkbox",{name:"I understand the memory advisory and want to continue."}).press("Space");
       await button(page,"Start reviewed evaluation").press("Enter");
-      await panel.getByText(/1 \/ 18 task attempts/).waitFor();
+      await panel.getByText(/1 \/ 20 task attempts/).waitFor();
     };
     await model(page).waitFor();
     await title.press("Enter");
@@ -474,7 +506,7 @@ async function verifyEvaluationHistoryFreshness(){
     };
     const start=async()=>{
       await button(page,"Start reviewed evaluation").press("Enter");
-      await panel.locator("#eval-progress-label").filter({hasText:/1 \/ 18 task attempts/}).waitFor();
+      await panel.locator("#eval-progress-label").filter({hasText:/1 \/ 20 task attempts/}).waitFor();
     };
     const save=()=>page.evaluate(()=>window.tuningFixture.finishEvaluation("completed"));
     const first={before:null,compareTo:null};
@@ -542,6 +574,61 @@ async function verifyEvaluationHistoryFreshness(){
   }finally{await page.close();}
 }
 
+async function verifyIndependentEvaluation(){
+  for(const [width,reason] of [[600,"modelTrainingContextUnverified"],[1440,"slotContextInconsistent"]]){
+    const page=await open(width,false);
+    try {
+      await page.getByLabel("Verified model").waitFor();
+      await page.evaluate(reason=>{
+        const f=window.tuningFixture,prior=f.invoke.bind(f),target=prior("inference_tuning_inventory").targets[0];
+        f.evalReason=reason;
+        f.invoke=(command,args)=>{
+          if(command!=="inference_tuning_inventory")return prior(command,args);
+          f.calls.push(command);
+          return {targets:[],profiles:[],unavailable:f.evalReason,
+            evaluationOnlyTarget:{...target,maxContextTokens:f.aboveTrain?2048:target.maxContextTokens,
+              observedSlotContextTokens:2048,modelTrainingContextTokens:reason==="slotContextInconsistent"?1024:null}};
+        };
+      },reason);
+      const refresh=button(page,"Refresh eligible models");
+      await refresh.press("Enter");
+      await page.getByRole("heading",{name:"No eligible local benchmark",exact:true}).waitFor();
+      assert.equal(await page.locator('[data-tuning-action="preview"]').count(),0);
+      const panel=page.locator("#tuning-evaluation");
+      await panel.locator(":scope > summary").press("Enter");
+      await panel.getByText(/Speed tuning is unavailable. This evaluation checks its own live context/).waitFor();
+      await panel.getByRole("button",{name:"Review evaluation",exact:true}).press("Enter");
+      await panel.getByRole("heading",{name:"Review this model evaluation",exact:true}).waitFor();
+      assert.deepEqual(await page.evaluate(()=>window.tuningFixture.evaluationPreviews),
+        [{targetId:"local-model",repeats:2}]);
+      if(width===600){
+        await button(page,"Start reviewed evaluation").press("Enter");
+        await panel.getByText(/1 \/ 20 task attempts/).waitFor();
+        await page.evaluate(()=>window.tuningFixture.finishEvaluation("completed"));
+        await panel.getByRole("heading",{name:"Latest evaluation result",exact:true}).waitFor();
+      }else{
+        await page.keyboard.press("Escape");
+        await panel.locator("#eval-review").waitFor({state:"hidden"});
+        await page.evaluate(()=>{window.tuningFixture.aboveTrain=true;});
+        await refresh.press("Enter");
+        await panel.getByText(/Choose a context within the verified model training limit/).waitFor();
+        assert.equal(await button(page,"Review evaluation").isDisabled(),true);
+      }
+      // A read-only projection cannot keep an evaluation actionable once
+      // native reports a reason shared with the rest of the workstation.
+      await page.evaluate(()=>{window.tuningFixture.evalReason="activeService";});
+      await refresh.press("Enter");
+      await page.getByRole("alert").filter({hasText:"did not confirm the separate evaluation target"}).waitFor();
+      assert.equal(await button(page,"Review evaluation").isDisabled(),true);
+      await button(page,"Show local history").press("Enter");
+      await panel.getByRole("heading",{name:"Local evaluation history",exact:true}).waitFor();
+      const calls=await page.evaluate(()=>window.tuningFixture.calls);
+      assert.equal(calls.filter(x=>x==="inference_eval_run").length,width===600?1:0);
+      assert.equal(calls.find(x=>["inference_tuning_preview","inference_tuning_run","inference_tuning_profile_apply"].includes(x)),undefined);
+    } finally {await page.close();}
+  }
+}
+
 async function verifyEvaluationRouteAdmission(){
   for(const width of [600,1440]){
     const pressure=width===600,page=await open(width,false,pressure?"pressure":"healthy");
@@ -579,7 +666,7 @@ async function verifyEvaluationRouteAdmission(){
       await restoreHash();
       await preview.press("Enter");
       await review.getByRole("heading",{name:"Review this model evaluation",exact:true}).waitFor();
-      await review.getByText(/^18 measured requests/).waitFor();
+      await review.getByText(/^20 measured requests/).waitFor();
       assert.deepEqual(await commands(),["inference_eval_preview"]);
       if(pressure)await review.getByRole("checkbox",{name:"I understand the memory advisory and want to continue.",exact:true}).press("Space");
       assert.equal(await start.isEnabled(),true);
@@ -589,7 +676,7 @@ async function verifyEvaluationRouteAdmission(){
       await restoreHash();
       assert.deepEqual(await commands(),["inference_eval_preview"],"Returning does not start a run.");
       await start.press("Enter");
-      await panel.getByText(/1 \/ 18 task attempts/).waitFor();
+      await panel.getByText(/1 \/ 20 task attempts/).waitFor();
       assert.deepEqual(await commands(),["inference_eval_preview","inference_eval_run"]);
 
       // Only the initial admission is route-bound. The existing typed
@@ -601,7 +688,7 @@ async function verifyEvaluationRouteAdmission(){
       await restoreHash();
       await page.evaluate(()=>window.tuningFixture.reenter());
       if(!await panel.evaluate(node=>node.open))await summary.press("Enter");
-      await panel.locator("#eval-result").getByText("Completed · Saved in desktop history. · 84 of 84 rubric checks passed.",{exact:true}).waitFor();
+      await panel.locator("#eval-result").getByText("Completed · Saved in desktop history. · 96 of 96 rubric checks passed.",{exact:true}).waitFor();
       assert.deepEqual(await commands(),["inference_eval_preview","inference_eval_run"]);
     }finally{await page.close();}
   }
@@ -632,13 +719,13 @@ async function verifyLocalEvaluation(){
     await page.evaluate(()=>window.tuningFixture.block(false));
     await preview.press("Enter");
     await panel.getByRole("heading",{name:"Review this model evaluation"}).waitFor();
-    await panel.getByText(/27 measured requests/).waitFor();
+    await panel.getByText(/30 measured requests/).waitFor();
     await page.evaluate(()=>window.tuningFixture.block(true));
     await panel.getByText(/This review is no longer valid/).waitFor();
     assert.equal(await panel.locator("#eval-status").evaluate(node=>node===document.activeElement),true);
     await page.evaluate(()=>window.tuningFixture.block(false));
     await preview.press("Enter");
-    await panel.getByText(/27 measured requests/).waitFor();
+    await panel.getByText(/30 measured requests/).waitFor();
     assert.equal(await button(page,"Review benchmark").isDisabled(),true);
     assert.equal(await start.isDisabled(),true);
     assert.equal(await page.evaluate(()=>window.tuningFixture.calls.includes("inference_eval_run")),false);
@@ -646,7 +733,7 @@ async function verifyLocalEvaluation(){
     await ack.press("Space");
     assert.equal(await start.isEnabled(),true);
     await start.press("Enter");
-    await panel.getByText(/1 \/ 27 task attempts/).waitFor();
+    await panel.getByText(/1 \/ 30 task attempts/).waitFor();
     assert.equal(await page.locator("#eval-progress-title").evaluate(node=>node===document.activeElement),true);
     // First refusal cannot unlock tuning or claim a successful cancel.
     await button(page,"Cancel evaluation").press("Enter");
@@ -669,12 +756,12 @@ async function verifyLocalEvaluation(){
     await rounds.press("Home");
     assert.equal(await rounds.inputValue(),"2");
     await preview.press("Enter");
-    await panel.getByText(/18 measured requests/).waitFor();
+    await panel.getByText(/20 measured requests/).waitFor();
     assert.deepEqual(await page.evaluate(()=>window.tuningFixture.evaluationPreviews.at(-1)),
       {targetId:"local-model",repeats:2});
     await ack.press("Space");
     await start.press("Enter");
-    await panel.getByText(/1 \/ 18 task attempts/).waitFor();
+    await panel.getByText(/1 \/ 20 task attempts/).waitFor();
     await summary.focus();
     await page.evaluate(()=>window.tuningFixture.finishEvaluation("completed"));
     await panel.getByText(/Completed · Saved in desktop history/).waitFor();
@@ -704,7 +791,7 @@ async function verifyLocalEvaluation(){
     const board=panel.getByRole("region",{name:"Comparable run leaderboard"});
     await board.getByText(/3 receipts were excluded.*scope is unknown/).waitFor();
     await board.getByText(/best verified runs; local history is incomplete/).waitFor();
-    await board.getByText(/84 of 84 checks/).waitFor();
+    await board.getByText(/96 of 96 checks/).waitFor();
     await page.evaluate(()=>window.tuningFixture.setHistoryMode("staleAnchor"));
     await openReceiptComparison(savedReceiptSummaries(savedReceiptRows(panel)));
     await panel.locator("#eval-history").getByText("The selected comparison receipt could not be verified. No ranking was made.",{exact:true}).waitFor();
@@ -719,6 +806,89 @@ async function verifyLocalEvaluation(){
       "inference_eval_preview","inference_eval_run","inference_eval_history","inference_eval_history",
       "inference_eval_preview","inference_eval_run","inference_eval_history","inference_eval_history",
       "inference_eval_history","inference_eval_history","inference_eval_history"]);
+  } finally {await page.close();}
+}
+
+async function verifyFixedAgenticRoster() {
+  const page=await open(600,false);
+  try {
+    const panel=page.locator("#tuning-evaluation"),review=panel.locator("#eval-review"),
+      result=panel.locator("#eval-result"),alert=panel.getByRole("alert");
+    const preview=button(page,"Review evaluation"),start=button(page,"Start reviewed evaluation");
+    const evalRuns=()=>page.evaluate(()=>window.tuningFixture.calls.filter(name=>name==="inference_eval_run").length);
+    const finish=drift=>page.evaluate(drift=>window.tuningFixture.finishEvaluation("completed","saved",null,false,drift),drift);
+    const readDigests=async where=>{
+      const summary=where.getByText("Per-task input SHA-256 digests",{exact:true});
+      const group=summary.locator("xpath=..");
+      const reads=await page.evaluate(()=>window.tuningFixture.calls.slice());
+      assert.equal(await group.evaluate(node=>node.open),false);
+      await summary.press("Enter");
+      const expected=Array.from({length:10},(_,i)=>(i+1).toString(16).padStart(64,"0"));
+      assert.deepEqual(await group.locator("code").allTextContents(),expected);
+      assert.equal(await summary.evaluate(node=>node===document.activeElement),true);
+      await group.locator("code").last().selectText();
+      assert.equal(await page.evaluate(()=>window.getSelection().toString()),expected.at(-1));
+      assert.deepEqual(await page.evaluate(()=>window.tuningFixture.calls),reads);
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth===document.documentElement.clientWidth),true);
+      return group;
+    };
+    await model(page).waitFor();
+    await panel.locator(":scope > summary").press("Enter");
+    await panel.getByRole("combobox",{name:"Measured rounds",exact:true}).press("End");
+    for(const fake of ["legacy","count","order","missingHash"]){
+      await page.evaluate(fake=>{window.tuningFixture.nextEvaluationReview=fake;},fake);
+      await preview.press("Enter");
+      await alert.filter({hasText:"did not confirm this review"}).waitFor();
+      assert.equal(await review.isHidden(),true);
+      assert.equal(await evalRuns(),0);
+    }
+    async function approvedReview(){
+      await preview.press("Enter");
+      await review.getByText(/30 measured requests: 10 tasks × 3 rounds/).waitFor();
+      await review.getByText(/No tools are called, no preview is opened/).waitFor();
+      await review.getByText(/Allow about 27 minutes/).waitFor();
+      await review.getByText("Review the 10 fixed tasks and checks",{exact:true}).press("Enter");
+      await review.getByText("Agentic planning: Recover a simulated artifact preview (6 checks)",{exact:true}).waitFor();
+      assert.equal(await review.getByRole("listitem").count(),10);
+      const digests=await readDigests(review);
+      await digests.getByText("Recover a simulated artifact preview",{exact:true}).waitFor();
+      await start.press("Enter");
+      await panel.getByText(/1 \/ 30 task attempts/).waitFor();
+    }
+    await approvedReview();await finish(true);
+    await alert.filter({hasText:"No result was verified for the reviewed model and suite."}).waitFor();
+    assert.equal(await result.isHidden(),true);
+    await approvedReview();await finish(false);
+    await result.getByText(/144 of 144 rubric checks passed/).waitFor();
+    assert.equal(await evalRuns(),2);
+    await result.getByText("Per-task evidence",{exact:true}).press("Enter");
+    await result.locator("strong").filter({hasText:/^Recover a simulated artifact preview$/}).waitFor();
+    assert.equal(await result.getByText(/: 6 \/ 6 checks;/).count(),3);
+
+    await page.evaluate(()=>window.tuningFixture.setHistoryMode("variants"));
+    await button(page,"Show local history").press("Enter");
+    const items=savedReceiptSummaries(savedReceiptRows(panel));
+    const saved=items.filter({hasText:"registered-Q4_K_M.gguf"});
+    await saved.press("Enter");
+    const savedDetails=saved.locator("xpath=..");
+    await savedDetails.getByText("Reproducibility identity",{exact:true}).press("Enter");
+    const savedDigests=await readDigests(savedDetails);
+    await savedDigests.getByText("Recover a simulated artifact preview",{exact:true}).waitFor();
+
+    const legacy=items.filter({hasText:"variant not recorded"});
+    await legacy.press("Enter");
+    const legacyDetails=legacy.locator("xpath=..");
+    await legacyDetails.getByText(/legacy nine-task suite.*126 of 126 rubric checks passed/).waitFor();
+    await legacyDetails.getByText("Reproducibility identity",{exact:true}).press("Enter");
+    await legacyDetails.getByText("Per-task input SHA-256 digests were not recorded for this legacy run.",{exact:true}).waitFor();
+    assert.equal(await legacyDetails.locator("code").count(),0);
+    await legacyDetails.getByText("Per-task evidence",{exact:true}).press("Enter");
+    assert.equal(await legacyDetails.getByText(/preview recovery/).count(),0);
+    await legacyDetails.getByRole("button",{name:"Compare against this run’s scope",exact:true}).press("Enter");
+    const board=panel.getByRole("region",{name:"Comparable run leaderboard",exact:true});
+    await board.getByText(/126 of 126 checks/).waitFor();
+    assert.equal(await board.getByText(/144 of 144 checks/).count(),0);
+    assert.equal(await savedDigests.evaluate(node=>node.open),true,"Appending a ranking keeps an unrelated digest disclosure open.");
   } finally {await page.close();}
 }
 
@@ -745,7 +915,7 @@ async function verifyEffectiveCapacityReports(){
     assert.equal(await candidate.count(),0,"Earlier readings remain descriptive after effective capacity changes.");
     await action("Refresh eligible models").press("Enter");
     assert.equal(await candidate.count(),0);
-    for(const claim of ["forged","forgedRepeat","forgedFailure","forgedIdentity"]){
+    for(const claim of ["forged","forgedRepeat","forgedFailure","forgedIdentity","forgedNewTarget"]){
       await review();await finish(claim);
       await page.getByRole("alert").getByText("No benchmark report could be verified for this plan.",{exact:true}).waitFor();
       assert.equal(await candidate.count(),0,"A contradictory comparable bit cannot create profile authority.");
@@ -754,8 +924,75 @@ async function verifyEffectiveCapacityReports(){
     await candidate.waitFor();
     assert.equal(await proof.getByText(/Worker reported 512 context tokens/).count(),3);
     assert.deepEqual(await page.evaluate(()=>window.tuningFixture.previews.map(r=>r.workload)),
-      Array(6).fill({pattern:"prose",promptTokens:128,generateTokens:64,repeats:3}));
+      Array(7).fill({pattern:"prose",promptTokens:128,generateTokens:64,repeats:3}));
+    const fingerprints=proof.locator("details").first();
+    await fingerprints.locator("summary").press("Enter");
+    const evidence=await fingerprints.elementHandle();
+    // The fixture still advertises the older run ID (identical id and
+    // fingerprint), but its new capacity facts are outside that authority.
+    await rewriteTargets(page,[["local-model",1024,{modelTrainingContextTokens:1024}]],1024);
+    await proof.getByText(/no longer matches this report/).waitFor();
+    assert.equal(await candidate.count(),0);
+    assert.equal(await evidence.evaluate(node=>node.isConnected&&node.open),true);
+    await evidence.dispose();
     assert.deepEqual(await page.evaluate(()=>window.tuningFixture.profilePreviews),[]);
+  } finally {await page.close();}
+}
+
+async function verifyOwnerProfileRetirement() {
+  const page=await open(600,false,"healthy",[["local-model",1024,{observedSlotContextTokens:512,modelTrainingContextTokens:1024}]]);
+  try {
+    const action=name=>button(page,name);
+    const comparison=page.getByRole("combobox",{name:"Test type",exact:true});
+    const status=page.locator("#tuning-profile-result"),results=page.locator("#tuning-results");
+    const applied="Applied the profile for the next matching app-owned launch.";
+    const withdrawn="The runtime withdrew the previous session profile. Review a new comparable benchmark before applying one.";
+    const revert=action("Review profile revert"),candidate=action("Review this measured profile");
+    const mid=()=>page.getByRole("checkbox",{name:"4",exact:true});
+    const run=async receipt=>{
+      await action("Review benchmark").press("Enter");
+      await page.locator("#tuning-review-title").waitFor();
+      await action("Start reviewed benchmark").press("Enter");
+      await page.waitForFunction(()=>window.tuningFixture.pending());
+      await page.evaluate(receipt=>window.tuningFixture.finish({cancelled:false,...receipt}),receipt);
+      await page.locator("#tuning-progress").waitFor({state:"hidden"});
+    };
+    await model(page).waitFor();
+    await comparison.press("End");await mid().press("Space");
+    await run({capacity:"uniform",invalidatedProfile:false});
+    await candidate.press("Enter");
+    await action("Apply for future launch").press("Enter");
+    await status.getByText(applied,{exact:true}).waitFor();
+    await revert.waitFor();
+
+    const disclosure=results.locator("details > summary").first();
+    await disclosure.press("Enter");
+    const earlier=await disclosure.elementHandle();
+    await run({capacity:"wrongUniform",invalidatedProfile:true});
+    await page.getByRole("alert").getByText("No benchmark report could be verified for this plan.",{exact:true}).waitFor();
+    assert.equal(await earlier.evaluate(el=>el.isConnected&&el.parentElement.open),true);
+    await earlier.dispose();
+    assert.equal(await candidate.count(),0,"Uniform but unreviewed slot cannot restore a comparison.");
+    await revert.waitFor();
+    assert.equal(await status.textContent(),applied);
+
+    await run({capacity:"refusedWithoutProof",invalidatedProfile:false});
+    await results.getByText(/did not verify the slot context for this request/).waitFor();
+    assert.equal(await status.textContent(),applied);
+    await revert.waitFor();
+
+    await run({capacity:"partialBeforeDrift",invalidatedProfile:true,nativeRetirement:true});
+    await status.getByText(withdrawn,{exact:true}).waitFor();
+    await results.getByText(/1 of 3 measured samples.*Worker reported 512 context tokens per slot/).waitFor();
+    assert.equal(await candidate.count(),0);
+    assert.equal(await revert.count(),0);
+    assert.equal(await page.locator("#tuning-results-title").evaluate(node=>node===document.activeElement),true,
+      "An exact retirement updates status without stealing result focus.");
+    assert.equal(await page.locator("#tuning-profile-settings").textContent(),"Unmodified backend template");
+    await action("Refresh eligible models").press("Enter");
+    assert.equal(await revert.count(),0);
+    assert.deepEqual(await requested(page),Array(4).fill({...workloadRequest("local-model",128,64),
+      search:{kind:"sweep",parameter:"cpuThreads",alternatives:[4]}}));
   } finally {await page.close();}
 }
 
@@ -901,7 +1138,8 @@ async function verifyRetainedBenchmarkEvidence() {
 async function rewriteTargets(page,targets,tokens) {
   await page.evaluate(targets=>window.tuningFixture.setTargets(targets),targets);
   await button(page,"Refresh eligible models").press("Enter");
-  await page.getByText(new RegExp("requested "+tokens+" context tokens")).waitFor();
+  await page.locator("#tuning-form-slot").getByText("Requested launch context",{exact:true})
+    .locator("xpath=following-sibling::dd[1]").filter({hasText:tokens.toLocaleString()+" tokens"}).waitFor();
 }
 const reservedContext=/must leave one unused token in the benchmark context/;
 async function verifyContextPresets() {
@@ -1017,17 +1255,47 @@ async function verifyContextCorrection() {
 }
 
 async function rejectShiftedReviewContext() {
-  const page=await open(600,false,"healthy",[["eligible",193]]);
+  const page=await open(600,false,"healthy",[["eligible",193,{observedSlotContextTokens:193,modelTrainingContextTokens:384}]]);
   try {
     await model(page).waitFor();
-    await page.evaluate(()=>{window.tuningFixture.nextReviewContext=192;});
     const preview=button(page,"Review benchmark");
-    await preview.press("Enter");
-    await page.getByRole("alert").getByText(/benchmark context changed before review/).waitFor();
-    assert.equal(await preview.evaluate(node=>node===document.activeElement),true);
-    assert.equal(await button(page,"Start reviewed benchmark").count(),0);
-    assert.deepEqual(await requested(page),[workloadRequest("eligible",128,64)]);
-    assert.equal(await page.evaluate(()=>window.tuningFixture.calls.includes("inference_tuning_run")),false);
+    const expected=workloadRequest("eligible",128,64);
+    for(const [index,facts] of [{maxContextTokens:192},{observedSlotContextTokens:null},{modelTrainingContextTokens:512}].entries()){
+      await page.evaluate(facts=>{window.tuningFixture.nextReviewFacts=facts;},facts);
+      await preview.press("Enter");
+      await page.getByRole("alert").filter({hasText:/benchmark context changed before review/}).waitFor();
+      assert.equal(await preview.evaluate(node=>node===document.activeElement),true);
+      assert.equal(await button(page,"Start reviewed benchmark").count(),0);
+      assert.deepEqual(await requested(page),Array(index+1).fill(expected));
+      assert.equal(await page.evaluate(()=>window.tuningFixture.calls.includes("inference_tuning_run")),false);
+    }
+  } finally {await page.close();}
+}
+
+async function rejectMalformedOrTooSmallSetup(){
+  const page=await open(600,false,"healthy",[["eligible",193]]);
+  try{
+    await model(page).waitFor();
+    await page.locator("#tuning-promptTokens").fill("129");
+    const refresh=button(page,"Refresh eligible models"),review=button(page,"Review benchmark");
+    await page.evaluate(()=>window.tuningFixture.setTargets([["eligible",193,{observedSlotContextTokens:17,modelTrainingContextTokens:128}]]));
+    await refresh.press("Enter");
+    await page.getByText("No eligible workload",{exact:false}).waitFor();
+    assert.equal(await review.isDisabled(),true);
+    assert.equal(await button(page,"Reset to quick baseline").isDisabled(),true);
+    assert.deepEqual(await suiteValues(page),["129","64","3"]);
+
+    for(const facts of [{observedSlotContextTokens:"17"},{observedSlotContextTokens:129,modelTrainingContextTokens:128},
+      {modelTrainingContextTokens:4294967296}]){
+      await page.evaluate(facts=>window.tuningFixture.setTargets([["eligible",193,facts]]),facts);
+      await refresh.press("Enter");
+      await page.getByRole("alert").filter({hasText:"did not return verified benchmark targets"}).waitFor();
+      assert.equal(await review.count(),0);
+    }
+    await page.evaluate(()=>window.tuningFixture.setTargets([["eligible",256]]));
+    await refresh.press("Enter");await review.waitFor();
+    assert.deepEqual(await suiteValues(page),["129","64","3"]);
+    assert.deepEqual(await requested(page),[]);
   } finally {await page.close();}
 }
 
@@ -1036,6 +1304,7 @@ try {
   await verifyContextPresets();
   await verifyContextCorrection();
   await rejectShiftedReviewContext();
+  await rejectMalformedOrTooSmallSetup();
   empty=await open(360,true);
   await empty.getByText("No verified runtime and model can start an isolated benchmark yet.",{exact:true}).waitFor();
   assert.deepEqual(await empty.evaluate(()=>window.tuningFixture.calls),["inference_tuning_inventory"]);
@@ -1155,10 +1424,13 @@ try {
     }finally{await page.close();}
   }
   await verifyEffectiveCapacityReports();
+  await verifyOwnerProfileRetirement();
   await verifyProfileRunOwnership();
   await verifyRetainedBenchmarkEvidence();
+  await verifyIndependentEvaluation();
   await verifyEvaluationRouteAdmission();
   await verifyLocalEvaluation();
+  await verifyFixedAgenticRoster();
   await verifyVariantAttribution();
   await verifyEvaluationHistoryFreshness();
   console.log("Benchmark & Tune owned-worker UI fixture passed: no eligible target, bounds, explicit preview, focus and Escape, optional evidence, apply/revert, stale identity, cancellation and compact/wide layout.");

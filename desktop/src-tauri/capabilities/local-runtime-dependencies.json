@@ -1,0 +1,15 @@
+{
+  "identifier": "local-runtime-dependencies",
+  "description": "The local Linux main window can check the fixed pinned runtime through the system loader and stop only its own check; no path, model, command or URL input.",
+  "local": true,
+  "windows": [
+    "main"
+  ],
+  "platforms": [
+    "linux"
+  ],
+  "permissions": [
+    "allow-inference-runtime-dependencies",
+    "allow-inference-runtime-dependencies-cancel"
+  ]
+}

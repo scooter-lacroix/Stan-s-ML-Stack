@@ -7,7 +7,7 @@ import {createTerminalReview} from "./terminal-review.mjs";
 import {createLibrary,libraryFacts,libraryMarkup} from "./library-view.mjs";
 import {createChecksView} from "./checks-view.mjs";
 import {parseCheckResult} from "./reports.mjs";
-import {banner, canLaunch, canRunChecks, catalogBar, catalogNotice, checkList, esc, finalStep, guide, guideSteps, guidePlatformList, guideTerminalNote, icon, indexCatalog, needsWslReview, overview, overviewActivity, overviewInventory, overviewCatalogLabel, quickCheckProgress, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, windowsTargetPicker} from "./presentation.mjs";
+import {banner, canLaunch, canRunChecks, catalogBar, catalogNotice, checkList, esc, finalStep, guide, guideSteps, guideTitles, nativeCoreSetup, guidePlatformList, guideTerminalNote, icon, indexCatalog, needsWslReview, overview, overviewActivity, overviewInventory, overviewCatalogLabel, quickCheckProgress, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, windowsTargetPicker} from "./presentation.mjs";
 
 const view = document.getElementById("view");
 const workbenchScroll = document.querySelector(".workbench-scroll");
@@ -15,7 +15,7 @@ const fixedChrome = window.matchMedia("(min-width: 791px)");
 const modal = document.getElementById("confirmation");
 const announcement = document.getElementById("announcement");
 const routeTitles = Object.freeze({
-  overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup","first-answer":"Your first local answer",preferences:"Preferences",models:"Model library",
+  overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup","first-answer":"Your first local answer","core-setup":"Core environment setup",preferences:"Preferences",models:"Model library",
   marketplace:"Model marketplace",services:"Inference services",playground:"Playground",tuning:"Benchmark & Tune"
 });
 const oldGuideKey = "rusty-stack.guide.v1";
@@ -57,6 +57,9 @@ const invoke = (command, args) => {
 
 const listInferenceModels=cursor=>invoke("model_list_owned",{request:{cursor}});
 const lookupInferenceModel=modelId=>invoke("inference_model_lookup",{modelId});
+function nativeOwnerSupported(){
+  return state.startup==="ready"&&state.platform==="linux"&&state.sandbox==="native"&&state.nativeInferenceSupported===true;
+}
 function inferenceContext() {
   const {startup,platform,sandbox,windowsTarget}=state;
   let scope=null,targetLabel="",unavailableReason="";
@@ -80,7 +83,7 @@ function inferenceContext() {
   const enabled=scope==="linux"&&state.nativeInferenceSupported!==false;
   const restartRequired=state.inferenceActivity==="restartRequired",cleanupPending=state.inferenceActivity==="cleanupPending";
   const blocked=Boolean(restartRequired||cleanupPending||state.hostBusy||state.job||state.checkCancellationPending||state.handoff||state.launching||state.terminalReceipt||modal.open||modelRoutes.catalogBusy());
-  return {scope,enabled,targetLabel,unavailableReason,blocked,restartRequired,cleanupPending,
+  return {scope,enabled,installSupported:nativeOwnerSupported(),targetLabel,unavailableReason,blocked,restartRequired,cleanupPending,
     listModels:enabled?listInferenceModels:null,lookupModel:enabled?lookupInferenceModel:null};
 }
 const modelRoutes=createModelRoutes({view,invoke,announce,navigate,launchContext:inferenceContext,
@@ -166,7 +169,7 @@ const state = {
   query: "",
   category: "",
   guide: emptyGuide(),
-  hostBusy:false,inferenceBusy:false,inferenceActivity:null,nativeInferenceSupported:null,checkCancellationPending:false,hostCheckEvidence:null,evidenceRevision:0,
+  hostBusy:false,inferenceBusy:false,inferenceActivity:null,nativeInferenceSupported:null,nativePythonWorkspaceSupported:false,checkCancellationPending:false,hostCheckEvidence:null,evidenceRevision:0,
   workspaceInventory:null,workspaceActivity:null,observedTarget:null,
   probing: false,
   job: null,
@@ -212,10 +215,44 @@ function refocus(saved) {
 
 let renderedRoute = null, routeVisit = 0;
 let parkedOverview=null,overviewTouched=false;
-let guideStep, guideScope, guideCheckpoint, guideLessonSaveFailed, firstAnswerPresentation, firstAnswerGuide, firstAnswerLoad;
+let guideStep, guideScope, guideCheckpoint, guideLessonSaveFailed, firstAnswerPresentation, firstAnswerGuide, firstAnswerLoad, mountFirstAnswerDependencies, firstAnswerControls;
 let guideRetry=null;
 let catalogMount = null;
+let ownerInstaller=null,ownerSlot=null,ownerLoading=null;
+let coreController=null,coreModule=null,coreLoadError=false,corePresentation=null,guideCoreMode=null;
+function syncCoreSetup(){
+  const supported=nativeCoreSetup(state),key=supported?"supported":state.startup==="loading"?"loading":"unavailable";
+  if(renderedRoute!=="core-setup"||corePresentation!==key){
+    coreController?.attach(null);
+    corePresentation=key;
+    view.innerHTML=chapter("04","Guided setup / optional","Core environment setup",
+      "Prepare the part of the stack you need. Python, ROCm, and model execution have separate checks.")
+      +(supported?'<section class="surface summary" id="core-python-workspace" aria-label="Named Python workspace"><p role="status">Opening workspace controls…</p></section>'
+        :'<section class="surface summary"><h2>Python workspace setup is unavailable here</h2><p>This in-app preparation is for the supported native Linux package. It does not run on Windows, WSL, or the Flatpak host.</p></section>')
+      +'<div class="actions"><a href="#guide">Back to guided setup</a> · <a href="#components">Browse components</a> · <a href="#first-answer">First-answer walkthrough</a></div>';
+  }
+  if(!supported)return;
+  const slot=view.querySelector("#core-python-workspace");
+  if(coreController){coreController.attach(slot);return;}
+  if(coreLoadError){if(slot)slot.textContent="Workspace controls could not load. Reopen the app to try again.";return;}
+  coreModule??=import("./core-python-workspace.mjs").then(module=>{
+    coreController=module.createCoreWorkspace({invoke,channel:()=>new window.__TAURI__.core.Channel(),
+      owns:s=>nativeCoreSetup(state)&&ownsCurrentControl(s,"core-setup"),interactive:()=>!document.querySelector("dialog[open]")});
+    if(state.view==="core-setup"&&routeFromLocation()==="core-setup"&&nativeCoreSetup(state))coreController.attach(view.querySelector("#core-python-workspace"));
+  },()=>{coreLoadError=true;if(state.view==="core-setup"&&routeFromLocation()==="core-setup")syncCoreSetup();});
+}
+function attachOwner(slot) {
+  ownerSlot=slot;
+  if(ownerInstaller){ownerInstaller.attach(slot);return;}
+  if(!slot)return;
+  ownerLoading??=import("./runtime-owner.mjs").then(module=>{
+    ownerInstaller=module.createOwnerInstaller({invoke,channel:()=>new window.__TAURI__.core.Channel(),
+      owns:node=>ownsCurrentControl(node,"components")&&node===ownerSlot,interactive:()=>!modal.open});
+    ownerInstaller.attach(ownerSlot);
+  }).catch(()=>{if(ownerSlot)ownerSlot.textContent="The install controls could not load. Reopen this component to retry.";ownerLoading=null;});
+}
 function disposeCatalog() {
+  attachOwner(null);
   catalogMount?.library.dispose();
   catalogMount=null;
 }
@@ -280,8 +317,8 @@ function syncRailText(key,text) {
 
 function syncRail() {
   if (rail.active !== state.view) {
-    rail.links.get(rail.active==="first-answer"?"guide":rail.active)?.removeAttribute("aria-current");
-    rail.links.get(state.view==="first-answer"?"guide":state.view)?.setAttribute("aria-current",state.view==="first-answer"?"location":"page");
+    rail.links.get(["first-answer","core-setup"].includes(rail.active)?"guide":rail.active)?.removeAttribute("aria-current");
+    rail.links.get(["first-answer","core-setup"].includes(state.view)?"guide":state.view)?.setAttribute("aria-current",["first-answer","core-setup"].includes(state.view)?"location":"page");
     const wasInference=modelRoutes.includes(rail.active), inferenceCurrent=modelRoutes.includes(state.view);
     if (wasInference!==inferenceCurrent) inferenceNav.toggleAttribute("data-current",inferenceCurrent);
     if (wasInference||inferenceCurrent) {
@@ -329,7 +366,7 @@ function syncRefresh(button) {
   setDisabled(button,refreshDisabled(state));
 }
 
-let renderedInventory=null, renderedActivityRoute, renderedGuideSaveFailed, renderedWelcomeReady;
+let renderedInventory=null, renderedOwnerSupported=null, renderedActivityRoute, renderedGuideSaveFailed, renderedWelcomeReady;
 const overviewRoots=["control-room-head","signal-console","workspace-rack","orientation"];
 function canReuseOverview() {
   return state.startup==="ready" && state.platform==="linux" && state.sandbox==="native"
@@ -362,10 +399,15 @@ function syncOverview() {
     });
     overviewTouched=false;
     renderedGuideSaveFailed=guideSaveFailed;
+    renderedOwnerSupported=nativeOwnerSupported();
     renderedWelcomeReady=welcomeReady;
     renderedInventory=overviewInventory(state);
     renderedActivityRoute=activity.route;
     return;
+  }
+  if(renderedOwnerSupported!==nativeOwnerSupported()){
+    renderedOwnerSupported=nativeOwnerSupported();
+    const setupLink=view.querySelector("#overview-owner-runtime");if(setupLink)setupLink.hidden=!renderedOwnerSupported;
   }
   const target=scopeName(state);
   for (const node of view.querySelectorAll("[data-signal-target]")) writeText(node,target);
@@ -373,7 +415,7 @@ function syncOverview() {
   const row=view.querySelector("#overview-guide-row");
   writeText(row.querySelector("strong"),finished?"Reopen the guide":skipped||step?"Resume guided setup":"Open guided setup");
   writeText(row.querySelector(".task-detail"),finished?"Reopen":"Step "+(step+1)+" of "+guideSteps.length);
-  writeText(view.querySelector("#overview-guide-title"),finished?"Verify what’s installed":guideSteps[step]);
+  writeText(view.querySelector("#overview-guide-title"),finished?"Verify what’s installed":guideTitles(state)[step]);
   const doneNote=view.querySelector("#completed-guide-note");if (doneNote.hidden===finished) doneNote.hidden=!finished;
   writeText(view.querySelector("#session-guide-position"),finished?"Guide complete":(step+1)+" of "+guideSteps.length+" steps");
   const welcome=view.querySelector(".orientation");
@@ -388,6 +430,8 @@ function syncOverview() {
     row.setAttribute("aria-describedby",guideSaveFailed?"session-guide-position overview-guide-storage":"session-guide-position");
     renderedGuideSaveFailed=guideSaveFailed;
   }
+  const coreLink=view.querySelector("#overview-core-setup");
+  if(coreLink&&coreLink.hidden===nativeCoreSetup(state))coreLink.hidden=!nativeCoreSetup(state);
   const visibleInventory=overviewInventory(state),inventory=visibleInventory??noInventory();
   let removedFocusedInventory=false;
   if (visibleInventory!==renderedInventory) {
@@ -477,7 +521,8 @@ function syncGuide() {
   const restoreHeading=renderedRoute==="guide" && guideStep!==step &&
     guideCheckpoint!=="ready" && checkpoint==="ready" &&
     view.contains(document.activeElement) && document.activeElement.matches(guideProgressButtons);
-  if (renderedRoute !== "guide" || guideStep !== step) {
+  if (renderedRoute !== "guide" || guideStep !== step || guideCoreMode!==nativeCoreSetup(state)) {
+    guideCoreMode=nativeCoreSetup(state);
     view.innerHTML = guide(state,step===finalStep&&checkpoint==="ready"?savedInstallTarget():null,saveFailed);
     guideStep = step;
     guideScope = scope;
@@ -523,7 +568,7 @@ function syncGuide() {
     }
     guideCheckpoint=checkpoint;
   }
-  if (step === 0 && guideScope !== scope) {
+  if (!nativeCoreSetup(state) && step === 0 && guideScope !== scope) {
     const list=view.querySelector("#guide-platform-list");
     const tips=guidePlatformList(state);
     list.innerHTML=tips;
@@ -537,7 +582,7 @@ function syncGuide() {
     const selector=view.querySelector("#windows-execution-target");
     if (selector) setDisabled(selector,!canSwitchTarget());
   }
-  if (step !== 1 && step !== finalStep) return restoreHeading;
+  if (nativeCoreSetup(state)||(step !== 1 && step !== finalStep)) return restoreHeading;
   const action = step === 1 ? "setup" : "install";
   const terminal = view.querySelector('[data-terminal="' + action + '"]');
   setDisabled(terminal,!canLaunch(state,action));
@@ -567,6 +612,7 @@ function syncFirstAnswer() {
     }
     firstAnswerLoad??=import("./first-answer.mjs").then(module=>{
       firstAnswerGuide=module.firstAnswerGuide;
+      mountFirstAnswerDependencies=module.mountFirstAnswerDependencies;
       if(state.view==="first-answer") {
         // The loading placeholder has no target scope. Always paint the
         // first loaded lessons, using the CURRENT target at resolution.
@@ -582,12 +628,26 @@ function syncFirstAnswer() {
     return;
   }
   const context=inferenceContext();
-  const {scope,enabled,unavailableReason}=context;
+  const {scope,enabled,unavailableReason,installSupported}=context;
   const previous=firstAnswerPresentation;
+  const unsafeCleanup=context.restartRequired||context.cleanupPending;
   if(renderedRoute!=="first-answer"||!previous||previous.scope!==scope||
-      previous.enabled!==enabled||previous.unavailableReason!==unavailableReason) {
+      previous.enabled!==enabled||previous.unavailableReason!==unavailableReason||
+      previous.installSupported!==installSupported||previous.unsafeCleanup!==unsafeCleanup) {
+    firstAnswerControls?.dispose();firstAnswerControls=null;
     view.innerHTML=firstAnswerGuide(context);
-    firstAnswerPresentation={scope,enabled,unavailableReason};
+    const binding={scope,enabled,unavailableReason,installSupported,unsafeCleanup};
+    firstAnswerPresentation=binding;
+    const article=view.querySelector("article.first-answer");
+    if(installSupported&&article?.querySelector("[data-dependency-check]")){
+      const visit=routeVisit;
+      const owns=root=>root===article&&root.isConnected&&view.contains(root)&&
+        state.view==="first-answer"&&routeFromLocation()==="first-answer"&&routeVisit===visit;
+      firstAnswerControls=mountFirstAnswerDependencies(article,{invoke,channel:()=>new window.__TAURI__.core.Channel(),
+        owns,readBinding:()=>owns(article)&&nativeOwnerSupported()&&firstAnswerPresentation===binding?binding:null,
+        interactive:()=>!modal.open,openModelSetup:()=>{if(owns(article)&&!modal.open)navigate("marketplace");}
+      });
+    }
   }
 }
 
@@ -622,6 +682,8 @@ function render(quickCheckLauncher=null,navigating=false) {
   const successor=retryRecovered && !restoreRetryHeading?guideRetrySuccessor(active):null;
   if (state.startup!=="loading") guideRetry=null;
   syncRail();
+  if(state.view!=="core-setup"&&renderedRoute==="core-setup"){coreController?.attach(null);corePresentation=null;}
+  if (state.view!=="first-answer"&&firstAnswerControls){firstAnswerControls.dispose();firstAnswerControls=null;}
   if (state.view !== "checks") checksView.reset();
   if (state.view!=="checks" || nativeSelected()) operations.unmount();
   if (state.view!=="preferences" && renderedRoute==="preferences") preferences.unmount();
@@ -630,6 +692,8 @@ function render(quickCheckLauncher=null,navigating=false) {
     disposeCatalog();
     windowsView?.leaveRoute();
     modelRoutes.show(state.view,state.platform,state.sandbox,inferenceContext());
+  } else if (state.view==="core-setup") {
+    disposeCatalog();windowsView?.leaveRoute();syncCoreSetup();
   } else if (state.view==="first-answer") {
     disposeCatalog();
     windowsView?.leaveRoute();
@@ -659,7 +723,7 @@ function render(quickCheckLauncher=null,navigating=false) {
       const slot=view.querySelector("#host-operations-slot");
       const scope=activeScope();
       if (slot && scope) {
-        operations.update({scope,targetLabel:scopeName(state),ready:!state.probing&&state.runtime.available===true,
+        operations.update({scope,corePython:nativeCoreSetup(state),targetLabel:scopeName(state),ready:!state.probing&&state.runtime.available===true,
           terminal:state.capabilities.terminal===true,
           blocked:Boolean(state.wslSwitching || (scope==="wsl2"&&(state.probing||needsWslReview(state))) ||
             state.inferenceBusy||state.job||state.checkCancellationPending||state.handoff||state.launching||state.terminalReceipt),
@@ -803,6 +867,7 @@ async function connect() {
     state.platform = context.platform;
     state.sandbox = context.sandbox;
     state.version = context.version;
+    state.nativePythonWorkspaceSupported=context.nativePythonWorkspaceSupported===true;
     state.nativeInferenceSupported=typeof context.nativeInferenceSupported==="boolean"?context.nativeInferenceSupported:null;
     if(context.inferenceRestartRequired===true){
       state.inferenceActivity="restartRequired";state.inferenceBusy=true;
@@ -936,8 +1001,9 @@ function validateCatalogSelection() {
     else groups.set(group,[row.title]);
   }
   const conflicts = [...groups.values()].filter(names => names.length > 1);
-  const message = conflicts.length ? ". Deselect all but one option " + (conflicts.length === 1 ? "from this group: " : "from each group: ")
-    + conflicts.map(names => names.join(", ")).join("; ") + "." : "";
+  const ownsPinned=nativeOwnerSupported()&&state.selected.has("llama-cpp");
+  const message = (ownsPinned?". Rusty Llama is managed in its component inspector. Deselect it to review other updates; your other selections are kept.":"")+(conflicts.length ? ". Deselect all but one option " + (conflicts.length === 1 ? "from this group: " : "from each group: ")
+    + conflicts.map(names => names.join(", ")).join("; ") + "." : "");
   if (mount.conflict.textContent !== message) {
     mount.conflict.textContent = message;
     if (message) mount.review.setAttribute("aria-describedby","selection-conflict");
@@ -954,7 +1020,10 @@ function legacyComponentDetails(entry) {
       ["Dependencies",dependencies.length?dependencies.join(", "):"None listed"],
       ["Minimum ROCm",entry.minRocmVersion?entry.minRocmVersion+" or later":"Not specified in the manifest"],
       ["Exclusive group",entry.exclusiveGroup],["Source","Bundled Rusty Stack manifest"]])
-    +'<p class="library-detail-summary">Use the row checkbox to add this component to Review updates. See Checks for workstation observations.</p>'
+    +(entry.id==="llama-cpp"&&nativeOwnerSupported()?'<section id="runtime-owner-setup" aria-label="Rusty Llama setup"><p>Loading the local install controls…</p></section>':'')
+    +'<p class="library-detail-summary">'+(entry.id==="llama-cpp"&&nativeOwnerSupported()
+      ?"Use the reviewed installer above for this pinned release, not the legacy bulk updater."
+      :"Use the row checkbox to add this component to Review updates. See Checks for workstation observations.")+'</p>'
     +'<div class="actions"><a class="button ghost" href="#checks"'
       +(entry.id==="llama-cpp"&&activeScope()==="linux"?' id="runtime-setup-checks"':'')
       +'>Open workstation checks</a></div>';
@@ -968,7 +1037,9 @@ function syncCatalog() {
       selection:'<div class="catalog-bar" id="catalog-bar">'+catalogBar(state)+'</div>',
       context:'<div class="spaced-banner" id="catalog-status" hidden></div>',
     });
-    const library=createLibrary(view,legacyComponentDetails);
+    const library=createLibrary(view,legacyComponentDetails,(inspector,item)=>{
+      attachOwner(item?.id==="llama-cpp"?inspector.querySelector("#runtime-owner-setup"):null);
+    });
     catalogMount={
       library,rows:library.rows,source:null,notice:"",conflicted:false,
       status:view.querySelector("#catalog-status"),count:view.querySelector("#selection-count"),
@@ -1218,6 +1289,24 @@ function selectGuideStep(value,control) {
 }
 
 document.addEventListener("click", event => {
+  const runtimeTargets={"first-answer-dependency-install":"first-answer","first-answer-install-runtime":"first-answer","inference-runtime-components":"services","overview-owner-runtime":"overview","catalog-owner-runtime":"components"};
+  const runtimeLink=event.target.closest("#first-answer-dependency-install,#first-answer-install-runtime,#inference-runtime-components,#overview-owner-runtime,#catalog-owner-runtime");
+  if(runtimeLink&&event.isTrusted&&event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey&&
+    !event.defaultPrevented&&!modal.open&&nativeOwnerSupported()&&
+    !runtimeLink.closest("[hidden]")&&runtimeLink.hash==="#components"&&ownsCurrentControl(runtimeLink,runtimeTargets[runtimeLink.id])){
+    event.preventDefault();if(state.view==="services")modelRoutes.rememberReviewedSetupVisit();
+    if(state.view!=="components"){navigate("components");syncRoute();}
+    const mount=catalogMount,row=mount?.rows.get("llama-cpp");
+    if(row){
+      if(!row.visible){
+        if(state.query&&!row.search.includes(state.query.trim().toLowerCase())){state.query="";view.querySelector("#catalog-search").value="";}
+        if(state.category&&row.category!==state.category){state.category="";view.querySelector("#catalog-category").value="";}
+        updateCatalogFilters();
+      }
+      mount.library.open("llama-cpp");
+    }
+    return;
+  }
   if ((state.view==="guide"||state.view==="components")&&event.isTrusted&&
       event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey&&
       !event.defaultPrevented&&!modal.open) {

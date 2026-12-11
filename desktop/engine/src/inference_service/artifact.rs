@@ -113,6 +113,23 @@ pub(super) fn discover_checked(
     })
 }
 
+/// Dependency inspection only. No GPU-selector environment or service start
+/// authority: the sanitized dynamic loader does not evaluate device settings.
+pub(super) fn for_dependency_check(
+    home: &Path,
+    check: &impl Fn() -> Result<(), ServiceError>,
+) -> Result<Artifact, ServiceError> {
+    check()?;
+    let (_, generation, uid) = installation(home)?;
+    check()?;
+    let files = verify_files(&generation, uid, directory_id(&generation)?, check)?;
+    Ok(Artifact {
+        files: Arc::new(files),
+        generation,
+        gpu_environment: Vec::new(),
+    })
+}
+
 /// Read and validate the pinned file set, not the environment for a launch.
 pub(super) fn verify_pinned_files(
     home: &Path,
@@ -219,9 +236,14 @@ fn check_file_shape(
 }
 
 impl Artifact {
-    pub(super) fn sweep_case(&self, home: &Path) -> Result<Self, ServiceError> {
-        let (root, generation, uid) = installation(home)?;
-        if generation != self.generation || directory_id(&generation)? != self.files.generation_id {
+    pub(super) fn check_dependency_generation(&self, home: &Path) -> Result<(), ServiceError> {
+        let (_, generation, uid) = installation(home)?;
+        self.matches_generation(&generation, uid)?;
+        check_library_layout(&generation.join("lib"), &|| Ok(()))
+    }
+
+    fn matches_generation(&self, generation: &Path, uid: u32) -> Result<(), ServiceError> {
+        if generation != self.generation || directory_id(generation)? != self.files.generation_id {
             return Err(stale_runtime());
         }
         let bin = generation.join("bin");
@@ -237,6 +259,12 @@ impl Artifact {
             pin.check_named(&lib.join(name))
                 .map_err(|_| stale_runtime())?;
         }
+        Ok(())
+    }
+
+    pub(super) fn sweep_case(&self, home: &Path) -> Result<Self, ServiceError> {
+        let (root, generation, uid) = installation(home)?;
+        self.matches_generation(&generation, uid)?;
         let gpu_environment = gpu_environment(&root, &generation, uid, std::env::var_os)?;
         Ok(Self {
             files: self.files.clone(),

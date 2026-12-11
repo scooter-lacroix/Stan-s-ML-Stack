@@ -37,6 +37,18 @@ pub(super) fn selection_id(stopped: &StoppedServiceEvidence) -> Result<String, S
     ))
 }
 
+pub(super) fn verify_benchmark_context(
+    evidence: &StoppedServiceEvidence,
+) -> Result<(), Unavailable> {
+    if evidence.fingerprint.model_training_context_unverified {
+        return Err(Unavailable::ModelTrainingContextUnverified);
+    }
+    crate::inference_tuning::check_slot_context(
+        evidence.observed_slot_context_tokens,
+        evidence.fingerprint.model_training_context_tokens,
+    )
+}
+
 pub(super) fn target(
     evidence: &StoppedServiceEvidence,
     model: &OwnedModel,
@@ -96,6 +108,8 @@ pub(super) fn target(
             environment_sha256: fp.gpu_scope_sha256.clone(),
         },
         max_context_tokens: context,
+        observed_slot_context_tokens: evidence.observed_slot_context_tokens,
+        model_training_context_tokens: fp.model_training_context_tokens,
         model_file_bytes: model.variant.bytes,
         baseline,
         parameters,
@@ -186,10 +200,13 @@ mod tests {
         };
         let service = StoppedServiceEvidence {
             service_id: "fixture-old".into(),
+            observed_slot_context_tokens: Some(2048),
             fingerprint: ServiceFingerprint {
                 source_revision: RUSTY_LLAMA_SOURCE_REVISION,
                 artifact_sha256: RUSTY_LLAMA_ARCHIVE_SHA256,
                 model_id: format!("gguf-{}", "ab".repeat(32)),
+                model_training_context_tokens: None,
+                model_training_context_unverified: false,
                 settings,
                 prompt_format: crate::inference_service::PromptFormatProof::explicit_fixture(
                     crate::inference_service::BuiltInPromptFormat::ChatMl,
@@ -219,7 +236,43 @@ mod tests {
             device: "fixture host".into(),
             logical_cpus: 8,
         };
-        let current = target(&service, &model, scope(), 4096).unwrap();
+        use super::super::ContextReview;
+        let mut scoped = service.clone();
+        scoped.fingerprint.model_training_context_tokens = Some(8192);
+        assert_eq!(verify_benchmark_context(&scoped), Ok(()));
+        scoped.fingerprint.model_training_context_unverified = true;
+        assert_eq!(
+            verify_benchmark_context(&scoped),
+            Err(Unavailable::ModelTrainingContextUnverified)
+        );
+        assert_eq!(
+            ContextReview::ModelEvaluation.accept_context(&scoped),
+            Ok(())
+        );
+        assert_eq!(
+            ContextReview::Benchmark.accept_context(&scoped),
+            Err(Unavailable::ModelTrainingContextUnverified)
+        );
+        scoped.fingerprint.model_training_context_unverified = false;
+        scoped.fingerprint.model_training_context_tokens = Some(1024);
+        assert_eq!(
+            verify_benchmark_context(&scoped),
+            Err(Unavailable::SlotContextInconsistent)
+        );
+        assert_eq!(
+            ContextReview::Benchmark.accept_context(&scoped),
+            Err(Unavailable::SlotContextInconsistent)
+        );
+        assert_eq!(
+            ContextReview::ModelEvaluation.accept_context(&scoped),
+            Ok(())
+        );
+        scoped.fingerprint.model_training_context_tokens = Some(8192);
+        let current = target(&scoped, &model, scope(), 4096).unwrap();
+        assert_eq!(current.max_context_tokens, 4096);
+        assert_eq!(current.observed_slot_context_tokens, Some(2048));
+        assert_eq!(current.model_training_context_tokens, Some(8192));
+        assert_eq!(current.benchmark_total_tokens(), 2047);
         let fingerprint = serde_json::to_value(&current.fingerprint).unwrap();
         assert_eq!(fingerprint["modelReceiptSha256"], "ab".repeat(32));
         assert_ne!(
@@ -245,6 +298,14 @@ mod tests {
             Ok(settings)
         );
         let candidate = current.baseline.switched(Parameter::CpuThreads, 4);
+        assert_eq!(
+            ContextReview::ModelEvaluation.accept_profile(&current.baseline, &current.baseline),
+            Ok(())
+        );
+        assert_eq!(
+            ContextReview::ModelEvaluation.accept_profile(&current.baseline, &candidate),
+            Err(Unavailable::InvalidEvidence)
+        );
         assert_eq!(
             admitted_settings(&current, settings, &candidate),
             Ok(ServiceSettings {

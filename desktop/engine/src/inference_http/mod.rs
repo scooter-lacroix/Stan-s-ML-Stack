@@ -187,6 +187,10 @@ impl OwnedHttpGrant {
             .and_then(crate::inference_service::PromptFormatProof::fixed_system_preamble)
     }
 
+    pub(crate) fn worker_identity(&self) -> watch::Receiver<bool> {
+        self.ended.clone()
+    }
+
     pub fn model_alias(&self) -> &str {
         &self.alias
     }
@@ -241,6 +245,9 @@ enum Route {
         authenticated: bool,
     },
     ChatInputTokens,
+    MessagesInputTokens,
+    Messages,
+    ChatCompletionJson,
     Tokenize,
     ChatCompletion,
     Completion,
@@ -261,6 +268,19 @@ impl Route {
                 "application/json",
                 true,
             ),
+            Self::MessagesInputTokens => (
+                Method::POST,
+                "/v1/messages/count_tokens",
+                "application/json",
+                true,
+            ),
+            Self::Messages => (Method::POST, "/v1/messages", "application/json", true),
+            Self::ChatCompletionJson => (
+                Method::POST,
+                "/v1/chat/completions",
+                "application/json",
+                true,
+            ),
             Self::Tokenize => (Method::POST, "/tokenize", "application/json", true),
             Self::ChatCompletion => (
                 Method::POST,
@@ -271,6 +291,43 @@ impl Route {
             Self::Completion => (Method::POST, "/completion", "text/event-stream", true),
         }
     }
+}
+
+/// The optional per-slot number came from the same authenticated
+/// /models body already read for exact alias verification.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReadyProbe {
+    Pending,
+    Ready(Option<u32>),
+}
+
+fn slot_capacity(number: Option<&Value>) -> Option<u32> {
+    number
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 1)
+}
+
+fn verified_alias_context(
+    info: &Value,
+    alias: &str,
+    capture_slot: bool,
+) -> Result<Option<u32>, HttpError> {
+    let Some([model]) = info
+        .get("data")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return Err(HttpError::WrongService);
+    };
+    if model.get("id").and_then(Value::as_str) != Some(alias) {
+        return Err(HttpError::WrongService);
+    }
+    // Pinned owner /models and /props both serialize the same meta.slot_n_ctx.
+    Ok(capture_slot
+        .then(|| slot_capacity(model.pointer("/meta/n_ctx")))
+        .flatten())
 }
 
 pub struct OwnedTransport {
@@ -308,8 +365,8 @@ impl OwnedTransport {
         deadline: Instant,
     ) -> Result<Self, HttpError> {
         let mut transport = Self::open(grant, cancel, deadline).await?;
-        transport
-            .verify_alias(grant.model_alias(), cancel, deadline)
+        let _ = transport
+            .verify_alias(grant.model_alias(), cancel, deadline, false)
             .await?;
         Ok(transport)
     }
@@ -335,7 +392,9 @@ impl OwnedTransport {
             sender,
             connection: driver,
         };
-        transport.verify_alias(alias, cancel, deadline).await?;
+        let _ = transport
+            .verify_alias(alias, cancel, deadline, false)
+            .await?;
         Ok(transport)
     }
 
@@ -377,21 +436,13 @@ impl OwnedTransport {
         alias: &str,
         cancel: &mut watch::Receiver<bool>,
         deadline: Instant,
-    ) -> Result<(), HttpError> {
+        capture_slot: bool,
+    ) -> Result<Option<u32>, HttpError> {
         let response = self
             .send(Route::Model, Vec::new(), cancel, deadline)
             .await?;
         let info = self.read_json(response, MAX_INFO, cancel, deadline).await?;
-        if !info
-            .get("data")
-            .and_then(Value::as_array)
-            .is_some_and(|items| {
-                matches!(items.as_slice(), [only] if only.get("id").and_then(Value::as_str) == Some(alias))
-            })
-        {
-            return Err(HttpError::WrongService);
-        }
-        Ok(())
+        verified_alias_context(&info, alias, capture_slot)
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -399,21 +450,21 @@ impl OwnedTransport {
         grant: &OwnedHttpGrant,
         cancel: &mut watch::Receiver<bool>,
         deadline: Instant,
-    ) -> Result<bool, HttpError> {
+    ) -> Result<ReadyProbe, HttpError> {
         let mut transport = Self::open(grant, cancel, deadline).await?;
         let health = transport
             .submit(Route::Health, Vec::new(), cancel, deadline)
             .await?;
         if health.status() != hyper::StatusCode::OK {
-            return Ok(false);
+            return Ok(ReadyProbe::Pending);
         }
         transport.check_media(Route::Health, &health)?;
         let status = transport.read_json(health, 32768, cancel, deadline).await?;
         if status.get("status").and_then(Value::as_str) != Some("ok") {
-            return Ok(false);
+            return Ok(ReadyProbe::Pending);
         }
-        transport
-            .verify_alias(grant.model_alias(), cancel, deadline)
+        let observed = transport
+            .verify_alias(grant.model_alias(), cancel, deadline, true)
             .await?;
         let anonymous = transport
             .submit(
@@ -445,7 +496,7 @@ impl OwnedTransport {
         if authenticated.status() != hyper::StatusCode::OK {
             return Err(HttpError::Unauthorized);
         }
-        Ok(true)
+        Ok(ReadyProbe::Ready(observed))
     }
 
     async fn submit(
@@ -594,11 +645,7 @@ impl OwnedTransport {
         if info.get("model_alias").and_then(Value::as_str) != Some(alias) {
             return Err(HttpError::WrongService);
         }
-        info.pointer("/default_generation_settings/n_ctx")
-            .and_then(Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok())
-            .filter(|&value| value > 1)
-            .ok_or(HttpError::Protocol)
+        slot_capacity(info.pointer("/default_generation_settings/n_ctx")).ok_or(HttpError::Protocol)
     }
 
     pub(crate) async fn chat_input_tokens(
@@ -619,6 +666,60 @@ impl OwnedTransport {
             .and_then(|value| u32::try_from(value).ok())
             .filter(|&value| value > 0)
             .ok_or(HttpError::Protocol)
+    }
+
+    pub(crate) fn ensure_current(&self) -> Result<(), HttpError> {
+        if *self.ended.borrow() || self.ended.has_changed().is_err() {
+            Err(HttpError::Stopped)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Pinned-worker Anthropic count uses the same conversion and model
+    /// template as its completion endpoint, with a distinct wire shape.
+    pub(crate) async fn messages_input_tokens(
+        &mut self,
+        body: Bytes,
+        cancel: &mut watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> Result<u32, HttpError> {
+        let response = self
+            .send(Route::MessagesInputTokens, body, cancel, deadline)
+            .await?;
+        let info = self.read_json(response, 4096, cancel, deadline).await?;
+        if !info.as_object().is_some_and(|fields| fields.len() == 1) {
+            return Err(HttpError::Protocol);
+        }
+        info.get("input_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .ok_or(HttpError::Protocol)
+    }
+
+    pub(crate) async fn complete_messages(
+        &mut self,
+        body: Bytes,
+        cancel: &mut watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> Result<Value, HttpError> {
+        let response = self.send(Route::Messages, body, cancel, deadline).await?;
+        self.read_json(response, MAX_JSON, cancel, deadline).await
+    }
+
+    /// Plain JSON uses the pinned Chat route, never the Playground SSE
+    /// parser or the Anthropic route. Preserve reply bytes for typed proof.
+    pub(crate) async fn complete_chat_json(
+        &mut self,
+        body: Bytes,
+        cancel: &mut watch::Receiver<bool>,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, HttpError> {
+        let response = self
+            .send(Route::ChatCompletionJson, body, cancel, deadline)
+            .await?;
+        self.read_bytes(response, MAX_JSON, cancel, deadline).await
     }
 
     pub async fn post_sse(
@@ -658,5 +759,56 @@ impl OwnedTransport {
             decoder.eof()
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod context_evidence_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn readiness_projects_only_the_named_workers_per_slot_context() {
+        let item = |id: &str, n: Value| {
+            json!({
+                "data":[{"id":id,"meta":{"n_ctx":n,"n_ctx_train":8192}}]
+            })
+        };
+        assert_eq!(
+            verified_alias_context(&item("exact", json!(2048)), "exact", true),
+            Ok(Some(2048))
+        );
+        assert_eq!(
+            verified_alias_context(&item("exact", json!(2048)), "exact", false),
+            Ok(None)
+        );
+        for missing in [
+            Value::Null,
+            json!(1),
+            json!(2048.25),
+            json!("2048"),
+            json!(u64::from(u32::MAX) + 1),
+        ] {
+            assert_eq!(
+                verified_alias_context(&item("exact", missing), "exact", true),
+                Ok(None)
+            );
+        }
+        assert_eq!(
+            verified_alias_context(&json!({"data":[{"id":"exact"}]}), "exact", true),
+            Ok(None)
+        );
+        assert_eq!(
+            verified_alias_context(&item("other", json!(2048)), "exact", true),
+            Err(HttpError::WrongService)
+        );
+        assert_eq!(
+            verified_alias_context(
+                &json!({"data":[{"id":"exact"},{"id":"other"}]}),
+                "exact",
+                true
+            ),
+            Err(HttpError::WrongService)
+        );
     }
 }

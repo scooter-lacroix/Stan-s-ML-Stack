@@ -9,8 +9,10 @@ use std::{fmt::Write as _, fs, io};
 const SOURCES: &[&str] = &[
     "src/inference_eval/history.rs",
     "src/inference_eval/mod.rs",
+    "src/inference_eval/preview_recovery.rs",
     "src/inference_eval/protocol.rs",
     "src/inference_eval/tasks.rs",
+    "src/inference_eval/workload.rs",
     "src/inference_http/accounting.rs",
     "src/inference_http/mod.rs",
     "src/inference_http/peer.rs",
@@ -27,7 +29,7 @@ const SOURCES: &[&str] = &[
 
 pub fn generate() -> io::Result<()> {
     let mut digest = Sha256::new();
-    digest.update(b"rusty-stack-local-eval-cohort/v1\0");
+    digest.update(b"rusty-stack-local-eval-cohort/v2\0");
     for &path in SOURCES {
         println!("cargo:rerun-if-changed={path}");
         let source = fs::read(path)?;

@@ -23,6 +23,18 @@ const csp=cfg.app.security.csp;
 assert.match(csp,/script-src 'self'; style-src 'self'/);
 assert.doesNotMatch(csp,/unsafe-inline|unsafe-eval/);
 await mkdir(out,{recursive:true});
+// Opt-in output of the native test's private, reopened History::page, not
+// an arbitrary app path, an official run, or an IPC command to save a receipt.
+const nativeListing=(()=>{
+  const data=process.env.RUSTY_EVAL_REOPENED_JSON;if(data===undefined)return null;
+  assert.ok(Buffer.byteLength(data)<=32768);
+  const listing=JSON.parse(data),r=listing.page?.reports;
+  assert.equal(listing.suite?.version,"rusty-local-eval/2");
+  assert.equal(r?.length,1);assert.equal(r[0].identity?.origin,"fixture");
+  assert.equal(r[0].model,"Fixture not a real model");assert.equal(r[0].cases?.length,20);
+  assert.equal(listing.page.ranking,null);assert.equal(listing.page.comparisonIssue,null);
+  return listing;
+})();
 const origin="http://inference-entrypoint.test", assets=new Map(), hashes={};
 for(const name of (await readdir(ui)).sort()){
   if(!/\.(html|mjs|css|svg)$/.test(name))continue;
@@ -70,7 +82,15 @@ const example=Object.freeze({
   ]
 });
 
-async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,observedTuning=false,staleLookup=false,tuneReady=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,profileFocusFixture=false,runtimeProofFixture=null,cleanupLocked=false,cleanupPending=false,holdWatchReply=false,settledBeforeWatch=false,nativeSupport=true,compactionFixture=false,storageState}={}) {
+const reviewRoster=[
+  ["sum-positive","Sum strictly positive values","code",8],["negative-magnitude","Sum negative magnitudes","code",8],
+  ["garden-plan","Plan a community garden","planning",4],["dashboard-markup","Mark up a small dashboard","html",3],
+  ["landing-markup","Mark up an event landing page","html",3],["gallery-markup","Mark up a captioned gallery","html",3],
+  ["watertight-box","Model an outward-facing box","geometry",4],["arrival-motion","Plan a revealing motion sequence","motion",5],
+  ["market-data","Extract and total stock records","data",4],["preview-recovery","Recover a simulated artifact preview","agentic",6],
+].map(([id,label,category,checks],index)=>({id,label,category,checks,inputSha256:(index+1).toString(16).padStart(64,"0")}));
+
+async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,observedTuning=false,staleLookup=false,tuneReady=false,tuningContextFixture=null,evaluationFixture=false,readNativeHistory=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,profileFocusFixture=false,runtimeProofFixture=null,cleanupLocked=false,cleanupPending=false,holdWatchReply=false,settledBeforeWatch=false,nativeSupport=true,compactionFixture=false,cliAvailable=true,storageState}={}) {
   const page=await browser.newPage({viewport:{width,height},deviceScaleFactor:dpr,forcedColors:forced,colorScheme,reducedMotion:"reduce",storageState});
   const observed={page,requests:[],external:[],errors:[],route,system,width,height,dpr,forced,colorScheme,workedExample,textSize};
   page.on("pageerror",error=>observed.errors.push(error.message));
@@ -86,7 +106,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     const body=url.pathname==="/app.css"&&overrides?Buffer.concat([item.body,Buffer.from("\n"+overrides)]):item.body;
     return request.fulfill({...item,body,headers:{"Content-Security-Policy":csp}});
   });
-  await page.addInitScript(({catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example,presetFixture,profileFocusFixture,runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport,compactionFixture})=>{
+  await page.addInitScript(({catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,tuningContextFixture,evaluationFixture,readNativeHistory,example,presetFixture,profileFocusFixture,runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport,compactionFixture,cliAvailable})=>{
     const api=window.inferenceQa={calls:[],csp:[],stream:null,start:null,run:null,watch:null,reviewOrdinal:0};
     window.addEventListener("securitypolicyviolation",event=>api.csp.push([event.effectiveDirective,event.blockedURI]));
     const windows=system==="windows"||system==="wsl2", flatpak=system==="flatpak";
@@ -294,7 +314,24 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       api.stream=null;chatId=null;resolve(null);
     };
     api.failTune=()=>{api.run.reject(Error("Fixture worker stopped; review the model and retry."));api.run=null;};
-    api.measure=()=>{
+    api.setTuningContext=facts=>{
+      if(!tuningContextFixture||!tuningTarget)throw Error("Missing tuning context fixture.");
+      tuningTarget={...tuningTarget,...facts};
+    };
+    api.refuseTuningContext=(reason,retired=false)=>{
+      if(!tuningContextFixture||!api.run||!["effectiveContextTooSmall","effectiveContextUnverified","effectiveContextChanged"].includes(reason))
+        throw Error("Missing exact held capacity check.");
+      if(retired){
+        if(!profileState?.active||profileState.targetId!==plan.target.id||reason!=="effectiveContextChanged")
+          throw Error("No matching active profile or dispute to retire.");
+        profileState={...profileState,active:null,canRevert:false};
+      }
+      const cases=plan.cases.map((entry,index)=>({...entry,status:index===0?"failed":"skipped",reason,comparable:false,
+        samples:[],effectiveContextTokens:null,summary:{}}));
+      api.run.resolve({id:plan.id,target:plan.target,workload:plan.workload,cancelled:false,cases,invalidatedProfile:retired});
+      api.run=null;
+    };
+    api.measure=(effectiveContextTokens=plan.target.maxContextTokens)=>{
       api.run.progress.onmessage({runId:plan.id,stage:"measuring",caseIndex:0,caseCount:1,recordedSamples:3,samplesPerCase:3});
       const timings=[
         {elapsed:[1476,1500,1524],first:[128,139,145],rss:4820},
@@ -309,7 +346,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         const samples=Array.from({length:plan.workload.repeats},()=>({
           promptTokens:plan.workload.promptTokens,generatedTokens:plan.workload.generateTokens
         }));
-        if(!example)return {...entry,status:"completed",reason:null,comparable:true,samples,effectiveContextTokens:plan.target.maxContextTokens,
+        if(!example)return {...entry,status:"completed",reason:null,comparable:true,samples,effectiveContextTokens,
           summary:{elapsedMs:metric([15,16,17])}};
         const timing=timings[index];
         return {...entry,status:"completed",reason:null,comparable:true,samples,effectiveContextTokens:plan.target.maxContextTokens,workerPeakRssBytes:timing.rss*1048576,
@@ -319,15 +356,37 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       api.run.resolve({id:plan.id,target:plan.target,workload:plan.workload,cancelled:false,cases});
       api.run=null;
     };
+    let evalReview=null,evalRun=null,savedEval=null;
+    const evalSuite=evaluationFixture?{version:"rusty-local-eval/2",sha256:"b".repeat(64),tasks:evaluationFixture,repeats:[2,3]}:null;
+    api.completeModelEvaluationFixture=()=>{
+      if(!evalRun)throw Error("No scoped evaluation was started.");
+      const {review,resolve,events}=evalRun, fp=review.target.fingerprint, startedMs=123;
+      const cases=Array.from({length:review.requests},(_,index)=>{
+        const task=review.tasks[index%review.tasksPerRound];
+        return {taskId:task.id,repeat:Math.floor(index/review.tasksPerRound)+1,
+          reading:{score:{passed:task.checks,checks:task.checks},inputTokens:64,outputTokens:32,elapsedUs:3000,firstTextUs:1000},unavailable:null};
+      });
+      savedEval={id:String(startedMs).padStart(20,"0")+"-"+"a".repeat(32),startedMs,model:review.target.model,
+        modelVariant:review.modelVariant,state:"completed",cause:null,workerPeakRssBytes:null,refusedContextTokens:null,cases,
+        identity:{origin:"ownedRustyLlama",suiteSha256:review.suiteSha256,framing:review.framing,sourceRevision:"b".repeat(40),
+          runtimeSha256:fp.runtimeSha256,modelSha256:fp.modelReceiptSha256,tuningHardwareSha256:fp.hardwareSha256,
+          environmentSha256:fp.environmentSha256,hostScopeSha256:"c".repeat(64),requestedContextTokens:review.target.maxContextTokens,
+          effectiveContextTokens:review.target.maxContextTokens,configuration:"{}",repeats:review.repeats,protocol:"fixture-only",
+          fixedWorkload:{schema:"agenticTenV2",inputSha256:review.tasks.map(task=>task.inputSha256)}}};
+      evalRun=null;
+      events.onmessage({id:review.id,stage:"recording",recorded:review.requests,total:review.requests});
+      resolve({reviewId:review.id,report:savedEval,storage:"saved"});
+    };
     // Keep the escape-heavy test prompt out of the durable browser receipt.
     const largeChatAttempt=(name,args)=>{
       if(name!=="inference_chat_begin"||!api.checkChatEnvelope||
          !args.request.messages.some(message=>message.content.length>=1024*1024))return null;
       return {request:{...args.request,messages:args.request.messages.map(({role,content})=>({role,characters:content.length}))}};
     };
-    const summary=(name,args)=>name==="inference_service_watch"||(runtimeProofFixture&&name==="inference_runtime_verify")?
+    const summary=(name,args)=>name==="inference_service_watch"||name==="inference_runtime_dependencies"||(runtimeProofFixture&&name==="inference_runtime_verify")?
       {channel:typeof args.events?.onmessage==="function"}:
-      name==="model_verify"?{handle:args.handle}:name==="inference_chat_stream"?{requestId:args.requestId}:name==="inference_tuning_run"?{planId:args.planId,confirmed:args.confirmed,memoryAcknowledged:args.memoryAcknowledged}:largeChatAttempt(name,args)??args??null;
+      name==="model_verify"?{handle:args.handle}:name==="inference_chat_stream"?{requestId:args.requestId}:name==="inference_tuning_run"?{planId:args.planId,confirmed:args.confirmed,memoryAcknowledged:args.memoryAcknowledged}:
+      name==="inference_eval_run"?{reviewId:args.reviewId,confirmed:args.confirmed,memoryAcknowledged:args.memoryAcknowledged}:largeChatAttempt(name,args)??args??null;
     const fileCheckReply=(kind,events,id,value)=>{
       if(api.holdFileReply!==kind){events.onmessage({id});return value;}
       api.holdFileReply=null;
@@ -340,9 +399,34 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       switch(name){
         case "startup":return {platform:windows?"windows":"linux",sandbox:flatpak?"flatpak":"native",version:"0.1.0",catalog,
           runtime:{available:null,detail:"Not checked yet"},capabilities:{},windowsNative:windows?{schema:1,components:[]}:null,
-          nativeInferenceSupported:!windows&&!flatpak&&nativeSupport,inferenceRestartRequired:cleanupLocked,
+          nativeInferenceSupported:!windows&&!flatpak&&nativeSupport,nativePythonWorkspaceSupported:!windows&&!flatpak&&nativeSupport,inferenceRestartRequired:cleanupLocked,
           inferenceCleanupPending:cleanupPending,smokeRequired:true};
-        case "probe_runtime":return {target:scope,runtime:{available:true,detail:"Fixture host detected."},capabilities:{cargo:true,terminal:true}};
+        case "probe_runtime":return {target:scope,runtime:{available:cliAvailable,detail:cliAvailable?"Fixture host detected.":"No CLI, Cargo or terminal is available."},
+          capabilities:{cargo:cliAvailable,terminal:cliAvailable}};
+        case "run_check":
+          if(!api.legacyWrapperFixture||args.kind!=="verify")throw Error("Unexpected host check");
+          return {target:scope,ok:false,exitCode:1,output:JSON.stringify({mode:"full",total:1,passed:0,failed:1,all_passed:false,
+            items:[{component_id:"ml-stack-core",label:"ML Stack Core",installed:false}]}),diagnostics:""};
+        case "core_python_workspace_review": {
+          const review=()=>{const state=api.workspaceState??"canPrepare",id=(++api.workspaceIssue).toString(16).padStart(32,"0");
+            return {state,destination:"~/.mlstack/envs/desktop-workspace",pythonVersion:state==="canPrepare"?"3.12":null,id:state==="canPrepare"?id:null};};
+          api.workspaceIssue??=0;
+          if(api.holdWorkspaceReview){api.holdWorkspaceReview=false;return new Promise(done=>{api.finishWorkspaceCheck=()=>done(review());});}
+          return review();
+        }
+        case "core_python_workspace_prepare":return new Promise(resolve=>{
+          api.workspaceProgress=args.progress;api.finishWorkspace=state=>{if(state==="prepared")api.workspaceState="previouslyPrepared";resolve({state});};
+        });
+        case "core_python_workspace_cancel":return true;
+        case "core_python_workspace_discard":return true;
+        case "inference_owner_install_review":return {state:api.ownerInstalled?"existing":"ready",destination:"/home/fixture/.mlstack/components/llama-cpp",
+          archiveBytes:44403219,installedBytes:203835146,requiredBytes:248400000,availableBytes:340000000,
+          sourceRevision:"8317454b64456fd372b21f6218f435376578b49c",id:api.ownerInstalled?null:"ab".repeat(16)};
+        case "inference_owner_install":return new Promise(resolve=>{
+          api.ownerProgress=args.progress;api.finishOwnerInstall=outcome=>{api.ownerInstalled=outcome==="installed";resolve({outcome});};
+        });
+        case "inference_owner_install_cancel":return true;
+        case "inference_owner_install_discard":return true;
         case "ui_ready":if(args.componentCount===catalog.length)return null;break;
         case "model_list_owned":{
           if(!Object.hasOwn(args?.request??{},"cursor"))break;
@@ -413,6 +497,18 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           }
           return receipt;
         }
+        case "inference_runtime_dependencies":{
+          if(typeof args.events?.onmessage!=="function")break;
+          const id=(++api.reviewOrdinal).toString(16).padStart(32,"0");
+          const typed=api.dependencyReceipt??{state:"resolvedAtCheck",missingDependency:null};
+          if(api.holdDependency){
+            return new Promise((resolve,reject)=>{api.pendingDependency={id,announce:()=>args.events.onmessage({id}),
+              finish:()=>resolve(typed),stop:()=>reject("dependencyCheckCanceled")};});
+          }
+          args.events.onmessage({id});return typed;
+        }
+        case "inference_runtime_dependencies_cancel":
+          return Boolean(api.pendingDependency&&args.id===api.pendingDependency.id);
         case "inference_runtime_verify":{
           if(typeof args.events?.onmessage!=="function")break;
           if(runtimeProofFixture==="detected"||runtimeProofFixture==="retry"){
@@ -547,6 +643,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           tuningTarget??={id:"owned-inference-benchmark",backend:"llamaCpp",model:activeModel.repo,
             runtime:example?"Owner fork (sample)": "Pinned runtime fixture",
             device:example?"Example local workstation":"Observed fixture device",maxContextTokens:4096,modelFileBytes:128*1048576,
+            ...tuningContextFixture,
             fingerprint:{modelReceiptSha256:example?"3f41baf303e966c48d451568bd38c2653315f84687ab2674af7b7f642ce17410":"4".repeat(64),
               runtimeSha256:"5".repeat(64),hardwareSha256:"6".repeat(64),environmentSha256:"7".repeat(64)},
             baseline:example||profileFocusFixture?threadProfile(8):{settings:[]},
@@ -619,14 +716,46 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
             };
           });
         }
+        case "inference_eval_preview":{
+          const {targetId,repeats}=args.request;
+          if(!evalSuite||evalRun||tuningTarget?.id!==targetId||!evalSuite.repeats.includes(repeats))break;
+          const tasksPerRound=evalSuite.tasks.length,requests=tasksPerRound*repeats;
+          return evalReview={id:"eval-"+"e".repeat(32),target:tuningTarget,repeats,requests,tasksPerRound,
+            suiteVersion:evalSuite.version,suiteSha256:evalSuite.sha256,tasks:evalSuite.tasks,
+            framing:"reviewedChatMl",outputTokenBudgetPerRequest:512,maxOperationSeconds:180+45*(requests+1)+8,
+            modelVariant:{repository:"example/QA-Only",revision:"a".repeat(40),entryFile:"qa-Q4_K_M.gguf",
+              fileCount:1,filenameQuantization:"Q4_K_M"},
+            memory:{modelFileBytes:tuningTarget.modelFileBytes,hostAvailableBytes:4*1024**3,cgroupHeadroomBytes:null,
+              cgroupState:"noVisibleLimit",requiresAcknowledgement:false},comparableHostAvailable:true};
+        }
+        case "inference_eval_run":{
+          const {reviewId,events,memoryAcknowledged,confirmed}=args;
+          if(!evalReview||evalRun||evalReview.id!==reviewId||memoryAcknowledged!==false||confirmed!==true||
+            typeof events?.onmessage!=="function")break;
+          const review=evalReview;evalReview=null;
+          return new Promise(resolve=>{
+            evalRun={review,events,resolve};
+            events.onmessage({id:reviewId,stage:"running",total:review.requests,recorded:1});
+          });
+        }
+        case "inference_eval_history":{
+          const {before,compareTo}=args.request;
+          if(readNativeHistory&&before===null&&compareTo===null)return readNativeHistory;
+          if(!evalSuite||before!==null||compareTo!==null&&compareTo!==savedEval?.id)break;
+          const score=savedEval?.cases.reduce((count,c)=>count+c.reading.score.checks,0);
+          return {suite:evalSuite,page:{reports:savedEval?[savedEval]:[],before:null,excludedReceipts:0,comparisonIssue:null,
+            ranking:compareTo?{cohortAnchor:compareTo,matchingCompleteRuns:1,excludedReceipts:0,
+              entries:[{id:savedEval.id,model:savedEval.model,modelVariant:savedEval.modelVariant,
+                modelSha256:savedEval.identity.modelSha256,passed:score,checks:score}]}:null}};
+        }
         case "inference_tuning_run":
           if(!plan||args.planId!==plan.id||args.confirmed!==true||args.memoryAcknowledged!==false||typeof args.progress?.onmessage!=="function")break;
           return new Promise((resolve,reject)=>{api.run={resolve,reject,progress:args.progress};});
       }
       throw Error("Missing or malformed fixture IPC: "+name);
     }}};
-  },{catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,example:workedExample?example:null,presetFixture,profileFocusFixture,
-    runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport,compactionFixture});
+  },{catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,tuningContextFixture,evaluationFixture:evaluationFixture?reviewRoster:null,readNativeHistory:readNativeHistory?nativeListing:null,example:workedExample?example:null,presetFixture,profileFocusFixture,
+    runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport,compactionFixture,cliAvailable});
   if(process.env.AXE_CORE)await page.addInitScript({path:process.env.AXE_CORE});
   await page.goto(origin+"/#"+route);
   try {await page.waitForFunction(()=>window.inferenceQa.calls.some(([key])=>key==="ui_ready"));}
@@ -1425,10 +1554,10 @@ try{
       assert.ok(before&&JSON.parse(before).step===3,"The four-step guide remains independent.");
       await walkthrough().press("Enter");
       await head(page,"Your first local answer").waitFor();
-      const first=link("Check available runtimes");
+      const first=role(page,"Check runtime dependencies");
       await first.waitFor();
       const start=await page.evaluate(()=>{
-        const control=document.querySelector('.first-answer-lesson a'), title=document.querySelector(".first-answer-lesson h2");
+        const control=document.querySelector('[data-dependency-check]'), title=document.querySelector(".first-answer-lesson h2");
         const bounds=control.getBoundingClientRect(), name=title.getBoundingClientRect();
         return {viewport:innerHeight,buttonTop:bounds.top,buttonBottom:bounds.bottom,labelBottom:name.bottom,
           focus:document.activeElement.id,main:document.querySelector("main").getAttribute("aria-label")};
@@ -1449,7 +1578,7 @@ try{
       await snap(page,label);
       const recovery=text(page,"If verification is unavailable or fails");
       await recovery.press("Enter");
-      const visibleCta=page.locator(".first-answer-steps details[open]").getByRole("link",{name:"Component library"});
+      const visibleCta=page.locator(".first-answer-steps details[open]").getByRole("link",{name:"open the Rusty Llama installer"});
       await visibleCta.waitFor();
       const indicator=await recovery.evaluate(node=>{
         const style=getComputedStyle(node,"::before");
@@ -1473,12 +1602,15 @@ try{
       // No model fetch or service activation on entry. Exercise the actual
       // destinations, not test-side navigate() or implicit setup.
       await walkthrough().press("Enter");
-      await first.press("Enter");
+      await link("Check available runtimes").press("Enter");
       await head(page,"Inference services").waitFor();
       await role(page,"Refresh inventory").waitFor();
       assert.deepEqual(await calls(page,"inference_service_start"),[]);
       await walkthrough().press("Enter");
-      await link("Browse model marketplace").press("Enter");
+      const gated=role(page,"Continue with checked runtime");
+      assert.equal(await gated.getAttribute("aria-disabled"),"true");
+      await first.press("Enter");await page.locator('[data-dependency-model][aria-disabled="false"]').waitFor();
+      await gated.press("Enter");
       await head(page,"Model marketplace").waitFor();
       assert.deepEqual(await calls(page,"model_search"),[]);
       await link("Open model library").press("Enter");
@@ -1696,6 +1828,44 @@ try{
     assert.deepEqual(await calls(page,invoke),Array.from({length:started},()=>[invoke,{handle}]));
     assert.deepEqual((await calls(page)).filter(([name])=>/^(inference_service_(review|start)|model_(search|download))/.test(name)),[]);
   });
+  for(const width of [600,1200]){
+    await test("first-answer-loader-advisory-"+width,{width,height:600,route:"first-answer",cliAvailable:false},async({page})=>{
+      const again=role(page,"Check runtime dependencies again"),next=role(page,"Continue with checked runtime"),
+        note=page.locator("#first-dependency-status"),browse=role(page,"Browse models without a runtime check","link");
+      await role(page,"Check runtime dependencies").waitFor();
+      assert.equal(await next.getAttribute("aria-disabled"),"true");await next.press("Enter");
+      assert.equal(await page.evaluate(()=>location.hash),"#first-answer");
+      await page.evaluate(()=>{window.inferenceQa.dependencyReceipt={state:"missingRocmDependency",missingDependency:"librocsolver.so.0"};});
+      await role(page,"Check runtime dependencies").press("Enter");await note.filter({hasText:"librocsolver.so.0"}).waitFor();
+      assert.equal(await next.getAttribute("aria-disabled"),"true");
+      await page.evaluate(()=>{window.inferenceQa.dependencyReceipt={state:"unverified",missingDependency:null};});
+      await again.press("Enter");await note.filter({hasText:"could not confirm"}).waitFor();
+      assert.equal(await next.getAttribute("aria-disabled"),"true");
+      await browse.press("Enter");await head(page,"Model marketplace").waitFor();
+      assert.deepEqual(await calls(page,"inference_runtime_dependencies"),Array(2).fill(["inference_runtime_dependencies",{channel:true}]));
+      assert.deepEqual((await calls(page)).filter(([name])=>/^(model_(search|download)|inference_service_(review|start)|open_host_terminal)/.test(name)),[]);
+    });
+  }
+  await test("first-answer-loader-depart-before-id",{width:600,route:"first-answer",cliAvailable:false},async({page})=>{
+    await page.evaluate(()=>{window.inferenceQa.holdDependency=true;});
+    const check=role(page,"Check runtime dependencies"),next=role(page,"Continue with checked runtime");
+    await check.press("Enter");await role(page,"Stop checking").waitFor();
+    await role(page,"Browse models without a runtime check","link").press("Enter");
+    await head(page,"Model marketplace").waitFor();
+    await page.evaluate(()=>{window.inferenceQa.pendingDependency.announce();});
+    await expectCalls(page,"inference_runtime_dependencies_cancel",1);
+    const old=await page.evaluate(()=>window.inferenceQa.pendingDependency.id);
+    assert.deepEqual(await calls(page,"inference_runtime_dependencies_cancel"),[["inference_runtime_dependencies_cancel",{id:old}]]);
+    await page.goBack();await check.waitFor();
+    await page.evaluate(()=>{window.inferenceQa.pendingDependency.finish();});await settle(page);
+    assert.equal(await next.getAttribute("aria-disabled"),"true");
+    await page.evaluate(()=>{window.inferenceQa.holdDependency=false;window.inferenceQa.dependencyReceipt={state:"missingPinnedRuntime",missingDependency:null};});
+    await check.press("Enter");
+    const setup=role(page,"Open Rusty Llama setup","link");await setup.waitFor();await setup.press("Enter");
+    await head(page,"Component library").waitFor();await page.locator("#runtime-owner-setup").getByRole("button",{name:"Check this computer",exact:true}).waitFor();
+    assert.deepEqual(await calls(page,"inference_owner_install_review"),[]);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+  });
   await test("first-answer-discovery-is-not-runtime-file-proof",{route:"first-answer",runtimeProofFixture:"detected"},async ({page})=>{
     const layer=page.locator(".first-answer-steps > li").first();
     const lesson=layer.locator(":scope > .first-answer-lesson");
@@ -1707,8 +1877,9 @@ try{
     const refresh=role(inventoryCard,"Refresh inventory");
     const note=page.locator("#inference-runtime-check-status"),badge=text(discovery,"Files found, not checked");
     const command="inference_runtime_verify", inventory="inference_service_inventory";
-    await text(lesson,"Verify runtime files").waitFor();
-    await text(lesson,"Finished checking the pinned Rusty Llama files").waitFor();
+    await role(lesson,"Check runtime dependencies").waitFor();
+    await lesson.locator("p").filter({hasText:"Verifying files alone cannot tell you this"}).waitFor();
+    assert.equal(await role(page,"Continue with checked runtime").getAttribute("aria-disabled"),"true");
     assert.deepEqual((await calls(page)).filter(([name])=>/^(inference_|model_)/.test(name)),[]);
     await text(disclosure,"If verification is unavailable or fails").press("Enter");
     const recovery=layer.locator(":scope > details[open]");
@@ -1750,7 +1921,7 @@ try{
       const retry=role(inventory,"Retry runtime discovery"),refresh=role(inventory,"Refresh inventory");
       const verifyButton=role(inventory,"Verify runtime files");
       const result=page.locator("#inference-runtime-check-status");
-      const disclosure=role(page,"Find runtime components","link");
+      const disclosure=role(page,"Review Rusty Llama setup","link");
       await page.evaluate(initial=>{
         const api=window.inferenceQa;
         api.holdServiceModelPage=true;
@@ -1820,9 +1991,9 @@ try{
       if(ready) {
         await recovery.locator("p").filter({hasText:"choose Stop service when you are done using it, then verify"}).waitFor();
       }else{
-        await recovery.locator("p").filter({hasText:"this desktop does not yet offer an installer for these exact files"}).waitFor();
-        await recovery.locator("p").filter({hasText:"General CLI install, update, or check results do not verify the pinned Desktop runtime."}).waitFor();
-        assert.equal(await role(recovery,"Component library","link").count(),1);
+        await recovery.locator("p").filter({hasText:"open the Rusty Llama installer"}).waitFor();
+        await recovery.locator("p").filter({hasText:"Check this computer, review the download and destination"}).waitFor();
+        assert.equal(await role(recovery,"open the Rusty Llama installer","link").count(),1);
       }
       await role(layer.locator(":scope > .first-answer-lesson"),"Check available runtimes","link").press("Enter");
       await head(page,"Inference services").waitFor();
@@ -1860,7 +2031,8 @@ try{
       assert.equal(await role(page,"Open Playground","link").count(),0);
       assert.equal(await role(page,"Go to service launch","link").count(),0);
       assert.equal(await role(page,"Check available runtimes","link").count(),0);
-      assert.equal(await role(page,"Browse model marketplace","link").count(),0);
+      assert.equal(await role(page,"Continue with checked runtime").count(),0);
+      assert.equal(await role(page,"Check runtime dependencies").count(),0);
       await layout(page,"first answer "+system);
       await snap(page,"first-answer-blocked-"+system);
       assert.equal((await calls(page)).filter(([name])=>name.startsWith("inference_")).length,0);
@@ -1925,7 +2097,7 @@ try{
     await page.getByText(/This Windows build does not start managed inference services/).waitFor();
     await page.getByRole("heading",{name:"Your model library",exact:true}).waitFor();
     assert.equal(await page.getByRole("heading",{name:"Start a local service",exact:true}).count(),0);
-    assert.equal(await page.getByRole("link",{name:"Find runtime components",exact:true}).count(),0);
+    assert.equal(await page.getByRole("link",{name:"Review Rusty Llama setup",exact:true}).count(),0);
     assert.equal(await page.getByRole("link",{name:"Open model library",exact:true}).count(),1);
     await snap(page,"unavailable-windows-600");
   });
@@ -2072,6 +2244,78 @@ try{
       workload:{pattern:"prose",promptTokens:4093,generateTokens:2,repeats:3},search:{kind:"baseline"}}}]]);
     assert.deepEqual(await calls(page,"inference_tuning_run"),[]);
   });
+  for(const [width,height,forced] of [[600,480,"active"],[1440,900,"none"]]){
+    await test("benchmark-context-provenance-without-clamping-"+width,{route:"tuning",width,height,forced,tuneReady:true,
+      tuningContextFixture:{observedSlotContextTokens:2048,modelTrainingContextTokens:8192}},async ({page})=>{
+      const form=page.locator("#tuning-form-slot"),review=page.locator("#tuning-review"),results=page.locator("#tuning-results");
+      const submit=role(page,"Review benchmark"), refresh=role(page,"Refresh eligible models"), approve=role(page,"Start reviewed benchmark");
+      const prompt=role(page,"Prompt length (tokens)","spinbutton"),output=role(page,"Generated length (tokens)","spinbutton");
+      const preview="inference_tuning_preview",run="inference_tuning_run",error=page.locator("#tuning-error");
+      const fact=(where,label)=>text(where,label).locator("xpath=following-sibling::dd[1]");
+      const pending=()=>page.waitForFunction(()=>window.inferenceQa.run!==null);
+      await fact(form,"Requested launch context").filter({hasText:"4,096 tokens"}).waitFor();
+      await fact(form,"Prior worker slot").filter({hasText:"2,048 tokens"}).waitFor();
+      await fact(form,"Model training context").filter({hasText:"8,192 tokens"}).waitFor();
+      await fact(form,"Workload planning limit").filter({hasText:"2,047 tokens"}).waitFor();
+      await prompt.fill("1984");await output.fill("64");
+      await text(form,"Entered workload: 2,048 tokens (prompt + requested output).").waitFor();
+      await submit.press("Enter");await error.filter({hasText:"leave one unused token"}).waitFor();
+      assert.deepEqual(await calls(page,preview),[]);
+      assert.deepEqual([await prompt.inputValue(),await output.inputValue()],["1984","64"]);
+
+      await prompt.fill("1983");await error.waitFor({state:"hidden"});
+      assert.equal(await focused(prompt),true);
+      await submit.press("Enter");
+      await fact(review,"Prior worker slot").filter({hasText:"2,048 tokens"}).waitFor();
+      await role(review,"Memory at review","heading").waitFor();
+      await text(review,"These are current host readings, not a fit estimate. File size is not resident RAM, and this check neither measures VRAM nor reserves memory.").waitFor();
+      assert.equal(await focused(page.locator("#tuning-review-title")),true);
+      assert.deepEqual(await calls(page,run),[]);
+      await approve.press("Enter");await pending();
+      await fire(page,"refuseTuningContext","effectiveContextTooSmall");
+      await results.getByText(/Shorten the prompt or requested output and review again/).waitFor();
+      assert.equal(await results.getByText(/Worker reported [0-9]/).count(),0,"A rejected request cannot borrow an earlier slot number.");
+      assert.deepEqual([await prompt.inputValue(),await output.inputValue()],["1983","64"]);
+      assert.deepEqual(await calls(page,"inference_tuning_profile_apply"),[]);
+
+      // The current target did not report a prior slot. For this owner,
+      // training limits the possible slot; it is not an observed slot.
+      await fire(page,"setTuningContext",{maxContextTokens:8192,observedSlotContextTokens:null,modelTrainingContextTokens:2048});
+      await refresh.press("Enter");
+      await fact(form,"Prior worker slot").filter({hasText:"Not available"}).waitFor();
+      await fact(form,"Requested launch context").filter({hasText:"8,192 tokens"}).waitFor();
+      await settledTuningRefresh(page).waitFor();
+      assert.equal(await focused(refresh),true);
+      await fact(results,"Prior worker slot").filter({hasText:"2,048 tokens"}).waitFor();
+      await fact(form,"Workload planning limit").filter({hasText:"2,047 tokens"}).waitFor();
+      await prompt.fill("1984");await submit.press("Enter");
+      await error.filter({hasText:"Leave one token free under this model’s 2,048-token slot ceiling"}).waitFor();
+      assert.equal((await calls(page,preview)).length,1);
+      assert.deepEqual([await prompt.inputValue(),await output.inputValue()],["1984","64"]);
+      await prompt.fill("1983");await error.waitFor({state:"hidden"});
+      await submit.press("Enter");
+      await fact(review,"Model training context").filter({hasText:"2,048 tokens"}).waitFor();
+      await text(review,"1983 prompt tokens · 64 requested output tokens · 3 measured repeats plus one warmup per case.").waitFor();
+      assert.equal((await calls(page,run)).length,1);
+      await page.keyboard.press("Escape");
+      assert.equal(await focused(submit),true);
+
+      // Finally this exact draft fits a fresh, smaller live slot without
+      // claiming the 4096-tokens launch setting or the header were measured.
+      await fire(page,"setTuningContext",{observedSlotContextTokens:null,modelTrainingContextTokens:8192});
+      await refresh.press("Enter");
+      await fact(form,"Model training context").filter({hasText:"8,192 tokens"}).waitFor();
+      assert.deepEqual([await prompt.inputValue(),await output.inputValue()],["1983","64"]);
+      await prompt.fill("1984");
+      await submit.press("Enter");await approve.press("Enter");await pending();
+      await fire(page,"measure",2050);
+      await results.getByText(/Worker reported 2,050 context tokens per slot/).waitFor();
+      assert.deepEqual((await calls(page,preview)).map(([,payload])=>payload.request.workload),[1983,1983,1984].map(promptTokens=>
+        ({pattern:"prose",promptTokens,generateTokens:64,repeats:3})));
+      assert.equal((await calls(page,run)).length,2);
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth===document.documentElement.clientWidth),true);
+    });
+  }
   await test("workload-correction-and-delayed-review-focus",{route:"tuning",width:600,height:480,forced:"active",tuneReady:true},async ({page})=>{
     const submit=role(page,"Review benchmark"), prompt=role(page,"Prompt length (tokens)","spinbutton");
     const output=role(page,"Generated length (tokens)","spinbutton"), alert=page.locator("#tuning-error");
@@ -2128,6 +2372,94 @@ try{
       targetId:"owned-inference-benchmark",workload:{pattern:"prose",promptTokens:3583,generateTokens:512,repeats:3},search:{kind:"baseline"}}}]));
     assert.deepEqual(await calls(page,"inference_tuning_run"),[]);
     assert.deepEqual(await calls(page,"inference_tuning_profile_apply"),[]);
+  });
+  if(nativeListing)await test("actual-rust-reopened-private-fixture-shown-with-no-rank",{route:"tuning",readNativeHistory:true,
+    width:600,height:480,forced:"active"},async ({page})=>{
+    const panel=page.locator("#tuning-evaluation"),history=panel.locator("#eval-history");
+    if(!await panel.evaluate(el=>el.open))await panel.locator(":scope > summary").press("Enter");
+    await role(panel,"Show local history").press("Enter");
+    await role(history,"Local evaluation history","heading").waitFor();
+    const saved=history.locator('ol > li > details[data-eval-history-part^="receipt:"]');
+    await saved.locator(":scope > summary").press("Enter");
+    await saved.getByText(/Fixture evidence only.*Not ranked/).waitFor();
+    await text(saved,"Per-task evidence").press("Enter");
+    const task=saved.locator('details[data-eval-history-part^="cases:"] li > strong').filter({hasText:/^Preview recovery$/}).locator("..");
+    await task.getByText(/Round 1: 6 \/ 6 checks; 32 input and 24 output tokens/).waitFor();
+    await task.getByText(/Round 2: 5 \/ 6 checks; 32 input and 24 output tokens/).waitFor();
+    assert.equal(await role(saved,"Compare against this run’s scope").count(),0);
+    assert.equal((await calls(page,"inference_eval_run")).length,0);
+    assert.equal((await calls(page,"inference_eval_history")).length,1);
+  });
+  await test("fixed-agentic-evaluation-review-save-and-reopen",{route:"tuning",tuneReady:true,evaluationFixture:true,
+    width:600,height:480,forced:"active"},async ({page})=>{
+    const panel=page.locator("#tuning-evaluation"),summary=panel.locator(":scope > summary");
+    const review=panel.locator("#eval-review"),result=panel.locator("#eval-result"),history=panel.locator("#eval-history");
+    const invokeRuns=()=>calls(page,"inference_eval_run");
+    const mark="Recover a simulated artifact preview";
+    await summary.press("Enter");
+    await role(panel,"Measured rounds","combobox").press("End");
+    await role(panel,"Review evaluation").press("Enter");
+    await review.getByText(/30 measured requests: 10 tasks × 3 rounds/).waitFor();
+    await role(review,"Review this model evaluation","heading").waitFor();
+    assert.equal(await focused(role(review,"Review this model evaluation","heading")),true);
+    await text(review,"Review the 10 fixed tasks and checks").press("Enter");
+    await text(review,"Agentic planning: "+mark+" (6 checks)").waitFor();
+    assert.equal(await review.getByRole("listitem").count(),10);
+    assert.deepEqual(await invokeRuns(),[]);
+    await role(review,"Start reviewed evaluation").press("Enter");
+    await panel.getByText(/1 \/ 30 task attempts/).waitFor();
+    await fire(page,"completeModelEvaluationFixture");
+    await result.getByText(/144 of 144 rubric checks passed/).waitFor();
+    await text(result,"Per-task evidence").press("Enter");
+    assert.equal(await result.getByText(/: 6 \/ 6 checks;/).count(),3);
+
+    await role(page,"Checks","link").press("Enter");await page.locator('button[data-check="verify"]').waitFor();
+    await choose(page,"tuning");await head(page,"Benchmark & Tune").waitFor();
+    if(!await panel.evaluate(el=>el.open))await summary.press("Enter");
+    await role(panel,"Show local history").press("Enter");
+    await role(history,"Local evaluation history","heading").waitFor();
+    const saved=history.locator('ol > li > details[data-eval-history-part^="receipt:"]');
+    await saved.locator(":scope > summary").press("Enter");
+    await saved.getByText(/144 of 144 rubric checks passed/).waitFor();
+    await role(saved,"Compare against this run’s scope").press("Enter");
+    await history.getByRole("region",{name:"Comparable run leaderboard",exact:true})
+      .getByText(/144 of 144 checks/).waitFor();
+    assert.equal((await invokeRuns()).length,1);
+    assert.equal((await calls(page,"inference_eval_history")).length,2);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth===document.documentElement.clientWidth),true);
+  });
+  await test("native-profile-retirement-replaces-confirmed-mounted-status",{...profileFixtures,width:600,height:480,forced:"active",
+    tuningContextFixture:{observedSlotContextTokens:512,modelTrainingContextTokens:2048}},async ({page})=>{
+    const submit=role(page,"Review benchmark"),start=role(page,"Start reviewed benchmark");
+    const candidate=role(page,"Review this measured profile"),revert=role(page,"Review profile revert");
+    const result=page.locator("#tuning-profile-result"),reportTitle=page.locator("#tuning-results-title");
+    const prior="Applied the profile for the next matching app-owned launch.";
+    const run=async ()=>{await submit.press("Enter");await start.press("Enter");
+      await page.waitForFunction(()=>window.inferenceQa.run!==null);};
+    await role(page,"Test type","combobox").press("End");
+    await role(page,"4","checkbox").press("Space");
+    await run();await fire(page,"measure",512);
+    const id=await beginProfileRead(page,candidate,1,candidateRequest);
+    await fire(page,"finishProfileRead",id);
+    await beginProfileApply(page,role(page,"Apply for future launch"),id,"Applying the session profile…");
+    await fire(page,"finishProfileApply");
+    await text(result,prior).waitFor();
+    await revert.waitFor();
+
+    await run();await fire(page,"refuseTuningContext","effectiveContextUnverified");
+    await page.locator("#tuning-results").getByText(/did not verify the slot context for this request/).waitFor();
+    assert.equal(await result.textContent(),prior);
+    await revert.waitFor();
+
+    await run();await fire(page,"refuseTuningContext","effectiveContextChanged",true);
+    await text(result,"The runtime withdrew the previous session profile. Review a new comparable benchmark before applying one.").waitFor();
+    assert.equal(await focused(reportTitle),true,"Returning the matching receipt only moves the progress owner to results.");
+    assert.equal(await candidate.count(),0);
+    assert.equal(await revert.count(),0);
+    await role(page,"Refresh eligible models").press("Enter");await settledTuningRefresh(page).waitFor();
+    assert.equal(await revert.count(),0);
+    assert.equal((await calls(page,"inference_tuning_run")).length,3);
+    assert.deepEqual(await calls(page,profileWrite),[[profileWrite,{planId:id,confirmed:true}]]);
   });
   await test("deferred-revert-review-retains-keyboard-ownership",{...profileFixtures,forced:"active"},async ({page})=>{
     const origin=role(page,"Review profile revert"),title=page.locator("#tuning-review-title");
@@ -2954,9 +3286,156 @@ try{
     assert.deepEqual(await calls(page,"inference_service_start"),[]);
     await layout(page,"restored library handoff at 600×480");
   });
+  const workspaceSlot=p=>p.locator("#core-python-workspace");
+  async function openCore(p,from){
+    const source=from==="overview"?p.locator("#overview-core-setup"):from==="checks"?p.locator("#checks-core-workspace a"):role(p,"Prepare a Python workspace","link");
+    await source.press("Enter");await head(p,"Core environment setup").waitFor();
+    return workspaceSlot(p);
+  }
+  for(const [width,outcome] of [[600,"stopped"],[1200,"prepared"]]){
+    await test("native-python-reviewed-offline-workspace-"+outcome,{route:"overview",width,cliAvailable:false},async({page})=>{
+      await page.locator("#connection-label").filter({hasText:"CLI not detected"}).waitFor();
+      let panel=await openCore(page,"overview");
+      assert.deepEqual(await calls(page,"core_python_workspace_review"),[],"Opening this surface is read-only and lazy.");
+      await role(panel,"Check this computer").press("Enter");
+      await panel.getByText("Local CPython 3.12 → ~/.mlstack/envs/desktop-workspace",{exact:true}).waitFor();
+      await role(panel,"Cancel review").press("Enter");
+      assert.equal(await focused(role(panel,"Check again")),true);
+      await expectCalls(page,"core_python_workspace_discard",1);
+      assert.deepEqual(await calls(page,"core_python_workspace_prepare"),[]);
+      await role(panel,"Check again").press("Enter");
+      await role(panel,"Prepare reviewed workspace").press("Enter");
+      await page.waitForFunction(()=>typeof window.inferenceQa.finishWorkspace==="function");
+      assert.equal(await focused(role(panel,"Stop preparation")),true);
+      await page.evaluate(()=>window.inferenceQa.workspaceProgress.onmessage({stage:"seedingPip"}));
+      await panel.getByRole("status").filter({hasText:"local offline seed"}).waitFor();
+      if(outcome==="stopped"){
+        await role(panel,"Stop preparation").press("Enter");
+        await panel.getByRole("status").filter({hasText:"Waiting for the actual outcome"}).waitFor();
+        assert.equal(await focused(role(panel,"Stop requested")),true);
+        assert.equal(await role(panel,"Stop requested").getAttribute("aria-disabled"),"true");
+        await page.keyboard.press("Enter");
+        assert.equal((await calls(page,"core_python_workspace_cancel")).length,1);
+        await fire(page,"finishWorkspace",outcome);
+        await panel.getByRole("status").filter({hasText:"stopped before publication"}).waitFor();
+        assert.equal(await focused(role(panel,"Check again")),true);
+      }else{
+        await role(page,"Browse components","link").press("Enter");
+        await head(page,"Component library").waitFor();
+        await fire(page,"finishWorkspace",outcome);
+        assert.equal(await page.locator("#view").evaluate(el=>el===document.activeElement),true);
+        const checks=page.locator('nav [data-route="checks"]').first();
+        await checks.press("Enter");panel=await openCore(page,"checks");
+        await panel.getByRole("status").filter({hasText:"Its Python and pip ran successfully."}).waitFor();
+        await role(panel,"Check again").press("Enter");
+        await panel.getByRole("status").filter({hasText:"did not run Python or pip"}).waitFor();
+        assert.equal(await role(panel,"Prepare reviewed workspace").count(),0);
+      }
+      const prepared=await calls(page,"core_python_workspace_prepare"),discard=await calls(page,"core_python_workspace_discard");
+      assert.equal(prepared.length,1);assert.notEqual(prepared[0][1].id,discard[0][1].id);
+      if(outcome==="stopped")assert.equal((await calls(page,"core_python_workspace_cancel"))[0][1].id,prepared[0][1].id);
+      for(const name of ["open_host_terminal","preview_host_action","inference_service_start","inference_owner_install"])
+        assert.deepEqual(await calls(page,name),[]);
+      await layout(page,"Python workspace "+outcome+" "+width);
+    });
+  }
+  await test("native-python-existing-or-abandoned-review-never-creates",{route:"core-setup",width:600,cliAvailable:false},async({page})=>{
+    const panel=workspaceSlot(page);
+    await page.evaluate(()=>window.inferenceQa.workspaceState="existingUnmanaged");await role(panel,"Check this computer").press("Enter");
+    await panel.getByRole("status").filter({hasText:"already at this name"}).waitFor();
+    assert.equal(await role(panel,"Prepare reviewed workspace").count(),0);
+    await page.evaluate(()=>{window.inferenceQa.workspaceState="canPrepare";window.inferenceQa.holdWorkspaceReview=true;});
+    await role(panel,"Check again").press("Enter");await page.waitForFunction(()=>!!window.inferenceQa.finishWorkspaceCheck);
+    await role(page,"Back to guided setup","link").press("Enter");await head(page,"Guided setup").waitFor();
+    await fire(page,"finishWorkspaceCheck");await expectCalls(page,"core_python_workspace_discard",1);
+    assert.deepEqual(await calls(page,"core_python_workspace_prepare"),[]);
+    assert.equal(await page.locator("#view").evaluate(el=>el===document.activeElement),true);
+  });
+  await test("native-guide-without-cli-offers-independent-python-and-first-answer",{route:"guide",width:600,cliAvailable:false},async({page})=>{
+    await page.getByText(/This desktop app works on your Linux computer/).waitFor();
+    assert.equal(await page.getByText(/cargo install rusty-stack/).count(),0);
+    await role(page,"Continue").press("Enter");
+    await page.getByRole("heading",{name:"Prepare your workspace",exact:true}).waitFor();
+    await role(page,"First-answer walkthrough","link").waitFor();
+    await role(page,"Prepare a Python workspace","link").press("Enter");
+    await workspaceSlot(page).getByRole("button",{name:"Check this computer"}).waitFor();
+    assert.deepEqual((await calls(page)).filter(([name])=>name.startsWith("core_python_workspace_")),[]);
+    assert.deepEqual(await calls(page,"open_host_terminal"),[]);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+  });
+  await test("legacy-wrapper-only-is-not-a-missing-modern-stack",{route:"checks",width:1200},async({page})=>{
+    await page.evaluate(()=>window.inferenceQa.legacyWrapperFixture=true);
+    await role(page,"Run installation verification").press("Enter");
+    const result=page.locator("#operation");
+    await result.getByText("Optional wrapper not detected",{exact:true}).waitFor();
+    await result.getByText("No modern component was checked. Optional legacy wrapper not detected.",{exact:true}).waitFor();
+    assert.equal(await result.getByText("Components not detected",{exact:true}).count(),0);
+    await role(result,"Prepare a Python workspace","link").press("Enter");
+    let panel=workspaceSlot(page);await head(page,"Core environment setup").waitFor();
+    await page.evaluate(()=>window.inferenceQa.workspaceState="destinationUnavailable");
+    await role(panel,"Check this computer").press("Enter");
+    await panel.getByRole("status").filter({hasText:"volume is unavailable"}).waitFor();
+    assert.equal(await role(panel,"Prepare reviewed workspace").count(),0);
+    assert.deepEqual(await calls(page,"core_python_workspace_prepare"),[]);
+    assert.deepEqual(await calls(page,"open_host_terminal"),[]);
+  });
+  for(const system of ["windows","wsl2","flatpak"]){
+    await test("native-python-workspace-refuses-"+system,{system,route:"core-setup"},async({page})=>{
+      await page.getByRole("heading",{name:"Python workspace setup is unavailable here"}).waitFor();
+      assert.equal(await page.locator("[data-workspace-check]").count(),0);
+      assert.deepEqual((await calls(page)).filter(([name])=>name.startsWith("core_python_")),[]);
+    });
+  }
+  for (const [width,outcome] of [[600,"stopped"],[1200,"installed"]]) {
+    await test("in-app-owner-install-review-and-"+outcome,{route:"overview",width,cliAvailable:false},async({page})=>{
+      await page.locator("#connection-label").filter({hasText:"CLI not detected"}).waitFor();
+      await role(page,"Set up local inference","link").press("Enter");
+      const slot=page.locator("#runtime-owner-setup"),inspect=page.locator("#library-inspector-title");
+      assert.equal(await inspect.evaluate(node=>node===document.activeElement),true);
+      await role(slot,"Check this computer").press("Enter");
+      await role(slot,"Install reviewed release").waitFor();
+      assert.deepEqual(await calls(page,"inference_owner_install"),[]);
+      await role(slot,"Install reviewed release").press("Enter");
+      await page.waitForFunction(()=>typeof window.inferenceQa.finishOwnerInstall==="function");
+      await page.evaluate(()=>window.inferenceQa.ownerProgress.onmessage({phase:"downloading",bytes:5242880,total:44403219}));
+      await slot.getByText(/Downloading 5 MiB/).waitFor();
+      if(outcome==="stopped"){
+        await role(slot,"Stop installation").press("Enter");
+        await slot.getByRole("status").filter({hasText:"Stop requested. Waiting for the actual install outcome."}).waitFor();
+        const pending=role(slot,"Stop requested");
+        assert.equal(await pending.getAttribute("aria-disabled"),"true");
+        assert.equal(await focused(pending),true,"The pending Stop remains keyboard-readable.");
+        await page.keyboard.press("Enter");
+        assert.equal((await calls(page,"inference_owner_install_cancel")).length,1,"An acknowledged Stop cannot be duplicated.");
+      }
+      await fire(page,"finishOwnerInstall",outcome);
+      await slot.getByText(outcome==="installed"?/^Installed\./:/^Installation stopped/).waitFor();
+      await role(slot,"Check again").press("Enter");
+      if(outcome==="installed")await role(slot,"Open Inference services to verify files","link").waitFor();
+      else await role(slot,"Install reviewed release").waitFor();
+      assert.equal((await calls(page,"inference_owner_install_review")).length,2,"Only the explicit recheck asked the native side to rescan.");
+      assert.deepEqual(await calls(page,"preview_host_action"),[]);
+      assert.equal((await calls(page,"inference_owner_install")).length,1);
+      assert.deepEqual(await calls(page,"open_host_terminal"),[]);assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      await layout(page,"Owner runtime reviewed install "+width);
+    });
+  }
   const modelSetupFixture={route:"models",runtimeProofFixture:"missing"};
   const setupMessage="Rusty Llama is not installed on this target. Your model choice is kept while you visit Components. After installing the pinned runtime, return here or select Refresh inventory.";
   const exactSetupLookup=["inference_model_lookup",{modelId:selectedID}];
+  await test("explicit-setup-detour-preserves-pending-library-choice-without-trusting-old-lookup",modelSetupFixture,async({page})=>{
+    await page.evaluate(()=>{window.inferenceQa.holdNextModelLookup=true;});
+    await chooseVerifiedFixtureModel(page);
+    await page.waitForFunction(()=>typeof window.inferenceQa.completeModelLookup==="function");
+    await openRuntimeComponents(page);
+    const inspector=page.locator("#runtime-owner-setup");
+    await role(inspector,"Check this computer").waitFor();
+    await page.evaluate(()=>{window.inferenceQa.completeModelLookup();window.inferenceQa.setupRuntimeDetected=true;});
+    assert.deepEqual(await calls(page,"inference_owner_install"),[]);
+    await choose(page,"services");
+    await expectRestoredSetupChoice(page);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+  });
   async function beginMissingRuntimeSetup(page){
     await chooseVerifiedFixtureModel(page);
     await text(page,setupMessage).waitFor();
@@ -2965,7 +3444,7 @@ try{
     assert.deepEqual(await calls(page,"inference_model_lookup"),[exactSetupLookup]);
   }
   async function openRuntimeComponents(page){
-    await role(page,"Find runtime components","link").press("Enter");
+    await role(page,"Review Rusty Llama setup","link").press("Enter");
     await head(page,"Component library").waitFor();
   }
   async function expectRestoredSetupChoice(page){

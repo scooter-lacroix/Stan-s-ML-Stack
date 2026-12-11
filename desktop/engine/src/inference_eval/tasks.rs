@@ -2,6 +2,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+#[path = "preview_recovery.rs"]
+mod preview_recovery;
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Category {
@@ -11,6 +14,7 @@ pub enum Category {
     Geometry,
     Motion,
     Data,
+    Agentic,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -24,6 +28,7 @@ enum Oracle {
     BoxMesh,
     Motion,
     Extract,
+    PreviewRecovery,
 }
 
 pub(super) struct Task {
@@ -100,6 +105,13 @@ pub(super) const TASKS: &[Task] = &[
         prompt: r#"An inventory shows apples 6 then 4, pears 2 then 8, and figs 7 then 2. Return exactly one JSON array of objects with keys item and count. Sum each item and sort by descending total, breaking ties by alphabetical item. Use lowercase item names and integer counts. No explanation."#,
         oracle: Oracle::Extract,
     },
+    Task {
+        id: "preview-recovery",
+        label: "Preview recovery",
+        category: Category::Agentic,
+        prompt: preview_recovery::PROMPT,
+        oracle: Oracle::PreviewRecovery,
+    },
 ];
 
 impl Task {
@@ -113,14 +125,16 @@ impl Task {
     }
 
     pub fn score(&self, response: &str) -> Score {
-        let answer = response.trim();
+        let answer = || response.trim();
         match self.oracle {
-            Oracle::PositiveSum | Oracle::NegativeMagnitude => code(self.oracle, answer),
-            Oracle::Plan => plan(answer),
-            Oracle::Dashboard | Oracle::Landing | Oracle::Gallery => html(self.oracle, answer),
-            Oracle::BoxMesh => geometry(answer),
-            Oracle::Motion => motion(answer),
-            Oracle::Extract => extraction(answer),
+            Oracle::PositiveSum | Oracle::NegativeMagnitude => code(self.oracle, answer()),
+            Oracle::Plan => plan(answer()),
+            Oracle::Dashboard | Oracle::Landing | Oracle::Gallery => html(self.oracle, answer()),
+            Oracle::BoxMesh => geometry(answer()),
+            Oracle::Motion => motion(answer()),
+            Oracle::Extract => extraction(answer()),
+            // The policy parser bounds the raw answer, including whitespace.
+            Oracle::PreviewRecovery => preview_recovery::score(response),
         }
     }
 
@@ -130,6 +144,7 @@ impl Task {
             Oracle::Plan | Oracle::BoxMesh | Oracle::Extract => 4,
             Oracle::Dashboard | Oracle::Landing | Oracle::Gallery => 3,
             Oracle::Motion => 5,
+            Oracle::PreviewRecovery => preview_recovery::MAXIMUM,
         }
     }
 }
@@ -540,6 +555,7 @@ mod tests {
         r#"{"vertices":[[0,0,0],[2,0,0],[2,3,0],[0,3,0],[0,0,1],[2,0,1],[2,3,1],[0,3,1]],"faces":[[0,3,2,1],[4,5,6,7],[0,1,5,4],[3,7,6,2],[0,4,7,3],[1,2,6,5]]}"#,
         r#"[{"ms":0,"x":-40,"opacity":0},{"ms":400,"x":0,"opacity":100},{"ms":600,"x":8,"opacity":100},{"ms":800,"x":0,"opacity":100}]"#,
         r#"[{"item":"apples","count":10},{"item":"pears","count":10},{"item":"figs","count":9}]"#,
+        preview_recovery::VALID,
     ];
 
     #[test]
@@ -554,6 +570,7 @@ mod tests {
             VALID[6].replace("[0,3,2,1]", "[0,1,2,3]"),
             VALID[7].replace("600", "601"),
             VALID[8].replace("10", "11"),
+            VALID[9].replace(r#""foreign-pass":"stop""#, r#""foreign-pass":"publish""#),
         ];
         assert_eq!(TASKS.len(), VALID.len());
         for ((task, good), bad) in TASKS.iter().zip(VALID).zip(negative) {

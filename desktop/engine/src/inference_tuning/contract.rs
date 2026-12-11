@@ -106,8 +106,16 @@ impl Workload {
         (MIN_PROMPT..=MAX_PROMPT).contains(&self.prompt_tokens)
             && (MIN_GENERATION..=MAX_GENERATION).contains(&self.generate_tokens)
             && (2..=5).contains(&self.repeats)
-            // The owned runtime reserves the last live slot position.
-            && self.fits_context(target.max_context_tokens)
+            && (target.backend != Backend::LlamaCpp
+                || check_slot_context(
+                    target.observed_slot_context_tokens,
+                    target.model_training_context_tokens,
+                )
+                .is_ok())
+            && self
+                .prompt_tokens
+                .checked_add(self.generate_tokens)
+                .is_some_and(|sum| sum <= target.benchmark_total_tokens())
     }
 
     pub(super) fn fits_context(self, context: u32) -> bool {
@@ -123,6 +131,7 @@ pub struct RequestCapacity {
     workload: Workload,
     configured: u32,
     expected: Option<u32>,
+    model_training_context_tokens: Option<u32>,
     proof: Option<Result<u32, Unavailable>>,
 }
 
@@ -132,8 +141,17 @@ impl RequestCapacity {
             workload,
             configured,
             expected,
+            model_training_context_tokens: None,
             proof: None,
         }
+    }
+
+    pub(super) fn with_model_training_context(
+        mut self,
+        model_training_context_tokens: Option<u32>,
+    ) -> Self {
+        self.model_training_context_tokens = model_training_context_tokens;
+        self
     }
 
     pub fn workload(&self) -> Workload {
@@ -143,6 +161,10 @@ impl RequestCapacity {
     pub fn attest_effective(&mut self, reported: u32) -> Result<(), Unavailable> {
         let result = if self.proof.is_some() || reported <= 1 {
             Err(Unavailable::EffectiveContextUnverified)
+        } else if let Err(reason) =
+            check_slot_context(Some(reported), self.model_training_context_tokens)
+        {
+            Err(reason)
         } else if !self.workload.fits_context(self.configured) {
             Err(Unavailable::InvalidEvidence)
         } else if !self.workload.fits_context(reported) {
@@ -154,6 +176,21 @@ impl RequestCapacity {
         };
         self.proof = Some(result);
         result.map(drop)
+    }
+
+    /// Only a result witnessed by this request's capacity guard may revoke
+    /// previously measured authority. A startup/cleanup error, cancellation,
+    /// or missing evidence is not proof that a known capacity changed.
+    pub(super) fn disputes_applied_context(&self, applied_context: u32) -> bool {
+        match self.proof {
+            Some(Err(
+                Unavailable::EffectiveContextChanged | Unavailable::SlotContextInconsistent,
+            )) => true,
+            Some(Err(Unavailable::EffectiveContextTooSmall)) => {
+                self.workload.fits_context(applied_context)
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn verified_effective(&self) -> Result<u32, Unavailable> {
@@ -237,6 +274,22 @@ pub struct SupportedParameter {
     pub values: Vec<u32>,
 }
 
+pub(crate) fn check_slot_context(
+    observed: Option<u32>,
+    trained: Option<u32>,
+) -> Result<(), Unavailable> {
+    if observed
+        .zip(trained)
+        .is_some_and(|(slot, trained)| slot > trained)
+    {
+        // The pinned owner reports n_ctx_slot(), which is capped by the
+        // model's actual training context. An inconsistent pair is no proof.
+        Err(Unavailable::SlotContextInconsistent)
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Target {
@@ -246,13 +299,42 @@ pub struct Target {
     pub runtime: String,
     pub device: String,
     pub fingerprint: Fingerprint,
+    /// Reviewed launch setting, not the live context of any one slot.
     pub max_context_tokens: u32,
+    /// App-owned per-slot observation from the exact prior Ready → clean Stop.
+    pub observed_slot_context_tokens: Option<u32>,
+    /// Verified training sequence length from the exact local GGUF model.
+    pub model_training_context_tokens: Option<u32>,
     pub model_file_bytes: u64,
     pub baseline: Profile,
     pub parameters: Vec<SupportedParameter>,
 }
 
 impl Target {
+    pub(crate) fn benchmark_total_tokens(&self) -> u32 {
+        let requested = self
+            .max_context_tokens
+            .saturating_sub(RESERVED_CONTEXT_TOKENS);
+        let observed = self
+            .observed_slot_context_tokens
+            .map(|n| n.saturating_sub(RESERVED_CONTEXT_TOKENS))
+            .unwrap_or(requested);
+        let model_limit = self
+            .model_training_context_tokens
+            .map_or(u32::MAX, |trained| {
+                match self.backend {
+                    // The pinned owner caps each effective slot at the GGUF
+                    // declaration. Even when the prior Ready slot is unknown, no
+                    // runtime slot can admit a workload that consumes this cap.
+                    Backend::LlamaCpp => trained.saturating_sub(RESERVED_CONTEXT_TOKENS),
+                    // For other backends the declaration remains an inclusive
+                    // sequence limit; do not assume the owner's slot behavior.
+                    Backend::Vllm => trained,
+                }
+            });
+        requested.min(observed).min(model_limit)
+    }
+
     pub(crate) fn verified(&self) -> bool {
         fn label(s: &str) -> bool {
             !s.is_empty() && s.len() <= 160 && s.trim() == s && !s.chars().any(char::is_control)
@@ -306,6 +388,8 @@ pub enum Unavailable {
     EffectiveContextUnverified,
     EffectiveContextTooSmall,
     EffectiveContextChanged,
+    ModelTrainingContextUnverified,
+    SlotContextInconsistent,
     ActiveService,
     MemoryReviewChanged,
     UnsupportedBackend,
@@ -327,7 +411,9 @@ impl std::fmt::Display for Unavailable {
             ),
             Self::EffectiveContextUnverified => "The owned worker did not verify its effective context capacity.",
             Self::EffectiveContextTooSmall => "The reviewed workload does not fit the worker's effective context while leaving one slot unused.",
-            Self::EffectiveContextChanged => "The worker's effective context changed within this benchmark. Its cases cannot be compared.",
+            Self::EffectiveContextChanged => "The worker's effective context does not match the benchmark's witnessed slot. Its cases cannot be compared.",
+            Self::ModelTrainingContextUnverified => "The local model files have an invalid or conflicting training context declaration. Verify or replace the model before tuning.",
+            Self::SlotContextInconsistent => "The owned runtime reported a slot larger than the verified model's training context. Re-check the runtime and model before tuning.",
             Self::ActiveService => "An app-owned service is active. Stop it yourself before starting an isolated benchmark.",
             Self::MemoryReviewChanged => "Memory conditions changed since this benchmark was reviewed. Review current readings before another run.",
             Self::UnsupportedBackend => "This runtime could not prove the supported benchmark protocol and parameters.",
@@ -344,6 +430,10 @@ impl std::fmt::Display for Unavailable {
 #[serde(rename_all = "camelCase")]
 pub struct Inventory {
     pub targets: Vec<Target>,
+    /// Only when speed tuning cannot qualify its context evidence. The fixed
+    /// evaluation has its own review and live context check, never a speed profile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evaluation_only_target: Option<Target>,
     // The backend decides whether it can reserve a fresh process without disturbing other work.
     pub unavailable: Option<Unavailable>,
 }
@@ -352,11 +442,36 @@ impl Inventory {
     pub fn unavailable(reason: Unavailable) -> Self {
         Self {
             targets: Vec::new(),
+            evaluation_only_target: None,
             unavailable: Some(reason),
         }
     }
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+    pub(crate) fn for_stopped_target(target: Target, tuning: Result<(), Unavailable>) -> Self {
+        match tuning {
+            Ok(()) => Self {
+                targets: vec![target],
+                ..Self::default()
+            },
+            Err(
+                reason @ (Unavailable::ModelTrainingContextUnverified
+                | Unavailable::SlotContextInconsistent),
+            ) => Self {
+                evaluation_only_target: Some(target),
+                ..Self::unavailable(reason)
+            },
+            Err(reason) => Self::unavailable(reason),
+        }
+    }
     pub(crate) fn validated(self) -> Self {
-        if self.targets.len() > MAX_TARGETS
+        if self.evaluation_only_target.as_ref().is_some_and(|t|
+            !self.targets.is_empty() || !t.verified() || t.backend != Backend::LlamaCpp ||
+            match self.unavailable {
+                Some(Unavailable::ModelTrainingContextUnverified) => t.model_training_context_tokens.is_some(),
+                Some(Unavailable::SlotContextInconsistent) => !matches!((t.observed_slot_context_tokens,t.model_training_context_tokens),(Some(slot),Some(train)) if slot>train),
+                _ => true,
+            }
+        ) || self.targets.len() > MAX_TARGETS
             || self
                 .targets
                 .iter()
@@ -459,10 +574,58 @@ mod workload_tests {
                 environment_sha256: "4".repeat(64),
             },
             max_context_tokens: context,
+            observed_slot_context_tokens: None,
+            model_training_context_tokens: None,
             model_file_bytes: 4_096,
             baseline: Profile::default(),
             parameters: Vec::new(),
         }
+    }
+
+    #[test]
+    fn only_speed_specific_evidence_can_offer_an_independent_evaluation_target() {
+        use Unavailable::{
+            ActiveService, InvalidEvidence, ModelTrainingContextUnverified, SlotContextInconsistent,
+        };
+        let mut t = target(4096);
+        t.observed_slot_context_tokens = Some(2048);
+        for (reason, trained) in [
+            (ModelTrainingContextUnverified, None),
+            (SlotContextInconsistent, Some(1024)),
+        ] {
+            t.model_training_context_tokens = trained;
+            let result = Inventory::for_stopped_target(t.clone(), Err(reason)).validated();
+            assert_eq!(result.unavailable, Some(reason));
+            assert_eq!(result.evaluation_only_target.as_ref(), Some(&t));
+            assert!(result.targets.is_empty());
+            let wire = serde_json::to_value(&result).unwrap();
+            assert_eq!(wire["evaluationOnlyTarget"]["id"], t.id);
+            let invalid = Inventory {
+                targets: vec![t.clone()],
+                ..result
+            }
+            .validated();
+            assert_eq!(invalid.unavailable, Some(InvalidEvidence));
+            assert!(invalid.evaluation_only_target.is_none());
+        }
+        t.model_training_context_tokens = Some(8192);
+        for reason in [
+            ActiveService,
+            InvalidEvidence,
+            ModelTrainingContextUnverified,
+            SlotContextInconsistent,
+        ] {
+            let invalid = Inventory::for_stopped_target(t.clone(), Err(reason)).validated();
+            assert!(invalid.evaluation_only_target.is_none());
+            assert!(invalid.targets.is_empty());
+        }
+        let normal = Inventory::for_stopped_target(t.clone(), Ok(())).validated();
+        assert_eq!(normal.targets, [t]);
+        assert!(!serde_json::to_value(normal)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("evaluationOnlyTarget"));
     }
 
     #[test]
@@ -495,6 +658,52 @@ mod workload_tests {
                 "never shorten an approved request"
             );
         }
+    }
+
+    #[test]
+    fn pinned_llama_reserves_the_final_slot_even_without_a_previous_observation() {
+        let as_configured = target(8192);
+        let mut review = as_configured.clone();
+        let exact_training = Workload {
+            prompt_tokens: 1984,
+            generate_tokens: 64,
+            ..Workload::default()
+        };
+        let within_training = Workload {
+            prompt_tokens: 1983,
+            ..exact_training
+        };
+        assert_eq!(as_configured.benchmark_total_tokens(), 8191);
+        review.model_training_context_tokens = Some(2048);
+        for observed in [None, Some(2048)] {
+            review.observed_slot_context_tokens = observed;
+            assert_eq!(review.benchmark_total_tokens(), 2047);
+            assert!(within_training.valid(&review));
+            assert!(!exact_training.valid(&review));
+        }
+        review.observed_slot_context_tokens = Some(2049);
+        assert!(!within_training.valid(&review));
+
+        // The file fact is inclusive for other backends. Their independently
+        // known slot can be greater, but must still reserve its own last token.
+        review.backend = Backend::Vllm;
+        assert_eq!(review.benchmark_total_tokens(), 2048);
+        assert!(exact_training.valid(&review));
+        review.observed_slot_context_tokens = Some(2048);
+        assert!(!exact_training.valid(&review));
+
+        review.backend = Backend::LlamaCpp;
+        review.observed_slot_context_tokens = None;
+        review.model_training_context_tokens = Some(17);
+        let minimum = Workload {
+            prompt_tokens: 16,
+            generate_tokens: 1,
+            ..Workload::default()
+        };
+        assert_eq!(review.benchmark_total_tokens(), 16);
+        assert!(!minimum.valid(&review));
+        assert_eq!(review.max_context_tokens, as_configured.max_context_tokens);
+        assert_eq!(exact_training.generate_tokens, 64);
     }
 
     #[test]

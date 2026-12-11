@@ -28,14 +28,14 @@ const catalog = manifest.components.map(item => ({
   dependencies:item.dependencies ?? [], exclusiveGroup:item.exclusive_group ?? "", minRocmVersion:item.min_rocm_version ?? ""
 }));
 const allowed = new Map([
-  ["/","index.html"], ["/app.css","app.css"], ["/library.css","library.css"], ["/library-view.mjs","library-view.mjs"], ["/app.mjs","app.mjs"], ["/presentation.mjs","presentation.mjs"], ["/text.mjs","text.mjs"], ["/workbench.mjs","workbench.mjs"],
+  ["/","index.html"], ["/app.css","app.css"], ["/library.css","library.css"], ["/library-view.mjs","library-view.mjs"], ["/runtime-owner.mjs","runtime-owner.mjs"], ["/core-python-workspace.mjs","core-python-workspace.mjs"], ["/app.mjs","app.mjs"], ["/presentation.mjs","presentation.mjs"], ["/text.mjs","text.mjs"], ["/workbench.mjs","workbench.mjs"],
   ["/operations-view.mjs","operations-view.mjs"], ["/operations.css","operations.css"],
   ["/advanced-install.mjs","advanced-install.mjs"], ["/advanced-install.css","advanced-install.css"],
   ["/preferences.mjs","preferences.mjs"], ["/preferences.css","preferences.css"],
   ["/temporal-controls.mjs","temporal-controls.mjs"], ["/terminal-review.mjs","terminal-review.mjs"],
   ["/reports.mjs","reports.mjs"], ["/checks-view.mjs","checks-view.mjs"], ["/mark.svg","mark.svg"]
 ]);
-for (const name of ["first-answer.mjs","model-routes.mjs","model-catalog.mjs","model-catalog.css","text.mjs","workbench.mjs","terminal-review.mjs","host-plan.mjs","preferences.mjs","operations-view.mjs","preferences.css","operations.css","frame-diagnostics.mjs","frame-timing.mjs","windows-native.mjs","temporal-controls.mjs"]) allowed.set("/"+name,name);
+for (const name of ["local-serve.mjs","first-answer.mjs","first-answer-runtime-check.mjs","runtime-dependency-probe.mjs","model-routes.mjs","model-catalog.mjs","model-catalog.css","text.mjs","workbench.mjs","terminal-review.mjs","host-plan.mjs","preferences.mjs","operations-view.mjs","preferences.css","operations.css","frame-diagnostics.mjs","frame-timing.mjs","windows-native.mjs","temporal-controls.mjs"]) allowed.set("/"+name,name);
 const mime = new Map([[".html","text/html"], [".css","text/css"], [".mjs","text/javascript"], [".svg","image/svg+xml"]]);
 const server = createServer(async (req,res) => {
   const file = allowed.get(new URL(req.url,"http://127.0.0.1").pathname);

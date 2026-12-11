@@ -1,7 +1,8 @@
 import {esc} from "./text.mjs";
+import {componentSummary} from "./reports.mjs";
 import {chapter,inferenceCleanupInstruction,inferenceRestartInstruction,guideControls,controlRoom,noActivity,firstAnswerLink,hostGuideStorage} from "./workbench.mjs";
 export {esc};
-export const routes = ["overview", "components", "checks", "guide", "first-answer", "preferences", "models", "marketplace", "services", "playground", "tuning"];
+export const routes = ["overview", "components", "checks", "guide", "first-answer", "core-setup", "preferences", "models", "marketplace", "services", "playground", "tuning"];
 
 const paths = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.3"/><rect x="14" y="3" width="7" height="7" rx="1.3"/><rect x="3" y="14" width="7" height="7" rx="1.3"/><rect x="14" y="14" width="7" height="7" rx="1.3"/>',
@@ -122,17 +123,22 @@ export function overviewActivity(state) {
   if (Object.hasOwn(inferenceActivities,state.inferenceActivity)) return inferenceActivities[state.inferenceActivity];
   return state.workspaceActivity??noActivity();
 }
+export const nativeCoreSetup=state=>state.startup==="ready"&&state.platform==="linux"&&state.sandbox==="native"&&state.nativePythonWorkspaceSupported===true;
+const coreLink='<a href="#core-setup" class="button secondary">Prepare a Python workspace</a>';
+const nativeSteps=["Choose where your tools run","Prepare your workspace","Check before you change","Install the stack"];
+export const guideTitles=state=>nativeCoreSetup(state)?nativeSteps:guideSteps;
 export function overview(state, targetMarkup="", activity=overviewActivity(state), {guideStorageNotice="",welcomeDismissDisabled=false}={}) {
   const guideLabel=state.guide.finished?"Reopen the guide":state.guide.skipped||state.guide.step?"Resume guided setup":"Open guided setup";
   const stop=state.job?quickCheckProgress(state.job):null;
   return controlRoom({target:scopeName(state),runtime:runtimeTitle(state),detail:state.runtime.detail,tone:runtimeBadgeClass(state),
     source:"Bundled manifest",count:overviewCatalogLabel(state),guideLabel,guideStep:state.guide.step+1,guideTotal:guideSteps.length,
-    guideTitle:guideSteps[state.guide.step],guideFinished:state.guide.finished,showWelcome:!state.guide.finished&&!state.guide.skipped&&!state.guide.step,
+    guideTitle:guideTitles(state)[state.guide.step],guideFinished:state.guide.finished,showWelcome:!state.guide.finished&&!state.guide.skipped&&!state.guide.step,
     guideStorageNotice,welcomeDismissDisabled,inventory:overviewInventory(state)??undefined,activity,
     primaryMarkup:button("Check installed components","check","verify","primary","shield",!canRunChecks(state))
       +'<button type="button" class="button ghost" data-action="cancel" id="overview-cancel-check"'
       +(stop?' aria-disabled="'+stop.pending+'"':' hidden')+'>'+(stop?.label??"Cancel check")+'</button>',
-    browseMarkup:go("Browse components","components","ghost","arrow"),refreshMarkup:refresh(state),targetMarkup});
+    browseMarkup:go("Browse components","components","ghost","arrow")+'<a id="overview-owner-runtime" class="button secondary" href="#components"'+
+      (state.startup==="ready"&&state.platform==="linux"&&state.sandbox==="native"&&state.nativeInferenceSupported===true?'':' hidden')+'>Set up local inference</a><a id="overview-core-setup" href="#core-setup" class="button secondary"'+(nativeCoreSetup(state)?'':' hidden')+'>Prepare a Python workspace</a>',refreshMarkup:refresh(state),targetMarkup});
 }
 
 function categoryInfo(value) {
@@ -174,16 +180,21 @@ export function catalogBar(state) {
 export function catalogNotice(state) {
   return state.startup === "error" ? banner("Desktop catalog unavailable",state.runtime.detail,refresh(state),true)
     : state.startup !== "ready" ? banner("Waiting for the desktop catalog", state.runtime.detail, refresh(state))
+    : !terminalAvailable(state,"update") && state.platform==="linux"&&state.sandbox==="native"&&state.nativeInferenceSupported===true
+      ? banner("Install Rusty Llama here", "You don’t need the CLI to review and install the pinned local inference runtime. Bulk updates are a separate operation.",
+        '<a id="catalog-owner-runtime" class="button secondary" href="#components">Review Rusty Llama setup</a>')
     : !terminalAvailable(state,"update") ? banner("You can browse without the CLI", "Connect a Rusty Stack CLI and a terminal to review selected updates.", go("Open guided setup","guide","ghost"))
     : terminalWait(state) ? banner("Terminal action paused",terminalWait(state)) : "";
 }
 
-function reportSummary(report) {
+function reportSummary(report,state) {
   if (!report) return "";
   if (report.kind === "verify") {
-    const label = report.detected + " detected · " + report.missing + " missing";
+    const label = componentSummary(report)?.summary ?? report.detected + " detected · " + report.missing + " missing";
     return '<p class="report-count">' + label + '</p><ul class="report-list" aria-label="Verified components">' + report.items.map(item =>
-      '<li><span>' + esc(item.label) + '</span>' + badge(item.installed ? "Detected" : "Not detected",item.installed ? "ok" : "gold") + '</li>').join("") + '</ul>';
+      '<li><span>' + esc(item.label) + '</span>' + badge(item.installed ? "Detected" : "Not detected",item.installed ? "ok" : "gold") + '</li>').join("") + '</ul>'
+      +(report.items.some(item=>item.legacyWrapper)?'<p class="quiet">The CLI labels its optional historical Python wrapper “ML Stack Core.” This result does not say whether ROCm, PyTorch or your modern stack is ready.</p>'
+        +(nativeCoreSetup(state)?coreLink:''):'');
   }
   const visible = report.items.length;
   const line = visible === report.total ? visible + ' planned ' + (visible === 1 ? 'entry' : 'entries')
@@ -199,6 +210,7 @@ function streamDisclosure(stream,label) {
 }
 
 function resultGuidance(result, hasMissing) {
+  if(componentSummary(result.report))return "Read the component results below. This check did not install or update anything.";
   if (result.cancelled) return "The cancelled check did not apply any changes.";
   if (hasMissing) return "The verification ran. Missing components can be normal before installation.";
   if (result.report) return "Read the results below. This command did not install or update components.";
@@ -230,13 +242,14 @@ export function operation(state) {
       + '</div><progress aria-label="Check in progress"></progress><p class="quiet" id="quick-check-detail">'+esc(detail)+'</p></section>';
   }
   const hasMissing = result.report?.kind === "verify" && result.report.missing > 0;
-  const outcome = result.cancelled ? "Cancelled" : hasMissing ? "Components not detected" : result.ok ? "Command finished" : "Check failed";
+  const separate=componentSummary(result.report);
+  const outcome = result.cancelled ? "Cancelled" : separate?separate.title:hasMissing ? "Components not detected" : result.ok ? "Command finished" : "Check failed";
   return '<section class="surface operation" aria-labelledby="operation-title"><div class="operation-head"><h2 id="operation-title" tabindex="-1">' + esc(checkList[result.kind].short) + '</h2>' + badge(outcome,result.ok && !hasMissing ? "ok" : "gold") + '</div>'
     + '<p class="quiet">' + resultGuidance(result,hasMissing)
     + (Number.isInteger(result.exitCode) ? " Exit code: " + result.exitCode + "." : "") + '</p>'
     + (result.outputTruncated ? '<p class="quiet">The CLI output exceeded the capture limit. Partial output is shown without a structured summary.</p>' : '')
     + (result.diagnosticsTruncated ? '<p class="quiet">The CLI diagnostics exceeded the capture limit. Partial diagnostics are shown.</p>' : '')
-    + reportSummary(result.report)
+    + reportSummary(result.report,state)
     + (result.output ? streamDisclosure("output","Raw CLI output") : '')
     + (result.diagnostics ? streamDisclosure("diagnostics","CLI diagnostics") : '')
     + '</section>';
@@ -262,7 +275,7 @@ export function frameDiagnosticsPanel() {
 
 export function checks(state) {
   return chapter("03","Operations","System checks","Check an installation, choose a workload, or review a change for this target.")
-    +'<div id="check-runtime"></div><div class="quick-strip"><h2>Quick checks</h2><div class="actions">'
+    +'<div id="check-runtime"></div><p id="checks-core-workspace"'+(nativeCoreSetup(state)?'':' hidden')+'>For Python-based tools: '+coreLink+'. Local inference does not require this workspace.</p><div class="quick-strip"><h2>Quick checks</h2><div class="actions">'
     +Object.entries(checkList).map(([key,item])=> button("Run "+item.short.toLowerCase(),"check",key,"ghost",item.icon,!canRunChecks(state))).join("")
     +'</div></div><div id="operation"></div><div id="host-operations-slot"></div>'+frameDiagnosticsPanel();
 }
@@ -302,6 +315,13 @@ function guideNote(state,action) {
 }
 
 function guideBody(state, step, installDefault) {
+  if(nativeCoreSetup(state)){
+    const link='<div class="actions">'+coreLink+'</div>';
+    if(step===0)return '<p class="quiet">This desktop app works on your Linux computer. You can prepare a Python workspace or set up the supported local inference runtime without first installing the command-line app.</p><ul id="guide-platform-list"><li>Opening the guide changes nothing. Each supported setup step shows its own review, outcome and next check.</li></ul>';
+    if(step===1)return '<p class="quiet">For Python tools, check whether you can prepare the separate named workspace <code>desktop-workspace</code>. Desktop uses local Python and does not change your global environment.</p>'+link+'<p class="small-copy">For text inference, the First Answer walkthrough prepares Rusty Llama separately; Python setup is not required.</p>'+firstAnswerLink;
+    if(step===2)return '<p class="quiet">Check the exact component you intend to use. A prepared Python workspace is not a GPU or package test. In older CLI reports, “ML Stack Core” refers to a legacy Python wrapper, not to all the modern tools.</p>'+link+'<div class="actions">'+go("Go to checks","checks","ghost","pulse")+'</div>';
+    return '<p class="quiet">Prepare Python for Python-based tools, or follow First Answer for a local model. Review and confirm each change in the app. Neither step installs the whole ROCm stack.</p>'+link+'<p class="small-copy">Other components may not yet have a native installer. The separate command-line application remains available for those workflows.</p>';
+  }
   switch (step) {
     case 0: {
       const tips=guidePlatformList(state);
@@ -336,12 +356,13 @@ function guideBody(state, step, installDefault) {
 }
 export function guide(state,installDefault=null,saveFailed=false) {
   const step = state.guide.step;
+  const routeSteps=guideTitles(state);
   return chapter("04","Field guide","Guided setup","Start from scratch, or jump to the step you need. Rusty Stack remembers your place for this target.")
-    + guideControls(guideSteps,step,"host-guide-step",button("Pause guide","action","skip","ghost"))
+    + guideControls(routeSteps,step,"host-guide-step",button("Pause guide","action","skip","ghost"))
     + '<div class="guide-layout"><ol class="surface guide-steps" aria-label="Guide steps">'
-    + guideSteps.map((label,index) => '<li><button class="step-link" type="button" data-step="' + index + '"' + (index === step ? ' aria-current="step"' : '') + '><span class="step-no">0' + (index + 1) + '</span><span>' + label + '</span></button></li>').join("")
+    + routeSteps.map((label,index) => '<li><button class="step-link" type="button" data-step="' + index + '"' + (index === step ? ' aria-current="step"' : '') + '><span class="step-no">0' + (index + 1) + '</span><span>' + label + '</span></button></li>').join("")
     + '</ol><section class="surface guide-card" aria-labelledby="guide-step-title"'+(step===0?' data-guide-first':'')+'>'
-    + '<p class="step-label">STEP 0' + (step + 1) + ' / 0' + guideSteps.length + '</p><h2 id="guide-step-title" tabindex="-1">' + guideSteps[step] + '</h2>'
+    + '<p class="step-label">STEP 0' + (step + 1) + ' / 0' + guideSteps.length + '</p><h2 id="guide-step-title" tabindex="-1">' + routeSteps[step] + '</h2>'
     + (saveFailed?hostGuideStorage():"")
     + '<div id="guide-checkpoint" hidden><p id="guide-checkpoint-status" class="quiet"></p>'
     + '<button type="button" class="button ghost" data-action="guide-retry" hidden>Retry desktop connection</button></div>'

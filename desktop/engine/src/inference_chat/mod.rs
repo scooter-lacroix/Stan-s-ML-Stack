@@ -3,10 +3,24 @@
 //! an API key. Retain partial text at the caller if a stream is interrupted.
 mod context;
 mod delivery;
+mod local_messages;
+mod local_openai_chat;
+mod local_responses;
 mod wire;
 use crate::inference_http::{HttpError, OwnedHttpGrant, OwnedTransport, SseEndpoint};
 use context::Work;
 pub use context::{ContextAction, Measurement};
+pub(crate) use local_messages::ServeAdmission;
+pub(crate) use local_messages::MAX_BODY as MAX_MESSAGES_BODY;
+pub use local_messages::{MessagesError, MessagesReply, MESSAGES_MODEL, MESSAGES_VERSION};
+#[cfg(test)]
+pub(crate) use local_openai_chat::tests::openai_chat_owner_roundtrip_fixture;
+pub use local_openai_chat::{ChatCompletionsError, ChatCompletionsReply, OPENAI_CHAT_MODEL};
+#[cfg(test)]
+pub(crate) use local_responses::tests::responses_owner_roundtrip_fixture;
+pub use local_responses::{
+    ResponsesError, ResponsesReply, MIN_RESPONSES_OUTPUT_TOKENS, RESPONSES_MODEL,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -312,6 +326,7 @@ type Active = Arc<Mutex<Option<Slot>>>;
 pub struct Chats {
     slot: Active,
     preparing: Arc<Mutex<()>>,
+    unresolved_interactive: Arc<Mutex<Option<watch::Receiver<bool>>>>,
 }
 struct Cleanup<'a> {
     slot: &'a Active,
@@ -328,6 +343,27 @@ impl Drop for Cleanup<'_> {
         }
     }
 }
+
+// A failed/canceled stream can free the interactive reservation before the
+// worker has proven terminal. Promotion may not interpret an empty slot as
+// evidence that this exact generation is safe for external use.
+struct InteractiveTerminal<'a> {
+    unresolved: &'a Mutex<Option<watch::Receiver<bool>>>,
+    worker: watch::Receiver<bool>,
+    confirmed: bool,
+}
+
+impl Drop for InteractiveTerminal<'_> {
+    fn drop(&mut self) {
+        if !self.confirmed && !*self.worker.borrow() {
+            *self
+                .unresolved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self.worker.clone());
+        }
+    }
+}
+
 impl Chats {
     /// Use the same verified runtime slot admission for ordinary and
     /// compacted Desktop replies. Neither caller can request unchecked IO.
@@ -570,6 +606,11 @@ impl Chats {
                 } else {
                     deadline
                 };
+                let mut terminal = InteractiveTerminal {
+                    unresolved: &self.unresolved_interactive,
+                    worker: grant.worker_identity(),
+                    confirmed: false,
+                };
                 let mut reader = Reader::default();
                 let end = http
                     .post_sse(
@@ -580,7 +621,9 @@ impl Chats {
                         |data, _| reader.accept(data, |s| batch.append(s)),
                     )
                     .await?;
-                reader.finish(end)
+                let finish = reader.finish(end)?;
+                terminal.confirmed = http.ensure_current().is_ok();
+                Ok(finish)
             }
             .await;
             batch.finish();
@@ -616,3 +659,27 @@ impl Chats {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn unresolved_interactive_turn_blocks_only_its_exact_worker_from_serve() {
+    let chats = Chats::default();
+    let (_old_keep, old) = watch::channel(false);
+    let (_other_keep, different_worker) = watch::channel(false);
+    drop(InteractiveTerminal {
+        unresolved: &chats.unresolved_interactive,
+        worker: old.clone(),
+        confirmed: false,
+    });
+    assert!(matches!(
+        chats.reserve_for_local_serve(&old),
+        Err(MessagesError::Runtime(HttpError::Stopped))
+    ));
+    assert!(chats.reserve_for_local_serve(&different_worker).is_ok());
+    drop(InteractiveTerminal {
+        unresolved: &chats.unresolved_interactive,
+        worker: different_worker.clone(),
+        confirmed: true,
+    });
+    assert!(chats.reserve_for_local_serve(&different_worker).is_ok());
+}

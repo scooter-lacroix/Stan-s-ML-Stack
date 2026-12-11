@@ -1,4 +1,4 @@
-import {canRunChecks,checks,checkStatus,inferenceGateMessage,operation,quickCheckProgress} from "./presentation.mjs";
+import {canRunChecks,checks,checkStatus,inferenceGateMessage,nativeCoreSetup,operation,quickCheckProgress} from "./presentation.mjs";
 
 const streams = {output:"CLI output", diagnostics:"CLI diagnostics"};
 
@@ -71,7 +71,7 @@ export function createChecksView(view,route) {
           frameSection,nativeView,
           status:view.querySelector("#check-runtime"),
           inferenceGate:null,
-          runtimeSetup:null,
+          runtimeSetup:null, coreSetup:view.querySelector("#checks-core-workspace"),
           buttons:view.querySelectorAll("[data-check]"),
           operation:view.querySelector("#operation"),
           statusMarkup:"",
@@ -87,6 +87,7 @@ export function createChecksView(view,route) {
         }
       }
       if (nativeView) { nativeView.mount("checks"); return; }
+      if(mount.coreSetup&&mount.coreSetup.hidden===nativeCoreSetup(state))mount.coreSetup.hidden=!nativeCoreSetup(state);
       const status = checkStatus(state);
       if (mount.statusMarkup !== status) {
         mount.status.innerHTML = status;

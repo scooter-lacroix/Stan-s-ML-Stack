@@ -1,3 +1,10 @@
+import {runtimeCheckMarkup,modelSetupMarkup,mountRuntimeCheck} from "./first-answer-runtime-check.mjs";
+import {makeDependencyProbe} from "./runtime-dependency-probe.mjs";
+
+// This optional module is loaded only when the user opens the walkthrough.
+export function mountFirstAnswerDependencies(article,{invoke,channel,...ownership}){
+  return mountRuntimeCheck(article,{...ownership,probe:makeDependencyProbe({invoke,channel}),canCancel:true,canOpenOwnerSetup:true});
+}
 import {esc} from "./text.mjs";
 import {chapter,firstAnswerPrompt} from "./workbench.mjs";
 
@@ -8,12 +15,12 @@ function lesson(title,description,action,recoveryTitle="",recovery=[]) {
       +'</details>':'')+'</li>';
 }
 
-export function firstAnswerGuide({scope,enabled,unavailableReason}) {
-  const canTry=scope==="linux"&&enabled===true;
+export function firstAnswerGuide({scope,enabled,unavailableReason,installSupported}) {
+  const canTry=scope==="linux"&&enabled===true&&installSupported===true;
   const open='<article class="first-answer">'
     +chapter("04","Field guide / optional","Your first local answer",
       canTry
-        ?"Review a runtime, pick a model, then try one short prompt. This guide does not install, download, or start anything."
+        ?"Check the runtime on this computer, then choose a model for your first reply. Nothing starts automatically."
         :"See what this package can prepare for local inference. Opening the guide does not change your setup.");
   const back='<a href="#guide" id="first-answer-back">Back to the stack guide</a>';
   if(!canTry) {
@@ -29,24 +36,24 @@ export function firstAnswerGuide({scope,enabled,unavailableReason}) {
           ?"Use Guided setup for the existing distribution. Native Windows model files are not a service inside that distribution."
           :"Come back after Desktop identifies the active target.";
     return open+'<section class="first-answer-scope" data-first-answer-blocked><h2>What this target can do</h2><p>'
-      +esc(unavailableReason)+'</p><p>'+next+'</p><div class="actions">'
+      +esc(unavailableReason||"The native runtime controls have not been confirmed for this package.")+'</p><p>'+next+'</p><div class="actions">'
       +(scope?'<a class="button secondary" href="#models">Open model library</a>':'')
       +back+'</div></section></article>';
   }
   return open+'<p class="first-answer-target"><strong>Native Linux Desktop</strong> · Check availability before installing.</p>'
     +'<ol class="first-answer-steps" aria-label="First answer steps">'
-    +lesson("Check the runtime",
-      "In Inference services, choose <strong>Verify runtime files</strong> for <strong>Rusty llama.cpp</strong>. Wait for <strong>Finished checking the pinned Rusty Llama files</strong> before downloading a model.",
-      '<a class="button secondary" href="#services">Check available runtimes</a>',"If verification is unavailable or fails",
+    +lesson("Check the runtime on this computer",
+      "Before picking a model, check whether the pinned Rusty Llama release can find the libraries it needs. Verifying files alone cannot tell you this.",
+      '<div class="first-dependency-panel">'+runtimeCheckMarkup+'<a class="first-answer-link" href="#services">Check available runtimes</a></div>',"If verification is unavailable or fails",
       [
         'Rusty llama.cpp is the program that runs the model. <strong>Refresh inventory</strong> only looks for files. <strong>Files found, not checked</strong> does not prove they match the expected build. Read the result below <strong>Verify runtime files</strong>, not the inventory badge. A file check does not test your GPU or tell you whether a model fits in memory.',
         'If the button is unavailable, read the status. Wait for an active benchmark or other operation to finish. If a service is running, choose <strong>Stop service</strong> when you are done using it, then verify.',
-        'If Rusty Llama says <strong>Not found</strong>, this desktop does not yet offer an installer for these exact files. <a href="#guide">Guided setup</a> and the <a href="#components">Component library</a> can help with other stack tools. General CLI install, update, or check results do not verify the pinned Desktop runtime.',
-        'If the matching files become available, return to Inference services to refresh the inventory, then choose <strong>Verify runtime files</strong>. If you cannot get a successful check, stop this walkthrough without downloading a model.'
+        installSupported?'If Rusty Llama says <strong>Not found</strong>, <a id="first-answer-install-runtime" href="#components">open the Rusty Llama installer</a>. Check this computer, review the download and destination, and choose Install reviewed release. Existing component files are never replaced. Return to Services and verify; installing the archive does not install its ROCm system dependencies.':'If Rusty Llama is missing, reopen the packaged application to check which setup actions are available. No files will be installed by this guide.',
+        'If matching files or system libraries change, return here and choose <strong>Check runtime dependencies</strong> again. If dependencies cannot be confirmed, stop this walkthrough without downloading a model. You can still browse the Model library separately.'
       ])
     +lesson("Pick a small instruction model",
       "Start with a public model marked <strong>Instruct</strong> by its publisher. Review its license and a smaller <strong>GGUF</strong> variant. GGUF is the format for the local model files. Quantization uses fewer bits to store weights; smaller files cost less disk space but may trade away quality. File size is not the full memory requirement.",
-      '<a class="button ghost" href="#marketplace">Browse model marketplace</a>',"If you have a model or the download stops",
+      '<div class="first-dependency-panel">'+modelSetupMarkup+'<p>Prefer to browse first? <a href="#marketplace">Browse models without a runtime check</a>. This won’t start a service.</p></div>',"If you have a model or the download stops",
       ['In the <a href="#models">Model library</a>, choose <strong>Verify files</strong> before <strong>Choose for Services</strong>. For a new download, use the Marketplace review to check the publisher, available space, and exact files first. If it pauses, use the Downloads tab to review what can resume.'])
     +lesson("Review the local service",
       "Choose the verified runtime and model, leave advanced settings at their defaults, and review the launch. A service holds the model in memory. Wait for <strong>Ready for requests</strong>, not just <strong>Starting</strong>.",

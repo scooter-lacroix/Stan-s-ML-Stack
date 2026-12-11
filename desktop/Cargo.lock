@@ -2621,6 +2621,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.3",
  "http-body-util",
+ "httparse",
  "hyper",
  "hyper-util",
  "libc",
@@ -2628,12 +2629,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tar",
  "tempfile",
  "tokio",
  "ureq",
  "windows",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

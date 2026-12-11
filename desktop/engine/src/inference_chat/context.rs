@@ -131,7 +131,7 @@ pub struct Measurement {
 
 // This pinned text-only server stops decode at the final slot token; leave
 // that one unscheduled, independently of the user's requested reply limit.
-fn fits(input: u32, response: u32, limit: u32) -> bool {
+pub(super) fn fits(input: u32, response: u32, limit: u32) -> bool {
     input.checked_add(response).is_some_and(|v| v < limit)
 }
 

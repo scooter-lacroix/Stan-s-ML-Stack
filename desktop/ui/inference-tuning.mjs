@@ -5,14 +5,31 @@ const limit = {promptTokens:[16,8192],generateTokens:[1,512],repeats:[2,5]};
 const standardWorkload = Object.freeze({pattern:"prose",promptTokens:128,generateTokens:64,repeats:3});
 const workstationBusy="Finish the active managed host operation or stop the local service before reviewing another benchmark.";
 const standardContext = standardWorkload.promptTokens + standardWorkload.generateTokens;
-const minimumContext = limit.promptTokens[0] + limit.generateTokens[0] + 1;
+const minimumWorkload = limit.promptTokens[0] + limit.generateTokens[0];
+const minimumContext = minimumWorkload + 1;
 const overflowMessage = "Prompt and output must leave one unused token in the benchmark context.";
 const inRange = (value,[min,max])=>Number.isInteger(value)&&value>=min&&value<=max;
-const fitsContext = (prompt,output,contextTokens)=>prompt+output<contextTokens;
-function quickWorkload(contextTokens) {
-  // The owner runtime reserves the final slot. Only the preset adapts:
-  // preserve the usual split where possible without shortening manual edits.
-  const budget=contextTokens-1;
+const validContext = (value,min)=>Number.isSafeInteger(value)&&value>=min&&value<=0xffffffff;
+const optionalContext = (value,min)=>value===null||value===undefined||validContext(value,min);
+const runtimeBudget = target=>Math.min(target.maxContextTokens,target.observedSlotContextTokens??target.maxContextTokens)-1;
+// The pinned llama.cpp owner cannot allocate a slot larger than the
+// verified training declaration, even if the prior slot wasn't recorded.
+const trainingSlotCap = target=>target.backend==="llamaCpp"?target.modelTrainingContextTokens??null:null;
+const workloadBudget = target=>Math.min(runtimeBudget(target),target.modelTrainingContextTokens==null
+  ?Infinity:target.modelTrainingContextTokens-(target.backend==="llamaCpp"?1:0));
+function contextCorrectionMessage(target) {
+  const training=trainingSlotCap(target);
+  return training!==null&&training-1<runtimeBudget(target)
+    ?"Leave one token free under this model’s "+number(training)+"-token slot ceiling. Shorten the prompt or requested output; the live slot could be smaller."
+    :overflowMessage;
+}
+const sameContext = (a,b)=>a.maxContextTokens===b.maxContextTokens&&
+  (a.observedSlotContextTokens??null)===(b.observedSlotContextTokens??null)&&
+  (a.modelTrainingContextTokens??null)===(b.modelTrainingContextTokens??null);
+const emptyWorkload = Object.freeze({...standardWorkload,promptTokens:"",generateTokens:""});
+function quickWorkload(budget) {
+  // Only the preset follows new evidence. Never resize a manual draft.
+  if(budget<minimumWorkload)return null;
   if(budget>=standardContext)return standardWorkload;
   const promptTokens=Math.max(limit.promptTokens[0],Math.floor(budget*2/3));
   return {...standardWorkload,promptTokens,generateTokens:budget-promptTokens};
@@ -28,9 +45,11 @@ const reasons = Object.freeze({
   noVerifiedTarget:"No verified runtime and model can start an isolated benchmark yet.",
   readyBaselineRequired:"Start a managed Rusty Llama service with an installed model and an explicit context size. After it is ready, stop it to establish a baseline.",
   explicitContextRequired:"In the inference workspace choose an explicit context size of "+minimumContext+" tokens or more, then start and stop that service before benchmarking.",
-  effectiveContextUnverified:"The isolated worker did not prove its live context capacity. No comparison is available.",
-  effectiveContextTooSmall:"The workload does not fit the worker’s live context with one token left free. Review a shorter workload to try again.",
-  effectiveContextChanged:"The worker reported a different live context during this benchmark. The cases cannot be compared.",
+  modelTrainingContextUnverified:"Desktop could not verify the model’s training context from its local files. Check these files again in Model Library or choose another verified model.",
+  slotContextInconsistent:"The worker reported a slot larger than the verified model training context. Check the model files and runtime in Model Library and Inference services. No comparison is available.",
+  effectiveContextUnverified:"The isolated worker did not verify the slot context for this request. In Inference services, start and stop the model to check the setup, then refresh eligible models. No comparison is available.",
+  effectiveContextTooSmall:"The workload needed more room than the isolated worker reported, including one unused token. Shorten the prompt or requested output and review again. Your workload was not changed.",
+  effectiveContextChanged:"The isolated worker reported a different slot context from an earlier request. Recheck the setup in Inference services before reviewing another run. Do not compare these cases.",
   activeService:"An app-owned inference service is active. Stop it yourself before trying again.",
   memoryReviewChanged:"Memory conditions changed since review. Review the current readings before another run.",
   unsupportedBackend:"This runtime has not proved the required benchmark protocol or options.",
@@ -41,8 +60,8 @@ const reasons = Object.freeze({
   cancelled:"The benchmark was canceled."
 });
 // These reasons end the native sweep, so a later comparable case cannot belong to it.
-const cohortStops = new Set(["activeService","memoryReviewChanged","identityChanged","workerUnavailable","deadline","cancelled",
-  "effectiveContextUnverified","effectiveContextTooSmall","effectiveContextChanged"]);
+const contextFailures = new Set(["effectiveContextUnverified","effectiveContextTooSmall","effectiveContextChanged","slotContextInconsistent"]);
+const cohortStops = new Set(["activeService","memoryReviewChanged","identityChanged","workerUnavailable","deadline","cancelled",...contextFailures]);
 const formatter = new Intl.NumberFormat(undefined,{maximumFractionDigits:2});
 const number = value => formatter.format(value);
 const metrics = Object.freeze([
@@ -81,14 +100,34 @@ function settings(profile) {
     .map(s=>parameters[s.parameter]+": "+s.value).join(" · ") || "Unmodified backend template";
 }
 
-function usableTarget(target) {
+const slotWithinTraining = (slot,training)=>slot===null||slot===undefined||
+  training===null||training===undefined||slot<=training;
+function targetShape(target) {
   return target && id(target.id) && Object.hasOwn(backendName,target.backend) &&
     ["model","runtime","device"].every(key=>typeof target[key]==="string"&&target[key].length>0&&target[key].length<=160) &&
-    same(target.fingerprint,target.fingerprint) && Number.isSafeInteger(target.maxContextTokens) && target.maxContextTokens>=minimumContext &&
+    same(target.fingerprint,target.fingerprint) && validContext(target.maxContextTokens,minimumContext) &&
+    optionalContext(target.observedSlotContextTokens,2) && optionalContext(target.modelTrainingContextTokens,1) &&
+    (target.backend!=="llamaCpp"||target.modelTrainingContextTokens==null||target.modelTrainingContextTokens<=0x7fffffff) &&
     Number.isSafeInteger(target.modelFileBytes)&&target.modelFileBytes>0 &&
     Array.isArray(target.parameters) && target.parameters.length<=6 &&
     target.parameters.every(entry=>Object.hasOwn(parameters,entry.parameter)&&Array.isArray(entry.values)&&
       entry.values.length<=8&&entry.values.every(Number.isSafeInteger)) && Array.isArray(target.baseline?.settings);
+}
+
+function usableTarget(target) {
+  return targetShape(target)&&slotWithinTraining(target.observedSlotContextTokens,trainingSlotCap(target));
+}
+
+// A speed-only refusal cannot authorize a benchmark. The fixed evaluation
+// makes its own native review of this stopped target and checks its own live slot.
+function evaluationTargetFrom(response) {
+  const t=response.evaluationOnlyTarget;
+  if(t==null)return null;
+  if(response.targets.length===0&&targetShape(t)&&t.backend==="llamaCpp"&&(
+    response.unavailable==="modelTrainingContextUnverified"&&t.modelTrainingContextTokens===null||
+    response.unavailable==="slotContextInconsistent"&&t.observedSlotContextTokens!=null&&
+      t.modelTrainingContextTokens!=null&&t.observedSlotContextTokens>t.modelTrainingContextTokens))return t;
+  throw new Error("The local runtime did not confirm the separate evaluation target.");
 }
 
 function memoryFacts(memory,fileBytes) {
@@ -105,16 +144,34 @@ function memoryFacts(memory,fileBytes) {
   return {...memory,pressure,unknown};
 }
 
+function contextFacts(target,stage) {
+  const {maxContextTokens,observedSlotContextTokens,modelTrainingContextTokens}=target;
+  const show=value=>value===null||value===undefined?"Not available":number(value)+" tokens";
+  const fact=(label,value,source)=>'<div><dt>'+label+'</dt><dd>'+show(value)+' <small>'+source+'</small></dd></div>';
+  const allowed=workloadBudget(target);
+  const budget=allowed>=minimumWorkload?number(allowed)+" tokens for prompt + output":"No eligible workload";
+  return '<h3>Context for this setup</h3><dl class="tuning-metrics">'
+    +fact("Requested launch context",maxContextTokens,"Setting from the prior managed service, not measured.")
+    +fact("Prior worker slot",observedSlotContextTokens,"Per-slot capacity reported when the prior worker was ready, before its confirmed stop.")
+    +fact("Model training context",modelTrainingContextTokens,"From the verified local model header when available; not a tested runtime limit.")
+    +'<div><dt>Workload planning limit</dt><dd>'+budget
+    +' <small>Leaves one token free under the lowest known slot ceiling. The live slot may be smaller.</small></dd></div></dl>'
+    +'<p class="quiet">'+(stage==="result"
+      ?"These are the setup facts retained with this report. Each case below shows its isolated worker evidence, when verified."
+      :"Desktop checks the isolated worker’s slot before each request. It will not shorten your workload if the context is smaller or unverified.")
+    +' Context is not a RAM, VRAM, or model fit estimate.</p>';
+}
+
 function renderMemoryReview(facts) {
   const measured=bytes=>bytes===null?"Unknown":bytes<1048576?number(bytes)+" bytes":valueOf(bytes,"MiB");
   const group=facts.cgroupState==="noVisibleLimit"?"No visible limit":measured(facts.cgroupHeadroomBytes);
   const notice=facts.pressure?
     "The model files are larger than at least one current RAM reading. Free memory or change the setup before testing if possible.":
     facts.unknown?"At least one memory reading is unavailable. Desktop cannot estimate the pressure from that source.":"";
-  return '<dl class="tuning-metrics"><div><dt>Local model files</dt><dd>'+esc(measured(facts.modelFileBytes))
+  return '<h3>Memory at review</h3><dl class="tuning-metrics"><div><dt>Local model files</dt><dd>'+esc(measured(facts.modelFileBytes))
     +'</dd></div><div><dt>Linux available RAM</dt><dd>'+esc(measured(facts.hostAvailableBytes))
     +'</dd></div><div><dt>App group RAM headroom</dt><dd>'+esc(group)+'</dd></div></dl>'
-    +'<p class="quiet">File size is not resident RAM. The runtime may map files or offload some work. These readings do not measure VRAM, reserve memory, or predict model fit.</p>'
+    +'<p class="quiet">These are current host readings, not a fit estimate. File size is not resident RAM, and this check neither measures VRAM nor reserves memory.</p>'
     +(facts.requiresAcknowledgement?'<p id="tuning-memory-warning">'+notice+'</p><label>'
       +'<input type="checkbox" id="tuning-memory-ack" aria-describedby="tuning-memory-warning"> I understand this benchmark may use significant memory or fail.</label>':"");
 }
@@ -156,8 +213,9 @@ function capacityReceiptConsistent(report) {
     !entries.some(entry=>cohortStops.has(entry.reason));
   return entries.every(entry=>{
     const observed=entry.effectiveContextTokens,status=entry.status;
-    const fits=Number.isInteger(observed)&&observed<=0xffffffff&&
-      fitsContext(workload.promptTokens,workload.generateTokens,observed);
+    const reviewedSlot=report.target.observedSlotContextTokens??null;
+    const fits=validContext(observed,2)&&workload.promptTokens+workload.generateTokens<observed&&
+      (reviewedSlot===null||observed===reviewedSlot)&&slotWithinTraining(observed,trainingSlotCap(report.target));
     if(observed===null?status==="completed"||entry.samples.length:!fits)return false;
     return !entry.comparable||(canCompare&&completeCase(entry,workload)&&fits&&
       observed===first.effectiveContextTokens&&observed===last.effectiveContextTokens);
@@ -238,23 +296,26 @@ function initial() {
 export function createInferenceTuning({invoke,channel,announce=()=>{},view,changed=()=>{}}) {
   // A null draft follows the selected target's quick preset. The first
   // workload edit keeps the whole draft until the user explicitly resets it.
-  let mount=null,inventory=[],profiles=[],selected="",draft=null,mode="baseline",param="",values=new Set();
+  let mount=null,inventory=[],evaluationOnly=null,profiles=[],selected="",draft=null,mode="baseline",param="",values=new Set();
   let loaded=false,pending=null,run=null,report=null,review=null,unavailable=null,errorMessage="",contextCorrection=false,context={};
   // Undefined means we have no current authority receipt; null means
   // native explicitly has no eligible report. An ID binds one report only.
   let latestProfileRunId;
   const target=()=>inventory.find(entry=>entry.id===selected);
   const busy=()=>pending!==null||run!==null;
-  const evaluationContext=()=>({target:target(),blocked:context.blocked||busy()||review!==null});
+  const evaluationContext=()=>({target:target()??evaluationOnly,evaluationOnly:evaluationOnly!==null,
+    blocked:context.blocked||busy()||review!==null});
   const evaluation=createModelEvaluation({invoke,channel,announce,changed:()=>{sync();changed();}});
   const activity=()=>run||evaluation.activity()?"benchmark":pending?.kind==="apply"?"profile":null;
   const refresh=()=>action("refresh","Refresh eligible models");
   const get = name=>mount?.root.querySelector("#tuning-"+name);
   const sameVisit=visit=>visit!==null&&mount===visit&&visit.hash===location.hash;
   const equalTarget=(current,expected)=>current?.id===expected.id&&same(current?.fingerprint,expected.fingerprint);
-  const sameTarget=expected=>equalTarget(target(),expected);
   const matchesReportTarget=(current,expected)=>equalTarget(current,expected)&&current.backend===expected.backend&&
-    current.modelFileBytes===expected.modelFileBytes&&current.maxContextTokens===expected.maxContextTokens;
+    current.modelFileBytes===expected.modelFileBytes&&sameContext(current,expected);
+  const sameTarget=expected=>matchesReportTarget(target(),expected);
+  const profileMatches=(entry,current)=>entry?.targetId===current.id&&same(entry.fingerprint,current.fingerprint);
+  const appliedProfile=current=>profiles.find(entry=>profileMatches(entry,current));
   const ownsReviewFocus=()=>get("review")?.contains(document.activeElement)===true;
   function syncError(){
     const box=get("error");if (!box) return;
@@ -265,48 +326,70 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   const error = (message,fromContext=false)=>{
     contextCorrection=fromContext;errorMessage=message??"";syncError();
   };
-  function reconcileContextCorrection(){
-    if(!contextCorrection)return;
-    const current=target(),prompt=get("promptTokens")?.valueAsNumber,output=get("generateTokens")?.valueAsNumber;
-    // Missing or invalid fields belong to native validation. Resume the
-    // known correction when the displayed workload can be compared again.
-    if(!current||!inRange(prompt,limit.promptTokens)||!inRange(output,limit.generateTokens))error(null,true);
-    else if(!fitsContext(prompt,output,current.maxContextTokens))error(overflowMessage,true);
+  function reconcileWorkload(checkCorrection=true){
+    const fields=mount.workloadFields;
+    const prompt=fields?.prompt.valueAsNumber,output=fields?.output.valueAsNumber;
+    const total=inRange(prompt,limit.promptTokens)&&inRange(output,limit.generateTokens)?prompt+output:null;
+    if(fields){
+      const summary=total===null?"Enter valid prompt and output lengths to see their total."
+        :"Entered workload: "+number(total)+" tokens (prompt + requested output).";
+      if(fields.summary.textContent!==summary)fields.summary.textContent=summary;
+    }
+    if(!checkCorrection||!contextCorrection)return;
+    // Incomplete input still belongs to the ordinary field validation.
+    const current=target();
+    if(!current||total===null)error(null,true);
+    else if(total>workloadBudget(current))error(contextCorrectionMessage(current),true);
     else error(null);
   }
   function write(name,value){
     const box=get(name);if(box&&box.textContent!==value)box.textContent=value;
   }
   const status=message=>write("status",message);
-  function presentProfile(target,message){
+  function presentProfile(target,message,active){
     if(!sameVisit(mount)||!sameTarget(target))return false;
-    mount.profileResult=target;
+    mount.profileResult={target,active};
     write("profile-result",message);
     return true;
   }
-  function reconcileProfileResult(){
-    if(!mount.profileResult||sameTarget(mount.profileResult))return;
-    mount.profileResult=null;
-    write("profile-result",document.activeElement===get("profile-result")
-      ?"The verified benchmark setup changed. Review the current target before changing a profile.":"");
+  function reconcileProfileResult(knownProfiles){
+    const shown=mount.profileResult;
+    if(!shown)return;
+    if(!sameTarget(shown.target)){
+      mount.profileResult=null;
+      write("profile-result",document.activeElement===get("profile-result")
+        ?"The verified benchmark setup changed. Review the current target before changing a profile.":"");
+    } else if(knownProfiles&&shown.active!==undefined&&
+        !sameProfile(appliedProfile(shown.target)?.active??null,shown.active)){
+      mount.profileResult=null;
+      write("profile-result","The earlier confirmation no longer describes the current session profile. Review the current setup.");
+    }
+  }
+  function acceptProfileInvalidation(current){
+    // A positive native receipt is scoped to this exact reviewed generation.
+    if(!inventory.some(entry=>matchesReportTarget(entry,current)))return;
+    profiles=profiles.filter(entry=>!profileMatches(entry,current));
+    if(presentProfile(current,"The runtime withdrew the previous session profile. Review a new comparable benchmark before applying one."))
+      syncProfile();
   }
   const disabled=(node,value)=>{if(node && node.disabled!==value)node.disabled=value;};
   function supported() {return target()?.parameters.find(entry=>entry.parameter===param);}
-  function updateForm() {
+  function updateForm(knownProfiles=false) {
     const node=get("form-slot");
     if (!node) return;
-    reconcileProfileResult();
+    reconcileProfileResult(knownProfiles);
     const current=target();
     const place=document.activeElement;
     const focusKey=node.contains(place)?place.id:null;
     if(!current) {
+      mount.workloadFields=null;mount.noWorkload=false;
       node.innerHTML='<section class="surface tuning-panel"><h2>No eligible local benchmark</h2><p>'
         +esc(loaded?(reasons[unavailable]??reasons.noVerifiedTarget):"Looking for a verified local runtime and model…")+'</p>'
         +'<p class="quiet">An installed runtime alone is not enough. Tuning never attaches to a running chat service or downloads model files.</p>'
         +'<div class="actions">'+refresh()+'</div></section>';
       sync();return;
     }
-    const quick=quickWorkload(current.maxContextTokens),workload=draft??quick;
+    const quick=quickWorkload(workloadBudget(current)),workload=draft??quick??emptyWorkload;
     const declaration=supported();
     const listed=s=>current.baseline.settings.find(entry=>entry.parameter===s)?.value;
     const available=declaration?.values.filter(value=>value!==listed(param))??[];
@@ -317,13 +400,14 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
         +'<input required type="number" id="tuning-'+key+'" min="'+min+'" max="'+max+'" value="'+esc(workload[key])+'"></label>').join("")
       +'<label for="tuning-mode">Test type<select id="tuning-mode">'+option("baseline","Baseline only",mode)
       +(current.parameters.length?option("sweep","Compare eligible settings",mode):"")+'</select></label></div>'
-      +'<p class="quiet">'+esc(current.runtime)+" · "+esc(current.device)+". The reviewed setup requested "+current.maxContextTokens
-        +' context tokens. For this review, prompt and output together have a '+(current.maxContextTokens-1)
-        +'-token limit, leaving the final slot free. The worker may allocate fewer tokens.</p>'
-      +'<p class="quiet" id="tuning-quick-workload">'+(quick===standardWorkload?"Quick baseline: ":"Compact quick baseline: ")
-        +quick.promptTokens+' prompt tokens, '+quick.generateTokens+(quick.generateTokens===1?' output token':' output tokens')
-        +' and '+quick.repeats+' measured repeats. Reset uses these values; manual edits stay when you switch or refresh models.'
-        +(quick.generateTokens===1?' One output token cannot show sustained throughput.':'')+'</p>'
+      +'<p class="quiet">'+esc(current.runtime)+" · "+esc(current.device)+'</p>'
+      +'<p class="quiet" id="tuning-workload-total"></p>'+contextFacts(current,"form")
+      +'<p class="quiet" id="tuning-quick-workload">'+(quick
+        ?(quick===standardWorkload?"Quick baseline: ":"Compact quick baseline: ")
+          +quick.promptTokens+' prompt tokens, '+quick.generateTokens+(quick.generateTokens===1?' output token':' output tokens')
+          +' and '+quick.repeats+' measured repeats. Reset uses these values; manual edits stay when you switch or refresh models.'
+          +(quick.generateTokens===1?' One output token cannot show sustained throughput.':'')
+        :'The minimum workload is '+minimumWorkload+' tokens for prompt and output. Choose another verified model or review a new setup in Inference services. Your edits are kept.')+'</p>'
       +(mode==="sweep"?'<div class="tuning-sweep"><label for="tuning-parameter">Settings to vary<select id="tuning-parameter">'
         +current.parameters.map(entry=>option(entry.parameter,parameters[entry.parameter],param)).join("")
         +'</select></label><fieldset><legend>Choose up to three eligible alternatives</legend>'
@@ -333,6 +417,9 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       +'<div class="actions">'+action("preview","Review benchmark","primary")+action("defaults","Reset to quick baseline")+refresh()+'</div>'
       +'<h3>Session profile</h3><p id="tuning-profile-settings"></p><p class="quiet">A confirmed profile is for the next matching app-owned launch from this stopped setup. Different launch settings do not use it; a new stopped setup or an app restart invalidates it. It cannot change a running service.</p>'
       +'<div id="tuning-profile-action"></div></section>';
+    mount.workloadFields={summary:get("workload-total"),prompt:get("promptTokens"),output:get("generateTokens")};
+    mount.noWorkload=quick===null;
+    reconcileWorkload(false);
     syncProfile();
     if(focusKey) get(focusKey.slice("tuning-".length))?.focus({preventScroll:true});
     sync();
@@ -340,7 +427,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   function syncProfile() {
     const current=target(), slot=get("profile-action");
     if(!current||!slot)return;
-    const profile=profiles.find(entry=>entry?.targetId===current.id&&same(entry.fingerprint,current.fingerprint));
+    const profile=appliedProfile(current);
     write("profile-settings",settings(profile?.active));
     // A confirmed change only revises these profile facts. Neither the
     // Workload form nor the existing benchmark report has changed.
@@ -354,8 +441,12 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     const checking=pending?.kind==="preview"||pending?.kind==="inventory"?pending.origin:null;
     // Keep the exact action keyboard-reachable while its read is pending.
     // The existing pending guard still rejects all duplicate activations.
-    primary.querySelectorAll("input,select,button").forEach(node=>disabled(node,node!==checking&&
-      (localLock||Boolean(context.blocked&&node.dataset.tuningAction!=="refresh"))));
+    const {noWorkload}=mount;
+    primary.querySelectorAll("input,select,button").forEach(node=>{
+      const name=node.dataset.tuningAction;
+      disabled(node,node!==checking&&(localLock||Boolean(context.blocked&&name!=="refresh")
+        ||noWorkload&&(name==="preview"||name==="defaults")));
+    });
     const results=get("results");
     results.querySelectorAll("button").forEach(node=>disabled(node,node!==checking&&(localLock||Boolean(context.blocked))));
     const busyNotice=get("workstation-busy"),message=context.blockedReason||workstationBusy;
@@ -404,7 +495,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     node.innerHTML='<h2 tabindex="-1" id="tuning-review-title">'+title+'</h2><p>'+esc(plan.target.model)
       +' · '+esc(backendName[plan.target.backend])+' · '+esc(plan.target.device)+'</p>'+body
       +'<p class="quiet">'+(kind==="run"?"This starts a separate worker with the approved local model. It will not stop, reuse or change your service.":"This changes the next matching app-owned launch only. No running service or user file changes.")+'</p>'
-      +(kind==="run"?renderMemoryReview(memory):"")
+      +(kind==="run"?contextFacts(plan.target,"review")+renderMemoryReview(memory):"")
       +(kind==="run"?'<p class="quiet">Finish any install or update you already opened in a terminal before starting. Desktop cannot see when an external terminal finishes.</p>':"")
       +'<div class="actions">'+action("dismiss","Cancel review")+action("confirm",kind==="run"?"Start reviewed benchmark":kind==="revert"?"Revert for future launch":"Apply for future launch","primary")+'</div>';
     // Move directly from an owned trigger, before locking it for review.
@@ -420,7 +511,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       +'<p class="quiet">Requested workload: '+promptTokens+' prompt tokens and '+generateTokens
         +(generateTokens===1?' output token. One-token results cannot show sustained throughput.':' output tokens. Rates describe requests of these lengths only.')
         +(generateTokens>1&&promptTokens+generateTokens<standardContext?' Short requests do not establish sustained throughput.':'')+'</p>'
-      +tradeoffs(readings)
+      +contextFacts(receipt.target,"result")+tradeoffs(readings)
       +'<details><summary>Exact model, runtime, hardware and environment fingerprints</summary><dl class="tuning-fingerprint">'
       +fingerprints.map(key=>'<div><dt>'+fingerprintLabels[key]+'</dt><dd><code>'+esc(receipt.target.fingerprint[key])+'</code></dd></div>').join("")+'</dl>'
       +'<p class="quiet">The model receipt identifies the source revision and file manifest. The runtime checks each model file separately; this digest is not a weight-file hash.</p></details>'
@@ -429,8 +520,11 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       +readings.map((reading,index)=>{const {entry,complete}=reading;return '<article class="tuning-case"'
         +(entry.kind==="candidate"&&complete?' data-tuning-profile-candidate="'+index+'"':"")+'><h3>'+esc(cases[entry.kind]??"Case")+' · '+esc(statuses[entry.status]??"Not verified")
         +'</h3><p>'+esc(settings(entry.profile))+'</p><p class="quiet">'+entry.samples.length+' of '+receipt.workload.repeats+' measured samples.'
-        +(entry.effectiveContextTokens!==null?' Worker reported '+number(entry.effectiveContextTokens)+' context tokens for the verified requests.':'')
-        +(entry.reason?" "+esc(reasons[entry.reason]??"The worker did not return a verified result."):"")
+        +(entry.effectiveContextTokens!==null?' Worker reported '+number(entry.effectiveContextTokens)
+          +' context tokens per slot for requests already verified in this case.':'')
+        +(entry.reason?" "+esc(entry.status==="skipped"&&contextFailures.has(entry.reason)
+          ?"Not run after the context check stopped the benchmark."
+          :reasons[entry.reason]??"The worker did not return a verified result."):"")
         +(!complete&&entry.status==="completed"?" Not comparable at the requested token lengths or baseline.":"")+'</p>'
         +(entry.kind==="baseline"?"":comparison(reading,readings[0]))+metricMarkup(entry)+evidenceSamples(entry)
         +'</article>';}).join("");
@@ -480,26 +574,33 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   }
   async function load(origin=null){
     if(busy()||review||!sameVisit(mount))return;
-    const reading=pending={kind:"inventory",view:mount,origin};
+    const reading=pending={kind:"inventory",view:mount,origin,scope:context.targetLabel};
     const currentRead=()=>pending===reading&&sameVisit(reading.view);
-    let accepted=false;
+    let accepted=false,knownProfiles=false;
     origin?.setAttribute("aria-disabled","true");
     sync();status("Checking eligible models…");
     // Do not withdraw a still-true alert for the currently displayed form.
-    if(!contextCorrection||errorMessage!==overflowMessage)error(null,contextCorrection);
+    const current=target();
+    if(!contextCorrection||!current||errorMessage!==contextCorrectionMessage(current))error(null,contextCorrection);
     try {
       const response=await invoke("inference_tuning_inventory");
       if(!currentRead())return;
       if(!Array.isArray(response?.targets)||response.targets.length>32||!response.targets.every(usableTarget))
         throw new Error("The local runtime did not return verified benchmark targets.");
+      if(response.evaluationOnlyTarget!=null&&reading.scope!==context.targetLabel)
+        throw new Error("The evaluation setup changed while checking eligible models. Refresh the current setup.");
+      evaluationOnly=evaluationTargetFrom(response);
       inventory=response.targets;unavailable=response.unavailable;
-      profiles=Array.isArray(response.profiles)?response.profiles.slice(0,32):[];
+      const receipts=Array.isArray(response.profiles)?response.profiles.slice(0,32):[];
+      profiles=receipts.filter(entry=>id(entry?.targetId)&&same(entry.fingerprint,entry.fingerprint)&&
+        entry.active!==null&&sameProfile(entry.active,entry.active)&&typeof entry.canRevert==="boolean");
+      knownProfiles=response.unavailable===null&&Array.isArray(response.profiles)&&profiles.length===response.profiles.length;
       if(!target()) selected=inventory[0]?.id??"";
       const latest=response.latestProfileRunId;
       latestProfileRunId=response.unavailable===null&&(latest===null||id(latest))?latest:undefined;
       setParameter();accepted=true;
     } catch(cause){if(currentRead()){
-      inventory=[];profiles=[];latestProfileRunId=undefined;unavailable="invalidEvidence";error(text(cause),contextCorrection);
+      inventory=[];evaluationOnly=null;profiles=[];latestProfileRunId=undefined;unavailable="invalidEvidence";error(text(cause),contextCorrection);
     }}
     finally {
       const deliver=currentRead();
@@ -507,8 +608,8 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       if(deliver){
         const owned=origin!==null&&document.activeElement===origin&&document.hasFocus();
         loaded=true;status("");
-        updateForm();
-        if(accepted)reconcileContextCorrection();
+        updateForm(knownProfiles);
+        if(accepted&&contextCorrection)reconcileWorkload();
         showReport();
         // Replacing the form may dispose the focused Refresh button even
         // after an empty result or a failure. Only its owner gets a handoff.
@@ -531,8 +632,9 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       if(!field?.reportValidity()||!inRange(value,range))return null;
       result[key]=value;
     }
-    if(!fitsContext(result.promptTokens,result.generateTokens,target().maxContextTokens)) {
-      error(overflowMessage,true);return null;
+    const current=target();
+    if(result.promptTokens+result.generateTokens>workloadBudget(current)) {
+      error(contextCorrectionMessage(current),true);return null;
     }
     return result;
   }
@@ -564,7 +666,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
         (kind==="run"&&(!Array.isArray(plan.cases)||!(plan.cases.length>=1&&plan.cases.length<=5)||!workloadMatches(plan.workload,request.workload)))) {
         throw new Error("The benchmark preview was not for this verified model and runtime.");
       }
-      if(kind==="run"&&plan.target.maxContextTokens!==current.maxContextTokens)
+      if(!sameContext(plan.target,current))
         throw new Error("The benchmark context changed before review. Refresh eligible models and review the current setup.");
       const memory=kind==="run"?memoryFacts(plan.memory,current.modelFileBytes):null;
       if(kind==="run"&&(!memory||plan.target.modelFileBytes!==current.modelFileBytes))
@@ -585,7 +687,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   async function confirm(){
     if(!review||busy()||context.blocked||!sameVisit(mount))return;
     const {plan,kind,memory,memoryAcknowledged}=review;
-    if(!sameTarget(plan.target)||memory?.requiresAcknowledgement&&!memoryAcknowledged)return;
+    if(!matchesReportTarget(target(),plan.target)||memory?.requiresAcknowledgement&&!memoryAcknowledged)return;
     const transfer=ownsReviewFocus();
     review=null;error(null);
     if(kind==="run"){
@@ -608,7 +710,8 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
         const response=await invoke("inference_tuning_run",{planId:plan.id,confirmed:true,memoryAcknowledged,progress});
         if(response?.id!==plan.id||!usableTarget(response?.target)||!same(response.target.fingerprint,plan.target.fingerprint)||
           response.target.id!==plan.target.id||response.target.backend!==plan.target.backend||response.target.modelFileBytes!==plan.target.modelFileBytes||
-          response.target.maxContextTokens!==plan.target.maxContextTokens||typeof response.cancelled!=="boolean"||
+          !sameContext(response.target,plan.target)||typeof response.cancelled!=="boolean"||
+          response.invalidatedProfile!==undefined&&typeof response.invalidatedProfile!=="boolean"||
           !Array.isArray(response.cases)||response.cases.length!==plan.cases.length||!workloadMatches(response.workload,plan.workload)||
           !response.cases.every((entry,index)=>entry&&entry.kind===plan.cases[index]?.kind&&Object.hasOwn(statuses,entry.status)&&
             sameProfile(entry.profile,plan.cases[index].profile)&&typeof entry.comparable==="boolean"&&
@@ -618,6 +721,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
           throw new Error("No benchmark report could be verified for this plan.");
         }
         report=response;
+        if(response.invalidatedProfile===true)acceptProfileInvalidation(response.target);
         latestProfileRunId=!response.cancelled&&response.cases.some(entry=>isProfileCandidate(entry,response.workload))?response.id:null;
         completed=true;announce(response.cancelled?"Benchmark canceled.":"Benchmark report is ready.");
       } catch(cause){error(text(cause));}
@@ -644,7 +748,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       const destination=transfer?get("profile-result"):null;
       destination?.focus({preventScroll:true});
       showReview();revealFocus(destination);changed();
-      let outcome;
+      let outcome,active;
       try {
         const applied=await invoke("inference_tuning_profile_apply",{planId:plan.id,confirmed:true});
         if(applied?.targetId!==plan.target.id||!same(applied.fingerprint,plan.target.fingerprint))
@@ -653,11 +757,12 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
           throw new Error("The runtime did not confirm the reviewed profile settings.");
         profiles=profiles.filter(entry=>entry?.targetId!==applied.targetId);
         if(applied.active)profiles.push(applied);
+        active=applied.active;
         outcome=kind==="revert"?"Reverted the session profile.":"Applied the profile for the next matching app-owned launch.";
       } catch(cause){outcome="Could not change the profile. "+text(cause);}
       finally {
         pending=null;
-        if(presentProfile(applying.target,outcome))syncProfile();
+        if(presentProfile(applying.target,outcome,active))syncProfile();
         else announce(outcome);
         if(sameVisit(mount))sync();
         changed();
@@ -703,7 +808,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   }
   function editWorkload(key,value) {
     const current=target();if(!current)return;
-    draft??={...quickWorkload(current.maxContextTokens)};
+    draft??={...(quickWorkload(workloadBudget(current))??emptyWorkload)};
     draft[key]=value;
   }
   function input(event){
@@ -717,7 +822,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     const field=event.target,key=field.id.slice("tuning-".length),value=field.value;
     if(Object.hasOwn(limit,key)){
       editWorkload(key,value);
-      if(key==="promptTokens"||key==="generateTokens")reconcileContextCorrection();
+      if(key==="promptTokens"||key==="generateTokens")reconcileWorkload();
       return;
     }
     if(key==="pattern"){if(["prose","code","table"].includes(value))editWorkload(key,value);return;}
@@ -737,7 +842,10 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     const changedScope=context.targetLabel!==next.targetLabel;
     context=next;
     if(!sameVisit(mount))return;
-    if(changedScope)get("target-scope").textContent=next.targetLabel??"";
+    if(changedScope){
+      evaluationOnly=null;
+      get("target-scope").textContent=next.targetLabel??"";
+    }
     if(next.blockedReason&&review){dismiss();return;}
     sync();
     if(wasBlocked&&!next.blocked&&!busy()&&!review)void load();
@@ -767,7 +875,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     },
     unmount(){
       if(!mount)return;
-      mount.events.abort();mount=null;
+      mount.events.abort();mount=null;evaluationOnly=null;
       evaluation.unmount();
       review=null;
       if(pending?.kind!=="apply")pending=null;

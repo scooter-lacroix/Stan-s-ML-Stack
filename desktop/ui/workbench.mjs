@@ -1,5 +1,5 @@
 import {esc} from "./text.mjs";
-import {isVerificationEvidence} from "./reports.mjs";
+import {componentSummary,isVerificationEvidence} from "./reports.mjs";
 
 export const firstAnswerPrompt="Explain how the CPU and GPU share work during local language-model inference. Use one example.";
 export const inferenceCleanupInstruction="Desktop is confirming that inference work from the previous view stopped. Open Inference services to check the result.";
@@ -19,12 +19,14 @@ export function guideControls(steps, current, pickerId, pauseButton) {
 // Only bounded observations cross between routes. Raw reports stay on Checks.
 export function observedCheck(label, outcome, mode, parsed) {
   const verified=isVerificationEvidence(outcome,parsed) && parsed.items.length>0 && ["core","enhanced"].includes(mode);
+  const scoped=verified?componentSummary(parsed):null;
   return {activity:{label,detail:outcome.cancelled||outcome.error?.kind==="canceled"?"Cancelled."
     :outcome.error?.kind==="timeout"?"Timed out. Open System checks for the result."
+    :scoped?scoped.summary
     :verified?parsed.detected+" detected · "+parsed.missing+" not detected."
     :outcome.ok===true&&parsed?.success!==false?"Command finished. See System checks for its output."
     :"Check did not pass. See System checks for details."},
-    inventory:verified?{detected:parsed.detected,total:parsed.items.length,items:parsed.items,label:parsed.detected+" detected",detail:parsed.missing+" not detected in the "+(mode==="core"?"core":"enhanced")+" verification. This is the last check, not a live inventory."}:null};
+    inventory:verified?{detected:parsed.detected,total:parsed.items.length,items:parsed.items,label:scoped?scoped.title:parsed.detected+" detected",detail:scoped?scoped.summary+" Last CLI check, not live inventory.":parsed.missing+" not detected in the "+(mode==="core"?"core":"enhanced")+" verification. This is the last check, not a live inventory."}:null};
 }
 export const noInventory=()=>({label:"Not checked yet",detail:"The catalog lists available software, not what is installed. Run a read-only check to see what this machine reports."});
 export const noActivity=()=>({label:"No checks yet",detail:"Completed check results appear here for this target during this session."});

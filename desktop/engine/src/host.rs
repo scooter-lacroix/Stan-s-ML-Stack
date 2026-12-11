@@ -479,11 +479,25 @@ async fn verify_install_contracts(
     Ok(())
 }
 
+// The native GUI and the CLI intentionally share this prefix. The legacy bulk
+// updater can select a different release/source build, so don't hand the exact
+// Desktop owner runtime to it even if the earlier review was stale or bypassed.
+fn preserve_owner_runtime(host: Host, request: &HostActionRequest) -> Result<(), String> {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && host == Host::Linux
+        && matches!(request, HostActionRequest::Update{components} if components.iter().any(|id| id=="llama-cpp"))
+    {
+        return Err("Review Rusty Llama in its component inspector. Deselect it before reviewing other bulk updates; no selection was dropped or launched.".into());
+    }
+    Ok(())
+}
+
 pub async fn preview_host_action(
     host: Host,
     reviewed_wsl: Option<&WslApproval>,
     request: &HostActionRequest,
 ) -> Result<HostActionPlan, String> {
+    preserve_owner_runtime(host, request)?;
     let mut plan = describe_host_action(request)?;
     if matches!(plan.disposition, Disposition::Terminal) {
         let target = host.action_target(reviewed_wsl).await?;
@@ -508,6 +522,7 @@ pub async fn open_host_terminal(
     confirmed: bool,
     reviewed: HostActionTarget,
 ) -> Result<crate::terminal::Terminal, String> {
+    preserve_owner_runtime(host, &request)?;
     let arguments = request.terminal_arguments(confirmed)?;
     let current = host.action_target(reviewed_wsl).await?;
     current.confirm(Some(&reviewed))?;

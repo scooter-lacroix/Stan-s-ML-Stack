@@ -62,6 +62,8 @@ fn target() -> Target {
             environment_sha256: "d".repeat(64),
         },
         max_context_tokens: 512,
+        observed_slot_context_tokens: None,
+        model_training_context_tokens: None,
         model_file_bytes: FIXTURE_FILE_BYTES,
         baseline: Profile {
             settings: vec![Setting {
@@ -171,7 +173,7 @@ impl TuningBackend for Fixture {
             }
             Ok(Inventory {
                 targets: vec![self.target.lock().unwrap().clone()],
-                unavailable: None,
+                ..Inventory::default()
             })
         })
     }
@@ -1096,4 +1098,250 @@ async fn measured_and_baseline_repeat_capacities_remain_one_cohort() {
                     && entry.comparable));
         }
     }
+}
+
+#[tokio::test]
+async fn witnessed_slot_and_trained_limit_are_checked_before_the_first_measurement() {
+    for (live, reason) in [
+        (2049, Unavailable::EffectiveContextChanged),
+        (4097, Unavailable::SlotContextInconsistent),
+    ] {
+        let fixture = Arc::new(Fixture::default());
+        {
+            let mut target = fixture.target.lock().unwrap();
+            target.max_context_tokens = 8192;
+            target.observed_slot_context_tokens = Some(2048);
+            target.model_training_context_tokens = Some(4096);
+        }
+        *fixture.effective_slots.lock().unwrap() = vec![Some(live)].into();
+        let engine = InferenceTuning::new(fixture.clone());
+        let reviewed = request();
+        let plan = engine.preview(reviewed.clone()).await.unwrap();
+        let report = engine.run(&plan.id, true, false, &|_| {}).await.unwrap();
+        assert_eq!(report.workload, reviewed.workload);
+        assert_eq!(report.cases[0].status, CaseStatus::Failed);
+        assert_eq!(report.cases[0].reason, Some(reason));
+        assert!(report.cases[0].samples.is_empty());
+        assert_eq!(report.cases[0].effective_context_tokens, None);
+        assert!(!report.cases[0].comparable);
+        let events = fixture.events.lock().unwrap();
+        assert!(!events.contains(&Event::Measure));
+        assert!(events.contains(&Event::Stop));
+    }
+}
+
+#[tokio::test]
+async fn pinned_training_cap_blocks_impossible_workload_before_prepare() {
+    let fixture = Arc::new(Fixture::default());
+    {
+        let mut target = fixture.target.lock().unwrap();
+        target.max_context_tokens = 8192;
+        target.model_training_context_tokens = Some(2048);
+    }
+    let tuning = InferenceTuning::new(fixture.clone());
+    let mut request = request();
+    request.workload.prompt_tokens = 1983;
+    let allowed = tuning.preview(request.clone()).await.unwrap();
+    assert_eq!(allowed.workload, request.workload);
+    assert_eq!(allowed.target.observed_slot_context_tokens, None);
+    assert_eq!(allowed.target.model_training_context_tokens, Some(2048));
+
+    request.workload.prompt_tokens = 1984;
+    assert!(tuning.preview(request.clone()).await.is_err());
+    // A rejected replacement review cannot fall back to the older plan.
+    assert!(tuning.run(&allowed.id, true, false, &|_| {}).await.is_err());
+    fixture.target.lock().unwrap().model_training_context_tokens = Some(17);
+    request.workload.prompt_tokens = 16;
+    request.workload.generate_tokens = 1;
+    assert!(tuning.preview(request).await.is_err());
+    assert_eq!(fixture.prepares.load(Ordering::Relaxed), 0);
+    assert!(fixture.events.lock().unwrap().is_empty());
+}
+
+async fn establish_profile_and_restore_link(tuning: &InferenceTuning, fixture: &Fixture) -> Target {
+    let seeded_target = {
+        let mut target = fixture.target.lock().unwrap();
+        target.max_context_tokens = 8192;
+        target.model_training_context_tokens = Some(4096);
+        target.clone()
+    };
+    // Simulate missing Ready capacity, followed by a genuinely admitted
+    // per-shot capacity in the first four-case, four-shot sweep.
+    fixture
+        .effective_slots
+        .lock()
+        .unwrap()
+        .extend([Some(2048); 16]);
+    let running = tuning.preview(request()).await.unwrap();
+    let report = tuning.run(&running.id, true, false, &|_| {}).await.unwrap();
+    assert!(!report.invalidated_profile);
+    for selected in [1, 2] {
+        let profile = tuning
+            .profile_preview(ProfileRequest::UseCandidate {
+                run_id: report.id.clone(),
+                case_index: selected,
+            })
+            .await
+            .unwrap();
+        let applied = tuning.profile_apply(&profile.id, true).await.unwrap();
+        assert!(applied.can_revert);
+    }
+    let rollback = tuning
+        .profile_preview(ProfileRequest::Revert {
+            target_id: seeded_target.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rollback.after.unwrap().value(Parameter::CpuThreads),
+        Some(2)
+    );
+    fixture.events.lock().unwrap().clear();
+    seeded_target
+}
+
+#[tokio::test]
+async fn attested_context_conflict_retires_exact_override_and_rollback() {
+    for (observed, bad_capacity, cleanup_failed, reason) in [
+        (None, 2049, false, Unavailable::EffectiveContextChanged),
+        (None, 4097, false, Unavailable::SlotContextInconsistent),
+        (None, 192, false, Unavailable::EffectiveContextTooSmall),
+        (
+            Some(2048),
+            2049,
+            false,
+            Unavailable::EffectiveContextChanged,
+        ),
+        (None, 2049, true, Unavailable::WorkerUnavailable),
+    ] {
+        let fixture = Arc::new(Fixture::default());
+        fixture.target.lock().unwrap().observed_slot_context_tokens = observed;
+        let tuning = InferenceTuning::new(fixture.clone());
+        let profile_target = establish_profile_and_restore_link(&tuning, &fixture).await;
+        assert!(tuning.profile_for(&profile_target).is_some());
+
+        fixture
+            .effective_slots
+            .lock()
+            .unwrap()
+            .push_back(Some(bad_capacity));
+        fixture.fail_stop.store(cleanup_failed, Ordering::Relaxed);
+        let plan = tuning.preview(request()).await.unwrap();
+        let report = tuning.run(&plan.id, true, false, &|_| {}).await.unwrap();
+        assert_eq!(report.cases[0].reason, Some(reason));
+        assert!(report.invalidated_profile);
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["invalidatedProfile"],
+            true
+        );
+        assert!(report.cases.iter().all(|case| !case.comparable));
+        assert_eq!(
+            *fixture.events.lock().unwrap(),
+            [Event::Start(4), Event::Stop]
+        );
+        assert!(tuning.profile_for(&profile_target).is_none());
+        let state = tuning.workspace().await;
+        assert!(state.profiles.is_empty());
+        assert_eq!(state.latest_profile_run_id, Some(None));
+        assert!(tuning
+            .profile_preview(ProfileRequest::Revert {
+                target_id: profile_target.id.clone(),
+            })
+            .await
+            .is_err());
+        assert!(tuning
+            .profile_preview(ProfileRequest::UseCandidate {
+                run_id: report.id,
+                case_index: 1,
+            })
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn larger_workload_cancel_pressure_or_another_generation_keeps_the_exact_profile() {
+    let fixture = Arc::new(Fixture::default());
+    let tuning = Arc::new(InferenceTuning::new(fixture.clone()));
+    let profile_target = establish_profile_and_restore_link(&tuning, &fixture).await;
+    let mut larger = request();
+    larger.workload.prompt_tokens = 2000;
+    fixture
+        .effective_slots
+        .lock()
+        .unwrap()
+        .push_back(Some(2048));
+    let plan = tuning.preview(larger).await.unwrap();
+    let report = tuning.run(&plan.id, true, false, &|_| {}).await.unwrap();
+    assert_eq!(
+        report.cases[0].reason,
+        Some(Unavailable::EffectiveContextTooSmall)
+    );
+    assert!(!report.invalidated_profile);
+    assert!(tuning.profile_for(&profile_target).unwrap().can_revert);
+
+    fixture.effective_slots.lock().unwrap().push_back(Some(1));
+    let plan = tuning.preview(request()).await.unwrap();
+    let report = tuning.run(&plan.id, true, false, &|_| {}).await.unwrap();
+    assert_eq!(
+        report.cases[0].reason,
+        Some(Unavailable::EffectiveContextUnverified)
+    );
+    assert!(!report.invalidated_profile);
+    assert!(tuning.profile_for(&profile_target).unwrap().can_revert);
+
+    fixture
+        .per_case_memory
+        .lock()
+        .unwrap()
+        .push_back(MemoryState::Pressure);
+    let plan = tuning.preview(request()).await.unwrap();
+    let report = tuning.run(&plan.id, true, false, &|_| {}).await.unwrap();
+    assert_eq!(
+        report.cases[0].reason,
+        Some(Unavailable::MemoryReviewChanged)
+    );
+    assert!(!report.invalidated_profile);
+    assert!(tuning.profile_for(&profile_target).unwrap().can_revert);
+
+    fixture.block.store(true, Ordering::Relaxed);
+    fixture
+        .effective_slots
+        .lock()
+        .unwrap()
+        .push_back(Some(2048));
+    let plan = tuning.preview(request()).await.unwrap();
+    let cancelled = tuning
+        .run(&plan.id, true, false, &|progress| {
+            if matches!(progress.stage, Stage::WarmingUp) {
+                tuning.cancel(&plan.id);
+            }
+        })
+        .await
+        .unwrap();
+    assert!(cancelled.cancelled && !cancelled.invalidated_profile);
+    assert!(tuning.profile_for(&profile_target).unwrap().can_revert);
+    fixture.block.store(false, Ordering::Relaxed);
+
+    let mut next = profile_target.clone();
+    next.id = "other-owned-generation".to_owned();
+    next.observed_slot_context_tokens = Some(2048);
+    *fixture.target.lock().unwrap() = next.clone();
+    *fixture.effective_slots.lock().unwrap() = [Some(4097)].into();
+    let plan = tuning
+        .preview(RunRequest {
+            target_id: next.id.clone(),
+            ..request()
+        })
+        .await
+        .unwrap();
+    let report = tuning.run(&plan.id, true, false, &|_| {}).await.unwrap();
+    assert_eq!(
+        report.cases[0].reason,
+        Some(Unavailable::SlotContextInconsistent)
+    );
+    assert!(!report.invalidated_profile);
+    assert!(tuning.workspace().await.profiles.is_empty());
+    assert!(tuning.profile_for(&next).is_none());
+    assert!(tuning.profile_for(&profile_target).unwrap().can_revert);
 }

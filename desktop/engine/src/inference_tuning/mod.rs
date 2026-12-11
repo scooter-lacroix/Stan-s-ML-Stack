@@ -137,6 +137,8 @@ pub struct ProfilePlan {
     pub action: ProfileAction,
     pub before: Option<Profile>,
     pub after: Option<Profile>,
+    #[serde(skip)]
+    effective_context_tokens: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -167,6 +169,7 @@ struct Applied {
     active: Profile,
     previous: Option<Profile>,
     can_revert: bool,
+    effective_context_tokens: u32,
 }
 
 impl Applied {
@@ -389,10 +392,13 @@ impl InferenceTuning {
         if !confirmed || !valid_id(id) {
             return Err("Review and confirm an actual benchmark plan first.".into());
         }
-        let (plan, memory, mut cancel, _active) = {
+        let (plan, memory, applied_context, mut cancel, _active) = {
             let mut state = self.state()?;
             let memory = state.reviewed_run(id, memory_acknowledged)?;
             let plan = state.run_plan.take().ok_or("The benchmark plan expired.")?;
+            let applied_context = state
+                .applied_for(&plan.target)
+                .map(|entry| entry.effective_context_tokens);
             let (signal, cancel) = watch::channel(false);
             state.active = Some((id.to_owned(), signal));
             state.recent = None;
@@ -400,7 +406,7 @@ impl InferenceTuning {
                 owner: self,
                 id: id.to_owned(),
             };
-            (plan, memory, cancel, active)
+            (plan, memory, applied_context, cancel, active)
         };
         let (current, resources) = tokio::select! {
             biased;
@@ -413,8 +419,27 @@ impl InferenceTuning {
         memory
             .accept_current(resources?)
             .map_err(|_| Unavailable::MemoryReviewChanged.to_string())?;
-        let report = runner::run(&*self.backend, plan, memory, &cancel, progress).await;
-        self.state()?.recent = Some(report.clone());
+        let (mut report, disputed_applied_context) = runner::run(
+            &*self.backend,
+            plan,
+            memory,
+            applied_context,
+            &cancel,
+            progress,
+        )
+        .await;
+        let mut state = self.state()?;
+        // The active run excludes concurrent profile reviews/mutations, but
+        // remove only a profile whose exact authority this run captured.
+        if disputed_applied_context
+            && state
+                .applied_for(&report.target)
+                .is_some_and(|entry| Some(entry.effective_context_tokens) == applied_context)
+        {
+            state.applied = None;
+            report.invalidated_profile = true;
+        }
+        state.recent = Some(report.clone());
         Ok(report)
     }
 
@@ -451,7 +476,7 @@ impl InferenceTuning {
         let id = state.finish_review(reservation)?;
         let applied = state.applied_for(&current);
         let before = applied.map(|entry| entry.active.clone());
-        let (action, after) = match request {
+        let (action, after, effective_context_tokens) = match request {
             ProfileRequest::UseCandidate { run_id, case_index } => {
                 let measured=state.recent.as_ref().filter(|run|run.target==current && run.id==run_id && !run.cancelled)
                     .and_then(|run|run.cases.get(case_index))
@@ -463,13 +488,27 @@ impl InferenceTuning {
                             .into(),
                     );
                 }
-                (ProfileAction::Apply, Some(measured.profile.clone()))
+                let effective = measured
+                    .effective_context_tokens
+                    .filter(|context| {
+                        applied.is_none_or(|prior| prior.effective_context_tokens == *context)
+                    })
+                    .ok_or_else(|| Unavailable::EffectiveContextUnverified.to_string())?;
+                (
+                    ProfileAction::Apply,
+                    Some(measured.profile.clone()),
+                    effective,
+                )
             }
             ProfileRequest::Revert { .. } => {
                 let prior = applied
                     .filter(|entry| entry.can_revert)
                     .ok_or("No current profile can be reverted for this target.")?;
-                (ProfileAction::Revert, prior.previous.clone())
+                (
+                    ProfileAction::Revert,
+                    prior.previous.clone(),
+                    prior.effective_context_tokens,
+                )
             }
         };
         let plan = ProfilePlan {
@@ -478,6 +517,7 @@ impl InferenceTuning {
             action,
             before,
             after,
+            effective_context_tokens,
         };
         state.profile_plan = Some(plan.clone());
         Ok(plan)
@@ -513,6 +553,7 @@ impl InferenceTuning {
             action,
             before,
             after,
+            effective_context_tokens,
             ..
         } = state
             .profile_plan
@@ -526,6 +567,7 @@ impl InferenceTuning {
             active,
             previous: if can_revert { before } else { None },
             can_revert,
+            effective_context_tokens,
         });
         Ok(ProfileState {
             target_id: selection.id,

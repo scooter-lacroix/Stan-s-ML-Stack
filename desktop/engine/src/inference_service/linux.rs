@@ -1,3 +1,4 @@
+pub(super) mod dependency_check;
 mod group;
 mod verification;
 
@@ -167,13 +168,13 @@ impl Runner<'_> {
                 }
                 _ = stop.wait_for(|stop| *stop) => return Ok(Exit::Requested),
                 result = &mut readiness, if starting => {
-                    result?;
+                    let observed_slot_context_tokens = result?;
                     capture.eligible.store(false, Ordering::Release);
                     while let Ok(line) = messages.try_recv() {
                         self.logs.push(line);
                     }
                     self.logs.truncated |= capture.dropped.load(Ordering::Relaxed);
-                    if !self.publish_ready(grant.clone()) {
+                    if !self.publish_ready(grant.clone(), observed_slot_context_tokens) {
                         return Ok(Exit::Requested);
                     }
                     starting = false;
@@ -192,7 +193,11 @@ impl Runner<'_> {
         }
     }
 
-    fn publish_ready(&self, grant: ReadyConnection) -> bool {
+    fn publish_ready(
+        &self,
+        mut grant: ReadyConnection,
+        observed_slot_context_tokens: Option<u32>,
+    ) -> bool {
         let mut current = self.lease.shared.lock();
         let Some(slot) = current
             .as_mut()
@@ -204,7 +209,8 @@ impl Runner<'_> {
             return false;
         }
         if slot.snapshots.borrow().purpose == super::Purpose::Interactive {
-            slot.ready_fingerprint = Some(grant.fingerprint.clone());
+            grant.observed_slot_context_tokens = observed_slot_context_tokens;
+            slot.ready_baseline = Some(grant.baseline_evidence(&self.lease.id));
         }
         slot.connection = Some(grant);
         slot.snapshots.send_modify(|s| {
@@ -283,13 +289,10 @@ impl Runner<'_> {
             slot.connection = None;
             slot.stop.send_replace(true);
             slot.cleanup_uncertain = cleanup_uncertain;
-            if phase == Phase::Stopped && !cleanup_uncertain {
-                if let Some(fingerprint) = slot.ready_fingerprint.take() {
-                    *self.lease.shared.last_ready_stop() = Some(super::StoppedServiceEvidence {
-                        service_id: self.lease.id.clone(),
-                        fingerprint: Arc::unwrap_or_clone(fingerprint),
-                    });
-                }
+            if let (Phase::Stopped, false, Some(baseline)) =
+                (phase, cleanup_uncertain, slot.ready_baseline.take())
+            {
+                *self.lease.shared.last_ready_stop() = Some(baseline);
             }
             slot.snapshots.send_modify(|s| {
                 s.revision += 1;
@@ -445,18 +448,23 @@ impl Prepared {
             lease.stop.clone(),
         )
         .map_err(|error| ServiceError::Failed(error.detail().into()))?;
+        let (model_training_context_tokens, model_training_context_unverified) =
+            self.model.model_training_context();
         let grant = ReadyConnection {
             backend: super::Backend::RustyLlama,
             fingerprint: Arc::new(ServiceFingerprint {
                 source_revision: RUSTY_LLAMA_SOURCE_REVISION,
                 artifact_sha256: RUSTY_LLAMA_ARCHIVE_SHA256,
                 model_id: self.model_id,
+                model_training_context_tokens,
+                model_training_context_unverified,
                 settings,
                 prompt_format: lease.prompt_format,
                 gpu_scope_sha256,
             }),
             grant: socket_grant,
             invalidation: lease.stop.clone(),
+            observed_slot_context_tokens: None,
         };
         let capture = Arc::new(Capture {
             eligible: AtomicBool::new(true),

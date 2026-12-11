@@ -1,7 +1,7 @@
 import {esc} from "./text.mjs";
 import {advancedInstallMarkup,mountAdvancedInstall,manualInstallHelp} from "./advanced-install.mjs";
 import {targetsByScope,validatedPlan} from "./host-plan.mjs";
-import {parseCheckResult} from "./reports.mjs";
+import {componentSummary,parseCheckResult} from "./reports.mjs";
 
 const modes = Object.freeze({
   core: ["Core checks", "--full", "Inspect the core software detected by the CLI."],
@@ -207,10 +207,11 @@ function parseStructured(request,outcome) {
   return null;
 }
 
-function resultsMarkup(data) {
-  if (data?.kind==="verify") return `<p>${data.detected} detected · ${data.missing} not detected</p>
+function resultsMarkup(data,canPrepare) {
+  if (data?.kind==="verify") return `<p>${componentSummary(data)?.summary??(data.detected+" detected · "+data.missing+" not detected")}</p>
     <ul class="host-op-results-list" aria-label="Verified components">${data.items.map(item=>
-      `<li><span>${esc(item.label)}</span><span>${item.installed?"Detected":"Not detected"}</span></li>`).join("")}</ul>`;
+      `<li><span>${esc(item.label)}</span><span>${item.installed?"Detected":"Not detected"}</span></li>`).join("")}</ul>`+(data.items.some(x=>x.legacyWrapper)
+      ?'<p class="host-op-note">“ML Stack Core” here means the optional historical Python wrapper, not an installed ROCm or modern ML stack.</p>'+(canPrepare?'<a href="#core-setup">Prepare a Python workspace</a>':''):'');
   if (data?.kind==="scan") {
     const count = data.items.length===data.total ? `${data.total} planned entries` : `${data.items.length} visible of ${data.total} planned entries`;
     return `<p>${count}. No updates were applied.</p>`+(data.items.length
@@ -227,6 +228,7 @@ const errorText = (error,fallback) => typeof error?.message==="string" && error.
   : typeof error==="string" && error ? error : fallback;
 const titleForResult = result => result.error?.kind==="canceled" ? "Cancelled"
   : result.error?.kind==="timeout" ? "Timed out"
+  : componentSummary(result.structured)?componentSummary(result.structured).title
   : result.structured?.kind==="verify" && result.structured.missing>0 ? "Components not detected"
   : result.structured?.kind==="benchmark" && !result.structured.success ? "Benchmark did not complete"
   : result.ok ? "Command finished" : "Check failed";
@@ -385,7 +387,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       <p><code>${esc(commandFor(result.request))}</code></p>
       <p class="host-op-note">${esc(outputMessage)}${Number.isInteger(result.exitCode) ? " Exit code: "+result.exitCode+"." : ""}</p>
       ${result.diagnosticsTruncated ? '<p class="host-op-note">CLI diagnostics exceeded the capture limit and are partial.</p>' : ""}
-      ${resultsMarkup(result.structured)}
+      ${resultsMarkup(result.structured,context.corePython===true&&context.scope==="linux")}
       ${result.output ? '<details class="host-op-raw" data-report-stream="output"><summary>Raw CLI output</summary></details>' : ""}
       ${result.diagnostics ? '<details class="host-op-raw" data-report-stream="diagnostics"><summary>CLI diagnostics</summary></details>' : ""}
       <div class="host-op-buttons">${button("retry","Run this check again")}</div>`;

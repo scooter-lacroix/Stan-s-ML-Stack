@@ -16,6 +16,7 @@ pub(super) struct FileChecks {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Runtime,
+    RuntimeDependencies,
     Model,
 }
 
@@ -158,6 +159,16 @@ mod tests {
             *canceled.borrow(),
             "abandonment closes the owned stop signal"
         );
+        let (owned, abort) = checks
+            .reserve::<()>(Kind::RuntimeDependencies, &original)
+            .ok()
+            .unwrap();
+        assert!(!checks.cancel(Kind::Runtime, &original, &owned.id));
+        assert!(!checks.cancel(Kind::RuntimeDependencies, &other, &owned.id));
+        assert!(!*abort.borrow());
+        assert!(checks.cancel(Kind::RuntimeDependencies, &original, &owned.id));
+        assert!(*abort.borrow());
+        drop(owned);
         lifetime.send_replace(true);
         assert!(checks.reserve::<()>(Kind::Model, &original).is_err());
     }

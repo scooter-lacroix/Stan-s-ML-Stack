@@ -1,6 +1,6 @@
 use super::{
-    CaseKind, CaseReport, CaseStatus, Plan, Progress, RequestCapacity, RunReport, Stage, Summary,
-    TuningBackend, TuningSweep, Unavailable, REQUEST_SECONDS, RUN_SECONDS, START_SECONDS,
+    Backend, CaseKind, CaseReport, CaseStatus, Plan, Progress, RequestCapacity, RunReport, Stage,
+    Summary, TuningBackend, TuningSweep, Unavailable, REQUEST_SECONDS, RUN_SECONDS, START_SECONDS,
 };
 use std::{future::Future, time::Duration};
 use tokio::{sync::watch, time::Instant};
@@ -86,12 +86,21 @@ impl RunWindow<'_> {
     }
 }
 
+/// A previously applied profile supplies an exact same-target cohort even if
+/// the Interactive Ready endpoint did not expose a slot. Retain positive
+/// contradictory evidence through cleanup without changing the public reason.
+struct Cohort {
+    expected: Option<u32>,
+    applied_context: Option<u32>,
+    disputed_applied: bool,
+}
+
 async fn case(
     sweep: &dyn TuningSweep,
     plan: &Plan,
     index: usize,
     window: RunWindow<'_>,
-    cohort: &mut Option<u32>,
+    cohort: &mut Cohort,
 ) -> CaseReport {
     let profile = &plan.cases[index].profile;
     let mut readings = Vec::with_capacity(usize::from(plan.workload.repeats));
@@ -123,19 +132,27 @@ async fn case(
                     let mut capacity = RequestCapacity::new(
                         plan.workload,
                         plan.target.max_context_tokens,
-                        *cohort,
+                        cohort.expected,
                     );
-                    let raw = bounded(
+                    if plan.target.backend == Backend::LlamaCpp {
+                        capacity = capacity
+                            .with_model_training_context(plan.target.model_training_context_tokens);
+                    }
+                    let result = bounded(
                         deadline,
                         window.cancel,
                         worker.measure(&mut capacity, window.cancel.clone(), deadline),
                     )
-                    .await?;
+                    .await;
+                    cohort.disputed_applied |= cohort
+                        .applied_context
+                        .is_some_and(|prior| capacity.disputes_applied_context(prior));
+                    let raw = result?;
                     let verified = capacity.verified_effective()?;
                     let measured = raw.checked(plan.workload)?;
-                    // The first admitted baseline warmup establishes the
-                    // required slot for subsequent requests and comparisons.
-                    cohort.get_or_insert(verified);
+                    // With neither a Ready slot nor a same-target applied
+                    // result, the admitted baseline warmup supplies the cohort.
+                    cohort.expected.get_or_insert(verified);
                     effective_context_tokens = Some(verified);
                     if trial != 0 {
                         readings.push(measured);
@@ -204,9 +221,10 @@ pub(crate) async fn run(
     backend: &dyn TuningBackend,
     plan: Plan,
     memory: crate::inference_service::MemoryApproval,
+    applied_context: Option<u32>,
     cancel: &watch::Receiver<bool>,
     progress: &(dyn Fn(Progress) + Send + Sync),
-) -> RunReport {
+) -> (RunReport, bool) {
     let window = RunWindow {
         deadline: Instant::now() + Duration::from_secs(RUN_SECONDS),
         cancel,
@@ -226,7 +244,11 @@ pub(crate) async fn run(
     )
     .await;
     let mut skip = prepared.as_ref().err().copied();
-    let mut cohort = None;
+    let mut cohort = Cohort {
+        expected: plan.target.observed_slot_context_tokens.or(applied_context),
+        applied_context,
+        disputed_applied: false,
+    };
     for (index, planned) in plan.cases.iter().enumerate() {
         if *cancel.borrow() {
             skip = Some(Unavailable::Cancelled);
@@ -258,6 +280,7 @@ pub(crate) async fn run(
                     | Unavailable::EffectiveContextUnverified
                     | Unavailable::EffectiveContextTooSmall
                     | Unavailable::EffectiveContextChanged
+                    | Unavailable::SlotContextInconsistent
                     | Unavailable::WorkerUnavailable
                     | Unavailable::Deadline
                     | Unavailable::Cancelled
@@ -271,8 +294,8 @@ pub(crate) async fn run(
     drop(prepared);
     let cancelled = *cancel.borrow();
     let matching = |entry: &CaseReport| {
-        cohort.is_some()
-            && entry.effective_context_tokens == cohort
+        cohort.expected.is_some()
+            && entry.effective_context_tokens == cohort.expected
             && entry.matching(plan.workload)
     };
     let comparable_baseline =
@@ -280,13 +303,18 @@ pub(crate) async fn run(
     for entry in &mut cases {
         entry.comparable = comparable_baseline && matching(entry);
     }
-    RunReport {
-        id: plan.id,
-        target: plan.target,
-        workload: plan.workload,
-        cancelled,
-        cases,
-    }
+    (
+        RunReport {
+            id: plan.id,
+            target: plan.target,
+            workload: plan.workload,
+            cancelled,
+            // Only the owner can say it actually retired profile state.
+            invalidated_profile: false,
+            cases,
+        },
+        cohort.disputed_applied,
+    )
 }
 
 pub(crate) fn lay_out(

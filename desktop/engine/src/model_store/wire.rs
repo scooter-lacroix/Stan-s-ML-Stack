@@ -304,6 +304,8 @@ pub struct VerifiedModel {
     pub(super) _files: Vec<VerifiedShard>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) chat_metadata: super::chat_metadata::ChatMetadata,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) training_context: super::gguf::TrainingContext,
 }
 
 /// Retains the actual read-only verified inode, not a path to reopen. On

@@ -21,6 +21,61 @@ pub enum Availability {
     Unsupported,
 }
 
+/// Read-only loader diagnosis. A positive result is not a launch grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeDependencyCheck {
+    pub state: RuntimeDependencyState,
+    pub missing_dependency: Option<RocmDependency>,
+}
+
+impl From<RuntimeDependencyState> for RuntimeDependencyCheck {
+    fn from(state: RuntimeDependencyState) -> Self {
+        Self {
+            state,
+            missing_dependency: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuntimeDependencyState {
+    ResolvedAtCheck,
+    MissingPinnedRuntime,
+    PinnedFilesUnverified,
+    MissingRocmDependency,
+    AbiVersionRejected,
+    Unverified,
+    Unsupported,
+}
+
+/// Never echo a loader-supplied name; only the pinned release roster is public.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RocmDependency {
+    #[serde(rename = "libhipblas.so.3")]
+    Hipblas,
+    #[serde(rename = "librocblas.so.5")]
+    Rocblas,
+    #[serde(rename = "libamdhip64.so.7")]
+    Amdhip64,
+    #[serde(rename = "librocsolver.so.0")]
+    Rocsolver,
+    #[serde(rename = "libhipblaslt.so.1")]
+    Hipblaslt,
+    #[serde(rename = "librocprofiler-register.so.0")]
+    RocprofilerRegister,
+    #[serde(rename = "libhsa-runtime64.so.1")]
+    HsaRuntime64,
+    #[serde(rename = "libroctx64.so.4")]
+    Roctx64,
+    #[serde(rename = "librocroller.so.1")]
+    Rocroller,
+    #[serde(rename = "libamd_comgr.so.3")]
+    AmdComgr,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Verification {
@@ -288,6 +343,13 @@ pub struct ServiceFingerprint {
     pub model_id: String,
     pub settings: ServiceSettings,
     pub prompt_format: PromptFormatProof,
+    /// File declaration carried only by exact owned generation; never Hub metadata.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[serde(skip)]
+    pub(crate) model_training_context_tokens: Option<u32>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[serde(skip)]
+    pub(crate) model_training_context_unverified: bool,
     /// Exact effective launch inputs only. Not measured hardware or VRAM.
     pub gpu_scope_sha256: String,
 }
@@ -298,4 +360,8 @@ pub struct ServiceFingerprint {
 pub struct StoppedServiceEvidence {
     pub service_id: String,
     pub fingerprint: ServiceFingerprint,
+    /// Optional per-slot context from this exact authenticated Ready worker.
+    /// Launch flags do not populate this, and failed/uncertain stops do not
+    /// produce a baseline receipt.
+    pub observed_slot_context_tokens: Option<u32>,
 }

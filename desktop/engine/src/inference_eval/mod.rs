@@ -1,8 +1,12 @@
 //! Fixed local model evaluations, separate from performance tuning and chat.
 //! No renderer-supplied programs, paths, prompts, model outputs or receipts.
 mod history;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod pipeline_tests;
 mod protocol;
 mod tasks;
+mod workload;
+use workload::FixedWorkload;
 
 pub use history::{History, HistoryPage, HistoryRequest, SaveState};
 pub use protocol::{CaseFailure, Framing, Reading};
@@ -11,9 +15,7 @@ pub use tasks::{Category, Score};
 use crate::model_store::ModelVariantProvenance;
 use crate::{
     inference_service::{MemoryReview, RUSTY_LLAMA_SOURCE_REVISION},
-    inference_tuning::{
-        llama_backend::OwnedLlamaAuthority, Backend, ManagerAuthority, Target, Unavailable,
-    },
+    inference_tuning::{Backend, ManagerAuthority, Target, Unavailable},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,7 +27,7 @@ use tokio::{sync::watch, time::Instant};
 const MIN_CONTEXT: u32 = protocol::OUTPUT_TOKENS + 2;
 const START_SECONDS: u64 = 90;
 const REPEATS: [u8; 2] = [2, 3];
-const VERSION: &str = "rusty-local-eval/1";
+const VERSION: &str = "rusty-local-eval/2";
 pub fn suite() -> Suite {
     Suite {
         version: VERSION,
@@ -33,7 +35,9 @@ pub fn suite() -> Suite {
         repeats: REPEATS,
         tasks: tasks::TASKS
             .iter()
-            .map(|task| TaskInfo {
+            .enumerate()
+            .map(|(i, task)| TaskInfo {
+                input_sha256: &FixedWorkload::current().input_sha256[i],
                 id: task.id,
                 label: task.label,
                 category: task.category,
@@ -51,9 +55,10 @@ pub struct Suite {
     pub repeats: [u8; 2],
     pub tasks: Vec<TaskInfo>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskInfo {
+    pub input_sha256: &'static str,
     pub id: &'static str,
     pub label: &'static str,
     pub category: Category,
@@ -73,6 +78,9 @@ pub struct Review {
     pub id: String,
     pub target: Target,
     model_variant: ModelVariantProvenance,
+    pub suite_version: &'static str,
+    pub tasks_per_round: usize,
+    pub tasks: Vec<TaskInfo>,
     pub suite_sha256: String,
     pub framing: Framing,
     pub repeats: u8,
@@ -107,6 +115,8 @@ pub enum Origin {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Identity {
     pub origin: Origin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixed_workload: Option<FixedWorkload>,
     pub suite_sha256: String,
     pub protocol: String,
     pub framing: Framing,
@@ -132,6 +142,7 @@ impl Identity {
             && self.tuning_hardware_sha256 == other.tuning_hardware_sha256
             && self.environment_sha256 == other.environment_sha256
             && self.suite_sha256 == other.suite_sha256
+            && self.fixed_workload == other.fixed_workload
             && self.protocol == other.protocol
             && self.framing == other.framing
             && self.source_revision == other.source_revision
@@ -154,6 +165,7 @@ impl Identity {
             .map_err(|_| "The local configuration could not be identified.")?;
         Ok(Self {
             origin: Origin::OwnedRustyLlama,
+            fixed_workload: Some(FixedWorkload::current().clone()),
             suite_sha256: review.suite_sha256.clone(),
             protocol: protocol::POLICY.into(),
             framing: review.framing,
@@ -229,19 +241,35 @@ impl Report {
         {
             return None;
         }
-        let expected = tasks::TASKS
-            .len()
+        if !REPEATS.contains(&self.identity.repeats) || !self.identity.valid_workload() {
+            return None;
+        }
+        let expected = self
+            .identity
+            .roster_len()
             .checked_mul(usize::from(self.identity.repeats))?;
         if self.cases.len() != expected {
             return None;
         }
-        self.cases.iter().try_fold((0u16, 0u16), |(a, b), c| {
-            let score = c.reading?.score;
-            Some((
-                a.checked_add(u16::from(score.passed))?,
-                b.checked_add(u16::from(score.checks))?,
-            ))
-        })
+        self.cases
+            .iter()
+            .enumerate()
+            .try_fold((0u16, 0u16), |(a, b), (i, c)| {
+                let score = c.reading?.score;
+                let (id, checks, repeat) = self.identity.position(i);
+                if c.task_id != id
+                    || usize::from(c.repeat) != repeat
+                    || c.unavailable.is_some()
+                    || score.checks != checks
+                    || score.passed > checks
+                {
+                    return None;
+                }
+                Some((
+                    a.checked_add(u16::from(score.passed))?,
+                    b.checked_add(u16::from(score.checks))?,
+                ))
+            })
     }
 }
 
@@ -330,14 +358,25 @@ impl Evaluation {
         if target.max_context_tokens < MIN_CONTEXT {
             return Err("Choose a larger explicit context in Services, start it and stop it cleanly. Model evaluation reserves 512 output tokens plus the fully tokenized task.".into());
         }
+        let expected = protocol::ExpectedSlot {
+            requested: target.max_context_tokens,
+            trained: target.model_training_context_tokens,
+        };
+        if !expected.possible(expected.requested) {
+            return Err("The fixed evaluation must reproduce the exact requested context. Choose a context within the verified model’s training limit in Services, then start and stop it cleanly.".into());
+        }
         let memory = MemoryReview::observe(target.model_file_bytes).await;
         let host_sha256 = history::host_scope().await;
-        let requests = tasks::TASKS.len() * usize::from(request.repeats);
+        let suite = suite();
+        let requests = suite.tasks.len() * usize::from(request.repeats);
         let review = Review {
             id: id.clone(),
             target,
             model_variant,
-            suite_sha256: suite().sha256,
+            suite_sha256: suite.sha256,
+            suite_version: suite.version,
+            tasks_per_round: suite.tasks.len(),
+            tasks: suite.tasks,
             framing,
             repeats: request.repeats,
             requests,
@@ -456,7 +495,7 @@ impl Evaluation {
         let start_allowed = report.check_preflight_scope(before.as_deref());
         if start_allowed && !*cancel.borrow() {
             match authority
-                .prepare(
+                .prepare_evaluation(
                     &review.target,
                     approval,
                     cancel.clone(),
@@ -491,7 +530,10 @@ impl Evaluation {
                                     &grant,
                                     task,
                                     review.framing,
-                                    review.target.max_context_tokens,
+                                    protocol::ExpectedSlot {
+                                        requested: review.target.max_context_tokens,
+                                        trained: review.target.model_training_context_tokens,
+                                    },
                                     cancel.clone(),
                                     Instant::now() + Duration::from_secs(protocol::REQUEST_SECONDS),
                                 )
@@ -577,7 +619,7 @@ async fn run_cases<F>(
             State::Incomplete
         };
         report.cause=Some(match error {
-            CaseFailure::ContextChanged=>"The worker's actual context differed from the reviewed capacity. No task was submitted. Review the context again.".into(),
+            CaseFailure::ContextChanged=>"The worker's actual context did not match the verified evaluation limits. No task was submitted. Review the context again.".into(),
             CaseFailure::Context=>"The warm-up task and reply allowance do not fit the verified context, including its final reserved token.".into(),
             _=>format!("The unscored warm-up could not complete ({error:?})."),
         });
@@ -677,7 +719,7 @@ mod tests {
         assert!(!*rx.borrow());
     }
 
-    fn create_report() -> Report {
+    pub(super) fn create_report() -> Report {
         Report {
             id: "fixture-no-save".into(),
             started_ms: 0,
@@ -685,6 +727,7 @@ mod tests {
             model_variant: None,
             identity: Identity {
                 origin: Origin::Fixture,
+                fixed_workload: Some(FixedWorkload::current().clone()),
                 suite_sha256: suite().sha256,
                 protocol: protocol::POLICY.into(),
                 framing: Framing::ReviewedChatMl,

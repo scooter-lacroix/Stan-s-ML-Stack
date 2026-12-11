@@ -2,7 +2,7 @@
 //! arbitrary import files, author-supplied paths, or user chat transcripts.
 use super::Report;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use super::{hex, protocol, tasks, Case, State, REPEATS};
+use super::{hex, protocol, Case, State, REPEATS};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Semaphore;
@@ -153,6 +153,7 @@ fn validate(report: &Report, id: &str) -> bool {
             .cause
             .as_ref()
             .is_some_and(|cause| cause.len() > 320 || cause.chars().any(char::is_control))
+        || !identity.valid_workload()
         || !REPEATS.contains(&identity.repeats)
         || identity.requested_context_tokens < super::MIN_CONTEXT
         || identity.effective_context_tokens.is_some() && !identity.has_exact_context()
@@ -177,11 +178,11 @@ fn validate(report: &Report, id: &str) -> bool {
             .host_scope_sha256
             .as_ref()
             .is_some_and(|hash| !digest(hash, 64))
-        || report.cases.len() > usize::from(identity.repeats) * tasks::TASKS.len()
+        || report.cases.len() > usize::from(identity.repeats) * identity.roster_len()
         || (report.state == State::Completed
             && (!identity.has_exact_context()
                 || report.refused_context_tokens.is_some()
-                || report.cases.len() != usize::from(identity.repeats) * tasks::TASKS.len()
+                || report.cases.len() != usize::from(identity.repeats) * identity.roster_len()
                 || report.cases.iter().any(|case| case.reading.is_none())))
     {
         return false;
@@ -196,15 +197,15 @@ fn validate(report: &Report, id: &str) -> bool {
         },
     ) in report.cases.iter().enumerate()
     {
-        let case = &tasks::TASKS[index % tasks::TASKS.len()];
-        if task_id != case.id
-            || usize::from(*repeat) != index / tasks::TASKS.len() + 1
+        let (id, checks, round) = identity.position(index);
+        if task_id != id
+            || usize::from(*repeat) != round
             || (reading.is_some() == unavailable.is_some())
         {
             return false;
         }
         if let Some(reading) = reading {
-            if reading.score.checks != case.maximum()
+            if reading.score.checks != checks
                 || reading.score.passed > reading.score.checks
                 || reading.input_tokens == 0
                 || reading
@@ -555,7 +556,7 @@ pub(super) async fn host_scope() -> Option<String> {
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod tests {
     use super::*;
-    use crate::inference_eval::{Framing, Identity, Origin, Reading, Score};
+    use crate::inference_eval::{tasks, FixedWorkload, Framing, Identity, Origin, Reading, Score};
     use std::{fs, os::unix::fs::PermissionsExt};
     fn report(n: u64, model: &str) -> Report {
         let cases = (1..=2)
@@ -584,6 +585,7 @@ mod tests {
             model_variant: None,
             identity: Identity {
                 origin: Origin::OwnedRustyLlama,
+                fixed_workload: Some(FixedWorkload::current().clone()),
                 suite_sha256: "a".repeat(64),
                 protocol: protocol::POLICY.into(),
                 source_revision: "a".repeat(40),
@@ -605,6 +607,75 @@ mod tests {
             cases,
         }
     }
+    #[tokio::test]
+    async fn original_nine_and_new_ten_reopen_unmodified_and_never_share_a_ranking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("app");
+        let history = History::new(app.clone());
+        let mut old = report(1, "old simulation");
+        old.identity.fixed_workload = None;
+        old.cases.retain(|c| c.task_id != "preview-recovery");
+        let mut old2 = old.clone();
+        old2.started_ms = 2;
+        old2.id = format!("{:020}-{:032x}", 2, 2);
+        let mut new = report(3, "new simulation");
+        new.identity.suite_sha256 = env!("RUSTY_EVAL_COHORT_SHA256").into();
+        let mut changed = report(4, "other prompts");
+        changed
+            .identity
+            .fixed_workload
+            .as_mut()
+            .unwrap()
+            .input_sha256[0] = "7".repeat(64);
+        let mut incomplete = report(5, "unfinished");
+        incomplete.state = State::Incomplete;
+        incomplete.cases.pop();
+        for item in [&old, &old2, &new, &changed, &incomplete] {
+            assert_eq!(history.save(item).await, SaveState::Saved);
+        }
+        let mut mutated = new.clone();
+        mutated
+            .identity
+            .fixed_workload
+            .as_mut()
+            .unwrap()
+            .input_sha256[0] = "8".repeat(64);
+        assert!(!validate(&mutated, &mutated.id));
+        let mut relabeled = old.clone();
+        relabeled.identity.suite_sha256 = new.identity.suite_sha256.clone();
+        assert!(!validate(&relabeled, &relabeled.id));
+        let mut reordered = new.clone();
+        reordered.cases.swap(9, 10);
+        assert!(reordered.score().is_none());
+        assert!(!validate(&reordered, &reordered.id));
+        let raw = fs::read(app.join(DIRECTORY).join(format!("{}.json", old.id))).unwrap();
+        assert!(serde_json::from_slice::<serde_json::Value>(&raw)
+            .unwrap()
+            .get("identity")
+            .unwrap()
+            .get("fixedWorkload")
+            .is_none());
+        let reopened = History::new(app.clone());
+        for (anchor, matches, checks) in [(&old, 2, 84), (&new, 1, 96), (&changed, 1, 96)] {
+            let page = reopened
+                .page(HistoryRequest {
+                    before: None,
+                    compare_to: Some(anchor.id.clone()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(page.reports.len(), 5);
+            assert_eq!(page.excluded_receipts, 0);
+            let ranking = page.ranking.unwrap();
+            assert_eq!(ranking.matching_complete_runs, matches);
+            assert!(ranking.entries.iter().all(|r| r.checks == checks));
+        }
+        assert_eq!(
+            fs::read(app.join(DIRECTORY).join(format!("{}.json", old.id))).unwrap(),
+            raw
+        );
+    }
+
     #[tokio::test]
     async fn revoked_waiter_cannot_release_running_history_reader() {
         use std::{
