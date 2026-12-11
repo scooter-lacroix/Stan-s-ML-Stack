@@ -13,7 +13,7 @@ const witnessFixtureSandbox=createFixtureSandboxWitness(mode,browser);
 const dir=fileURLToPath(new URL("../../ui/",import.meta.url));
 const assets=new Map();
 for(const file of ["app.css","inference-services.css","inference-playground.css","inference-services.mjs",
-  "inference-playground.mjs","inference-chat-context.mjs","inference-chat-archive.mjs","inference-chat-wire.mjs","inference-prompt-format.mjs","inference-presets.mjs","workbench.mjs","reports.mjs","text.mjs"]){
+  "local-serve.mjs","inference-playground.mjs","inference-chat-context.mjs","inference-chat-archive.mjs","inference-chat-wire.mjs","inference-prompt-format.mjs","inference-presets.mjs","workbench.mjs","reports.mjs","text.mjs"]){
   assets.set("/"+file,{body:await readFile(join(dir,file)),contentType:file.endsWith("css")?"text/css":"text/javascript"});
 }
 assets.set("/",{contentType:"text/html",body:`<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -189,15 +189,17 @@ const route=(page,label)=>page.getByRole("navigation",{name:"Workspace",exact:tr
 async function open(hash,options={}){
   const {width=600,height=480,forcedColors="none",deviceScaleFactor=1,query=""}=options;
   const page=await browser.newPage({viewport:{width,height},forcedColors,deviceScaleFactor,colorScheme:"dark",reducedMotion:"reduce"});
-  const errors=[];
+  const errors=[],missingModules=new Set();
   page.on("pageerror",error=>errors.push(error.message));
   page.setDefaultTimeout(7000);
   await page.route("**/*",route=>{
-    const url=new URL(route.request().url()),asset=url.origin===origin&&assets.get(url.pathname);
+    const request=route.request(),url=new URL(request.url()),asset=url.origin===origin&&assets.get(url.pathname);
+    if(!asset&&url.origin===origin&&request.resourceType()==="script")missingModules.add(url.pathname);
     return asset?route.fulfill({...asset,headers:{"Content-Security-Policy":"default-src 'self'; object-src 'none'; base-uri 'none'"}}):route.abort();
   });
   if(process.env.AXE_CORE)await page.addInitScript({path:process.env.AXE_CORE});
   await page.goto(origin+"/"+query+"#"+hash);
+  assert.equal(missingModules.size,0,"Missing inference fixture modules: "+[...missingModules].join(", "));
   await page.locator("#page-title").waitFor();
   await witnessFixtureSandbox();
   return {page,errors};

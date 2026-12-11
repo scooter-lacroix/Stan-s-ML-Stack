@@ -486,18 +486,18 @@ impl InferenceServices {
             .wait_for(|snapshot| snapshot.phase.is_terminal())
             .await
             .map_err(|_| stale_service())?;
-        let state = self.shared.lock();
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if state
-            .as_ref()
-            .is_some_and(|slot| slot.snapshots.borrow().id == id && slot.cleanup_uncertain)
         {
-            return Err(ServiceError::Failed(
-                "The exact local worker cleanup could not be confirmed.".into(),
-            ));
+            let state = self.shared.lock();
+            if state
+                .as_ref()
+                .is_some_and(|slot| slot.snapshots.borrow().id == id && slot.cleanup_uncertain)
+            {
+                return Err(ServiceError::Failed(
+                    "The exact local worker cleanup could not be confirmed.".into(),
+                ));
+            }
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let _ = state;
         Ok(())
     }
 
