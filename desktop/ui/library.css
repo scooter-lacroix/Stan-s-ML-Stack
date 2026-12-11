@@ -15,19 +15,20 @@
 .library-index-cap h2{font-size:.88rem;font-weight:650;letter-spacing:.015em}
 .library-index-cap span{color:var(--lib-muted);font-size:.83rem}
 .library-list{list-style:none;padding:0;margin:0}
-.library-row.component{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0;padding:0}
+.library-row.component{display:block;padding:0}
 .library-row+.library-row{border-top:1px solid var(--lib-line)}
-.library-inspect{min-inline-size:0;min-block-size:3.1rem;display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1.8fr);align-items:center;gap:.5rem;padding:.52rem .7rem .52rem .8rem;text-align:left;border:0;border-inline-start:3px solid transparent;background:transparent;color:var(--lib-paper)}
+.library-row-line{display:flex;align-items:stretch;min-inline-size:0}
+.library-inspect{min-inline-size:0;min-block-size:3.1rem;flex:1;display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1.8fr);align-items:center;gap:.5rem;padding:.52rem .7rem .52rem .8rem;text-align:left;border:0;border-inline-start:3px solid transparent;background:transparent;color:var(--lib-paper)}
 .library-inspect:hover{background:#191a1d}
 .library-inspect[aria-expanded=true]{border-inline-start-color:var(--lib-violet);background:#211b27;color:var(--lib-violet)}
 .library-inspect:focus-visible,.library-close:focus-visible{outline:2px solid var(--lib-violet);outline-offset:-3px}
 .library-row-name{font-size:.94rem;font-weight:650;overflow-wrap:anywhere}
 .library-row-meta{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,.9fr) minmax(0,1.2fr);gap:.45rem;align-items:center;color:var(--lib-muted);font-size:.81rem;overflow-wrap:anywhere}
 .library-row-version{font-variant-numeric:tabular-nums}
-.library-pick{display:grid;place-items:center;cursor:pointer;min-inline-size:2.9rem;border-inline-start:1px solid var(--lib-line)}
+.library-pick{display:grid;place-items:center;cursor:pointer;min-inline-size:2.9rem;flex:none;border-inline-start:1px solid var(--lib-line)}
 .library-pick input{inline-size:1.03rem;block-size:1.03rem;accent-color:var(--lib-violet)}
 .library-inspector{padding:1rem;background:var(--lib-panel);overflow-wrap:anywhere}
-.library-row>.library-inspector{grid-column:1/-1;margin:.15rem .6rem .75rem}
+.library-row>.library-inspector{margin:.15rem .6rem .75rem}
 .library-inspector-dock:empty{display:none}
 .library-detail-head{display:flex;justify-content:space-between;align-items:start;gap:.7rem;margin-bottom:.8rem}
 .library-detail-head h2{font-size:clamp(1.2rem,2.1vw,1.65rem);line-height:1.19;letter-spacing:-.025em}
