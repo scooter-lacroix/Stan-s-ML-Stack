@@ -1,6 +1,7 @@
 // Production entry point with only a typed IPC fixture. No external network,
 // native process, GPU, or model bytes. Snapshot pass is optional and separate.
 import assert from "node:assert/strict";
+import {nativeLinuxFirstGuide} from "../../packaging/qa/native-visual-witness.mjs";
 import {testSavedPresets} from "./inference-presets-cases.mjs";
 import {testPlaygroundCompaction} from "./playground-compaction.mjs";
 import {createHash} from "node:crypto";
@@ -90,7 +91,7 @@ const reviewRoster=[
   ["market-data","Extract and total stock records","data",4],["preview-recovery","Recover a simulated artifact preview","agentic",6],
 ].map(([id,label,category,checks],index)=>({id,label,category,checks,inputSha256:(index+1).toString(16).padStart(64,"0")}));
 
-async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,observedTuning=false,staleLookup=false,tuneReady=false,tuningContextFixture=null,evaluationFixture=false,readNativeHistory=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,profileFocusFixture=false,runtimeProofFixture=null,cleanupLocked=false,cleanupPending=false,holdWatchReply=false,settledBeforeWatch=false,nativeSupport=true,compactionFixture=false,cliAvailable=true,storageState}={}) {
+async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,observedTuning=false,staleLookup=false,tuneReady=false,tuningContextFixture=null,evaluationFixture=false,readNativeHistory=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,profileFocusFixture=false,runtimeProofFixture=null,cleanupLocked=false,cleanupPending=false,holdWatchReply=false,settledBeforeWatch=false,nativeSupport=true,compactionFixture=false,cliAvailable=true,cpuLaunchFixture=false,storageState}={}) {
   const page=await browser.newPage({viewport:{width,height},deviceScaleFactor:dpr,forcedColors:forced,colorScheme,reducedMotion:"reduce",storageState});
   const observed={page,requests:[],external:[],errors:[],route,system,width,height,dpr,forced,colorScheme,workedExample,textSize};
   page.on("pageerror",error=>observed.errors.push(error.message));
@@ -106,7 +107,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     const body=url.pathname==="/app.css"&&overrides?Buffer.concat([item.body,Buffer.from("\n"+overrides)]):item.body;
     return request.fulfill({...item,body,headers:{"Content-Security-Policy":csp}});
   });
-  await page.addInitScript(({catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,tuningContextFixture,evaluationFixture,readNativeHistory,example,presetFixture,profileFocusFixture,runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport,compactionFixture,cliAvailable})=>{
+  await page.addInitScript(({catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,tuningContextFixture,evaluationFixture,readNativeHistory,example,presetFixture,profileFocusFixture,runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport,compactionFixture,cliAvailable,cpuLaunchFixture})=>{
     const api=window.inferenceQa={calls:[],csp:[],stream:null,start:null,run:null,watch:null,reviewOrdinal:0};
     window.addEventListener("securitypolicyviolation",event=>api.csp.push([event.effectiveDirective,event.blockedURI]));
     const windows=system==="windows"||system==="wsl2", flatpak=system==="flatpak";
@@ -128,6 +129,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     const artifact={backend:"rustyLlama",state:"available",detail:"Exact owner runtime verified.",
       provenance:{version:example?"Owner fork · example receipt":"Pinned owner fixture",revision:"8".repeat(40),artifactSha256:"9".repeat(64),verification:"pinnedArtifact"},
       options:[{key:"contextSize",label:"Context size",min:1,max:1048576,defaultValue:null},
+        ...(cpuLaunchFixture?[{key:"gpuLayers",label:"GPU layers",min:0,max:512,defaultValue:null}]:[]),
         ...((example||presetFixture)?[{key:"cpuThreads",label:"CPU threads",min:1,max:64,defaultValue:null}]:[])]};
     const other={backend:"vllm",state:"unverified",detail:"No qualified managed vLLM runtime or model bundle.",provenance:null,options:[]};
     const service=(phase,revision,modelId=activeModel.handle,logs=[])=>({id:serviceID,phase,revision,modelId,
@@ -755,7 +757,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       throw Error("Missing or malformed fixture IPC: "+name);
     }}};
   },{catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,tuningContextFixture,evaluationFixture:evaluationFixture?reviewRoster:null,readNativeHistory:readNativeHistory?nativeListing:null,example:workedExample?example:null,presetFixture,profileFocusFixture,
-    runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport,compactionFixture,cliAvailable});
+    runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport,compactionFixture,cliAvailable,cpuLaunchFixture});
   if(process.env.AXE_CORE)await page.addInitScript({path:process.env.AXE_CORE});
   await page.goto(origin+"/#"+route);
   try {await page.waitForFunction(()=>window.inferenceQa.calls.some(([key])=>key==="ui_ready"));}
@@ -3113,6 +3115,25 @@ try{
   }
 
 
+  await test("reviewed-explicit-cpu-launch-keeps-zero-and-shows-runtime-dependency",
+    {route:"services",workedExample:true,cpuLaunchFixture:true},async ({page})=>{
+      await head(page,"Inference services").waitFor();
+      await selectExampleModel(page);
+      await text(page,"Advanced service settings").press("Enter");
+      await role(page,"GPU layers","spinbutton").fill("0");
+      await role(page,"Review service launch").press("Enter");
+      const dialog=role(page,"Review service launch","dialog");
+      await text(dialog,"CPU only. This Rusty Llama build still needs its ROCm libraries to start.").waitFor();
+      assert.deepEqual((await calls(page,"inference_service_review"))[0][1].request.settings,{gpuLayers:0});
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      await page.locator("#inference-review-start:enabled").waitFor();
+      await role(dialog,"Start local service").press("Enter");
+      await expectCalls(page,"inference_service_start",1);
+      const [[,start]]=await calls(page,"inference_service_start");
+      assert.deepEqual(start.request.settings,{gpuLayers:0});
+      assert.equal(start.consent.confirmed,true);
+      assert.deepEqual(await calls(page,"inference_chat_begin"),[]);
+    });
   await test("earlier-same-model-observation-is-not-the-retry-ack",{route:"services",workedExample:true},async ({page})=>{
     await head(page,"Inference services").waitFor();
     await selectExampleModel(page);
@@ -3285,6 +3306,27 @@ try{
     assert.deepEqual(await calls(page,"inference_service_review"),[]);
     assert.deepEqual(await calls(page,"inference_service_start"),[]);
     await layout(page,"restored library handoff at 600×480");
+  });
+  // Exercise the installed AppImage witness on the actual UI. The IPC state
+  // is a fixture here, never evidence of a native install or WebKit cadence.
+  for(const [width,height,size] of [[600,480,"compact"],[1600,960,"wide"]]){
+    await test("native-linux-first-guide-"+size,{route:"guide",width,height},async({page})=>{
+      const read=()=>page.evaluate(nativeLinuxFirstGuide,size);
+      const guide=await read();
+      assert.ok(guide.nativeLesson&&guide.selected&&guide.aboveFold,JSON.stringify(guide));
+      result.geometry["nativeLinuxFirstGuide_"+size]=guide;
+      if(size==="compact"){
+        // The same correct lesson is not a pass when its controls are cut off.
+        await page.setViewportSize({width,height:250});await settle(page);
+        const clipped=await read();
+        assert.ok(clipped.nativeLesson&&clipped.selected&&!clipped.aboveFold,JSON.stringify(clipped));
+      }
+    });
+  }
+  await test("reject-other-linux-first-guide",{route:"guide",nativeSupport:false,width:600,height:480},async({page})=>{
+    await page.getByText("First, open the one that will run your ML tools.",{exact:false}).waitFor();
+    const guide=await page.evaluate(nativeLinuxFirstGuide,"compact");
+    assert.ok(guide.selected&&!guide.nativeLesson,JSON.stringify(guide));
   });
   const workspaceSlot=p=>p.locator("#core-python-workspace");
   async function openCore(p,from){

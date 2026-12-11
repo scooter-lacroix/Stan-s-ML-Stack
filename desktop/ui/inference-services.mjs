@@ -23,7 +23,7 @@ const phaseTransitions=Object.freeze({
 });
 const settingsHelp=Object.freeze({
   contextSize:"Total tokens the runtime reserves for prompts and replies. Larger values can use more memory.",
-  gpuLayers:"Layers to put on the GPU. Use 0 to keep layers on the CPU.",
+  gpuLayers:"Layers to put on the GPU. For Rusty Llama, enter 0 to use only the CPU. Leave blank for the runtime default.",
   cpuThreads:"CPU threads used to evaluate requests."
 });
 const has=(object,key)=>typeof key==="string"&&Object.hasOwn(object,key);
@@ -1336,6 +1336,8 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         const applied=option.key==="cpuThreads"&&value!==settings[option.key];
         facts.push([option.label+(applied?" (applied profile)":""),String(value)]);
       }
+      if (chosen.backend==="rustyLlama"&&evidence.settings.gpuLayers===0)
+        facts.push(["Compute devices","CPU only. This Rusty Llama build still needs its ROCm libraries to start."]);
       if (!Object.keys(evidence.settings).length) facts.push(["Advanced settings","Verified runtime defaults"]);
       facts.push(["Local model files",capacityText(evidence.modelFileBytes)],["Linux available RAM",capacityText(evidence.hostAvailableBytes)],
         ["App group RAM to its current limit",evidence.cgroupState==="noVisibleLimit"?"No visible limit":capacityText(evidence.cgroupHeadroomBytes)]);

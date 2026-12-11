@@ -553,6 +553,12 @@ fn command(
     for (name, value) in &artifact.gpu_environment {
         command.env(name, value);
     }
+    // Explicit zero is the reviewed CPU choice. Layer placement alone
+    // does not exclude devices in the pinned owner runtime. Do not alter
+    // the runtime's default device set or any reviewed positive offload.
+    if settings.gpu_layers == Some(0) {
+        command.args(["--device", "none"]);
+    }
     for (flag, value) in [
         ("--ctx-size", settings.context_size),
         ("--gpu-layers", settings.gpu_layers),

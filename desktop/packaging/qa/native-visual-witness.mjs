@@ -162,6 +162,37 @@ export async function verifyComponentKeyboard({read,sendKey,checkOwner,until,tot
     routeMain:true,skipMain:true,nextAfterSkip:"Search components",nextAfterSearch:"Category",tallies};
 }
 
+// Standalone read-only projection for the native x86-64 Linux AppImage; not the
+// terminal/Flatpak/WSL guide. Only booleans and control boxes leave the document.
+export function nativeLinuxFirstGuide(size) {
+  const compact=size==="compact",main=document.querySelector("main#view");
+  const card=main?.querySelector(".guide-card[data-guide-first]");
+  const heading=card?.querySelector("#guide-step-title"),intro=card?.querySelector(":scope > p.quiet");
+  const next=card?.querySelector(".actions [data-step='1']");
+  const steps=main?.querySelector(".guide-steps");
+  const step=compact?main?.querySelector("#host-guide-step"):steps?.querySelector("[data-step='0'][aria-current='step']");
+  const text=node=>node?.textContent.trim();
+  const selected=compact?step?.selectedOptions[0]:step?.querySelector("span:last-child");
+  const second=compact?step?.options[1]:steps?.querySelector("[data-step='1'] span:last-child");
+  const pane=main?.closest(".workbench-scroll")?.getBoundingClientRect();
+  const clip={left:Math.max(0,pane?.left??0),top:Math.max(0,pane?.top??0),
+    right:Math.min(innerWidth,pane?.right??innerWidth),bottom:Math.min(innerHeight,pane?.bottom??innerHeight)};
+  const bounds=node=>{
+    if(!node?.isConnected||node.closest("[hidden]")||getComputedStyle(node).visibility!=="visible")return null;
+    const {left,top,right,bottom}=node.getBoundingClientRect();
+    return {left,top,right,bottom};
+  };
+  const boxes={step:bounds(step),heading:bounds(heading),intro:bounds(intro),next:bounds(next)};
+  return {
+    nativeLesson:location.hash==="#guide"&&text(heading)==="Choose where your tools run"&&
+      text(intro)==="This desktop app works on your Linux computer. You can prepare a Python workspace or set up the supported local inference runtime without first installing the command-line app."&&
+      text(second)==="Prepare your workspace"&&text(card?.querySelector("[data-action='skip']"))==="Skip for now"&&text(next)==="Continue",
+    selected:(size==="wide"||compact&&step?.value==="0")&&text(selected)===text(heading)&&!!heading,
+    aboveFold:Object.values(boxes).every(r=>r&&r.right>r.left&&r.bottom>r.top&&r.left>=clip.left&&r.right<=clip.right&&r.top>=clip.top&&r.bottom<=clip.bottom),
+    clip,boxes
+  };
+}
+
 export async function captureOrdinaryVisuals({out,bundle,head,open,close,resize,navigate,
   dimensions,assertFits,execution,click,screenshot,xdo,until,hashBundle}) {
   const artifactName="rusty-stack-desktop-linux-x86_64.AppImage";
@@ -239,16 +270,9 @@ export async function captureOrdinaryVisuals({out,bundle,head,open,close,resize,
       stage=size+"-first-run-guide";
       await navigate("guide","Guided setup");
       const step=size==="compact" ? "#host-guide-step" : ".guide-steps [data-step='0'][aria-current='step']";
-      assert.ok(await execution(`const step=document.querySelector(${quote(step)}), intro=document.querySelector(".guide-card > p.quiet");
-        const heading=document.getElementById("guide-step-title");
-        const next=document.querySelector(".guide-card .actions [data-step='1']");
-        const visible=node=>{const r=node?.getBoundingClientRect();return r?.height>0&&r.top>=0&&r.bottom<=innerHeight;};
-        const exactLesson=heading?.textContent.trim()==="Choose where your tools run" &&
-          intro?.textContent.includes("First, open the one that will run your ML tools.") &&
-          !!document.querySelector(".guide-card [data-action='skip']");
-        return exactLesson && visible(heading) && visible(intro) && visible(next) && !!step &&
-          (${size==="wide"} || (step.value==="0" && step.selectedOptions[0].textContent.trim()===heading.textContent.trim()));`),
-        "Expected the actual first lesson, full selected step and Continue above the fold.");
+      const guide=await execution("return ("+nativeLinuxFirstGuide.toString()+")("+quote(size)+");");
+      assert.ok(guide.nativeLesson&&guide.selected&&guide.aboveFold,
+        "Expected the native Linux first lesson, full selected step and Continue above the fold: "+JSON.stringify(guide));
       await tabTo(step);
       await capture("ordinary-"+stage,step);
 

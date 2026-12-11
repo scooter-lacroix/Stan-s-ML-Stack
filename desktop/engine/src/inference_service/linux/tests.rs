@@ -329,10 +329,41 @@ fn command_uses_literal_private_socket_and_no_tools_or_metadata_template() {
     assert!(other_args
         .windows(3)
         .any(|span| span == ["--no-jinja", "--chat-template", "llama3"]));
-    assert!(!other_args
-        .iter()
-        .any(|arg| arg == "chatml" || arg == "--port"));
+    assert!(!other_args.iter().any(|arg| matches!(
+        arg.as_ref(),
+        "chatml" | "--port" | "--device" | "--gpu-layers" | "--threads"
+    )));
     assert_eq!(other_args[1], socket.to_string_lossy());
+    let offloaded = super::command(
+        &artifact,
+        &loader,
+        &model,
+        &key,
+        &socket,
+        "rusty-fixture-other",
+        (
+            ServiceSettings {
+                gpu_layers: Some(8),
+                cpu_threads: Some(2),
+                ..ServiceSettings::default()
+            },
+            super::super::BuiltInPromptFormat::Llama3,
+        ),
+    );
+    let offload_args: Vec<_> = offloaded
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy())
+        .collect();
+    assert_eq!(&offload_args[..other_args.len()], &other_args);
+    assert_eq!(
+        &offload_args[other_args.len()..],
+        ["--gpu-layers", "8", "--threads", "2"]
+    );
+    assert_eq!(
+        offloaded.as_std().get_envs().collect::<Vec<_>>(),
+        llama3.as_std().get_envs().collect::<Vec<_>>()
+    );
     assert_eq!(command.as_std().get_program(), loader.executable());
     assert_eq!(command.as_std().get_current_dir(), Some(loader.directory()));
     let args: Vec<_> = command
@@ -351,11 +382,14 @@ fn command_uses_literal_private_socket_and_no_tools_or_metadata_template() {
         .windows(3)
         .any(|span| span == ["--no-jinja", "--chat-template", "chatml"]));
     assert!(args.ends_with(&[
+        "--device".into(),
+        "none".into(),
         "--ctx-size".into(),
         "2048".into(),
         "--gpu-layers".into(),
         "0".into()
     ]));
+    assert_eq!(args.iter().filter(|arg| *arg == "--device").count(), 1);
     assert!(!args.contains(&"--threads".into()));
     let env: std::collections::BTreeMap<_, _> = command.as_std().get_envs().collect();
     assert_eq!(
