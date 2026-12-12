@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark"><title>Rusty Stack</title>
+  <link rel="icon" href="./mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./app.css">
+  <link rel="stylesheet" href="./library.css">
+  <link rel="stylesheet" href="./operations.css"><link rel="stylesheet" href="./advanced-install.css"><link rel="stylesheet" href="./preferences.css">
+  <script src="./app.mjs" type="module"></script>
+</head>
+<body>
+  <a class="skip-link" href="#view">Skip to main content</a>
+  <div class="shell">
+    <header class="chrome">
+      <a class="brand" href="#overview" aria-label="Rusty Stack workspace"><img src="./mark.svg" width="32" height="32" alt=""><span>Rusty Stack</span></a>
+      <nav class="navigation" aria-label="Workspace">
+        <a href="#overview" data-route="overview">Workspace</a><a href="#components" data-route="components">Components</a><a href="#checks" data-route="checks">Checks</a><a href="#guide" data-route="guide">Guided setup</a><a href="#preferences" data-route="preferences">Preferences</a>
+        <details id="inference-nav" class="inference-nav"><summary>Inference<span aria-hidden="true">⌄</span></summary>
+          <div class="inference-nav-panel" role="group" aria-label="Inference destinations">
+            <a href="#models" data-route="models"><strong>Model library</strong><small>Manage your local model files</small></a>
+            <a href="#marketplace" data-route="marketplace"><strong>Model marketplace</strong><small>Find and compare model weights</small></a>
+            <a href="#services" data-route="services"><strong>Inference services</strong><small>Start or stop an owned local model server</small></a>
+            <a href="#playground" data-route="playground"><strong>Playground</strong><small>Try prompts on your ready local service</small></a>
+            <a href="#tuning" data-route="tuning"><strong>Benchmark &amp; Tune</strong><small>Measure an isolated worker and review its settings</small></a>
+          </div>
+        </details>
+      </nav>
+      <div class="chrome-scope"><span class="scope" id="platform">Workstation</span><button class="connection" type="button" id="connection" data-go="checks"><span class="lamp"></span><span id="connection-label">Connecting…</span></button></div>
+    </header>
+    <div class="workbench"><div class="workbench-scroll"><main class="view" id="view" tabindex="-1"></main>
+      <footer class="desk-footer"><span class="word-seal">Rusty Stack</span><span id="desktop-version">Desktop</span></footer>
+    </div></div>
+  </div>
+  <div class="announcer" aria-live="polite" role="status" id="announcement"></div>
+  <dialog aria-labelledby="dialog-title" aria-describedby="dialog-body" id="confirmation"></dialog>
+  <noscript>JavaScript connects Rusty Stack Desktop to its local runtime.</noscript>
+</body></html>

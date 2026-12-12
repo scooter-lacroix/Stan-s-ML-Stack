@@ -1,0 +1,19 @@
+{
+  "identifier": "main-local-serve",
+  "description": "Only the local main Linux window may review and start an exact ready app-owned model on IPv4 loopback, read session metadata, deliberately reveal its separate one-time key, or stop the exact session. No remote address, general network or child credential access.",
+  "local": true,
+  "windows": [
+    "main"
+  ],
+  "platforms": [
+    "linux"
+  ],
+  "permissions": [
+    "allow-local-serve-review",
+    "allow-local-serve-discard",
+    "allow-local-serve-start",
+    "allow-local-serve-status",
+    "allow-local-serve-reveal",
+    "allow-local-serve-stop"
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "identifier": "local-inference",
+  "description": "The local main workbench can control exact app-owned inference services, local chat and bounded tuning. No remote origins or general process, filesystem, or network methods.",
+  "local": true,
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-inference-service-inventory",
+    "allow-inference-runtime-verify",
+    "allow-inference-runtime-cancel",
+    "allow-inference-model-lookup",
+    "allow-inference-preset-model-lookup",
+    "allow-inference-service-status",
+    "allow-inference-service-watch",
+    "allow-inference-service-review",
+    "allow-inference-service-start",
+    "allow-inference-service-stop",
+    "allow-inference-chat-begin",
+    "allow-inference-chat-stream",
+    "allow-inference-chat-cancel",
+    "allow-inference-eval-history",
+    "allow-inference-eval-preview",
+    "allow-inference-eval-run",
+    "allow-inference-eval-cancel",
+    "allow-inference-tuning-inventory",
+    "allow-inference-tuning-preview",
+    "allow-inference-tuning-run",
+    "allow-inference-tuning-cancel",
+    "allow-inference-tuning-profile-preview",
+    "allow-inference-tuning-profile-apply"
+  ]
+}

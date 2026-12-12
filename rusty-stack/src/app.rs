@@ -1,6 +1,7 @@
 use crate::component_status::{is_component_installed, python_interpreters};
-use crate::config::InstallerConfig;
+use crate::config::{config_location, read_reviewed_config, InstallerConfig};
 use crate::hardware::{detect_hardware, run_preflight_checks};
+use crate::install_options::InstallOptions;
 use crate::installer::{run_installation, InstallerEvent};
 use crate::installers::components::llama_cpp::{LlamaCppConfig, LlamaCppInstaller};
 use crate::state::{
@@ -154,6 +155,7 @@ pub struct App {
     pub tick_count: u64,
     pub install_status: InstallStatus,
     pub config: InstallerConfig,
+    install_options: InstallOptions,
     pub config_selection: usize,
     pub confirm_selection: usize,
     pub config_dirty: bool,
@@ -186,32 +188,49 @@ pub struct App {
 
 impl App {
     pub fn new(scripts_dir: String) -> Self {
+        Self::with_install_options(scripts_dir, InstallOptions::default())
+    }
+
+    pub(crate) fn with_install_options(
+        scripts_dir: String,
+        install_options: InstallOptions,
+    ) -> Self {
         #[cfg(unix)]
         let entering_password = unsafe { libc::geteuid() != 0 };
         #[cfg(not(unix))]
         let entering_password = false;
-        let mut config = InstallerConfig::load_or_default(&scripts_dir).unwrap_or_else(|_| {
-            // Fallback to a non-persisted config if directory is locked
-            InstallerConfig::default_with_paths(
-                &scripts_dir,
-                "/tmp/mlstack/logs".into(),
-                PathBuf::from("/tmp/mlstack/config.json"),
-            )
+        let reviewed = install_options.is_active();
+        let mut errors = Vec::new();
+        let loaded = if reviewed {
+            InstallerConfig::load_for_install_review(&scripts_dir)
+        } else {
+            InstallerConfig::load_or_default(&scripts_dir)
+        };
+        let mut config = loaded.unwrap_or_else(|err| {
+            let path = if reviewed {
+                errors.push(format!("Config save blocked: {err:#}"));
+                config_location()
+            } else {
+                PathBuf::from("/tmp/mlstack/config.json")
+            };
+            InstallerConfig::default_with_paths(&scripts_dir, "/tmp/mlstack/logs".into(), path)
         });
         config.scripts_dir = scripts_dir;
+        install_options.apply(&mut config);
         Self {
             stage: Stage::Welcome,
             components: default_components(),
             selected_category: 0,
             selected_component: 0,
             logs: Vec::new(),
-            errors: Vec::new(),
+            errors,
             hardware: HardwareState::default(),
             preflight: PreflightResult::default(),
             preflight_selection: 0,
             tick_count: 0,
             install_status: InstallStatus::default(),
             config,
+            install_options,
             config_selection: 0,
             confirm_selection: 0,
             config_dirty: false,
@@ -1421,6 +1440,12 @@ impl App {
 
         let hint = "Enter: toggle/cycle • s: save • n: next • esc: back";
         let mut lines = vec![Line::from("Configuration"), Line::from("")];
+        if let Some(message) = self.reviewed_save_message() {
+            lines.push(Line::from(Span::styled(
+                message,
+                Style::default().fg(Color::Red),
+            )));
+        }
         lines.push(Line::from(format!(
             "Scripts Dir: {}",
             self.config.scripts_dir
@@ -2545,6 +2570,11 @@ impl App {
             ],
         };
         lines.push(Line::from(""));
+        if self.install_options.is_active() {
+            lines.push(Line::from("Reviewed options apply to this run only."));
+            lines.push(Line::from("Saving keeps their previous defaults."));
+            lines.push(Line::from(""));
+        }
         lines.push(Line::from(TELEMETRY_PRIVACY_NOTE));
         lines
     }
@@ -2705,11 +2735,37 @@ impl App {
         }
     }
 
+    fn reviewed_save_message(&self) -> Option<&str> {
+        if !self.install_options.is_active() {
+            return None;
+        }
+        self.errors
+            .last()
+            .map(String::as_str)
+            .filter(|message| message.starts_with("Config save "))
+    }
+
     fn save_config(&mut self) {
-        let existing = std::fs::read_to_string(&self.config.config_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok());
-        match self.config.save(existing) {
+        let existing = if self.install_options.is_active() {
+            if self.reviewed_save_message().is_some() {
+                self.errors.pop();
+            }
+            match read_reviewed_config(&self.config.config_path) {
+                Ok(existing) => existing,
+                Err(err) => {
+                    self.errors.push(format!("Config save blocked: {err:#}"));
+                    return;
+                }
+            }
+        } else {
+            std::fs::read_to_string(&self.config.config_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+        };
+        match self
+            .config
+            .save_preserving(existing, |key| self.install_options.preserve_saved(key))
+        {
             Ok(_) => {
                 self.push_log("Configuration saved".into());
                 self.config_dirty = false;

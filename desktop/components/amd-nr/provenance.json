@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "component": "rusty-amd-nr-stage",
+  "distribution": "internal-qa-owner-hold",
+  "upstream": {
+    "repository": "https://github.com/3zwr1/AMD-NR---OptiScaler",
+    "releaseTag": "Alpha0.3.5.8.30",
+    "commit": "f1fbfac5846987aae5adbf41a980aea82006a11d",
+    "sourceSnapshotDisclaimer": "The pinned source README labels the corresponding DLL snapshot 0.3.4.2; these are exact pinned published source stages, not proof of equivalence to the Alpha0.3.5.8.30 binary."
+  },
+  "ported": [
+    {
+      "id": "detail-colour-mix",
+      "source": "main/AMDNR-source/optiscaler/dlssnr/amd/DetailColourMix.h",
+      "blob": "71c0f57dfe78b5f07dcf8c4eaf6186ab12f5836f",
+      "sourceSha256": "dd9a77c45a2019cf46fe4eff9cbe2ab5b180ad77adecce9016bd087cd5db1d6e",
+      "license": "GPL-3.0-or-later",
+      "copyright": "Copyright (c) 2026 3zwr1 (AMDNR)"
+    },
+    {
+      "id": "signed-sdr-transfer",
+      "source": "main/AMDNR-source/optiscaler/dlssnr/amd/ColorEncoding.h",
+      "blob": "d11471fd001e0a96cd80d6e00056fbae997a6b1b",
+      "sourceSha256": "317b33fbe1e0611e1d4148e1db480acaeea77ec52ce79acd1442874e6aeab341",
+      "license": "GPL-3.0-or-later",
+      "copyright": "Copyright (c) 2026 3zwr1 (AMDNR)"
+    },
+    {
+      "id": "bounded-residual-resolve",
+      "source": "main/AMDNR-source/optiscaler/dlssnr/amd/AmdPreSr.cpp",
+      "blob": "7e196ec2dbe943de0cf59af2f25643dd7f0c7067",
+      "sourceSha256": "c3c91c44c7deb4ffafe514c0edbcf8d56e9441db993308f9c3d85e2d02ea33b2",
+      "sourceSection": "GPL ResolveShader only",
+      "shaderSha256": "c54ebc5b64f032ff81cfe9925fa547e95b5f54ca8522bddb25b84b979a034f32",
+      "license": "GPL-3.0-or-later",
+      "copyright": "Copyright (c) 2026 3zwr1 (AMDNR)"
+    },
+    {
+      "id": "noninterleaved-residual-temporal-static-relax-zero",
+      "source": "main/AMDNR-source/optiscaler/dlssnr/amd/TemporalStability.h",
+      "blob": "3379ce2633632a527300872e4648ca6c2eb6b95e",
+      "sourceSha256": "52d3053bc92c442cfdeba298e3a3a4cabc9917163fb2d0788627f7537b7dc706",
+      "sourceSection": "GPL TemporalStabilityShader only: shared bounds/depth-motion prologue and residualTemporal>0.5, interleaved==0, staticRelax=0",
+      "shaderSha256": "6c93e9d82c5c2b0054f4b0f7c8bbb103de4d4bd3983632139e68c5278d3d5151",
+      "license": "GPL-3.0-or-later",
+      "copyright": "Copyright (c) 2026 3zwr1 (AMDNR)",
+      "acknowledgement": "hhkbble, cube scaling for the common residual floor fit, as credited in the source shader"
+    }
+  ],
+  "notices": {
+    "AMDNR_NOTICE.txt": {
+      "source": "main/AMDNR-source/Licenses/AMDNR_NOTICE.txt",
+      "sha256": "39498858245d939339f0774c6495ba1cca09e7c0d5437e9b36b64da56146c311"
+    },
+    "COPYING": {
+      "source": "main/AMDNR-source/LICENSE",
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+    }
+  },
+  "excluded": [
+    "neural inference",
+    "weights and encrypted runtimes",
+    "launcher and game integration",
+    "frame generation",
+    "ray regeneration",
+    "screen or game capture",
+    "temporal interleave, held-frame and edit-accumulation presets",
+    "staticRelax still-surface adaptation"
+  ]
+}
