@@ -557,11 +557,17 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
             return new Promise(resolve=>{api.replyWatch=()=>{api.replyWatch=null;resolve(initial);};});
           }
           return observation();
-        case "inference_service_review":
+        case "inference_service_review":{
           if(!models.some(item=>item.handle===args.request.modelId))break;
           api.reviewId=(++api.reviewOrdinal).toString(16).padStart(32,"0");
-          return {reviewId:api.reviewId,effectiveSettings:presetFixture?{cpuThreads:8,...args.request.settings}:args.request.settings,memory:{
+          const receipt={reviewId:api.reviewId,effectiveSettings:presetFixture?{cpuThreads:8,...args.request.settings}:args.request.settings,memory:{
             modelFileBytes:3489660928,hostAvailableBytes:19864223744,cgroupHeadroomBytes:null,cgroupState:"noVisibleLimit",requiresAcknowledgement:false}};
+          if(api.holdNextServiceReview){
+            api.holdNextServiceReview=false;
+            return new Promise(resolve=>{api.finishHeldServiceReview=()=>{api.finishHeldServiceReview=null;resolve(receipt);};});
+          }
+          return receipt;
+        }
         case "inference_service_start":
           if(!api.watch||args.consent?.confirmed!==true||args.consent.reviewId!==api.reviewId||args.consent.memoryAcknowledged!==false||
             Object.hasOwn(args,"events")||args.request.backend!=="rustyLlama"||
@@ -1540,7 +1546,7 @@ try{
   for(const [width,textSize] of [[1440,100],[600,100],[300,100],[300,200]]) {
     const label="first-answer-path-"+width+(textSize>100?"-enlarged":"");
     await test(label,{route:"guide",width,height:width===1440?900:480,dpr:width===300?2:1,
-      forced:width===300?"active":"none",workedExample:true,textSize},async ({page})=>{
+      forced:width===300?"active":"none",workedExample:true,cpuLaunchFixture:width===600,textSize},async ({page})=>{
       const link=(name)=>role(page,name,"link");
       const walkthrough=()=>link("First-answer walkthrough");
       const picker=page.getByRole("combobox",{name:/^Guide step [1-4] of 4$/});
@@ -1625,13 +1631,35 @@ try{
       await review.waitFor();
       await page.waitForFunction(handle=>document.querySelector("#inference-launch-model")?.value===handle,example.handle);
       assert.deepEqual(await calls(page,"inference_service_start"),[]);
-      await review.press("Enter");
+      const cpuReview=role(page,"Review CPU-only launch");
+      const gpu=role(page,"GPU layers","spinbutton");
       const dialog=role(page,"Review service launch","dialog");
-      await dialog.waitFor();
+      const approved=dialog.locator("#inference-review-start:enabled");
+      await text(page,"Advanced service settings").press("Enter");
+      await gpu.fill("8");
+      await review.press("Enter");await approved.waitFor();
+      assert.equal(await text(dialog,"Compute devices").count(),0);
+      assert.deepEqual((await calls(page,"inference_service_review"))[0][1].request.settings,{gpuLayers:8});
+      await page.keyboard.press("Escape");
+      assert.equal(await review.evaluate(node=>document.activeElement===node),true);
+      await cpuReview.press("Enter");await approved.waitFor();
+      await text(dialog,"CPU only. This Rusty Llama build still needs its ROCm libraries to start.").waitFor();
+      const reviewed=(await calls(page,"inference_service_review"))[1][1].request;
+      assert.equal(reviewed.modelId,example.handle);
+      assert.deepEqual(reviewed.settings,{gpuLayers:0});
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      await page.keyboard.press("Escape");
+      assert.equal(await cpuReview.evaluate(node=>document.activeElement===node),true);
+      assert.equal(await gpu.inputValue(),"8","A CPU review must not write the ordinary launch draft.");
+      await cpuReview.press("Enter");await approved.waitFor();
       await role(dialog,"Start local service").press("Enter");
       await expectCalls(page,"inference_service_start",1);
+      const [[,startArgs]]=await calls(page,"inference_service_start");
+      assert.deepEqual(startArgs.request,reviewed);
+      assert.equal(startArgs.consent.confirmed,true);
       await fire(page,"resolveLaunch");
       await text(page,"Ready for requests").waitFor();
+      assert.equal(await page.locator("#inference-service-model").textContent(),example.repo+" · Q4_K_M");
       await link("Open Playground").press("Enter");
       await head(page,"Playground").waitFor();
       assert.equal(await prompt(page).inputValue(),"","Opening Playground does not fill or send the sample.");
@@ -1645,6 +1673,13 @@ try{
       await fire(page,"chat","done",undefined,"stop");
       await text(page,"The CPU prepares the prompt; the GPU can accelerate model layers.").waitFor();
       await snap(page,label+"-mock-reply");
+      await link("Open Inference services").press("Enter");
+      await text(page,"Ready for requests").waitFor();
+      await role(page,"Stop service").press("Enter");
+      await text(page,"Stopping").waitFor();
+      assert.deepEqual(await calls(page,"inference_service_stop"),[["inference_service_stop",{id:serviceID}]]);
+      await fire(page,"service","stopped",6);
+      await text(page,"Stopped").waitFor();
     });
   }
   await test("runtime-file-final-does-not-wait-for-its-cancel-hint",{route:"services",runtimeProofFixture:"detected"},async ({page})=>{
@@ -2025,8 +2060,9 @@ try{
     ["wsl2",/This Windows app does not start managed inference in WSL 2/],
     ["flatpak",/This Flatpak does not start inference services here or on the Linux host/]
   ]) {
-    await test("first-answer-blocked-"+system,{system,route:"services",width:600,height:480,nativeSupport},async ({page})=>{
+    await test("first-answer-blocked-"+system,{system,route:"services",width:600,height:480,nativeSupport,cpuLaunchFixture:true},async ({page})=>{
       await page.getByText(reason).waitFor();
+      assert.equal(await role(page,"Review CPU-only launch").count(),0);
       await role(page,"First-answer walkthrough","link").press("Enter");
       await head(page,"Your first local answer").waitFor();
       await page.getByText(reason).waitFor();
@@ -3134,6 +3170,62 @@ try{
       assert.equal(start.consent.confirmed,true);
       assert.deepEqual(await calls(page,"inference_chat_begin"),[]);
     });
+  await test("one-shot-cpu-validation-keeps-and-focuses-applicable-settings",
+    {route:"services",workedExample:true,cpuLaunchFixture:true},async ({page})=>{
+      await head(page,"Inference services").waitFor();
+      await selectExampleModel(page);
+      const advanced=text(page,"Advanced service settings"),cpu=role(page,"Review CPU-only launch"),
+        ordinary=role(page,"Review service launch"),dialog=role(page,"Review service launch","dialog"),
+        error=page.locator("#inference-launch-error"), context=role(page,"Context size","spinbutton"),
+        gpu=role(page,"GPU layers","spinbutton");
+      const focused=loc=>loc.evaluate(node=>node===document.activeElement);
+      await advanced.press("Enter");
+      await gpu.press("e");
+      await context.press("e");
+      for(const field of [gpu,context]){
+        assert.equal(await field.evaluate(node=>node.validity.badInput),true);
+      }
+      await advanced.press("Enter");
+      assert.equal(await advanced.evaluate(node=>node.parentElement.open),false);
+      await cpu.press("Enter");
+      await error.filter({hasText:/^Context size: .+/}).waitFor();
+      assert.equal(await error.getAttribute("role"),"alert");
+      assert.equal(await error.textContent(),"Context size: "+await context.evaluate(node=>node.validationMessage));
+      assert.equal(await advanced.evaluate(node=>node.parentElement.open),true);
+      assert.equal(await focused(context),true);
+      assert.equal(await dialog.count(),0);
+      assert.deepEqual(await calls(page,"inference_service_review"),[]);
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+
+      await context.press("ControlOrMeta+a");
+      await context.press("0");
+      assert.equal(await context.evaluate(node=>node.validity.rangeUnderflow),true);
+      await cpu.press("Enter");
+      assert.equal(await focused(context),true);
+      assert.equal(await error.textContent(),"Context size: "+await context.evaluate(node=>node.validationMessage));
+      assert.deepEqual(await calls(page,"inference_service_review"),[]);
+
+      await context.press("ControlOrMeta+a");
+      await page.keyboard.type("4096");
+      assert.equal(await error.textContent(),"");
+      await ordinary.press("Enter");
+      assert.equal(await focused(gpu),true,"Ordinary submit still uses browser validation for the malformed GPU draft.");
+      assert.deepEqual(await calls(page,"inference_service_review"),[]);
+      assert.equal(await gpu.evaluate(node=>node.validity.badInput),true);
+      await cpu.press("Enter");
+      await dialog.locator("#inference-review-start:enabled").waitFor();
+      assert.deepEqual((await calls(page,"inference_service_review"))[0][1].request.settings,{contextSize:4096,gpuLayers:0});
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      await page.keyboard.press("Escape");
+      assert.equal(await focused(cpu),true);
+      assert.equal(await gpu.evaluate(node=>node.validity.badInput),true,"A CPU review does not edit the GPU draft.");
+      await gpu.press("ControlOrMeta+a");
+      await gpu.press("8");
+      await ordinary.press("Enter");
+      await dialog.locator("#inference-review-start:enabled").waitFor();
+      assert.deepEqual((await calls(page,"inference_service_review"))[1][1].request.settings,{contextSize:4096,gpuLayers:8});
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+    });
   await test("earlier-same-model-observation-is-not-the-retry-ack",{route:"services",workedExample:true},async ({page})=>{
     await head(page,"Inference services").waitFor();
     await selectExampleModel(page);
@@ -3663,6 +3755,41 @@ try{
     await handoffReview(page).and(page.locator("button:enabled")).waitFor();
     assert.equal(await handoffReview(page).isEnabled(),true,"Review becomes usable after the owned observation.");
   }
+  await test("stale-cpu-review-cannot-replace-new-model-or-reenter",
+    {route:"models",cpuLaunchFixture:true},async ({page})=>{
+      await chooseVerifiedFixtureModel(page);
+      const cpu=role(page,"Review CPU-only launch"),dialog=role(page,"Review service launch","dialog");
+      await page.waitForFunction(id=>document.querySelector("#inference-launch-model")?.value===id,selectedID);
+      await page.evaluate(()=>{window.inferenceQa.holdNextServiceReview=true;});
+      await cpu.press("Enter");
+      await page.waitForFunction(()=>typeof window.inferenceQa.finishHeldServiceReview==="function");
+      await dialog.waitFor();
+      assert.equal(await role(dialog,"Start local service").isDisabled(),true);
+      await page.keyboard.press("Escape");
+      assert.equal(await cpu.evaluate(node=>document.activeElement===node),true);
+      // The previously pinned off-page model is the first real option.
+      // End selects a different, ordinary owned model from the current page.
+      await model(page).press("End");
+      const alternate=await model(page).inputValue();
+      assert.ok(alternate&&alternate!==selectedID,"Trusted selection picks another owned model.");
+      await handoffReview(page).press("Enter");
+      await dialog.locator("#inference-review-start:enabled").waitFor();
+      await page.evaluate(()=>window.inferenceQa.finishHeldServiceReview());
+      await settle(page);
+      const receipts=(await calls(page,"inference_service_review")).map(([,args])=>args.request);
+      assert.deepEqual(receipts.map(r=>[r.modelId,r.settings]),[[selectedID,{gpuLayers:0}],[alternate,{}]]);
+      await text(dialog,"Advanced settings").waitFor();
+      assert.equal(await text(dialog,"Compute devices").count(),0);
+      await page.goBack();
+      await head(page,"Model library").waitFor();
+      assert.equal(await dialog.count(),0);
+      await choose(page,"services");
+      await head(page,"Inference services").waitFor();
+      assert.equal(await dialog.count(),0);
+      assert.equal(await page.evaluate(()=>document.activeElement.id),"view");
+      assert.equal((await calls(page,"inference_service_review")).length,2);
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+    });
   await test("exact-library-choice-survives-unrelated-collection-failure",{route:"models"},async ({page})=>{
     await page.evaluate(()=>{window.inferenceQa.failServiceModelCollection=true;});
     await chooseVerifiedFixtureModel(page);

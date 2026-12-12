@@ -204,7 +204,10 @@ const base=()=>chapter("06","Local inference","Inference services",
           <div class="inference-service-options" id="inference-service-options"></div>
         </details>
         <p role="alert" id="inference-launch-error"></p>
-        <div class="actions"><button type="submit" class="button primary" id="inference-launch-review">Review service launch</button></div>
+        <div class="actions">
+          <button type="submit" class="button primary" id="inference-launch-review">Review service launch</button>
+          <button type="button" class="button ghost" id="inference-launch-cpu-review" hidden>Review CPU-only launch</button>
+        </div>
       </form>
       ${presetsSection}
       <nav class="inference-service-help" aria-label="Prepare local inference">
@@ -884,6 +887,10 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   function model(chosen) {
     return compatibleModels(modelChoices(),chosen).find(item=>item.id===nodes?.model.value)??null;
   }
+  function canChooseCpu(chosen) {
+    return context.scope==="linux"&&chosen?.backend==="rustyLlama"&&
+      chosen.options.some(option=>option.key==="gpuLayers"&&option.min===0);
+  }
   function logPaint() {
     if (!nodes?.logs.open||snapshot?.purpose!=="interactive"||logReceipt===snapshot) return;
     logReceipt=snapshot;
@@ -894,6 +901,10 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const nextKey=JSON.stringify([chosen?.backend,chosen?.options]);
     if (nextKey===settingsKey) return;
     settingsKey=nextKey;
+    if(nodes.cpuInvalidOption){
+      nodes.cpuInvalidOption=null;
+      nodes.error.textContent="";
+    }
     nodes.settings.hidden=!chosen?.options.length;
     if (nodes.settings.hidden) nodes.settings.open=false;
     nodes.options.innerHTML=(chosen?.options??[]).map(option=>{
@@ -1218,6 +1229,9 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     for (const control of nodes.options.querySelectorAll("[data-inference-option]")) control.disabled=locked;
     nodes.review.disabled=locked||!!inventoryPending||!watchRegistered||!statusKnown||!!statusError||launchNeedsRecheck()||
       !!modelsPending||!chosen||!nodes.model.value||!!modelIntent||(!!modelsError&&exact?.model.id!==nodes.model.value);
+    const canCpu=canChooseCpu(chosen);
+    nodes.cpuReview.hidden=!canCpu;
+    nodes.cpuReview.disabled=!canCpu||nodes.review.disabled;
     paintPresets();
     paintPresetSave();
     if (inventory!==rowsKey) {
@@ -1282,9 +1296,10 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     localServe.update(serviceView(true),context.enabled&&context.scope==="linux"&&nativeSupported===true);
   }
   function paint() {paintSelection();paintStatus();}
-  async function reviewLaunch() {
+  async function reviewLaunch(cpuOnly=false) {
     if (!ownsServiceView()||nodes.review.disabled||blocksHostActions()||review) return;
     const chosen=backend(), selected=chosen&&model(chosen);
+    if(cpuOnly&&(nodes.cpuReview.disabled||!canChooseCpu(chosen)))return;
     const exact=currentExactChoice();
     if (!selected||(modelsError&&exact?.model!==selected)) return;
     const promptFormat=requestedPromptFormat(nodes.promptFormat.value);
@@ -1296,20 +1311,32 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const formOptions=nodes.options.querySelectorAll("[data-inference-option]");
     for (const [index,option] of chosen.options.entries()) {
       const input=formOptions[index];
-      if (!input||input.validity.badInput) return;
-      if (input.value==="") continue;
-      const value=Number(input.value);
-      if (!Number.isSafeInteger(value)||value<option.min||value>option.max) {
-        input.reportValidity();
+      if(!input)return;
+      // One deliberate review override. Never write the draft, preference,
+      // preset or other settings; Cancel leaves the ordinary launch intact.
+      if(cpuOnly&&option.key==="gpuLayers"){settings.gpuLayers=0;continue;}
+      const value=input.value===""?undefined:Number(input.value);
+      const {badInput,valid}=input.validity;
+      if (badInput||(cpuOnly&&!valid)||(value!==undefined&&(!Number.isSafeInteger(value)||value<option.min||value>option.max))) {
+        if(cpuOnly) {
+          // This dedicated button does not submit the form. Apply the same
+          // number constraints to the fields this review will actually use.
+          nodes.settings.open=true;
+          nodes.cpuInvalidOption=input;
+          setText(nodes.error,option.label+": "+(input.validationMessage||
+            "Enter a whole number from "+option.min+" to "+option.max+", or leave it blank."));
+          input.focus();
+        } else if(!badInput) input.reportValidity();
         return;
       }
-      settings[option.key]=value;
+      if(value!==undefined)settings[option.key]=value;
     }
     nodes.provenance.open=false;
     paintReviewFacts([["File format",selected.format],["Pinned revision",selected.revision],
       ["Local receipt",selected.id],["Integrity","All local bytes are checked again before launch"]],nodes.reviewProvenance);
+    nodes.cpuInvalidOption=null;
     nodes.error.textContent="";
-    const pending={context:scopeVersion,inventory,exact,request:{backend:chosen.backend,modelId:selected.id,settings,promptFormat},selected,presetBackend:chosen};
+    const pending={context:scopeVersion,inventory,exact,cpuOnly,request:{backend:chosen.backend,modelId:selected.id,settings,promptFormat},selected,presetBackend:chosen};
     review=pending;
     nodes.presetSave.open=false;
     nodes.presetName.value="";
@@ -1327,7 +1354,8 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       const payload=await invoke("inference_service_review",{request:pending.request});
       if(review!==pending||!nodes)return;
       const evidence=decodeLaunchReview(payload,chosen.options);
-      if(!evidence)throw new Error("The runtime returned an unexpected launch review. Nothing was started.");
+      if(!evidence||(pending.cpuOnly&&evidence.settings.gpuLayers!==0))
+        throw new Error("The runtime returned an unexpected launch review. Nothing was started.");
       pending.evidence=evidence;
       paintPresetSave();
       for(const option of chosen.options) {
@@ -1365,12 +1393,13 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   function closeReview(restore=true) {
     if (!review) return;
     const saving=review.presetSaving&&runtimeCheck?.kind==="preset-save";
+    const launcher=review.cpuOnly?nodes?.cpuReview:nodes?.review;
     review=null;
     if (nodes?.dialog.open) nodes.dialog.close();
     if(saving)cancelRuntime(runtimeCheck);
     paintPresets();
     if (restore&&nodes) {
-      const target=[nodes.review,nodes.model,nodes.refresh].find(node=>!node.disabled&&!node.closest("[hidden]"));
+      const target=[launcher,nodes.review,nodes.model,nodes.refresh].find(node=>node&&!node.disabled&&!node.closest("[hidden]"));
       (target??nodes.serviceTitle).focus();
     }
   }
@@ -1534,7 +1563,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       presetInventoryNotice:get("preset-inventory-notice"),
       presetSave:get("preset-save"),presetName:get("preset-name"),presetSaveButton:get("preset-save-button"),presetSaveStatus:get("preset-save-status"),
       presetStorageRecheck:get("preset-storage-recheck"),
-      settings:get("service-settings"),options:get("service-options"),error:get("launch-error"),review:get("launch-review"),
+      settings:get("service-settings"),options:get("service-options"),error:get("launch-error"),review:get("launch-review"),cpuReview:get("launch-cpu-review"),
       serviceTitle:get("service-state-title"),serviceStatus:get("service-status"),serviceRecovery:get("service-recovery"),
       identity:get("service-identity"),
       benchmarkAnnouncement:get("benchmark-announcement"),
@@ -1577,6 +1606,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       if(event.isTrusted&&event.key==="Enter"){event.preventDefault();void savePreset();}
     });
     on(nodes.form,"submit",event=>{event.preventDefault();if (event.isTrusted) void reviewLaunch();});
+    on(nodes.cpuReview,"click",event=>{if(event.isTrusted)void reviewLaunch(true);});
     on(nodes.backend,"change",event=>{
       if (!event.isTrusted) return;
       if (promptDraft&&promptDraft.backend!==nodes.backend.value) promptDraft=null;
@@ -1598,7 +1628,14 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     });
     on(nodes.options,"input",event=>{
       const chosen=backend(), option=event.target.dataset.inferenceOption;
-      if (event.isTrusted&&chosen?.options.some(entry=>entry.key===option)) safeDraft.set(chosen.backend+":"+option,event.target.value);
+      if(event.isTrusted&&chosen?.options.some(entry=>entry.key===option)) {
+        const input=event.target;
+        safeDraft.set(chosen.backend+":"+option,input.value);
+        if(nodes.cpuInvalidOption===input&&input.validity.valid) {
+          nodes.cpuInvalidOption=null;
+          nodes.error.textContent="";
+        }
+      }
     });
     on(nodes.prevPage,"click",event=>{
       if(event.isTrusted&&!nodes.prevPage.disabled)void refreshModels(page.history.at(-1),page.history.slice(0,-1),nodes.prevPage);
