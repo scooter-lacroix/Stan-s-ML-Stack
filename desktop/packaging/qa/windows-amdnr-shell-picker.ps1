@@ -209,6 +209,94 @@ function Read-QualificationCanonicalPicker($Dialog,[IntPtr[]] $Proof,[bool] $Sav
     return $value
 }
 
+
+# A separate observed Save provider has no SDK filename ID. Accept only its
+# one explicitly labeled Pane with one owned native ComboBox; never choose a
+# logical Edit by position or a second candidate by readback.
+function Test-QualificationNamedSaveEligibility($Outline) {
+    return ($null -ne $Outline -and $Outline.idMatches -eq 0 -and
+        $Outline.idOtherRoles -eq 0 -and $Outline.idEditRoles -eq 0 -and $Outline.idComboRoles -eq 0 -and
+        $Outline.exactVisibleLabels -eq 1 -and $Outline.labelledOwnedAnchors -eq 0 -and
+        $Outline.linkedEdits -eq 0 -and $Outline.readableMatches -eq 0 -and $Outline.writableMatches -eq 0)
+}
+
+function Resolve-QualificationNamedSaveMatch([object[]] $Candidates) {
+    if ($Candidates.Count -ne 2 -or @($Candidates | Where-Object { -not $_.Eligible }).Count -ne 0) { return $null }
+    $labels=@($Candidates | Where-Object { $_.Role -ceq 'ControlType.Text' })
+    $panes=@($Candidates | Where-Object { $_.Role -ceq 'ControlType.Pane' })
+    if ($labels.Count -ne 1 -or $panes.Count -ne 1) { return $null }
+    $label=$labels[0]; $pane=$panes[0]
+    if ($label.Name -cnotin @('PFM filename:','PFM filename') -or $pane.Name -cne $label.Name -or
+        $null -eq $pane.Label -or -not $pane.Label.Equals($label.Node) -or
+        $pane.NativeHandle -isnot [IntPtr] -or $pane.NativeHandle -eq [IntPtr]::Zero -or $pane.Node.Equals($label.Node)) { return $null }
+    return @{Pane=$pane.Node;Label=$label.Node;NativeHandle=$pane.NativeHandle}
+}
+
+function Test-QualificationNamedSaveNode($Node,$Dialog,$Raw,$Control) {
+    if (-not (Test-QualificationShellNode $Node $Dialog.Scope $Raw)) { return $false }
+    foreach ($walker in @($Raw,$Control)) {
+        $peer=$Node; $within=$false
+        for ($depth=0;$depth -lt 16 -and $null -ne $peer;$depth++) {
+            if ($peer.Equals($Dialog.Scope)) { $within=$true; break }
+            $state=$peer.Current
+            if ($state.ProcessId -ne $app.Id -or $state.IsPassword) { return $false }
+            $peer=$walker.GetParent($peer)
+        }
+        if (-not $within) { return $false }
+    }
+    return $true
+}
+
+function Find-QualificationNamedSavePicker($Dialog) {
+    if ($Dialog.Title -cne 'Save as a new RGB PFM (no overwrite)' -or
+        $null -ne (Find-QualificationShellFilename $Dialog $true) -or
+        -not (Test-QualificationNamedSaveEligibility $script:receipt.filePicker.filenameProvider)) { return $null }
+    Assert-QualificationShellDialog $Dialog
+    $element=[System.Windows.Automation.AutomationElement]
+    $condition=[System.Windows.Automation.PropertyCondition]
+    $desc=[System.Windows.Automation.TreeScope]::Descendants
+    $raw=[System.Windows.Automation.TreeWalker]::RawViewWalker
+    $control=[System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $nodes=[Collections.Generic.List[object]]::new()
+    foreach ($name in @('PFM filename:','PFM filename')) {
+        $matches=$Dialog.Scope.FindAll($desc,$condition::new($element::NameProperty,$name))
+        if ($matches.Count -gt 2 -or $nodes.Count+$matches.Count -gt 2) { return $null }
+        foreach ($node in $matches) {
+            if (-not (Test-QualificationNamedSaveNode $node $Dialog $raw $control)) { return $null }
+            $state=$node.Current
+            if ($state.Name -cne $name) { return $null }
+            $label=$null; $native=[IntPtr]::Zero
+            if ($state.ControlType.ProgrammaticName -ceq 'ControlType.Pane') {
+                $label=$state.LabeledBy
+                $native=[IntPtr]$state.NativeWindowHandle
+            }
+            $nodes.Add(@{Node=$node;Name=$state.Name;Role=$state.ControlType.ProgrammaticName;
+                Eligible=$true;Label=$label;NativeHandle=$native})
+        }
+    }
+    $match=Resolve-QualificationNamedSaveMatch ($nodes.ToArray())
+    if ($null -eq $match) { return $null }
+    Assert-QualificationShellDialog $Dialog
+    $proof=[RustyAmdNrQaNative]::ResolveNamedSavePicker($window,$Dialog.Handle,$app.Id,$Dialog.Title,$match.NativeHandle)
+    if ($null -eq $proof) { return $null }
+    return @{Pane=$match.Pane;Label=$match.Label;Native=$proof}
+}
+
+function Confirm-QualificationNamedSavePicker($Dialog,$Previous) {
+    $current=Find-QualificationNamedSavePicker $Dialog
+    if ($null -eq $current -or -not $current.Pane.Equals($Previous.Pane) -or
+        -not $current.Label.Equals($Previous.Label) -or
+        -not [RustyAmdNrQaNative]::PickerSameNamedSaveProof($current.Native,$Previous.Native)) {
+        throw 'native-filename-field-unverified'
+    }
+}
+
+function Assert-QualificationNamedSaveDefault($Dialog,$Proof,[string] $Leaf,[string] $Path) {
+    Confirm-QualificationNamedSavePicker $Dialog $Proof
+    if (-not [RustyAmdNrQaNative]::NamedSaveDefaultMatches($window,$Dialog.Handle,$app.Id,$Dialog.Title,
+            $Proof.Native,$Leaf,$Path)) { throw 'native-shell-save-default-unverified' }
+}
+
 function Read-QualificationShellEditOutline($Dialog) {
     Assert-QualificationShellDialog $Dialog
     $edit=[System.Windows.Automation.PropertyCondition]::new(
@@ -545,7 +633,7 @@ function Use-QualificationShellPicker {
     $markerLeaf=Get-QualificationShellFixturePath $Marker $scratch
     $save=$Title -ceq $PickerContract.output
     $script:receipt.filePicker=[ordered]@{
-        state='owned-dialog-pending'; filenameProvider=$null; canonicalNative=$false; canonicalAction='not-requested'; editOutline=$null; providerOutline=$null; fixtureAdmitted=$false
+        state='owned-dialog-pending'; filenameProvider=$null; canonicalNative=$false; canonicalSaveLabel=$false; canonicalAction='not-requested'; editOutline=$null; providerOutline=$null; fixtureAdmitted=$false
         folderWitness=$false; filenameValueSet=$false; filenameReadBack=$false; saveDefaultMatched=$false
         namedActionInvoked=$false; collisionSeeded=$false; collisionSentinelVerified=$false; typed=$false; closed=$false
     }
@@ -570,7 +658,7 @@ function Use-QualificationShellPicker {
         throw 'native-file-dialog-not-owned'
     }
     $dialog=@{Scope=$scope;Handle=$handle;Title=$Title}
-    $filename=$null; $nativeProof=$null
+    $filename=$null; $nativeProof=$null; $namedSaveProof=$null
     try {
         $filename=Wait-QualificationState {
             param($owned,$isSave)
@@ -581,15 +669,48 @@ function Use-QualificationShellPicker {
             (Test-QualificationCanonicalPickerEligibility $script:receipt.filePicker.filenameProvider)) {
             $nativeProof=Find-QualificationCanonicalPicker $dialog $save
         }
-        if ($null -eq $nativeProof -and $_.Exception.Message -cin @('native-filename-field-unverified','native-filename-field-not-unique')) {
+        if ($null -eq $nativeProof -and $save -and $_.Exception.Message -ceq 'native-filename-field-unverified' -and
+            (Test-QualificationNamedSaveEligibility $script:receipt.filePicker.filenameProvider)) {
+            $namedSaveProof=Find-QualificationNamedSavePicker $dialog
+        }
+        if ($null -eq $nativeProof -and $null -eq $namedSaveProof -and $_.Exception.Message -cin @('native-filename-field-unverified','native-filename-field-not-unique')) {
             # The diagnostic is read-only and best effort. Keep the original
             # fail-closed verdict if the provider vanishes before the outline.
             try { $script:receipt.filePicker.editOutline=Read-QualificationShellEditOutline $dialog } catch {}
             try { $script:receipt.filePicker.providerOutline=Read-QualificationShellProviderOutline $dialog $save } catch {}
         }
-        if ($null -eq $nativeProof) { throw }
+        if ($null -eq $nativeProof -and $null -eq $namedSaveProof) { throw }
     }
-    if ($null -ne $nativeProof) {
+    if ($null -ne $namedSaveProof) {
+        $script:receipt.filePicker.canonicalNative=$true
+        $script:receipt.filePicker.canonicalSaveLabel=$true
+        Assert-QualificationNamedSaveDefault $dialog $namedSaveProof $leaf $Path
+        $script:receipt.filePicker.saveDefaultMatched=$true
+        $null=Wait-QualificationState {
+            param($owned,$markerName)
+            Find-QualificationShellFolderMarker $owned $markerName
+        } 'native-shell-folder-unverified' 5 -QualificationProbeArgs @($dialog,$markerLeaf)
+        $script:receipt.filePicker.folderWitness=$true
+        if ($SeedCollision) {
+            if ($null -eq (Find-QualificationShellFolderMarker $dialog $markerLeaf)) { throw 'native-shell-folder-unverified' }
+            Assert-QualificationShellFixture $Marker $MarkerHash
+            Assert-QualificationNamedSaveDefault $dialog $namedSaveProof $leaf $Path
+            [IO.File]::Copy($Marker,$Path,$false)
+            $script:receipt.filePicker.collisionSeeded=$true
+            Assert-QualificationShellFixture $Path $MarkerHash
+            $script:receipt.filePicker.collisionSentinelVerified=$true
+        }
+        if ($null -eq (Find-QualificationShellFolderMarker $dialog $markerLeaf)) { throw 'native-shell-folder-unverified' }
+        Confirm-QualificationNamedSavePicker $dialog $namedSaveProof
+        $disposition=[RustyAmdNrQaNative]::InvokeNamedSavePicker($window,$handle,$app.Id,$Title,$namedSaveProof.Native,$leaf,$Path)
+        if ($disposition -notin @(1,2)) { throw 'native-shell-action-unverified' }
+        $script:receipt.filePicker.canonicalAction=if ($disposition -eq 1) {'returned'} else {'uncertain'}
+        $null=Wait-QualificationState {
+            param($opened,$proof,$sent)
+            [RustyAmdNrQaNative]::ObserveNamedSavePickerTransition($window,$opened,$app.Id,$proof,$sent)
+        } 'native-file-dialog-did-not-accept' 12 -QualificationProbeArgs @($handle,$namedSaveProof.Native,$disposition)
+        $script:receipt.filePicker.canonicalAction=if ($disposition -eq 1) {'returned-transition'} else {'uncertain-transition'}
+    } elseif ($null -ne $nativeProof) {
         $script:receipt.filePicker.canonicalNative=$true
         if ($save) {
             $current=Read-QualificationCanonicalPicker $dialog $nativeProof $true

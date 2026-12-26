@@ -373,6 +373,83 @@ public static class RustyAmdNrQaNative {
         return PickerTransitionAccepted(disposition,HasClosed(opened),sameOwner,expected);
     }
 
+    // Save alone needs the displayed filename, not a writable editor. The
+    // observed Save provider exposes a labeled UIA Pane with a real native
+    // ComboBox (ID zero), rather than the Open dialog's SDK ComboBoxEx.
+    // WM_GETTEXT on ComboBox is documented to read its edit/static portion.
+    const string NamedSaveTitle="Save as a new RGB PFM (no overwrite)";
+    static bool NamedSaveCombo(IntPtr dialog, IntPtr combo, uint pid) {
+        if (!InDialogThread(dialog,combo,pid) || !IsWindowEnabled(combo) ||
+            ClassOf(combo)!="ComboBox" || GetDlgCtrlID(combo)!=0 ||
+            (PickerStyle(combo,-16)&0x40000000)==0) return false;
+        var parent=GetAncestor(combo,1);
+        // The observed native ComboBox is nested, not a direct IDOK sibling.
+        if (parent==dialog) return false;
+        for (int depth=0; depth<15 && parent!=IntPtr.Zero; ++depth) {
+            if (parent==dialog) return true;
+            if (!InDialogThread(dialog,parent,pid)) return false;
+            var next=GetAncestor(parent,1);
+            if (next==parent) return false;
+            parent=next;
+        }
+        return false;
+    }
+    public static bool PickerSameNamedSaveProof(IntPtr[] current, IntPtr[] previous) {
+        if (current==null || previous==null || current.Length!=4 || previous.Length!=4 ||
+            current[0]==current[1]) return false;
+        for (int i=0; i<4; ++i)
+            if (current[i]==IntPtr.Zero || current[i]!=previous[i]) return false;
+        return true;
+    }
+    public static IntPtr[] ResolveNamedSavePicker(IntPtr owner, IntPtr dialog, uint pid,
+        string title, IntPtr combo) {
+        if (title!=NamedSaveTitle || combo==IntPtr.Zero || !PickerCurrent(owner,dialog,pid,title) ||
+            !NamedSaveCombo(dialog,combo,pid)) return null;
+        var button=PickerUniqueItem(dialog,pid,1,"Button");
+        if (button==IntPtr.Zero || PickerReadText(button,32)!="Save new PFM" ||
+            !PickerCurrent(owner,dialog,pid,title) || !NamedSaveCombo(dialog,combo,pid)) return null;
+        uint actualPid, ownerPid;
+        uint thread=GetWindowThreadProcessId(dialog,out actualPid);
+        uint ownerThread=GetWindowThreadProcessId(owner,out ownerPid);
+        if (thread==0 || ownerThread==0 || actualPid!=pid || ownerPid!=pid ||
+            !PickerCurrent(owner,dialog,pid,title)) return null;
+        var proof=new [] {combo,button,new IntPtr((long)thread),new IntPtr((long)ownerThread)};
+        return PickerSameNamedSaveProof(proof,proof) ? proof : null;
+    }
+    static bool StillNamedSave(IntPtr owner, IntPtr dialog, uint pid, string title, IntPtr[] proof) {
+        return PickerSameNamedSaveProof(proof,proof) &&
+            PickerSameNamedSaveProof(ResolveNamedSavePicker(owner,dialog,pid,title,proof[0]),proof);
+    }
+    public static bool NamedSaveValueEquals(string value, string expectedLeaf, string expectedPath) {
+        return !String.IsNullOrEmpty(value) && !String.IsNullOrEmpty(expectedLeaf) &&
+            !String.IsNullOrEmpty(expectedPath) && (value==expectedLeaf || value==expectedPath);
+    }
+    public static bool NamedSaveDefaultMatches(IntPtr owner, IntPtr dialog, uint pid, string title,
+        IntPtr[] proof, string expectedLeaf, string expectedPath) {
+        if (!StillNamedSave(owner,dialog,pid,title,proof)) return false;
+        var value=PickerReadText(proof[0],232);
+        return NamedSaveValueEquals(value,expectedLeaf,expectedPath) &&
+            StillNamedSave(owner,dialog,pid,title,proof);
+    }
+    public static int InvokeNamedSavePicker(IntPtr owner, IntPtr dialog, uint pid, string title,
+        IntPtr[] proof, string expectedLeaf, string expectedPath) {
+        if (!NamedSaveDefaultMatches(owner,dialog,pid,title,proof,expectedLeaf,expectedPath) ||
+            !StillNamedSave(owner,dialog,pid,title,proof)) return 0;
+        UIntPtr ignored;
+        // One exact IDOK request. No filename write, focus change or retry.
+        // The same failure/uncertainty rules as the Open alternate apply.
+        return PickerMessage(proof[1],0x00f5,UIntPtr.Zero,IntPtr.Zero,0x23,100,out ignored)!=IntPtr.Zero ? 1 : 2;
+    }
+    public static bool ObserveNamedSavePickerTransition(IntPtr owner, IntPtr opened, uint pid,
+        IntPtr[] proof, int disposition) {
+        if ((disposition!=1 && disposition!=2) || !PickerSameNamedSaveProof(proof,proof) ||
+            owner==IntPtr.Zero || opened==IntPtr.Zero || !Owned(owner,pid) || !HasClosed(opened)) return false;
+        uint ownerPid;
+        var ownerThread=GetWindowThreadProcessId(owner,out ownerPid);
+        bool sameOwner=ownerPid==pid && ownerThread!=0 && new IntPtr((long)ownerThread)==proof[3];
+        return PickerTransitionAccepted(disposition,HasClosed(opened),sameOwner,GetForegroundWindow()==owner);
+    }
+
     static Input KeyEvent(ushort vk, ushort scan, uint flags) {
         return new Input {type=1,value=new Parts {key=new Key {vk=vk,scan=scan,flags=flags}}};
     }
