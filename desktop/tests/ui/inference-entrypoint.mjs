@@ -2168,6 +2168,8 @@ try{
     await test("first-answer-rocm-read-only-review-"+width,{width,height:600,route:"first-answer",cliAvailable:false},async({page})=>{
       const panel=page.locator("[data-rocm-plan]"),check=role(panel,"Check matching ROCm packages"),next=role(page,"Continue with checked runtime");
       await check.waitFor();assert.deepEqual(await calls(page,"inference_rocm_dependency_review"),[]);
+      await panel.getByRole("heading",{name:"Matching ROCm dependencies",level:3,exact:true}).waitFor();
+      assert.equal(await panel.locator("[data-rocm-extra] > h4").count(),1);
       await check.evaluate(node=>node.click());assert.deepEqual(await calls(page,"inference_rocm_dependency_review"),[]);
       await page.evaluate(receipt=>{window.inferenceQa.rocmReceipt=receipt;},fixtureRocmReview());
       await check.press("Enter");
@@ -2355,6 +2357,7 @@ try{
       await text(disclosure,"If verification is unavailable or fails").press("Enter");
       const recovery=layer.locator(":scope > details[open]");
       await recovery.locator("p").filter({hasText:"stop this walkthrough without downloading a model"}).waitFor();
+      assert.deepEqual((await calls(page)).filter(([name])=>/^(model_(search|download)|inference_(runtime_verify|service_review|service_start))/.test(name)),[]);
       if(ready) {
         await recovery.locator("p").filter({hasText:"choose Stop service when you are done using it, then verify"}).waitFor();
       }else{
@@ -4168,6 +4171,8 @@ try{
     await inspector.waitFor();
     if(reviewMatching){
       const plan=inspector.locator("[data-rocm-plan]");
+      await plan.getByRole("heading",{name:"Matching ROCm dependencies",level:3,exact:true}).waitFor();
+      assert.equal(await plan.locator("[data-rocm-extra] > h4").count(),1);
       await page.evaluate(receipt=>{window.inferenceQa.rocmReceipt=receipt;},fixtureRocmReview());
       await role(plan,"Check matching ROCm packages").press("Enter");
       await plan.getByText(/The dry run matched/).waitFor();
@@ -4184,6 +4189,8 @@ try{
     assert.deepEqual(await calls(page,"open_host_terminal"),[]);
     if(reviewMatching){
       const plan=page.locator("[data-rocm-plan]");
+      await plan.getByRole("heading",{name:"Matching ROCm dependencies",level:2,exact:true}).waitFor();
+      assert.equal(await plan.locator("[data-rocm-extra] > h3").count(),1);
       await role(plan,"Check matching ROCm packages").press("Enter");
       await plan.getByText(/The dry run matched/).waitFor();
       assert.equal((await calls(page,"inference_rocm_dependency_review")).length,2);

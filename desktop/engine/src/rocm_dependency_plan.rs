@@ -842,6 +842,14 @@ fn read_only_review(
     let pins = &catalog.pins;
     out.signed_catalog_verified = true;
     let db = probe::status_identity()?;
+    // An immutable constraint binds the bytes observed both before the
+    // inventory and after the resolver. Equal inode/mtime/ctime alone cannot
+    // detect an equal-size rewrite within a filesystem timestamp tick.
+    let initial_digest = if constraint.is_some() {
+        Some(probe::status_digest(&db, cancel)?)
+    } else {
+        None
+    };
     let all = probe::dpkg_inventory(cancel).and_then(|v| inventory(&v))?;
     if probe::status_identity()? != db {
         return Err(ReviewState::SnapshotChanged);
@@ -922,6 +930,12 @@ fn read_only_review(
     if let Some(slot) = constraint {
         if changes.additional.is_empty() {
             let status = probe::status_digest(&db, cancel)?;
+            probe::require_same_status_digest(
+                initial_digest
+                    .as_deref()
+                    .ok_or(ReviewState::SnapshotChanged)?,
+                &status,
+            )?;
             let plan = install_contract::prepare(
                 &p,
                 &catalog,

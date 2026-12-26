@@ -551,8 +551,37 @@ fn held_status_digest_rejects_inode_replacements_and_nonordinary_files() {
     let current = metadata_identity(&fs::symlink_metadata(&path).unwrap());
     let other = vec![b'X'; body.len()];
     fs::write(&path, &other).unwrap();
+    // A same-inode, same-length rewrite can have identical timestamps on a
+    // filesystem with coarse updates. Force a distinct observed modification
+    // time so this metadata rejection case never depends on the clock tick.
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let changed = metadata_identity(&fs::symlink_metadata(&path).unwrap());
+    assert_eq!(changed.dev, current.dev);
+    assert_eq!(changed.ino, current.ino);
+    assert_eq!(changed.len, current.len);
+    assert_ne!(changed.mtime, current.mtime);
     assert_eq!(
         held_status_digest(&path, &current, &cancel),
+        Err(ReviewState::SnapshotChanged)
+    );
+    // A fresh exact identity must instead bind the new body, not reuse the
+    // old digest even though the same inode and length were retained.
+    assert_eq!(
+        held_status_digest(&path, &changed, &cancel),
+        Ok(digest(&other))
+    );
+    let before = digest(body);
+    let after = held_status_digest(&path, &changed, &cancel).unwrap();
+    assert_eq!(require_same_status_digest(&before, &before), Ok(()));
+    // Deterministically exercise the content-bracketing control without
+    // depending on whether this host coalesces the original timestamps.
+    // The digest decision must reject distinct bytes even if a caller's
+    // metadata checks have already succeeded.
+    assert_eq!(
+        require_same_status_digest(&before, &after),
         Err(ReviewState::SnapshotChanged)
     );
     fs::remove_file(&path).unwrap();

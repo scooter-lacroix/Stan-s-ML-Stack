@@ -149,12 +149,15 @@ const copy={
   unconfirmed:"Desktop did not confirm a dependency plan. Check again.",
   stopUnconfirmed:"No result was accepted after Stop. Check again."
 };
-const markup='<h3>Matching ROCm dependencies</h3><p>Rusty Llama’s exact ROCm 7.2.1 libraries are needed even for CPU-only inference.</p>'
+// Checks is a top-level section below h1; First Answer and the component
+// inspector already own an h2. Keep the nested result one level below either.
+const markup=topLevel=>(topLevel?'<h2>Matching ROCm dependencies</h2>':'<h3>Matching ROCm dependencies</h3>')
+  +'<p>Rusty Llama’s exact ROCm 7.2.1 libraries are needed even for CPU-only inference.</p>'
   +'<div class="actions"><button type="button" class="button secondary" data-rocm-review aria-describedby="rocm-plan-status">Check matching ROCm packages</button>'
   +'<button type="button" class="button ghost" data-rocm-stop aria-describedby="rocm-plan-status" hidden>Stop dependency review</button></div>'
   +'<p role="status" aria-atomic="true" id="rocm-plan-status">'+idle+'</p>'
   +'<div data-rocm-result hidden><p data-rocm-facts></p><details data-rocm-details><summary data-rocm-count></summary><ul data-rocm-packages></ul></details>'
-  +'<div data-rocm-extra hidden><h4>Additional packages needing review</h4><ul data-rocm-additions></ul></div></div>'
+  +'<div data-rocm-extra hidden>'+(topLevel?'<h3>Additional packages needing review</h3>':'<h4>Additional packages needing review</h4>')+'<ul data-rocm-additions></ul></div></div>'
   +'<p class="quiet" data-rocm-install-boundary>Installation is not available in this build: the system package manager cannot yet be bound to an exact, previously reviewed transaction. This check does not install packages or start inference.</p>';
 const size=n=>n===0?"0 bytes":n<1024**2?(n/1024).toFixed(1)+" KiB":
   n<1024**3?(n/1024**2).toFixed(1)+" MiB":(n/1024**3).toFixed(2)+" GiB";
@@ -232,7 +235,7 @@ export function createRocmDependencyReview({invoke,channel,owns,interactive=()=>
     if(mount?.root===root&&current(mount))return;
     retire();
     if(!root||!root.isConnected||!owns(root))return;
-    root.innerHTML=markup;
+    root.innerHTML=markup(root.hasAttribute("data-rocm-top-level"));
     const q=s=>root.querySelector(s),m={root,listeners:new AbortController(),job:null,phase:"idle",receipt:null,
       check:q("[data-rocm-review]"),stop:q("[data-rocm-stop]"),status:q("#rocm-plan-status"),results:q("[data-rocm-result]"),
       details:q("[data-rocm-details]"),count:q("[data-rocm-count]"),facts:q("[data-rocm-facts]"),packages:q("[data-rocm-packages]"),

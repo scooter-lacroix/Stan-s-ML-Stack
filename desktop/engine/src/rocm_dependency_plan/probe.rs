@@ -316,6 +316,14 @@ pub(super) fn status_digest(expected: &StatusIdentity, cancel: &AtomicBool) -> R
     }
     Ok(checksum)
 }
+pub(super) fn require_same_status_digest(before: &str, after: &str) -> Result<()> {
+    if before == after {
+        Ok(())
+    } else {
+        Err(ReviewState::SnapshotChanged)
+    }
+}
+
 pub(super) fn dpkg_inventory(cancel: &AtomicBool) -> Result<String> {
     let error = ReviewState::InventoryUnavailable;
     let mut c = tool("/usr/bin/dpkg-query", error)?;

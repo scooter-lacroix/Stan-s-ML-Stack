@@ -275,7 +275,7 @@ export function frameDiagnosticsPanel() {
 
 export function checks(state) {
   return chapter("03","Operations","System checks","Check an installation, choose a workload, or review a change for this target.")
-    +'<div id="check-runtime"></div><p id="checks-core-workspace"'+(nativeCoreSetup(state)?'':' hidden')+'>For Python-based tools: '+coreLink+'. Local inference does not require this workspace.</p><section class="surface summary" data-rocm-plan aria-label="Matching ROCm dependency review" hidden><p role="status">Opening dependency review controls…</p></section><div class="quick-strip"><h2>Quick checks</h2><div class="actions">'
+    +'<div id="check-runtime"></div><p id="checks-core-workspace"'+(nativeCoreSetup(state)?'':' hidden')+'>For Python-based tools: '+coreLink+'. Local inference does not require this workspace.</p><section class="surface summary" data-rocm-plan data-rocm-top-level aria-label="Matching ROCm dependency review" hidden><p role="status">Opening dependency review controls…</p></section><div class="quick-strip"><h2>Quick checks</h2><div class="actions">'
     +Object.entries(checkList).map(([key,item])=> button("Run "+item.short.toLowerCase(),"check",key,"ghost",item.icon,!canRunChecks(state))).join("")
     +'</div></div><div id="operation"></div><div id="host-operations-slot"></div>'+frameDiagnosticsPanel();
 }
