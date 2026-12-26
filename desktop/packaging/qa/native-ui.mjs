@@ -601,6 +601,44 @@ try {
     }
   }
 
+  if (process.env.RUSTY_QA_INPUT_ISOLATION==="1") {
+    // Independent exact-head opt-in. No repeated DOM/paint/search controls.
+    // Ordinary package, frame and scroll acceptance evidence is already saved.
+    try {
+      const {runNativeInputIsolation}=await import("./native-input-isolation.mjs");
+      const report=await runNativeInputIsolation({
+        open:openPackagedSession,close:closePackagedSession,execute:execution,
+        executeAsync:script=>api("POST","/session/"+id+"/execute/async",{script,args:[]}),
+        navigate,element,api,xdo,park:parkPointer,catalogSize:manifest.components.length,
+        // Same stock selector/click/title/focus operations. Only capture the
+        // host timestamp immediately before the actual click POST; no extra IPC.
+        driverNavigate:async (route,heading,mark)=>{
+          const target=await element('[data-route="'+route+'"]');
+          mark();
+          await api("POST",target+"/click",{});
+          await until(async()=>await readTitle()===heading,heading);
+          assert.equal(await execution("return document.activeElement.id;"),"view","Navigation must move focus to main");
+        },
+        prepare:async (surface,{win})=>{
+          await resize(win,1600,960);
+          if(surface==="simple"){
+            await api("POST","/session/"+id+"/url",{url:"about:blank"});
+            assert.equal(await execution("return location.href;"),"about:blank");
+            await execution(installSimpleInteractivePage);
+          }
+          parkPointer();
+        }
+      });
+      await writeFile(path.join(out,"native-linux-input-isolation.json"),JSON.stringify(report,null,2)+"\n");
+      console.log("Optional native input isolation: "+report.status+" (does not feed the frame gate).");
+    } catch {
+      await writeFile(path.join(out,"native-linux-input-isolation.json"),JSON.stringify({
+        schemaVersion:1,status:"incomplete",note:"Optional diagnostic failed before a qualified receipt; stock gate unaffected."
+      },null,2)+"\n");
+      console.warn("Optional native input isolation could not produce complete evidence.");
+    }
+  }
+
   console.log("Verified real native AppImage, 12 screenshots, including actual library inspectors at all three sizes, responsive layout, catalog search, keyboard focus, guide navigation, native workbench scrolling and genuine bench --list through the host.");
 } finally {
   if (id) await api("DELETE","/session/" + id,undefined,5000).catch(error => console.error(error.message));
