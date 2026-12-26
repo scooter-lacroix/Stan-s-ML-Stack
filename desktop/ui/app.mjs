@@ -106,6 +106,11 @@ function onWorkspaceInteraction(event) {
   // Never revive a pressed or previously focused in-view control on a later
   // visit. A fresh mount is deliberately required after interacting here.
   if (renderedRoute==="overview" && event.target!==view && view.contains(event.target)) overviewTouched=true;
+  // A pressed control must not regain authority after departure and return.
+  // Ordinary keyboard typing in the neutral filter fields may reuse the shell
+  // only after both filters are empty; pressing anywhere discards it.
+  if (renderedRoute==="components" && event.target!==view && view.contains(event.target) &&
+      (event.type==="pointerdown" || !["catalog-search","catalog-category"].includes(event.target.id))) catalogTouched=true;
   if(!inferenceNav.contains(event.target)) dismissInference();
 }
 document.addEventListener("pointerdown",onWorkspaceInteraction);
@@ -215,6 +220,7 @@ function refocus(saved) {
 
 let renderedRoute = null, routeVisit = 0;
 let parkedOverview=null,overviewTouched=false;
+let parkedCatalog=null,catalogTouched=false;
 let guideStep, guideScope, guideCheckpoint, guideLessonSaveFailed, firstAnswerPresentation, firstAnswerGuide, firstAnswerLoad, mountFirstAnswerDependencies, firstAnswerControls;
 let guideRetry=null;
 let catalogMount = null;
@@ -414,6 +420,16 @@ function parkOverview() {
   const nodes=Array.from(view.childNodes);
   if (!nodes.every((node,index)=>node.classList?.contains(overviewRoots[index]))) return null;
   return {nodes,target:state.observedTarget,evidence:state.evidenceRevision};
+}
+function parkCatalog() {
+  if (!canReuseOverview() || renderedRoute!=="components" || catalogTouched || ownerSlot ||
+      state.selected.size || state.query || state.category || noticeNode?.isConnected ||
+      catalogMount?.source!==state.catalog || view.childNodes.length!==1 ||
+      !view.firstChild.classList?.contains("component-library")) return null;
+  const retained=catalogMount.library.retentionSnapshot();
+  if (!retained) return null;
+  return {nodes:[view.firstChild],retained,source:state.catalog,target:state.observedTarget,
+    evidence:state.evidenceRevision,notice:catalogMount.notice};
 }
 function syncOverview() {
   if (renderedRoute!=="overview" && parkedOverview) {
@@ -706,7 +722,7 @@ function guideRetrySuccessor(active) {
 function render(quickCheckLauncher=null,navigating=false) {
   // Off-route evidence, Guide, catalog or activity updates must never
   // reveal a parked copy. Regular rendering retires it before any work.
-  if (!navigating) parkedOverview=null;
+  if (!navigating) parkedOverview=parkedCatalog=null;
   const active = document.activeElement;
   const saved = focusIdentity(active);
   let restoreGuideHeading=false, quickCheckFocus=null;
@@ -810,6 +826,8 @@ function syncRoute(guideInstall=null) {
   windowsView?.leaveNativeReview();
   if (from==="overview" && next==="components") parkedOverview=parkOverview();
   else if (from!=="components" || next!=="overview") parkedOverview=null;
+  if (from==="components" && next==="overview") parkedCatalog=parkCatalog();
+  else if (from!=="overview" || next!=="components") parkedCatalog=null;
   state.view = next;
   ++routeVisit;
   view.setAttribute("aria-label",routeTitles[next]);
@@ -1070,7 +1088,14 @@ function legacyComponentDetails(entry) {
 
 function syncCatalog() {
   if (!catalogMount) {
-    view.innerHTML=libraryMarkup({
+    const parked=parkedCatalog;
+    parkedCatalog=null;
+    const reused=parked && canReuseOverview() && parked.target===state.observedTarget &&
+      parked.evidence===state.evidenceRevision && parked.source===state.catalog &&
+      !state.query && !state.category && !state.selected.size && !ownerSlot &&
+      parked.nodes.every(node=>node.parentNode===null);
+    if (reused) view.replaceChildren(...parked.nodes);
+    else view.innerHTML=libraryMarkup({
       description:"Find components in the bundled manifest, inspect requirements, and select updates to review.",
       searchLabel:"Search components",query:state.query,
       selection:'<div class="catalog-bar" id="catalog-bar">'+catalogBar(state)+'</div>',
@@ -1078,9 +1103,10 @@ function syncCatalog() {
     });
     const library=createLibrary(view,legacyComponentDetails,(inspector,item)=>{
       attachOwner(item?.id==="llama-cpp"?inspector.querySelector("#runtime-owner-setup"):null);
-    });
+    },reused?parked.retained:null);
+    catalogTouched=false;
     catalogMount={
-      library,rows:library.rows,source:null,notice:"",conflicted:false,
+      library,rows:library.rows,source:reused?parked.source:null,notice:reused?parked.notice:"",conflicted:false,
       status:view.querySelector("#catalog-status"),count:view.querySelector("#selection-count"),
       conflict:view.querySelector("#selection-conflict"),hiddenSelected:view.querySelector("#library-hidden-selected"),
       clear:view.querySelector('[data-action="clear"]'),review:view.querySelector('[data-terminal="update"]'),
@@ -1401,6 +1427,11 @@ document.addEventListener("click", event => {
 
 view.addEventListener("input", event => {
   const target = event.target;
+  if (target.id === "catalog-search" && state.platform==="linux" && state.sandbox==="native" &&
+      !ownsCurrentControl(target,"components")) {
+    if (catalogMount && target===view.querySelector("#catalog-search")) target.value=state.query;
+    return;
+  }
   if (target.id === "catalog-search" && nativeSelected()) { windowsView?.input(target.value); return; }
   if (target.id === "catalog-search") {
     state.query = target.value.slice(0,100);
@@ -1426,12 +1457,20 @@ view.addEventListener("change", event => {
     return;
   }
   if (target.id === "catalog-category") {
+    if (state.platform==="linux" && state.sandbox==="native" && !ownsCurrentControl(target,"components")) {
+      if (catalogMount && target===view.querySelector("#catalog-category")) target.value=state.category;
+      return;
+    }
     if (nativeSelected()) { windowsView?.category(target.value); return; }
     state.category = target.value;
     updateCatalogFilters();
   }
   const id = target.dataset.component;
   if (catalogMount?.rows.get(id)?.checkbox === target) {
+    if (state.platform==="linux" && state.sandbox==="native" && !ownsCurrentControl(target,"components")) {
+      target.checked=state.selected.has(id);
+      return;
+    }
     if (target.checked) state.selected.add(id);
     else state.selected.delete(id);
     validateCatalogSelection();

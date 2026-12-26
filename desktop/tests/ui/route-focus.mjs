@@ -135,6 +135,115 @@ async function verifyUntouchedOverviewReturn(page,origin,width,height) {
   assert.equal(await page.evaluate(()=>window.fixtureCalls.some(([command])=>command==="run_check")),false);
 }
 
+// Exact native-Linux catalog route, real keyboard/mouse, inert host bridge.
+async function verifyUntouchedComponentsReturn(page,origin,width,height) {
+  const main=page.locator("#view");
+  const route=name=>page.locator("nav [data-route="+name+"]");
+  const search=page.getByRole("searchbox",{name:"Search components",exact:true});
+  const category=page.getByRole("combobox",{name:"Category",exact:true});
+  const row=page.getByRole("button",{name:"ROCm",exact:true});
+  const count=()=>page.locator("#catalog-list [data-library-row]:not([hidden])").count();
+  async function open(name) {
+    await route(name).press("Enter");
+    await page.getByRole("main",{name:titles[name],exact:true}).waitFor();
+    await page.getByRole("heading",{name:titles[name],exact:true,level:1}).waitFor();
+    assert.equal(await main.evaluate(node=>node===document.activeElement),true);
+  }
+  await page.goto(origin+"/?catalog-return=quiet#overview");
+  await page.getByRole("button",{name:"CLI detected",exact:true}).waitFor();
+  await open("components");
+  const nodes=await main.evaluateHandle(node=>[node.firstChild,...node.querySelectorAll("*")]);
+  const exact=()=>nodes.evaluate(old=>{
+    const view=document.getElementById("view"),current=[view.firstChild,...view.querySelectorAll("*")];
+    return {same:old.length===current.length&&old.every((item,i)=>item===current[i]),count:current.length};
+  });
+  try {
+    const baseline=await exact();
+    assert.ok(baseline.same&&baseline.count>100,"Use the real complete catalog, not an empty fixture");
+    await search.pressSequentially("rocm");
+    assert.equal(await count(),2);
+    await search.press("Control+a");
+    await search.press("Backspace");
+    assert.equal(await count(),22);
+    // Both physical and logical route state must be reset on return.
+    assert.ok((await scrollSnapshot(main,true)).headingAbove);
+    await open("overview");
+    assert.equal(await nodes.evaluate(old=>old.every(node=>!node.isConnected)),true);
+    const other=width<1150?{width:1600,height:960}:{width:600,height:480};
+    const parkedHidden=await nodes.evaluate(old=>old.find(node=>node.id==="library-inspector").hidden);
+    await page.setViewportSize(other);
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    assert.equal(await nodes.evaluate(old=>old.find(node=>node.id==="library-inspector").hidden),parkedHidden,
+      "Departing media listeners must not update the detached inspector");
+    await open("components");
+    assert.deepEqual(await exact(),baseline,"Reuse every real catalog DOM element on the clean direct return");
+    assert.equal((await scrollSnapshot(main)).top,0);
+    assert.equal(await search.inputValue(),"");
+    assert.equal(await category.inputValue(),"");
+    assert.equal(await count(),22);
+    assert.equal(await page.locator("#library-inspector").count(),1);
+    assert.equal(await page.locator("#library-inspector").evaluate(node=>node.hidden),other.width<1150);
+    await page.keyboard.press("Tab");
+    assert.equal(await search.evaluate(node=>node===document.activeElement),true);
+    await search.pressSequentially("rocm");
+    assert.equal(await count(),2);
+    await search.press("Control+a");
+    await search.press("Backspace");
+    assert.equal(await count(),22);
+
+    await open("overview");
+    await open("components");
+    assert.deepEqual(await exact(),baseline,"A second clean bounce still retains the original catalog elements");
+    assert.equal((await scrollSnapshot(main)).top,0);
+
+    // A pending pointer press must never be resurrected on the retained root.
+    await row.hover();
+    await page.mouse.down();
+    try {
+      await open("overview");
+      await open("components");
+      assert.equal(await nodes.evaluate(old=>old.every(node=>!node.isConnected)),true);
+    } finally { await page.mouse.up(); }
+    assert.equal(await row.getAttribute("aria-expanded"),"false");
+    assert.equal(await page.locator("#library-inspector").count(),1);
+    await row.press("Enter");
+    assert.equal(await row.getAttribute("aria-expanded"),"true");
+    await page.keyboard.press("Escape");
+    assert.equal(await row.getAttribute("aria-expanded"),"false");
+
+    // Interactions outside the neutral filters or an intervening route retire
+    // the old nodes, but the latest catalog remains fully functional.
+    const touched=await row.elementHandle();
+    try {
+      await open("overview");
+      await open("components");
+      assert.equal(await touched.evaluate(node=>node.isConnected),false);
+    } finally { await touched.dispose(); }
+    const indirect=await row.elementHandle();
+    try {
+      await open("overview");
+      await open("guide");
+      await open("components");
+      assert.equal(await indirect.evaluate(node=>node.isConnected),false);
+    } finally { await indirect.dispose(); }
+    assert.equal(await count(),22);
+    // An already departing input must not change filters or leave an
+    // inconsistent cached field if the hash changes before its handler.
+    await search.evaluate(field=>document.addEventListener("input",event=>{
+      if (event.target===field) location.hash="overview";
+    },{capture:true,once:true}));
+    await search.press("r");
+    await page.getByRole("main",{name:titles.overview,exact:true}).waitFor();
+    await open("components");
+    assert.equal(await search.inputValue(),"");
+    assert.equal(await count(),22);
+    assert.equal(await page.evaluate(()=>window.fixtureCalls.some(([name])=>name==="run_check")),false);
+  } finally {
+    await nodes.dispose();
+    await page.setViewportSize({width,height});
+  }
+}
+
 // A real keyboard initiates the check. Only its host reply is an inert,
 // deliberately controlled fixture so the same races can be ordered explicitly.
 async function verifyQuickCheckVisits({newPage,origin},width,height) {
@@ -213,6 +322,21 @@ async function verifyQuickCheckVisits({newPage,origin},width,height) {
 
     // Resolve before hashchange commits. The report is still accepted, but
     // neither a fleeting old-route focus nor a second check belongs here.
+    // A real host-state change while the detached catalog is parked must
+    // invalidate it even though the subsequent navigation is direct.
+    await load("catalog-invalidate");
+    await open("components");
+    const catalogBeforeCheck=await page.locator("#catalog-list").elementHandle();
+    try {
+      await open("overview");
+      assert.equal(await catalogBeforeCheck.evaluate(node=>node.isConnected),false);
+      await start();
+      await finish();
+      await open("components");
+      assert.equal(await catalogBeforeCheck.evaluate(node=>node.isConnected),false);
+      assert.equal(await page.locator("#catalog-list [data-library-row]").count(),22);
+    } finally { await catalogBeforeCheck.dispose(); }
+
     await load("departing-result");
     await start();
     assert.equal(await hasFocus(main),true);
@@ -641,6 +765,7 @@ export async function verifyRouteFocus({newPage,origin}) {
       if (!bridge.platform) await verifyLandmarkIndicator(page,origin);
       if (!bridge.platform && (width===600||width===1600)) {
         await verifyUntouchedOverviewReturn(page,origin,width,height);
+        await verifyUntouchedComponentsReturn(page,origin,width,height);
         await verifyComponentsVisibilityCustody(page,origin,width,height);
       }
     } finally { await page.close(); }

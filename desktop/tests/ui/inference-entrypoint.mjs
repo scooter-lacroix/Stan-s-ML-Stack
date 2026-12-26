@@ -3970,6 +3970,39 @@ try{
       await layout(page,"Owner runtime reviewed install "+width);
     });
   }
+  await test("departing-owner-stop-never-revives-with-catalog-return",{route:"overview",width:1200},async({page})=>{
+    const open=async(route,title)=>{
+      await page.locator("nav [data-route="+route+"]").press("Enter");
+      await head(page,title).waitFor();
+      assert.equal(await focused(page.locator("#view")),true);
+    };
+    await open("components","Component library");
+    const inspect=page.locator('[data-library-open="llama-cpp"]');
+    await inspect.press("Enter");
+    const slot=page.locator("#runtime-owner-setup");
+    await role(slot,"Check this computer").press("Enter");
+    await role(slot,"Install reviewed release").press("Enter");
+    await page.waitForFunction(()=>typeof window.inferenceQa.finishOwnerInstall==="function");
+    const stop=role(slot,"Stop installation");
+    const departed=await stop.elementHandle();
+    assert.ok(departed);
+    await stop.hover();
+    await page.mouse.down();
+    try {
+      await open("overview","Control room");
+      await open("components","Component library");
+      assert.equal(await departed.evaluate(node=>node.isConnected),false);
+      assert.equal(await slot.count(),0,"Returning does not re-open the old owner action");
+    } finally { await page.mouse.up(); await departed.dispose(); }
+    assert.deepEqual(await calls(page,"inference_owner_install_cancel"),[]);
+    await inspect.press("Enter");
+    await role(slot,"Stop installation").press("Enter");
+    await slot.getByRole("status").filter({hasText:"Stop requested. Waiting for the actual install outcome."}).waitFor();
+    assert.equal((await calls(page,"inference_owner_install_cancel")).length,1);
+    await fire(page,"finishOwnerInstall","stopped");
+    await slot.getByText(/^Installation stopped/).waitFor();
+    assert.equal((await calls(page,"inference_owner_install")).length,1);
+  });
   const modelSetupFixture={route:"models",runtimeProofFixture:"missing"};
   const setupMessage="Rusty Llama is not installed on this target. Your model choice is kept while you visit Components. After installing the pinned runtime, return here or select Refresh inventory.";
   const exactSetupLookup=["inference_model_lookup",{modelId:selectedID}];
