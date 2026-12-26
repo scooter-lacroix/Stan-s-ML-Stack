@@ -1663,6 +1663,26 @@ const runAll = async () => {
     assert.equal(await emptyCatalog.getByText("Desktop catalog unavailable",{exact:true}).count(),0);
     assert.deepEqual(errors,[]);
     console.log("UI smoke passed: connected/disconnected/retry, 22 manifest entries, search and category composition, selected terminals, confirmation/focus/Escape, check cancellation, verification failure and structured report, scan summary, raw fallback, diagnostics/truncation, 128 KiB exact lazy streams, stable controls, benchmark output, walkthrough persistence, Windows and Flatpak semantics, one polite Component Library tally across Linux, Windows and consented WSL fixtures, 1920/1440/900/600/300 CSS px, reduced motion, no idle IPC.");
+    // A separate exact-head diagnostic, after ordinary smoke assertions.
+    // Its optional failures are recorded as such; never turn them into a
+    // replacement for the unchanged workbench gate.
+    if(process.env.RUSTY_QA_OFFSCREEN_ROWS==="1"){
+      const out=process.env.RUSTY_QA_OFFSCREEN_OUTPUT;
+      if(out){
+        try{
+          const {verifyOffscreenRows}=await import("./offscreen-rows.mjs");
+          const report=await verifyOffscreenRows(newPage,origin,catalog.map(row=>row.id),out,audit);
+          console.log("Optional browser offscreen parity: "+report.status);
+        }catch(error){
+          const {mkdir,writeFile}=await import("node:fs/promises");
+          await mkdir(out,{recursive:true});
+          await writeFile(path.join(out,"browser-offscreen-rows.json"),JSON.stringify({
+            schema:1,status:"incomplete",sourceCommit:process.env.GITHUB_SHA,scope:"optional browser parity",
+            reason:String(error?.message??error).slice(0,1500)
+          },null,2)+"\n");
+        }
+      }
+    }
   } finally { await browser.close(); }
 };
 try { await runAll(); }

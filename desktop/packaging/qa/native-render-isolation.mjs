@@ -97,7 +97,7 @@ function cleanupProbe() {
   return !window.__rustyQaRenderIsolation && !window.__rustyQaRenderStyles;
 }
 
-function observeTrustedWork(catalogSize,fence) {
+export function observeTrustedWork(catalogSize,fence) {
   if (window.__rustyQaRenderIsolation) return false;
   const abort=new AbortController();
   const proof={components:0,overview:0,inputs:0,filtered:0,cleared:0};

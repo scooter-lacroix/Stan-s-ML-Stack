@@ -122,6 +122,12 @@ jobs:
         if: ${{ !cancelled() && steps.desktop_source.outcome == 'success' && steps.desktop_node.outcome == 'success' && steps.desktop_chromium.outcome == 'success' }}
         env:
           QA_BROWSER: ${{ steps.desktop_chromium.outputs.path }}
+          RUSTY_QA_OFFSCREEN_ROWS: >-
+            ${{ github.event_name == 'pull_request' && github.run_attempt == '1' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            contains(github.event.pull_request.body, format('Compare offscreen rows at {0}.', github.event.pull_request.head.sha))
+            && '1' || '0' }}
+          RUSTY_QA_OFFSCREEN_OUTPUT: ${{ runner.temp }}/rusty-offscreen-browser
         run: |
           unset CHROMIUM_BIN
           export PLAYWRIGHT_BROWSERS_PATH="$QA_BROWSER/browsers"
@@ -136,6 +142,17 @@ jobs:
           python3 -B desktop/packaging/qa/marketplace_installed.test.py
           node desktop/tests/ui/model-catalog.mjs
           EXPECT_PAGING=1 node desktop/tests/ui/models-entrypoint.mjs "$GITHUB_WORKSPACE" "$RUNNER_TEMP/models-entrypoint"
+      - name: Retain optional offscreen browser parity screenshots and receipt
+        if: >-
+          always() && github.event_name == 'pull_request' && github.run_attempt == '1' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(github.event.pull_request.body, format('Compare offscreen rows at {0}.', github.event.pull_request.head.sha))
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusty-stack-offscreen-browser-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/rusty-offscreen-browser/
+          if-no-files-found: warn
+          retention-days: 14
       - name: Verify independent confined inference browser fixtures
         # Failure of the workbench browser fixtures still fails the job.
         # Each inference Browser witnesses an early owned Linux renderer independently.
@@ -443,6 +460,12 @@ jobs:
             ${{ github.event_name == 'pull_request' && github.run_attempt == '1' &&
             github.event.pull_request.head.repo.full_name == github.repository &&
             contains(github.event.pull_request.body, format('Compare paced native input delivery at {0}.', github.event.pull_request.head.sha))
+            && '1' || '0' }}
+          # One exact-head opt-in, same hosted native QA job; never a release gate.
+          RUSTY_QA_OFFSCREEN_ROWS: >-
+            ${{ github.event_name == 'pull_request' && github.run_attempt == '1' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            contains(github.event.pull_request.body, format('Compare offscreen rows at {0}.', github.event.pull_request.head.sha))
             && '1' || '0' }}
           RUSTY_QA_CSS_ABLATIONS: ${{ inputs.profile_paint && '1' || '0' }}
         run: |

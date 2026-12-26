@@ -601,6 +601,69 @@ try {
     }
   }
 
+  if (process.env.RUSTY_QA_OFFSCREEN_ROWS==="1") {
+    // A different surface from shell containment and input isolation. The
+    // actual normal package/frame reports already exist; this is never a gate.
+    try {
+      const {runOffscreenIsolation}=await import("./native-offscreen-isolation.mjs");
+      const report=await runOffscreenIsolation({
+        open:openPackagedSession,close:closePackagedSession,
+        ids:manifest.components.map(item=>item.id),
+        adapter:async ({win,pid},viewport)=>{
+          const bounds=await resize(win,viewport.width,viewport.height);
+          assert.equal(bounds.width,viewport.width,"exact offscreen viewport breakpoint");parkPointer();
+          const own=()=>{
+            assert.equal(xdo("getwindowpid",win),String(pid),"offscreen test owns native window");
+            assert.equal(xdo("getwindowfocus"),win,"offscreen native window lost foreground");
+          };
+          const keyMap={"Control+a":"ctrl+a","Backspace":"BackSpace","Enter":"Return","Space":"space"};
+          return {execute:execution,navigate,click,
+            key:async key=>{own();xdo("key",keyMap[key]??key);},
+            type:async text=>{own();await api("POST",(await element("#catalog-search"))+"/value",{text});},
+            settle:async ()=>{await api("POST","/session/"+id+"/execute/async",{
+              script:"const done=arguments[0];requestAnimationFrame(()=>requestAnimationFrame(()=>done(true)));",args:[]});},
+            wheel:async ()=>{
+              own();const bounds=await dimensions(),view=await execution(inspectScrollViewport);
+              const point=view?.point??{x:Math.floor(bounds.width/2),y:Math.floor(bounds.height*0.8)};
+              xdo("mousemove","--window",win,String(point.x),String(point.y));xdo("click","--repeat","4","5");
+            },
+            ax:async state=>{
+              const active=state.rows.filter(row=>!row.hidden);
+              const probes=[active[0],active.at(-1)].filter((row,i,all)=>row&&all.indexOf(row)===i);
+              try{
+                const values=[];
+                for(const row of probes){
+                  const e=await element('#catalog-list [data-library-open="'+row.id+'"]');
+                  const role=await api("GET",e+"/computedrole"),label=await api("GET",e+"/computedlabel");
+                  values.push({id:row.id,role,label});
+                }
+                assert.ok(values.every(value=>value.role==="button"&&typeof value.label==="string"&&value.label.length>0),
+                  "Native computed accessible role/name invalid");
+                return {supported:true,values};
+              }catch(error){
+                if(error?.name==="AssertionError")throw error;
+                return {supported:false,reason:"Native computed role/label endpoint unavailable"};
+              }
+            },
+            screenshot:async name=>{parkPointer();await screenshot("offscreen-"+name,{reset:false});
+              return readFile(path.join(out,"offscreen-"+name+".png"));}
+          };
+        },
+        sample:({pid})=>nativeFrameSample(pid,{observeMemory:false})
+      });
+      await writeFile(path.join(out,"native-linux-offscreen-rows.json"),JSON.stringify({
+        ...report,sourceCommit:process.env.GITHUB_SHA,bundleSha256:(await execNative("sha256sum",[process.env.RUSTY_QA_APPIMAGE_BUNDLE],{timeout:60000,encoding:"utf8"})).stdout.slice(0,64)
+      },null,2)+"\n");
+      console.log("Optional native offscreen rows: "+report.status+" (does not feed the frame gate).");
+    }catch(error){
+      await writeFile(path.join(out,"native-linux-offscreen-rows.json"),JSON.stringify({
+        schema:1,status:"incomplete",sourceCommit:process.env.GITHUB_SHA,scope:"diagnostic only; stock gate unaffected",
+        reason:String(error?.message??error).slice(0,1500)
+      },null,2)+"\n");
+      console.warn("Optional native offscreen rows did not produce qualified evidence.");
+    }
+  }
+
   if (process.env.RUSTY_QA_INPUT_ISOLATION==="1") {
     // Independent exact-head opt-in. No repeated DOM/paint/search controls.
     // Ordinary package, frame and scroll acceptance evidence is already saved.
