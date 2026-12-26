@@ -205,6 +205,15 @@ fn signature(
     }
     Ok(body.stdout)
 }
+#[cfg(test)]
+pub(super) fn actual_fixture_signature(
+    key: &[u8],
+    signed: &[u8],
+    fpr: &str,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
+    signature(Path::new("/usr/bin/gpg"), key, signed, fpr, cancel)
+}
 pub(super) fn official_signature(
     key: &[u8],
     signed: &[u8],
@@ -216,7 +225,7 @@ pub(super) fn official_signature(
     signature(path, key, signed, fpr, cancel)
 }
 const STATUS_DB: &str = "/var/lib/dpkg/status";
-#[derive(PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct StatusIdentity {
     dev: u64,
     ino: u64,
@@ -245,7 +254,7 @@ pub(super) fn status_identity() -> Result<StatusIdentity> {
     }
     Ok(metadata_identity(&m))
 }
-fn metadata_identity(m: &fs::Metadata) -> StatusIdentity {
+pub(super) fn metadata_identity(m: &fs::Metadata) -> StatusIdentity {
     StatusIdentity {
         dev: m.dev(),
         ino: m.ino(),
@@ -260,7 +269,7 @@ fn metadata_identity(m: &fs::Metadata) -> StatusIdentity {
 
 const STATUS_DIGEST_LIMIT: u64 = 64 * 1024 * 1024;
 
-fn held_status_digest(
+pub(super) fn held_status_digest(
     path: &Path,
     expected: &StatusIdentity,
     cancel: &AtomicBool,
@@ -324,6 +333,51 @@ pub(super) fn require_same_status_digest(before: &str, after: &str) -> Result<()
     }
 }
 
+const EXTENDED_STATES: &str = "/var/lib/apt/extended_states";
+fn optional_database_identity(path: &Path, owner: u32) -> Result<Option<StatusIdentity>> {
+    let bad = ReviewState::InventoryUnavailable;
+    // Parent existence and trust are required even if the state file is absent.
+    for parent in path.ancestors().skip(1) {
+        let m = fs::symlink_metadata(parent).map_err(|_| bad)?;
+        if !m.is_dir() || m.uid() != owner || m.mode() & 0o022 != 0 {
+            return Err(bad);
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(m)
+            if m.is_file()
+                && m.uid() == owner
+                && m.mode() & 0o022 == 0
+                && m.nlink() == 1
+                && fs::canonicalize(path).map_err(|_| bad)? == path =>
+        {
+            Ok(Some(metadata_identity(&m)))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        _ => Err(bad),
+    }
+}
+pub(super) fn extended_state_identity() -> Result<Option<StatusIdentity>> {
+    optional_database_identity(Path::new(EXTENDED_STATES), 0)
+}
+pub(super) fn extended_state_digest(
+    expected: &Option<StatusIdentity>,
+    cancel: &AtomicBool,
+) -> Result<Option<String>> {
+    canceled(cancel)?;
+    if &extended_state_identity()? != expected {
+        return Err(ReviewState::SnapshotChanged);
+    }
+    let checksum = expected
+        .as_ref()
+        .map(|i| held_status_digest(Path::new(EXTENDED_STATES), i, cancel))
+        .transpose()?;
+    if &extended_state_identity()? != expected {
+        return Err(ReviewState::SnapshotChanged);
+    }
+    canceled(cancel)?;
+    Ok(checksum)
+}
 pub(super) fn dpkg_inventory(cancel: &AtomicBool) -> Result<String> {
     let error = ReviewState::InventoryUnavailable;
     let mut c = tool("/usr/bin/dpkg-query", error)?;

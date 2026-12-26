@@ -31,6 +31,7 @@ fn prepare_fixture() -> ExpectedInstallPlan {
         &changes,
         &"a".repeat(64),
         &"b".repeat(64),
+        &None,
     )
     .unwrap()
 }
@@ -46,9 +47,9 @@ fn exact_canonical_constraint_not_bearer_or_mutable_json() {
     // Canonical syntax is part of the constraint. No duplicate/unknown field
     // behavior or alternate encoding may widen an approved transaction.
     for wrong in [
-        text.replacen("\"schema\":1", "\"schema\":1,\"schema\":1", 1),
-        text.replacen("\"schema\":1", "\"schema\":1,\"arbitraryInstall\":true", 1),
-        text.replacen("\"schema\":1", "\"schema\": 1", 1),
+        text.replacen("\"schema\":2", "\"schema\":2,\"schema\":2", 1),
+        text.replacen("\"schema\":2", "\"schema\":2,\"arbitraryInstall\":true", 1),
+        text.replacen("\"schema\":2", "\"schema\": 2", 1),
         text.trim_end().to_owned(),
         text.replace(&"a".repeat(64), &"c".repeat(64)),
         text.replace(&"b".repeat(64), &"d".repeat(64)),
@@ -79,24 +80,49 @@ fn complete_roster_and_exact_signed_metadata_or_no_constraint() {
     let (p, mut cat, mut rows, mut change) = fixture();
     let release = "a".repeat(64);
     let status = "b".repeat(64);
-    let baseline = prepare(&p, &cat, &rows, &change, &release, &status).unwrap();
+    let baseline = prepare(&p, &cat, &rows, &change, &release, &status, &None).unwrap();
+    // A missing state file and a present empty one are distinct approval
+    // identities even if both contain no auto/manual package records.
+    let present_empty = prepare(
+        &p,
+        &cat,
+        &rows,
+        &change,
+        &release,
+        &status,
+        &Some(digest(b"")),
+    )
+    .unwrap();
+    assert_eq!(
+        present_empty.matches_fresh_constraint(&baseline.canonical_bytes().unwrap()),
+        Err(ConstraintError::ChangedOrMalformed)
+    );
+    let stale = baseline.canonical_bytes().unwrap();
+    let old = String::from_utf8(stale)
+        .unwrap()
+        .replace("\"schema\":2", "\"schema\":1");
+    assert_eq!(
+        baseline.matches_fresh_constraint(old.as_bytes()),
+        Err(ConstraintError::ChangedOrMalformed)
+    );
+
     // Duplicate package, altered metadata, unapproved addition/removal, or
     // mismatch in recorded config state must not become an install plan.
     rows.push(rows[0].clone());
-    assert!(prepare(&p, &cat, &rows, &change, &release, &status).is_err());
+    assert!(prepare(&p, &cat, &rows, &change, &release, &status, &None).is_err());
     rows.pop();
     change.additional.push(UnreviewedAddition {
         name: "libexample".into(),
         version: "1".into(),
         architecture: "amd64".into(),
     });
-    assert!(prepare(&p, &cat, &rows, &change, &release, &status).is_err());
+    assert!(prepare(&p, &cat, &rows, &change, &release, &status, &None).is_err());
     change.additional.clear();
     let name = rows[0].pin.name.clone();
     change.amd.remove(&name);
-    assert!(prepare(&p, &cat, &rows, &change, &release, &status).is_err());
+    assert!(prepare(&p, &cat, &rows, &change, &release, &status, &None).is_err());
     rows[0].existing = ExistingState::ExactPackage;
-    assert!(prepare(&p, &cat, &rows, &change, &release, &status).is_err());
+    assert!(prepare(&p, &cat, &rows, &change, &release, &status, &None).is_err());
     let pin = rows[0].pin.clone();
     rows[0].observed.push(ObservedPackage {
         name: name.clone(),
@@ -104,7 +130,7 @@ fn complete_roster_and_exact_signed_metadata_or_no_constraint() {
         version: pin.version.clone(),
         configured: true,
     });
-    let current = prepare(&p, &cat, &rows, &change, &release, &status).unwrap();
+    let current = prepare(&p, &cat, &rows, &change, &release, &status, &None).unwrap();
     assert_eq!(
         current.matches_fresh_constraint(&baseline.canonical_bytes().unwrap()),
         Err(ConstraintError::ChangedOrMalformed)
@@ -118,7 +144,7 @@ fn complete_roster_and_exact_signed_metadata_or_no_constraint() {
         .get_mut(&name)
         .unwrap()
         .insert("depends".into(), "changed".into());
-    let changed = prepare(&p, &cat, &rows, &change, &release, &status).unwrap();
+    let changed = prepare(&p, &cat, &rows, &change, &release, &status, &None).unwrap();
     assert_eq!(
         changed.matches_fresh_constraint(&before),
         Err(ConstraintError::ChangedOrMalformed)
@@ -127,7 +153,7 @@ fn complete_roster_and_exact_signed_metadata_or_no_constraint() {
         .get_mut(&name)
         .unwrap()
         .insert("sha256".into(), "f".repeat(64));
-    assert!(prepare(&p, &cat, &rows, &change, &release, &status).is_err());
+    assert!(prepare(&p, &cat, &rows, &change, &release, &status, &None).is_err());
 }
 #[test]
 fn bounded_stream_exact_length_byte_changes_and_cancel() {

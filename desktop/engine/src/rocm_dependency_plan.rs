@@ -12,9 +12,14 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+mod broker_catalog;
 mod install_contract;
+pub use broker_catalog::BrokerCatalog;
 mod probe;
-pub use install_contract::{BodyWitness, ConstraintError, ExpectedInstallPlan, InstallPreparation};
+pub use install_contract::{
+    AdmittedBodySet, BodyWitness, CommitGate, ConstraintError, ExpectedInstallPlan, HeldBody,
+    HeldBodySet, InstallPreparation, StopDisposition,
+};
 
 const MANIFEST: &str = include_str!("../../packaging/qa/owner-cpu-manifest.json");
 const MANIFEST_SHA: &str = "1a02bc5960a8074d77e2037e76888682ded942a83b801c60bdf2e67f7b921138";
@@ -756,11 +761,13 @@ fn recognized_local_container() -> bool {
     marked || cgroup || chroot
 }
 fn host_admitted() -> Result<()> {
-    if Path::new("/.flatpak-info").exists()
-        || recognized_local_container()
-        || unsafe { libc::geteuid() } == 0
-        || unsafe { libc::getuid() != libc::geteuid() }
-    {
+    if unsafe { libc::geteuid() } == 0 || unsafe { libc::getuid() != libc::geteuid() } {
+        return Err(ReviewState::UnsupportedHost);
+    }
+    host_os_admitted()
+}
+fn host_os_admitted() -> Result<()> {
+    if Path::new("/.flatpak-info").exists() || recognized_local_container() {
         return Err(ReviewState::UnsupportedHost);
     }
     let os =
@@ -842,14 +849,21 @@ fn read_only_review(
     let pins = &catalog.pins;
     out.signed_catalog_verified = true;
     let db = probe::status_identity()?;
-    // An immutable constraint binds the bytes observed both before the
-    // inventory and after the resolver. Equal inode/mtime/ctime alone cannot
-    // detect an equal-size rewrite within a filesystem timestamp tick.
+    // Immutable review brackets inventory/resolver with actual held content
+    // digests rather than inode/timestamps alone (which may coalesce).
     let initial_digest = if constraint.is_some() {
         Some(probe::status_digest(&db, cancel)?)
     } else {
         None
     };
+    let extended = if constraint.is_some() {
+        let identity = probe::extended_state_identity()?;
+        let checksum = probe::extended_state_digest(&identity, cancel)?;
+        Some((identity, checksum))
+    } else {
+        None
+    };
+
     let all = probe::dpkg_inventory(cancel).and_then(|v| inventory(&v))?;
     if probe::status_identity()? != db {
         return Err(ReviewState::SnapshotChanged);
@@ -936,6 +950,12 @@ fn read_only_review(
                     .ok_or(ReviewState::SnapshotChanged)?,
                 &status,
             )?;
+            let (extended_id, initial_extended) =
+                extended.as_ref().ok_or(ReviewState::SnapshotChanged)?;
+            let extended_sha = probe::extended_state_digest(extended_id, cancel)?;
+            if &extended_sha != initial_extended {
+                return Err(ReviewState::SnapshotChanged);
+            }
             let plan = install_contract::prepare(
                 &p,
                 &catalog,
@@ -943,6 +963,7 @@ fn read_only_review(
                 &changes,
                 &digest(&sig),
                 &status,
+                &extended_sha,
             )
             .map_err(|_| ReviewState::ResolverUnavailable)?;
             canceled(cancel)?;

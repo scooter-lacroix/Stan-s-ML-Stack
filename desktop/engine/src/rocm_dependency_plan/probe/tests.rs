@@ -330,7 +330,8 @@ fn actual_apt_fixture(pinned_body: Option<&Path>) {
         .unwrap();
         assert_eq!(checksum, digest(original.as_bytes()));
         let expected =
-            install_contract::prepare(&p, &catalog, &rows, &plan, &release_sha, &checksum).unwrap();
+            install_contract::prepare(&p, &catalog, &rows, &plan, &release_sha, &checksum, &None)
+                .unwrap();
         assert_eq!(
             expected.matches_fresh_constraint(&expected.canonical_bytes().unwrap()),
             Ok(())
@@ -367,14 +368,22 @@ fn actual_apt_fixture(pinned_body: Option<&Path>) {
             Err(ConstraintError::Canceled)
         );
         cancel.store(false, Ordering::Release);
-        let other =
-            install_contract::prepare(&p, &catalog, &rows, &plan, &release_sha, &"f".repeat(64))
-                .unwrap();
+        let other = install_contract::prepare(
+            &p,
+            &catalog,
+            &rows,
+            &plan,
+            &release_sha,
+            &"f".repeat(64),
+            &None,
+        )
+        .unwrap();
         assert_eq!(
             other.matches_fresh_constraint(&expected.canonical_bytes().unwrap()),
             Err(ConstraintError::ChangedOrMalformed)
         );
         assert_eq!(fs::read(body_path).unwrap(), original);
+        install_contract::actual_body_custody_fixture(&p, &catalog, &release_sha, body_path);
         eprintln!("actual pinned signed AMD body: {} bytes {} exact immutable review constraint digest {} (isolated read-only fixture, no lock or install)",witness.bytes(),witness.sha256(),expected.sha256().unwrap());
     }
     assert_eq!(fs::read_to_string(dir.join("status")).unwrap(), original);

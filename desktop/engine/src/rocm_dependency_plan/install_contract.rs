@@ -4,6 +4,11 @@
 use super::*;
 use std::io::ErrorKind;
 
+mod body_custody;
+#[cfg(test)]
+pub(super) use body_custody::actual_body_custody_fixture;
+pub use body_custody::{AdmittedBodySet, CommitGate, HeldBody, HeldBodySet, StopDisposition};
+
 const MAX_CONSTRAINT: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +53,7 @@ struct Wire {
     package_index_sha256: String,
     package_index_bytes: usize,
     dpkg_status_sha256: String,
+    apt_extended_states_sha256: Option<String>,
     packages: Vec<Seal>,
 }
 
@@ -198,9 +204,11 @@ pub(super) fn prepare(
     changes: &Changes,
     release_sha: &str,
     db_sha: &str,
+    extended_sha: &Option<String>,
 ) -> std::result::Result<ExpectedInstallPlan, ConstraintError> {
     if !hex(release_sha, 64)
         || !hex(db_sha, 64)
+        || extended_sha.as_ref().is_some_and(|s| !hex(s, 64))
         || rows.len() != catalog.pins.len()
         || changes.amd.is_empty()
         || !changes.additional.is_empty()
@@ -266,7 +274,7 @@ pub(super) fn prepare(
     }
     packages.sort_by(|a, b| a.name.cmp(&b.name));
     let result = ExpectedInstallPlan(Wire {
-        schema: 1,
+        schema: 2,
         scope: "localUbuntuNobleAmd64OsNamespaceOwnerRocm721DependenciesOnly".into(),
         owner_manifest_sha256: MANIFEST_SHA.into(),
         publisher_key_sha256: pins.amd_key_sha256.clone(),
@@ -275,6 +283,7 @@ pub(super) fn prepare(
         package_index_sha256: pins.amd_index_sha256.clone(),
         package_index_bytes: pins.amd_index_bytes,
         dpkg_status_sha256: db_sha.into(),
+        apt_extended_states_sha256: extended_sha.clone(),
         packages,
     });
     result.canonical_bytes()?;
