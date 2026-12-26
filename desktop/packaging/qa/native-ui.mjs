@@ -543,6 +543,64 @@ try {
     open:openPackagedSession,close:closePackagedSession,resize,navigate,dimensions,assertFits,execution,click,screenshot,xdo,until,
     hashBundle:async bundle=>(await execNative("sha256sum",[bundle],{timeout:60_000,encoding:"utf8"})).stdout.slice(0,64)});
   console.log("Verified ordinary packaged screenshots for first-run guide, Preferences and draft inference controls separately from the timing gate.");
+  if (process.env.RUSTY_QA_RENDER_ISOLATION==="1") {
+    // Reuse the exact-head opt-in; no changes to the product or cadence gate.
+    // All interactions in the timed clear window are the existing real X11 keys.
+    try {
+      const {runSearchClearIsolation}=await import("./native-search-clear-isolation.mjs");
+      const report=await runSearchClearIsolation({
+        open:openPackagedSession,close:closePackagedSession,
+        execute:execution,executeAsync:script=>api("POST","/session/"+id+"/execute/async",{script,args:[]}),
+        clear:()=>xdo("key","ctrl+a","BackSpace"),
+        prepare:async ({win,pid},catalogScope)=>{
+          const checkOwner=()=>{
+            assert.equal(xdo("getwindowpid",win),String(pid),"Search isolation must use the owned native window");
+            assert.equal(xdo("getwindowfocus"),win,"Search isolation native window lost foreground");
+          };
+          await resize(win,1600,960);
+          await navigate("components","Component library");
+          await click("#catalog-search");
+          if (catalogScope==="foundation") {
+            // Same trusted Tab/Down transition proven by the ordinary keyboard witness.
+            checkOwner();
+            assert.equal(await execution("return document.activeElement.id;"),"catalog-search");
+            xdo("key","Tab");
+            await until(()=>execution("return document.activeElement.id==='catalog-category';"),"native Category focus");
+            checkOwner();
+            xdo("key","Down");
+            await until(()=>execution("return document.getElementById('catalog-category').value==='Foundation';"),"native Foundation category");
+            await click("#catalog-search");
+          }
+          await api("POST",(await element("#catalog-search"))+"/value",{text:"rocm"});
+          parkPointer();
+          await until(()=>execution(`const rows=[...document.querySelectorAll("#catalog-list [data-library-row]")];
+            return document.activeElement?.id==="catalog-search" && document.activeElement.value==="rocm"
+              && rows.filter(row=>!row.hidden).length===2
+              && document.getElementById("catalog-category").value===${JSON.stringify(catalogScope==="all"?"":"Foundation")};`),"matched search-clear starting state");
+          // Excluded from sampling: settle and witness geometry before the recorder is armed.
+          await api("POST","/session/"+id+"/execute/async",{script:"const done=arguments[0]; requestAnimationFrame(()=>requestAnimationFrame(()=>done(true)));",args:[]});
+          checkOwner();
+          return execution(`const field=document.getElementById("catalog-search"),rows=[...document.querySelectorAll("#catalog-list [data-library-row]")],
+            rect=node=>{const r=node.getBoundingClientRect(); return [r.x,r.y,r.width,r.height];},
+            visible=rows.filter(row=>!row.hidden), pane=document.querySelector(".workbench-scroll");
+            return {category:document.getElementById("catalog-category").value,query:field.value,
+              focused:document.activeElement===field&&document.hasFocus()&&!document.querySelector("dialog[open]"),tally:document.getElementById("library-results-count").textContent,
+              selectedOrExpanded:!!document.querySelector("#catalog-list input[type=checkbox]:checked, #catalog-list [data-library-open][aria-expanded=true]"),
+              rows:rows.map(row=>row.dataset.libraryRow),visibleIds:visible.map(row=>row.dataset.libraryRow).sort(),
+              viewport:[innerWidth,innerHeight],scroll:[window.scrollX,window.scrollY,pane.scrollLeft,pane.scrollTop],
+              fieldRect:rect(field),rowRects:visible.map(row=>rect(row))};`);
+        }
+      });
+      await writeFile(path.join(out,"native-linux-search-clear-isolation.json"),JSON.stringify(report,null,2)+"\n");
+      console.log("Optional native search-clear isolation: "+report.status+" (does not feed the frame gate).");
+    } catch (error) {
+      await writeFile(path.join(out,"native-linux-search-clear-isolation.json"),JSON.stringify({
+        schema:1,status:"unqualified",reason:String(error?.message??error),scope:"diagnostic-only"
+      },null,2)+"\n");
+      console.warn("Optional native search-clear isolation could not produce evidence.");
+    }
+  }
+
   console.log("Verified real native AppImage, 12 screenshots, including actual library inspectors at all three sizes, responsive layout, catalog search, keyboard focus, guide navigation, native workbench scrolling and genuine bench --list through the host.");
 } finally {
   if (id) await api("DELETE","/session/" + id,undefined,5000).catch(error => console.error(error.message));
