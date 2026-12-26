@@ -200,6 +200,11 @@ Assert-QualificationCase ($null -ne $filenameKey -and $filenameKey.IsPublic -and
 # Win32 branch; it must not read Win32 or masquerade as proven SDK ownership.
 Assert-QualificationCase ([RustyAmdNrQaNative]::IsFilenameDialogItem([IntPtr]::Zero,[IntPtr]::Zero,0,$true)) $false
 Assert-QualificationCase ([RustyAmdNrQaNative]::IsFilenameComboEdit([IntPtr]::Zero,[IntPtr]::Zero,0)) $false
+
+$nativeOutline=[RustyAmdNrQaNative]::ObserveFilenameControl([IntPtr]::Zero,[IntPtr]::Zero,0)
+Assert-QualificationCase ($nativeOutline.status -ceq 'no-handle' -and $nativeOutline.windowClass -ceq 'unread' -and
+    -not $nativeOutline.comboEditor -and -not $nativeOutline.classicItem) $true
+Assert-QualificationCase $nativeOutline.Count 10
 $nativeClosure=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Set-QualificationFilename')
 Assert-QualificationCase ($nativeClosure -cmatch '\[RustyAmdNrQaNative\]::HasClosed\(\$oldOwnedDialog\)') $true
 
@@ -245,6 +250,15 @@ $probeCode=(Import-QualificationDefinitions 'windows-amdnr-shell-picker.ps1' @(
     'Invoke-QualificationShellControl','Find-QualificationShellFolderMarker')) -join [Environment]::NewLine
 Assert-QualificationCase ($probeCode -cmatch '(SendInput|::Press\(|::Type\(|FilenameAccessKey|SendKeys|Clipboard)') $false
 Assert-QualificationCase ([regex]::Matches($probeCode,'\.SetValue\(').Count) 1
+
+$diagnosticCode=(Import-QualificationDefinitions 'windows-amdnr-shell-picker.ps1' @(
+    'Get-QualificationShellIdBucket','Get-QualificationShellNameBucket','Get-QualificationShellRoleBucket',
+    'Read-QualificationShellAncestorOutline','Read-QualificationShellNativeOutline','Read-QualificationShellCandidate',
+    'ConvertTo-QualificationShellCandidateCode','Get-QualificationShellDiagnosticElapsed',
+    'Test-QualificationShellDiagnosticBudget','Read-QualificationShellProviderOutline')) -join [Environment]::NewLine
+Assert-QualificationCase ($diagnosticCode -cmatch '(SendInput|::Press\(|::Type\(|FilenameAccessKey|SendKeys|Clipboard|\.SetValue\(|\.Invoke\(|\.Current\.Value|\.SetFocus\()') $false
+Assert-QualificationCase ($diagnosticCode -cmatch '::ObserveFilenameControl\(' -and
+    $diagnosticCode -cmatch 'if \(\$nodes.Count -ge 32\)') $true
 Assert-QualificationCase ($probeCode -cmatch '\$value\.SetValue\(\$Path\)' -and
     $probeCode -cmatch '\$invoke\.Invoke\(\)' -and $probeCode -cmatch '::HasClosed\(\$ownedHandle\)') $true
 # Make sure the only mutation is in the Open branch, not the Save receipt.

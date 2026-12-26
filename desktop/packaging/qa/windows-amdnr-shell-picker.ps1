@@ -202,6 +202,243 @@ function Read-QualificationShellEditOutline($Dialog) {
     return $counts
 }
 
+# The failure receipt contains only fixed buckets; it is not a second selector.
+function Get-QualificationShellIdBucket([string] $Id) {
+    switch -CaseSensitive -Exact ($Id) {
+        '1148' { return 'filename-combo' }
+        '1152' { return 'classic-edit' }
+        '1001' { return 'generic-edit' }
+        '1090' { return 'filename-label' }
+        '1149' { return 'filetype-combo' }
+        '1'    { return 'ok' }
+        '2'    { return 'cancel' }
+        '0'    { return 'zero' }
+        ''     { return 'empty' }
+        default { return 'other' }
+    }
+}
+
+function Get-QualificationShellNameBucket([string] $Name) {
+    switch -CaseSensitive -Exact ($Name) {
+        'PFM filename:'     { return 'pfm' }
+        'PFM filename'      { return 'pfm' }
+        'File name:'        { return 'stock' }
+        'File name'         { return 'stock' }
+        'Open selected PFM' { return 'open-pfm' }
+        'Save new PFM'      { return 'save-pfm' }
+        ''                  { return 'empty' }
+        default             { return 'other' }
+    }
+}
+
+function Get-QualificationShellRoleBucket($Role) {
+    $name=if ($null -ne $Role) { $Role.ProgrammaticName } else { '' }
+    switch -CaseSensitive -Exact ($name) {
+        'ControlType.Edit'     { return 'edit' }
+        'ControlType.ComboBox' { return 'combo' }
+        'ControlType.Pane'     { return 'pane' }
+        'ControlType.Group'    { return 'group' }
+        'ControlType.Text'     { return 'text' }
+        'ControlType.Button'   { return 'button' }
+        'ControlType.Window'   { return 'window' }
+        'ControlType.List'     { return 'list' }
+        'ControlType.ListItem' { return 'list-item' }
+        'ControlType.DataItem' { return 'data-item' }
+        default                { return 'other' }
+    }
+}
+
+function Read-QualificationShellAncestorOutline($Node,$Dialog,$Walker) {
+    # Prove the view really links to the exact dialog before examining it.
+    # Never read properties above the dialog root or beyond the existing 16
+    # node scope bound. A different control view may not prove that path.
+    $parts=[Collections.Generic.List[string]]::new()
+    if (-not (Test-QualificationWithinDialog $Node $Dialog.Scope $Walker)) {
+        return @{status='unverified';parts=$parts.ToArray()}
+    }
+    $peer=$Walker.GetParent($Node)
+    for ($depth=0; $depth -lt 15 -and $null -ne $peer; $depth++) {
+        if ($peer.Equals($Dialog.Scope)) { return @{status='dialog';parts=$parts.ToArray()} }
+        $state=$peer.Current
+        if ($state.ProcessId -ne $app.Id) { return @{status='foreign';parts=$parts.ToArray()} }
+        if ($state.IsPassword) { return @{status='protected';parts=$parts.ToArray()} }
+        $parts.Add((Get-QualificationShellRoleBucket $state.ControlType)+':'+
+            (Get-QualificationShellIdBucket $state.AutomationId))
+        $peer=$Walker.GetParent($peer)
+    }
+    return @{status='unverified';parts=$parts.ToArray()}
+}
+
+function Read-QualificationShellNativeOutline($Dialog,$State) {
+    Assert-QualificationShellDialog $Dialog
+    return [RustyAmdNrQaNative]::ObserveFilenameControl($Dialog.Handle,[IntPtr]$State.NativeWindowHandle,$app.Id)
+}
+
+function Read-QualificationShellCandidate($Dialog,$Node,$Raw,$Control) {
+    Assert-QualificationShellDialog $Dialog
+    $row=[ordered]@{ownership='unverified';role='unread';id='unread';name='unread';visible=$false;enabled=$false;
+        protected=$false;labelRelation='unread';labelRole='unread';labelId='unread';labelName='unread';labelEligible=$false;
+        rawScope='unread';rawAncestors=@();controlScope='unread';controlAncestors=@();
+        valueObserved=$false;valueAvailable=$false;valueWritable=$false;native=$null}
+    $state=$Node.Current
+    if ($state.ProcessId -ne $app.Id) { $row.ownership='foreign'; return $row }
+    if (-not (Test-QualificationWithinDialog $Node $Dialog.Scope $Raw)) { return $row }
+    $row.ownership='owned'
+    $row.role=Get-QualificationShellRoleBucket $state.ControlType
+    $row.id=Get-QualificationShellIdBucket $state.AutomationId
+    $row.visible=-not $state.IsOffscreen
+    $row.enabled=$state.IsEnabled
+    $row.protected=$state.IsPassword
+    if ($row.protected) { return $row }
+    $row.name=Get-QualificationShellNameBucket $state.Name
+    $rawPath=Read-QualificationShellAncestorOutline $Node $Dialog $Raw
+    $controlPath=Read-QualificationShellAncestorOutline $Node $Dialog $Control
+    $row.rawScope=$rawPath.status; $row.rawAncestors=$rawPath.parts
+    $row.controlScope=$controlPath.status; $row.controlAncestors=$controlPath.parts
+    $label=$state.LabeledBy
+    if ($null -eq $label) { $row.labelRelation='absent' }
+    elseif ($label.Current.ProcessId -ne $app.Id) { $row.labelRelation='foreign' }
+    elseif (-not (Test-QualificationWithinDialog $label $Dialog.Scope $Raw)) { $row.labelRelation='unverified' }
+    elseif ($label.Current.IsPassword) { $row.labelRelation='protected' }
+    else {
+        $labelState=$label.Current
+        $row.labelRelation='owned'
+        $row.labelRole=Get-QualificationShellRoleBucket $labelState.ControlType
+        $row.labelId=Get-QualificationShellIdBucket $labelState.AutomationId
+        $row.labelName=Get-QualificationShellNameBucket $labelState.Name
+        $row.labelEligible=$labelState.IsEnabled -and -not $labelState.IsOffscreen
+    }
+    if ($row.visible -and $row.enabled) {
+        # No Current.Value, clipboard, keyboard, Invoke or focus change.
+        $pattern=$null
+        $found=$Node.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)
+        $row.valueObserved=$true
+        $row.valueAvailable=$found -and $null -ne $pattern
+        $row.valueWritable=$row.valueAvailable -and -not $pattern.Current.IsReadOnly
+        $row.native=Read-QualificationShellNativeOutline $Dialog $state
+    }
+    return $row
+}
+
+# Each row is an ASCII schema-described record, not a raw UIA object.
+# Compact codes keep 32 full observations (including both ancestor paths)
+# within the existing 8 KiB qualification receipt size gate.
+function ConvertTo-QualificationShellCandidateCode($Row) {
+    $ownership=@{owned='O';foreign='F';unverified='U';unread='-'}
+    $roles=@{edit='E';combo='C';pane='P';group='G';text='T';button='B';window='W';list='L';
+        'list-item'='I';'data-item'='D';other='X';unread='-'}
+    $ids=@{'filename-combo'='C';'classic-edit'='E';'generic-edit'='G';'filename-label'='L';
+        'filetype-combo'='F';ok='K';cancel='Q';zero='Z';empty='N';other='X';unread='-'}
+    $names=@{pfm='P';stock='S';'open-pfm'='O';'save-pfm'='V';empty='N';other='X';unread='-'}
+    $relations=@{owned='O';foreign='F';unverified='U';protected='P';absent='A';unread='-'}
+    $scopes=@{dialog='D';foreign='F';unverified='U';protected='P';unread='-'}
+    $nativeStatus=@{'owned-dialog-child'='O';'no-handle'='N';
+        'not-current-owned-child'='U';'unverified-parent'='P'}
+    $nativeClass=@{edit='E';combo='C';'combo-ex'='X';static='S';button='B';dialog='D';other='O';unread='-'}
+    $nativeLabel=@{pfm='P';stock='S';other='O';absent='A';unverified='U';unavailable='T';
+        'no-anchor'='N';ambiguous='M';unread='-'}
+    $state=[int]$Row.visible+2*[int]$Row.enabled+4*[int]$Row.protected
+    $identity=@($ownership[$Row.ownership],$roles[$Row.role],$ids[$Row.id],$names[$Row.name],$state) -join ''
+    $label=@($relations[$Row.labelRelation],$roles[$Row.labelRole],$ids[$Row.labelId],
+        $names[$Row.labelName],[int]$Row.labelEligible) -join ''
+    $paths=@(foreach ($view in @(@{scope=$Row.rawScope;parts=$Row.rawAncestors},
+            @{scope=$Row.controlScope;parts=$Row.controlAncestors})) {
+        $pairs=@(foreach ($part in $view.parts) {
+            $category=$part.Split(':')
+            if ($category.Count -ne 2 -or -not $roles.ContainsKey($category[0]) -or
+                -not $ids.ContainsKey($category[1])) { throw 'native-shell-diagnostic-invalid-category' }
+            $roles[$category[0]]+$ids[$category[1]]
+        })
+        $scopes[$view.scope]+($pairs -join '')
+    })
+    $value=[int]$Row.valueObserved+2*[int]$Row.valueAvailable+4*[int]$Row.valueWritable
+    $native='-'
+    if ($null -ne $Row.native) {
+        $n=$Row.native
+        $bits=[int]$n.classicItem+2*[int]$n.comboItem+4*[int]$n.comboEditor+
+            8*[int]$n.comboParentItem+16*[int]$n.comboExParentItem
+        $native=@($nativeStatus[$n.status],$nativeClass[$n.windowClass],$nativeClass[$n.parentClass],
+            $ids[$n.controlId],$bits,$nativeLabel[$n.pairedLabel]) -join ''
+    }
+    $code=@($identity,$label,$paths[0],$paths[1],$value,$native) -join '|'
+    if ($code -cnotmatch '\A[OFU][ECPGTBWLIDX-][CEGLFKQZNX-][PSOVNX-][0-7]\|[OFUPA-][ECPGTBWLIDX-][CEGLFKQZNX-][PSOVNX-][01]\|[DFUP-](?:[ECPGTBWLIDX-][CEGLFKQZNX-]){0,15}\|[DFUP-](?:[ECPGTBWLIDX-][CEGLFKQZNX-]){0,15}\|[0-7]\|(?:-|[ONUP][ECXSBDO-][ECXSBDO-][CEGLFKQZNX-](?:[0-9]|[12][0-9]|3[01])[PSOAUTNM-])\z' -or
+        $code.Length -gt 96) { throw 'native-shell-diagnostic-invalid-category' }
+    return $code
+}
+
+# Stopwatch is monotonic. This is an aggregate observation budget, not
+# cancellation of a single blocked UIA/Win32 provider call.
+function Get-QualificationShellDiagnosticElapsed($Watch) {
+    return $Watch.ElapsedMilliseconds
+}
+
+function Test-QualificationShellDiagnosticBudget($Watch,$Outline) {
+    if ((Get-QualificationShellDiagnosticElapsed $Watch) -lt 8000) { return $true }
+    $Outline.bounded=$false
+    $Outline.timedOut=$true
+    return $false
+}
+
+function Read-QualificationShellProviderOutline($Dialog,[bool] $Save) {
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    Assert-QualificationShellDialog $Dialog
+    $element=[System.Windows.Automation.AutomationElement]
+    $types=[System.Windows.Automation.ControlType]
+    $condition=[System.Windows.Automation.PropertyCondition]
+    $desc=[System.Windows.Automation.TreeScope]::Descendants
+    $action=if ($Save) {'Save new PFM'} else {'Open selected PFM'}
+    $actionBucket=Get-QualificationShellNameBucket $action
+    $outline=[ordered]@{format='picker-buckets-v1';bounded=$true;timedOut=$false;queryCounts=[ordered]@{};observed=0;
+        namedActionMatches=0;namedActionEligible=0;candidates=@()}
+    $queries=@(
+        @{key='editRoles';match=$condition::new($element::ControlTypeProperty,$types::Edit);limit=32},
+        @{key='documentedId';match=$condition::new($element::AutomationIdProperty,'1148');limit=16},
+        @{key='pfmColon';match=$condition::new($element::NameProperty,'PFM filename:');limit=16},
+        @{key='pfmPlain';match=$condition::new($element::NameProperty,'PFM filename');limit=16},
+        @{key='stockColon';match=$condition::new($element::NameProperty,'File name:');limit=16},
+        @{key='stockPlain';match=$condition::new($element::NameProperty,'File name');limit=16},
+        @{key='namedAction';match=$condition::new($element::NameProperty,$action);limit=32}
+    )
+    $nodes=[Collections.Generic.List[object]]::new()
+    foreach ($query in $queries) {
+        if (-not (Test-QualificationShellDiagnosticBudget $clock $outline)) { return $outline }
+        Assert-QualificationShellDialog $Dialog
+        $matches=$Dialog.Scope.FindAll($desc,$query.match)
+        $outline.queryCounts[$query.key]=[Math]::Min($matches.Count,$query.limit)
+        if ($matches.Count -gt $query.limit) { $outline.bounded=$false; return $outline }
+        foreach ($node in $matches) {
+            $duplicate=$false
+            foreach ($existing in $nodes) {
+                if ($existing.Equals($node)) { $duplicate=$true; break }
+            }
+            if (-not $duplicate) {
+                if ($nodes.Count -ge 32) { $outline.bounded=$false; return $outline }
+                $nodes.Add($node)
+            }
+        }
+    }
+    $raw=[System.Windows.Automation.TreeWalker]::RawViewWalker
+    $control=[System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $rows=[Collections.Generic.List[string]]::new()
+    $actionMatches=0; $actionEligible=0
+    foreach ($node in $nodes) {
+        if (-not (Test-QualificationShellDiagnosticBudget $clock $outline)) { return $outline }
+        $row=Read-QualificationShellCandidate $Dialog $node $raw $control
+        if ($row.role -ceq 'button' -and $row.name -ceq $actionBucket) {
+            $actionMatches++
+            if ($row.visible -and $row.enabled -and -not $row.protected) { $actionEligible++ }
+        }
+        $rows.Add((ConvertTo-QualificationShellCandidateCode $row))
+    }
+    if (-not (Test-QualificationShellDiagnosticBudget $clock $outline)) { return $outline }
+    Assert-QualificationShellDialog $Dialog
+    if (-not (Test-QualificationShellDiagnosticBudget $clock $outline)) { return $outline }
+    $outline.candidates=$rows.ToArray()
+    $outline.observed=$rows.Count
+    $outline.namedActionMatches=$actionMatches; $outline.namedActionEligible=$actionEligible
+    return $outline
+}
+
 function Test-QualificationShellSaveDefault([string] $Value,[string] $ExpectedLeaf,[string] $ExpectedPath) {
     return $Value -ceq $ExpectedLeaf -or $Value -ceq $ExpectedPath
 }
@@ -274,7 +511,7 @@ function Use-QualificationShellPicker {
     $markerLeaf=Get-QualificationShellFixturePath $Marker $scratch
     $save=$Title -ceq $PickerContract.output
     $script:receipt.filePicker=[ordered]@{
-        state='owned-dialog-pending'; filenameProvider=$null; editOutline=$null; fixtureAdmitted=$false
+        state='owned-dialog-pending'; filenameProvider=$null; editOutline=$null; providerOutline=$null; fixtureAdmitted=$false
         folderWitness=$false; filenameValueSet=$false; filenameReadBack=$false; saveDefaultMatched=$false
         namedActionInvoked=$false; collisionSeeded=$false; collisionSentinelVerified=$false; typed=$false; closed=$false
     }
@@ -309,6 +546,7 @@ function Use-QualificationShellPicker {
             # The diagnostic is read-only and best effort. Keep the original
             # fail-closed verdict if the provider vanishes before the outline.
             try { $script:receipt.filePicker.editOutline=Read-QualificationShellEditOutline $dialog } catch {}
+            try { $script:receipt.filePicker.providerOutline=Read-QualificationShellProviderOutline $dialog $save } catch {}
         }
         throw
     }

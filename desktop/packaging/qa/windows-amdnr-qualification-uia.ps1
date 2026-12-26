@@ -5,6 +5,7 @@ Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName WindowsBase
 Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -24,6 +25,7 @@ public static class RustyAmdNrQaNative {
     [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent, IntPtr child);
     [DllImport("user32.dll")] static extern bool GetComboBoxInfo(IntPtr combo, ref ComboInfo info);
     [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+    [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr child);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
@@ -119,6 +121,107 @@ public static class RustyAmdNrQaNative {
         if (ClassOf(combo)!="ComboBox" && ClassOf(combo)!="ComboBoxEx32") return false;
         var info=new ComboInfo {size=(uint)Marshal.SizeOf(typeof(ComboInfo))};
         return GetComboBoxInfo(combo,ref info) && info.edit==edit;
+    }
+
+    // Failure-only observation: fixed buckets never expose a HWND, raw class,
+    // control ID, caption, process/thread ID, or an editor's value.
+    static string PickerClass(IntPtr hwnd) {
+        switch (ClassOf(hwnd)) {
+            case "Edit": return "edit";
+            case "ComboBox": return "combo";
+            case "ComboBoxEx32": return "combo-ex";
+            case "Static": return "static";
+            case "Button": return "button";
+            case "#32770": return "dialog";
+            default: return "other";
+        }
+    }
+    static string PickerControlId(int id) {
+        switch (id) {
+            case 0x047c: return "filename-combo";
+            case 0x0480: return "classic-edit";
+            case 1001: return "generic-edit";
+            case 0x0442: return "filename-label";
+            case 0x047d: return "filetype-combo";
+            case 1: return "ok";
+            case 2: return "cancel";
+            case 0: return "zero";
+            default: return "other";
+        }
+    }
+    static bool PickerOwnedParent(IntPtr dialog, IntPtr parent, uint pid) {
+        return parent==dialog || InDialogThread(dialog,parent,pid);
+    }
+    static bool PickerExactItem(IntPtr dialog, IntPtr parent, IntPtr item, uint pid, int id) {
+        return InDialogThread(dialog,item,pid) && PickerOwnedParent(dialog,parent,pid) &&
+            GetDlgItem(parent,id)==item;
+    }
+    static string PickerPairedLabel(IntPtr dialog, IntPtr parent, uint pid) {
+        if (GetForegroundWindow()!=dialog || !PickerOwnedParent(dialog,parent,pid)) return "unverified";
+        var label=GetDlgItem(parent,0x0442);
+        if (label==IntPtr.Zero) return "absent";
+        if (!InDialogThread(dialog,label,pid) || ClassOf(label)!="Static") return "unverified";
+        var labelText=new StringBuilder(32);
+        UIntPtr chars;
+        // Read only this exact owned SDK static label, never any edit value.
+        if (SendMessageTimeout(label,0x000d,(UIntPtr)labelText.Capacity,labelText,0x23,100,out chars)==IntPtr.Zero ||
+            chars.ToUInt64()==0 || chars.ToUInt64()>=(ulong)(labelText.Capacity-1)) return "unavailable";
+        var name=labelText.ToString().Replace("&","");
+        if (name=="PFM filename" || name=="PFM filename:") return "pfm";
+        if (name=="File name" || name=="File name:") return "stock";
+        return "other";
+    }
+    static Dictionary<string,object> PickerNativeOutline(string status) {
+        return new Dictionary<string,object> {
+            {"status",status},{"windowClass","unread"},{"parentClass","unread"},{"controlId","unread"},
+            {"classicItem",false},{"comboItem",false},{"comboEditor",false},
+            {"comboParentItem",false},{"comboExParentItem",false},{"pairedLabel","unread"}
+        };
+    }
+    public static Dictionary<string,object> ObserveFilenameControl(IntPtr dialog, IntPtr child, uint pid) {
+        if (child==IntPtr.Zero) return PickerNativeOutline("no-handle");
+        if (GetForegroundWindow()!=dialog || !InDialogThread(dialog,child,pid))
+            return PickerNativeOutline("not-current-owned-child");
+        var result=PickerNativeOutline("owned-dialog-child");
+        var parent=GetAncestor(child,1);
+        if (!PickerOwnedParent(dialog,parent,pid)) return PickerNativeOutline("unverified-parent");
+        var childClass=PickerClass(child);
+        var parentClass=PickerClass(parent);
+        result["windowClass"]=childClass;
+        result["parentClass"]=parentClass;
+        result["controlId"]=PickerControlId(GetDlgCtrlID(child));
+        var classic=childClass=="edit" && PickerExactItem(dialog,parent,child,pid,0x0480);
+        var combo=(childClass=="combo" || childClass=="combo-ex") &&
+            PickerExactItem(dialog,parent,child,pid,0x047c);
+        var comboEditor=false;
+        var comboParent=false;
+        var comboExParent=false;
+        IntPtr grandparent=IntPtr.Zero, greatGrandparent=IntPtr.Zero;
+        if (childClass=="edit" && InDialogThread(dialog,parent,pid) &&
+            (parentClass=="combo" || parentClass=="combo-ex")) {
+            var info=new ComboInfo {size=(uint)Marshal.SizeOf(typeof(ComboInfo))};
+            comboEditor=GetComboBoxInfo(parent,ref info) && info.edit==child;
+            if (comboEditor) {
+                grandparent=GetAncestor(parent,1);
+                comboParent=PickerExactItem(dialog,grandparent,parent,pid,0x047c);
+                if (InDialogThread(dialog,grandparent,pid) && PickerClass(grandparent)=="combo-ex") {
+                    greatGrandparent=GetAncestor(grandparent,1);
+                    comboExParent=PickerExactItem(dialog,greatGrandparent,grandparent,pid,0x047c);
+                }
+            }
+        }
+        result["classicItem"]=classic;
+        result["comboItem"]=combo;
+        result["comboEditor"]=comboEditor;
+        result["comboParentItem"]=comboParent;
+        result["comboExParentItem"]=comboExParent;
+        var anchors=(classic?1:0)+(combo?1:0)+(comboParent?1:0)+(comboExParent?1:0);
+        if (anchors==1) result["pairedLabel"]=PickerPairedLabel(dialog,
+            classic||combo ? parent : comboParent ? grandparent : greatGrandparent,pid);
+        else result["pairedLabel"]=anchors==0 ? "no-anchor" : "ambiguous";
+        if (GetForegroundWindow()!=dialog || !InDialogThread(dialog,child,pid))
+            return PickerNativeOutline("not-current-owned-child");
+        return result;
     }
     static Input KeyEvent(ushort vk, ushort scan, uint flags) {
         return new Input {type=1,value=new Parts {key=new Key {vk=vk,scan=scan,flags=flags}}};

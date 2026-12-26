@@ -74,6 +74,49 @@ that writes the same computed result is therefore still a failure. The
 published receipt contains only bounded
 role/ID buckets, booleans, states, and digests, never raw provider values or paths.
 
+If the initial filename selection fails, the runner records a separate
+**failure-only** provider outline, never a replacement selector. It samples
+at most 32 distinct candidates from Edit roles, documented ID1148, exact PFM
+or stock filename labels, and the reviewed named action. Each query retains
+its own bound. A scope or candidate overflow emits a bounded=false receipt
+with no partial rows. The aggregate monotonic observation budget is 8 seconds,
+checked between queries and candidates and before publishing. Expiry marks
+bounded=false and timedOut=true without partial rows or action counts; a single
+blocked provider call cannot be interrupted by this check. The raw and control views are both examined only inside
+the already-witnessed owned dialog with the existing 16-node ancestry bound.
+The native witness separately reports exact GetDlgItem and GetComboBoxInfo
+relationships on same-process, same-thread descendant HWNDs. It reads only a
+bounded SDK-paired Static label to classify it after removing mnemonic ampersands, not any Edit value. These
+observations do not authorize input or relax the selector.
+
+The providerOutline format **picker-buckets-v1** is compact to retain full
+bounded observations under the existing 8 KiB evidence cap. Candidate rows
+are six pipe-separated fields, each built from fixed uppercase codes/digits:
+
+- Identity: ownership (O owned/F foreign/U unverified), role, ID, name,
+  state bits (1 visible, 2 enabled, 4 protected).
+- LabeledBy: relation (O owned/F foreign/U unverified/P protected/A absent),
+  role, ID, name, and eligibility bit (visible+enabled).
+- Raw path and Control path: scope (D exact dialog/F foreign/U unverified/P
+  protected), then zero or more role+ID pairs from closest ancestor outward.
+- ValuePattern bits: 1 probed, 2 available, 4 writable; no actual value.
+- Native witness: status (O exact owned child/N missing HWND/U not current
+  owned child/P unverified parent), child and parent class, control ID,
+  bitmask (1 classic Edit item, 2 filename ComboBox item, 4 GetComboBoxInfo
+  exact editor, 8 its parent is the documented combo item, 16 enclosing
+  ComboBoxEx is the documented item), then paired-label code (P PFM/S stock/O
+  other/A absent/U unverified/T unavailable/N no anchor/M ambiguous).
+
+Role codes E Edit/C ComboBox/P Pane/G Group/T Text/B Button/W Window/L List/I
+ListItem/D DataItem/X other. ID codes C 1148/E 1152/G 1001/L 1090/F 1149/K 1/Q
+2/Z zero/N empty/X other. Name codes P exact PFM filename/S stock File name/O
+Open selected PFM/V Save new PFM/N empty/X other. Native classes E Edit/C
+ComboBox/X ComboBoxEx32/S Static/B Button/D dialog/O other. A hyphen means
+unread or absent observation; unknown provider strings never escape. Action
+counts separately distinguish owned exact-name Buttons from those eligible
+by visibility and enabled state. No handles, PID/thread IDs, raw labels,
+paths, edit values, key events, or action invocations are included.
+
 Windows accessibility providers vary. If the exact owned Edit, confined value,
 folder marker, or named action is not independently observed, the spatial GUI
 lane remains unverified. The separate temporal lane and its PFM checks are
