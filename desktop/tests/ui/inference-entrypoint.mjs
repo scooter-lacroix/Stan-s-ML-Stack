@@ -3686,9 +3686,9 @@ try{
   }
   for(const width of [600,1200]){
     await test("training-data-review-recheck-"+width,{route:"core-setup",width,cliAvailable:false},async({page})=>{
-      const link=role(page,"Prepare training data","link");
+      const link=role(page,"Local model training","link");
       await link.waitFor();await link.press("Enter");
-      await head(page,"Prepare training data").waitFor();
+      await head(page,"Local model training").waitFor();
       const panel=page.locator("#training-data"),chooseData=role(panel,"Choose dataset file");
       await chooseData.waitFor();
       assert.deepEqual(await calls(page,"training_data_select"),[]);
@@ -3727,7 +3727,7 @@ try{
     await role(page,"Back to Core setup","link").press("Enter");await head(page,"Core environment setup").waitFor();
     await fire(page,"datasetStage");await expectCalls(page,"training_data_cancel",1);
     await fire(page,"datasetFinish",{});await expectCalls(page,"training_data_cancel",2);
-    await role(page,"Prepare training data","link").press("Enter");await head(page,"Prepare training data").waitFor();
+    await role(page,"Local model training","link").press("Enter");await head(page,"Local model training").waitFor();
     await role(panel,"Choose dataset file").waitFor();
     assert.equal(await panel.locator("[data-dataset-digest]").textContent(),"");
     assert.deepEqual(await calls(page,"training_data_recheck"),[]);

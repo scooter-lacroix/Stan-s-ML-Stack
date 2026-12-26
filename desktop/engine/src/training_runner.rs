@@ -94,7 +94,7 @@ impl TrainingControl {
     }
     pub fn request_stop(&self) -> bool {
         self.0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 (state < 2).then_some(2)
             })
             .is_ok()
@@ -102,7 +102,7 @@ impl TrainingControl {
     /// From this point publication owns the result; Stop can no longer win.
     fn admit_publication(&self) -> Result<(), E> {
         self.0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 (state < 2).then_some(3)
             })
             .map(|_| ())

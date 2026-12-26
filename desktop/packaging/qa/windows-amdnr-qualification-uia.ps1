@@ -424,12 +424,62 @@ public static class RustyAmdNrQaNative {
         return !String.IsNullOrEmpty(value) && !String.IsNullOrEmpty(expectedLeaf) &&
             !String.IsNullOrEmpty(expectedPath) && (value==expectedLeaf || value==expectedPath);
     }
+    // The combo itself and its SDK-identified editor are different native
+    // controls. Never use a generic descendant or conflicting combo text.
+    static IntPtr NamedSaveEdit(IntPtr dialog, IntPtr combo, uint pid) {
+        if (!NamedSaveCombo(dialog,combo,pid)) return IntPtr.Zero;
+        var info=new ComboInfo {size=(uint)Marshal.SizeOf(typeof(ComboInfo))};
+        if (!GetComboBoxInfo(combo,ref info) || info.combo!=combo ||
+            !PickerDirect(dialog,combo,info.edit,pid,"Edit") ||
+            !PickerEditStyleAllowed(PickerStyle(info.edit,-16),true)) return IntPtr.Zero;
+        return info.edit;
+    }
+    static string NamedSaveRead(IntPtr hwnd, string leaf, string path) {
+        var value=new StringBuilder(232);
+        UIntPtr length;
+        if (SendMessageTimeout(hwnd,0x000d,(UIntPtr)232,value,0x23,100,out length)==IntPtr.Zero)
+            return "unavailable";
+        if (length.ToUInt64()>=231 || (ulong)value.Length!=length.ToUInt64()) return "invalid";
+        if (value.Length==0) return "empty";
+        return NamedSaveValueEquals(value.ToString(),leaf,path) ? "match" : "conflict";
+    }
+    public static bool IsNamedSaveReadMatch(string disposition) {
+        return disposition=="combo-match" || disposition=="edit-match";
+    }
+    public static bool CanReadNamedSaveEdit(string comboRead) {
+        return comboRead=="empty" || comboRead=="unavailable";
+    }
+    public static string NamedSaveDefaultDisposition(IntPtr owner, IntPtr dialog, uint pid, string title,
+        IntPtr[] proof, string expectedLeaf, string expectedPath) {
+        if (!StillNamedSave(owner,dialog,pid,title,proof)) return "ownership-unverified";
+        var read=NamedSaveRead(proof[0],expectedLeaf,expectedPath);
+        if (!StillNamedSave(owner,dialog,pid,title,proof)) return "ownership-unverified";
+        if (!CanReadNamedSaveEdit(read)) return "combo-"+read;
+        var edit=NamedSaveEdit(dialog,proof[0],pid);
+        if (edit==IntPtr.Zero) return "combo-"+read+"-edit-unverified";
+        if (!StillNamedSave(owner,dialog,pid,title,proof) ||
+            NamedSaveEdit(dialog,proof[0],pid)!=edit) return "ownership-unverified";
+        var editRead=NamedSaveRead(edit,expectedLeaf,expectedPath);
+        if (!StillNamedSave(owner,dialog,pid,title,proof) ||
+            NamedSaveEdit(dialog,proof[0],pid)!=edit ||
+            !StillNamedSave(owner,dialog,pid,title,proof)) return "ownership-unverified";
+        // A fresh nonempty conflicting or malformed combo value vetoes the
+        // editor read even if the edit independently matches.
+        var recheck=NamedSaveRead(proof[0],expectedLeaf,expectedPath);
+        if (!StillNamedSave(owner,dialog,pid,title,proof) ||
+            NamedSaveEdit(dialog,proof[0],pid)!=edit ||
+            !StillNamedSave(owner,dialog,pid,title,proof)) return "ownership-unverified";
+        if (recheck=="conflict" || recheck=="invalid") return "combo-"+recheck;
+        if (editRead!="match") return "edit-"+editRead;
+        var finalRead=NamedSaveRead(edit,expectedLeaf,expectedPath);
+        if (!StillNamedSave(owner,dialog,pid,title,proof) ||
+            NamedSaveEdit(dialog,proof[0],pid)!=edit ||
+            !StillNamedSave(owner,dialog,pid,title,proof)) return "ownership-unverified";
+        return "edit-"+finalRead;
+    }
     public static bool NamedSaveDefaultMatches(IntPtr owner, IntPtr dialog, uint pid, string title,
         IntPtr[] proof, string expectedLeaf, string expectedPath) {
-        if (!StillNamedSave(owner,dialog,pid,title,proof)) return false;
-        var value=PickerReadText(proof[0],232);
-        return NamedSaveValueEquals(value,expectedLeaf,expectedPath) &&
-            StillNamedSave(owner,dialog,pid,title,proof);
+        return IsNamedSaveReadMatch(NamedSaveDefaultDisposition(owner,dialog,pid,title,proof,expectedLeaf,expectedPath));
     }
     public static int InvokeNamedSavePicker(IntPtr owner, IntPtr dialog, uint pid, string title,
         IntPtr[] proof, string expectedLeaf, string expectedPath) {

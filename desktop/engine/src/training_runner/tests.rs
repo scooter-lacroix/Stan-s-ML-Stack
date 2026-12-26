@@ -218,8 +218,8 @@ fn actual_rust_owner_worker_checkpoint_resume_stop() {
             Duration::from_secs(240),
             |line, writer| {
                 protocol.line(line, writer, &control, &mut |p: TrainingProgress| {
-                    if p.loss.is_some() {
-                        trace.push((p.step, p.loss.unwrap().to_bits(), p.tokens.unwrap()));
+                    if let Some(loss) = p.loss {
+                        trace.push((p.step, loss.to_bits(), p.tokens.unwrap()));
                         if pause == Some(p.step) {
                             control.request_pause();
                         }

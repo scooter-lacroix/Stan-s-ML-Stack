@@ -461,4 +461,21 @@ foreach ($unexpected in @(
     Assert-QualificationCase ($null -eq (Get-QualificationWarpFailure $unexpected $warpRecipe)) $true
 }
 Assert-QualificationCase (Get-QualificationFailureCode ([Exception]::new('warp-verification-returned-failure'))) 'warp-verification-returned-failure'
+
+# Only the exact canonical child can provide an alternate read. A conflicting,
+# truncated, malformed, or already matching combo must never use that path.
+foreach ($outcome in @('empty','unavailable')) {
+    Assert-QualificationCase ([RustyAmdNrQaNative]::CanReadNamedSaveEdit($outcome)) $true
+}
+foreach ($outcome in @('match','conflict','invalid','ownership-unverified','unknown','')) {
+    Assert-QualificationCase ([RustyAmdNrQaNative]::CanReadNamedSaveEdit($outcome)) $false
+}
+foreach ($outcome in @('combo-match','edit-match')) {
+    Assert-QualificationCase ([RustyAmdNrQaNative]::IsNamedSaveReadMatch($outcome)) $true
+}
+foreach ($outcome in @('combo-conflict','combo-invalid','combo-empty-edit-unverified','edit-empty','edit-conflict','edit-invalid','edit-unavailable','ownership-unverified','')) {
+    Assert-QualificationCase ([RustyAmdNrQaNative]::IsNamedSaveReadMatch($outcome)) $false
+}
+Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSaveDefaultDisposition([IntPtr]::Zero,[IntPtr]::Zero,0,
+    'Save as a new RGB PFM (no overwrite)',$saveProof,$leaf,$full)) 'ownership-unverified'
 Write-Output 'Internal AMDNR QA privacy, registered discovery, exact WARP receipt, owned filename role/scope, scoped wait, picker closure and distinct-byte no-overwrite oracle passed.'
