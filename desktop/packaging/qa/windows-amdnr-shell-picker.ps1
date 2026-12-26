@@ -175,6 +175,40 @@ function Confirm-QualificationShellFilename($Dialog,$Previous,[bool] $Save) {
     return $current.Value
 }
 
+
+# Native alternate is only for the observed *absent* typed provider, never
+# for an ambiguous or partly proved UIA selector.
+function Test-QualificationCanonicalPickerEligibility($Outline) {
+    return ($null -ne $Outline -and $Outline.idMatches -gt 0 -and
+        $Outline.idOtherRoles -eq $Outline.idMatches -and
+        $Outline.idEditRoles -eq 0 -and $Outline.idComboRoles -eq 0 -and
+        $Outline.exactVisibleLabels -eq 0 -and $Outline.labelledOwnedAnchors -eq 0 -and
+        $Outline.linkedEdits -eq 0 -and $Outline.readableMatches -eq 0 -and $Outline.writableMatches -eq 0)
+}
+
+function Find-QualificationCanonicalPicker($Dialog,[bool] $Save) {
+    if ($null -ne (Find-QualificationShellFilename $Dialog $Save) -or
+        -not (Test-QualificationCanonicalPickerEligibility $script:receipt.filePicker.filenameProvider)) { return $null }
+    Assert-QualificationShellDialog $Dialog
+    $proof=[RustyAmdNrQaNative]::ResolveCanonicalPicker($window,$Dialog.Handle,$app.Id,$Dialog.Title,$Save)
+    if ($null -ne $proof) { return ,$proof }
+    return $null
+}
+
+function Confirm-QualificationCanonicalPicker($Dialog,[IntPtr[]] $Previous,[bool] $Save) {
+    $current=Find-QualificationCanonicalPicker $Dialog $Save
+    if (-not [RustyAmdNrQaNative]::PickerSameProof($current,$Previous)) {
+        throw 'native-filename-field-unverified'
+    }
+}
+
+function Read-QualificationCanonicalPicker($Dialog,[IntPtr[]] $Proof,[bool] $Save) {
+    Confirm-QualificationCanonicalPicker $Dialog $Proof $Save
+    $value=[RustyAmdNrQaNative]::ReadCanonicalPicker($window,$Dialog.Handle,$app.Id,$Dialog.Title,$Save,$Proof)
+    if ($null -eq $value) { throw 'native-shell-filename-readback-unverified' }
+    return $value
+}
+
 function Read-QualificationShellEditOutline($Dialog) {
     Assert-QualificationShellDialog $Dialog
     $edit=[System.Windows.Automation.PropertyCondition]::new(
@@ -511,7 +545,7 @@ function Use-QualificationShellPicker {
     $markerLeaf=Get-QualificationShellFixturePath $Marker $scratch
     $save=$Title -ceq $PickerContract.output
     $script:receipt.filePicker=[ordered]@{
-        state='owned-dialog-pending'; filenameProvider=$null; editOutline=$null; providerOutline=$null; fixtureAdmitted=$false
+        state='owned-dialog-pending'; filenameProvider=$null; canonicalNative=$false; canonicalAction='not-requested'; editOutline=$null; providerOutline=$null; fixtureAdmitted=$false
         folderWitness=$false; filenameValueSet=$false; filenameReadBack=$false; saveDefaultMatched=$false
         namedActionInvoked=$false; collisionSeeded=$false; collisionSentinelVerified=$false; typed=$false; closed=$false
     }
@@ -536,70 +570,127 @@ function Use-QualificationShellPicker {
         throw 'native-file-dialog-not-owned'
     }
     $dialog=@{Scope=$scope;Handle=$handle;Title=$Title}
+    $filename=$null; $nativeProof=$null
     try {
         $filename=Wait-QualificationState {
             param($owned,$isSave)
             Find-QualificationShellFilename $owned $isSave
         } 'native-filename-field-unverified' 5 -QualificationProbeArgs @($dialog,$save)
     } catch {
-        if ($_.Exception.Message -cin @('native-filename-field-unverified','native-filename-field-not-unique')) {
+        if ($_.Exception.Message -ceq 'native-filename-field-unverified' -and
+            (Test-QualificationCanonicalPickerEligibility $script:receipt.filePicker.filenameProvider)) {
+            $nativeProof=Find-QualificationCanonicalPicker $dialog $save
+        }
+        if ($null -eq $nativeProof -and $_.Exception.Message -cin @('native-filename-field-unverified','native-filename-field-not-unique')) {
             # The diagnostic is read-only and best effort. Keep the original
             # fail-closed verdict if the provider vanishes before the outline.
             try { $script:receipt.filePicker.editOutline=Read-QualificationShellEditOutline $dialog } catch {}
             try { $script:receipt.filePicker.providerOutline=Read-QualificationShellProviderOutline $dialog $save } catch {}
         }
-        throw
+        if ($null -eq $nativeProof) { throw }
     }
-    if ($save) {
-        $value=Confirm-QualificationShellFilename $dialog $filename $true
-        if (-not (Test-QualificationShellSaveDefault $value.Current.Value $leaf $Path)) {
-            throw 'native-shell-save-default-unverified'
+    if ($null -ne $nativeProof) {
+        $script:receipt.filePicker.canonicalNative=$true
+        if ($save) {
+            $current=Read-QualificationCanonicalPicker $dialog $nativeProof $true
+            if (-not (Test-QualificationShellSaveDefault $current $leaf $Path)) { throw 'native-shell-save-default-unverified' }
+            $script:receipt.filePicker.saveDefaultMatched=$true
+            $null=Wait-QualificationState {
+                param($owned,$markerName)
+                Find-QualificationShellFolderMarker $owned $markerName
+            } 'native-shell-folder-unverified' 5 -QualificationProbeArgs @($dialog,$markerLeaf)
+            $script:receipt.filePicker.folderWitness=$true
+            if ($null -eq (Find-QualificationShellFolderMarker $dialog $markerLeaf)) { throw 'native-shell-folder-unverified' }
+            if ($SeedCollision) {
+                Assert-QualificationShellFixture $Marker $MarkerHash
+                Confirm-QualificationCanonicalPicker $dialog $nativeProof $true
+                [IO.File]::Copy($Marker,$Path,$false)
+                $script:receipt.filePicker.collisionSeeded=$true
+                Assert-QualificationShellFixture $Path $MarkerHash
+                $script:receipt.filePicker.collisionSentinelVerified=$true
+            }
+        } else {
+            Assert-QualificationShellFixture $Path $FixtureHash
+            Confirm-QualificationCanonicalPicker $dialog $nativeProof $false
+            if (-not [RustyAmdNrQaNative]::SetCanonicalPicker($window,$handle,$app.Id,$Title,$nativeProof,$Path)) {
+                throw 'native-shell-filename-readback-unverified'
+            }
+            $script:receipt.filePicker.filenameValueSet=$true
+            if ((Read-QualificationCanonicalPicker $dialog $nativeProof $false) -cne $Path) {
+                throw 'native-shell-filename-readback-unverified'
+            }
+            $script:receipt.filePicker.filenameReadBack=$true
+            Assert-QualificationShellFixture $Path $FixtureHash
         }
-        $script:receipt.filePicker.saveDefaultMatched=$true
-        # For Save, prove the actual dialog already shows the private expected
-        # folder. Reading the filename alone does not attest its directory.
+        if ($save -and $null -eq (Find-QualificationShellFolderMarker $dialog $markerLeaf)) { throw 'native-shell-folder-unverified' }
+        Confirm-QualificationCanonicalPicker $dialog $nativeProof $save
+        $disposition=[RustyAmdNrQaNative]::InvokeCanonicalPicker($window,$handle,$app.Id,$Title,$save,$nativeProof,$Path,$leaf)
+        if ($disposition -notin @(1,2)) { throw 'native-shell-action-unverified' }
+        $script:receipt.filePicker.canonicalAction=if ($disposition -eq 1) {'returned'} else {'uncertain'}
+        # A returned status alone is not success; a destroyed target can also
+        # make the synchronous send report failure. Never issue a second click.
+        # Observe exactly the next modal in the same STA thread, or the exact
+        # original main app after Save. Subsequent real PFM and collision
+        # assertions still determine whether the whole operation succeeded.
+        $nextTitle=if ($Title -ceq $PickerContract.reference) {$PickerContract.denoised}
+            elseif ($Title -ceq $PickerContract.denoised) {$PickerContract.output} else {''}
         $null=Wait-QualificationState {
-            param($owned,$markerName)
-            Find-QualificationShellFolderMarker $owned $markerName
-        } 'native-shell-folder-unverified' 5 -QualificationProbeArgs @($dialog,$markerLeaf)
-        $script:receipt.filePicker.folderWitness=$true
+            param($opened,$proof,$next,$sent)
+            [RustyAmdNrQaNative]::ObserveCanonicalPickerTransition($window,$opened,$app.Id,$proof,$next,$sent)
+        } 'native-file-dialog-did-not-accept' 12 -QualificationProbeArgs @($handle,$nativeProof,$nextTitle,$disposition)
+        $script:receipt.filePicker.canonicalAction=if ($disposition -eq 1) {'returned-transition'} else {'uncertain-transition'}
     } else {
-        Assert-QualificationShellFixture $Path $FixtureHash
-        $value=Confirm-QualificationShellFilename $dialog $filename $false
-        Assert-QualificationShellDialog $dialog
-        $value.SetValue($Path)
-        $script:receipt.filePicker.filenameValueSet=$true
-        $value=Confirm-QualificationShellFilename $dialog $filename $false
-        if ($value.Current.Value -cne $Path) { throw 'native-shell-filename-readback-unverified' }
-        $script:receipt.filePicker.filenameReadBack=$true
-    }
-
-    $label=if ($save) {$PickerContract.saveButton} else {$PickerContract.openButton}
-    $action=Wait-QualificationState {
-        param($owned,$label)
-        Find-QualificationShellControl $owned $owned.Scope @($label) @('ControlType.Button')
-    } 'native-shell-action-unverified' 5 -QualificationProbeArgs @($dialog,$label)
-    $value=Confirm-QualificationShellFilename $dialog $filename $save
-    if ($save) {
-        if (-not (Test-QualificationShellSaveDefault $value.Current.Value $leaf $Path)) {
-            throw 'native-shell-save-default-unverified'
-        }
-        if ($null -eq (Find-QualificationShellFolderMarker $dialog $markerLeaf)) { throw 'native-shell-folder-unverified' }
-        if ($SeedCollision) {
-            Assert-QualificationShellFixture $Marker $MarkerHash
+        if ($save) {
+            $value=Confirm-QualificationShellFilename $dialog $filename $true
+            if (-not (Test-QualificationShellSaveDefault $value.Current.Value $leaf $Path)) {
+                throw 'native-shell-save-default-unverified'
+            }
+            $script:receipt.filePicker.saveDefaultMatched=$true
+            # For Save, prove the actual dialog already shows the private expected
+            # folder. Reading the filename alone does not attest its directory.
+            $null=Wait-QualificationState {
+                param($owned,$markerName)
+                Find-QualificationShellFolderMarker $owned $markerName
+            } 'native-shell-folder-unverified' 5 -QualificationProbeArgs @($dialog,$markerLeaf)
+            $script:receipt.filePicker.folderWitness=$true
+        } else {
+            Assert-QualificationShellFixture $Path $FixtureHash
+            $value=Confirm-QualificationShellFilename $dialog $filename $false
             Assert-QualificationShellDialog $dialog
-            # The owned marker is a different valid PFM, never the output
-            # from the earlier run. Use no-replace while this modal is open.
-            [IO.File]::Copy($Marker,$Path,$false)
-            $script:receipt.filePicker.collisionSeeded=$true
-            Assert-QualificationShellFixture $Path $MarkerHash
-            $script:receipt.filePicker.collisionSentinelVerified=$true
+            $value.SetValue($Path)
+            $script:receipt.filePicker.filenameValueSet=$true
+            $value=Confirm-QualificationShellFilename $dialog $filename $false
+            if ($value.Current.Value -cne $Path) { throw 'native-shell-filename-readback-unverified' }
+            $script:receipt.filePicker.filenameReadBack=$true
         }
-    } else {
-        Assert-QualificationShellFixture $Path $FixtureHash
-        if ($value.Current.Value -cne $Path) { throw 'native-shell-filename-readback-unverified' }
+
+        $label=if ($save) {$PickerContract.saveButton} else {$PickerContract.openButton}
+        $action=Wait-QualificationState {
+            param($owned,$label)
+            Find-QualificationShellControl $owned $owned.Scope @($label) @('ControlType.Button')
+        } 'native-shell-action-unverified' 5 -QualificationProbeArgs @($dialog,$label)
+        $value=Confirm-QualificationShellFilename $dialog $filename $save
+        if ($save) {
+            if (-not (Test-QualificationShellSaveDefault $value.Current.Value $leaf $Path)) {
+                throw 'native-shell-save-default-unverified'
+            }
+            if ($null -eq (Find-QualificationShellFolderMarker $dialog $markerLeaf)) { throw 'native-shell-folder-unverified' }
+            if ($SeedCollision) {
+                Assert-QualificationShellFixture $Marker $MarkerHash
+                Assert-QualificationShellDialog $dialog
+                # The owned marker is a different valid PFM, never the output
+                # from the earlier run. Use no-replace while this modal is open.
+                [IO.File]::Copy($Marker,$Path,$false)
+                $script:receipt.filePicker.collisionSeeded=$true
+                Assert-QualificationShellFixture $Path $MarkerHash
+                $script:receipt.filePicker.collisionSentinelVerified=$true
+            }
+        } else {
+            Assert-QualificationShellFixture $Path $FixtureHash
+            if ($value.Current.Value -cne $Path) { throw 'native-shell-filename-readback-unverified' }
+        }
+        Invoke-QualificationShellControl $dialog $action $label
     }
-    Invoke-QualificationShellControl $dialog $action $label
     $script:receipt.filePicker.namedActionInvoked=$true
     $null=Wait-QualificationState {
         param($ownedHandle)

@@ -223,6 +223,156 @@ public static class RustyAmdNrQaNative {
             return PickerNativeOutline("not-current-owned-child");
         return result;
     }
+
+    // QA-only alternative for the observed Common Item Dialog provider that
+    // publishes its native controls as generic UIA Panes. The documented
+    // ComboBoxEx messages identify the real child controls, not a UIA guess.
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll", EntryPoint="GetWindowLongW")] static extern int PickerStyle(IntPtr hwnd, int index);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW")]
+    static extern IntPtr PickerMessage(IntPtr hwnd, uint message, UIntPtr wParam, IntPtr lParam,
+        uint flags, uint timeoutMs, out UIntPtr result);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW")]
+    static extern IntPtr PickerSetText(IntPtr hwnd, uint message, UIntPtr wParam, string text,
+        uint flags, uint timeoutMs, out UIntPtr result);
+
+    static bool PickerCurrent(IntPtr owner, IntPtr dialog, uint pid, string title) {
+        if (owner==IntPtr.Zero || dialog==IntPtr.Zero || pid==0) return false;
+        uint ownerPid, dialogPid;
+        // The product creates the COM picker on a blocking STA worker, not
+        // necessarily the main window's thread. Both threads must belong to
+        // the exact same app PID; the child controls match the dialog thread.
+        return GetWindowThreadProcessId(owner,out ownerPid)!=0 &&
+            GetWindowThreadProcessId(dialog,out dialogPid)!=0 &&
+            ownerPid==pid && dialogPid==pid && Owned(owner,pid) &&
+            Dialog(owner,pid,title)==dialog;
+    }
+    static bool PickerDirect(IntPtr dialog, IntPtr parent, IntPtr child, uint pid, string name) {
+        return child!=IntPtr.Zero && InDialogThread(dialog,child,pid) &&
+            GetAncestor(child,1)==parent && IsWindowEnabled(child) && ClassOf(child)==name;
+    }
+    // Enumerate actual siblings, not all descendant HWNDs. GetDlgItem alone
+    // is insufficient when a parent has duplicate child IDs.
+    static IntPtr PickerUniqueItem(IntPtr dialog, uint pid, int id, string name) {
+        IntPtr found=IntPtr.Zero;
+        int count=0;
+        for (var child=GetWindow(dialog,5); child!=IntPtr.Zero; child=GetWindow(child,2)) {
+            if (++count>64 || GetAncestor(child,1)!=dialog) return IntPtr.Zero;
+            if (GetDlgCtrlID(child)!=id) continue;
+            if (found!=IntPtr.Zero || !PickerDirect(dialog,dialog,child,pid,name)) return IntPtr.Zero;
+            found=child;
+        }
+        return found!=IntPtr.Zero && GetDlgItem(dialog,id)==found ? found : IntPtr.Zero;
+    }
+    static string PickerReadText(IntPtr child, int capacity) {
+        var value=new StringBuilder(capacity);
+        UIntPtr length;
+        if (SendMessageTimeout(child,0x000d,(UIntPtr)capacity,value,0x23,100,out length)==IntPtr.Zero ||
+            length.ToUInt64()>=(ulong)(capacity-1) || (ulong)value.Length!=length.ToUInt64()) return null;
+        return value.ToString();
+    }
+    static IntPtr PickerReturnedControl(IntPtr comboEx, uint message) {
+        UIntPtr result;
+        if (PickerMessage(comboEx,message,UIntPtr.Zero,IntPtr.Zero,0x23,100,out result)==IntPtr.Zero) return IntPtr.Zero;
+        // LRESULT is pointer-sized; preserve its bits on both architectures.
+        return IntPtr.Size==8 ? new IntPtr(unchecked((long)result.ToUInt64())) :
+            new IntPtr(unchecked((int)result.ToUInt32()));
+    }
+    public static bool PickerSameProof(IntPtr[] current, IntPtr[] previous) {
+        if (current==null || previous==null || current.Length!=7 || previous.Length!=7) return false;
+        for (int i=0; i<7; ++i) {
+            if (current[i]==IntPtr.Zero || current[i]!=previous[i]) return false;
+            for (int j=0; j<i; ++j) if (i<5 && current[i]==current[j]) return false;
+        }
+        return true;
+    }
+    public static bool PickerEditStyleAllowed(int style, bool save) {
+        // WS_CHILD must be present, ES_PASSWORD never; Open must be writable.
+        return (style & 0x40000000)!=0 && (style & 0x20)==0 && (save || (style & 0x800)==0);
+    }
+    public static IntPtr[] ResolveCanonicalPicker(IntPtr owner, IntPtr dialog, uint pid, string title, bool save) {
+        if (!PickerCurrent(owner,dialog,pid,title)) return null;
+        var outer=PickerUniqueItem(dialog,pid,0x047c,"ComboBoxEx32");
+        var label=PickerUniqueItem(dialog,pid,0x0442,"Static");
+        var button=PickerUniqueItem(dialog,pid,1,"Button");
+        if (outer==IntPtr.Zero || label==IntPtr.Zero || button==IntPtr.Zero) return null;
+        var caption=PickerReadText(label,32);
+        var action=PickerReadText(button,32);
+        if (caption==null || action==null) return null;
+        caption=caption.Replace("&","");
+        if ((caption!="PFM filename:" && caption!="PFM filename") ||
+            action!=(save ? "Save new PFM" : "Open selected PFM")) return null;
+        // CBEM_GETCOMBOCONTROL / CBEM_GETEDITCONTROL (WinSDK CommCtrl.h).
+        // Both messages are read-only with zero parameters and a bounded wait.
+        var combo=PickerReturnedControl(outer,0x0406);
+        var edit=PickerReturnedControl(outer,0x0407);
+        if (!PickerDirect(dialog,outer,combo,pid,"ComboBox") ||
+            !PickerDirect(dialog,combo,edit,pid,"Edit") ||
+            !PickerEditStyleAllowed(PickerStyle(edit,-16),save) ||
+            !PickerCurrent(owner,dialog,pid,title)) return null;
+        uint actualPid, ownerPid;
+        uint thread=GetWindowThreadProcessId(dialog,out actualPid);
+        uint ownerThread=GetWindowThreadProcessId(owner,out ownerPid);
+        if (thread==0 || ownerThread==0 || actualPid!=pid || ownerPid!=pid ||
+            !PickerCurrent(owner,dialog,pid,title)) return null;
+        var proof=new [] {outer,label,button,combo,edit,new IntPtr((long)thread),new IntPtr((long)ownerThread)};
+        return PickerSameProof(proof,proof) ? proof : null;
+    }
+    static bool PickerStillCanonical(IntPtr owner, IntPtr dialog, uint pid, string title, bool save, IntPtr[] proof) {
+        return PickerSameProof(ResolveCanonicalPicker(owner,dialog,pid,title,save),proof);
+    }
+    public static string ReadCanonicalPicker(IntPtr owner, IntPtr dialog, uint pid, string title, bool save, IntPtr[] proof) {
+        if (!PickerStillCanonical(owner,dialog,pid,title,save,proof)) return null;
+        var value=PickerReadText(proof[4],232);
+        return value!=null && PickerStillCanonical(owner,dialog,pid,title,save,proof) ? value : null;
+    }
+    public static bool SetCanonicalPicker(IntPtr owner, IntPtr dialog, uint pid, string title, IntPtr[] proof, string path) {
+        // Caller already admitted the exact hashed synthetic fixture. This
+        // alternate path never edits Save, and cannot target arbitrary HWNDs.
+        if (String.IsNullOrEmpty(path) || path.Length>230 || path.IndexOfAny(new [] {'\r','\n','\0'})>=0 ||
+            !PickerStillCanonical(owner,dialog,pid,title,false,proof)) return false;
+        UIntPtr result;
+        return PickerSetText(proof[4],0x000c,UIntPtr.Zero,path,0x23,100,out result)!=IntPtr.Zero &&
+            result.ToUInt64()!=0 && ReadCanonicalPicker(owner,dialog,pid,title,false,proof)==path;
+    }
+    public static int InvokeCanonicalPicker(IntPtr owner, IntPtr dialog, uint pid, string title, bool save,
+        IntPtr[] proof, string expectedPath, string expectedLeaf) {
+        var value=ReadCanonicalPicker(owner,dialog,pid,title,save,proof);
+        if (value==null || (value!=expectedPath && (!save || value!=expectedLeaf)) ||
+            !PickerStillCanonical(owner,dialog,pid,title,save,proof)) return 0;
+        UIntPtr ignored;
+        // BM_CLICK only on the unique, freshly re-proved exact named IDOK.
+        // No focus/activation recovery, keyboard input, or clipboard fallback.
+        // A successful click can destroy the receiving HWND, making
+        // ERRORONEXIT report zero. A timeout may also leave delivery
+        // uncertain. Never resend. Caller requires the exact old HWND to
+        // disappear AND the expected owned transition before proceeding.
+        return PickerMessage(proof[2],0x00f5,UIntPtr.Zero,IntPtr.Zero,0x23,100,out ignored)!=IntPtr.Zero ? 1 : 2;
+    }
+
+    public static bool PickerTransitionAccepted(int disposition, bool oldClosed, bool sameOwner, bool expectedNext) {
+        return (disposition==1 || disposition==2) && oldClosed && sameOwner && expectedNext;
+    }
+    public static bool ObserveCanonicalPickerTransition(IntPtr owner, IntPtr opened, uint pid,
+        IntPtr[] proof, string nextTitle, int disposition) {
+        if (disposition!=1 && disposition!=2 || !PickerSameProof(proof,proof) ||
+            owner==IntPtr.Zero || opened==IntPtr.Zero || !Owned(owner,pid) || !HasClosed(opened)) return false;
+        uint ownerPid;
+        var ownerThread=GetWindowThreadProcessId(owner,out ownerPid);
+        bool sameOwner=ownerPid==pid && ownerThread!=0 && new IntPtr((long)ownerThread)==proof[6];
+        if (!sameOwner) return false;
+        if (String.IsNullOrEmpty(nextTitle))
+            return PickerTransitionAccepted(disposition,HasClosed(opened),sameOwner,GetForegroundWindow()==owner);
+        var next=Dialog(owner,pid,nextTitle);
+        if (next==IntPtr.Zero || next==opened) return false;
+        uint nextPid;
+        var nextThread=GetWindowThreadProcessId(next,out nextPid);
+        bool expected=nextPid==pid && nextThread!=0 && new IntPtr((long)nextThread)==proof[5] &&
+            Dialog(owner,pid,nextTitle)==next;
+        return PickerTransitionAccepted(disposition,HasClosed(opened),sameOwner,expected);
+    }
+
     static Input KeyEvent(ushort vk, ushort scan, uint flags) {
         return new Input {type=1,value=new Parts {key=new Key {vk=vk,scan=scan,flags=flags}}};
     }

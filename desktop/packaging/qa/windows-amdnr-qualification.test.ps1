@@ -211,9 +211,62 @@ Assert-QualificationCase ($nativeClosure -cmatch '\[RustyAmdNrQaNative\]::HasClo
 # Exercise the actual documented-ID spatial selector policy; do not simulate
 # a Windows provider exposing a suitable writable Edit at runtime.
 $selectors=@('Resolve-QualificationShellMatch','Get-QualificationFileLeafNames',
-    'Resolve-QualificationShellFilename','Test-QualificationShellSaveDefault','Get-QualificationShellFixturePath')
+    'Resolve-QualificationShellFilename','Test-QualificationShellSaveDefault','Get-QualificationShellFixturePath',
+    'Test-QualificationCanonicalPickerEligibility')
 $selection=Import-QualificationDefinitions 'windows-amdnr-shell-picker.ps1' $selectors
 . ([scriptblock]::Create($selection -join [Environment]::NewLine))
+
+# The exact native helper above was compiled. Pure identity/style controls
+# do not call any foreign process or assume that a real native dialog passed.
+$proof=[IntPtr[]]@(11,12,13,14,15,71,72)
+Assert-QualificationCase ([RustyAmdNrQaNative]::PickerSameProof($proof,[IntPtr[]]@(11,12,13,14,15,71,72))) $true
+Assert-QualificationCase ([RustyAmdNrQaNative]::PickerSameProof($null,$proof)) $false
+Assert-QualificationCase ([RustyAmdNrQaNative]::PickerSameProof([IntPtr[]]@(11,12,13,14,15),$proof)) $false
+for ($i=0; $i -lt $proof.Length; $i++) {
+    $changed=[IntPtr[]]$proof.Clone()
+    $changed[$i]=[IntPtr]99
+    Assert-QualificationCase ([RustyAmdNrQaNative]::PickerSameProof($changed,$proof)) $false
+    $changed[$i]=[IntPtr]::Zero
+    Assert-QualificationCase ([RustyAmdNrQaNative]::PickerSameProof($changed,$changed)) $false
+}
+$duplicate=[IntPtr[]]@(11,12,13,14,14,71,72)
+Assert-QualificationCase ([RustyAmdNrQaNative]::PickerSameProof($duplicate,$duplicate)) $false
+Assert-QualificationCase ([RustyAmdNrQaNative]::PickerEditStyleAllowed(0x40000000,$false)) $true
+Assert-QualificationCase ([RustyAmdNrQaNative]::PickerEditStyleAllowed(0x40000800,$false)) $false
+Assert-QualificationCase ([RustyAmdNrQaNative]::PickerEditStyleAllowed(0x40000800,$true)) $true
+foreach ($save in @($false,$true)) {
+    Assert-QualificationCase ([RustyAmdNrQaNative]::PickerEditStyleAllowed(0x40000020,$save)) $false
+    Assert-QualificationCase ([RustyAmdNrQaNative]::PickerEditStyleAllowed(0,$save)) $false
+    Assert-QualificationCase ($null -eq [RustyAmdNrQaNative]::ResolveCanonicalPicker([IntPtr]::Zero,[IntPtr]::Zero,0,'Exact fixture',$save)) $true
+}
+# A zero/timeout from the synchronous click is not by itself failure or
+# success. A rejected proof can never pass; a single admitted uncertain
+# request may pass only with exact old closure and the expected ownership.
+foreach ($status in @(0,1,2,3)) {
+    foreach ($closed in @($false,$true)) {
+        foreach ($owned in @($false,$true)) {
+            foreach ($next in @($false,$true)) {
+                $wanted=$status -in @(1,2) -and $closed -and $owned -and $next
+                Assert-QualificationCase ([RustyAmdNrQaNative]::PickerTransitionAccepted($status,$closed,$owned,$next)) $wanted
+            }
+        }
+    }
+}
+Assert-QualificationCase ([RustyAmdNrQaNative]::ObserveCanonicalPickerTransition([IntPtr]::Zero,[IntPtr]::Zero,0,$proof,'Exact next',2)) $false
+$missing=@{idMatches=3;idOtherRoles=3;idEditRoles=0;idComboRoles=0;exactVisibleLabels=0;
+    labelledOwnedAnchors=0;linkedEdits=0;readableMatches=0;writableMatches=0}
+Assert-QualificationCase (Test-QualificationCanonicalPickerEligibility $missing) $true
+Assert-QualificationCase (Test-QualificationCanonicalPickerEligibility $null) $false
+foreach ($key in @('idEditRoles','idComboRoles','exactVisibleLabels','labelledOwnedAnchors','linkedEdits','readableMatches','writableMatches')) {
+    $ambiguous=$missing.Clone()
+    $ambiguous[$key]=1
+    Assert-QualificationCase (Test-QualificationCanonicalPickerEligibility $ambiguous) $false
+}
+$wrong=$missing.Clone(); $wrong.idOtherRoles=2
+Assert-QualificationCase (Test-QualificationCanonicalPickerEligibility $wrong) $false
+$wrong.idMatches=0; $wrong.idOtherRoles=0
+Assert-QualificationCase (Test-QualificationCanonicalPickerEligibility $wrong) $false
+
 $opened='reference-4bb44cf2c67444efb939e274aaec258f.pfm'
 $names=Get-QualificationFileLeafNames $opened
 $allowed=@{Owned=$true;Enabled=$true;Name=$names[1];Role='ControlType.ListItem';Node='actual synthetic list item'}
