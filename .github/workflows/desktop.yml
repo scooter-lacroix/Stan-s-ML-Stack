@@ -34,6 +34,21 @@ on:
         type: boolean
         default: false
 
+      training_phase:
+        description: Run isolated CPU training artifact acquisition or independently reviewed qualification
+        required: false
+        type: choice
+        options: ['off', 'acquire', 'qualify']
+        default: 'off'
+      training_acquisition_run_id:
+        description: Exact acquisition run ID (qualification only)
+        required: false
+        type: string
+      training_reviewed_manifest_sha256:
+        description: Independent reviewed acquisition manifest SHA256 (qualification only)
+        required: false
+        type: string
+
 
 permissions:
   contents: read
@@ -1086,3 +1101,91 @@ jobs:
             ${{ runner.temp }}/rocm-stock-result.json
           if-no-files-found: error
           retention-days: 14
+
+  training-qualification:
+    name: Linux CPU training qualification
+    if: github.event_name == 'workflow_dispatch' && inputs.training_phase != 'off'
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify requested phase and exact identity
+        env:
+          PHASE: ${{ inputs.training_phase }}
+          ACQUISITION_RUN_ID: ${{ inputs.training_acquisition_run_id }}
+          REVIEWED_SHA: ${{ inputs.training_reviewed_manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 -c 'import sys,platform; assert sys.version_info[:2] == (3,12); assert platform.machine()=="x86_64"'
+          [ "$GITHUB_RUN_ATTEMPT" = 1 ]
+          if [ "$PHASE" = qualify ]; then
+            [[ "$ACQUISITION_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+            [[ "$REVIEWED_SHA" =~ ^[0-9a-f]{64}$ ]]
+          else
+            [ "$PHASE" = acquire ]
+            [ -z "$ACQUISITION_RUN_ID" ] && [ -z "$REVIEWED_SHA" ]
+          fi
+      - name: Independent host protocol controls (no dependency execution)
+        run: python3 -B desktop/packaging/qa/training/test_qualification.py
+      - name: Acquire wheel and base bodies without executing dependency code
+        if: inputs.training_phase == 'acquire'
+        run: |
+          set -euo pipefail
+          python3 desktop/packaging/qa/training/acquire.py acquire "$GITHUB_SHA" "$RUNNER_TEMP/qa-training" training-evidence
+
+      - name: Verify exact acquisition run and successful acquisition job
+        if: inputs.training_phase == 'qualify'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACQUISITION_RUN_ID: ${{ inputs.training_acquisition_run_id }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ACQUISITION_RUN_ID" > "$RUNNER_TEMP/training-run.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ACQUISITION_RUN_ID/attempts/1/jobs?per_page=100" > "$RUNNER_TEMP/training-jobs.json"
+          python3 desktop/packaging/qa/training/acquire.py verify-run "$RUNNER_TEMP/training-run.json" "$RUNNER_TEMP/training-jobs.json" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$ACQUISITION_RUN_ID" "$RUNNER_TEMP/training-acquisition-run.json"
+      - name: Download independently reviewed acquisition manifest
+        if: inputs.training_phase == 'qualify'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: training-acquisition-${{ github.sha }}
+          path: reviewed-acquisition
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.training_acquisition_run_id }}
+      - name: Reacquire exactly reviewed bytes, no resolver
+        if: inputs.training_phase == 'qualify'
+        env:
+          REVIEWED_SHA: ${{ inputs.training_reviewed_manifest_sha256 }}
+          ACQUISITION_RUN_ID: ${{ inputs.training_acquisition_run_id }}
+        run: |
+          set -euo pipefail
+          python3 desktop/packaging/qa/training/acquire.py qualify "$GITHUB_SHA" "$RUNNER_TEMP/qa-training" training-evidence reviewed-acquisition/manifest.json "$REVIEWED_SHA" "$ACQUISITION_RUN_ID"
+          cp "$RUNNER_TEMP/training-acquisition-run.json" training-evidence/acquisition-run.json
+      - name: Offline worker qualification (fail closed without network namespace)
+        if: inputs.training_phase == 'qualify'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/qa-training"
+          python="$(command -v python3)"
+          # No inherited credential environment; no online dependency resolution.
+          # Do not run the worker if the network namespace cannot be created.
+          unshare --user --map-current-user --net env -i PATH=/usr/bin:/bin HOME="$work/home" LC_ALL=C.UTF-8 \
+            bash -eu -c '
+              mkdir -m 700 "$1/home"
+              "$4" -m venv "$1/venv"
+              "$1/venv/bin/python" -m pip --isolated --disable-pip-version-check install --no-index --only-binary=:all: --find-links "$1/wheels" --require-hashes -r "$1/requirements.lock"
+              "$1/venv/bin/python" -m pip check
+              "$1/venv/bin/python" -I "$2" "$1" "$3"
+            ' bash "$work" "$GITHUB_WORKSPACE/desktop/packaging/qa/training/qualify.py" "$GITHUB_WORKSPACE/training-evidence" "$python"
+      - name: Evidence of record
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: training-${{ inputs.training_phase == 'acquire' && 'acquisition' || 'qualification' }}-${{ github.sha }}
+          path: training-evidence/
+          if-no-files-found: error
+          retention-days: 7

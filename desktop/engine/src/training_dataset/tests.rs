@@ -429,3 +429,94 @@ fn new_hardlink_after_review_invalidates_receipt() {
     fs::hard_link(&path, d.path().join("new-link")).unwrap();
     assert_eq!(reviewed.revalidate(|| false), Err(DatasetError::Changed));
 }
+
+#[test]
+fn staged_dataset_exact_bytes_sealed_and_independent_workers() {
+    let raw = b"{\"text\":\"approved one\"}\n{\"text\":\"approved two\"}\n";
+    let (_dir, path, selection) = selected(raw);
+    let reviewed = selection.validate(|| false).unwrap();
+    let manifest = reviewed.manifest().clone();
+    let stage = reviewed.stage_for_training(|| false).unwrap();
+    assert_eq!(stage.manifest(), &manifest);
+    assert_eq!(fs::read(&path).unwrap(), raw);
+    // Later source replacement is irrelevant to the already sealed stage.
+    fs::write(&path, b"{\"text\":\"unapproved\"}\n").unwrap();
+    assert_eq!(stage.file.metadata().unwrap().mode() & 0o777, 0o600);
+    let mut reader = stage.open_reader().unwrap();
+    let mut one = [0; 1];
+    reader.read_exact(&mut one).unwrap();
+    assert_eq!(one, [b'{']);
+    let mut second = stage.open_reader().unwrap();
+    let mut bytes = Vec::new();
+    second.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, raw);
+    // No production command or training capability claimed: this real
+    // native child fixture proves independent exact stdin handoff only.
+    let output = std::process::Command::new("/bin/cat")
+        .env_clear()
+        .stdin(std::process::Stdio::from(stage.open_reader().unwrap()))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, raw);
+    assert!(output.stderr.is_empty());
+    assert!(stage.file.set_len(1).is_err());
+    let mut writable_handle = &stage.file;
+    assert!(writable_handle.write_all(b"x").is_err());
+}
+
+#[test]
+fn changed_review_never_publishes_stage() {
+    let (_d, p, selection) = selected(b"{\"text\":\"alpha\"}\n");
+    let reviewed = selection.validate(|| false).unwrap();
+    fs::write(p, b"{\"text\":\"omega\"}\n").unwrap();
+    assert_eq!(
+        reviewed.stage_for_training(|| false).err(),
+        Some(DatasetError::Changed)
+    );
+}
+
+#[test]
+fn stage_cancellation_never_publishes_stage_or_changes_source() {
+    let raw = b"{\"text\":\"one\"}\n";
+    let (_d, p, selection) = selected(raw);
+    let reviewed = selection.validate(|| false).unwrap();
+    assert_eq!(
+        reviewed.stage_for_training(|| true).err(),
+        Some(DatasetError::Canceled)
+    );
+    assert_eq!(fs::read(p).unwrap(), raw);
+}
+
+#[test]
+fn cancel_during_stage_copy_discards_unpublished_bytes() {
+    let raw = b"{\"text\":\"first\"}\n".repeat(5000);
+    let (_d, p, selection) = selected(&raw);
+    // Exercise the exact private scan/copy path with a held, synthetic
+    // anonymous stage descriptor. Cancel only after a real partial write.
+    let mut stage = tempfile::tempfile().unwrap();
+    let observed = stage.try_clone().unwrap();
+    let checks = Cell::new(0);
+    let err = selection.scan(
+        &mut || {
+            checks.set(checks.get() + 1);
+            observed.metadata().unwrap().len() > 0
+        },
+        Some(&mut stage),
+    );
+    assert_eq!(err.err(), Some(DatasetError::Canceled));
+    let copied = stage.metadata().unwrap().len();
+    assert!(copied > 0 && copied < raw.len() as u64);
+    // Repeat via the public method. Its one additional initial cancel
+    // check precedes the exact same scanner callback sequence.
+    let cutoff = checks.get() + 1;
+    let reviewed = selection.validate(|| false).unwrap();
+    let public_checks = Cell::new(0);
+    let err = reviewed.stage_for_training(|| {
+        public_checks.set(public_checks.get() + 1);
+        public_checks.get() >= cutoff
+    });
+    assert_eq!(err.err(), Some(DatasetError::Canceled));
+    assert_eq!(public_checks.get(), cutoff);
+    assert_eq!(fs::read(p).unwrap(), raw);
+}
