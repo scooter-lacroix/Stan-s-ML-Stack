@@ -1,6 +1,6 @@
 {
   "identifier": "local-runtime-dependencies",
-  "description": "The local Linux main window can check the fixed pinned runtime through the system loader and stop only its own check; no path, model, command or URL input.",
+  "description": "The local Linux main window can check the fixed pinned runtime through the system loader, review the fixed matching ROCm package plan, and stop only its own read-only check; no path, model, package, command or URL input.",
   "local": true,
   "windows": [
     "main"
@@ -10,6 +10,8 @@
   ],
   "permissions": [
     "allow-inference-runtime-dependencies",
-    "allow-inference-runtime-dependencies-cancel"
+    "allow-inference-runtime-dependencies-cancel",
+    "allow-inference-rocm-dependency-review",
+    "allow-inference-rocm-dependency-review-cancel"
   ]
 }

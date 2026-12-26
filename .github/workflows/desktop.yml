@@ -457,7 +457,7 @@ jobs:
           RUSTY_QA_INPUT_ISOLATION: >-
             ${{ github.event_name == 'pull_request' && github.run_attempt == '1' &&
             github.event.pull_request.head.repo.full_name == github.repository &&
-            contains(github.event.pull_request.body, format('Isolate native input delivery at {0}.', github.event.pull_request.head.sha))
+            contains(github.event.pull_request.body, format('Compare paced native input delivery at {0}.', github.event.pull_request.head.sha))
             && '1' || '0' }}
           RUSTY_QA_CSS_ABLATIONS: ${{ inputs.profile_paint && '1' || '0' }}
         run: |

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import {performance} from "node:perf_hooks";
 import {setTimeout as sleep} from "node:timers/promises";
-import {runNavigationTyping} from "./native-workload.mjs";
+import {openNativeXTest} from "./native-input-xtest.mjs";
 import {associateTrace,cleanupRecorder,finishWorkload,startRecorder,takeRecorder} from "./phase-trace.mjs";
 
 const orders=[
@@ -14,7 +14,9 @@ const orders=[
 const inject=(fn,...args)=>"return ("+fn.toString()+")("+args.map(a=>JSON.stringify(a)).join(",")+");";
 const routes={components:"Component library",overview:"Control room"};
 const steps=["r","ro","roc","rocm",""];
-const delay=55; // fixed, not tuned against measured frame results
+// Fixed minimum phase onsets for BOTH optional arms, not the stock gate.
+// Above the observed stock driver's largest phase gap, without the Xdo sleep.
+const paceMs={components:85,type:80,clear:60,overview:110};
 
 function geometry(components) {
   function point(selector) {
@@ -142,47 +144,71 @@ function nativeGeometry(xdo,session) {
   assert.ok(result.every(Number.isSafeInteger)&&result[2]>0&&result[3]>0,"native geometry unavailable");
   return result;
 }
-export async function nativeOnlyWorkload({xdo,session,points,cycles,pause=sleep,mark=()=>{}}) {
-  assert.ok([1,4].includes(cycles));
-  for(const point of [points.components,points.overview])assert.ok(point&&Number.isSafeInteger(point.x)&&Number.isSafeInteger(point.y)&&point.x>=0&&point.y>=0);
-  const click=(point,kind)=>{
-    assertOwner(xdo,session);
-    mark(kind);
-    xdo("mousemove","--window",session.win,String(point.x),String(point.y),"click","1");
+// This is an intentionally paced diagnostic. Actual host action onsets
+// and browser witnesses still decide comparability; scheduling cannot make
+// a late action or arrival look timely.
+export function makePacer({clock=()=>process.hrtime.bigint(),pause=sleep}={}) {
+  const start=clock(),onsets=[];
+  let previous=null;
+  return {
+    async wait(kind){
+      if(previous){
+        const next={components:"type",type:"clear",clear:"overview",overview:"components"}[previous.kind];
+        assert.equal(kind,next);
+        const target=previous.ns+BigInt(paceMs[previous.kind])*1000000n;
+        const remaining=target-clock();
+        if(remaining>0n)await pause(Math.ceil(Number(remaining)/1e6));
+      }else assert.equal(kind,"components");
+    },
+    record(values){
+      for(const value of values){
+        assert.ok(typeof value.ns==="bigint"&&value.ns>=start&&
+          (!onsets.length||value.ns>=onsets.at(-1).ns));
+        onsets.push(value);
+        if(value.kind!=="focus")previous=value;
+      }
+    },
+    mark(kind){this.record([{kind,ns:clock()}]);},
+    rows(){return onsets.map(value=>({kind:value.kind,at:Number(value.ns-start)/1e6}));}
   };
-  for(let i=0;i<cycles;i++){
-    click(points.components,"components");
-    await pause(delay);
-    // The calibrated native preflight proves Tab from the mounted main
-    // focuses the exact search control. Unlike a second coordinate click,
-    // this cannot activate a control if navigation is unexpectedly delayed.
-    assertOwner(xdo,session);
-    mark("focus");
-    xdo("key","Tab");
-    await pause(delay);
-    assertOwner(xdo,session);
-    mark("type");
-    xdo("type","--delay","0","--clearmodifiers","rocm");
-    await pause(delay);
-    assertOwner(xdo,session);
-    mark("clear");
-    xdo("key","ctrl+a","BackSpace");
-    await pause(delay);
-    click(points.overview,"overview");
-    await pause(delay);
-  }
-  assertOwner(xdo,session);
 }
-async function preflight({execute,navigate,xdo,session,catalogSize,park}) {
+export async function nativeOnlyWorkload({native,pacer,cycles}) {
+  assert.ok([1,4].includes(cycles));
+  for(let i=0;i<cycles;i++){
+    for(const kind of ["components","type","clear","overview"]){
+      await pacer.wait(kind);
+      pacer.record(await native.act(kind));
+    }
+  }
+}
+async function pacedDriverWorkload({driverNavigate,element,api,native,pacer}) {
+  for(let i=0;i<4;i++){
+    await driverNavigate("components",routes.components,async()=>{await pacer.wait("components");pacer.mark("components");});
+    const field=await element("#catalog-search");
+    await pacer.wait("type");
+    pacer.mark("type");
+    await api("POST",field+"/value",{text:"rocm"});
+    await pacer.wait("clear");
+    pacer.record(await native.act("clear"));
+    await driverNavigate("overview",routes.overview,async()=>{await pacer.wait("overview");pacer.mark("overview");});
+  }
+}
+async function preflight({execute,navigate,xdo,session,catalogSize,park,nativeDriver}) {
   const p=await points(execute,navigate);
   const before=nativeGeometry(xdo,session);
   assert.ok(p.viewport.width<=before[2]+8&&p.viewport.height<=before[3]+8,"WebView/native dimensions diverge");
-  assert.equal(await execute(inject(armWitness,1,"x11",catalogSize)),true);
-  let checked;
+  const native=await nativeDriver({session,points:p,nativeBounds:before});
+  let checked,primary;
   try {
-    await nativeOnlyWorkload({xdo,session,points:p,cycles:1});
+    assert.equal(await execute(inject(armWitness,1,"x11",catalogSize)),true);
+    await nativeOnlyWorkload({native,pacer:makePacer(),cycles:1});
+    await sleep(25); // untimed preflight arrival only
     checked=verifyWitness(await execute(finishWitness),1,"x11");
-  } finally { await execute(finishWitness); }
+  } catch(error){primary=error;throw error;}
+  finally {
+    try{await execute(finishWitness);}catch(error){if(!primary)throw error;}
+    finally{try{await native.close();}catch(error){if(!primary)throw error;}}
+  }
   assert.ok(checked,"Physical preflight did not prove exact native navigation, search, clear and return");
   const after=await execute(inject(geometry,false));
   assert.ok(sameViewport(after,p.viewport)&&samePoint(after.components,p.components)&&samePoint(after.overview,p.overview),
@@ -193,26 +219,28 @@ async function preflight({execute,navigate,xdo,session,catalogSize,park}) {
 }
 // All setup/geometry/focus queries occur before recorder start. X11 arm
 // performs only native OS inputs/owner checks until finishWorkload.
-async function capture({execute,executeAsync,driverNavigate,element,api,xdo,session,points,mode,catalogSize,park}) {
+async function capture({execute,executeAsync,driverNavigate,element,api,xdo,session,points,mode,catalogSize,park,nativeDriver}) {
   const before=nativeGeometry(xdo,session);
-  assert.equal(await execute(inject(armWitness,4,mode,catalogSize)),true);
-  let witness,trace,wallWorkloadMs;
-  const onsets=[];
+  const native=await nativeDriver({session,points,nativeBounds:before});
+  let witness,trace,wallWorkloadMs,onsets,primary;
   try {
+    assert.equal(await execute(inject(armWitness,4,mode,catalogSize)),true);
     assert.equal(await executeAsync(startRecorder),true);
-    const start=performance.now();
-    const mark=kind=>onsets.push({kind,at:performance.now()-start});
-    if(mode==="x11") await nativeOnlyWorkload({xdo,session,points,cycles:4,mark});
-    else await runNavigationTyping({navigate:(route,heading)=>driverNavigate(route,heading,()=>mark(route)),element,
-      api:(method,route,body)=>{assert.equal(method,"POST");assert.ok(route.endsWith("/value"));mark("type");return api(method,route,body);},
-      xdo:(...args)=>{assert.deepEqual(args,["key","ctrl+a","BackSpace"]);mark("clear");return xdo(...args);}});
+    const start=performance.now(),pacer=makePacer();
+    if(mode==="x11") await nativeOnlyWorkload({native,pacer,cycles:4});
+    else await pacedDriverWorkload({driverNavigate,element,api,native,pacer});
     wallWorkloadMs=performance.now()-start;
+    onsets=pacer.rows();
+    // Identical trailing observation in both arms; never hides/censors the
+    // final arrival, and its actual timestamp remains in the witness.
+    await sleep(25);
     await execute(finishWorkload);
     trace=await executeAsync(takeRecorder);
     witness=verifyWitness(await execute(finishWitness),4,mode);
-  } finally {
-    await execute(finishWitness);
-    await execute(cleanupRecorder);
+  } catch(error){primary=error;throw error;}
+  finally {
+    try{await execute(finishWitness);await execute(cleanupRecorder);}catch(error){if(!primary)throw error;}
+    finally{try{await native.close();}catch(error){if(!primary)throw error;}}
   }
   assert.ok(witness,"exact trusted workload not witnessed");
   assert.ok(Number.isFinite(wallWorkloadMs)&&wallWorkloadMs>0);
@@ -232,7 +260,7 @@ async function capture({execute,executeAsync,driverNavigate,element,api,xdo,sess
   const {first,last,...summary}=witness;
   const host=verifyHostOnsets(onsets,mode);
   assert.ok(host,"exact host action onset sequence unavailable");
-  return {mode,status:"observed",viewport:points.viewport,wallWorkloadMs,witness:summary,host,
+  return {mode,delivery:mode==="driver"?"paced-driver-shared-XTest-clear":"paced-persistent-XTest",status:"observed",viewport:points.viewport,wallWorkloadMs,witness:summary,host,
     trace:phases,frameTimesMs:trace.frames.filter(f=>f.at>=b.workloadStart&&f.at-f.delta<=b.workloadEnd).map(f=>f.delta)};
 }
 // Host onset is recorded immediately before the actual click/value or X11
@@ -286,7 +314,7 @@ export function compareArms(arms) {
     interpretation:comparable?"Comparable witnessed input cycles and approximate pacing; delivery attribution still not a product gate.":
       "Equivalent input effects but differing elapsed/pacing; frame deltas are descriptive, not isolated driver-cost attribution."};
 }
-export async function runNativeInputIsolation({open,close,prepare,execute,executeAsync,navigate,driverNavigate,element,api,xdo,park,catalogSize}) {
+export async function runNativeInputIsolation({open,close,prepare,execute,executeAsync,navigate,driverNavigate,element,api,xdo,park,catalogSize,nativeDriver=openNativeXTest}) {
   const groups=[];
   let viewport;
   const deadline=performance.now()+180000;
@@ -300,21 +328,21 @@ export async function runNativeInputIsolation({open,close,prepare,execute,execut
       for(const mode of arms){
         if(performance.now()>deadline)break;
         const size=surface==="product"?catalogSize:null;
-        const calibrated=await preflight({execute,navigate,xdo,session,catalogSize:size,park});
+        const calibrated=await preflight({execute,navigate,xdo,session,catalogSize:size,park,nativeDriver});
         if(viewport)assert.ok(sameViewport(viewport,calibrated.viewport),"matched viewport required");
         else viewport=calibrated.viewport;
         try {
           group.samples.push(await capture({execute,executeAsync,driverNavigate,element,api,xdo,session,
-            points:calibrated,mode,catalogSize:size,park}));
-        }catch{group.samples.push({mode,status:"incomplete"});break;}
+            points:calibrated,mode,catalogSize:size,park,nativeDriver}));
+        }catch(error){group.samples.push({mode,status:"incomplete",reason:error?.code==="native-cleanup-uncertain"?"native-cleanup-uncertain":"unqualified"});group.status="incomplete";break;}
       }
       group.comparison=compareArms(group.samples);
-    }catch{group.status="incomplete";}
+    }catch(error){group.status="incomplete";group.reason=error?.code==="native-cleanup-uncertain"?"native-cleanup-uncertain":"unqualified";}
     finally{if(session)try{await close();}catch{group.status="incomplete";}}
     groups.push(group);
     // No subsequent arm after failed close: cannot guarantee session ownership.
     if(group.status==="incomplete")break;
   }
   return {schemaVersion:1,status:groups.length===orders.length&&groups.every(g=>g.status!=="incomplete"&&g.comparison.status==="observed")?"observed":"incomplete",
-    groups,note:"Optional QA only. Native timestamps are WebKit rAF, not physical display/production frame acceptance; stock workload and frame gate are unchanged."};
+    groups,plannedMinimumPhaseMs:paceMs,note:"Optional intentionally paced driver versus persistent XTest with common native clear; neither arm is stock timing. Actual phase cadence must match for attribution. Native timestamps are WebKit rAF, not physical display/production frame acceptance; stock workload and frame gate are unchanged."};
 }

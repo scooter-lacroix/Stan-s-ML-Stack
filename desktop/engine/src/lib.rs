@@ -15,6 +15,8 @@ pub mod linux_python_workspace;
 pub mod local_serve;
 pub mod model_store;
 mod process;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod rocm_dependency_plan;
 mod terminal;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod training_dataset;

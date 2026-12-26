@@ -20,6 +20,18 @@ const browser=await createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE
 const witnessFixtureSandbox=createFixtureSandboxWitness(engine,browser);
 const cfg=JSON.parse(await readFile(join(root,"desktop/src-tauri/tauri.conf.json")));
 const manifest=JSON.parse(await readFile(join(root,"rusty-stack/src/core/fixtures/baseline_manifest.json")));
+const ownerCpuManifest=JSON.parse(await readFile(join(root,"desktop/packaging/qa/owner-cpu-manifest.json")));
+function fixtureRocmReview(){
+  const packages=ownerCpuManifest.packages.map(([base,v,downloadBytes,installedKib,sha256])=>{
+    const name=base+"-rpath7.2.1",version=v+".70201-81~24.04";
+    return {pin:{name,version,architecture:"amd64",downloadBytes,installedKib,sha256,filename:"pool/main/"+base[0]+"/"+name+"/"+name+"_"+version+"_amd64.deb"},existing:"missing",observed:[]};
+  });
+  return {installation:"exactTransactionBrokerUnavailable",dependencies:{state:"transactionObserved",scope:"localUbuntuNobleAmd64OsNamespaceOwnerRocm721DependenciesOnly",
+    ownerManifestSha256:"1a02bc5960a8074d77e2037e76888682ded942a83b801c60bdf2e67f7b921138",requiredLibraryRoot:"/opt/rocm-7.2.1/lib",
+    signedCatalogVerified:true,nativeResolverObserved:true,installationAuthorized:false,packages,legacyPackagesNeedingReview:[],
+    proposedAmdDownloadBytes:packages.reduce((a,p)=>a+p.pin.downloadBytes,0),proposedAmdInstalledKib:packages.reduce((a,p)=>a+p.pin.installedKib,0),
+    additionalPackagesNeedingReview:[],targetFreeBytes:20*1024**3,packageCacheFreeBytes:20*1024**3,sharedVolume:true}};
+}
 const csp=cfg.app.security.csp;
 assert.match(csp,/script-src 'self'; style-src 'self'/);
 assert.doesNotMatch(csp,/unsafe-inline|unsafe-eval/);
@@ -405,7 +417,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
          !args.request.messages.some(message=>message.content.length>=1024*1024))return null;
       return {request:{...args.request,messages:args.request.messages.map(({role,content})=>({role,characters:content.length}))}};
     };
-    const summary=(name,args)=>name==="inference_service_watch"||name==="inference_runtime_dependencies"||(runtimeProofFixture&&name==="inference_runtime_verify")?
+    const summary=(name,args)=>name==="inference_service_watch"||name==="inference_runtime_dependencies"||name==="inference_rocm_dependency_review"||(runtimeProofFixture&&name==="inference_runtime_verify")?
       {channel:typeof args.events?.onmessage==="function"}:
       name==="training_data_select"?{channel:typeof args.events?.onmessage==="function"}:
       name==="training_data_recheck"?{id:args.id,channel:typeof args.events?.onmessage==="function"}:
@@ -619,6 +631,17 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         }
         case "inference_runtime_dependencies_cancel":
           return Boolean(api.pendingDependency&&args.id===api.pendingDependency.id);
+        case "inference_rocm_dependency_review":{
+          if(typeof args.events?.onmessage!=="function")break;
+          const id=(++api.reviewOrdinal).toString(16).padStart(32,"0"),typed=api.rocmReceipt;
+          if(api.holdRocmReview){
+            return new Promise((resolve,reject)=>{api.pendingRocmReview={id,announce:()=>args.events.onmessage({id}),
+              finish:()=>resolve(typed),stop:()=>reject("rocmReviewCanceled")};});
+          }
+          args.events.onmessage({id});return typed;
+        }
+        case "inference_rocm_dependency_review_cancel":
+          return Boolean(api.pendingRocmReview&&args.id===api.pendingRocmReview.id);
         case "inference_runtime_verify":{
           if(typeof args.events?.onmessage!=="function")break;
           if(runtimeProofFixture==="detected"||runtimeProofFixture==="retry"){
@@ -2141,6 +2164,57 @@ try{
       assert.deepEqual((await calls(page)).filter(([name])=>/^(model_(search|download)|inference_service_(review|start)|open_host_terminal)/.test(name)),[]);
     });
   }
+  for(const width of [600,1200]){
+    await test("first-answer-rocm-read-only-review-"+width,{width,height:600,route:"first-answer",cliAvailable:false},async({page})=>{
+      const panel=page.locator("[data-rocm-plan]"),check=role(panel,"Check matching ROCm packages"),next=role(page,"Continue with checked runtime");
+      await check.waitFor();assert.deepEqual(await calls(page,"inference_rocm_dependency_review"),[]);
+      await panel.getByRole("heading",{name:"Matching ROCm dependencies",level:3,exact:true}).waitFor();
+      assert.equal(await panel.locator("[data-rocm-extra] > h4").count(),1);
+      await check.evaluate(node=>node.click());assert.deepEqual(await calls(page,"inference_rocm_dependency_review"),[]);
+      await page.evaluate(receipt=>{window.inferenceQa.rocmReceipt=receipt;},fixtureRocmReview());
+      await check.press("Enter");
+      await panel.getByText(/The dry run matched the reviewed AMD additions/).waitFor();
+      await panel.getByText(/Signed AMD catalog verified/).waitFor();
+      await panel.locator("summary").press("Enter");
+      await panel.getByText(/hipblaslt-rpath7\.2\.1.*1\.2\.2\.70201-81~24\.04/).waitFor();
+      await panel.getByText(/Installation is not available in this build/).waitFor();
+      assert.equal(await panel.getByRole("button",{name:/^install/i}).count(),0);
+      assert.equal(await next.getAttribute("aria-disabled"),"true");
+      assert.deepEqual(await calls(page,"inference_rocm_dependency_review"),[["inference_rocm_dependency_review",{channel:true}]]);
+      assert.deepEqual((await calls(page)).filter(([name])=>/^(inference_service_(review|start)|model_(search|download)|open_host_terminal|inference_owner_install)/.test(name)),[]);
+      await layout(page,"ROCm read-only review "+width);
+    });
+  }
+  await test("checks-rocm-review-depart-before-id",{width:600,route:"checks",cliAvailable:false},async({page})=>{
+    const panel=page.locator("[data-rocm-plan]"),check=role(panel,"Check matching ROCm packages");
+    await check.waitFor();
+    await page.evaluate(receipt=>{window.inferenceQa.rocmReceipt=receipt;window.inferenceQa.holdRocmReview=true;},fixtureRocmReview());
+    await check.press("Enter");await role(panel,"Stop dependency review").waitFor();
+    await role(page,"Workspace","link").press("Enter");await head(page,"Control room").waitFor();
+    await page.evaluate(()=>window.inferenceQa.pendingRocmReview.announce());
+    await expectCalls(page,"inference_rocm_dependency_review_cancel",1);
+    const old=await page.evaluate(()=>window.inferenceQa.pendingRocmReview.id);
+    assert.deepEqual(await calls(page,"inference_rocm_dependency_review_cancel"),[["inference_rocm_dependency_review_cancel",{id:old}]]);
+    await page.goBack();await check.waitFor();
+    await page.evaluate(()=>window.inferenceQa.pendingRocmReview.finish());await settle(page);
+    assert.equal(await panel.locator("[data-rocm-result]").isVisible(),false);
+    await page.evaluate(()=>{window.inferenceQa.holdRocmReview=false;});
+    await check.press("Enter");await panel.getByText(/The dry run matched/).waitFor();
+    assert.equal((await calls(page,"inference_rocm_dependency_review")).length,2);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+  });
+  await test("checks-rocm-stop-is-advisory",{width:600,route:"checks",cliAvailable:false},async({page})=>{
+    const panel=page.locator("[data-rocm-plan]"),check=role(panel,"Check matching ROCm packages");
+    await check.waitFor();
+    await page.evaluate(receipt=>{window.inferenceQa.rocmReceipt=receipt;window.inferenceQa.holdRocmReview=true;},fixtureRocmReview());
+    await check.press("Enter");await role(panel,"Stop dependency review").press("Enter");
+    await panel.getByText(/Stop requested. Waiting/).waitFor();
+    await page.evaluate(()=>window.inferenceQa.pendingRocmReview.announce());await expectCalls(page,"inference_rocm_dependency_review_cancel",1);
+    await page.evaluate(()=>window.inferenceQa.pendingRocmReview.finish());
+    await panel.getByText(/No result was accepted after Stop/).waitFor();
+    assert.equal(await panel.locator("[data-rocm-result]").isVisible(),false);
+    await role(panel,"Recheck matching ROCm packages").waitFor();
+  });
   await test("first-answer-loader-depart-before-id",{width:600,route:"first-answer",cliAvailable:false},async({page})=>{
     await page.evaluate(()=>{window.inferenceQa.holdDependency=true;});
     const check=role(page,"Check runtime dependencies"),next=role(page,"Continue with checked runtime");
@@ -2283,6 +2357,7 @@ try{
       await text(disclosure,"If verification is unavailable or fails").press("Enter");
       const recovery=layer.locator(":scope > details[open]");
       await recovery.locator("p").filter({hasText:"stop this walkthrough without downloading a model"}).waitFor();
+      assert.deepEqual((await calls(page)).filter(([name])=>/^(model_(search|download)|inference_(runtime_verify|service_review|service_start))/.test(name)),[]);
       if(ready) {
         await recovery.locator("p").filter({hasText:"choose Stop service when you are done using it, then verify"}).waitFor();
       }else{
@@ -4088,12 +4163,20 @@ try{
         }
       });
   }
-  async function followLlamaChecks(page){
+  async function followLlamaChecks(page,reviewMatching=false){
     await openRuntimeComponents(page);
     const inspect=page.locator('[data-library-open="llama-cpp"]');
     await inspect.press("Enter");
     const inspector=page.locator("#library-inspector");
     await inspector.waitFor();
+    if(reviewMatching){
+      const plan=inspector.locator("[data-rocm-plan]");
+      await plan.getByRole("heading",{name:"Matching ROCm dependencies",level:3,exact:true}).waitFor();
+      assert.equal(await plan.locator("[data-rocm-extra] > h4").count(),1);
+      await page.evaluate(receipt=>{window.inferenceQa.rocmReceipt=receipt;},fixtureRocmReview());
+      await role(plan,"Check matching ROCm packages").press("Enter");
+      await plan.getByText(/The dry run matched/).waitFor();
+    }
     const checks=role(inspector,"Open workstation checks","link");
     assert.equal(await checks.getAttribute("href"),"#checks");
     await checks.press("Enter");
@@ -4104,12 +4187,22 @@ try{
     assert.equal(await focused(page.locator("#view")),true);
     assert.deepEqual(await calls(page,"inference_model_lookup"),[exactSetupLookup]);
     assert.deepEqual(await calls(page,"open_host_terminal"),[]);
+    if(reviewMatching){
+      const plan=page.locator("[data-rocm-plan]");
+      await plan.getByRole("heading",{name:"Matching ROCm dependencies",level:2,exact:true}).waitFor();
+      assert.equal(await plan.locator("[data-rocm-extra] > h3").count(),1);
+      await role(plan,"Check matching ROCm packages").press("Enter");
+      await plan.getByText(/The dry run matched/).waitFor();
+      assert.equal((await calls(page,"inference_rocm_dependency_review")).length,2);
+      assert.deepEqual(await calls(page,"inference_model_lookup"),[exactSetupLookup]);
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+    }
     return returning;
   }
   await test("first-run-exact-model-resumes-from-owned-workstation-checks",
     {...modelSetupFixture,width:600,height:480},async ({page})=>{
       await beginMissingRuntimeSetup(page);
-      const returning=await followLlamaChecks(page);
+      const returning=await followLlamaChecks(page,true);
       await layout(page,"native inference setup return at 600×480");
       await page.evaluate(()=>{
         window.inferenceQa.setupRuntimeDetected=true;

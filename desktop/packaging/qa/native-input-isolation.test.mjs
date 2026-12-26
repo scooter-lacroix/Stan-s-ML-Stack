@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {verifyWitness,compareArms,nativeOnlyWorkload,runNativeInputIsolation,verifyHostOnsets,compareCadence} from "./native-input-isolation.mjs";
+import {verifyWitness,compareArms,nativeOnlyWorkload,runNativeInputIsolation,verifyHostOnsets,compareCadence,makePacer} from "./native-input-isolation.mjs";
 const cycle=["click-components","arrive-components","search-focus","input-0","input-1","input-2","input-3","input-4","click-overview","arrive-overview"];
 function witness(mode,cycles=4,spacing=20){
   return {mode,bad:false,end:true,events:Array.from({length:cycles},()=>cycle).flat().map((kind,i)=>({kind,at:10+i*spacing}))};
@@ -60,24 +60,22 @@ test("pair compares identical cycles and reports unequal pacing as descriptive o
   const badHost=structuredClone(native.host);badHost.cadence.clearToOverview=[172,172,172,172];
   assert.equal(compareArms([normal,{...native,host:badHost}]).pacingComparable,false);
 });
-test("native workload only uses exact owner checks and OS inputs, aborts before foreign delivery",async()=>{
-  const calls=[],session={pid:17,win:"28"},points={components:{x:20,y:30},search:{x:60,y:70},overview:{x:80,y:90}};
-  const xdo=(...args)=>{calls.push(args);if(args[0]==="getwindowpid")return "17";if(args[0]==="getwindowfocus")return "28";return ""};
-  await nativeOnlyWorkload({xdo,session,points,cycles:4,pause:async()=>{}});
-  assert.equal(calls.filter(x=>x[0]==="mousemove").length,8);
-  assert.equal(calls.filter(x=>x[0]==="type").length,4);
-  assert.equal(calls.filter(x=>x[0]==="key"&&x[1]==="Tab").length,4);
-  assert.equal(calls.filter(x=>x[0]==="key"&&x[1]==="ctrl+a").length,4);
-  for(let i=0;i<calls.length;i++)if(["mousemove","key","type"].includes(calls[i][0])){
-    assert.deepEqual(calls[i-2],["getwindowpid","28"]);
-    assert.deepEqual(calls[i-1],["getwindowfocus"]);
-  }
-  const denied=[];
-  const wrong=(...a)=>{denied.push(a);return a[0]==="getwindowpid"?"17":"29";};
-  await assert.rejects(nativeOnlyWorkload({xdo:wrong,session,points,cycles:4,pause:async()=>{}}),/lost focus/);
-  assert.equal(denied.length,2);
+test("paced native workload sends only fixed actions and preserves actual onset order",async()=>{
+  let clock=1000000000n;const calls=[];
+  const pacer=makePacer({clock:()=>clock,pause:async ms=>{clock+=BigInt(Math.round(ms*1e6));}});
+  const native={act:async kind=>{
+    calls.push(kind);const onsets=kind==="type"?[{kind:"focus",ns:clock},{kind:"type",ns:clock+1000000n}]:[{kind,ns:clock}];
+    clock+=2000000n;return onsets;
+  }};
+  await nativeOnlyWorkload({native,pacer,cycles:4});
+  assert.deepEqual(calls,Array.from({length:4},()=>["components","type","clear","overview"]).flat());
+  const h=verifyHostOnsets(pacer.rows(),"x11");assert.ok(h);
+  assert.ok(h.cadence.componentsToType.every(ms=>ms>=85));
+  assert.ok(h.cadence.typeToClear.every(ms=>ms>=80));
+  assert.ok(h.cadence.clearToOverview.every(ms=>ms>=60));
+  assert.ok(h.cadence.nextComponents.every(ms=>ms>=110));
+  assert.equal(calls.length,16);
 });
-
 test("reversed paired orchestrator admits eight arms without a mid-sample WebDriver command in X11",async()=>{
   let mode,cycles,recording=false,witnessLive=false,session,opened=0;
   const observed=[],navCalls=[];
@@ -119,11 +117,12 @@ test("reversed paired orchestrator admits eight arms without a mid-sample WebDri
   };
   const report=await runNativeInputIsolation({open:async()=>session={pid:100+(++opened),win:String(200+opened)},
     close:async()=>{assert.equal(recording,false);session=null;},prepare:async()=>{},
-    execute,executeAsync,navigate:async()=>driverUse("navigate"),driverNavigate:async(_r,_h,mark)=>{driverUse("navigate");mark();},element:async()=>{driverUse("element");return "/field";},
-    api:async()=>driverUse("value"),xdo,park:()=>{},catalogSize:22});
+    execute,executeAsync,navigate:async()=>driverUse("navigate"),driverNavigate:async(_r,_h,mark)=>{driverUse("navigate");await mark();},element:async()=>{driverUse("element");return "/field";},
+    api:async()=>driverUse("value"),xdo,park:()=>{},catalogSize:22,
+    nativeDriver:async()=>({act:async kind=>{const ns=process.hrtime.bigint();return kind==="type"?[{kind:"focus",ns},{kind:"type",ns}]:[{kind,ns}];},close:async()=>{}})});
   assert.equal(report.status,"observed");
   assert.deepEqual(observed,["driver","x11","x11","driver","driver","x11","x11","driver"]);
-  assert.equal(navCalls.length,4*4*4); // navigate twice, element and value per driver cycle
+  assert.equal(navCalls.length,4*4*4); // paced driver still performs two exact navigations, element and value
   assert.equal(report.groups.length,4);
   assert.ok(report.groups.every(group=>group.comparison.equivalentCycles));
 });
@@ -136,4 +135,22 @@ test("host onset exact common phases, missing/reordered action rejected; cadence
  assert.equal(compareCadence({a:[40,40,40,40]},{a:[49,48,50,41]},["a"]).matched,true);
  assert.equal(compareCadence({a:[40,40,40,40]},{a:[61,40,40,40]},["a"]).matched,false);
  assert.equal(compareCadence({a:[40,40,40,40]},{a:[40,40,40]},["a"]),null);
+});
+
+test("uncertain native cleanup stops all arms even if witness cleanup also fails",async()=>{
+  let opened=0,closed=0,helperClosed=0,session;
+  const point={components:{x:20,y:30},overview:{x:80,y:90},search:{x:60,y:70}};
+  const xdo=(...args)=>args[0]==="getwindowpid"?String(session.pid):args[0]==="getwindowfocus"?session.win:"X=16\nY=16\nWIDTH=1600\nHEIGHT=960";
+  const report=await runNativeInputIsolation({open:async()=>session={pid:100+(++opened),win:String(200+opened)},
+    close:async()=>{closed++;},prepare:async()=>{},navigate:async()=>{},driverNavigate:async()=>{},element:async()=>{},api:async()=>{},executeAsync:async()=>{},xdo,park:()=>{},catalogSize:22,
+    execute:async script=>{
+      if(script.includes("function geometry"))return {width:1600,height:960,dpr:1,...point};
+      if(script.includes("function armWitness"))return true;
+      if(script.includes("__rustyQaInputWitness?.finish"))throw Error("secondary browser cleanup");
+      throw Error("unexpected command");
+    },
+    nativeDriver:async()=>({act:async()=>{throw Object.assign(new Error("refused"),{code:"native-cleanup-uncertain"});},close:async()=>{helperClosed++;}})});
+  assert.equal(report.status,"incomplete");
+  assert.equal(report.groups[0].reason,"native-cleanup-uncertain");
+  assert.equal(opened,1);assert.equal(closed,1);assert.equal(helperClosed,1);
 });

@@ -7,6 +7,9 @@ mod lifecycle;
 pub(crate) mod local_serve;
 mod owned_work;
 pub(crate) mod owner_install;
+pub(crate) mod rocm_dependencies;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod rocm_review_worker;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod scoped_setup;
 pub(crate) mod training_data;

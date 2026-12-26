@@ -17,6 +17,8 @@ pub(super) struct FileChecks {
 pub(super) enum Kind {
     Runtime,
     RuntimeDependencies,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    RocmDependencyPlan,
     Model,
 }
 
@@ -169,6 +171,19 @@ mod tests {
         assert!(checks.cancel(Kind::RuntimeDependencies, &original, &owned.id));
         assert!(*abort.borrow());
         drop(owned);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let (review, abort) = checks
+                .reserve::<()>(Kind::RocmDependencyPlan, &original)
+                .ok()
+                .unwrap();
+            assert!(!checks.cancel(Kind::RuntimeDependencies, &original, &review.id));
+            assert!(!checks.cancel(Kind::RocmDependencyPlan, &other, &review.id));
+            assert!(!*abort.borrow());
+            assert!(checks.cancel(Kind::RocmDependencyPlan, &original, &review.id));
+            assert!(*abort.borrow());
+            drop(review);
+        }
         lifetime.send_replace(true);
         assert!(checks.reserve::<()>(Kind::Model, &original).is_err());
     }

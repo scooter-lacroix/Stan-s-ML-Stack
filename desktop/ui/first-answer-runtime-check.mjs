@@ -18,7 +18,7 @@ const text={
   stopping:"Stop requested. Waiting for the dependency check to finish.",
   filesMissing:"Desktop did not find the pinned Rusty Llama files on this target. Check again after the matching files are installed.",
   filesMismatch:"Desktop could not verify these files as the pinned Rusty Llama build. Review the existing installation before continuing; nothing was replaced.",
-  abiRejected:"The loader found an incompatible dependency version for this Rusty Llama build. Review the matching runtime for this target, then check again.",
+  abiRejected:"The loader found an incompatible dependency version for this Rusty Llama build. Review matching ROCm packages below, then check the runtime again.",
   unsupported:"Desktop cannot run this dependency check for the selected setup. You can still browse models separately.",
   abiUnknown:"Desktop could not confirm that the installed runtime can load on this target. This may be a missing or incompatible dependency. No model was loaded.",
   busy:"The dependency check couldn’t start while another local operation is active. Finish that operation, then check again.",
@@ -77,7 +77,7 @@ export function mountRuntimeCheck(root,{probe,openModelSetup,owns,readBinding,in
     write(elements.check,phase==="idle"?"Check runtime dependencies":
       job?"Checking runtime dependencies…":"Check runtime dependencies again");
     const message=phase==="missingRocm"
-      ?"The loader could not find "+(soname||"a matching ROCm dependency")+" for this Rusty Llama build. There is no verified in-app dependency installer for this target. After the matching dependency is installed, check again here."
+      ?"The loader could not find "+(soname||"a matching ROCm dependency")+" for this Rusty Llama build. Use the matching ROCm package review below to confirm the required setup. It does not install packages; check the runtime again after the matching libraries are present."
       :text[phase];
     write(elements.status,message);
     if(retained&&!showStop&&interactive())elements.check.focus({preventScroll:true});

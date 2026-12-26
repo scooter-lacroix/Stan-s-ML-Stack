@@ -225,6 +225,32 @@ let guideStep, guideScope, guideCheckpoint, guideLessonSaveFailed, firstAnswerPr
 let guideRetry=null;
 let catalogMount = null;
 let ownerInstaller=null,ownerSlot=null,ownerLoading=null;
+let rocmReview=null,rocmReviewLoad=null,rocmReviewSlot=null,rocmReviewBinding=null,rocmReviewLoadFailed=false;
+const rocmRoutes=new Set(["first-answer","checks","components"]);
+function ownsRocmReview(node){
+  return node===rocmReviewSlot&&rocmReviewBinding?.visit===routeVisit&&
+    nativeOwnerSupported()&&ownsCurrentControl(node,rocmReviewBinding.route);
+}
+function syncRocmReview(){
+  const root=rocmRoutes.has(state.view)?view.querySelector("[data-rocm-plan]"):null;
+  const next=root&&nativeOwnerSupported()&&ownsCurrentControl(root,state.view)?root:null;
+  if(root&&root.hidden===Boolean(next))root.hidden=!next;
+  if(next!==rocmReviewSlot||(next&&rocmReviewBinding?.visit!==routeVisit)){
+    rocmReview?.attach(null);
+    rocmReviewSlot=next;rocmReviewBinding=next?{route:state.view,visit:routeVisit}:null;
+  }
+  if(!next)return;
+  if(rocmReview){rocmReview.attach(next);return;}
+  if(rocmReviewLoadFailed){next.textContent="Dependency review controls could not load. Reopen Rusty Stack to try again.";return;}
+  rocmReviewLoad??=import("./rocm-dependency-plan.mjs").then(module=>{
+    rocmReview=module.createRocmDependencyReview({invoke,channel:()=>new window.__TAURI__.core.Channel(),
+      owns:ownsRocmReview,interactive:()=>!modal.open});
+    if(rocmReviewSlot&&ownsRocmReview(rocmReviewSlot))rocmReview.attach(rocmReviewSlot);
+  },()=>{
+    rocmReviewLoadFailed=true;
+    if(rocmReviewSlot&&ownsRocmReview(rocmReviewSlot))syncRocmReview();
+  });
+}
 let coreController=null,coreInventory=null,coreModule=null,coreLoadError=false,corePresentation=null,guideCoreMode=null;
 function syncCoreSetup(){
   const supported=nativeCoreSetup(state),key=supported?"supported":state.startup==="loading"?"loading":"unavailable";
@@ -793,6 +819,7 @@ function render(quickCheckLauncher=null,navigating=false) {
     else restoreGuideHeading=syncGuide();
   }
   renderedRoute = state.view;
+  syncRocmReview();
   syncNotice();
   // A mounted Continue/Back can share a data-step with the guide sidebar.
   // Resolve by selector only if the original can no longer retain focus.
@@ -1081,7 +1108,7 @@ function legacyComponentDetails(entry) {
       ["Dependencies",dependencies.length?dependencies.join(", "):"None listed"],
       ["Minimum ROCm",entry.minRocmVersion?entry.minRocmVersion+" or later":"Not specified in the manifest"],
       ["Exclusive group",entry.exclusiveGroup],["Source","Bundled Rusty Stack manifest"]])
-    +(entry.id==="llama-cpp"&&nativeOwnerSupported()?'<section id="runtime-owner-setup" aria-label="Rusty Llama setup"><p>Loading the local install controls…</p></section>':'')
+    +(entry.id==="llama-cpp"&&nativeOwnerSupported()?'<section id="runtime-owner-setup" aria-label="Rusty Llama setup"><p>Loading the local install controls…</p></section><section class="surface summary" data-rocm-plan aria-label="Matching ROCm dependency review"><p role="status">Opening dependency review controls…</p></section>':'')
     +'<p class="library-detail-summary">'+(entry.id==="llama-cpp"&&nativeOwnerSupported()
       ?"Use the reviewed installer above for this pinned release, not the legacy bulk updater."
       :"Use the row checkbox to add this component to Review updates. See Checks for workstation observations.")+'</p>'
@@ -1107,6 +1134,7 @@ function syncCatalog() {
     });
     const library=createLibrary(view,legacyComponentDetails,(inspector,item)=>{
       attachOwner(item?.id==="llama-cpp"?inspector.querySelector("#runtime-owner-setup"):null);
+      syncRocmReview();
     },reused?parked.retained:null);
     catalogTouched=false;
     catalogMount={
