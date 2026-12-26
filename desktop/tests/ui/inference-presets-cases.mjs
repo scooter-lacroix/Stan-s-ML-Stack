@@ -443,4 +443,74 @@ export async function testSavedPresets({test,open,choose,role,text,model,calls,l
       assert.deepEqual(await calls(bad.page,"inference_preset_model_lookup"),[]);
     } finally {await bad.page.close();}
   });
+
+  await test("one-shot-cpu-review-cannot-save-a-preset",
+    {route:"services",width:600,height:660,presetFixture:true,cpuLaunchFixture:true},async ({page})=>{
+      const key="rusty-stack.inference-presets.v1",storage=()=>page.evaluate(key=>localStorage.getItem(key),key);
+      const ordinary=role(page,"Review service launch"),cpu=role(page,"Review CPU-only launch");
+      const dialog=role(page,"Review service launch","dialog"),approved=dialog.locator("#inference-review-start:enabled");
+      const save=dialog.locator("#inference-preset-save"),gpu=role(page,"GPU layers","spinbutton");
+      const context=role(page,"Context size","spinbutton");
+      await text(page,"Files found, not checked").waitFor();
+      await role(page,"Next model page").press("Enter");
+      await model(page).locator("option").filter({hasText:verifiedName}).waitFor({state:"attached"});
+      await model(page).press("End");
+      await text(page,"Advanced service settings").press("Enter");
+      await gpu.fill("8");
+      await context.fill("2048");
+
+      // A late normal review must not turn a one-shot CPU review into a
+      // persistent preset, even though both use the same reviewed model.
+      await page.evaluate(()=>{window.inferenceQa.holdNextServiceReview=true;});
+      await ordinary.press("Enter");
+      await page.waitForFunction(()=>typeof window.inferenceQa.finishHeldServiceReview==="function");
+      await page.keyboard.press("Escape");
+      await cpu.press("Enter");
+      await approved.waitFor();
+      await text(dialog,"CPU only. This Rusty Llama build still needs its ROCm libraries to start.").waitFor();
+      assert.equal(await save.isVisible(),false,"A temporary CPU override cannot expose Save preset.");
+      await page.evaluate(()=>window.inferenceQa.finishHeldServiceReview());
+      assert.equal(await save.isVisible(),false,"A late ordinary review cannot expose Save preset on the current CPU review.");
+      assert.deepEqual(await calls(page,"inference_runtime_verify"),[]);
+      assert.equal(await storage(),null);
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      const reviewed=(await calls(page,"inference_service_review")).map(([,args])=>args.request.settings);
+      assert.deepEqual(reviewed,[{contextSize:2048,gpuLayers:8},{contextSize:2048,gpuLayers:0}]);
+      await page.keyboard.press("Escape");
+      assert.equal(await gpu.inputValue(),"8");
+      assert.equal(await context.inputValue(),"2048");
+
+      // Explicitly choosing zero in the ordinary form remains persistable.
+      await gpu.fill("0");
+      await ordinary.press("Enter");
+      await approved.waitFor();
+      assert.equal(await save.isVisible(),true);
+      await text(dialog,"Save these launch choices as a preset").press("Enter");
+      await role(dialog,"Preset name","textbox").fill("Explicit CPU");
+      await role(dialog,"Save preset").press("Enter");
+      await text(dialog,"Saved “Explicit CPU” on this device. Nothing was started.").waitFor();
+      const persisted=await storage();
+      assert.deepEqual(JSON.parse(persisted).presets[0].settings,{contextSize:2048,gpuLayers:0});
+      assert.equal((await calls(page,"inference_runtime_verify")).length,1);
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      await page.keyboard.press("Escape");
+
+      // Existing local presets do not change eligibility of a one-shot
+      // launch. The override still starts only after deliberate confirmation.
+      await gpu.fill("8");
+      await cpu.press("Enter");
+      await approved.waitFor();
+      assert.equal(await save.isVisible(),false);
+      assert.equal(await storage(),persisted);
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      await role(dialog,"Start local service").press("Enter");
+      await page.waitForFunction(()=>window.inferenceQa.calls.some(([name])=>name==="inference_service_start"));
+      const [[,start]]=await calls(page,"inference_service_start");
+      assert.deepEqual(start.request.settings,{contextSize:2048,gpuLayers:0});
+      assert.equal(start.consent.confirmed,true);
+      assert.equal(await storage(),persisted);
+      assert.equal((await calls(page,"inference_runtime_verify")).length,1);
+      await page.evaluate(()=>window.inferenceQa.resolveLaunch());
+      await text(page,"Ready for requests").waitFor();
+    });
 }

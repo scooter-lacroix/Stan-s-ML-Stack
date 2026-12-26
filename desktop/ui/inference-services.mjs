@@ -943,12 +943,13 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   }
 
   const presetStorageNeedsRecheck=()=>!!presetData.error||presetData.records.length>=presetCapacity;
+  // Exact recovered models and one-shot CPU overrides authorize only a launch.
+  // An ordinary review can still explicitly save a GPU layer count of zero.
+  const presetReviewEligible=()=>presetsAvailable()&&!!review?.evidence&&!review.exact&&!review.cpuOnly&&
+    review.presetBackend?.backend==="rustyLlama"&&!!review.selected.variantId;
   function paintPresetSave() {
     if(!nodes)return;
-    // A model recovered independently of a failed collection is eligible
-    // for this exact reviewed launch only, not a persistent preset.
-    nodes.presetSave.hidden=!presetsAvailable()||!review?.evidence||!!review.exact||review.presetBackend?.backend!=="rustyLlama"||
-      !review.selected.variantId;
+    nodes.presetSave.hidden=!presetReviewEligible();
     if(nodes.presetSave.hidden)return;
     const saving=review.presetSaving;
     nodes.presetName.disabled=!!saving;
@@ -967,7 +968,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   function recheckPresetStorage() {
     // Keep recovery on its own control, even after success. Repeated input
     // on it cannot accidentally start a file check or save the name.
-    if(!review?.evidence||review.exact||!nodes||nodes.presetSave.hidden||!review.presetStorageRecheck||
+    if(!presetReviewEligible()||!nodes||nodes.presetSave.hidden||!review.presetStorageRecheck||
         runtimeCheck||review.presetSaving)return;
     presetData=presetStorage.read();
     review.presetMessage=presetData.error||(presetStorageNeedsRecheck()?
@@ -977,7 +978,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   }
 
   async function savePreset() {
-    if(!ownsServiceView()||nodes.presetSave.hidden||nodes.presetSaveButton.getAttribute("aria-disabled")==="true"||!review?.evidence||review.exact)return;
+    if(!ownsServiceView()||!presetReviewEligible()||nodes.presetSave.hidden||nodes.presetSaveButton.getAttribute("aria-disabled")==="true")return;
     const pending=review;
     if(pending.presetSaving){
       if(runtimeCheck?.kind==="preset-save")cancelRuntime(runtimeCheck);
