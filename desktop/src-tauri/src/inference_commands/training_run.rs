@@ -187,14 +187,14 @@ pub(crate) struct Status {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux {
-    use super::super::{service, Activity};
+    use super::super::{service, Activity, Hub, ViewTicket};
     use super::*;
     use rusty_stack_desktop_engine::{
         training_dataset::{DatasetError, DatasetManifest},
         training_runner::{
-            run_training, training_availability, ResumeSource, TrainingAvailability,
-            TrainingControl, TrainingOutcome, TrainingProgress, TrainingRunError, TrainingRunSpec,
-            TrainingStage,
+            run_training, training_availability, training_disk_budget, training_preflight,
+            ResumeSource, TrainingAvailability, TrainingControl, TrainingOutcome, TrainingProgress,
+            TrainingRunError, TrainingRunSpec, TrainingStage,
         },
         Host,
     };
@@ -272,6 +272,9 @@ mod linux {
     // Walk actual directories from a held root. No symlink is followed,
     // and only the native application path can be created.
     fn open_root(path: &Path, create: bool) -> Result<Option<File>, String> {
+        walk_root(path, create, false)
+    }
+    fn walk_root(path: &Path, create: bool, nearest: bool) -> Result<Option<File>, String> {
         if !path.is_absolute() || unsafe { libc::geteuid() } == 0 {
             return Err(fail());
         }
@@ -301,7 +304,7 @@ mod linux {
             let mut fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
             if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
                 if !create {
-                    return Ok(None);
+                    return Ok(nearest.then_some(dir));
                 }
                 if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } != 0
                     && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST)
@@ -469,9 +472,35 @@ mod linux {
         durable: JobSnapshot,
         previous_pause: Option<JobSnapshot>,
     }
+    #[derive(PartialEq, Eq)]
+    enum ProbeScope {
+        Status,
+        Review,
+        Start(String),
+        SetupReview,
+        SetupPrepare(String),
+    }
+    struct Probe {
+        control: Arc<TrainingControl>,
+        view: watch::Receiver<bool>,
+        scope: ProbeScope,
+        cancel: Option<Arc<AtomicBool>>,
+    }
+    impl Probe {
+        fn canceled(&self) -> bool {
+            self.control.is_stopped()
+                || *self.view.borrow()
+                || self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+        }
+    }
     #[derive(Default)]
     struct Slot {
         persisted: Option<JobSnapshot>,
+        preflight_uncertain: bool,
+        probe: Option<Probe>,
         uncertain: Option<JobSnapshot>,
         safe_recheck_predecessor: Option<Option<JobSnapshot>>,
         job: Option<JobSnapshot>,
@@ -523,7 +552,8 @@ mod linux {
         }
         fn blocked(slot: &Slot) -> bool {
             slot.active.is_none()
-                && (slot.uncertain.is_some()
+                && (slot.preflight_uncertain
+                    || slot.uncertain.is_some()
                     || slot.job.as_ref().is_some_and(|j| {
                         j.prior_pause.is_some()
                             || matches!(
@@ -536,8 +566,42 @@ mod linux {
                             )
                     }))
         }
+        fn require_mutation_admission(slot: &Slot) -> Result<(), String> {
+            if slot.preflight_uncertain {
+                Err("isolationCleanupUncertain".into())
+            } else if slot.probe.is_some() {
+                Err("checking".into())
+            } else if slot.active.is_some() {
+                Err("trainingBusy".into())
+            } else if Self::blocked(slot) {
+                Err("trainingRecheckRequired".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn current_plan(slot: &Slot, ticket: &ViewTicket, id: &str) -> bool {
+            slot.plan.as_ref().is_some_and(|p| {
+                p.predecessor == slot.persisted
+                    && p.receipt.id == id
+                    && p.view.same_channel(&ticket.closed)
+                    && !*p.view.borrow()
+                    && p.issued.elapsed() <= REVIEW_LIFE
+            })
+        }
+        fn cancel_probe(slot: &Slot, view: &watch::Receiver<bool>, scope: &ProbeScope) {
+            if let Some(probe) = slot
+                .probe
+                .as_ref()
+                .filter(|p| p.view.same_channel(view) && &p.scope == scope)
+            {
+                probe.control.request_stop();
+            }
+        }
         pub(in crate::inference_commands) fn retire_revoked(&self) {
             let mut slot = self.lock();
+            if let Some(probe) = slot.probe.as_ref().filter(|p| *p.view.borrow()) {
+                probe.control.request_stop();
+            }
             if slot.plan.as_ref().is_some_and(|p| *p.view.borrow()) {
                 slot.plan = None;
             }
@@ -712,14 +776,295 @@ mod linux {
             }
         }
     }
-    fn availability(root: &Path) -> &'static str {
-        let (cache, _, python) = paths(root);
-        match training_availability(&cache, &python) {
-            TrainingAvailability::Unsupported => "unsupported",
-            TrainingAvailability::PythonUnavailable => "pythonUnavailable",
-            TrainingAvailability::CacheUnavailable => "cacheUnavailable",
-            TrainingAvailability::ReadyForReview => "readyForReview",
+    // No mkdir, symlink traversal, or guessed filesystem path for preflight.
+    // A missing private root uses the held nearest existing directory's free
+    // bytes. A later actual cache/job creation repeats the check.
+    fn available_bytes(root: &Path) -> Result<(u64, u64), String> {
+        let dir = walk_root(root, false, true)?.ok_or_else(fail)?;
+        writable_capacity(&dir)
+    }
+    fn writable_capacity(dir: &File) -> Result<(u64, u64), String> {
+        // Access is evaluated on the held directory and effective identity,
+        // not a reconstructed path or optimistic owner-bit inference.
+        if unsafe {
+            libc::faccessat(
+                dir.as_raw_fd(),
+                c".".as_ptr(),
+                libc::W_OK | libc::X_OK,
+                libc::AT_EACCESS,
+            )
+        } != 0
+        {
+            return Err(fail());
         }
+        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+        if unsafe { libc::fstatvfs(dir.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+            return Err(fail());
+        }
+        let stats = unsafe { stats.assume_init() };
+        if stats.f_frsize == 0 || stats.f_flag & libc::ST_RDONLY != 0 {
+            return Err(fail());
+        }
+        let free = stats
+            .f_bavail
+            .checked_mul(stats.f_frsize)
+            .ok_or_else(fail)?;
+        let device = dir.metadata().map_err(|_| fail())?.dev();
+        Ok((free, device))
+    }
+    fn availability(root: &Path) -> &'static str {
+        let (cache, jobs, python) = paths(root);
+        let present = match training_availability(&cache, &python) {
+            TrainingAvailability::Unsupported => return "unsupported",
+            TrainingAvailability::PythonUnavailable => return "pythonUnavailable",
+            TrainingAvailability::CacheUnavailable => false,
+            TrainingAvailability::ReadyForReview => true,
+        };
+        let Ok(budget) = training_disk_budget() else {
+            return "storageUnavailable";
+        };
+        let (Ok((root_free, root_device)), Ok((jobs_free, jobs_device))) =
+            (available_bytes(root), available_bytes(&jobs))
+        else {
+            return "storageUnavailable";
+        };
+        let sufficient = if present {
+            jobs_free >= budget.attempt_estimate_bytes
+        } else if root_device == jobs_device {
+            budget
+                .minimum_available_bytes(false)
+                .is_some_and(|minimum| root_free.min(jobs_free) >= minimum)
+        } else {
+            root_free >= budget.transfer_bytes && jobs_free >= budget.attempt_estimate_bytes
+        };
+        if !sufficient {
+            "spaceUnavailable"
+        } else if present {
+            "readyForReview"
+        } else {
+            "cacheUnavailable"
+        }
+    }
+    // The marker owns only a no-data readiness probe. It remains present
+    // until the blocking owner has reaped its exact process group; neither a
+    // dropped IPC future nor a canceled view frees the marker early.
+    struct ProbeLease {
+        controller: Arc<Controller>,
+        control: Arc<TrainingControl>,
+        armed: bool,
+    }
+    impl ProbeLease {
+        fn register(
+            controller: Arc<Controller>,
+            slot: &mut Slot,
+            probe: Probe,
+        ) -> Result<Self, String> {
+            if slot.preflight_uncertain {
+                return Err("isolationCleanupUncertain".into());
+            }
+            if slot.probe.is_some() || probe.canceled() {
+                return Err("trainingCanceled".into());
+            }
+            let control = probe.control.clone();
+            slot.probe = Some(probe);
+            Ok(Self {
+                controller,
+                control,
+                armed: true,
+            })
+        }
+        fn finish(
+            mut self,
+            outcome: Result<&'static str, TrainingRunError>,
+        ) -> Result<&'static str, String> {
+            let mut slot = self.controller.lock();
+            let uncertain = matches!(&outcome, Err(TrainingRunError::CleanupUncertain));
+            if uncertain {
+                slot.preflight_uncertain = true;
+            }
+            let Some(probe) = slot
+                .probe
+                .as_ref()
+                .filter(|p| Arc::ptr_eq(&p.control, &self.control))
+            else {
+                self.armed = false;
+                return if slot.preflight_uncertain {
+                    Ok("isolationCleanupUncertain")
+                } else {
+                    Err("trainingStale".into())
+                };
+            };
+            let canceled = probe.canceled();
+            slot.probe = None;
+            self.armed = false;
+            if slot.preflight_uncertain {
+                return Ok("isolationCleanupUncertain");
+            }
+            if canceled || matches!(&outcome, Err(TrainingRunError::Canceled)) {
+                return Err("trainingCanceled".into());
+            }
+            Ok(outcome.unwrap_or("isolationUnavailable"))
+        }
+    }
+    impl Drop for ProbeLease {
+        fn drop(&mut self) {
+            if self.armed {
+                let mut slot = self.controller.lock();
+                if slot
+                    .probe
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(&p.control, &self.control))
+                {
+                    slot.preflight_uncertain = true;
+                    slot.probe = None;
+                }
+            }
+        }
+    }
+    struct StopProbe(Arc<TrainingControl>);
+    impl Drop for StopProbe {
+        fn drop(&mut self) {
+            self.0.request_stop();
+        }
+    }
+    struct ProbeAdmission {
+        availability: &'static str,
+        activity: Option<Activity>,
+    }
+    fn finish_probe_activity(
+        mut guard: CleanupGuard,
+        result: Result<&'static str, String>,
+    ) -> Result<ProbeAdmission, String> {
+        match result {
+            Ok("isolationCleanupUncertain") => {
+                // Guard disposition protects the shared permit even if the
+                // caller has dropped its receiver before cleanup completed.
+                drop(guard);
+                Ok(ProbeAdmission {
+                    availability: "isolationCleanupUncertain",
+                    activity: None,
+                })
+            }
+            Ok(availability) => Ok(ProbeAdmission {
+                availability,
+                activity: Some(guard.0.take().ok_or_else(fail)?),
+            }),
+            Err(error) => {
+                drop(guard.0.take());
+                Err(error)
+            }
+        }
+    }
+    async fn probe_availability(
+        controller: Arc<Controller>,
+        path: PathBuf,
+        ticket: &ViewTicket,
+        scope: ProbeScope,
+        cancel: Option<Arc<AtomicBool>>,
+        activity: Activity,
+    ) -> Result<ProbeAdmission, String> {
+        ticket.ensure_open()?;
+        let control = Arc::new(TrainingControl::new());
+        let _stop = StopProbe(control.clone());
+        let mut close = ticket.closed.clone();
+        let view = ticket.closed.clone();
+        let worker_control = control.clone();
+        let worker = tauri::async_runtime::spawn_blocking(move || {
+            // Every probe owns the shared workstation permit through actual
+            // cleanup, irrespective of an abandoned IPC future or receiver.
+            // Only normal completion can hand the Activity back to admission.
+            let guard = CleanupGuard(Some(activity));
+            let result = (|| {
+                let lease = {
+                    let mut slot = controller.lock();
+                    if slot.probe.is_some() {
+                        return Ok("checking");
+                    }
+                    if let Err(error) = Controller::load(&mut slot, &path) {
+                        return if error == "trainingBusy" {
+                            Ok("busy")
+                        } else {
+                            Err(error)
+                        };
+                    }
+                    if slot.active.is_some() {
+                        drop(slot);
+                        return Ok(if scope == ProbeScope::Status {
+                            availability(&path)
+                        } else {
+                            "busy"
+                        });
+                    }
+                    if slot.preflight_uncertain {
+                        return Ok("isolationCleanupUncertain");
+                    }
+                    if Controller::blocked(&slot) {
+                        return Ok("recheckRequired");
+                    }
+                    ProbeLease::register(
+                        controller.clone(),
+                        &mut slot,
+                        Probe {
+                            control: worker_control.clone(),
+                            view,
+                            scope,
+                            cancel,
+                        },
+                    )?
+                };
+                // No controller mutex is held through filesystem observation,
+                // process launch, supervision, or cleanup.
+                let available = availability(&path);
+                let outcome = if worker_control.is_stopped() {
+                    Err(TrainingRunError::Canceled)
+                } else if matches!(available, "readyForReview" | "cacheUnavailable") {
+                    training_preflight(&worker_control).map(|()| available)
+                } else {
+                    Ok(available)
+                };
+                lease.finish(outcome)
+            })();
+            finish_probe_activity(guard, result)
+        });
+        tokio::pin!(worker);
+        let result = tokio::select! {
+            biased;
+            value = &mut worker => value,
+            _ = async {
+                if !*close.borrow() {
+                    let _ = close.changed().await;
+                }
+            } => {
+                control.request_stop();
+                worker.await
+            }
+        };
+        result.map_err(|_| fail())?
+    }
+    async fn admitted_availability(
+        controller: Arc<Controller>,
+        path: PathBuf,
+        ticket: &ViewTicket,
+        scope: ProbeScope,
+        cancel: Option<Arc<AtomicBool>>,
+        cache_required: bool,
+        activity: Activity,
+    ) -> Result<Activity, String> {
+        let receipt = probe_availability(controller, path, ticket, scope, cancel, activity).await?;
+        let available = receipt.availability;
+        if available == "readyForReview" || !cache_required && available == "cacheUnavailable" {
+            ticket.ensure_open()?;
+            receipt.activity.ok_or_else(fail)
+        } else {
+            Err(available.into())
+        }
+    }
+    fn status_probe_activity(
+        hub: &Arc<Hub>,
+        ticket: &ViewTicket,
+        gate: &Arc<tokio::sync::Semaphore>,
+    ) -> Option<Activity> {
+        hub.activity_for(ticket, gate).ok()
     }
     pub(super) async fn status(
         app: AppHandle,
@@ -727,9 +1072,30 @@ mod linux {
         inference: State<'_, InferenceCommands>,
     ) -> Result<Status, String> {
         supported(&workbench)?;
-        inference.hub.ticket()?;
+        let ticket = inference.hub.ticket()?;
         let path = root(&app)?;
         let controller = inference.training_run.clone();
+        let probed = if let Some(activity) =
+            status_probe_activity(&inference.hub, &ticket, &workbench.operation)
+        {
+            probe_availability(
+                controller.clone(),
+                path.clone(),
+                &ticket,
+                ProbeScope::Status,
+                None,
+                activity,
+            )
+            .await?
+            .availability
+        } else if inference.hub.cleanup_state().0 {
+            "recheckRequired"
+        } else {
+            // An active operation (including the gap between its readiness
+            // proof and mutation) owns admission; status never launches here.
+            "checking"
+        };
+        ticket.ensure_open()?;
         tauri::async_runtime::spawn_blocking(move || {
             let mut slot = controller.lock();
             if let Err(error) = Controller::load(&mut slot, &path) {
@@ -741,19 +1107,26 @@ mod linux {
                 }
                 return Err(error);
             }
+            let available = if slot.preflight_uncertain {
+                "isolationCleanupUncertain"
+            } else if Controller::blocked(&slot) {
+                "recheckRequired"
+            } else if slot.active.is_some() {
+                availability(&path)
+            } else if slot.probe.is_some() {
+                "checking"
+            } else {
+                probed
+            };
             Ok(Status {
-                availability: if Controller::blocked(&slot) {
-                    "recheckRequired"
-                } else {
-                    availability(&path)
-                },
+                availability: available,
                 job: slot.job.clone(),
             })
         })
         .await
         .map_err(|_| fail())?
     }
-    pub(super) fn review(
+    pub(super) async fn review(
         dataset_id: String,
         steps: u32,
         resume_job_id: Option<String>,
@@ -767,9 +1140,18 @@ mod linux {
             return Err("trainingStale".into());
         }
         let path = root(&app)?;
-        if availability(&path) != "readyForReview" {
-            return Err(fail());
-        }
+        let activity = inference.hub.activity_for(&ticket, &workbench.operation)?;
+        let _activity = admitted_availability(
+            inference.training_run.clone(),
+            path.clone(),
+            &ticket,
+            ProbeScope::Review,
+            None,
+            true,
+            activity,
+        )
+        .await?;
+        ticket.ensure_open()?;
         let data = inference
             .training_data
             .review_manifest(&ticket.closed, &dataset_id)
@@ -780,12 +1162,7 @@ mod linux {
         }
         let mut slot = inference.training_run.lock();
         Controller::load(&mut slot, &path)?;
-        if slot.active.is_some() {
-            return Err("trainingBusy".into());
-        }
-        if Controller::blocked(&slot) {
-            return Err("trainingRecheckRequired".into());
-        }
+        Controller::require_mutation_admission(&slot)?;
         let (job_id, resume_step, resume) = if let Some(id) = resume_job_id {
             let old = slot
                 .job
@@ -853,6 +1230,7 @@ mod linux {
             .is_some_and(|p| p.receipt.id == id && p.view.same_channel(&ticket.closed))
         {
             slot.plan = None;
+            Controller::cancel_probe(&slot, &ticket.closed, &ProbeScope::Start(id));
             true
         } else {
             false
@@ -878,26 +1256,28 @@ mod linux {
         let activity = inference.hub.activity_for(&ticket, &workbench.operation)?;
         let path = root(&app)?;
         let (cache_root, jobs_root, python) = paths(&path);
-        if availability(&path) != "readyForReview" {
-            return Err(fail());
-        }
         let controller = inference.training_run.clone();
+        {
+            let slot = controller.lock();
+            Controller::require_mutation_admission(&slot)?;
+            if !Controller::current_plan(&slot, &ticket, &id) {
+                return Err("trainingStale".into());
+            }
+        }
+        let activity = admitted_availability(
+            controller.clone(),
+            path.clone(),
+            &ticket,
+            ProbeScope::Start(id.clone()),
+            None,
+            true,
+            activity,
+        )
+        .await?;
         let mut slot = controller.lock();
         Controller::load(&mut slot, &path)?;
-        if slot.active.is_some() {
-            return Err("trainingBusy".into());
-        }
-        if Controller::blocked(&slot) {
-            return Err("trainingRecheckRequired".into());
-        }
-        let current = slot.plan.as_ref().is_some_and(|p| {
-            p.predecessor == slot.persisted
-                && p.receipt.id == id
-                && p.view.same_channel(&ticket.closed)
-                && !*p.view.borrow()
-                && p.issued.elapsed() <= REVIEW_LIFE
-        });
-        if !current {
+        Controller::require_mutation_admission(&slot)?;
+        if !Controller::current_plan(&slot, &ticket, &id) {
             return Err("trainingStale".into());
         }
         let plan = slot.plan.take().expect("checked plan");
@@ -1124,6 +1504,18 @@ mod linux {
         let ticket = inference.hub.ticket()?;
         let activity = inference.hub.activity_for(&ticket, &workbench.operation)?;
         let path = root(&app)?;
+        let activity = admitted_availability(
+            inference.training_run.clone(),
+            path.clone(),
+            &ticket,
+            ProbeScope::SetupReview,
+            None,
+            false,
+            activity,
+        )
+        .await?;
+        Controller::require_mutation_admission(&inference.training_run.lock())?;
+        ticket.ensure_open()?;
         let id = inference.training_setup.begin(&ticket)?;
         let close = ticket.closed.clone();
         let result = tauri::async_runtime::spawn_blocking(move || {
@@ -1143,6 +1535,7 @@ mod linux {
     pub(super) async fn setup_prepare(
         id: String,
         events: Channel<serde_json::Value>,
+        app: AppHandle,
         workbench: State<'_, Workbench>,
         inference: State<'_, InferenceCommands>,
     ) -> Result<&'static str, String> {
@@ -1156,6 +1549,28 @@ mod linux {
         };
         let _cancel = CancelWhenDropped(lease.cancel.clone());
         let close = ticket.closed.clone();
+        let admission = admitted_availability(
+            inference.training_run.clone(),
+            root(&app)?,
+            &ticket,
+            ProbeScope::SetupPrepare(id.clone()),
+            Some(lease.cancel.clone()),
+            false,
+            activity,
+        )
+        .await;
+        if admission
+            .as_ref()
+            .is_err_and(|error| error == "isolationCleanupUncertain")
+        {
+            return Err("isolationCleanupUncertain".into());
+        }
+        if *close.borrow() || lease.cancel.load(Ordering::Acquire) {
+            return Ok("stopped");
+        }
+        let activity = admission?;
+        Controller::require_mutation_admission(&inference.training_run.lock())?;
+        ticket.ensure_open()?;
         let result = tauri::async_runtime::spawn_blocking(move || {
             let mut guard = CleanupGuard(Some(activity));
             let canceled = || *close.borrow() || lease.cancel.load(Ordering::Acquire);
@@ -1195,7 +1610,12 @@ mod linux {
             if discard {
                 inference.training_setup.discard(&ticket, &id)
             } else {
-                inference.training_setup.cancel(&ticket, &id)
+                let accepted = inference.training_setup.cancel(&ticket, &id);
+                if accepted {
+                    let slot = inference.training_run.lock();
+                    Controller::cancel_probe(&slot, &ticket.closed, &ProbeScope::SetupPrepare(id));
+                }
+                accepted
             }
         })
     }
@@ -1232,6 +1652,271 @@ mod linux {
                 error: None,
                 prior_pause: None,
             }
+        }
+        #[test]
+        fn free_space_walk_refuses_uncreatable_parent_and_checks_owned_fd() {
+            if unsafe { libc::geteuid() } != 0 {
+                let missing = PathBuf::from(format!(
+                    "/rusty-training-qa-no-create-{}",
+                    std::process::id()
+                ));
+                assert!(!missing.exists());
+                assert!(available_bytes(&missing.join("training")).is_err());
+                assert!(!missing.exists());
+                assert!(available_bytes(Path::new("/proc/self")).is_err());
+                let temp = tempfile::tempdir().unwrap();
+                fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+                let fd = File::open(temp.path()).unwrap();
+                assert!(writable_capacity(&fd).is_ok());
+                fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o500)).unwrap();
+                assert!(writable_capacity(&fd).is_err());
+                fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+                if let Ok(sys) = File::open("/sys") {
+                    assert!(writable_capacity(&sys).is_err());
+                }
+            }
+        }
+        fn register_test_probe(
+            controller: &Arc<Controller>,
+            view: watch::Receiver<bool>,
+            scope: ProbeScope,
+        ) -> (Arc<TrainingControl>, ProbeLease) {
+            let control = Arc::new(TrainingControl::new());
+            let lease = ProbeLease::register(
+                controller.clone(),
+                &mut controller.lock(),
+                Probe {
+                    control: control.clone(),
+                    view,
+                    scope,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+            (control, lease)
+        }
+        #[test]
+        fn probe_cancel_exact_view_and_scope_without_holding_controller() {
+            let controller = Arc::new(Controller::default());
+            let (_tx, view) = watch::channel(false);
+            let (_other_tx, other) = watch::channel(false);
+            let (control, lease) = register_test_probe(
+                &controller,
+                view.clone(),
+                ProbeScope::SetupPrepare("a".into()),
+            );
+            {
+                let slot = controller.0.try_lock().unwrap();
+                Controller::cancel_probe(&slot, &other, &ProbeScope::SetupPrepare("a".into()));
+                Controller::cancel_probe(&slot, &view, &ProbeScope::SetupPrepare("b".into()));
+                Controller::cancel_probe(&slot, &view, &ProbeScope::Start("a".into()));
+                assert!(!control.is_stopped());
+                Controller::cancel_probe(&slot, &view, &ProbeScope::SetupPrepare("a".into()));
+                assert!(control.is_stopped());
+                assert!(slot.probe.is_some());
+            }
+            assert_eq!(
+                lease.finish(Ok("readyForReview")),
+                Err("trainingCanceled".into())
+            );
+            assert!(controller.lock().probe.is_none());
+        }
+        #[test]
+        fn revoked_or_dropped_probe_remains_owned_until_finish_and_old_result_cannot_replace() {
+            let controller = Arc::new(Controller::default());
+            let (tx, view) = watch::channel(false);
+            let (old, lease) = register_test_probe(&controller, view, ProbeScope::Status);
+            tx.send_replace(true);
+            controller.retire_revoked();
+            assert!(old.is_stopped() && controller.lock().probe.is_some());
+            assert_eq!(
+                lease.finish(Ok("readyForReview")),
+                Err("trainingCanceled".into())
+            );
+            let (_next_tx, next_view) = watch::channel(false);
+            let (current, next_lease) =
+                register_test_probe(&controller, next_view, ProbeScope::Review);
+            let stale = ProbeLease {
+                controller: controller.clone(),
+                control: old,
+                armed: true,
+            };
+            assert_eq!(
+                stale.finish(Ok("cacheUnavailable")),
+                Err("trainingStale".into())
+            );
+            assert!(!current.is_stopped() && controller.lock().probe.is_some());
+            drop(StopProbe(current.clone()));
+            assert!(current.is_stopped() && controller.lock().probe.is_some());
+            assert_eq!(
+                next_lease.finish(Err(TrainingRunError::CleanupUncertain)),
+                Ok("isolationCleanupUncertain")
+            );
+            let slot = controller.lock();
+            assert!(slot.preflight_uncertain && slot.probe.is_none());
+        }
+        #[test]
+        fn pre_canceled_setup_probe_is_never_registered() {
+            let controller = Arc::new(Controller::default());
+            let (_tx, view) = watch::channel(false);
+            let canceled = Arc::new(AtomicBool::new(true));
+            let control = Arc::new(TrainingControl::new());
+            let mut slot = controller.lock();
+            assert!(ProbeLease::register(
+                controller.clone(),
+                &mut slot,
+                Probe {
+                    control,
+                    view,
+                    scope: ProbeScope::SetupPrepare("a".into()),
+                    cancel: Some(canceled),
+                }
+            )
+            .is_err());
+            assert!(slot.probe.is_none());
+        }
+        #[test]
+        fn mutation_permit_excludes_status_probe_in_post_preflight_gap() {
+            let hub = Arc::new(Hub::default());
+            hub.replace_view(true);
+            let gate = Arc::new(tokio::sync::Semaphore::new(1));
+            let ticket = hub.ticket().unwrap();
+            let controller = Arc::new(Controller::default());
+            let mutation = hub.activity_for(&ticket, &gate).unwrap();
+            let (_control, admitted) = register_test_probe(
+                &controller,
+                ticket.closed.clone(),
+                ProbeScope::Start("a".into()),
+            );
+            assert_eq!(admitted.finish(Ok("readyForReview")), Ok("readyForReview"));
+            // The former race is this exact gap: no probe/active marker, but
+            // model setup or job admission still owns the workstation permit.
+            assert!(controller.lock().probe.is_none());
+            assert!(status_probe_activity(&hub, &ticket, &gate).is_none());
+            assert!(Controller::require_mutation_admission(&controller.lock()).is_ok());
+            drop(mutation);
+            let status = status_probe_activity(&hub, &ticket, &gate).unwrap();
+            let (_control, probe) =
+                register_test_probe(&controller, ticket.closed.clone(), ProbeScope::Status);
+            assert!(hub.activity_for(&ticket, &gate).is_err());
+            assert_eq!(
+                probe.finish(Err(TrainingRunError::CleanupUncertain)),
+                Ok("isolationCleanupUncertain")
+            );
+            status.protect_uncertain(None);
+            assert_eq!(
+                Controller::require_mutation_admission(&controller.lock()),
+                Err("isolationCleanupUncertain".into())
+            );
+            assert!(status_probe_activity(&hub, &ticket, &gate).is_none());
+        }
+        #[test]
+        fn stale_uncertain_probe_cannot_be_superseded_by_new_success() {
+            let controller = Arc::new(Controller::default());
+            let (_tx, view) = watch::channel(false);
+            let (_current, lease) =
+                register_test_probe(&controller, view.clone(), ProbeScope::Review);
+            let stale = ProbeLease {
+                controller: controller.clone(),
+                control: Arc::new(TrainingControl::new()),
+                armed: true,
+            };
+            assert_eq!(
+                stale.finish(Err(TrainingRunError::CleanupUncertain)),
+                Ok("isolationCleanupUncertain")
+            );
+            assert_eq!(
+                lease.finish(Ok("readyForReview")),
+                Ok("isolationCleanupUncertain")
+            );
+            let slot = controller.lock();
+            assert!(slot.preflight_uncertain && slot.probe.is_none());
+            assert_eq!(
+                Controller::require_mutation_admission(&slot),
+                Err("isolationCleanupUncertain".into())
+            );
+        }
+        #[test]
+        fn dropped_probe_receivers_keep_every_scope_permit_through_cleanup() {
+            // Exercise the actual Activity, ProbeLease, StopProbe and return
+            // helper with a deterministic held worker. The receiver is dropped
+            // before the worker finishes, for both status and mutation scopes.
+            for mutation in [false, true] {
+                for disposition in 0..3 {
+                    let hub = Arc::new(Hub::default());
+                    hub.replace_view(true);
+                    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+                    let ticket = hub.ticket().unwrap();
+                    let controller = Arc::new(Controller::default());
+                    let activity = hub.activity_for(&ticket, &gate).unwrap();
+                    let scope = if mutation {
+                        ProbeScope::Start("a".into())
+                    } else {
+                        ProbeScope::Status
+                    };
+                    let (control, lease) =
+                        register_test_probe(&controller, ticket.closed.clone(), scope);
+                    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                    let (release_tx, release_rx) = std::sync::mpsc::channel();
+                    let (receipt_tx, receipt_rx) = std::sync::mpsc::channel();
+                    let worker = std::thread::spawn(move || {
+                        let guard = CleanupGuard(Some(activity));
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                        let terminal = if disposition == 1 {
+                            Err(TrainingRunError::CleanupUncertain)
+                        } else {
+                            Ok("readyForReview")
+                        };
+                        let result = finish_probe_activity(guard, lease.finish(terminal));
+                        let _ = receipt_tx.send(result);
+                    });
+                    entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                    drop(receipt_rx);
+                    if disposition != 2 {
+                        drop(StopProbe(control));
+                    }
+                    assert!(controller.lock().probe.is_some());
+                    assert!(hub.activity_for(&ticket, &gate).is_err());
+                    release_tx.send(()).unwrap();
+                    worker.join().unwrap();
+                    assert!(controller.lock().probe.is_none());
+                    if disposition == 1 {
+                        assert!(hub.cleanup_state().0);
+                        assert!(hub.activity_for(&ticket, &gate).is_err());
+                        assert!(controller.lock().preflight_uncertain);
+                    } else {
+                        assert!(!hub.cleanup_state().0);
+                        assert!(hub.activity_for(&ticket, &gate).is_ok());
+                    }
+                }
+            }
+        }
+        #[test]
+        fn successful_probe_handoff_retains_mutation_permit_for_caller() {
+            let hub = Arc::new(Hub::default());
+            hub.replace_view(true);
+            let gate = Arc::new(tokio::sync::Semaphore::new(1));
+            let ticket = hub.ticket().unwrap();
+            let controller = Arc::new(Controller::default());
+            let activity = hub.activity_for(&ticket, &gate).unwrap();
+            let (_control, lease) = register_test_probe(
+                &controller,
+                ticket.closed.clone(),
+                ProbeScope::SetupPrepare("a".into()),
+            );
+            let receipt = finish_probe_activity(
+                CleanupGuard(Some(activity)),
+                lease.finish(Ok("readyForReview")),
+            )
+            .unwrap();
+            assert_eq!(receipt.availability, "readyForReview");
+            assert!(controller.lock().probe.is_none());
+            let activity = receipt.activity.unwrap();
+            assert!(hub.activity_for(&ticket, &gate).is_err());
+            assert!(Controller::require_mutation_admission(&controller.lock()).is_ok());
+            drop(activity);
+            assert!(hub.activity_for(&ticket, &gate).is_ok());
         }
         #[test]
         fn persistent_pause_receipt_is_exact_and_rejects_malformed_states() {
@@ -1332,7 +2017,7 @@ pub(crate) async fn training_run_status(
     }
 }
 #[tauri::command]
-pub(crate) fn training_run_review(
+pub(crate) async fn training_run_review(
     dataset_id: String,
     steps: u32,
     resume_job_id: Option<String>,
@@ -1342,7 +2027,7 @@ pub(crate) fn training_run_review(
 ) -> Result<ReviewReceipt, String> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        linux::review(dataset_id, steps, resume_job_id, app, workbench, inference)
+        linux::review(dataset_id, steps, resume_job_id, app, workbench, inference).await
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
@@ -1441,16 +2126,17 @@ pub(crate) async fn training_setup_review(
 pub(crate) async fn training_setup_prepare(
     id: String,
     events: Channel<serde_json::Value>,
+    app: AppHandle,
     workbench: State<'_, Workbench>,
     inference: State<'_, InferenceCommands>,
 ) -> Result<&'static str, String> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        linux::setup_prepare(id, events, workbench, inference).await
+        linux::setup_prepare(id, events, app, workbench, inference).await
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
-        let _ = (id, events, workbench, inference);
+        let _ = (id, events, app, workbench, inference);
         Err("trainingUnsupported".into())
     }
 }

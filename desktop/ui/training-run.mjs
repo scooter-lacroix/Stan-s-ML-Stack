@@ -7,9 +7,13 @@ const phases=new Set(["preparing","installingRuntime","loading","training","publ
 const activePhase=p=>["preparing","installingRuntime","loading","training","publishing","pausing","stopping"].includes(p);
 const availability=new Map([
   ["readyForReview","The pinned CPU training input roster is present. Start will still verify every byte before loading anything."],
-  ["pythonUnavailable","The supported native CPython 3.12 interpreter is unavailable. No training process can start."],
+  ["pythonUnavailable","The supported native CPython 3.12 interpreter or isolation launcher is unavailable. No training process can start."],
+  ["isolationUnavailable","Desktop could not verify native CPython 3.12 and the required isolated worker environment. No download or training can start."],
+  ["isolationCleanupUncertain","Desktop could not confirm cleanup of the isolated readiness check. Restart Desktop before training."],
+  ["spaceUnavailable","The managed training filesystem has insufficient free space for the pinned assets and private attempt estimate. Free space and refresh."],
+  ["storageUnavailable","Desktop could not verify the managed training filesystem. No download or training can start."],
   ["cacheUnavailable","The pinned training wheels and model assets are not available in Desktop's managed cache. No training process can start."],
-  ["unsupported","This native training recipe is not supported by this package or host."], ["busy","Another Desktop instance owns the training job. Refresh after it releases the job."], ["recheckRequired","A durable training outcome needs verification. No further job can start until the exact receipt is recovered."]
+  ["checking","Desktop is checking training readiness. Refresh after that check finishes."], ["unsupported","This native training recipe is not supported by this package or host."], ["busy","Another Desktop instance owns the training job. Refresh after it releases the job."], ["recheckRequired","A durable training outcome needs verification. No further job can start until the exact receipt is recovered."]
 ]);
 const desc={preparing:"Preparing and independently verifying the reviewed dataset and runtime…",
   installingRuntime:"Installing the exact verified runtime in the private job environment…",
@@ -58,6 +62,11 @@ const shell='<h2>Train a local model</h2><p>First supported recipe: pinned SmolL
 export function createTrainingRun({invoke,channel,owns,interactive=()=>true,consumeDataset=()=>{}}){
   let slot=null,n=null,dataset=null,plan=null,job=null,available=null,status="",pending=null,epoch=0,request=0,streamAttempt=null,setupOffer=null,setupActive=null,setupRecheck=false;
   const current=()=>Boolean(slot?.isConnected&&owns(slot));
+  const preflightReasons=["checking","pythonUnavailable","isolationUnavailable","isolationCleanupUncertain","spaceUnavailable","storageUnavailable"];
+  function preflightFailure(error){
+    if(!preflightReasons.includes(error))return false;
+    available=error;status=availability.get(error);return true;
+  }
   const disable=(node,value)=>node.setAttribute("aria-disabled",String(value));
   const eligible=()=>Boolean(dataset&&dataset.bytes<=4*1024*1024&&dataset.records<=64);
   const requiresRecheck=()=>Boolean(job&&!activePhase(job.phase)&&(job.priorPause||["recordUnavailable","publicationUncertain","cleanupUncertain"].includes(job.error)));
@@ -69,9 +78,9 @@ export function createTrainingRun({invoke,channel,owns,interactive=()=>true,cons
     n.availability.textContent=availability.get(available)??"Training availability has not been verified. Refresh status before starting.";
     n.status.textContent=status||(!eligible()&&dataset?"This recipe accepts at most 4 MiB and 64 rows. Choose a smaller dataset to train.":"");
     disable(n.refresh,Boolean(pending));
-    disable(n["setup-review"],Boolean(pending||setupOffer||plan||activePhase(job?.phase)||["unsupported","pythonUnavailable","busy","recheckRequired"].includes(available)));
+    disable(n["setup-review"],Boolean(pending||setupOffer||plan||activePhase(job?.phase)||["unsupported","busy","recheckRequired",...preflightReasons].includes(available)));
     n["setup-plan"].hidden=!setupOffer;
-    n["setup-facts"].textContent=setupOffer?setupOffer.facts.base+" · "+setupOffer.facts.fileCount+" assets · "+setupOffer.facts.transferBytes.toLocaleString()+" bytes download · "+setupOffer.facts.expandedWheelBytes.toLocaleString()+" bytes expanded wheel content · Runtime lock SHA-256 "+setupOffer.facts.runtimeLockSha256:"";
+    n["setup-facts"].textContent=setupOffer?setupOffer.facts.base+" · "+setupOffer.facts.fileCount+" assets · "+setupOffer.facts.transferBytes.toLocaleString()+" bytes download · "+setupOffer.facts.expandedWheelBytes.toLocaleString()+" bytes expanded wheel content · Estimated free disk for cache and private attempt: "+(2*setupOffer.facts.transferBytes+setupOffer.facts.expandedWheelBytes+(3*32+4+128)*1024*1024).toLocaleString()+" bytes (roster, private copies, and overhead; not a guarantee) · Runtime lock SHA-256 "+setupOffer.facts.runtimeLockSha256:"";
     disable(n["setup-start"],Boolean(pending||!setupOffer));disable(n["setup-discard"],Boolean(pending||!setupOffer));
     n["setup-progress"].hidden=!setupActive;
     n["setup-meter"].max=setupActive?.total_bytes??1;n["setup-meter"].value=setupActive?.transferred_bytes??0;
@@ -145,7 +154,7 @@ export function createTrainingRun({invoke,channel,owns,interactive=()=>true,cons
         status="The training review was not retained. Review again.";return;
       }
       plan=raw;status="Review prepared. Nothing has started.";
-    }catch{status="Training review unavailable or changed. Refresh status and review again.";}
+    }catch(error){if(!preflightFailure(error))status="Training review unavailable or changed. Refresh status and review again.";}
     finally{pending=null;paint();}
   }
   async function start(){
@@ -163,7 +172,7 @@ export function createTrainingRun({invoke,channel,owns,interactive=()=>true,cons
         if(plan?.id===p.id){plan=null;consumeDataset(p.datasetId);}
         status="";
       }else if(!job||job.jobId!==p.jobId||job.attemptId!==p.attemptId){available=null;status="Start was not verified. Refresh training status before retrying.";}
-    }catch{discardPlan();available=null;status="Start was not confirmed. Refresh status before reviewing again.";}
+    }catch(error){discardPlan();if(!preflightFailure(error)){available=null;status="Start was not confirmed. Refresh status before reviewing again.";}}
     finally{pending=null;paint();}
   }
   async function control(kind){
@@ -202,7 +211,7 @@ export function createTrainingRun({invoke,channel,owns,interactive=()=>true,cons
       if(raw.facts.state==="canPrepare"){setupOffer=raw;status="Download reviewed. Nothing has been fetched yet.";}
       else if(raw.facts.state==="verifiedCache"){setupRecheck=false;status="The managed cache matches all pinned asset hashes. Refresh training availability.";}
       else {setupRecheck=true;available=null;status="The existing cache is not verified. Desktop will not overwrite it.";}
-    }catch{status="Training setup review unavailable.";}
+    }catch(error){if(!preflightFailure(error))status="Training setup review unavailable.";}
     finally{pending=null;paint();}
   }
   async function setupStart(){
@@ -223,7 +232,7 @@ export function createTrainingRun({invoke,channel,owns,interactive=()=>true,cons
       prepared=result==="prepared";
       if(result==="publishedUnverified"){setupRecheck=true;available=null;status="The cache publication was not fully verified. Review runtime setup to recheck it; nothing will be replaced.";}else status=result==="prepared"?"The pinned assets were verified and published. Refreshing training availability…":
         result==="stopped"?"Setup stopped. No new cache was published.":"Setup outcome unverified. Refresh before retrying.";
-    }catch{status="The download did not produce a verified cache. Refresh before retrying.";}
+    }catch(error){if(!preflightFailure(error))status="The download did not produce a verified cache. Refresh before retrying.";}
     finally{
       if(setupActive===active){setupActive=null;pending=null;paint();if(current()&&prepared&&!setupRecheck)void refresh("The pinned assets were verified and published.");}
     }

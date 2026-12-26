@@ -417,35 +417,110 @@ pub fn training_availability(cache_root: &Path, python: &Path) -> TrainingAvaila
     // body and interpreter before any process is admitted.
     TrainingAvailability::ReadyForReview
 }
+/// Fixed roster accounting. This remains a conservative free-space estimate,
+/// not a promise about filesystem allocation, metadata or external activity.
+pub struct TrainingDiskBudget {
+    pub transfer_bytes: u64,
+    pub expanded_wheel_bytes: u64,
+    pub attempt_estimate_bytes: u64,
+}
+pub fn training_disk_budget() -> Result<TrainingDiskBudget, E> {
+    let lock = identity::runtime_lock()?;
+    let transfer_bytes = lock
+        .wheels
+        .iter()
+        .map(|w| w.size)
+        .chain(lock.model_assets.iter().map(|m| m.size))
+        .try_fold(0_u64, |sum, size| sum.checked_add(size))
+        .ok_or(E::Unavailable)?;
+    let expanded_wheel_bytes = lock
+        .wheels
+        .iter()
+        .map(|w| w.expanded_bytes)
+        .try_fold(0_u64, |sum, size| sum.checked_add(size))
+        .ok_or(E::Unavailable)?;
+    // Private wheel/model copies, expanded venv wheel contents, three bounded
+    // 32 MiB state/adapter copies, up to 4 MiB dataset, and 128 MiB overhead.
+    let attempt_estimate_bytes = transfer_bytes
+        .checked_add(expanded_wheel_bytes)
+        .and_then(|sum| sum.checked_add((3 * 32 + 4 + 128) * 1024 * 1024))
+        .ok_or(E::Unavailable)?;
+    Ok(TrainingDiskBudget {
+        transfer_bytes,
+        expanded_wheel_bytes,
+        attempt_estimate_bytes,
+    })
+}
+impl TrainingDiskBudget {
+    pub fn minimum_available_bytes(&self, cache_present: bool) -> Option<u64> {
+        self.attempt_estimate_bytes.checked_add(if cache_present {
+            0
+        } else {
+            self.transfer_bytes
+        })
+    }
+}
+
+/// Probe exactly the existing child isolation using no dataset, cache, venv,
+/// or writable working directory. The embedded bootstrap returns before any
+/// dependency execution. The same supervisor owns and reaps this child.
+pub fn training_preflight(control: &TrainingControl) -> Result<(), E> {
+    if control.is_stopped() {
+        return Err(E::Canceled);
+    }
+    if unsafe { libc::geteuid() } == 0 {
+        return Err(E::Unavailable);
+    }
+    let root = File::open("/").map_err(|_| E::Unavailable)?;
+    let mut command = guarded_at("preflight", Path::new("/"), true)?;
+    if process::supervise(
+        &mut command,
+        &root,
+        None,
+        None,
+        control,
+        Duration::from_secs(5),
+        |_, _| Ok(()),
+    )? {
+        Ok(())
+    } else {
+        Err(E::Canceled)
+    }
+}
+
 fn guarded(mode: &str, work: &Directory) -> Result<Command, E> {
     work.named()?;
+    guarded_at(mode, &work.path, false)
+}
+
+fn guarded_at(mode: &str, work: &Path, inline: bool) -> Result<Command, E> {
     if !trusted_system(Path::new(PYTHON)) || !trusted_system(Path::new(UNSHARE)) {
         return Err(E::Unavailable);
     }
     let parent = fs::read_link("/proc/self/ns/net").map_err(|_| E::Unavailable)?;
     let mut command = Command::new(UNSHARE);
+    command.args(["--user", "--map-current-user", "--net", PYTHON, "-I", "-S"]);
+    if inline {
+        command.args([
+            "-c",
+            std::str::from_utf8(ISOLATE).map_err(|_| E::Unavailable)?,
+        ]);
+    } else {
+        command.arg("isolate.py");
+    }
     command
-        .args([
-            "--user",
-            "--map-current-user",
-            "--net",
-            PYTHON,
-            "-I",
-            "-S",
-            "isolate.py",
-            mode,
-        ])
+        .arg(mode)
         .arg(parent)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C.UTF-8")
-        .env("HOME", work.path.join("home"))
+        .env("HOME", work.join("home"))
         .env("HF_HUB_OFFLINE", "1")
         .env("TRANSFORMERS_OFFLINE", "1")
         .env("TOKENIZERS_PARALLELISM", "false")
         .env("OMP_NUM_THREADS", "2")
         .env("MKL_NUM_THREADS", "2")
-        .env("TORCHINDUCTOR_CACHE_DIR", work.path.join("inductor-cache"));
+        .env("TORCHINDUCTOR_CACHE_DIR", work.join("inductor-cache"));
     Ok(command)
 }
 fn progress(
@@ -773,6 +848,9 @@ fn run_inner(
     {
         return Err(E::InvalidReview);
     }
+    // Reprove the exact current worker isolation at the engine boundary too:
+    // direct callers and hosts changed since UI review must not stage files.
+    training_preflight(control)?;
     if control.is_stopped() {
         return Err(E::Canceled);
     }

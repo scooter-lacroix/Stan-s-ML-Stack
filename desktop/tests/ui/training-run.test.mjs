@@ -160,3 +160,16 @@ test("native status adoption of a different job retires prior channel and pendin
   assert.match(d.n.result.textContent,/Adapter SHA-256 b{64}/);
 });
 
+
+test("native readiness refusals prevent download and training, including changed admission",async()=>{
+  for(const reason of ["checking","isolationUnavailable","isolationCleanupUncertain","spaceUnavailable","storageUnavailable"]){
+    const f=fixture(reason),d=dom();f.attach(d);await flush();f.controller.setDataset(data());
+    f.click(d,"setup-review");f.click(d,"review");assert.equal(f.work.length,0);
+  }
+  const f=fixture("cacheUnavailable"),d=dom();f.attach(d);await flush();
+  f.click(d,"setup-review");f.work[0].resolve({id:ids[1],facts:{state:"canPrepare",recipe:"fixed",base:"SmolLM2",runtimeLockSha256:"d".repeat(64),transferBytes:535881881,expandedWheelBytes:943864533,fileCount:49}});
+  await flush();assert.match(d.n["setup-facts"].textContent,/2[,\s\u202f]?254[,\s\u202f]?703[,\s\u202f]?623/);
+  f.click(d,"setup-start");f.work[1].reject("isolationUnavailable");await flush();
+  assert.match(d.n.status.textContent,/isolated worker environment/);
+  f.click(d,"setup-review");f.click(d,"review");assert.equal(f.work.length,2);
+});

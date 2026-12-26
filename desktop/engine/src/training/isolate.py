@@ -139,12 +139,14 @@ def install_filter():
 def main():
     require(len(sys.argv)==3 and sys.flags.isolated==1 and sys.flags.no_site==1 and sys.version_info[:2]==(3,12))
     mode,parent_net=sys.argv[1:]
-    require(mode in ("venv","install","check","worker"))
+    require(mode in ("preflight","venv","install","check","worker"))
     work=pathlib.Path.cwd()
     require(pathlib.Path(sys.executable).resolve()==PYTHON.resolve() and PYTHON.is_file() and not PYTHON.is_symlink())
     net=check_namespace(parent_net,mode,work)
     install_filter()
     require(os.readlink("/proc/self/ns/net")==net)
+    if mode=="preflight":
+        return
     if mode=="venv":
         argv=[str(PYTHON),"-I","-m","venv","venv"]
     else:

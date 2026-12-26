@@ -3,6 +3,35 @@ use crate::training_dataset::Selection;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
+fn pinned_training_disk_estimate_counts_cache_and_private_attempt_separately() {
+    let budget = training_disk_budget().unwrap();
+    assert_eq!(budget.transfer_bytes, 535_881_881);
+    assert_eq!(budget.expanded_wheel_bytes, 943_864_533);
+    assert_eq!(budget.attempt_estimate_bytes, 1_718_821_742);
+    assert_eq!(budget.minimum_available_bytes(true), Some(1_718_821_742));
+    assert_eq!(budget.minimum_available_bytes(false), Some(2_254_703_623));
+}
+
+#[test]
+fn missing_or_untrusted_system_runtime_refuses_preflight() {
+    if unsafe { libc::geteuid() } == 0
+        || !trusted_system(Path::new(PYTHON))
+        || !trusted_system(Path::new(UNSHARE))
+    {
+        assert_eq!(
+            training_preflight(&TrainingControl::new()),
+            Err(E::Unavailable)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the supported native host and current process isolation"]
+fn supported_native_preflight_proves_exact_child_without_runtime_or_dataset() {
+    assert_eq!(training_preflight(&TrainingControl::new()), Ok(()));
+}
+
+#[test]
 fn canonical_actual_python_identity_golden() {
     // Actual product-worker R2 started-event identitySha256 on synthetic A.
     // Deliberately reordered fields exercise serde's canonical identity path.
@@ -19,6 +48,47 @@ fn canonical_actual_python_identity_golden() {
         identity.sha256().unwrap(),
         "f14a9fe99877615a147fec05506c9bd3e6a2fc9851ab59493c4b386e3da64fc3"
     );
+}
+
+#[test]
+fn engine_cancellation_or_unavailable_probe_creates_no_job_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("synthetic.jsonl");
+    fs::write(&path, b"{\"text\":\"no data leaves this fixture\"}\n").unwrap();
+    let stage = || {
+        Selection::from_native_selection(&path)
+            .unwrap()
+            .validate(|| false)
+            .unwrap()
+            .stage_for_training(|| false)
+            .unwrap()
+    };
+    let spec = || TrainingRunSpec {
+        cache_root: temp.path().join("missing-cache"),
+        jobs_root: temp.path().join("missing-jobs"),
+        python: PathBuf::from(PYTHON),
+        steps: 1,
+        job_id: "a".repeat(32),
+        attempt_id: "b".repeat(32),
+        resume: None,
+    };
+    let control = Arc::new(TrainingControl::new());
+    control.request_stop();
+    let result = run_training(spec(), stage(), control, |_| {});
+    if unsafe { libc::geteuid() } == 0 {
+        assert!(matches!(result, Err(E::InvalidReview)));
+        assert!(!temp.path().join("missing-jobs").exists());
+        return;
+    }
+    assert!(matches!(result, Ok(TrainingOutcome::Stopped { .. })));
+    assert!(!temp.path().join("missing-jobs").exists());
+    if !trusted_system(Path::new(PYTHON)) || !trusted_system(Path::new(UNSHARE)) {
+        assert!(matches!(
+            run_training(spec(), stage(), Arc::new(TrainingControl::new()), |_| {}),
+            Err(E::Unavailable)
+        ));
+        assert!(!temp.path().join("missing-jobs").exists());
+    }
 }
 
 #[test]
