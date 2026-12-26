@@ -28,6 +28,42 @@ fn check(
 }
 
 #[test]
+fn native_selection_respects_effective_user() {
+    let (_tmp, path) = fixture();
+    // Linux exposes the real and effective UID separately. Test the actual
+    // process identity rather than weakening the native selection guard.
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let euid: u32 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|uids| uids.split_whitespace().nth(1))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (_lifetime, view) = watch::channel(false);
+    let controller = Arc::new(Controller::default());
+    let lease = controller.begin(view.clone(), "identity".into()).unwrap();
+    let result = validate(&lease, &path);
+    if euid == 0 {
+        let expected = Error::Dataset {
+            error: DatasetError::InvalidSelection,
+        };
+        assert_eq!(result.err(), Some(expected));
+        drop(lease);
+        assert_eq!(
+            controller
+                .begin_recheck(view, "identity", "retry".into())
+                .err(),
+            Some(Error::Stale)
+        );
+    } else {
+        let receipt = lease.finish(result.unwrap(), false).unwrap();
+        assert_eq!(receipt.records, 1);
+        assert_eq!(receipt.bytes, CORPUS.len() as u64);
+    }
+}
+
+#[test]
 fn actual_selection_scalar_receipt_recheck_new_id_and_no_path_or_text() {
     let (_tmp, path) = fixture();
     let (_lifetime, view) = watch::channel(false);

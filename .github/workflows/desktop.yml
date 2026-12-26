@@ -197,7 +197,97 @@ jobs:
           npm exec --offline -- tauri build --ci --bundles appimage --config packaging/appimage-debian.conf.json -- --locked
       - name: Verify the actual Linux desktop command and lifecycle boundary
         working-directory: desktop
-        run: cargo test --release --locked -p rusty-stack-desktop --bin rusty-stack-desktop
+        run: |
+          set -euo pipefail
+          # The package builder is root, but dataset selection deliberately
+          # rejects root. Compile the original test target once, then run
+          # its exact binary as an ordinary isolated user.
+          umask 077
+          qa="$(mktemp -d /tmp/rusty-desktop-test.XXXXXXXX)"
+          trap 'rm -rf -- "$qa"' EXIT
+          if ! cargo test --release --locked -p rusty-stack-desktop --bin rusty-stack-desktop \
+            --no-run --message-format=json > "$qa/build.json"; then
+            cat "$qa/build.json"
+            exit 1
+          fi
+          test_binary="$(
+            python3 - "$qa/build.json" "$PWD" <<'PYTHON'
+          import json
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path(sys.argv[2]).resolve(strict=True)
+          source = root / "src-tauri/src/main.rs"
+          release = root / "target/release"
+          if source.resolve(strict=True) != source or release.resolve(strict=True) != release:
+              raise SystemExit("Desktop source or release directory is not canonical")
+          candidates = []
+          for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+              event = json.loads(line)
+              target = event.get("target", {})
+              if (event.get("reason") == "compiler-artifact"
+                  and target.get("name") == "rusty-stack-desktop"
+                  and target.get("kind") == ["bin"]
+                  and event.get("profile", {}).get("test") is True
+                  and event.get("executable")
+                  and pathlib.Path(target["src_path"]).resolve(strict=True) == source):
+                  candidate = pathlib.Path(event["executable"])
+                  if not candidate.is_absolute() or candidate.resolve(strict=True) != candidate:
+                      raise SystemExit("Desktop test executable is not canonical")
+                  candidates.append(candidate)
+          if len(candidates) != 1:
+              raise SystemExit("Expected exactly one desktop release test executable")
+          binary = candidates[0]
+          hashed = re.fullmatch(r"rusty_stack_desktop-([0-9a-f]{16})", binary.name)
+          if hashed is None or not binary.is_file():
+              raise SystemExit("Unexpected desktop release test executable")
+          # Cargo 1.100.1 reports this bin in build/<package>/<hash>/out.
+          # Older Cargo places bin tests under release/deps.
+          if binary.parent not in (release / "deps",
+                                   release / "build/rusty-stack-desktop" / hashed[1] / "out"):
+              raise SystemExit("Desktop release test executable outside its target directory")
+          print(binary)
+          PYTHON
+          )"
+          test -x "$test_binary"
+          install -m 0555 -- "$test_binary" "$qa/tests"
+          cmp -- "$test_binary" "$qa/tests"
+          sha256sum -- "$test_binary" "$qa/tests"
+          mkdir -m 0700 "$qa/root-home" "$qa/root-tmp"
+          # This exact single test proves the production refusal before dropping
+          # privileges. Never run the application or other tests as root.
+          guard='inference_commands::training_data_controller::tests::native_selection_respects_effective_user'
+          (
+            cd src-tauri
+            env -i HOME="$qa/root-home" TMPDIR="$qa/root-tmp" PATH=/usr/bin:/bin \
+              "$qa/tests" --exact "$guard"
+          ) | tee "$qa/root.log"
+          grep -Fx "test $guard ... ok" "$qa/root.log"
+          # A new account in this disposable Debian container, no privilege
+          # groups, private HOME/TMPDIR, and a root-owned read-only test copy.
+          useradd --system --user-group --no-create-home --home-dir "$qa/home" \
+            --shell /usr/sbin/nologin rusty-desktop-qa
+          uid="$(id -u rusty-desktop-qa)"
+          gid="$(id -g rusty-desktop-qa)"
+          [[ "$uid" != 0 && "$gid" != 0 ]]
+          install -d -m 0700 -o "$uid" -g "$gid" "$qa/home" "$qa/tmp"
+          chmod 0755 "$qa"
+          (
+            cd src-tauri
+            setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs -- \
+              env -i HOME="$qa/home" TMPDIR="$qa/tmp" PATH=/usr/bin:/bin \
+              /bin/bash -euc '
+                [[ "$(id -u)" == "$1" && "$(id -g)" == "$2" && "$1" != 0 ]]
+                "$3" --list
+                exec "$3"
+              ' _ "$uid" "$gid" "$qa/tests"
+          ) | tee "$qa/nonroot.log"
+          grep -Fx "test $guard ... ok" "$qa/nonroot.log"
+          test_count="$(grep -c ': test$' "$qa/nonroot.log")"
+          [[ "$test_count" -ge 41 ]]
+          grep -F "test result: ok. $test_count passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" \
+            "$qa/nonroot.log"
       - name: Extract and audit all ELF objects and Debian engine copies without executing the desktop
         run: |
           shopt -s nullglob
