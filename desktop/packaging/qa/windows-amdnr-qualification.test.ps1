@@ -476,6 +476,29 @@ foreach ($outcome in @('combo-match','edit-match')) {
 foreach ($outcome in @('combo-conflict','combo-invalid','combo-empty-edit-unverified','edit-empty','edit-conflict','edit-invalid','edit-unavailable','ownership-unverified','')) {
     Assert-QualificationCase ([RustyAmdNrQaNative]::IsNamedSaveReadMatch($outcome)) $false
 }
+# Additional failure categories are diagnostic only and cannot trigger fallback
+# or accept the stock Save. Do not expose the actual provider value.
+$diagnosticLeaf='rusty-mix-output.pfm'
+$diagnosticPath='C:\owned\rusty-mix-output.pfm'
+foreach ($case in @(
+    @('rusty-mix-output','conflict-leaf-stem'),
+    @('C:\owned\rusty-mix-output','conflict-path-stem'),
+    @('rusty-mix-output.pfm.pfm','conflict-duplicate-extension'),
+    @('PFM filename:','conflict-label'),
+    @('RUSTY-MIX-OUTPUT.PFM','conflict-case'),
+    @('"rusty-mix-output.pfm"','conflict-quoted'),
+    @('arbitrary-private-provider-value','conflict')
+)) {
+    $category=[RustyAmdNrQaNative]::NamedSaveConflictDisposition($case[0],$diagnosticLeaf,$diagnosticPath)
+    Assert-QualificationCase $category $case[1]
+    Assert-QualificationCase ([RustyAmdNrQaNative]::IsNamedSaveConflict($category)) $true
+    Assert-QualificationCase ([RustyAmdNrQaNative]::CanReadNamedSaveEdit($category)) $false
+    Assert-QualificationCase ([RustyAmdNrQaNative]::IsNamedSaveReadMatch('combo-'+$category)) $false
+    Assert-QualificationCase ([RustyAmdNrQaNative]::IsNamedSaveReadMatch('edit-'+$category)) $false
+}
+foreach ($notConflict in @('','match','invalid','empty','unavailable','ownership-unverified')) {
+    Assert-QualificationCase ([RustyAmdNrQaNative]::IsNamedSaveConflict($notConflict)) $false
+}
 Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSaveDefaultDisposition([IntPtr]::Zero,[IntPtr]::Zero,0,
     'Save as a new RGB PFM (no overwrite)',$saveProof,$leaf,$full)) 'ownership-unverified'
 Write-Output 'Internal AMDNR QA privacy, registered discovery, exact WARP receipt, owned filename role/scope, scoped wait, picker closure and distinct-byte no-overwrite oracle passed.'

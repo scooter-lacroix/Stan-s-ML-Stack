@@ -441,7 +441,28 @@ public static class RustyAmdNrQaNative {
             return "unavailable";
         if (length.ToUInt64()>=231 || (ulong)value.Length!=length.ToUInt64()) return "invalid";
         if (value.Length==0) return "empty";
-        return NamedSaveValueEquals(value.ToString(),leaf,path) ? "match" : "conflict";
+        var actual=value.ToString();
+        return NamedSaveValueEquals(actual,leaf,path) ? "match" : NamedSaveConflictDisposition(actual,leaf,path);
+    }
+    // A bounded diagnostic only. None of these values admits a Save, and no
+    // provider text, filename, path, or hash of provider text is retained.
+    public static string NamedSaveConflictDisposition(string actual, string leaf, string path) {
+        if (String.IsNullOrEmpty(actual) || String.IsNullOrEmpty(leaf) || String.IsNullOrEmpty(path))
+            return "conflict";
+        if (leaf.EndsWith(".pfm",StringComparison.Ordinal) && path.EndsWith(".pfm",StringComparison.Ordinal)) {
+            if (actual==leaf.Substring(0,leaf.Length-4)) return "conflict-leaf-stem";
+            if (actual==path.Substring(0,path.Length-4)) return "conflict-path-stem";
+            if (actual==leaf+".pfm" || actual==path+".pfm") return "conflict-duplicate-extension";
+        }
+        if (actual=="PFM filename:" || actual=="PFM filename") return "conflict-label";
+        if (actual!=leaf && actual!=path &&
+            (String.Equals(actual,leaf,StringComparison.OrdinalIgnoreCase) ||
+             String.Equals(actual,path,StringComparison.OrdinalIgnoreCase))) return "conflict-case";
+        if (actual=="\""+leaf+"\"" || actual=="\""+path+"\"") return "conflict-quoted";
+        return "conflict";
+    }
+    public static bool IsNamedSaveConflict(string read) {
+        return read!=null && (read=="conflict" || read.StartsWith("conflict-",StringComparison.Ordinal));
     }
     public static bool IsNamedSaveReadMatch(string disposition) {
         return disposition=="combo-match" || disposition=="edit-match";
@@ -469,7 +490,7 @@ public static class RustyAmdNrQaNative {
         if (!StillNamedSave(owner,dialog,pid,title,proof) ||
             NamedSaveEdit(dialog,proof[0],pid)!=edit ||
             !StillNamedSave(owner,dialog,pid,title,proof)) return "ownership-unverified";
-        if (recheck=="conflict" || recheck=="invalid") return "combo-"+recheck;
+        if (IsNamedSaveConflict(recheck) || recheck=="invalid") return "combo-"+recheck;
         if (editRead!="match") return "edit-"+editRead;
         var finalRead=NamedSaveRead(edit,expectedLeaf,expectedPath);
         if (!StillNamedSave(owner,dialog,pid,title,proof) ||
