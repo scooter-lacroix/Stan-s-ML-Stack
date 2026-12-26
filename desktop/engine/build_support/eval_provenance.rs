@@ -29,7 +29,7 @@ const SOURCES: &[&str] = &[
 
 pub fn generate() -> io::Result<()> {
     let mut digest = Sha256::new();
-    digest.update(b"rusty-stack-local-eval-cohort/v2\0");
+    digest.update(b"rusty-stack-local-eval-cohort/v3\0");
     for &path in SOURCES {
         println!("cargo:rerun-if-changed={path}");
         let source = fs::read(path)?;

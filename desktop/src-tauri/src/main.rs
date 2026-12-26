@@ -116,6 +116,8 @@ struct Startup {
     native_inference_supported: bool,
     #[serde(rename = "nativePythonWorkspaceSupported")]
     native_python_workspace_supported: bool,
+    #[serde(rename = "nativeTrainingDataSupported")]
+    native_training_data_supported: bool,
     #[serde(rename = "inferenceRestartRequired")]
     inference_restart_required: bool,
     #[serde(rename = "inferenceCleanupPending")]
@@ -146,6 +148,8 @@ fn startup(
         catalog,
         smoke_required: state.smoke,
         native_python_workspace_supported: cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && host == engine::Host::Linux,
+        native_training_data_supported: cfg!(all(target_os = "linux", target_arch = "x86_64"))
             && host == engine::Host::Linux,
         native_inference_supported,
         inference_restart_required,
@@ -562,6 +566,10 @@ fn main() {
             inference_commands::owner_install::inference_owner_install_cancel,
             inference_commands::inference_runtime_verify,
             inference_commands::inference_runtime_dependencies,
+            inference_commands::core_workspace::core_component_inventory,
+            inference_commands::training_data::training_data_select,
+            inference_commands::training_data::training_data_recheck,
+            inference_commands::training_data::training_data_cancel,
             inference_commands::core_workspace::core_python_workspace_review,
             inference_commands::core_workspace::core_python_workspace_prepare,
             inference_commands::core_workspace::core_python_workspace_cancel,

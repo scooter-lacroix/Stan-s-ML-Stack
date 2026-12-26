@@ -9,10 +9,10 @@ use std::{
     time::Duration,
 };
 
-#[derive(Debug, PartialEq, Eq)]
-struct Stamp(u64, u64, u32, u32, u64, i64, i64, i64, i64);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Stamp(u64, u64, u32, u32, u64, i64, i64, i64, i64);
 
-fn trusted_path(path: &Path) -> io::Result<Stamp> {
+pub(super) fn trusted_path(path: &Path) -> io::Result<Stamp> {
     // No execution from an inherited interpreter/PATH or remapped system tree.
     for parent in path.ancestors().skip(1) {
         let m = fs::symlink_metadata(parent)?;
@@ -27,7 +27,7 @@ fn trusted_path(path: &Path) -> io::Result<Stamp> {
     Ok(stamp(&m))
 }
 
-fn stamp(m: &fs::Metadata) -> Stamp {
+pub(super) fn stamp(m: &fs::Metadata) -> Stamp {
     Stamp(
         m.dev(),
         m.ino(),
@@ -143,6 +143,25 @@ impl Python {
         self.check()
     }
 
+    pub(super) fn mpi_capability(&self, canceled: &impl Fn() -> bool) -> Result<(), Error> {
+        let work = fs::File::open("/usr/bin").map_err(|_| Error::Unverified)?;
+        let code="import os,sys,sysconfig; assert os.confstr('CS_GNU_LIBC_VERSION').startswith('glibc '); assert sysconfig.get_config_var('SOABI') == 'cpython-%d%d-x86_64-linux-gnu' % sys.version_info[:2]; print('rusty-mpi-python-abi-v1')";
+        self.check()?;
+        let out = process::run(
+            &self.exe,
+            &["-I", "-S", "-B", "-c", code],
+            &work,
+            Path::new("/dev/null"),
+            Duration::from_secs(5),
+            canceled,
+        )?;
+        self.check()?;
+        if out != b"rusty-mpi-python-abi-v1\n" {
+            return Err(Error::Unverified);
+        }
+        Ok(())
+    }
+
     pub(super) fn check(&self) -> Result<(), Error> {
         #[cfg(test)]
         if self.independently_pinned_fixture {
@@ -197,7 +216,7 @@ assert sys.flags.isolated and sys.flags.no_user_site
 print('rusty-workspace-v1')
 "#;
 
-struct Held {
+pub(super) struct Held {
     file: fs::File,
     identity: Stamp,
     relative: PathBuf,
@@ -205,13 +224,25 @@ struct Held {
 
 impl Held {
     fn open(path: &Path) -> io::Result<fs::File> {
-        fs::OpenOptions::new()
+        let entry = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let meta = entry.metadata()?;
+        if !meta.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(format!("/proc/self/fd/{}", entry.as_raw_fd()))?;
+        if stamp(&file.metadata()?) != stamp(&meta) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(file)
     }
 
-    fn admit(root: &Path, relative: PathBuf) -> Result<Self, Error> {
+    pub(super) fn admit(root: &Path, relative: PathBuf) -> Result<Self, Error> {
         let file = Self::open(&root.join(&relative)).map_err(|_| Error::PythonFailed)?;
         let meta = file.metadata().map_err(|_| Error::PythonFailed)?;
         // SAFETY: reads effective uid, with no pointer arguments.
@@ -224,6 +255,58 @@ impl Held {
             identity: stamp(&meta),
             relative,
         })
+    }
+
+    pub(super) fn verify_digest(&self, size: u64, digest: &str) -> Result<(), Error> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Seek, SeekFrom};
+        if self.file.metadata().map_err(|_| Error::Stale)?.len() != size || size > 5 * 1024 * 1024 {
+            return Err(Error::PackageIntegrity);
+        }
+        let mut file = self.file.try_clone().map_err(|_| Error::Stale)?;
+        file.seek(SeekFrom::Start(0)).map_err(|_| Error::Stale)?;
+        let mut body = Vec::new();
+        file.take(size + 1)
+            .read_to_end(&mut body)
+            .map_err(|_| Error::Stale)?;
+        let result = Sha256::digest(&body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        if body.len() as u64 != size || result != digest {
+            return Err(Error::PackageIntegrity);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_root(&self, root: &Path) -> Result<(), Error> {
+        self.check_at(&root.join(&self.relative))
+    }
+    pub(super) fn run_interpreter(
+        &self,
+        root: &Path,
+        exe: &Path,
+        args: &[&str],
+        cwd: &fs::File,
+        timeout: Duration,
+        canceled: &impl Fn() -> bool,
+    ) -> Result<Vec<u8>, Error> {
+        self.check_root(root)?;
+        self.check_at(exe)?;
+        let launch = PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()));
+        let out = process::run_as(
+            process::Program {
+                exe: &launch,
+                logical_name: Some(exe),
+            },
+            args,
+            cwd,
+            root,
+            timeout,
+            canceled,
+        )?;
+        self.check_root(root)?;
+        Ok(out)
     }
 
     fn check_at(&self, path: &Path) -> Result<(), Error> {
@@ -247,6 +330,38 @@ pub(super) struct Proof {
 }
 
 impl Proof {
+    pub(super) fn run_pinned(
+        &self,
+        exe: &Path,
+        generation: &Path,
+        args: &[&str],
+        cwd: &fs::File,
+        timeout: Duration,
+        canceled: &impl Fn() -> bool,
+    ) -> Result<Vec<u8>, Error> {
+        self.check_root(generation)?;
+        self.executable.check_at(exe)?;
+        let launch = PathBuf::from(format!(
+            "/proc/self/fd/{}",
+            self.executable.file.as_raw_fd()
+        ));
+        let result = process::run_as(
+            process::Program {
+                exe: &launch,
+                logical_name: Some(exe),
+            },
+            args,
+            cwd,
+            generation,
+            timeout,
+            canceled,
+        );
+        // Preserve uncertain cleanup errors; do not let a stale file replace it.
+        let out = result?;
+        self.check_root(generation)?;
+        Ok(out)
+    }
+
     pub(super) fn check_root(&self, root: &Path) -> Result<(), Error> {
         for item in [&self.executable, &self.pip_origin, &self.venv_cfg] {
             item.check_at(&root.join(&item.relative))?;

@@ -19,6 +19,8 @@ async fn exchange(task: &'static tasks::Task, seq: usize) -> protocol::Attempt {
         let mut pipe = BufReader::new(server);
         let output = match (task.id, seq) {
             ("preview-recovery", 10) => VALID.into(),
+            ("watertight-obj", 7) => tasks::VALID_OBJ.into(),
+            ("watertight-obj", 17) => format!("{}mtllib ../../untrusted.mtl\n", tasks::VALID_OBJ),
             ("preview-recovery", 20) => {
                 VALID.replace(r#""foreign-pass":"stop""#, r#""foreign-pass":"publish""#)
             }
@@ -96,10 +98,10 @@ async fn exchange(task: &'static tasks::Task, seq: usize) -> protocol::Attempt {
 }
 
 #[tokio::test]
-async fn exact_rounds_score_through_authenticated_duplex_save_reopen_without_answer_or_fixture_rank(
+async fn exact_rounds_score_through_authenticated_duplex_save_reopen_with_only_verified_obj_and_no_fixture_rank(
 ) {
     let suite = suite();
-    assert_eq!(suite.version, "rusty-local-eval/2");
+    assert_eq!(suite.version, "rusty-local-eval/3");
     assert_eq!(suite.tasks.len(), 10);
     assert_eq!(
         suite.tasks.iter().map(|t| u16::from(t.checks)).sum::<u16>(),
@@ -131,7 +133,7 @@ async fn exact_rounds_score_through_authenticated_duplex_save_reopen_without_ans
         .cases
         .iter()
         .filter(|c| c.task_id == "preview-recovery")
-        .map(|c| (c.repeat, c.reading.unwrap().score))
+        .map(|c| (c.repeat, c.reading.as_ref().unwrap().score))
         .collect();
     assert_eq!(
         scores,
@@ -166,13 +168,32 @@ async fn exact_rounds_score_through_authenticated_duplex_save_reopen_without_ans
     let text = std::str::from_utf8(&bytes).unwrap();
     for secret in [
         "foreign-pass",
+        "untrusted.mtl",
         "fixture-local",
         "<|im_start|>",
         "Control a simulated preview queue",
     ] {
         assert!(!text.contains(secret));
     }
-    // Optional cross-language QA: emit only the actual reopened scalar listing.
+    let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let body = saved["cases"][6]["reading"]["artifact"]["content"]
+        .as_str()
+        .unwrap();
+    assert_eq!(body, tasks::VALID_OBJ);
+    assert!(saved["cases"][16]["reading"].get("artifact").is_none());
+    let export = temp.path().join("fixture-extracted.obj");
+    std::fs::write(&export, body.as_bytes()).unwrap();
+    let actual = std::fs::read(export).unwrap();
+    assert_eq!(actual, tasks::VALID_OBJ.as_bytes());
+    assert_eq!(
+        saved["cases"][6]["reading"]["artifact"]["sha256"],
+        hex(&Sha256::digest(&actual))
+    );
+    assert_eq!(
+        saved["cases"][6]["reading"]["artifact"]["bytes"],
+        actual.len()
+    );
+    // Optional cross-language QA: emit actually reopened fixture listing.
     // This branch runs solely in this isolated, explicitly fixture-origin test.
     let reopened = History::new(app);
     let listing = reopened

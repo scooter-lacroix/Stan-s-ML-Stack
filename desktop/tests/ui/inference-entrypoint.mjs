@@ -30,7 +30,7 @@ const nativeListing=(()=>{
   const data=process.env.RUSTY_EVAL_REOPENED_JSON;if(data===undefined)return null;
   assert.ok(Buffer.byteLength(data)<=32768);
   const listing=JSON.parse(data),r=listing.page?.reports;
-  assert.equal(listing.suite?.version,"rusty-local-eval/2");
+  assert.equal(listing.suite?.version,"rusty-local-eval/3");
   assert.equal(r?.length,1);assert.equal(r[0].identity?.origin,"fixture");
   assert.equal(r[0].model,"Fixture not a real model");assert.equal(r[0].cases?.length,20);
   assert.equal(listing.page.ranking,null);assert.equal(listing.page.comparisonIssue,null);
@@ -83,15 +83,25 @@ const example=Object.freeze({
   ]
 });
 
+// Public candidate metadata, not a transferred or tested GGUF. The IPC fixture
+// also presents a different default quantization, so the user must choose.
+const starterFixture=Object.freeze({
+  repo:"bartowski/SmolLM2-135M-Instruct-GGUF",query:"SmolLM2-135M-Instruct-GGUF",
+  revision:"09816acd5d99df7be770d85ea30822623dab342c",
+  digest:"2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
+  variantDigest:"ad38301dd4da775b8a26655e0f70fe5d4335a6913d1c9230bf5e7f3029ecf2e5",
+  file:"SmolLM2-135M-Instruct-Q4_K_M.gguf",bytes:105454432
+});
+
 const reviewRoster=[
   ["sum-positive","Sum strictly positive values","code",8],["negative-magnitude","Sum negative magnitudes","code",8],
   ["garden-plan","Plan a community garden","planning",4],["dashboard-markup","Mark up a small dashboard","html",3],
   ["landing-markup","Mark up an event landing page","html",3],["gallery-markup","Mark up a captioned gallery","html",3],
-  ["watertight-box","Model an outward-facing box","geometry",4],["arrival-motion","Plan a revealing motion sequence","motion",5],
+  ["watertight-obj","Produce a watertight Wavefront OBJ box","geometry",4],["arrival-motion","Plan a revealing motion sequence","motion",5],
   ["market-data","Extract and total stock records","data",4],["preview-recovery","Recover a simulated artifact preview","agentic",6],
 ].map(([id,label,category,checks],index)=>({id,label,category,checks,inputSha256:(index+1).toString(16).padStart(64,"0")}));
 
-async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,observedTuning=false,staleLookup=false,tuneReady=false,tuningContextFixture=null,evaluationFixture=false,readNativeHistory=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,profileFocusFixture=false,runtimeProofFixture=null,cleanupLocked=false,cleanupPending=false,holdWatchReply=false,settledBeforeWatch=false,nativeSupport=true,compactionFixture=false,cliAvailable=true,cpuLaunchFixture=false,storageState}={}) {
+async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark",route="overview",system="linux",ready=false,observedTuning=false,staleLookup=false,tuneReady=false,tuningContextFixture=null,evaluationFixture=false,readNativeHistory=false,workedExample=false,textSize=100,wideFont=false,presetFixture=false,profileFocusFixture=false,runtimeProofFixture=null,cleanupLocked=false,cleanupPending=false,holdWatchReply=false,settledBeforeWatch=false,nativeSupport=true,compactionFixture=false,cliAvailable=true,cpuLaunchFixture=false,freshStarter=false,deferStartup=false,storageState}={}) {
   const page=await browser.newPage({viewport:{width,height},deviceScaleFactor:dpr,forcedColors:forced,colorScheme,reducedMotion:"reduce",storageState});
   const observed={page,requests:[],external:[],errors:[],route,system,width,height,dpr,forced,colorScheme,workedExample,textSize};
   page.on("pageerror",error=>observed.errors.push(error.message));
@@ -107,7 +117,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     const body=url.pathname==="/app.css"&&overrides?Buffer.concat([item.body,Buffer.from("\n"+overrides)]):item.body;
     return request.fulfill({...item,body,headers:{"Content-Security-Policy":csp}});
   });
-  await page.addInitScript(({catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,tuningContextFixture,evaluationFixture,readNativeHistory,example,presetFixture,profileFocusFixture,runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport,compactionFixture,cliAvailable,cpuLaunchFixture})=>{
+  await page.addInitScript(({catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,tuningContextFixture,evaluationFixture,readNativeHistory,example,presetFixture,profileFocusFixture,runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport,compactionFixture,cliAvailable,cpuLaunchFixture,freshStarter,starterFixture,deferStartup})=>{
     const api=window.inferenceQa={calls:[],csp:[],stream:null,start:null,run:null,watch:null,reviewOrdinal:0};
     window.addEventListener("securitypolicyviolation",event=>api.csp.push([event.effectiveDirective,event.blockedURI]));
     const windows=system==="windows"||system==="wsl2", flatpak=system==="flatpak";
@@ -125,7 +135,17 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       row.variant={...row.variant,id:"variant-"+example.handle.slice(5),bytes:example.weights,files:[
         {name:"local-4b-instruct-Q4_K_M.gguf",bytes:example.weights,sha256:example.handle.slice(5)}]};
     }
-    const activeModel=models.at(-1);
+    const starterVariant={id:"variant-"+starterFixture.variantDigest,label:"Q4_K_M",format:"gguf",quantization:"Q4_K_M",
+      architecture:"llama",contextLength:8192,parameters:134515008,bytes:starterFixture.bytes,downloadable:true,
+      files:[{name:starterFixture.file,bytes:starterFixture.bytes,sha256:starterFixture.digest}]};
+    const starterAlternative={...starterVariant,id:"variant-"+"a".repeat(64),label:"Q2_K test alternate",quantization:"Q2_K",
+      bytes:67000000,files:[{name:"alternative-Q2_K.gguf",bytes:67000000,sha256:"b".repeat(64)}]};
+    const listing={repo:starterFixture.repo,publisher:"bartowski",license:"apache-2.0",access:"public",format:"gguf"};
+    const starter={...listing,handle:"gguf-"+starterFixture.variantDigest,revision:starterFixture.revision,variant:starterVariant,integrity:"verified"};
+    const variants=[starterAlternative,starterVariant];
+    const downloadReview="review-"+"e".repeat(64);
+    if(freshStarter)models.length=0;
+    const activeModel=freshStarter?starter:models.at(-1);
     const artifact={backend:"rustyLlama",state:"available",detail:"Exact owner runtime verified.",
       provenance:{version:example?"Owner fork · example receipt":"Pinned owner fixture",revision:"8".repeat(40),artifactSha256:"9".repeat(64),verification:"pinnedArtifact"},
       options:[{key:"contextSize",label:"Context size",min:1,max:1048576,defaultValue:null},
@@ -359,14 +379,14 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       api.run=null;
     };
     let evalReview=null,evalRun=null,savedEval=null;
-    const evalSuite=evaluationFixture?{version:"rusty-local-eval/2",sha256:"b".repeat(64),tasks:evaluationFixture,repeats:[2,3]}:null;
+    const evalSuite=evaluationFixture?{version:"rusty-local-eval/3",sha256:"b".repeat(64),tasks:evaluationFixture,repeats:[2,3]}:null;
     api.completeModelEvaluationFixture=()=>{
       if(!evalRun)throw Error("No scoped evaluation was started.");
       const {review,resolve,events}=evalRun, fp=review.target.fingerprint, startedMs=123;
       const cases=Array.from({length:review.requests},(_,index)=>{
         const task=review.tasks[index%review.tasksPerRound];
         return {taskId:task.id,repeat:Math.floor(index/review.tasksPerRound)+1,
-          reading:{score:{passed:task.checks,checks:task.checks},inputTokens:64,outputTokens:32,elapsedUs:3000,firstTextUs:1000},unavailable:null};
+          reading:{score:{passed:task.checks,checks:task.checks},...(task.id==="watertight-obj"?{artifact:{format:"wavefrontObj",bytes:124,sha256:"a924b1a62f6282aaa3703eec5b398d8d7ff2c78bd62da2407d85ff21cc274e74",content:"v 0 0 0\nv 2 0 0\nv 2 3 0\nv 0 3 0\nv 0 0 1\nv 2 0 1\nv 2 3 1\nv 0 3 1\nf 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 4 8 7 3\nf 1 5 8 4\nf 2 3 7 6\n"}}:{}),inputTokens:64,outputTokens:32,elapsedUs:3000,firstTextUs:1000},unavailable:null};
       });
       savedEval={id:String(startedMs).padStart(20,"0")+"-"+"a".repeat(32),startedMs,model:review.target.model,
         modelVariant:review.modelVariant,state:"completed",cause:null,workerPeakRssBytes:null,refusedContextTokens:null,cases,
@@ -374,7 +394,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           runtimeSha256:fp.runtimeSha256,modelSha256:fp.modelReceiptSha256,tuningHardwareSha256:fp.hardwareSha256,
           environmentSha256:fp.environmentSha256,hostScopeSha256:"c".repeat(64),requestedContextTokens:review.target.maxContextTokens,
           effectiveContextTokens:review.target.maxContextTokens,configuration:"{}",repeats:review.repeats,protocol:"fixture-only",
-          fixedWorkload:{schema:"agenticTenV2",inputSha256:review.tasks.map(task=>task.inputSha256)}}};
+          fixedWorkload:{schema:"objTenV3",inputSha256:review.tasks.map(task=>task.inputSha256)}}};
       evalRun=null;
       events.onmessage({id:review.id,stage:"recording",recorded:review.requests,total:review.requests});
       resolve({reviewId:review.id,report:savedEval,storage:"saved"});
@@ -387,7 +407,9 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     };
     const summary=(name,args)=>name==="inference_service_watch"||name==="inference_runtime_dependencies"||(runtimeProofFixture&&name==="inference_runtime_verify")?
       {channel:typeof args.events?.onmessage==="function"}:
-      name==="model_verify"?{handle:args.handle}:name==="inference_chat_stream"?{requestId:args.requestId}:name==="inference_tuning_run"?{planId:args.planId,confirmed:args.confirmed,memoryAcknowledged:args.memoryAcknowledged}:
+      name==="training_data_select"?{channel:typeof args.events?.onmessage==="function"}:
+      name==="training_data_recheck"?{id:args.id,channel:typeof args.events?.onmessage==="function"}:
+      name==="model_verify"?{handle:args.handle}:name==="model_download"?{request:args.request}:name==="inference_chat_stream"?{requestId:args.requestId}:name==="inference_tuning_run"?{planId:args.planId,confirmed:args.confirmed,memoryAcknowledged:args.memoryAcknowledged}:
       name==="inference_eval_run"?{reviewId:args.reviewId,confirmed:args.confirmed,memoryAcknowledged:args.memoryAcknowledged}:largeChatAttempt(name,args)??args??null;
     const fileCheckReply=(kind,events,id,value)=>{
       if(api.holdFileReply!==kind){events.onmessage({id});return value;}
@@ -399,25 +421,84 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
     window.__TAURI__={core:{Channel:class{},async invoke(name,args){
       api.calls.push([name,summary(name,args)]);
       switch(name){
-        case "startup":return {platform:windows?"windows":"linux",sandbox:flatpak?"flatpak":"native",version:"0.1.0",catalog,
-          runtime:{available:null,detail:"Not checked yet"},capabilities:{},windowsNative:windows?{schema:1,components:[]}:null,
-          nativeInferenceSupported:!windows&&!flatpak&&nativeSupport,nativePythonWorkspaceSupported:!windows&&!flatpak&&nativeSupport,inferenceRestartRequired:cleanupLocked,
-          inferenceCleanupPending:cleanupPending,smokeRequired:true};
+        case "startup": {
+          const receipt={platform:windows?"windows":"linux",sandbox:flatpak?"flatpak":"native",version:"0.1.0",catalog,
+            runtime:{available:null,detail:"Not checked yet"},capabilities:{},windowsNative:windows?{schema:1,components:[]}:null,
+            nativeInferenceSupported:!windows&&!flatpak&&nativeSupport,nativePythonWorkspaceSupported:!windows&&!flatpak&&nativeSupport,nativeTrainingDataSupported:!windows&&!flatpak&&nativeSupport,inferenceRestartRequired:cleanupLocked,
+            inferenceCleanupPending:cleanupPending,smokeRequired:true};
+          return deferStartup?new Promise(resolve=>{api.finishStartup=()=>resolve(receipt);}):receipt;
+        }
         case "probe_runtime":return {target:scope,runtime:{available:cliAvailable,detail:cliAvailable?"Fixture host detected.":"No CLI, Cargo or terminal is available."},
           capabilities:{cargo:cliAvailable,terminal:cliAvailable}};
         case "run_check":
           if(!api.legacyWrapperFixture||args.kind!=="verify")throw Error("Unexpected host check");
           return {target:scope,ok:false,exitCode:1,output:JSON.stringify({mode:"full",total:1,passed:0,failed:1,all_passed:false,
             items:[{component_id:"ml-stack-core",label:"ML Stack Core",installed:false}]}),diagnostics:""};
+        case "training_data_select":
+        case "training_data_recheck": {
+          const rechecked=name==="training_data_recheck";
+          if(Object.keys(args).sort().join(",")!==(rechecked?"events,id":"events"))throw Error("Dataset request contains unexpected fields");
+          if(rechecked&&args.id!==api.datasetLast)throw Error("Recheck must target the exact previous receipt");
+          api.dataSequence=(api.dataSequence??0)+1;
+          const id=api.dataSequence.toString(16).padStart(32,"0"),stage=rechecked?"rechecking":"checking";
+          const receipt={id,schema:"rusty-training-text-jsonl/v1",bytes:37,records:1,longestLineBytes:36,sha256:"b".repeat(64),rechecked};
+          api.datasetActive=id;
+          return new Promise((resolve,reject)=>{
+            let pending=true;
+            api.datasetStage=()=>args.events.onmessage({id,stage});
+            api.datasetFinish=override=>{
+              if(!pending)return;pending=false;api.datasetLast=id;api.datasetActive=null;resolve({...receipt,...override});
+            };
+            api.datasetFail=error=>{if(!pending)return;pending=false;api.datasetActive=null;reject(error);};
+            if(!api.holdDatasetId)api.datasetStage();
+          });
+        }
+        case "training_data_cancel":
+          if(args.id===api.datasetActive||args.id===api.datasetLast){if(args.id===api.datasetLast)api.datasetLast=null;return true;}
+          return false;
+        case "core_component_inventory": {
+          if(args!==undefined)throw Error("Native Core inventory accepts no arguments.");
+          const evidence=(state,version=null)=>({state,version});
+          const result={rocmDefault:evidence("observed","7.2.4"),rocmPinned:evidence("notObserved"),
+            managedDefault:{state:"observed",packages:[
+              {id:"pytorch",...evidence("observed","2.13.0+rocm7.2")},
+              {id:"triton",...evidence("unverified")},{id:"mpi4py",...evidence("notObserved")},
+              {id:"deepspeed",...evidence("notObserved")},{id:"onnx",...evidence("notObserved")},
+            ]},desktopWorkspace:{state:"notObserved",packages:[]},mpiWorkspace:api.mpiInstalled?
+              {state:"observed",packages:["pytorch","triton","mpi4py","deepspeed","onnx"].map(id=>({id,...(id==="mpi4py"?evidence("observed","4.1.2"):evidence("notObserved"))}))}:
+              {state:"notObserved",packages:[]}};
+          if(api.malformedCoreResult)result.managedDefault.packages[0].version="<scr"+"ipt>";
+          if(api.holdCoreResult){
+            api.holdCoreResult=false;
+            return new Promise(resolve=>{api.finishCoreResult=()=>resolve(result);});
+          }
+          return result;
+        }
         case "core_python_workspace_review": {
-          const review=()=>{const state=api.workspaceState??"canPrepare",id=(++api.workspaceIssue).toString(16).padStart(32,"0");
-            return {state,destination:"~/.mlstack/envs/desktop-workspace",pythonVersion:state==="canPrepare"?"3.12":null,id:state==="canPrepare"?id:null};};
+          const isMpi=args?.recipe==="mpi4py";
+          if(args!==undefined&&!isMpi)throw Error("unknown recipe");
+          const review=()=>{const state=isMpi?(api.mpiState??"canPrepare"):(api.workspaceState??"canPrepare"),id=(++api.workspaceIssue).toString(16).padStart(32,"0");
+            api.lastWorkspaceIsMpi=isMpi;api.lastWorkspaceId=id;
+            const ready=state==="canPrepare";
+            const mpi=isMpi&&ready?{version:"4.1.2",bytes:1358844,
+              sha256:"00f4cce8999d19f35243c3442ea22debbe3336f69c309cd5d3176df4e51c717a",
+              source:"https://files.pythonhosted.org/packages/9f/2b/1e48c4c5f9acbdca8dd28beeba9123dde140cd2ca520f8e3a3cf22faeeaa/mpi4py-4.1.2-cp312-cp312-manylinux1_x86_64.manylinux_2_5_x86_64.whl",
+              library:"/usr/lib/x86_64-linux-gnu/libmpi.so.40.40.7",implementation:"Open MPI"}:null;
+            if(mpi&&api.malformedMpi)mpi.source="https://files.pythonhosted.org/packages/wrong.whl";
+            return {state,destination:"~/.mlstack/envs/"+(isMpi?"desktop-mpi4py":"desktop-workspace"),pythonVersion:ready?"3.12":null,id:ready?id:null,mpi};};
           api.workspaceIssue??=0;
           if(api.holdWorkspaceReview){api.holdWorkspaceReview=false;return new Promise(done=>{api.finishWorkspaceCheck=()=>done(review());});}
           return review();
         }
         case "core_python_workspace_prepare":return new Promise(resolve=>{
-          api.workspaceProgress=args.progress;api.finishWorkspace=state=>{if(state==="prepared")api.workspaceState="previouslyPrepared";resolve({state});};
+          if(args.id!==api.lastWorkspaceId)throw Error("wrong reviewed generation");
+          api.workspaceProgress=args.progress;api.finishWorkspace=state=>{
+            if(["prepared","preparedWithDiagnostics"].includes(state)){
+              if(api.lastWorkspaceIsMpi){api.mpiState="previouslyPrepared";api.mpiInstalled=true;}
+              else api.workspaceState="previouslyPrepared";
+            }
+            resolve({state});
+          };
         });
         case "core_python_workspace_cancel":return true;
         case "core_python_workspace_discard":return true;
@@ -430,6 +511,33 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         case "inference_owner_install_cancel":return true;
         case "inference_owner_install_discard":return true;
         case "ui_ready":if(args.componentCount===catalog.length)return null;break;
+        case "model_search":
+          if(!freshStarter)break;
+          return {items:args.request.query===starterFixture.query&&args.request.publisher==="bartowski"?[listing]:[],truncated:false};
+        case "model_inspect":
+          if(!freshStarter||args.request.repo!==starter.repo)break;
+          return {...listing,revision:starter.revision,variants,truncated:false};
+        case "model_recommend": {
+          const variant=variants.find(item=>item.id===args.request.variantId);
+          if(!freshStarter||!variant||args.request.contextTokens!==4096)break;
+          return {contextTokens:4096,modelContextLimit:8192,weightsBytes:variant.bytes,
+            estimatedRamFloorBytes:512*1024**2,estimatedFullOffloadVramFloorBytes:256*1024**2,
+            availableRamBytes:null,planningBasis:"unavailable",dedicatedVramBytes:null,
+            ram:"unverified",vram:"unverified",runtime:"rustyLlamaCandidate",notes:["No model was run by this fixture."]};
+        }
+        case "model_review_download":
+          if(!freshStarter||args.request.repo!==starter.repo||args.request.revision!==starter.revision||args.request.variantId!==starterVariant.id)break;
+          return {...listing,reviewId:downloadReview,revision:starter.revision,variant:starterVariant,
+            freeBytes:340000000,requiredBytes:starterVariant.bytes,resumableBytes:0,owned:false,storageScope:"appUserData"};
+        case "model_download":
+          if(!freshStarter||args.request.reviewId!==downloadReview||args.request.confirmed!==true||typeof args.progress?.onmessage!=="function")break;
+          return new Promise(resolve=>{
+            args.progress.onmessage({reviewId:downloadReview,stage:"verifying",bytes:starterVariant.bytes,totalBytes:starterVariant.bytes,resumedBytes:0});
+            api.finishStarterDownload=()=>{
+              if(freshStarter==="wrong-revision")resolve({...starter,revision:"d".repeat(40)});
+              else {models.push(starter);resolve(starter);}
+            };
+          });
         case "model_list_owned":{
           if(!Object.hasOwn(args?.request??{},"cursor"))break;
           if(api.failServiceModelCollection&&location.hash==="#services")throw {
@@ -561,7 +669,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           if(!models.some(item=>item.handle===args.request.modelId))break;
           api.reviewId=(++api.reviewOrdinal).toString(16).padStart(32,"0");
           const receipt={reviewId:api.reviewId,effectiveSettings:presetFixture?{cpuThreads:8,...args.request.settings}:args.request.settings,memory:{
-            modelFileBytes:3489660928,hostAvailableBytes:19864223744,cgroupHeadroomBytes:null,cgroupState:"noVisibleLimit",requiresAcknowledgement:false}};
+            modelFileBytes:freshStarter?starterVariant.bytes:3489660928,hostAvailableBytes:19864223744,cgroupHeadroomBytes:null,cgroupState:"noVisibleLimit",requiresAcknowledgement:false}};
           if(api.holdNextServiceReview){
             api.holdNextServiceReview=false;
             return new Promise(resolve=>{api.finishHeldServiceReview=()=>{api.finishHeldServiceReview=null;resolve(receipt);};});
@@ -763,10 +871,13 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
       throw Error("Missing or malformed fixture IPC: "+name);
     }}};
   },{catalog,system,serviceID,ready,observedTuning,staleLookup,tuneReady,tuningContextFixture,evaluationFixture:evaluationFixture?reviewRoster:null,readNativeHistory:readNativeHistory?nativeListing:null,example:workedExample?example:null,presetFixture,profileFocusFixture,
-    runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport,compactionFixture,cliAvailable,cpuLaunchFixture});
+    runtimeProofFixture,runtimeFileReceipt,runtimeFileMismatch,cleanupLocked,cleanupPending,holdWatchReply,settledBeforeWatch,nativeSupport,compactionFixture,cliAvailable,cpuLaunchFixture,freshStarter,starterFixture,deferStartup});
   if(process.env.AXE_CORE)await page.addInitScript({path:process.env.AXE_CORE});
   await page.goto(origin+"/#"+route);
-  try {await page.waitForFunction(()=>window.inferenceQa.calls.some(([key])=>key==="ui_ready"));}
+  try {
+    if (deferStartup) await page.waitForFunction(()=>typeof window.inferenceQa.finishStartup==="function");
+    else await page.waitForFunction(()=>window.inferenceQa.calls.some(([key])=>key==="ui_ready"));
+  }
   catch {throw Error("The actual desktop startup did not finish: "+JSON.stringify({system,route,errors:observed.errors,
     ipc:await page.evaluate(()=>window.inferenceQa?.calls),status:await page.locator("#announcement").textContent()}));}
   result.browserSandbox??=await witnessFixtureSandbox();
@@ -1678,6 +1789,153 @@ try{
       await role(page,"Stop service").press("Enter");
       await text(page,"Stopping").waitFor();
       assert.deepEqual(await calls(page,"inference_service_stop"),[["inference_service_stop",{id:serviceID}]]);
+      await fire(page,"service","stopped",6);
+      await text(page,"Stopped").waitFor();
+    });
+  }
+  await test("marketplace-starter-needs-confirmed-native-support",{route:"marketplace",nativeSupport:false,
+    deferStartup:true,freshStarter:"unsupported",cliAvailable:false},async ({page})=>{
+    const query=page.getByLabel("Search models"), example=text(page,"Small instruction model example");
+    await query.waitFor();
+    assert.equal(await example.isVisible(),false,"Unknown native capability does not offer a first-answer starter.");
+    await query.fill("My unfinished search");
+    await query.evaluate(node=>{window.inferenceQa.originalDraft=node;});
+    await fire(page,"finishStartup");
+    await expectCalls(page,"ui_ready",1);
+    await settle(page);
+    assert.equal(await example.isVisible(),false,"Unsupported native capability does not offer a first-answer starter.");
+    assert.equal(await query.evaluate(node=>window.inferenceQa.originalDraft===node),true,"Capability resolution does not remount search.");
+    assert.equal(await query.inputValue(),"My unfinished search");
+    assert.deepEqual(await calls(page,"model_search"),[]);
+    await role(page,"Find models").press("Enter");
+    await text(page,"No models matched. Try a shorter name or another publisher.").waitFor();
+    assert.deepEqual(await calls(page,"model_search"),[["model_search",{request:{query:"My unfinished search",publisher:"any"}}]]);
+  });
+
+  await test("marketplace-supported-starter-prefill",{route:"marketplace",nativeSupport:true,
+    freshStarter:"prefill",cliAvailable:false},async ({page})=>{
+    const query=page.getByLabel("Search models"), publisher=page.getByLabel("Publisher");
+    const example=text(page,"Small instruction model example");
+    await query.waitFor();
+    assert.equal(await query.inputValue(),"");
+    assert.equal(await publisher.inputValue(),"any");
+    assert.deepEqual((await calls(page)).filter(([name])=>name.startsWith("model_")),[]);
+    // This is a separate regression: the download/settlement tests below use
+    // ordinary Marketplace controls on both the original and changed app.
+    assert.equal(await example.isVisible(),true,"Confirmed native support offers an optional starter.");
+    await example.press("Enter");
+    await role(page,"Fill example search").press("Enter");
+    assert.equal(await query.inputValue(),starterFixture.query);
+    assert.equal(await publisher.inputValue(),"bartowski");
+    assert.equal(await focused(query),true);
+    assert.deepEqual((await calls(page)).filter(([name])=>name.startsWith("model_")),[]);
+    await role(page,"Find models").press("Enter");
+    await page.locator('[data-model-id="'+starterFixture.repo+'"]').waitFor();
+    assert.deepEqual(await calls(page,"model_search"),[["model_search",{request:{query:starterFixture.query,publisher:"bartowski"}}]]);
+    assert.deepEqual((await calls(page)).filter(([name])=>/^(model_(inspect|review_download|download)|inference_service_start)$/.test(name)),[]);
+  });
+
+  for (const freshStarter of ["verified","wrong-revision"]) {
+    await test("first-answer-fresh-marketplace-"+freshStarter,{route:"first-answer",width:1200,height:1024,cliAvailable:false,
+      cpuLaunchFixture:true,freshStarter},async ({page})=>{
+      const link=name=>role(page,name,"link");
+      await head(page,"Your first local answer").waitFor();
+      const continueButton=role(page,"Continue with checked runtime");
+      assert.equal(await continueButton.getAttribute("aria-disabled"),"true");
+      await role(page,"Check runtime dependencies").press("Enter");
+      await page.locator('[data-dependency-model][aria-disabled="false"]').waitFor();
+      await continueButton.press("Enter");
+      await link("Open model library").press("Enter");
+      await head(page,"Model library").waitFor();
+      await text(page,"No managed model files are recorded here. Start by finding a model in the marketplace.").waitFor();
+      await link("Browse marketplace").press("Enter");
+      // Drive the existing original UI through a real successful or rejected
+      // transfer, independent of whether the optional starter exists.
+      const query=page.getByLabel("Search models"), publisher=page.getByLabel("Publisher");
+      await query.fill(starterFixture.query);
+      await publisher.press("End");
+      assert.equal(await query.inputValue(),starterFixture.query);
+      assert.equal(await publisher.inputValue(),"bartowski");
+      assert.deepEqual((await calls(page)).filter(([name])=>/^(model_(search|inspect|review_download|download)|inference_service_start)$/.test(name)),[]);
+      await role(page,"Find models").press("Enter");
+      await expectCalls(page,"model_search",1);
+      assert.deepEqual(await calls(page,"model_search"),[["model_search",{request:{query:starterFixture.query,publisher:"bartowski"}}]]);
+      await page.locator('[data-model-id="'+starterFixture.repo+'"]').press("Enter");
+      const variants=page.getByLabel("File variant");
+      await variants.waitFor();
+      assert.notEqual(await variants.inputValue(),"variant-"+starterFixture.variantDigest,"Do not silently choose a quantization.");
+      await variants.press("End");
+      assert.equal(await variants.inputValue(),"variant-"+starterFixture.variantDigest);
+      await role(page,"Review download").press("Enter");
+      const review=role(page,"Review "+starterFixture.repo,"dialog");
+      await review.waitFor();
+      await text(review,starterFixture.revision).waitFor();
+      await text(review,"Pinned file details (1)").press("Enter");
+      await text(review,starterFixture.file).waitFor();
+      await text(review,"SHA-256: "+starterFixture.digest).waitFor();
+      const exactReview=["model_review_download",{request:{
+        repo:starterFixture.repo,revision:starterFixture.revision,variantId:"variant-"+starterFixture.variantDigest}}];
+      assert.deepEqual(await calls(page,"model_review_download"),[exactReview]);
+      const download=role(review,"Download approved files");
+      assert.equal(await download.isDisabled(),true);
+      assert.deepEqual(await calls(page,"model_download"),[]);
+      await role(review,"Cancel").press("Enter");
+      await review.waitFor({state:"hidden"});
+      assert.deepEqual(await calls(page,"model_download"),[]);
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      await role(page,"Review download").press("Enter");
+      await review.waitFor();
+      assert.equal(await download.isDisabled(),true,"Reopening requests fresh manual consent.");
+      assert.deepEqual(await calls(page,"model_review_download"),[exactReview,exactReview]);
+      await review.getByRole("checkbox").check();
+      await download.press("Enter");
+      await text(page,"Checking file integrity").waitFor();
+      assert.equal(await role(page,"Open download receipt").count(),0,"Verification is still pending.");
+      assert.deepEqual(await calls(page,"model_download"),[["model_download",{request:{reviewId:"review-"+"e".repeat(64),confirmed:true}}]]);
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      await fire(page,"finishStarterDownload");
+      if(freshStarter==="wrong-revision"){
+        await page.locator("#model-transfer").waitFor({state:"hidden"});
+        assert.equal(await role(page,"Open download receipt").count(),0);
+        await link("Open model library").press("Enter");
+        await text(page,"No managed model files are recorded here. Start by finding a model in the marketplace.").waitFor();
+        await role(page,"Downloads").press("Enter");
+        await text(page.locator("#model-library-results"),"The download did not finish. Review the same pinned files to check for a resumable partial.").waitFor();
+        assert.equal(await role(page,"Choose for Services").count(),0);
+        return;
+      }
+      // The baseline really saved the fixture: first observe its existing
+      // success announcement, then check the specific Marketplace deficiency.
+      await page.waitForFunction(()=>document.querySelector("#announcement")?.textContent==="Verified model files saved.");
+      const transfer=page.locator("#model-transfer"),handle="gguf-"+starterFixture.variantDigest;
+      assert.equal(await transfer.isVisible(),true,"An accepted verified settlement remains visible on Marketplace.");
+      await role(transfer,"Verified model saved","heading").waitFor();
+      await text(transfer,starterFixture.repo+" · Q4_K_M").waitFor();
+      const receipt=role(transfer,"Open download receipt");
+      assert.equal(await receipt.getAttribute("data-model-id"),handle);
+      await receipt.press("Enter");
+      await role(page,"Downloads this session","heading").waitFor();
+      const row=page.locator('[data-model-owned="'+handle+'"]');
+      await text(row,"Files verified this session.").waitFor();
+      await role(row,"Choose for Services").press("Enter");
+      await head(page,"Inference services").waitFor();
+      await page.waitForFunction(handle=>document.querySelector("#inference-launch-model")?.value===handle,handle);
+      await role(page,"Review CPU-only launch").press("Enter");
+      const launch=role(page,"Review service launch","dialog");
+      await text(launch,"CPU only. This Rusty Llama build still needs its ROCm libraries to start.").waitFor();
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      const [[,reviewed]]=await calls(page,"inference_service_review");
+      assert.equal(reviewed.request.modelId,handle);
+      assert.deepEqual(reviewed.request.settings,{gpuLayers:0});
+      await role(launch,"Start local service").press("Enter");
+      await expectCalls(page,"inference_service_start",1);
+      const [[,started]]=await calls(page,"inference_service_start");
+      assert.deepEqual(started.request,reviewed.request);
+      assert.equal(started.consent.confirmed,true);
+      await fire(page,"resolveLaunch");
+      await text(page,"Ready for requests").waitFor();
+      await role(page,"Stop service").press("Enter");
+      await text(page,"Stopping").waitFor();
       await fire(page,"service","stopped",6);
       await text(page,"Stopped").waitFor();
     });
@@ -3426,6 +3684,162 @@ try{
     await source.press("Enter");await head(p,"Core environment setup").waitFor();
     return workspaceSlot(p);
   }
+  for(const width of [600,1200]){
+    await test("training-data-review-recheck-"+width,{route:"core-setup",width,cliAvailable:false},async({page})=>{
+      const link=role(page,"Prepare training data","link");
+      await link.waitFor();await link.press("Enter");
+      await head(page,"Prepare training data").waitFor();
+      const panel=page.locator("#training-data"),chooseData=role(panel,"Choose dataset file");
+      await chooseData.waitFor();
+      assert.deepEqual(await calls(page,"training_data_select"),[]);
+      assert.equal(await panel.locator('input[type="file"],input[type="text"]').count(),0);
+      await chooseData.evaluate(node=>node.click());
+      assert.deepEqual(await calls(page,"training_data_select"),[],"Synthetic activation opens no native chooser");
+      await chooseData.press("Enter");await expectCalls(page,"training_data_select",1);
+      await chooseData.press("Enter");
+      assert.deepEqual(await calls(page,"training_data_select"),[["training_data_select",{channel:true}]]);
+      await fire(page,"datasetFinish",{});await text(panel,"Dataset format and SHA-256 checked.").waitFor();
+      await panel.getByText("b".repeat(64),{exact:true}).waitFor();
+      const recheck=role(panel,"Recheck same file");
+      await recheck.press("Enter");await expectCalls(page,"training_data_recheck",1);
+      assert.deepEqual(await calls(page,"training_data_recheck"),[["training_data_recheck",{id:"1".padStart(32,"0"),channel:true}]]);
+      await fire(page,"datasetFinish",{});await text(panel,"The exact file identity and SHA-256 still match.").waitFor();
+      await role(panel,"Discard review").press("Enter");await expectCalls(page,"training_data_cancel",1);
+      assert.equal(await panel.locator("[data-dataset-digest]").textContent(),"");
+      assert.equal(await panel.getByRole("button",{name:/start.*train/i}).count(),0);
+    });
+  }
+  await test("training-data-cancel-before-id",{route:"training-data"},async({page})=>{
+    const panel=page.locator("#training-data");
+    await page.evaluate(()=>window.inferenceQa.holdDatasetId=true);
+    await role(panel,"Choose dataset file").press("Enter");await expectCalls(page,"training_data_select",1);
+    await role(panel,"Cancel validation").press("Enter");
+    assert.deepEqual(await calls(page,"training_data_cancel"),[]);
+    await fire(page,"datasetStage");await expectCalls(page,"training_data_cancel",1);
+    await text(panel,"Cancel requested. Waiting for validation to stop.").waitFor();
+    await fire(page,"datasetFail",{kind:"canceled"});await text(panel,"Validation canceled. No dataset review was retained.").waitFor();
+    assert.equal(await panel.locator("[data-dataset-digest]").textContent(),"");
+  });
+  await test("training-data-departed-reply",{route:"training-data"},async({page})=>{
+    const panel=page.locator("#training-data");
+    await page.evaluate(()=>window.inferenceQa.holdDatasetId=true);
+    await role(panel,"Choose dataset file").press("Enter");await expectCalls(page,"training_data_select",1);
+    await role(page,"Back to Core setup","link").press("Enter");await head(page,"Core environment setup").waitFor();
+    await fire(page,"datasetStage");await expectCalls(page,"training_data_cancel",1);
+    await fire(page,"datasetFinish",{});await expectCalls(page,"training_data_cancel",2);
+    await role(page,"Prepare training data","link").press("Enter");await head(page,"Prepare training data").waitFor();
+    await role(panel,"Choose dataset file").waitFor();
+    assert.equal(await panel.locator("[data-dataset-digest]").textContent(),"");
+    assert.deepEqual(await calls(page,"training_data_recheck"),[]);
+  });
+  await test("training-data-recheck-rejects-mismatched-receipt",{route:"training-data"},async({page})=>{
+    const panel=page.locator("#training-data"),select=role(panel,"Choose dataset file");
+    await select.press("Enter");await expectCalls(page,"training_data_select",1);await fire(page,"datasetFinish",{});
+    await text(panel,"Dataset format and SHA-256 checked.").waitFor();
+    await role(panel,"Recheck same file").press("Enter");await expectCalls(page,"training_data_recheck",1);
+    await fire(page,"datasetFinish",{sha256:"c".repeat(64)});
+    await text(panel,"Desktop returned an unverified dataset receipt. Choose the file again.").waitFor();
+    assert.equal(await panel.locator("[data-dataset-digest]").textContent(),"");
+    await select.press("Enter");await expectCalls(page,"training_data_select",2);
+    await fire(page,"datasetFinish",{path:"fixture-secret"});await text(panel,"Desktop returned an unverified dataset receipt. Choose the file again.").waitFor();
+    assert.equal(await panel.getByText(/fixture-secret/).count(),0);
+  });
+  for(const system of ["windows","wsl2","flatpak"]){
+    await test("training-data-unsupported-"+system,{route:"training-data",system},async({page})=>{
+      await role(page,"Dataset preparation unavailable","heading").waitFor();
+      assert.equal(await role(page,"Choose dataset file").count(),0);
+      assert.deepEqual(await calls(page,"training_data_select"),[]);
+    });
+  }
+  for(const width of [600,1200]){
+    await test("native-core-inventory-no-cli-"+width,{route:"overview",width,cliAvailable:false},async({page})=>{
+      await page.locator("#connection-label").filter({hasText:"CLI not detected"}).waitFor();
+      await openCore(page,"overview");
+      const inventory=page.locator("#core-inventory"),check=role(inventory,"Check Core components");
+      await check.waitFor();
+      assert.deepEqual(await calls(page,"core_component_inventory"),[],"Opening the page reads no package records.");
+      await page.evaluate(()=>window.inferenceQa.holdCoreResult=true);
+      await check.press("Enter");
+      await expectCalls(page,"core_component_inventory",1);
+      await check.press("Enter");
+      assert.deepEqual(await calls(page,"core_component_inventory"),[["core_component_inventory",null]]);
+      await fire(page,"finishCoreResult");
+      await role(inventory,"Rusty-managed default · ~/.mlstack/global","heading").waitFor();
+      await text(inventory,"2.13.0+rocm7.2 · record found").waitFor();
+      await text(inventory,"No environment seen at this location.").first().waitFor();
+      await inventory.getByText(/not Python import, ABI, GPU or workload tests/).waitFor();
+      assert.equal(await focused(check),true);
+      await role(inventory,"Review local inference setup","link").press("Enter");
+      await head(page,"Your first local answer").waitFor();
+      assert.deepEqual((await calls(page)).filter(([key])=>[
+        "open_host_terminal","run_check","core_python_workspace_prepare","inference_owner_install","inference_service_start"
+      ].includes(key)),[]);
+    });
+  }
+  await test("native-core-inventory-rejects-departed-or-invalid-result",{route:"core-setup",cliAvailable:false},async({page})=>{
+    const inventory=page.locator("#core-inventory"),check=role(inventory,"Check Core components");
+    await page.evaluate(()=>window.inferenceQa.holdCoreResult=true);
+    await check.press("Enter");await expectCalls(page,"core_component_inventory",1);
+    await role(page,"Back to guided setup","link").press("Enter");await head(page,"Guided setup").waitFor();
+    await fire(page,"finishCoreResult");
+    await page.goBack();await head(page,"Core environment setup").waitFor();
+    await inventory.getByText("Check known local paths before deciding what you need.",{exact:true}).waitFor();
+    assert.equal(await inventory.getByText(/2.13.0/).count(),0);
+    await page.evaluate(()=>window.inferenceQa.malformedCoreResult=true);
+    await check.press("Enter");
+    await inventory.getByText(/could not verify this inventory response/).waitFor();
+    assert.equal(await inventory.getByRole("heading",{name:/ROCm filesystem/}).count(),0);
+  });
+  for(const [width,outcome] of [[600,"stopped"],[1200,"preparedWithDiagnostics"]]){
+    await test("native-mpi-recipe-reviewed-"+outcome,{route:"core-setup",width,cliAvailable:false},async({page})=>{
+      const panel=workspaceSlot(page),control=panel.locator("#core-recipe");
+      await control.press("End");
+      assert.equal(await control.inputValue(),"mpi4py");
+      await role(panel,"Check this computer").press("Enter");
+      await role(panel,"Review MPI4Py installation","heading").waitFor();
+      await text(panel,"Local CPython 3.12 → ~/.mlstack/envs/desktop-mpi4py").waitFor();
+      await panel.getByText("Exact package and system library",{exact:true}).click();
+      const information=panel.locator("[data-workspace-pin]");
+      assert.match(await information.textContent(),/00f4cce8/);
+      await layout(page,"MPI4Py explicit review "+width);
+      assert.deepEqual(await calls(page,"core_python_workspace_prepare"),[]);
+      assert.deepEqual(await calls(page,"core_python_workspace_review"),[["core_python_workspace_review",{recipe:"mpi4py"}]]);
+      await role(panel,"Install reviewed MPI4Py").press("Enter");
+      await page.waitForFunction(()=>typeof window.inferenceQa.finishWorkspace==="function");
+      assert.equal(await focused(role(panel,"Stop preparation")),true);
+      await page.evaluate(()=>window.inferenceQa.workspaceProgress.onmessage({stage:"downloadingComponent"}));
+      await panel.getByRole("status").filter({hasText:"Fetching the reviewed"}).waitFor();
+      if(outcome==="stopped"){
+        await role(panel,"Stop preparation").press("Enter");
+        await panel.getByRole("status").filter({hasText:"Waiting for the actual outcome"}).waitFor();
+      }else{
+        await page.evaluate(()=>window.inferenceQa.workspaceProgress.onmessage({stage:"verifyingComponent"}));
+        await panel.getByRole("status").filter({hasText:"native MPI ABI"}).waitFor();
+      }
+      await fire(page,"finishWorkspace",outcome);
+      await panel.getByRole("status").filter({hasText:outcome==="stopped"?"stopped before publication":"MPI library also emitted diagnostics"}).waitFor();
+      assert.equal(await focused(role(panel,"Check again")),true);
+      if(outcome!=="stopped"){
+        const inventory=page.locator("#core-inventory");
+        await role(inventory,"Check Core components").press("Enter");
+        await text(inventory,"4.1.2 · record found").waitFor();
+      }
+      assert.deepEqual((await calls(page)).filter(([name])=>["open_host_terminal","preview_host_action","inference_service_start","run_check"].includes(name)),[]);
+      assert.equal((await calls(page,"core_python_workspace_prepare")).length,1);
+    });
+  }
+  await test("native-mpi-recipe-changed-or-malformed-review",{route:"core-setup",width:600,cliAvailable:false},async({page})=>{
+    const panel=workspaceSlot(page),control=panel.locator("#core-recipe");
+    await role(panel,"Check this computer").press("Enter");
+    await role(panel,"Prepare reviewed workspace").waitFor();
+    await control.press("End");
+    await expectCalls(page,"core_python_workspace_discard",1);
+    await page.evaluate(()=>window.inferenceQa.malformedMpi=true);
+    await role(panel,"Check this computer").press("Enter");
+    await text(panel,"The check returned an unverified result. Nothing was prepared.").waitFor();
+    assert.equal(await role(panel,"Install reviewed MPI4Py").count(),0);
+    assert.deepEqual(await calls(page,"core_python_workspace_prepare"),[]);
+  });
   for(const [width,outcome] of [[600,"stopped"],[1200,"prepared"]]){
     await test("native-python-reviewed-offline-workspace-"+outcome,{route:"overview",width,cliAvailable:false},async({page})=>{
       await page.locator("#connection-label").filter({hasText:"CLI not detected"}).waitFor();
@@ -3517,6 +3931,8 @@ try{
     await test("native-python-workspace-refuses-"+system,{system,route:"core-setup"},async({page})=>{
       await page.getByRole("heading",{name:"Python workspace setup is unavailable here"}).waitFor();
       assert.equal(await page.locator("[data-workspace-check]").count(),0);
+      assert.equal(await page.locator("[data-core-inventory-check]").count(),0);
+      assert.deepEqual(await calls(page,"core_component_inventory"),[]);
       assert.deepEqual((await calls(page)).filter(([name])=>name.startsWith("core_python_")),[]);
     });
   }

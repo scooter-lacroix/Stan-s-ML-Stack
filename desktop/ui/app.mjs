@@ -15,7 +15,7 @@ const fixedChrome = window.matchMedia("(min-width: 791px)");
 const modal = document.getElementById("confirmation");
 const announcement = document.getElementById("announcement");
 const routeTitles = Object.freeze({
-  overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup","first-answer":"Your first local answer","core-setup":"Core environment setup",preferences:"Preferences",models:"Model library",
+  overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup","first-answer":"Your first local answer","core-setup":"Core environment setup","training-data":"Prepare training data",preferences:"Preferences",models:"Model library",
   marketplace:"Model marketplace",services:"Inference services",playground:"Playground",tuning:"Benchmark & Tune"
 });
 const oldGuideKey = "rusty-stack.guide.v1";
@@ -169,7 +169,7 @@ const state = {
   query: "",
   category: "",
   guide: emptyGuide(),
-  hostBusy:false,inferenceBusy:false,inferenceActivity:null,nativeInferenceSupported:null,nativePythonWorkspaceSupported:false,checkCancellationPending:false,hostCheckEvidence:null,evidenceRevision:0,
+  hostBusy:false,inferenceBusy:false,inferenceActivity:null,nativeInferenceSupported:null,nativePythonWorkspaceSupported:false,nativeTrainingDataSupported:false,checkCancellationPending:false,hostCheckEvidence:null,evidenceRevision:0,
   workspaceInventory:null,workspaceActivity:null,observedTarget:null,
   probing: false,
   job: null,
@@ -219,27 +219,62 @@ let guideStep, guideScope, guideCheckpoint, guideLessonSaveFailed, firstAnswerPr
 let guideRetry=null;
 let catalogMount = null;
 let ownerInstaller=null,ownerSlot=null,ownerLoading=null;
-let coreController=null,coreModule=null,coreLoadError=false,corePresentation=null,guideCoreMode=null;
+let coreController=null,coreInventory=null,coreModule=null,coreLoadError=false,corePresentation=null,guideCoreMode=null;
 function syncCoreSetup(){
   const supported=nativeCoreSetup(state),key=supported?"supported":state.startup==="loading"?"loading":"unavailable";
   if(renderedRoute!=="core-setup"||corePresentation!==key){
-    coreController?.attach(null);
+    coreController?.attach(null);coreInventory?.attach(null);
     corePresentation=key;
     view.innerHTML=chapter("04","Guided setup / optional","Core environment setup",
       "Prepare the part of the stack you need. Python, ROCm, and model execution have separate checks.")
-      +(supported?'<section class="surface summary" id="core-python-workspace" aria-label="Named Python workspace"><p role="status">Opening workspace controls…</p></section>'
+      +(supported?'<section class="surface summary" id="core-inventory" aria-label="Native Core inventory"><p role="status">Opening Core inventory…</p></section>'
+        +'<section class="surface summary" id="core-python-workspace" aria-label="Named Python workspace"><p role="status">Opening workspace controls…</p></section>'
         :'<section class="surface summary"><h2>Python workspace setup is unavailable here</h2><p>This in-app preparation is for the supported native Linux package. It does not run on Windows, WSL, or the Flatpak host.</p></section>')
-      +'<div class="actions"><a href="#guide">Back to guided setup</a> · <a href="#components">Browse components</a> · <a href="#first-answer">First-answer walkthrough</a></div>';
+      +'<div class="actions"><a href="#guide">Back to guided setup</a> · <a href="#components">Browse components</a> · <a href="#first-answer">First-answer walkthrough</a>'
+      +(trainingDataSupported()?' · <a href="#training-data">Prepare training data</a>':'')+'</div>';
   }
   if(!supported)return;
-  const slot=view.querySelector("#core-python-workspace");
-  if(coreController){coreController.attach(slot);return;}
-  if(coreLoadError){if(slot)slot.textContent="Workspace controls could not load. Reopen the app to try again.";return;}
-  coreModule??=import("./core-python-workspace.mjs").then(module=>{
-    coreController=module.createCoreWorkspace({invoke,channel:()=>new window.__TAURI__.core.Channel(),
-      owns:s=>nativeCoreSetup(state)&&ownsCurrentControl(s,"core-setup"),interactive:()=>!document.querySelector("dialog[open]")});
-    if(state.view==="core-setup"&&routeFromLocation()==="core-setup"&&nativeCoreSetup(state))coreController.attach(view.querySelector("#core-python-workspace"));
+  const slot=view.querySelector("#core-python-workspace"),inventory=view.querySelector("#core-inventory");
+  if(coreController){coreController.attach(slot);coreInventory.attach(inventory);return;}
+  if(coreLoadError){
+    for(const control of [slot,inventory])if(control)control.textContent="Core setup controls could not load. Reopen the app to try again.";
+    return;
+  }
+  coreModule??=Promise.all([import("./core-python-workspace.mjs"),import("./core-inventory.mjs")]).then(([workspace,discovery])=>{
+    const setup={invoke,channel:()=>new window.__TAURI__.core.Channel(),
+      owns:s=>nativeCoreSetup(state)&&ownsCurrentControl(s,"core-setup"),interactive:()=>!document.querySelector("dialog[open]")};
+    coreController=workspace.createCoreWorkspace(setup);
+    coreInventory=discovery.createCoreInventory({...setup,canReviewInference:nativeOwnerSupported});
+    if(state.view==="core-setup"&&routeFromLocation()==="core-setup"&&nativeCoreSetup(state)){
+      coreController.attach(view.querySelector("#core-python-workspace"));
+      coreInventory.attach(view.querySelector("#core-inventory"));
+    }
   },()=>{coreLoadError=true;if(state.view==="core-setup"&&routeFromLocation()==="core-setup")syncCoreSetup();});
+}
+let trainingDataController=null,trainingDataModule=null,trainingDataKey=null,trainingDataLoadError=false;
+function trainingDataSupported(){
+  return state.startup==="ready"&&state.platform==="linux"&&state.sandbox==="native"&&state.nativeTrainingDataSupported;
+}
+function syncTrainingData(){
+  const supported=trainingDataSupported(),key=supported?"supported":state.startup==="loading"?"loading":"unavailable";
+  if(renderedRoute!=="training-data"||trainingDataKey!==key){
+    trainingDataController?.attach(null);trainingDataKey=key;
+    view.innerHTML=chapter("05","Guided setup / training data","Prepare training data",
+      "Validate a local dataset before future trainer integration. This step does not start training.")
+      +(supported?'<section class="surface summary" id="training-data" aria-label="Dataset preparation"><p role="status">Opening dataset controls…</p></section>'
+      :'<section class="surface summary"><h2>Dataset preparation unavailable</h2><p>This read-only preparation is supported by the native Linux x86-64 app. It does not run on Windows, WSL or Flatpak.</p></section>')
+      +'<div class="actions"><a href="#core-setup">Back to Core setup</a></div>';
+  }
+  if(!supported)return;
+  const slot=view.querySelector("#training-data");
+  if(trainingDataController){trainingDataController.attach(slot);return;}
+  if(trainingDataLoadError){slot.textContent="Dataset controls could not load. Reopen the app to try again.";return;}
+  trainingDataModule??=import("./training-data.mjs").then(module=>{
+    trainingDataController=module.createTrainingData({invoke,channel:()=>new window.__TAURI__.core.Channel(),
+      owns:node=>trainingDataSupported()&&ownsCurrentControl(node,"training-data"),interactive:()=>!modal.open});
+    if(state.view==="training-data"&&routeFromLocation()==="training-data"&&trainingDataSupported())
+      trainingDataController.attach(view.querySelector("#training-data"));
+  },()=>{trainingDataLoadError=true;if(state.view==="training-data"&&routeFromLocation()==="training-data")syncTrainingData();});
 }
 function attachOwner(slot) {
   ownerSlot=slot;
@@ -317,8 +352,8 @@ function syncRailText(key,text) {
 
 function syncRail() {
   if (rail.active !== state.view) {
-    rail.links.get(["first-answer","core-setup"].includes(rail.active)?"guide":rail.active)?.removeAttribute("aria-current");
-    rail.links.get(["first-answer","core-setup"].includes(state.view)?"guide":state.view)?.setAttribute("aria-current",["first-answer","core-setup"].includes(state.view)?"location":"page");
+    rail.links.get(["first-answer","core-setup","training-data"].includes(rail.active)?"guide":rail.active)?.removeAttribute("aria-current");
+    rail.links.get(["first-answer","core-setup","training-data"].includes(state.view)?"guide":state.view)?.setAttribute("aria-current",["first-answer","core-setup","training-data"].includes(state.view)?"location":"page");
     const wasInference=modelRoutes.includes(rail.active), inferenceCurrent=modelRoutes.includes(state.view);
     if (wasInference!==inferenceCurrent) inferenceNav.toggleAttribute("data-current",inferenceCurrent);
     if (wasInference||inferenceCurrent) {
@@ -682,7 +717,8 @@ function render(quickCheckLauncher=null,navigating=false) {
   const successor=retryRecovered && !restoreRetryHeading?guideRetrySuccessor(active):null;
   if (state.startup!=="loading") guideRetry=null;
   syncRail();
-  if(state.view!=="core-setup"&&renderedRoute==="core-setup"){coreController?.attach(null);corePresentation=null;}
+  if(state.view!=="core-setup"&&renderedRoute==="core-setup"){coreController?.attach(null);coreInventory?.attach(null);corePresentation=null;}
+  if(state.view!=="training-data"&&renderedRoute==="training-data"){trainingDataController?.attach(null);trainingDataKey=null;}
   if (state.view!=="first-answer"&&firstAnswerControls){firstAnswerControls.dispose();firstAnswerControls=null;}
   if (state.view !== "checks") checksView.reset();
   if (state.view!=="checks" || nativeSelected()) operations.unmount();
@@ -694,6 +730,8 @@ function render(quickCheckLauncher=null,navigating=false) {
     modelRoutes.show(state.view,state.platform,state.sandbox,inferenceContext());
   } else if (state.view==="core-setup") {
     disposeCatalog();windowsView?.leaveRoute();syncCoreSetup();
+  } else if (state.view==="training-data") {
+    disposeCatalog();windowsView?.leaveRoute();syncTrainingData();
   } else if (state.view==="first-answer") {
     disposeCatalog();
     windowsView?.leaveRoute();
@@ -868,6 +906,7 @@ async function connect() {
     state.sandbox = context.sandbox;
     state.version = context.version;
     state.nativePythonWorkspaceSupported=context.nativePythonWorkspaceSupported===true;
+    state.nativeTrainingDataSupported=context.nativeTrainingDataSupported===true;
     state.nativeInferenceSupported=typeof context.nativeInferenceSupported==="boolean"?context.nativeInferenceSupported:null;
     if(context.inferenceRestartRequired===true){
       state.inferenceActivity="restartRequired";state.inferenceBusy=true;

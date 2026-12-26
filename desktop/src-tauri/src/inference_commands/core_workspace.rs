@@ -1,7 +1,7 @@
-//! Named, per-user, offline Python preparation. No command, directory, Python,
+//! Named, per-user Python preparation or one reviewed pinned MPI4Py wheel. No command, directory, Python,
 //! environment name or network authority comes from the renderer.
 use super::{Channel, InferenceCommands, Workbench};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 
 #[derive(Serialize)]
@@ -11,7 +11,26 @@ pub(crate) struct Offer {
     destination: &'static str,
     python_version: Option<&'static str>,
     id: Option<String>,
+    mpi: Option<MpiOffer>,
 }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MpiOffer {
+    version: &'static str,
+    bytes: u64,
+    sha256: &'static str,
+    source: &'static str,
+    library: String,
+    implementation: &'static str,
+}
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CoreRecipe {
+    #[default]
+    Workspace,
+    Mpi4py,
+}
+
 #[derive(Clone, Serialize)]
 pub(crate) struct Progress {
     stage: &'static str,
@@ -68,6 +87,9 @@ mod linux {
             python::Error::CleanupUncertain => "workspaceRestartRequired",
             python::Error::StageRetained => "workspaceStageRetained",
             python::Error::Stale | python::Error::NotReviewable => "workspaceStale",
+            python::Error::PackageUnavailable => "workspacePackageUnavailable",
+            python::Error::PackageIntegrity => "workspacePackageIntegrity",
+            python::Error::MpiUnverified => "workspaceMpiUnverified",
             _ => "workspaceUnverified",
         }
     }
@@ -86,11 +108,13 @@ mod linux {
             python::ReviewState::ExistingUnmanaged => "existingUnmanaged",
             python::ReviewState::Interrupted => "interrupted",
             python::ReviewState::PythonUnavailable => "pythonUnavailable",
+            python::ReviewState::MpiUnavailable => "mpiUnavailable",
             python::ReviewState::DestinationUnavailable => "destinationUnavailable",
             python::ReviewState::Unverified => "unverified",
         }
     }
     pub(super) async fn review(
+        recipe: CoreRecipe,
         app: AppHandle,
         workbench: State<'_, Workbench>,
         inference: State<'_, InferenceCommands>,
@@ -110,9 +134,14 @@ mod linux {
         let _cancel = CancelWhenDropped(signal.clone());
         let screened = tauri::async_runtime::spawn_blocking(move || {
             guarded(activity, || {
-                python::review_target(&home, &|| {
-                    *worker.closed.borrow() || signal.load(Ordering::Acquire)
-                })
+                python::review_for_recipe(
+                    &home,
+                    match recipe {
+                        CoreRecipe::Workspace => python::Recipe::Workspace,
+                        CoreRecipe::Mpi4py => python::Recipe::Mpi4py,
+                    },
+                    &|| *worker.closed.borrow() || signal.load(Ordering::Acquire),
+                )
             })
         })
         .await
@@ -126,6 +155,18 @@ mod linux {
             destination: facts.destination,
             python_version: facts.python_version,
             id: eligible.then(|| id.clone()),
+            mpi: if eligible {
+                screened.mpi_review().map(|m| MpiOffer {
+                    version: m.version,
+                    bytes: m.bytes,
+                    sha256: m.sha256,
+                    source: m.source,
+                    library: m.library,
+                    implementation: m.implementation,
+                })
+            } else {
+                None
+            },
         };
         controller
             .complete(&ticket, &id, eligible.then_some(screened))
@@ -166,6 +207,9 @@ mod linux {
                         let stage = match stage {
                             python::Progress::CreatingEnvironment => "creatingEnvironment",
                             python::Progress::SeedingPip => "seedingPip",
+                            python::Progress::DownloadingComponent => "downloadingComponent",
+                            python::Progress::InstallingComponent => "installingComponent",
+                            python::Progress::VerifyingComponent => "verifyingComponent",
                             python::Progress::Verifying => "verifying",
                             python::Progress::Publishing => "publishing",
                         };
@@ -183,6 +227,7 @@ mod linux {
         Ok(ResultState {
             state: match result {
                 python::Outcome::Prepared => "prepared",
+                python::Outcome::PreparedWithDiagnostics => "preparedWithDiagnostics",
                 python::Outcome::Stopped => "stopped",
                 python::Outcome::PublishedUnverified => "needsRescan",
             },
@@ -213,19 +258,58 @@ mod linux {
         }
     }
 }
+/// No renderer arguments. This does not acquire any host/WSL authority or
+/// run an installer, executable, Python module, network or GPU operation.
+#[tauri::command]
+pub(crate) async fn core_component_inventory(
+    app: AppHandle,
+    workbench: State<'_, Workbench>,
+) -> Result<serde_json::Value, String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use tauri::Manager;
+        if workbench.host != rusty_stack_desktop_engine::Host::Linux {
+            return Err("coreInventoryUnsupported".into());
+        }
+        let home = app
+            .path()
+            .home_dir()
+            .map_err(|_| "coreInventoryUnavailable")?;
+        let permit = workbench
+            .operation
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "coreInventoryBusy")?;
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            let inventory =
+                rusty_stack_desktop_engine::linux_python_workspace::scan_core_components(&home);
+            serde_json::to_value(inventory).map_err(|_| "coreInventoryUnavailable".into())
+        })
+        .await
+        .map_err(|_| "coreInventoryUnavailable")?
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = (app, workbench);
+        Err("coreInventoryUnsupported".into())
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn core_python_workspace_review(
+    recipe: Option<CoreRecipe>,
     app: AppHandle,
     workbench: State<'_, Workbench>,
     inference: State<'_, InferenceCommands>,
 ) -> Result<Offer, String> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        linux::review(app, workbench, inference).await
+        linux::review(recipe.unwrap_or_default(), app, workbench, inference).await
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
-        let _ = (app, workbench, inference);
+        let _ = (recipe, app, workbench, inference);
         Err("workspaceUnsupported".into())
     }
 }

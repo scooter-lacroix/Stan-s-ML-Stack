@@ -1,5 +1,6 @@
-//! Local immutable scalar receipts. Never store prompts, model answers,
-//! arbitrary import files, author-supplied paths, or user chat transcripts.
+//! Local immutable receipts. Only fully verified bounded OBJ bodies may be
+//! retained; never store other model answers, prompts, arbitrary import files,
+//! author-supplied paths, or user chat transcripts.
 use super::Report;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use super::{hex, protocol, Case, State, REPEATS};
@@ -205,7 +206,8 @@ fn validate(report: &Report, id: &str) -> bool {
             return false;
         }
         if let Some(reading) = reading {
-            if reading.score.checks != checks
+            if !identity.valid_artifact(id, reading)
+                || reading.score.checks != checks
                 || reading.score.passed > reading.score.checks
                 || reading.input_tokens == 0
                 || reading
@@ -569,6 +571,7 @@ mod tests {
                             passed: task.maximum(),
                             checks: task.maximum(),
                         },
+                        artifact: task.artifact(tasks::VALID_OBJ),
                         input_tokens: 500,
                         output_tokens: 120,
                         first_text_us: 3,
@@ -615,6 +618,12 @@ mod tests {
         let mut old = report(1, "old simulation");
         old.identity.fixed_workload = None;
         old.cases.retain(|c| c.task_id != "preview-recovery");
+        for case in &mut old.cases {
+            if case.task_id == "watertight-obj" {
+                case.task_id = "watertight-box".into();
+                case.reading.as_mut().unwrap().artifact = None;
+            }
+        }
         let mut old2 = old.clone();
         old2.started_ms = 2;
         old2.id = format!("{:020}-{:032x}", 2, 2);
@@ -674,6 +683,136 @@ mod tests {
             fs::read(app.join(DIRECTORY).join(format!("{}.json", old.id))).unwrap(),
             raw
         );
+    }
+
+    #[tokio::test]
+    async fn verified_obj_body_reopens_and_corrupted_or_cross_cohort_artifact_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("app");
+        let history = History::new(app.clone());
+        let current = report(10, "current OBJ");
+        assert_eq!(history.save(&current).await, SaveState::Saved);
+        let path = app.join(DIRECTORY).join(format!("{}.json", current.id));
+        let original = fs::read(&path).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        let legacy = report(11, "older JSON box");
+        let mut old = serde_json::to_value(legacy).unwrap();
+        old["identity"]["fixedWorkload"]["schema"] = "agenticTenV2".into();
+        old["identity"]["suiteSha256"] =
+            "ac5e61182eb1df3820b754aea7acebd6b76a4958f8941bdda4eb545e92cc0632".into();
+        old["identity"]["fixedWorkload"]["inputSha256"][6] =
+            "b881d8f0228b142400a1a7261dbf9a974ef96ddef2af166254188b2faa1c2b4b".into();
+        for case in old["cases"].as_array_mut().unwrap() {
+            if case["taskId"] == "watertight-obj" {
+                case["taskId"] = "watertight-box".into();
+                case["reading"].as_object_mut().unwrap().remove("artifact");
+            }
+        }
+        let old: Report = serde_json::from_value(old).unwrap();
+        assert_eq!(history.save(&old).await, SaveState::Saved);
+        let old_path = app.join(DIRECTORY).join(format!("{}.json", old.id));
+        let old_raw = fs::read(&old_path).unwrap();
+        let reopened = History::new(app.clone());
+        let page = reopened
+            .page(HistoryRequest {
+                before: None,
+                compare_to: Some(current.id.clone()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.reports.len(), 2);
+        assert_eq!(page.ranking.unwrap().matching_complete_runs, 1);
+        assert!(page.reports.contains(&current));
+        assert_eq!(fs::read(&old_path).unwrap(), old_raw);
+        let mut foreign = serde_json::to_value(&current).unwrap();
+        foreign["cases"][0]["reading"]["artifact"] =
+            foreign["cases"][6]["reading"]["artifact"].clone();
+        let foreign: Report = serde_json::from_value(foreign).unwrap();
+        assert!(!validate(&foreign, &foreign.id));
+        assert!(foreign.score().is_none());
+        let mut missing = json.clone();
+        missing["cases"][6]["reading"]
+            .as_object_mut()
+            .unwrap()
+            .remove("artifact");
+        let missing: Report = serde_json::from_value(missing).unwrap();
+        assert!(!validate(&missing, &missing.id));
+        assert!(missing.score().is_none());
+        let mut lower = json.clone();
+        lower["cases"][6]["reading"]["score"]["passed"] = 3.into();
+        let lower: Report = serde_json::from_value(lower).unwrap();
+        assert!(!validate(&lower, &lower.id));
+        let mut wrong_schema = json.clone();
+        wrong_schema["identity"]["fixedWorkload"]["schema"] = "agenticTenV2".into();
+        let wrong_schema: Report = serde_json::from_value(wrong_schema).unwrap();
+        assert!(!validate(&wrong_schema, &wrong_schema.id));
+        let retained = &mut json["cases"][6]["reading"]["artifact"];
+        retained["content"] = retained["content"]
+            .as_str()
+            .unwrap()
+            .replace("f 1 4 3 2", "f 1 2 3 4")
+            .into();
+        let corrupt = serde_json::to_vec(&json).unwrap();
+        fs::write(&path, &corrupt).unwrap();
+        let page = History::new(app)
+            .page(HistoryRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(page.excluded_receipts, 1);
+        assert_eq!(page.reports, [old]);
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+    }
+
+    #[tokio::test]
+    async fn maximum_obj_retention_fits_the_existing_receipt_and_page_caps() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("app");
+        let history = History::new(app.clone());
+        let mut body = tasks::VALID_OBJ.to_owned();
+        body.push_str(&" ".repeat(tasks::OBJ_BYTES - body.len()));
+        let artifact = tasks::TASKS[6].artifact(&body).unwrap();
+        let mut record_sizes = Vec::new();
+        for n in 1..=PAGE as u64 + 1 {
+            let mut row = report(n, "bounded OBJ");
+            row.identity.repeats = 3;
+            let third = row.cases[..tasks::TASKS.len()]
+                .iter()
+                .cloned()
+                .map(|mut case| {
+                    case.repeat = 3;
+                    case
+                })
+                .collect::<Vec<_>>();
+            row.cases.extend(third);
+            for case in &mut row.cases {
+                if case.task_id == "watertight-obj" {
+                    case.reading.as_mut().unwrap().artifact = Some(artifact.clone());
+                }
+            }
+            let data = serde_json::to_vec(&row).unwrap();
+            assert!(data.len() as u64 <= RECORD_BYTES);
+            record_sizes.push(data.len());
+            assert_eq!(history.save(&row).await, SaveState::Saved);
+        }
+        let page = History::new(app)
+            .page(HistoryRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(page.reports.len(), PAGE);
+        assert_eq!(page.excluded_receipts, 0);
+        assert!(page.before.is_some());
+        assert_eq!(
+            page.reports
+                .iter()
+                .flat_map(|row| &row.cases)
+                .filter_map(|case| case.reading.as_ref()?.artifact.as_ref())
+                .count(),
+            PAGE * 3
+        );
+        let page_bytes = serde_json::to_vec(&page).unwrap().len();
+        assert!(page_bytes < PAGE * RECORD_BYTES as usize + 4096);
+        println!("maximum OBJ fixture: {} retained body bytes per receipt; max record {} bytes; {} rows serialized to {page_bytes} bytes",
+            3 * tasks::OBJ_BYTES, record_sizes.into_iter().max().unwrap(), PAGE);
     }
 
     #[tokio::test]

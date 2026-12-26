@@ -49,6 +49,22 @@ To investigate performance on your own machine, open **Checks → Measure frame 
 - Record frame time p50/p95/p99/max and >16.67/33.3 ms counts for active interactions on identified hardware/backend; idle CPU and RSS (including WebView subprocesses), peak workload RSS and the effect of compositing. No synthetic SLO “pass” from missing samples. 60 Hz smoothness is the target, not a claim about all devices or external process times. Measure bounded Rust operations separately from WSL startup, filesystem, network or package-manager latency.
 - For each package, record source commit, build/run IDs, exact artifact name/hash, and an installed/expanded WebView→Rust handshake. Distinguish a disabled feature, untested OS/GPU or blocked environment from verified behavior.
 
+### Read-only native Linux Core inventory
+
+On a native Linux x86-64 build, open **Overview → Check or prepare Core**,
+then **Check Core components**. With no CLI, network or install, Desktop
+looks for Python distribution records for PyTorch, Triton, mpi4py, DeepSpeed
+and ONNX Runtime in the Rusty-managed default, Desktop workspace and named MPI4Py environment.
+It also checks the standard and pinned ROCm version marker paths. Missing
+records are local to the indicated locations, not a claim that a component
+is absent from the computer. Package records do not verify an import, ROCm
+ABI, GPU or workload. No environment executes during this check.
+
+Review Python preparation in the separate panel, or follow First Answer for
+the pinned inference runtime, dependency checks and an actual reply. The
+inventory does not adopt an external environment or enable installers for
+unqualified recipes. Flatpak, Windows, WSL and CLI diagnostics are unchanged.
+
 ### Optional Linux Python workspace
 
 On a supported native Linux x86-64 build, open **Guided setup → Prepare your workspace**,
@@ -70,6 +86,32 @@ uses the production system-Python policy and a fresh temporary home. A refused
 preflight is not a pass. The separate, explicitly selected pinned interpreter
 fixture exercises process and filesystem behavior; it cannot certify the host
 or override the product's interpreter selection.
+
+### Reviewed MPI4Py binding (native Linux x86-64)
+
+In **Overview → Check or prepare Core**, choose **MPI4Py 4.1.2 · isolated
+binding**. This independent per-user Desktop recipe uses the same upstream
+release as the existing Windows binding recipe, not the older 3.1.6
+manifest label and not a change to CLI defaults. It supports standard
+glibc CPython 3.12/3.13 and requires one previously installed, trusted
+system Open MPI or MPICH library. It does not install or modify an MPI
+runtime, GPU path, driver, existing Python, or default environment.
+
+Review the exact pinned official PyPI wheel and observed library, then
+install. Desktop creates a new `~/.mlstack/envs/desktop-mpi4py`, uses the
+offline local pip seed, downloads one hash-pinned binary wheel without
+dependencies, verifies installed package bytes and ordinary MPI ABI loading
+(no MPI_Init or collective), and publishes a new named environment only
+after verification. A failed transfer, conflicting destination or invalid
+MPI ABI does not publish a completed environment. The result distinguishes
+ancillary MPI output from a silent successful ABI query. The Core inventory
+reports this third environment separately; no hidden default selection.
+The CLI's existing named-environment convention can target the same path
+when explicitly selected; the other CLI recipes and catalog stay unchanged.
+
+See the upstream [mpi4py 4.1.2 release](https://pypi.org/project/mpi4py/4.1.2/#files)
+for both Linux x86-64 binary wheels and the external MPI requirement.
+An installed ABI is not a distributed or GPU-aware MPI qualification.
 
 ### Serve one local model to a text client
 

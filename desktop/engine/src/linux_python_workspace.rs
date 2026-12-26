@@ -1,7 +1,12 @@
 //! Explicit preparation of one CLI-compatible per-user Python workspace.
 //! This does not install Rusty Core, ROCm, modules, or a service.
+mod inventory;
+mod mpi;
 mod process;
 mod python;
+
+pub use inventory::{scan_core_components, CoreInventory};
+pub use mpi::MpiReview;
 
 use serde::Serialize;
 use std::{
@@ -22,6 +27,38 @@ const NAME: &str = "desktop-workspace";
 const DESTINATION: &str = "~/.mlstack/envs/desktop-workspace";
 const PREPARED: &str = ".rusty-desktop-prepared-v1";
 const VERIFIED: &str = ".rusty-desktop-verified-v1";
+const MPI_NAME: &str = "desktop-mpi4py";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Recipe {
+    #[default]
+    Workspace,
+    Mpi4py,
+}
+
+impl Recipe {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Workspace => NAME,
+            Self::Mpi4py => MPI_NAME,
+        }
+    }
+    fn destination(self) -> &'static str {
+        match self {
+            Self::Workspace => DESTINATION,
+            Self::Mpi4py => "~/.mlstack/envs/desktop-mpi4py",
+        }
+    }
+    fn markers(self) -> [&'static str; 2] {
+        match self {
+            Self::Workspace => [PREPARED, VERIFIED],
+            Self::Mpi4py => [
+                ".rusty-desktop-mpi4py-prepared-v1",
+                ".rusty-desktop-mpi4py-verified-v1",
+            ],
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +68,7 @@ pub enum ReviewState {
     ExistingUnmanaged,
     Interrupted,
     PythonUnavailable,
+    MpiUnavailable,
     DestinationUnavailable,
     Unverified,
 }
@@ -48,6 +86,9 @@ pub struct Review {
 pub enum Progress {
     CreatingEnvironment,
     SeedingPip,
+    DownloadingComponent,
+    InstallingComponent,
+    VerifyingComponent,
     Verifying,
     Publishing,
 }
@@ -56,6 +97,7 @@ pub enum Progress {
 #[serde(rename_all = "camelCase")]
 pub enum Outcome {
     Prepared,
+    PreparedWithDiagnostics,
     Stopped,
     PublishedUnverified,
 }
@@ -74,6 +116,9 @@ pub enum Error {
     CleanupUncertain,
     StageRetained,
     StorageUnavailable,
+    PackageUnavailable,
+    PackageIntegrity,
+    MpiUnverified,
 }
 
 /// Not a wire object; carries native open evidence for the reviewed target.
@@ -81,11 +126,16 @@ pub struct ReviewedTarget {
     facts: Review,
     route: Route,
     runtime: Option<python::Python>,
+    recipe: Recipe,
+    mpi: Option<mpi::SystemMpi>,
 }
 
 impl ReviewedTarget {
     pub fn facts(&self) -> &Review {
         &self.facts
+    }
+    pub fn mpi_review(&self) -> Option<MpiReview> {
+        self.mpi.as_ref()?.review(self.runtime.as_ref()?.version)
     }
 }
 
@@ -96,14 +146,23 @@ struct Directory {
 }
 impl Directory {
     fn open(at: &Path, path: PathBuf) -> io::Result<Self> {
+        // SAFETY: reading the effective UID has no parameters or side effects.
+        let uid = unsafe { libc::geteuid() };
+        if uid == 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Self::open_as(at, path, uid)
+    }
+
+    // The read-only Core inventory also anchors a fixed system directory
+    // owned by root. Workspace mutation still uses only the effective user.
+    fn open_as(at: &Path, path: PathBuf, uid: u32) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(at)?;
         let meta = file.metadata()?;
-        // SAFETY: reading the effective UID has no parameters or side effects.
-        let uid = unsafe { libc::geteuid() };
-        if uid == 0 || !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok(Self {
@@ -293,24 +352,52 @@ fn exists(at: &Directory, leaf: &str) -> Result<bool, Error> {
     }
 }
 
-fn reader(dir: &Directory, record: &str) -> Option<String> {
+fn read_scoped_text(
+    dir: &Directory,
+    name: &str,
+    uid: u32,
+    rejected_mode_bits: u32,
+    max: u64,
+    require_single_link: bool,
+) -> io::Result<String> {
+    // O_PATH pins the exact entry without opening a FIFO/device for I/O.
+    let entry = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(dir.names(name))?;
+    let metadata = entry.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != uid
+        || metadata.mode() & rejected_mode_bits != 0
+        || (require_single_link && metadata.nlink() != 1)
+        || metadata.len() > max
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // This open follows only our own already checked descriptor, never the
+    // mutable original path or data supplied by the renderer.
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(dir.names(record))
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file()
-        || meta.uid() != dir.file.metadata().ok()?.uid()
-        || meta.mode() & 0o077 != 0
-        || meta.nlink() != 1
-        || meta.len() > 256
-    {
-        return None;
+        .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", entry.as_raw_fd()))?;
+    let mut text = String::new();
+    file.take(max + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > max {
+        return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut result = String::new();
-    file.take(257).read_to_string(&mut result).ok()?;
-    (result.len() <= 256).then_some(result)
+    Ok(text)
+}
+
+fn reader(dir: &Directory, record: &str) -> Option<String> {
+    read_scoped_text(
+        dir,
+        record,
+        dir.file.metadata().ok()?.uid(),
+        0o077,
+        256,
+        true,
+    )
+    .ok()
 }
 
 fn content(generation: &Directory, version: &str) -> String {
@@ -333,36 +420,41 @@ fn target(name: &str) -> PathBuf {
     Path::new("..").join(STORE).join(name)
 }
 
-fn existing(route: &Route) -> Result<Option<(ReviewState, Option<&'static str>)>, Error> {
+fn owned_link(envs: &Directory, recipe: Recipe) -> Option<(PathBuf, String)> {
+    let link = fs::read_link(envs.names(recipe.name())).ok()?;
+    let name = link.file_name()?.to_str()?;
+    (generation_name(name) && link == target(name)).then(|| (link.clone(), name.to_owned()))
+}
+
+fn preparation_record(generation: &Directory, recipe: Recipe) -> (Option<&'static str>, bool) {
+    let [prepared, verified_marker] = recipe.markers();
+    let version = ["3.12", "3.13"]
+        .into_iter()
+        .find(|v| reader(generation, prepared).is_some_and(|data| data == content(generation, v)));
+    let verified = version.is_some_and(|v| {
+        reader(generation, verified_marker).is_some_and(|data| data == content(generation, v))
+    });
+    (version, verified)
+}
+
+fn existing(
+    route: &Route,
+    recipe: Recipe,
+) -> Result<Option<(ReviewState, Option<&'static str>)>, Error> {
     let Some(envs) = &route.envs else {
         return Ok(None);
     };
-    if !exists(envs, NAME)? {
+    if !exists(envs, recipe.name())? {
         return Ok(None);
     }
     let external = || Some((ReviewState::ExistingUnmanaged, None));
-    let (Some(store), Ok(link)) = (&route.store, fs::read_link(envs.names(NAME))) else {
+    let (Some(store), Some((_, name))) = (&route.store, owned_link(envs, recipe)) else {
         return Ok(external());
     };
-    let Some(name) = link
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| generation_name(name))
-    else {
-        return Ok(external());
-    };
-    if link != target(name) {
-        return Ok(external());
-    }
-    let Ok(generation) = store.open_child(name) else {
+    let Ok(generation) = store.open_child(&name) else {
         return Ok(Some((ReviewState::Interrupted, None)));
     };
-    let version = ["3.12", "3.13"].into_iter().find(|v| {
-        reader(&generation, PREPARED).is_some_and(|data| data == content(&generation, v))
-    });
-    let verified = version.is_some_and(|v| {
-        reader(&generation, VERIFIED).is_some_and(|data| data == content(&generation, v))
-    });
+    let (version, verified) = preparation_record(&generation, recipe);
     Ok(Some((
         if verified {
             ReviewState::PreviouslyPrepared
@@ -374,17 +466,35 @@ fn existing(route: &Route) -> Result<Option<(ReviewState, Option<&'static str>)>
 }
 
 pub fn review_target(home: &Path, canceled: &impl Fn() -> bool) -> Result<ReviewedTarget, Error> {
-    review_target_with_volume(home, canceled, &Directory::check_volume)
+    review_for_recipe(home, Recipe::Workspace, canceled)
 }
 
+pub fn review_for_recipe(
+    home: &Path,
+    recipe: Recipe,
+    canceled: &impl Fn() -> bool,
+) -> Result<ReviewedTarget, Error> {
+    review_for_recipe_with_volume(home, recipe, canceled, &Directory::check_volume)
+}
+
+#[cfg(test)]
 fn review_target_with_volume(
     home: &Path,
     canceled: &impl Fn() -> bool,
     check_volume: &impl Fn(&Directory) -> Result<(), Error>,
 ) -> Result<ReviewedTarget, Error> {
+    review_for_recipe_with_volume(home, Recipe::Workspace, canceled, check_volume)
+}
+
+fn review_for_recipe_with_volume(
+    home: &Path,
+    recipe: Recipe,
+    canceled: &impl Fn() -> bool,
+    check_volume: &impl Fn(&Directory) -> Result<(), Error>,
+) -> Result<ReviewedTarget, Error> {
     poll(canceled)?;
     let route = Route::open(home)?;
-    let (state, version, runtime) = if let Some((state, version)) = existing(&route)? {
+    let (mut state, version, runtime) = if let Some((state, version)) = existing(&route, recipe)? {
         (state, version, None)
     } else if route.qualify(check_volume).is_err() {
         (ReviewState::DestinationUnavailable, None, None)
@@ -403,15 +513,34 @@ fn review_target_with_volume(
             Err(_) => (ReviewState::Unverified, None, None),
         }
     };
+    let mpi = if recipe == Recipe::Mpi4py && state == ReviewState::CanPrepare {
+        let selected = match runtime
+            .as_ref()
+            .ok_or(Error::PythonUnavailable)?
+            .mpi_capability(canceled)
+        {
+            Ok(()) => mpi::SystemMpi::discover(),
+            Err(error @ (Error::Stopped | Error::CleanupUncertain)) => return Err(error),
+            Err(_) => None,
+        };
+        if selected.is_none() {
+            state = ReviewState::MpiUnavailable;
+        }
+        selected
+    } else {
+        None
+    };
     poll(canceled)?;
     Ok(ReviewedTarget {
         facts: Review {
             state,
-            destination: DESTINATION,
+            destination: recipe.destination(),
             python_version: version,
         },
         route,
         runtime,
+        recipe,
+        mpi,
     })
 }
 
@@ -596,7 +725,7 @@ pub fn prepare_reviewed(
     canceled: &impl Fn() -> bool,
     progress: &impl Fn(Progress),
 ) -> Result<Outcome, Error> {
-    match prepare(home, reviewed, canceled, progress) {
+    match prepare(home, reviewed, canceled, progress, &mpi::open_pinned) {
         Err(Error::Stopped) => Ok(Outcome::Stopped),
         result => result,
     }
@@ -607,17 +736,24 @@ fn prepare(
     reviewed: ReviewedTarget,
     canceled: &impl Fn() -> bool,
     progress: &impl Fn(Progress),
+    open_wheel: &impl Fn(mpi::Wheel) -> Result<Box<dyn Read>, Error>,
 ) -> Result<Outcome, Error> {
     poll(canceled)?;
     if reviewed.facts.state != ReviewState::CanPrepare {
         return Err(Error::NotReviewable);
+    }
+    let recipe = reviewed.recipe;
+    let [prepared_marker, verified_marker] = recipe.markers();
+    let selected_mpi = reviewed.mpi;
+    if recipe == Recipe::Mpi4py {
+        selected_mpi.as_ref().ok_or(Error::MpiUnverified)?.check()?;
     }
     let runtime = reviewed.runtime.ok_or(Error::PythonUnavailable)?;
     runtime.check()?;
     let route = Route::open(home)?;
     if route.home.path != reviewed.route.home.path
         || route.stamp() != reviewed.route.stamp()
-        || existing(&route)?.is_some()
+        || existing(&route, recipe)?.is_some()
     {
         return Err(Error::Stale);
     }
@@ -632,7 +768,7 @@ fn prepare(
         runtime.check()
     };
     let link = target(&owned.name);
-    let prepublish = || -> Result<python::Proof, Error> {
+    let prepublish = || -> Result<(python::Proof, Option<mpi::PackageProof>), Error> {
         verify_target()?;
         progress(Progress::CreatingEnvironment);
         verify_target()?;
@@ -656,17 +792,70 @@ fn prepare(
         check_new_site(generation, runtime.version)?;
         verify_target()?;
         let exe = generation.path.join("bin/python");
+        // For the component recipe, hold the newly created interpreter and
+        // directory witnesses BEFORE announcing seed/verification stages.
+        let seed = if recipe == Recipe::Mpi4py {
+            Some((
+                mpi::Layout::open_for(generation, runtime.version, false)?,
+                python::Held::admit(&generation.path, PathBuf::from("bin/python"))?,
+                python::Held::admit(&generation.path, PathBuf::from("pyvenv.cfg"))?,
+            ))
+        } else {
+            None
+        };
         progress(Progress::SeedingPip);
         verify_target()?;
-        process::run(
-            &exe,
-            &["-I", "-B", "-m", "ensurepip", "--upgrade", "--default-pip"],
-            &generation.file,
-            &generation.path,
-            Duration::from_secs(90),
-            canceled,
-        )?;
+        let args = ["-I", "-B", "-m", "ensurepip", "--upgrade", "--default-pip"];
+        if let Some((layout, held, cfg)) = &seed {
+            layout.check()?;
+            cfg.check_root(&generation.path)?;
+            check_new_site(generation, runtime.version)?;
+            held.run_interpreter(
+                &generation.path,
+                &exe,
+                &args,
+                &generation.file,
+                Duration::from_secs(90),
+                canceled,
+            )?;
+            layout.check()?;
+            cfg.check_root(&generation.path)?;
+        } else {
+            process::run(
+                &exe,
+                &args,
+                &generation.file,
+                &generation.path,
+                Duration::from_secs(90),
+                canceled,
+            )?;
+        }
+        let precheck = if recipe == Recipe::Mpi4py {
+            Some((
+                mpi::Layout::open(generation, runtime.version)?,
+                [
+                    "bin/python".to_owned(),
+                    "pyvenv.cfg".to_owned(),
+                    format!(
+                        "lib/python{}/site-packages/pip/__init__.py",
+                        runtime.version
+                    ),
+                ]
+                .into_iter()
+                .map(|path| python::Held::admit(&generation.path, PathBuf::from(path)))
+                .collect::<Result<Vec<_>, _>>()?,
+            ))
+        } else {
+            None
+        };
         progress(Progress::Verifying);
+        verify_target()?;
+        if let Some((layout, files)) = &precheck {
+            layout.check()?;
+            for f in files {
+                f.check_root(&generation.path)?;
+            }
+        }
         let proof = python::verify(
             &exe,
             &generation.path,
@@ -674,7 +863,23 @@ fn prepare(
             &generation.file,
             canceled,
         )?;
-        write_marker(generation, PREPARED, runtime.version)?;
+        let package = match selected_mpi.as_ref() {
+            Some(selected) => Some(mpi::install(
+                mpi::InstallInputs {
+                    generation,
+                    exe: &exe,
+                    version: runtime.version,
+                    selected,
+                    python_proof: &proof,
+                },
+                open_wheel,
+                &verify_target,
+                canceled,
+                progress,
+            )?),
+            None => None,
+        };
+        write_marker(generation, prepared_marker, runtime.version)?;
         verify_target()?;
         progress(Progress::Publishing);
         poll(canceled)?;
@@ -686,19 +891,22 @@ fn prepare(
             .map_err(|_| Error::StorageUnavailable)?;
         poll(canceled)?;
         proof.check_root(&generation.path)?;
+        if let Some(p) = &package {
+            p.check_root(&generation.path)?;
+        }
         verify_target()?;
         // A no-replace kernel operation; there is no cancellable write
         // after successful publication inside this closure.
-        symlink(&link, route.envs.names(NAME)).map_err(|e| {
+        symlink(&link, route.envs.names(recipe.name())).map_err(|e| {
             if e.kind() == io::ErrorKind::AlreadyExists {
                 Error::Stale
             } else {
                 Error::StorageUnavailable
             }
         })?;
-        Ok(proof)
+        Ok((proof, package))
     };
-    let proof = match prepublish() {
+    let (proof, package) = match prepublish() {
         Ok(proof) => proof,
         Err(Error::CleanupUncertain) => return Err(Error::CleanupUncertain),
         Err(error) => {
@@ -717,21 +925,28 @@ fn prepare(
             .sync_all()
             .map_err(|_| Error::StorageUnavailable)?;
         verify_target()?;
-        if fs::read_link(route.envs.names(NAME)).ok().as_ref() != Some(&link) {
+        if fs::read_link(route.envs.names(recipe.name())).ok().as_ref() != Some(&link) {
             return Err(Error::Stale);
         }
         // Never execute code after making the generation visible. Reopen the
         // CLI-facing interpreter, pip origin and configuration read-only and
         // compare them with the original held prepublication proof.
-        proof.check_root(&route.envs.names(NAME))?;
+        proof.check_root(&route.envs.names(recipe.name()))?;
+        if let Some(p) = &package {
+            p.check_root(&route.envs.names(recipe.name()))?;
+        }
         verify_target()?;
-        if fs::read_link(route.envs.names(NAME)).ok().as_ref() != Some(&link) {
+        if fs::read_link(route.envs.names(recipe.name())).ok().as_ref() != Some(&link) {
             return Err(Error::Stale);
         }
-        write_marker(generation, VERIFIED, runtime.version)
+        write_marker(generation, verified_marker, runtime.version)
     };
     Ok(if confirm().is_ok() {
-        Outcome::Prepared
+        if package.as_ref().is_some_and(|p| p.diagnostics) {
+            Outcome::PreparedWithDiagnostics
+        } else {
+            Outcome::Prepared
+        }
     } else {
         Outcome::PublishedUnverified
     })
@@ -756,6 +971,8 @@ mod tests {
             },
             route: Route::open(home).unwrap(),
             runtime: Some(python::Python::fixture(exe)),
+            recipe: Recipe::Workspace,
+            mpi: None,
         }
     }
 

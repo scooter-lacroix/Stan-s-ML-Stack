@@ -23,6 +23,7 @@ const _: () = assert!(tasks::TASKS.len() == TASK_COUNT);
 #[serde(rename_all = "camelCase")]
 enum Schema {
     AgenticTenV2,
+    ObjTenV3,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -36,7 +37,7 @@ impl FixedWorkload {
     pub(super) fn current() -> &'static Self {
         static VALUE: OnceLock<FixedWorkload> = OnceLock::new();
         VALUE.get_or_init(|| Self {
-            schema: Schema::AgenticTenV2,
+            schema: Schema::ObjTenV3,
             input_sha256: std::array::from_fn(|i| {
                 hex(&Sha256::digest(tasks::TASKS[i].input().as_bytes()))
             }),
@@ -67,8 +68,32 @@ impl Identity {
         let i = index % count;
         // Stored schema positions are frozen independently of the current
         // runner. A future suite must use a new schema, not relabel old rows.
-        let (id, checks) = LEGACY.get(i).copied().unwrap_or(("preview-recovery", 6));
+        let (id, checks) = if i == 6 && self.obj_workload() {
+            ("watertight-obj", 4)
+        } else {
+            LEGACY.get(i).copied().unwrap_or(("preview-recovery", 6))
+        };
         (id, checks, 1 + index / count)
+    }
+
+    fn obj_workload(&self) -> bool {
+        self.fixed_workload
+            .as_ref()
+            .is_some_and(|workload| workload.schema == Schema::ObjTenV3)
+    }
+
+    pub(super) fn valid_artifact(&self, task_id: &str, reading: &super::Reading) -> bool {
+        let requires_artifact = self.obj_workload()
+            && task_id == "watertight-obj"
+            && reading.score
+                == (super::Score {
+                    passed: 4,
+                    checks: 4,
+                });
+        match &reading.artifact {
+            Some(artifact) => requires_artifact && artifact.verified(),
+            None => !requires_artifact,
+        }
     }
 
     pub(super) fn valid_workload(&self) -> bool {

@@ -3,6 +3,7 @@ import {esc} from "./text.mjs";
 
 export const matchesFormat=(item,filter)=>filter==="all"||item.format===filter;
 const publishers = Object.freeze({any:"All publishers",unsloth:"Unsloth",bartowski:"bartowski"});
+const starterSearch=Object.freeze({query:"SmolLM2-135M-Instruct-GGUF",publisher:"bartowski"});
 const routes = new Set(["models","marketplace"]);
 const tabs = new Set(["installed","downloads"]);
 const formats = Object.freeze({gguf:"GGUF",safetensors:"Safetensors",unknown:"Format not reported"});
@@ -185,6 +186,9 @@ function shell(route) {
       +'<div><label for="model-publisher">Publisher</label><select id="model-publisher" name="publisher">'
       +Object.entries(publishers).map(([id,label])=>'<option value="'+id+'">'+label+'</option>').join("")
       +'</select></div><button class="button primary" type="submit">Find models</button></form>'
+      +'<details class="model-file-list" data-model-starter hidden><summary>Small instruction model example</summary>'
+      +'<p>Look for '+code(starterSearch.publisher+"/"+starterSearch.query)+' and compare the <strong>Q4_K_M</strong> GGUF file. Review the current license, exact files and storage. A small download does not prove the model fits or runs here.</p>'
+      +action("Fill example search","fill-starter","secondary")+'</details>'
       +'<div class="model-cross"><a href="#models">Open model library</a><span>Browsing does not download model files.</span></div>'
       +'<section class="model-columns" aria-label="Marketplace results and model details">'
       +'<div class="model-index" id="model-search-results-region" role="region" aria-labelledby="model-search-heading"><header><h2 id="model-search-heading">Search results</h2>'
@@ -209,10 +213,11 @@ function shell(route) {
 }
 
 /** Route-scoped UI with a single event-driven native transfer across routes. */
-export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,onActivitySettled=()=>{}}={}) {
+export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,openLibrary,onActivitySettled=()=>{}}={}) {
   let mounted=null,search=null,inspect=null,operation=null,last=null,approval=null,verification=null;
   const proofs=new Map();
   let installedVisit=null;
+  let starterAvailable=false;
   let launchAvailability=launchModel?true:null,launchReason="";
   let query="",publisher="any",tab="installed",results=null,searchError="",table=[],store="idle",storeAttempt=null;
   let libraryPage={cursor:null,history:[],next:null,legacyLimit:false},libraryRetry=null,libraryRefresh=null;
@@ -613,10 +618,19 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
   function renderTransfer() {
     const panel=find("#model-transfer");
     if (!panel) return;
-    panel.hidden=!operation;
-    if (operation&&mounted.transfer!==operation) panel.innerHTML=transferMarkup(operation);
-    if (!operation&&mounted.transfer) panel.replaceChildren();
-    mounted.transfer=operation;
+    const saved=isMarketplace()&&!operation&&openLibrary?savedModel():null;
+    const content=operation??saved;
+    panel.hidden=!content;
+    if (mounted.transfer!==content) {
+      panel.setAttribute("aria-label",saved?"Verified model download":"Current model transfer");
+      if(operation) panel.innerHTML=transferMarkup(operation);
+      else if(saved) panel.innerHTML='<h2>Verified model saved</h2>'
+        +'<p>'+esc(saved.repo)+' · '+esc(saved.variant.label)+'</p>'
+        +'<p>File verification does not test whether the model runs.</p>'
+        +action("Open download receipt","open-receipt","primary",saved.handle);
+      else panel.replaceChildren();
+    }
+    mounted.transfer=content;
     setDisabled('[data-model-action="review"]',transferBusy());
     setDisabled('[data-model-action="resume"]',transferBusy());
   }
@@ -896,7 +910,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
           if(cancelWasFocused&&mounted===visible&&ownsMount()&&
               (document.activeElement===priorFocus||document.activeElement===document.body)){
             (visible.route==="models"?find('[data-model-action="downloads"]')
-              :find('[data-model-action="review"]')??find("#model-details-title"))?.focus({preventScroll:true});
+              :find('[data-model-action="open-receipt"]')??find('[data-model-action="review"]')??find("#model-details-title"))?.focus({preventScroll:true});
           }
         }
         onActivitySettled();
@@ -1021,6 +1035,20 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       renderLibrary();if(tab==="installed"&&store==="idle") void readLibrary();return;
     }
     switch (action) {
+      case "fill-starter": {
+        if (!starterAvailable||!ownsMount()||!isMarketplace()||!button.closest("[data-model-starter]")?.open) break;
+        const input=find("#model-search-query");
+        input.value=starterSearch.query;
+        find("#model-publisher").value=starterSearch.publisher;
+        // Only fill the draft. The ordinary Find models action submits it.
+        input.focus();
+        break;
+      }
+      case "open-receipt":
+        if(ownsMount()&&isMarketplace()&&!operation&&savedModel()?.handle===id&&find("#model-transfer")?.contains(button)){
+          tab="downloads";openLibrary();
+        }
+        break;
       case "inspect":void seeModel(id);break;
       case "compare":
         if(comparison){comparison=null;capacityFilter="all";updateComparison();}else void compareVariants();
@@ -1140,6 +1168,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       find("dialog").addEventListener("cancel",event=>{event.preventDefault();closeApproval();},options);
       find("dialog").addEventListener("close",()=>{if (approval&&!approval.modal.open) closeApproval();},options);
       if (route==="marketplace") {
+        setHidden("[data-model-starter]",!starterAvailable);
         find("#model-search-query").value=query;
         find("#model-publisher").value=publisher;
         syncSearchAction();
@@ -1154,6 +1183,10 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     unmount,
     cancelVerification:leaveVerifiedView,
     setLaunchAvailability,
+    setStarterAvailable(value){
+      starterAvailable=value===true;
+      setHidden("[data-model-starter]",!starterAvailable);
+    },
     busy:transferBusy
   };
 }

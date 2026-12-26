@@ -353,3 +353,8 @@ dialog h2{font-size:1.55rem;line-height:1.13;letter-spacing:-.04em}
   .first-answer .page-head p:not(.eyebrow){font-size:.89rem;line-height:1.4}
   .first-answer-steps>li{padding-block:.64rem}
 }
+
+[data-workspace-pin]{overflow-wrap:anywhere}
+
+/* Exact dataset digest remains legible without horizontal scroll. */
+.training-data-digest{overflow-wrap:anywhere;word-break:break-word}

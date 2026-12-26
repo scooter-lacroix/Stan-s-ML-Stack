@@ -16,6 +16,8 @@ pub mod local_serve;
 pub mod model_store;
 mod process;
 mod terminal;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod training_dataset;
 mod workstation_plan;
 #[cfg(any(windows, test))]
 mod wsl;

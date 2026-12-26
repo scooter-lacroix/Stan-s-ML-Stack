@@ -1,5 +1,7 @@
 //! Original, fixed Rusty Stack fixtures. No model output is run or rendered.
+use super::hex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 #[path = "preview_recovery.rs"]
@@ -85,10 +87,10 @@ pub(super) const TASKS: &[Task] = &[
         oracle: Oracle::Gallery,
     },
     Task {
-        id: "watertight-box",
-        label: "Model an outward-facing box",
+        id: "watertight-obj",
+        label: "Produce a watertight Wavefront OBJ box",
         category: Category::Geometry,
-        prompt: r#"Return exactly one JSON object with keys vertices and faces. Model a closed axis-aligned box from [0,0,0] to [2,3,1]. Vertices are eight distinct 3D integer triplets. Faces are six arrays of four zero-based vertex indices, one quad for each side. Order each face's vertices around the side (no crossing) counter-clockwise when viewed from outside. No rendering code, URLs or explanation."#,
+        prompt: r#"Return only a Wavefront OBJ file for a closed axis-aligned box from (0,0,0) to (2,3,1). Write eight distinct integer vertices as v x y z, followed by six quad faces as f a b c d with positive 1-based vertex indices, one quad for each side. Order each face counter-clockwise seen from outside, with no crossing. Vertex and face order may vary. No comments, other directives, materials, links, Markdown or explanation."#,
         oracle: Oracle::BoxMesh,
     },
     Task {
@@ -130,12 +132,18 @@ impl Task {
             Oracle::PositiveSum | Oracle::NegativeMagnitude => code(self.oracle, answer()),
             Oracle::Plan => plan(answer()),
             Oracle::Dashboard | Oracle::Landing | Oracle::Gallery => html(self.oracle, answer()),
-            Oracle::BoxMesh => geometry(answer()),
+            Oracle::BoxMesh => geometry(response),
             Oracle::Motion => motion(answer()),
             Oracle::Extract => extraction(answer()),
             // The policy parser bounds the raw answer, including whitespace.
             Oracle::PreviewRecovery => preview_recovery::score(response),
         }
+    }
+
+    pub(super) fn artifact(&self, response: &str) -> Option<ArtifactEvidence> {
+        (self.oracle == Oracle::BoxMesh)
+            .then(|| ArtifactEvidence::from_response(response))
+            .flatten()
     }
 
     pub fn maximum(&self) -> u8 {
@@ -415,20 +423,114 @@ fn html(oracle: Oracle, mut answer: &str) -> Score {
     total([true, heading_present, correct == leaves])
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+// The only retained model-produced bytes are a fully validated, bounded
+// Wavefront OBJ body. They are never interpreted by a renderer or importer.
+// Invalid responses retain the scalar rubric score only.
+pub(super) const OBJ_BYTES: usize = 1024;
+const OBJ_LINES: usize = 32;
+const BOX_LIMITS: [i16; 3] = [2, 3, 1];
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ArtifactFormat {
+    WavefrontObj,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ArtifactEvidence {
+    format: ArtifactFormat,
+    content: String,
+    bytes: u16,
+    sha256: String,
+}
+
+impl ArtifactEvidence {
+    fn from_response(response: &str) -> Option<Self> {
+        if geometry(response)
+            != (Score {
+                passed: 4,
+                checks: 4,
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            format: ArtifactFormat::WavefrontObj,
+            content: response.into(),
+            bytes: u16::try_from(response.len()).ok()?,
+            sha256: hex(&Sha256::digest(response.as_bytes())),
+        })
+    }
+
+    pub(super) fn verified(&self) -> bool {
+        Self::from_response(&self.content).as_ref() == Some(self)
+    }
+}
+
 struct Mesh {
     vertices: Vec<[i16; 3]>,
     faces: Vec<[u8; 4]>,
 }
-const BOX_LIMITS: [i16; 3] = [2, 3, 1];
+
+fn parse_obj(answer: &str) -> Option<Mesh> {
+    if answer.len() > OBJ_BYTES
+        || !answer
+            .bytes()
+            .all(|b| matches!(b, b' '..=b'~' | b'\n' | b'\r' | b'\t'))
+        || answer.lines().count() > OBJ_LINES
+    {
+        return None;
+    }
+    let mut mesh = Mesh {
+        vertices: Vec::with_capacity(8),
+        faces: Vec::with_capacity(6),
+    };
+    for line in answer.lines() {
+        // Reject bare CR; CRLF is handled by str::lines.
+        if line.contains('\r') {
+            return None;
+        }
+        let mut tokens = line.split_ascii_whitespace();
+        match tokens.next() {
+            None => continue,
+            Some("v") if mesh.vertices.len() < 8 && mesh.faces.is_empty() => {
+                let p = [
+                    tokens.next()?.parse::<i16>().ok()?,
+                    tokens.next()?.parse::<i16>().ok()?,
+                    tokens.next()?.parse::<i16>().ok()?,
+                ];
+                mesh.vertices.push(p);
+            }
+            Some("f") if mesh.faces.len() < 6 && mesh.vertices.len() == 8 => {
+                let mut f = [0; 4];
+                for index in &mut f {
+                    let token = tokens.next()?;
+                    if !token.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    *index = token.parse::<u8>().ok()?.checked_sub(1)?;
+                    if *index as usize >= mesh.vertices.len() {
+                        return None;
+                    }
+                }
+                mesh.faces.push(f);
+            }
+            _ => return None,
+        }
+        if tokens.next().is_some() {
+            return None;
+        }
+    }
+    Some(mesh)
+}
 
 fn geometry(answer: &str) -> Score {
     let zero = Score {
         passed: 0,
         checks: 4,
     };
-    let Ok(mesh) = serde_json::from_str::<Mesh>(answer) else {
+    let Some(mesh) = parse_obj(answer) else {
         return zero;
     };
     let vertices = mesh.vertices.len() == 8
@@ -543,6 +645,9 @@ fn total<const N: usize>(values: [bool; N]) -> Score {
 }
 
 #[cfg(test)]
+pub(super) const VALID_OBJ: &str = "v 0 0 0\nv 2 0 0\nv 2 3 0\nv 0 3 0\nv 0 0 1\nv 2 0 1\nv 2 3 1\nv 0 3 1\nf 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 4 8 7 3\nf 1 5 8 4\nf 2 3 7 6\n";
+
+#[cfg(test)]
 mod tests {
     use super::*;
     pub(super) const VALID: &[&str] = &[
@@ -552,7 +657,7 @@ mod tests {
         "<main><h1>Garden status</h1><section><h2>Today</h2><dl><dt>Beds ready</dt><dd>4</dd><dt>Water tanks</dt><dd>2</dd></dl></section></main>",
         "<main><header><h1>Open garden day</h1><p>Saturday at noon</p></header><section><h2>What to bring</h2><ul><li>Gloves</li><li>Water</li></ul></section></main>",
         "<main><h1>Garden gallery</h1><figure><p>Seedlings</p><figcaption>Tray 1</figcaption></figure><figure><p>Herbs</p><figcaption>Bed 2</figcaption></figure></main>",
-        r#"{"vertices":[[0,0,0],[2,0,0],[2,3,0],[0,3,0],[0,0,1],[2,0,1],[2,3,1],[0,3,1]],"faces":[[0,3,2,1],[4,5,6,7],[0,1,5,4],[3,7,6,2],[0,4,7,3],[1,2,6,5]]}"#,
+        VALID_OBJ,
         r#"[{"ms":0,"x":-40,"opacity":0},{"ms":400,"x":0,"opacity":100},{"ms":600,"x":8,"opacity":100},{"ms":800,"x":0,"opacity":100}]"#,
         r#"[{"item":"apples","count":10},{"item":"pears","count":10},{"item":"figs","count":9}]"#,
         preview_recovery::VALID,
@@ -567,7 +672,7 @@ mod tests {
             VALID[3].replace("4", "5"),
             VALID[4].replace("Gloves", "Boots"),
             VALID[5].replace("Bed 2", "Bed 9"),
-            VALID[6].replace("[0,3,2,1]", "[0,1,2,3]"),
+            VALID[6].replace("f 1 4 3 2", "f 1 2 3 4"),
             VALID[7].replace("600", "601"),
             VALID[8].replace("10", "11"),
             VALID[9].replace(r#""foreign-pass":"stop""#, r#""foreign-pass":"publish""#),
@@ -589,6 +694,83 @@ mod tests {
             assert!(failure.passed < failure.checks, "{}", task.id);
             assert_eq!(task.score("").passed, 0);
         }
+    }
+
+    #[test]
+    fn obj_roundtrip_uses_real_file_bytes_and_accepts_permuted_mesh() {
+        let task = &TASKS[6];
+        assert_eq!(task.id, "watertight-obj");
+        // Reverse the vertex and face ordering and remap indices, then use
+        // CRLF and legal ASCII whitespace. Not a golden string comparison.
+        let lines: Vec<_> = VALID_OBJ.lines().collect();
+        let vertices = lines[..8]
+            .iter()
+            .rev()
+            .map(|line| format!("  {line}  \r\n"));
+        let faces = lines[8..].iter().rev().map(|line| {
+            let f = line
+                .split_whitespace()
+                .skip(1)
+                .map(|i| (9 - i.parse::<u8>().unwrap()).to_string())
+                .collect::<Vec<_>>();
+            format!("f\t{}\r\n", f.join(" "))
+        });
+        let obj: String = vertices.chain(faces).collect();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("box.obj");
+        std::fs::write(&path, obj.as_bytes()).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let answer = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(
+            task.score(answer),
+            Score {
+                passed: 4,
+                checks: 4
+            }
+        );
+        let artifact = task.artifact(answer).unwrap();
+        assert_eq!(artifact.content.as_bytes(), bytes);
+        assert_eq!(artifact.sha256, hex(&Sha256::digest(&bytes)));
+        assert_eq!(usize::from(artifact.bytes), bytes.len());
+        assert!(artifact.verified());
+        assert!(TASKS[3].artifact(answer).is_none());
+    }
+
+    #[test]
+    fn obj_rejects_invalid_geometry_and_non_geometry_content_without_retaining_it() {
+        let task = &TASKS[6];
+        let invalid = [
+            VALID_OBJ.replace("v 0 0 0", "v NaN 0 0"),
+            VALID_OBJ.replace("v 0 0 0", "v 0.0 0 0"),
+            VALID_OBJ.replace("f 1 4 3 2", "f 0 4 3 2"),
+            VALID_OBJ.replace("f 1 4 3 2", "f -1 4 3 2"),
+            VALID_OBJ.replace("f 1 4 3 2", "f 1/1 4 3 2"),
+            VALID_OBJ.replace("f 1 4 3 2", "f 1 1 3 2"),
+            VALID_OBJ.replace("f 1 4 3 2", "f 1 2 3 4"),
+            VALID_OBJ.replace("f 1 4 3 2", "f 1 3 4 2"),
+            VALID_OBJ.replace("v 2 0 0", "v 0 0 0"),
+            VALID_OBJ.replace("f 1 4 3 2\n", ""),
+            format!("{VALID_OBJ}mtllib ../../other.mtl\n"),
+            format!("{VALID_OBJ}usemtl https://example.invalid\n"),
+            format!("{VALID_OBJ}# arbitrary text\n"),
+            format!("{VALID_OBJ}{}", " ".repeat(OBJ_BYTES)),
+            format!("{VALID_OBJ}{}", "\n".repeat(OBJ_LINES)),
+        ];
+        for answer in invalid {
+            assert!(task.score(&answer).passed < 4, "{answer:?}");
+            assert!(task.artifact(&answer).is_none(), "{answer:?}");
+        }
+        let artifact = task.artifact(VALID_OBJ).unwrap();
+        let mut damaged = artifact.clone();
+        damaged.content = damaged.content.replace("f 1 4 3 2", "f 1 2 3 4");
+        damaged.sha256 = hex(&Sha256::digest(damaged.content.as_bytes()));
+        assert!(!damaged.verified());
+        let mut bad_hash = artifact.clone();
+        bad_hash.sha256 = "0".repeat(64);
+        assert!(!bad_hash.verified());
+        let mut wrong_size = artifact;
+        wrong_size.bytes += 1;
+        assert!(!wrong_size.verified());
     }
 
     #[test]
@@ -626,15 +808,15 @@ mod tests {
         assert_eq!(TASKS[2].score("[]").passed, 0);
         assert_eq!(
             TASKS[6]
-                .score(&VALID[6].replace("[0,3,2,1]", "[0,2,3,1]"))
+                .score(&VALID[6].replace("f 1 4 3 2", "f 1 3 4 2"))
                 .passed,
             2
         );
         assert_eq!(
             TASKS[6]
-                .score(&VALID[6].replace("[0,3,2,1]", "[0,9,3,1]"))
+                .score(&VALID[6].replace("f 1 4 3 2", "f 1 10 4 2"))
                 .passed,
-            1
+            0
         );
     }
 }

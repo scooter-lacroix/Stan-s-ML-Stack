@@ -183,12 +183,12 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
     };
     // Offline fixture: these receipts exist only inside this routed browser test.
     const taskIds=["sum-positive","negative-magnitude","garden-plan","dashboard-markup","landing-markup",
-      "gallery-markup","watertight-box","arrival-motion","market-data","preview-recovery"];
+      "gallery-markup","watertight-obj","arrival-motion","market-data","preview-recovery"];
     const categories=["code","code","planning","html","html","html","geometry","motion","data","agentic"];
     const counts=[8,8,4,3,3,3,4,5,4,6];
     const roster=taskIds.map((id,i)=>({id,label:id==="preview-recovery"?"Recover a simulated artifact preview":id,
       category:categories[i],checks:counts[i],inputSha256:(i+1).toString(16).padStart(64,"0")}));
-    const suite={version:"rusty-local-eval/2",sha256:"f".repeat(64),tasks:roster,repeats:[2,3]};
+    const suite={version:"rusty-local-eval/3",sha256:"f".repeat(64),tasks:roster,repeats:[2,3]};
     const rankRow=row=>{
       const checks=row.cases.reduce((total,c)=>total+c.reading.score.checks,0);
       return {id:row.id,model:row.model,modelVariant:row.modelVariant,modelSha256:row.identity.modelSha256,
@@ -242,12 +242,12 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
           environmentSha256:fp.environmentSha256,hostScopeSha256:"c".repeat(64),requestedContextTokens:plan.target.maxContextTokens,
            effectiveContextTokens:refusedContextTokens===null?plan.target.maxContextTokens:null,
           configuration:"{}",repeats:plan.repeats,protocol:"fixture-only",
-          fixedWorkload:{schema:"agenticTenV2",inputSha256:plan.tasks.map((task,index)=>
+          fixedWorkload:{schema:"objTenV3",inputSha256:plan.tasks.map((task,index)=>
             workloadDrift&&index===plan.tasksPerRound-1?"9".repeat(64):task.inputSha256)}},
         cases:state==="completed"?Array.from({length:plan.requests},(_,i)=>{
           const task=plan.tasks[i%plan.tasksPerRound];
           return {taskId:task.id,repeat:Math.floor(i/plan.tasksPerRound)+1,
-            reading:{score:{passed:task.checks,checks:task.checks},inputTokens:32,outputTokens:64,elapsedUs:3000,firstTextUs:1000},
+            reading:{score:{passed:task.checks,checks:task.checks},...(task.id==="watertight-obj"?{artifact:{format:"wavefrontObj",bytes:124,sha256:"a924b1a62f6282aaa3703eec5b398d8d7ff2c78bd62da2407d85ff21cc274e74",content:"v 0 0 0\nv 2 0 0\nv 2 3 0\nv 0 3 0\nv 0 0 1\nv 2 0 1\nv 2 3 1\nv 0 3 1\nf 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 4 8 7 3\nf 1 5 8 4\nf 2 3 7 6\n"}}:{}),inputTokens:32,outputTokens:64,elapsedUs:3000,firstTextUs:1000},
             unavailable:null};
         }):[],
       };
@@ -319,7 +319,11 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
                 identity:{...stored.identity,modelSha256:"d".repeat(64)}};
               const legacy={...stored,id:alternatives[1],startedMs:122,
                 identity:{...stored.identity,suiteSha256:"e".repeat(64)},
-                cases:stored.cases.filter(c=>c.taskId!=="preview-recovery")};
+                cases:stored.cases.filter(c=>c.taskId!=="preview-recovery").map(c=>{
+                  if(c.taskId!=="watertight-obj")return c;
+                  const reading={...c.reading};delete reading.artifact;
+                  return {...c,taskId:"watertight-box",reading};
+                })};
               delete legacy.modelVariant;delete legacy.identity.fixedWorkload;
               const matching=compareTo===legacy.id?[legacy]:[alt,stored];
               return {suite,page:{before:null,reports:[alt,stored,legacy],excludedReceipts:0,comparisonIssue:null,
@@ -689,6 +693,12 @@ async function verifyEvaluationRouteAdmission(){
       await page.evaluate(()=>window.tuningFixture.reenter());
       if(!await panel.evaluate(node=>node.open))await summary.press("Enter");
       await panel.locator("#eval-result").getByText("Completed · Saved in desktop history. · 96 of 96 rubric checks passed.",{exact:true}).waitFor();
+      const result=panel.locator("#eval-result");
+      await result.getByText("Per-task evidence",{exact:true}).press("Enter");
+      const artifact=result.getByText("Verified OBJ body · 124 ASCII bytes",{exact:true}).first();
+      await artifact.press("Enter");
+      await result.getByText("a924b1a62f6282aaa3703eec5b398d8d7ff2c78bd62da2407d85ff21cc274e74",{exact:true}).first().waitFor();
+      assert.match(await result.locator("pre.output").first().textContent(),/^v 0 0 0/);
       assert.deepEqual(await commands(),["inference_eval_preview","inference_eval_run"]);
     }finally{await page.close();}
   }

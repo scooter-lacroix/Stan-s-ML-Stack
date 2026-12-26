@@ -42,7 +42,8 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
   }
   function loadModel() {
     catalogLoad??=Promise.all([import("./model-catalog.mjs"),style("model-catalog.css")]).then(([mod])=>
-      catalog=mod.createModelCatalog({invoke,channel,announce,launchModel:choose,onActivitySettled:catalogActivitySettled})).catch(error=>{catalogLoad=null;throw error;});
+      catalog=mod.createModelCatalog({invoke,channel,announce,launchModel:choose,openLibrary:()=>navigate("models"),
+         onActivitySettled:catalogActivitySettled})).catch(error=>{catalogLoad=null;throw error;});
     return catalogLoad;
   }
   function loadRuntime() {
@@ -65,6 +66,7 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
     if(models(route)) {
       catalog.setLaunchAvailability(context?.scope?context.enabled===true&&!context.restartRequired&&!context.cleanupPending:null,ownsLibrary(),
         context?.restartRequired?inferenceRestartInstruction:context?.cleanupPending?inferenceCleanupInstruction:"");
+      catalog.setStarterAvailable(context?.scope==="linux"&&context.installSupported===true);
       if(mounted!==route){catalog.mount(view,route);mounted=route;note=null;}
       describeModels();
       return;

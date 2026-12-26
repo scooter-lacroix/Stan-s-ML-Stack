@@ -18,13 +18,14 @@ const exclusion=(count,scope)=>count===1?"1 receipt"+scope+" was excluded becaus
 const formats=Object.freeze({code:"Code behavior",planning:"Planning",html:"Static HTML structure",
   geometry:"3D geometry",motion:"Motion keyframes",data:"Structured data",agentic:"Agentic planning"});
 // Closed native schemas used for validation, not sources of task text.
-const legacyVersion="rusty-local-eval/1",liveVersion="rusty-local-eval/2",liveSchema="agenticTenV2";
+const legacyVersion="rusty-local-eval/1",priorVersion="rusty-local-eval/2",liveVersion="rusty-local-eval/3",liveSchema="objTenV3";
 const legacyTasks=[
   ["sum-positive","code",8],["negative-magnitude","code",8],["garden-plan","planning",4],
   ["dashboard-markup","html",3],["landing-markup","html",3],["gallery-markup","html",3],
   ["watertight-box","geometry",4],["arrival-motion","motion",5],["market-data","data",4]
 ];
-const liveTasks=[...legacyTasks,["preview-recovery","agentic",6]];
+const priorTasks=[...legacyTasks,["preview-recovery","agentic",6]];
+const liveTasks=priorTasks.map((task,index)=>index===6?["watertight-obj","geometry",4]:task);
 const roundChoices=[2,3],outputBudget=512;
 const framing=Object.freeze({recognizedChatMl:"Verified ChatML with the model’s fixed system preamble",
   reviewedChatMl:"Reviewed ChatML without a system preamble",reviewedLlama3:"Reviewed Llama 3 without a system preamble"});
@@ -104,24 +105,25 @@ function fixedPolicy(identity) {
   const workload=identity.fixedWorkload;
   if(workload===undefined)return legacyTasks;
   const inputs=workload?.inputSha256;
-  return workload?.schema===liveSchema&&Array.isArray(inputs)&&inputs.length===liveTasks.length&&
-    new Set(inputs).size===inputs.length&&inputs.every(hash)?liveTasks:null;
+  const policy=workload?.schema===liveSchema?liveTasks:workload?.schema==="agenticTenV2"?priorTasks:null;
+  return policy&&Array.isArray(inputs)&&inputs.length===policy.length&&
+    new Set(inputs).size===inputs.length&&inputs.every(hash)?policy:null;
 }
-function matchInputs(identity,tasks) {
+function matchInputs(identity,tasks,schema=liveSchema) {
   const actual=identity.fixedWorkload?.inputSha256;
-  return identity.fixedWorkload?.schema===liveSchema&&actual?.length===tasks.length&&
+  return identity.fixedWorkload?.schema===schema&&actual?.length===tasks.length&&
     tasks.every((task,index)=>task.inputSha256===actual[index]);
 }
 function listTasks(tasks) {
   return '<ul class="evaluation-evidence">'+tasks.map(task=>'<li>'+esc(formats[task.category])+': '+esc(task.label)
     +' ('+task.checks+' checks)</li>').join("")+'</ul>';
 }
-function inputDigestDetails(digests,roster,receipt=null) {
+function inputDigestDetails(digests,roster,receipt=null,policy=liveTasks) {
   if(!digests)return '<p class="quiet">Per-task input SHA-256 digests were not recorded for this legacy run.</p>';
   return '<details'+historyPart(receipt&&"inputs:"+receipt)+'><summary>Per-task input SHA-256 digests</summary>'
     +'<p class="quiet">These identify the exact fixed task text in execution order, not the runtime’s system wrapper or any model answer.'
     +(roster?'':' This receipt uses the recorded task IDs.')+'</p><dl class="tuning-fingerprint">'
-    +digests.map((digest,index)=>'<div><dt>'+esc(roster?.[index]?.label??liveTasks[index][0])
+    +digests.map((digest,index)=>'<div><dt>'+esc(roster?.[index]?.label??policy[index][0])
       +'</dt><dd><code>'+esc(digest)+'</code></dd></div>').join("")+'</dl></details>';
 }
 function reportScore(report) {
@@ -129,6 +131,21 @@ function reportScore(report) {
     report.identity.effectiveContextTokens!==report.identity.requestedContextTokens||report.refusedContextTokens!==null)return null;
   return report.cases.reduce((result,c)=>c.reading&&result
     ?[result[0]+c.reading.score.passed,result[1]+c.reading.score.checks]:null,[0,0]);
+}
+export function validArtifact(identity,taskId,reading) {
+  const required=identity.fixedWorkload?.schema===liveSchema&&taskId==="watertight-obj"&&reading.score?.passed===4;
+  if(!required)return reading.artifact===undefined;
+  const a=reading.artifact;
+  // Native history validates the geometry and exact SHA-256. The renderer
+  // accepts bounded printable data and escapes the body as text.
+  if(a?.format!=="wavefrontObj"||!hash(a.sha256)||!int(a.bytes,1,1024)||typeof a.content!=="string"||
+    a.content.length!==a.bytes||!/^[\x20-\x7e\r\n\t]+$/.test(a.content)||/\r(?!\n)/.test(a.content))return false;
+  const lines=a.content.split(/\r?\n/);
+  if(lines.at(-1)==="")lines.pop();
+  const body=lines.map(line=>line.trim()).filter(Boolean);
+  return lines.length<=32&&body.length===14&&body.every((line,index)=>index<8?
+    /^v[ \t]+[+-]?\d+[ \t]+[+-]?\d+[ \t]+[+-]?\d+$/.test(line):
+    /^f[ \t]+\d+[ \t]+\d+[ \t]+\d+[ \t]+\d+$/.test(line));
 }
 function validReport(report) {
   const id=report?.identity,policy=id&&fixedPolicy(id);
@@ -154,7 +171,7 @@ function validReport(report) {
     const [taskId,,checks]=policy[index%policy.length];
     if(c?.taskId!==taskId||c.repeat!==Math.floor(index/policy.length)+1)return false;
     const n=c.reading;if(n===null)return !complete&&Object.hasOwn(issues,c.unavailable);
-    return c.unavailable===null&&n?.score?.checks===checks&&int(n?.score?.passed,0,checks)&&
+    return c.unavailable===null&&n?.score?.checks===checks&&int(n?.score?.passed,0,checks)&&validArtifact(id,taskId,n)&&
       id.effectiveContextTokens!==null&&int(n.inputTokens,1,id.effectiveContextTokens-outputBudget-1)&&int(n.outputTokens,1,outputBudget-1)&&
       int(n.firstTextUs,1,45000000)&&int(n.elapsedUs,n.firstTextUs,45000000);
   });
@@ -207,6 +224,13 @@ function rankEntry(run,anchor) {
     '<div><dt>Model repository revision</dt><dd>'+esc(variant?.revision??"Not recorded in this receipt")+
     '</dd></div><div><dt>Model receipt SHA-256</dt><dd>'+esc(run.modelSha256)+'</dd></div></dl></details></li>';
 }
+export function artifactDetails(artifact,receipt,round) {
+  if(!artifact)return "";
+  return '<details'+historyPart(receipt&&"artifact:"+receipt+":"+round)+'><summary>Verified OBJ body · '+artifact.bytes+' ASCII bytes</summary>'+
+    '<p class="quiet">Structural box checks only. This body is retained inside the local receipt, not rendered or exported as a separate file.</p>'+
+    '<dl class="tuning-fingerprint"><div><dt>Body SHA-256</dt><dd><code>'+esc(artifact.sha256)+
+    '</code></dd></div></dl><pre class="output">'+esc(artifact.content)+'</pre></details>';
+}
 function detail(report,description,receipt=null,roster=null) {
   const score=reportScore(report);
   const ids=Array.from(new Set(report.cases.map(row=>row.taskId)));
@@ -224,10 +248,10 @@ function detail(report,description,receipt=null,roster=null) {
       return '<li><strong>'+esc(label)+'</strong><br>Request time: '+esc(summarize(samples.map(s=>s.elapsedUs)))+
       '<br>First text: '+esc(summarize(samples.map(s=>s.firstTextUs)))+'<ul>'+rows.map(c=>'<li>Round '+c.repeat+': '+
         (c.reading?c.reading.score.passed+" / "+c.reading.score.checks+" checks; "+c.reading.inputTokens+" input and "+c.reading.outputTokens+" output tokens":
-          esc(issues[c.unavailable]??"No usable reading"))+'</li>').join("")+'</ul></li>';
+          esc(issues[c.unavailable]??"No usable reading"))+artifactDetails(c.reading?.artifact,receipt,c.repeat)+'</li>').join("")+'</ul></li>';
     }).join("")+'</ul></details>':"")
     +'<details'+historyPart(receipt&&"identity:"+receipt)+'><summary>Reproducibility identity</summary><dl class="tuning-fingerprint evaluation-identity">'+[
-      ["Recorded workload",report.identity.fixedWorkload?"10-task suite with simulated preview recovery":"Legacy nine-task suite"],
+      ["Recorded workload",report.identity.fixedWorkload?.schema===liveSchema?"10-task suite with restricted OBJ and simulated preview recovery":report.identity.fixedWorkload?"Prior 10-task suite with JSON box and simulated preview recovery":"Legacy nine-task suite"],
       ["Suite SHA-256",report.identity.suiteSha256],["Pinned runtime source revision",report.identity.sourceRevision],
       ["Runtime SHA-256",report.identity.runtimeSha256],["Model receipt SHA-256",report.identity.modelSha256],
       ["Model repository revision",report.modelVariant?.revision??"Not recorded in this receipt"],
@@ -240,7 +264,7 @@ function detail(report,description,receipt=null,roster=null) {
       ["Matching live context (tokens)",report.identity.effectiveContextTokens===null?"Not verified":String(report.identity.effectiveContextTokens)],
       ["Refused live context (tokens)",report.refusedContextTokens===null?"No capacity mismatch reported":String(report.refusedContextTokens)]
     ].map(([key,value])=>'<div><dt>'+key+'</dt><dd>'+esc(value)+'</dd></div>').join("")+'</dl>'
-    +inputDigestDetails(report.identity.fixedWorkload?.inputSha256,roster,receipt)+'</details>';
+    +inputDigestDetails(report.identity.fixedWorkload?.inputSha256,roster,receipt,fixedPolicy(report.identity))+'</details>';
 }
 
 function shell() {
@@ -315,7 +339,7 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
       '<p class="quiet evaluation-model-proof">Model repository revision: '+esc(plan.modelVariant.revision)+
       '</p><p>'+esc(plan.target.runtime)+" · "+esc(framing[plan.framing])+'</p><p>'+plan.requests+' measured requests: '+
       plan.tasksPerRound+' tasks × '+plan.repeats+' rounds, plus one unscored warm-up. Reserve '+plan.outputTokenBudgetPerRequest+
-      ' output tokens per request, plus the runtime’s final reserved context token. The app checks the effective context after starting the reviewed worker. Allow about '+Math.ceil(plan.maxOperationSeconds/60)+' minutes for the reviewed request budget; local verification or cleanup may take longer. Starting it may use significant memory.</p>'+
+      ' output tokens per request, plus the runtime’s final reserved context token. The app checks the effective context after starting the reviewed worker. Allow about '+Math.ceil(plan.maxOperationSeconds/60)+' minutes for the reviewed request budget; local verification or cleanup may take longer. Starting it may use significant memory. Fully validated bounded OBJ text is retained with its digest in the local receipt; rejected OBJ responses and all other model answers are not kept. The app never renders or executes the generated body.</p>'+
       '<p class="quiet">The Agentic task scores a text plan for recovering a simulated artifact preview. No tools are called, no preview is opened, and model-generated HTML and code are not rendered or run.</p>'+
       '<details><summary>Review the '+plan.tasksPerRound+' fixed tasks and checks</summary>'+listTasks(plan.tasks)
       +inputDigestDetails(plan.tasks.map(task=>task.inputSha256),plan.tasks)+'</details>'+
@@ -354,7 +378,7 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
     const pageWarning=page.excludedReceipts?exclusion(page.excludedReceipts," on this page"):"";
     const rankWarning=rank?.excludedReceipts?exclusion(rank.excludedReceipts,"")+
       " Their comparison scope is unknown.":"";
-    panel.innerHTML='<h3 id="eval-history-title" tabindex="-1">Local evaluation history</h3><p class="quiet">Recipes and raw answers are not saved. The receipt stores exact run identity, rubric checks, timings and observed worker memory.</p>'+
+    panel.innerHTML='<h3 id="eval-history-title" tabindex="-1">Local evaluation history</h3><p class="quiet">The receipt stores exact run identity, rubric checks, timings and observed worker memory. Only fully verified bounded OBJ bodies are retained; other raw answers and recipes are not.</p>'+
       '<p id="eval-history-freshness" role="status" class="quiet"></p><div id="eval-history-refresh-actions" class="actions" hidden>'+
       button("history-refresh","Refresh this history view")+'</div>'+
       (pageWarning?'<p>'+esc(pageWarning)+'</p>':"")+
@@ -425,11 +449,11 @@ export function createModelEvaluation({invoke,channel,announce=()=>{},changed=()
     try{
       if(failure)throw failure.cause;
       const s=value?.suite,p=value?.page;
-      const live=s?.version===liveVersion,policy=live?liveTasks:s?.version===legacyVersion?legacyTasks:null;
-      if(!policy||!hash(s.sha256)||!matchRoster(s.tasks,policy,live)||
+      const live=s?.version===liveVersion,prior=s?.version===priorVersion,policy=live?liveTasks:prior?priorTasks:s?.version===legacyVersion?legacyTasks:null;
+      if(!policy||!hash(s.sha256)||!matchRoster(s.tasks,policy,live||prior)||
         !Array.isArray(p?.reports)||p.reports.length>12||!p.reports.every(report=>validReport(report)&&
           (report.identity.suiteSha256!==s.sha256||
-           (live?matchInputs(report.identity,s.tasks):report.identity.fixedWorkload===undefined)))||
+           (live||prior?matchInputs(report.identity,s.tasks,live?liveSchema:"agenticTenV2"):report.identity.fixedWorkload===undefined)))||
         !int(p.excludedReceipts,0,12-p.reports.length)||
         !(p.before===null||historyId(p.before))||
         !(p.comparisonIssue===null||Object.hasOwn(comparisonIssues,p.comparisonIssue)))throw new Error("The local history did not return verified receipts.");

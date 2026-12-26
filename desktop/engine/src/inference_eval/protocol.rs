@@ -27,10 +27,12 @@ pub enum CaseFailure {
     Canceled,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Reading {
     pub score: Score,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<super::ArtifactEvidence>,
     pub input_tokens: u32,
     pub output_tokens: u32,
     pub first_text_us: u64,
@@ -138,6 +140,7 @@ impl Completion {
         }
         Ok(Reading {
             score: task.score(&self.response),
+            artifact: task.artifact(&self.response),
             input_tokens: input,
             output_tokens: output,
             first_text_us: first,

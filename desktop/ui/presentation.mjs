@@ -2,7 +2,7 @@ import {esc} from "./text.mjs";
 import {componentSummary} from "./reports.mjs";
 import {chapter,inferenceCleanupInstruction,inferenceRestartInstruction,guideControls,controlRoom,noActivity,firstAnswerLink,hostGuideStorage} from "./workbench.mjs";
 export {esc};
-export const routes = ["overview", "components", "checks", "guide", "first-answer", "core-setup", "preferences", "models", "marketplace", "services", "playground", "tuning"];
+export const routes = ["overview", "components", "checks", "guide", "first-answer", "core-setup", "training-data", "preferences", "models", "marketplace", "services", "playground", "tuning"];
 
 const paths = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.3"/><rect x="14" y="3" width="7" height="7" rx="1.3"/><rect x="3" y="14" width="7" height="7" rx="1.3"/><rect x="14" y="14" width="7" height="7" rx="1.3"/>',
@@ -138,7 +138,7 @@ export function overview(state, targetMarkup="", activity=overviewActivity(state
       +'<button type="button" class="button ghost" data-action="cancel" id="overview-cancel-check"'
       +(stop?' aria-disabled="'+stop.pending+'"':' hidden')+'>'+(stop?.label??"Cancel check")+'</button>',
     browseMarkup:go("Browse components","components","ghost","arrow")+'<a id="overview-owner-runtime" class="button secondary" href="#components"'+
-      (state.startup==="ready"&&state.platform==="linux"&&state.sandbox==="native"&&state.nativeInferenceSupported===true?'':' hidden')+'>Set up local inference</a><a id="overview-core-setup" href="#core-setup" class="button secondary"'+(nativeCoreSetup(state)?'':' hidden')+'>Prepare a Python workspace</a>',refreshMarkup:refresh(state),targetMarkup});
+      (state.startup==="ready"&&state.platform==="linux"&&state.sandbox==="native"&&state.nativeInferenceSupported===true?'':' hidden')+'>Set up local inference</a><a id="overview-core-setup" href="#core-setup" class="button secondary"'+(nativeCoreSetup(state)?'':' hidden')+'>Check or prepare Core</a>',refreshMarkup:refresh(state),targetMarkup});
 }
 
 function categoryInfo(value) {
@@ -319,7 +319,7 @@ function guideBody(state, step, installDefault) {
     const link='<div class="actions">'+coreLink+'</div>';
     if(step===0)return '<p class="quiet">This desktop app works on your Linux computer. You can prepare a Python workspace or set up the supported local inference runtime without first installing the command-line app.</p><ul id="guide-platform-list"><li>Opening the guide changes nothing. Each supported setup step shows its own review, outcome and next check.</li></ul>';
     if(step===1)return '<p class="quiet">For Python tools, check whether you can prepare the separate named workspace <code>desktop-workspace</code>. Desktop uses local Python and does not change your global environment.</p>'+link+'<p class="small-copy">For text inference, the First Answer walkthrough prepares Rusty Llama separately; Python setup is not required.</p>'+firstAnswerLink;
-    if(step===2)return '<p class="quiet">Check the exact component you intend to use. A prepared Python workspace is not a GPU or package test. In older CLI reports, “ML Stack Core” refers to a legacy Python wrapper, not to all the modern tools.</p>'+link+'<div class="actions">'+go("Go to checks","checks","ghost","pulse")+'</div>';
+    if(step===2)return '<p class="quiet">Check the exact component you intend to use. A prepared Python workspace is not a GPU or package test. In older CLI reports, “ML Stack Core” refers to a legacy Python wrapper, not to all the modern tools.</p><div class="actions"><a class="button secondary" href="#core-setup">Check Core components</a>'+go("Go to checks","checks","ghost","pulse")+'</div>';
     return '<p class="quiet">Prepare Python for Python-based tools, or follow First Answer for a local model. Review and confirm each change in the app. Neither step installs the whole ROCm stack.</p>'+link+'<p class="small-copy">Other components may not yet have a native installer. The separate command-line application remains available for those workflows.</p>';
   }
   switch (step) {

@@ -10,7 +10,7 @@ use workload::FixedWorkload;
 
 pub use history::{History, HistoryPage, HistoryRequest, SaveState};
 pub use protocol::{CaseFailure, Framing, Reading};
-pub use tasks::{Category, Score};
+pub use tasks::{ArtifactEvidence, ArtifactFormat, Category, Score};
 
 use crate::model_store::ModelVariantProvenance;
 use crate::{
@@ -27,7 +27,7 @@ use tokio::{sync::watch, time::Instant};
 const MIN_CONTEXT: u32 = protocol::OUTPUT_TOKENS + 2;
 const START_SECONDS: u64 = 90;
 const REPEATS: [u8; 2] = [2, 3];
-const VERSION: &str = "rusty-local-eval/2";
+const VERSION: &str = "rusty-local-eval/3";
 pub fn suite() -> Suite {
     Suite {
         version: VERSION,
@@ -255,13 +255,15 @@ impl Report {
             .iter()
             .enumerate()
             .try_fold((0u16, 0u16), |(a, b), (i, c)| {
-                let score = c.reading?.score;
+                let reading = c.reading.as_ref()?;
+                let score = reading.score;
                 let (id, checks, repeat) = self.identity.position(i);
                 if c.task_id != id
                     || usize::from(c.repeat) != repeat
                     || c.unavailable.is_some()
                     || score.checks != checks
                     || score.passed > checks
+                    || !self.identity.valid_artifact(id, reading)
                 {
                     return None;
                 }
@@ -756,6 +758,7 @@ mod tests {
                 passed: task.maximum(),
                 checks: task.maximum(),
             },
+            artifact: task.artifact(tasks::VALID_OBJ),
             elapsed_us: 7,
             first_text_us: 4,
             input_tokens: 80,
