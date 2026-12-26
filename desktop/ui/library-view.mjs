@@ -1,6 +1,6 @@
 // One connected list and one inspector per mounted library. The inspector
 // docks beside the list on wide windows and moves below the chosen row on
-// compact windows. No duplicate details, hidden route cache or timer.
+// compact windows. No duplicate details, connected off-route copy or timer.
 import {esc} from "./presentation.mjs";
 
 const sideBySide = "(min-width: 1150px)";
@@ -58,7 +58,7 @@ class LibraryRow {
   }
 }
 
-export function createLibrary(root, details, detailChanged = null) {
+export function createLibrary(root, details, detailChanged = null, retained = null) {
   const list=root.querySelector("#catalog-list");
   const empty=root.querySelector("#catalog-empty");
   const tally=root.querySelector("#library-results-count");
@@ -67,14 +67,23 @@ export function createLibrary(root, details, detailChanged = null) {
   const dock=root.querySelector(".library-inspector-dock");
   const media=matchMedia(sideBySide);
   const controller=new AbortController();
-  const inspector=document.createElement("section");
-  inspector.className="library-inspector";
-  inspector.id="library-inspector";
-  inspector.setAttribute("aria-labelledby","library-inspector-title");
-  dock.append(inspector);
-  const rows=new Map();
-  let opened=null, body="";
-  let optionsKey="", appliedTerm="", appliedCategory="", visible=0, filterDirty=false;
+  // A retained shell is accepted only after the caller remounts its exact
+  // nodes. A fresh controller owns every listener, never the previous visit.
+  if (retained && (retained.list!==list || retained.search!==search ||
+      retained.category!==category || retained.dock!==dock || retained.inspector.parentNode!==dock)) {
+    throw new Error("Retained component library does not match its mounted nodes");
+  }
+  const inspector=retained?.inspector??document.createElement("section");
+  if (!retained) {
+    inspector.className="library-inspector";
+    inspector.id="library-inspector";
+    inspector.setAttribute("aria-labelledby","library-inspector-title");
+    dock.append(inspector);
+  }
+  const rows=retained?.rows??new Map();
+  let opened=null, body=retained?.body??"";
+  let optionsKey=retained?.optionsKey??"", appliedTerm="", appliedCategory="",
+    visible=retained?rows.size:0, filterDirty=false;
 
   function dockInspector() {
     const row=rows.get(opened)?.card;
@@ -233,6 +242,15 @@ export function createLibrary(root, details, detailChanged = null) {
       }
     },
     refreshDetail:paintDetail,
+    retentionSnapshot() {
+      // Only an unfiltered, unselected shell with a blank inspector is
+      // eligible. This contains nodes and row facts, not an active listener,
+      // owner callback, open inspector, timer or pending action.
+      if (opened || inspector.parentNode!==dock || filterDirty || appliedTerm || appliedCategory ||
+          search.value || category.value || visible!==rows.size || !rows.size ||
+          list.querySelector("input:checked")) return null;
+      return {list,search,category,dock,inspector,rows,body,optionsKey};
+    },
     dispose() {
       controller.abort();
       media.removeEventListener("change",dockInspector);

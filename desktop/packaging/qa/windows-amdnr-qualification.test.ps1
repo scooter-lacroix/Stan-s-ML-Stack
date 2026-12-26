@@ -212,7 +212,8 @@ Assert-QualificationCase ($nativeClosure -cmatch '\[RustyAmdNrQaNative\]::HasClo
 # a Windows provider exposing a suitable writable Edit at runtime.
 $selectors=@('Resolve-QualificationShellMatch','Get-QualificationFileLeafNames',
     'Resolve-QualificationShellFilename','Test-QualificationShellSaveDefault','Get-QualificationShellFixturePath',
-    'Test-QualificationCanonicalPickerEligibility')
+    'Test-QualificationCanonicalPickerEligibility','Test-QualificationNamedSaveEligibility',
+    'Resolve-QualificationNamedSaveMatch')
 $selection=Import-QualificationDefinitions 'windows-amdnr-shell-picker.ps1' $selectors
 . ([scriptblock]::Create($selection -join [Environment]::NewLine))
 
@@ -266,6 +267,63 @@ $wrong=$missing.Clone(); $wrong.idOtherRoles=2
 Assert-QualificationCase (Test-QualificationCanonicalPickerEligibility $wrong) $false
 $wrong.idMatches=0; $wrong.idOtherRoles=0
 Assert-QualificationCase (Test-QualificationCanonicalPickerEligibility $wrong) $false
+
+
+# Save-only observed provider: exactly one named Text paired with one Pane
+# with native ComboBox handle. The pure match never calls native Windows.
+$saveOutline=@{idMatches=0;idOtherRoles=0;idEditRoles=0;idComboRoles=0;exactVisibleLabels=1;
+    labelledOwnedAnchors=0;linkedEdits=0;readableMatches=0;writableMatches=0}
+Assert-QualificationCase (Test-QualificationNamedSaveEligibility $saveOutline) $true
+foreach ($key in @('idMatches','idOtherRoles','idEditRoles','idComboRoles','labelledOwnedAnchors',
+        'linkedEdits','readableMatches','writableMatches')) {
+    $changed=$saveOutline.Clone(); $changed[$key]=1
+    Assert-QualificationCase (Test-QualificationNamedSaveEligibility $changed) $false
+}
+foreach ($count in @(0,2)) {
+    $changed=$saveOutline.Clone(); $changed.exactVisibleLabels=$count
+    Assert-QualificationCase (Test-QualificationNamedSaveEligibility $changed) $false
+}
+Assert-QualificationCase (Test-QualificationNamedSaveEligibility $null) $false
+$label=@{Node='owned-label';Name='PFM filename:';Role='ControlType.Text';Eligible=$true;Label=$null;NativeHandle=[IntPtr]::Zero}
+$pane=@{Node='owned-pane';Name='PFM filename:';Role='ControlType.Pane';Eligible=$true;Label='owned-label';NativeHandle=[IntPtr]11}
+$pair=Resolve-QualificationNamedSaveMatch @($label,$pane)
+Assert-QualificationCase ($pair.Pane -ceq 'owned-pane' -and $pair.Label -ceq 'owned-label' -and
+    $pair.NativeHandle -eq [IntPtr]11) $true
+Assert-QualificationCase ($null -eq (Resolve-QualificationNamedSaveMatch @($label))) $true
+Assert-QualificationCase ($null -eq (Resolve-QualificationNamedSaveMatch @($label,$pane,$pane))) $true
+foreach ($change in @(@{Key='Eligible';Value=$false},@{Key='Name';Value='PFM filename'},
+        @{Key='Label';Value='foreign-label'},@{Key='Label';Value=$null},@{Key='NativeHandle';Value=[IntPtr]::Zero},
+        @{Key='NativeHandle';Value=$null},@{Key='Role';Value='ControlType.Edit'},@{Key='Node';Value='owned-label'})) {
+    $changed=$pane.Clone(); $changed[$change.Key]=$change.Value
+    Assert-QualificationCase ($null -eq (Resolve-QualificationNamedSaveMatch @($label,$changed))) $true
+}
+$foreignLabel=$label.Clone(); $foreignLabel.Eligible=$false
+Assert-QualificationCase ($null -eq (Resolve-QualificationNamedSaveMatch @($foreignLabel,$pane))) $true
+$saveProof=[IntPtr[]]@(11,12,71,72)
+Assert-QualificationCase ([RustyAmdNrQaNative]::PickerSameNamedSaveProof($saveProof,$saveProof)) $true
+for ($i=0;$i -lt $saveProof.Length;$i++) {
+    $changed=[IntPtr[]]$saveProof.Clone(); $changed[$i]=[IntPtr]99
+    Assert-QualificationCase ([RustyAmdNrQaNative]::PickerSameNamedSaveProof($changed,$saveProof)) $false
+    $changed[$i]=[IntPtr]::Zero
+    Assert-QualificationCase ([RustyAmdNrQaNative]::PickerSameNamedSaveProof($changed,$changed)) $false
+}
+$duplicate=[IntPtr[]]@(11,11,71,72)
+Assert-QualificationCase ([RustyAmdNrQaNative]::PickerSameNamedSaveProof($duplicate,$duplicate)) $false
+$leaf='rusty-mix-output.pfm'; $full='C:\synthetic-fixture\rusty-mix-output.pfm'
+foreach ($value in @($leaf,$full)) {
+    Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSaveValueEquals($value,$leaf,$full)) $true
+}
+foreach ($value in @('','rusty-mix-output.pfm.exe','RUSTY-MIX-OUTPUT.PFM',
+        'C:\other\rusty-mix-output.pfm','rusty-mix-output.pfm ')) {
+    Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSaveValueEquals($value,$leaf,$full)) $false
+}
+Assert-QualificationCase ($null -eq [RustyAmdNrQaNative]::ResolveNamedSavePicker([IntPtr]::Zero,[IntPtr]::Zero,0,
+    'Save as a new RGB PFM (no overwrite)',[IntPtr]::Zero)) $true
+Assert-QualificationCase ($null -eq [RustyAmdNrQaNative]::ResolveNamedSavePicker([IntPtr]11,[IntPtr]12,71,
+    'Choose the reference PFM before denoising',[IntPtr]13)) $true
+Assert-QualificationCase ([RustyAmdNrQaNative]::InvokeNamedSavePicker([IntPtr]::Zero,[IntPtr]::Zero,0,
+    'Save as a new RGB PFM (no overwrite)',$saveProof,$leaf,$full)) 0
+Assert-QualificationCase ([RustyAmdNrQaNative]::ObserveNamedSavePickerTransition([IntPtr]::Zero,[IntPtr]::Zero,0,$saveProof,2)) $false
 
 $opened='reference-4bb44cf2c67444efb939e274aaec258f.pfm'
 $names=Get-QualificationFileLeafNames $opened

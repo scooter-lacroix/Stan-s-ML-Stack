@@ -261,3 +261,35 @@ fn failure_and_abandoned_operation_drop_lease_without_data_or_path_in_error() {
     drop(next);
     assert!(controller.begin_recheck(view, "b", "c".into()).is_err());
 }
+
+#[test]
+fn training_manifest_review_is_view_bound_and_does_not_consume_until_admission() {
+    let (_tmp, path) = fixture();
+    let (_lifetime, view) = watch::channel(false);
+    let (_other, foreign) = watch::channel(false);
+    let controller = Arc::new(Controller::default());
+    let receipt = check(&controller, &view, &path, "held");
+    let facts = controller.review_manifest(&view, "held").unwrap();
+    assert_eq!(facts.sha256(), receipt.sha256);
+    assert_eq!(
+        controller.review_manifest(&foreign, "held").err(),
+        Some(Error::Stale)
+    );
+    assert_eq!(
+        controller.review_manifest(&view, "other").err(),
+        Some(Error::Stale)
+    );
+    let (lease, data) = controller
+        .begin_recheck(view.clone(), "held", "attempt".into())
+        .unwrap();
+    assert_eq!(data.manifest(), &facts);
+    assert_eq!(
+        controller.review_manifest(&view, "held").err(),
+        Some(Error::Busy)
+    );
+    drop(lease);
+    assert_eq!(
+        controller.review_manifest(&view, "held").err(),
+        Some(Error::Stale)
+    );
+}

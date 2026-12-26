@@ -15,7 +15,7 @@ const fixedChrome = window.matchMedia("(min-width: 791px)");
 const modal = document.getElementById("confirmation");
 const announcement = document.getElementById("announcement");
 const routeTitles = Object.freeze({
-  overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup","first-answer":"Your first local answer","core-setup":"Core environment setup","training-data":"Prepare training data",preferences:"Preferences",models:"Model library",
+  overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup","first-answer":"Your first local answer","core-setup":"Core environment setup","training-data":"Local model training",preferences:"Preferences",models:"Model library",
   marketplace:"Model marketplace",services:"Inference services",playground:"Playground",tuning:"Benchmark & Tune"
 });
 const oldGuideKey = "rusty-stack.guide.v1";
@@ -106,6 +106,11 @@ function onWorkspaceInteraction(event) {
   // Never revive a pressed or previously focused in-view control on a later
   // visit. A fresh mount is deliberately required after interacting here.
   if (renderedRoute==="overview" && event.target!==view && view.contains(event.target)) overviewTouched=true;
+  // A pressed control must not regain authority after departure and return.
+  // Ordinary keyboard typing in the neutral filter fields may reuse the shell
+  // only after both filters are empty; pressing anywhere discards it.
+  if (renderedRoute==="components" && event.target!==view && view.contains(event.target) &&
+      (event.type==="pointerdown" || !["catalog-search","catalog-category"].includes(event.target.id))) catalogTouched=true;
   if(!inferenceNav.contains(event.target)) dismissInference();
 }
 document.addEventListener("pointerdown",onWorkspaceInteraction);
@@ -215,6 +220,7 @@ function refocus(saved) {
 
 let renderedRoute = null, routeVisit = 0;
 let parkedOverview=null,overviewTouched=false;
+let parkedCatalog=null,catalogTouched=false;
 let guideStep, guideScope, guideCheckpoint, guideLessonSaveFailed, firstAnswerPresentation, firstAnswerGuide, firstAnswerLoad, mountFirstAnswerDependencies, firstAnswerControls;
 let guideRetry=null;
 let catalogMount = null;
@@ -231,7 +237,7 @@ function syncCoreSetup(){
         +'<section class="surface summary" id="core-python-workspace" aria-label="Named Python workspace"><p role="status">Opening workspace controls…</p></section>'
         :'<section class="surface summary"><h2>Python workspace setup is unavailable here</h2><p>This in-app preparation is for the supported native Linux package. It does not run on Windows, WSL, or the Flatpak host.</p></section>')
       +'<div class="actions"><a href="#guide">Back to guided setup</a> · <a href="#components">Browse components</a> · <a href="#first-answer">First-answer walkthrough</a>'
-      +(trainingDataSupported()?' · <a href="#training-data">Prepare training data</a>':'')+'</div>';
+      +(trainingDataSupported()?' · <a href="#training-data">Local model training</a>':'')+'</div>';
   }
   if(!supported)return;
   const slot=view.querySelector("#core-python-workspace"),inventory=view.querySelector("#core-inventory");
@@ -251,29 +257,33 @@ function syncCoreSetup(){
     }
   },()=>{coreLoadError=true;if(state.view==="core-setup"&&routeFromLocation()==="core-setup")syncCoreSetup();});
 }
-let trainingDataController=null,trainingDataModule=null,trainingDataKey=null,trainingDataLoadError=false;
+let trainingDataController=null,trainingRunController=null,trainingDataModule=null,trainingDataKey=null,trainingDataLoadError=false;
 function trainingDataSupported(){
   return state.startup==="ready"&&state.platform==="linux"&&state.sandbox==="native"&&state.nativeTrainingDataSupported;
 }
 function syncTrainingData(){
   const supported=trainingDataSupported(),key=supported?"supported":state.startup==="loading"?"loading":"unavailable";
   if(renderedRoute!=="training-data"||trainingDataKey!==key){
-    trainingDataController?.attach(null);trainingDataKey=key;
-    view.innerHTML=chapter("05","Guided setup / training data","Prepare training data",
-      "Validate a local dataset before future trainer integration. This step does not start training.")
-      +(supported?'<section class="surface summary" id="training-data" aria-label="Dataset preparation"><p role="status">Opening dataset controls…</p></section>'
-      :'<section class="surface summary"><h2>Dataset preparation unavailable</h2><p>This read-only preparation is supported by the native Linux x86-64 app. It does not run on Windows, WSL or Flatpak.</p></section>')
+    trainingDataController?.attach(null);trainingRunController?.attach(null);trainingDataKey=key;
+    view.innerHTML=chapter("05","Guided setup / training","Local model training",
+      "Review local dataset bytes, verify the supported training recipe, and start or resume a native job.")
+      +(supported?'<section class="surface summary" id="training-data" aria-label="Dataset preparation"><p role="status">Opening dataset controls…</p></section><section class="surface summary" id="training-run" aria-label="Native model training"><p role="status">Opening training controls…</p></section>'
+      :'<section class="surface summary"><h2>Dataset preparation unavailable</h2><p>Dataset preparation and the supported native training recipe are available in the Linux x86-64 app. It does not run on Windows, WSL or Flatpak.</p></section>')
       +'<div class="actions"><a href="#core-setup">Back to Core setup</a></div>';
   }
   if(!supported)return;
   const slot=view.querySelector("#training-data");
-  if(trainingDataController){trainingDataController.attach(slot);return;}
+  if(trainingDataController){trainingDataController.attach(slot);trainingRunController.attach(view.querySelector("#training-run"));return;}
   if(trainingDataLoadError){slot.textContent="Dataset controls could not load. Reopen the app to try again.";return;}
-  trainingDataModule??=import("./training-data.mjs").then(module=>{
-    trainingDataController=module.createTrainingData({invoke,channel:()=>new window.__TAURI__.core.Channel(),
-      owns:node=>trainingDataSupported()&&ownsCurrentControl(node,"training-data"),interactive:()=>!modal.open});
-    if(state.view==="training-data"&&routeFromLocation()==="training-data"&&trainingDataSupported())
+  trainingDataModule??=Promise.all([import("./training-data.mjs"),import("./training-run.mjs")]).then(([data,run])=>{
+    const controls={invoke,channel:()=>new window.__TAURI__.core.Channel(),
+      owns:node=>trainingDataSupported()&&ownsCurrentControl(node,"training-data"),interactive:()=>!modal.open};
+    trainingRunController=run.createTrainingRun({...controls,consumeDataset:id=>trainingDataController.consume(id)});
+    trainingDataController=data.createTrainingData({...controls,onReceipt:receipt=>trainingRunController.setDataset(receipt)});
+    if(state.view==="training-data"&&routeFromLocation()==="training-data"&&trainingDataSupported()){
       trainingDataController.attach(view.querySelector("#training-data"));
+      trainingRunController.attach(view.querySelector("#training-run"));
+    }
   },()=>{trainingDataLoadError=true;if(state.view==="training-data"&&routeFromLocation()==="training-data")syncTrainingData();});
 }
 function attachOwner(slot) {
@@ -414,6 +424,16 @@ function parkOverview() {
   const nodes=Array.from(view.childNodes);
   if (!nodes.every((node,index)=>node.classList?.contains(overviewRoots[index]))) return null;
   return {nodes,target:state.observedTarget,evidence:state.evidenceRevision};
+}
+function parkCatalog() {
+  if (!canReuseOverview() || renderedRoute!=="components" || catalogTouched || ownerSlot ||
+      state.selected.size || state.query || state.category || noticeNode?.isConnected ||
+      catalogMount?.source!==state.catalog || view.childNodes.length!==1 ||
+      !view.firstChild.classList?.contains("component-library")) return null;
+  const retained=catalogMount.library.retentionSnapshot();
+  if (!retained) return null;
+  return {nodes:[view.firstChild],retained,source:state.catalog,target:state.observedTarget,
+    evidence:state.evidenceRevision,notice:catalogMount.notice};
 }
 function syncOverview() {
   if (renderedRoute!=="overview" && parkedOverview) {
@@ -706,7 +726,7 @@ function guideRetrySuccessor(active) {
 function render(quickCheckLauncher=null,navigating=false) {
   // Off-route evidence, Guide, catalog or activity updates must never
   // reveal a parked copy. Regular rendering retires it before any work.
-  if (!navigating) parkedOverview=null;
+  if (!navigating) parkedOverview=parkedCatalog=null;
   const active = document.activeElement;
   const saved = focusIdentity(active);
   let restoreGuideHeading=false, quickCheckFocus=null;
@@ -718,7 +738,7 @@ function render(quickCheckLauncher=null,navigating=false) {
   if (state.startup!=="loading") guideRetry=null;
   syncRail();
   if(state.view!=="core-setup"&&renderedRoute==="core-setup"){coreController?.attach(null);coreInventory?.attach(null);corePresentation=null;}
-  if(state.view!=="training-data"&&renderedRoute==="training-data"){trainingDataController?.attach(null);trainingDataKey=null;}
+  if(state.view!=="training-data"&&renderedRoute==="training-data"){trainingDataController?.attach(null);trainingRunController?.attach(null);trainingDataKey=null;}
   if (state.view!=="first-answer"&&firstAnswerControls){firstAnswerControls.dispose();firstAnswerControls=null;}
   if (state.view !== "checks") checksView.reset();
   if (state.view!=="checks" || nativeSelected()) operations.unmount();
@@ -810,6 +830,8 @@ function syncRoute(guideInstall=null) {
   windowsView?.leaveNativeReview();
   if (from==="overview" && next==="components") parkedOverview=parkOverview();
   else if (from!=="components" || next!=="overview") parkedOverview=null;
+  if (from==="components" && next==="overview") parkedCatalog=parkCatalog();
+  else if (from!=="overview" || next!=="components") parkedCatalog=null;
   state.view = next;
   ++routeVisit;
   view.setAttribute("aria-label",routeTitles[next]);
@@ -1070,7 +1092,14 @@ function legacyComponentDetails(entry) {
 
 function syncCatalog() {
   if (!catalogMount) {
-    view.innerHTML=libraryMarkup({
+    const parked=parkedCatalog;
+    parkedCatalog=null;
+    const reused=parked && canReuseOverview() && parked.target===state.observedTarget &&
+      parked.evidence===state.evidenceRevision && parked.source===state.catalog &&
+      !state.query && !state.category && !state.selected.size && !ownerSlot &&
+      parked.nodes.every(node=>node.parentNode===null);
+    if (reused) view.replaceChildren(...parked.nodes);
+    else view.innerHTML=libraryMarkup({
       description:"Find components in the bundled manifest, inspect requirements, and select updates to review.",
       searchLabel:"Search components",query:state.query,
       selection:'<div class="catalog-bar" id="catalog-bar">'+catalogBar(state)+'</div>',
@@ -1078,9 +1107,10 @@ function syncCatalog() {
     });
     const library=createLibrary(view,legacyComponentDetails,(inspector,item)=>{
       attachOwner(item?.id==="llama-cpp"?inspector.querySelector("#runtime-owner-setup"):null);
-    });
+    },reused?parked.retained:null);
+    catalogTouched=false;
     catalogMount={
-      library,rows:library.rows,source:null,notice:"",conflicted:false,
+      library,rows:library.rows,source:reused?parked.source:null,notice:reused?parked.notice:"",conflicted:false,
       status:view.querySelector("#catalog-status"),count:view.querySelector("#selection-count"),
       conflict:view.querySelector("#selection-conflict"),hiddenSelected:view.querySelector("#library-hidden-selected"),
       clear:view.querySelector('[data-action="clear"]'),review:view.querySelector('[data-terminal="update"]'),
@@ -1401,6 +1431,11 @@ document.addEventListener("click", event => {
 
 view.addEventListener("input", event => {
   const target = event.target;
+  if (target.id === "catalog-search" && state.platform==="linux" && state.sandbox==="native" &&
+      !ownsCurrentControl(target,"components")) {
+    if (catalogMount && target===view.querySelector("#catalog-search")) target.value=state.query;
+    return;
+  }
   if (target.id === "catalog-search" && nativeSelected()) { windowsView?.input(target.value); return; }
   if (target.id === "catalog-search") {
     state.query = target.value.slice(0,100);
@@ -1426,12 +1461,20 @@ view.addEventListener("change", event => {
     return;
   }
   if (target.id === "catalog-category") {
+    if (state.platform==="linux" && state.sandbox==="native" && !ownsCurrentControl(target,"components")) {
+      if (catalogMount && target===view.querySelector("#catalog-category")) target.value=state.category;
+      return;
+    }
     if (nativeSelected()) { windowsView?.category(target.value); return; }
     state.category = target.value;
     updateCatalogFilters();
   }
   const id = target.dataset.component;
   if (catalogMount?.rows.get(id)?.checkbox === target) {
+    if (state.platform==="linux" && state.sandbox==="native" && !ownsCurrentControl(target,"components")) {
+      target.checked=state.selected.has(id);
+      return;
+    }
     if (target.checked) state.selected.add(id);
     else state.selected.delete(id);
     validateCatalogSelection();

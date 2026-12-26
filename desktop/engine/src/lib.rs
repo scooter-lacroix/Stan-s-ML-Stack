@@ -18,6 +18,12 @@ mod process;
 mod terminal;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod training_dataset;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod training_identity;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod training_runner;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use training_identity::setup as training_setup;
 mod workstation_plan;
 #[cfg(any(windows, test))]
 mod wsl;

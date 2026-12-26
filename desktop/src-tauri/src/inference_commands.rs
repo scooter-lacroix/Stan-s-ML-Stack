@@ -13,6 +13,7 @@ pub(crate) mod training_data;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod training_data_controller;
 mod training_data_types;
+pub(crate) mod training_run;
 use self::file_checks::{CheckFailure, Kind};
 use self::lifecycle::{launch_intent, Activity, Exit, Hub, LaunchReview, ReviewKind};
 pub(crate) use self::{file_checks::Started as FileCheckStarted, lifecycle::ViewTicket};
@@ -128,6 +129,11 @@ pub(crate) struct InferenceCommands {
     local_serve: Arc<local_serve::Controller>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     training_data: Arc<training_data_controller::Controller>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    training_run: Arc<training_run::Controller>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    training_setup:
+        Arc<scoped_setup::Controller<rusty_stack_desktop_engine::training_setup::ReviewedSetup>>,
     chats: chat::Chats,
     file_checks: file_checks::FileChecks,
     evaluation_history: OnceCell<rusty_stack_desktop_engine::inference_eval::History>,
@@ -226,6 +232,8 @@ impl InferenceCommands {
             self.runtime_installer.retire_revoked();
             self.core_workspace.retire_revoked();
             self.training_data.retire_revoked();
+            self.training_run.retire_revoked();
+            self.training_setup.retire_revoked();
             self.local_serve.retire();
         }
     }
