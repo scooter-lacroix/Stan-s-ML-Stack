@@ -8,11 +8,11 @@ export function mountFirstAnswerDependencies(article,{invoke,channel,...ownershi
 import {esc} from "./text.mjs";
 import {chapter,firstAnswerPrompt} from "./workbench.mjs";
 
-function lesson(title,description,action,recoveryTitle="",recovery=[]) {
+function lesson(title,description,action,recoveryTitle="",recovery=[],extra="") {
   return '<li><div class="first-answer-lesson"><div><h2>'+title+'</h2><p>'+description+'</p></div>'+action+'</div>'
     +(recovery.length?'<details><summary>'+recoveryTitle+'</summary>'
       +recovery.map(paragraph=>'<p>'+paragraph+'</p>').join("")
-      +'</details>':'')+'</li>';
+      +'</details>':'')+extra+'</li>';
 }
 
 export function firstAnswerGuide({scope,enabled,unavailableReason,installSupported}) {
@@ -49,8 +49,8 @@ export function firstAnswerGuide({scope,enabled,unavailableReason,installSupport
         'Rusty llama.cpp is the program that runs the model. <strong>Refresh inventory</strong> only looks for files. <strong>Files found, not checked</strong> does not prove they match the expected build. Read the result below <strong>Verify runtime files</strong>, not the inventory badge. A file check does not test your GPU or tell you whether a model fits in memory.',
         'If the button is unavailable, read the status. Wait for an active benchmark or other operation to finish. If a service is running, choose <strong>Stop service</strong> when you are done using it, then verify.',
         installSupported?'If Rusty Llama says <strong>Not found</strong>, <a id="first-answer-install-runtime" href="#components">open the Rusty Llama installer</a>. Check this computer, review the download and destination, and choose Install reviewed release. Existing component files are never replaced. Return to Services and verify; installing the archive does not install its ROCm system dependencies.':'If Rusty Llama is missing, reopen the packaged application to check which setup actions are available. No files will be installed by this guide.',
-        'If matching files or system libraries change, return here and choose <strong>Check runtime dependencies</strong> again. If dependencies cannot be confirmed, stop this walkthrough without downloading a model. You can still browse the Model library separately.'
-      ])
+        'Review matching ROCm packages below when the loader reports missing or incompatible dependencies. Package review is read-only; choose <strong>Check runtime dependencies</strong> again after the exact libraries are available. You can still browse the Model library separately.'
+      ],'<section class="surface summary" data-rocm-plan aria-label="Matching ROCm dependency review"><p role="status">Opening dependency review controls…</p></section>')
     +lesson("Pick a small instruction model",
       "Start with a public model marked <strong>Instruct</strong> by its publisher. Review its license and a smaller <strong>GGUF</strong> variant. GGUF is the format for the local model files. Quantization uses fewer bits to store weights; smaller files cost less disk space but may trade away quality. File size is not the full memory requirement.",
       '<div class="first-dependency-panel">'+modelSetupMarkup+'<p>New to Marketplace? Open <strong>Small instruction model example</strong> there for a search you can review before submitting.</p><p>Prefer to browse first? <a href="#marketplace">Browse models without a runtime check</a>. This won’t start a service.</p></div>',"If you have a model or the download stops",
