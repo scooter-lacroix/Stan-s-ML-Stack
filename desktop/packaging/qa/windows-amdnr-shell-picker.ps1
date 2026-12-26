@@ -293,8 +293,10 @@ function Confirm-QualificationNamedSavePicker($Dialog,$Previous) {
 
 function Assert-QualificationNamedSaveDefault($Dialog,$Proof,[string] $Leaf,[string] $Path) {
     Confirm-QualificationNamedSavePicker $Dialog $Proof
-    if (-not [RustyAmdNrQaNative]::NamedSaveDefaultMatches($window,$Dialog.Handle,$app.Id,$Dialog.Title,
-            $Proof.Native,$Leaf,$Path)) { throw 'native-shell-save-default-unverified' }
+    $disposition=[RustyAmdNrQaNative]::NamedSaveDefaultDisposition($window,$Dialog.Handle,$app.Id,$Dialog.Title,
+        $Proof.Native,$Leaf,$Path)
+    $script:receipt.filePicker.saveDefaultRead=$disposition
+    if (-not [RustyAmdNrQaNative]::IsNamedSaveReadMatch($disposition)) { throw 'native-shell-save-default-unverified' }
 }
 
 function Read-QualificationShellEditOutline($Dialog) {
@@ -634,7 +636,7 @@ function Use-QualificationShellPicker {
     $save=$Title -ceq $PickerContract.output
     $script:receipt.filePicker=[ordered]@{
         state='owned-dialog-pending'; filenameProvider=$null; canonicalNative=$false; canonicalSaveLabel=$false; canonicalAction='not-requested'; editOutline=$null; providerOutline=$null; fixtureAdmitted=$false
-        folderWitness=$false; filenameValueSet=$false; filenameReadBack=$false; saveDefaultMatched=$false
+        folderWitness=$false; filenameValueSet=$false; filenameReadBack=$false; saveDefaultMatched=$false; saveDefaultRead='not-read'
         namedActionInvoked=$false; collisionSeeded=$false; collisionSentinelVerified=$false; typed=$false; closed=$false
     }
     if ($markerLeaf -cne "witness-$scenario.pfm") { throw 'native-shell-fixture-invalid' }
