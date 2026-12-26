@@ -20,6 +20,9 @@ tokio = { version = "1", features = ["sync", "time", "macros"] }
 # Use the same already-locked GTK API as Tauri for the app-owned chooser.
 gtk = "=0.19.0"
 
+[dev-dependencies]
+tempfile = "3"
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
