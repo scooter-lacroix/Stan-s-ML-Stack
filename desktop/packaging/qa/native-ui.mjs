@@ -614,7 +614,7 @@ try {
         // host timestamp immediately before the actual click POST; no extra IPC.
         driverNavigate:async (route,heading,mark)=>{
           const target=await element('[data-route="'+route+'"]');
-          mark();
+          await mark();
           await api("POST",target+"/click",{});
           await until(async()=>await readTitle()===heading,heading);
           assert.equal(await execution("return document.activeElement.id;"),"view","Navigation must move focus to main");
@@ -630,7 +630,7 @@ try {
         }
       });
       await writeFile(path.join(out,"native-linux-input-isolation.json"),JSON.stringify(report,null,2)+"\n");
-      console.log("Optional native input isolation: "+report.status+" (does not feed the frame gate).");
+      console.log("Optional paced driver/persistent XTest isolation: "+report.status+" (does not feed the frame gate).");
     } catch {
       await writeFile(path.join(out,"native-linux-input-isolation.json"),JSON.stringify({
         schemaVersion:1,status:"incomplete",note:"Optional diagnostic failed before a qualified receipt; stock gate unaffected."
