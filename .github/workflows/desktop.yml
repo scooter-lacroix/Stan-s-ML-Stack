@@ -558,6 +558,47 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  noble-rocm-one-body-qualification:
+    name: One authenticated Noble ROCm archive acquisition (fixture only)
+    # One exact same-repository owner PR synchronization, ordinary public
+    # runner, no retries or manual dispatch. This never installs ROCm.
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == '1' &&
+      github.repository == 'scooter-lacroix/Stan-s-ML-Stack' && github.event.repository.private == false &&
+      github.event.pull_request.number == 50 && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      contains(github.event.pull_request.body,
+        format('Qualify one Noble ROCm package acquisition at {0}.', github.event.pull_request.head.sha))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Authenticate exact Noble methods and acquire only the pinned core archive as an ordinary user
+        id: noble-one-body
+        timeout-minutes: 4
+        env:
+          QUALIFIED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -B desktop/packaging/qa/noble-rocm-process-owner-test.py --head "$QUALIFIED_HEAD" \
+            --receipt "$RUNNER_TEMP/noble-rocm-owner-controls.json"
+          python3 -B desktop/packaging/qa/noble-rocm-acquisition.py --hosted --head "$QUALIFIED_HEAD" \
+            --receipt "$RUNNER_TEMP/noble-rocm-one-body.json"
+      - name: Retain bounded exact-head diagnostic evidence, including a failed qualification
+        if: always() && steps.noble-one-body.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusty-stack-noble-rocm-one-body-${{ github.event.pull_request.head.sha }}
+          path: |
+            ${{ runner.temp }}/noble-rocm-owner-controls.json
+            ${{ runner.temp }}/noble-rocm-one-body.json
+          if-no-files-found: error
+          retention-days: 14
+
   appimage-confinement:
     name: Ordinary AppImage renderer confinement (${{ matrix.host }})
     needs: appimage
