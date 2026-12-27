@@ -83,7 +83,7 @@ function issue(condition,id,detail) {
 }
 
 async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none",colorScheme="dark",
-  platform="linux",sandbox="native",route="overview",blockedAsset=false,library=[],failLibrary=false,font=null,textSize=100}={}) {
+  platform="linux",sandbox="native",route="overview",blockedAsset=false,library=[],failLibrary=false,font=null,textSize=100,optimizationFixture=null}={}) {
   const page=await browser.newPage({viewport:{width,height},deviceScaleFactor,forcedColors,colorScheme,reducedMotion:"reduce"});
   page.setDefaultTimeout(6000);
   const state={page,width,height,deviceScaleFactor,forcedColors,platform,sandbox,font,textSize,requests:[],unexpected:[],errors:[],policy:[]};
@@ -103,8 +103,8 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
       '\n:root{font-family:'+JSON.stringify(font)+',sans-serif;font-size:'+textSize+'%}')]):asset.body;
     return request.fulfill({...asset,body,headers:{"Content-Security-Policy":csp}});
   });
-  await page.addInitScript(({catalog,platform,sandbox,detail,list,owned,library,failLibrary,paging})=>{
-    const qa=window.modelQa={calls:[],violations:[],consent:"normal",mode:"normal",rows:library,failLibrary,wrongPage:false};
+  await page.addInitScript(({catalog,platform,sandbox,detail,list,owned,library,failLibrary,paging,optimizationFixture})=>{
+    const qa=window.modelQa={calls:[],violations:[],consent:"normal",mode:"normal",rows:library,failLibrary,wrongPage:false,optimizationFixture};
     let download,downloadCancel;
     // Renderer-only metadata. No gigabyte payload is allocated or transferred.
     const sample=(template,id,label,quant,bytes)=>({...template,id,label,bytes,quantization:quant,
@@ -118,7 +118,8 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
     window.__TAURI__={core:{Channel:class{},invoke:async(name,args)=>{
       qa.calls.push([name,name==="model_download"?{request:args.request}:name==="model_verify"?{handle:args.handle}:args??null]);
       switch (name) {
-        case "startup": return {platform,sandbox,version:"0.1.0",catalog,runtime:{available:null,detail:"Not checked yet"},capabilities:{},smokeRequired:true};
+        case "startup": return {platform,sandbox,version:"0.1.0",catalog,runtime:{available:null,detail:"Not checked yet"},capabilities:{},smokeRequired:true,
+          ...(optimizationFixture?{nativeInferenceSupported:platform==="linux"&&sandbox==="native"}:{})};
         case "probe_runtime":return {runtime,target,capabilities:{cargo:true,terminal:true}};
         case "ui_ready":if(args.componentCount===catalog.length)return null;break;
         case "model_search": {
@@ -173,7 +174,7 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
           return new Promise((resolve,reject)=>{downloadCancel={resolve,reject};});
         case "inference_service_watch":
         case "inference_service_status":
-          if(qa.catalogActivityFixture||qa.recentDownloadFixture||qa.contextHandoffFixture)return null;
+          if(qa.catalogActivityFixture||qa.recentDownloadFixture||qa.contextHandoffFixture||qa.optimizationFixture)return null;
           break;
         case "inference_service_inventory":
           if(qa.contextHandoffFixture)return {nativeLocalSupported:true,backends:[
@@ -196,12 +197,41 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
             return qa.rows.find(row=>row.handle===args.modelId)??null;
           break;
         case "inference_tuning_inventory":
+          if(qa.optimizationFixture){
+            // Independent synthetic inventory: a native generation id is not
+            // the model manifest digest or a label.
+            const target={id:"native-"+"e".repeat(64),backend:"llamaCpp",model:owned.repo,
+              runtime:"Pinned fixture runtime",device:"Inert fixture device",modelFileBytes:owned.variant.bytes,maxContextTokens:4096,
+              observedSlotContextTokens:4096,modelTrainingContextTokens:8192,
+              fingerprint:{modelReceiptSha256:qa.optimizationFixture==="other"?"f".repeat(64):owned.handle.slice(5),
+                runtimeSha256:"2a72d51c7a251d8d5c9c4f8085da0874f5981096932b8ad09aae95ac0fec31a7",
+                hardwareSha256:"c".repeat(64),environmentSha256:"d".repeat(64)},
+              baseline:{settings:[{parameter:"cpuThreads",value:8},{parameter:"gpuLayers",value:0}]},
+              parameters:[{parameter:"cpuThreads",values:[1,4,8]}]};
+            qa.optimizationTarget=target;
+            const snapshot={targets:qa.optimizationFixture==="empty"?[]:[target],profiles:[],
+              unavailable:qa.optimizationFixture==="empty"?"readyBaselineRequired":null,latestProfileRunId:null};
+            if(qa.optimizationHold)await new Promise(resolve=>{qa.releaseOptimization=()=>{delete qa.releaseOptimization;resolve();};});
+            return snapshot;
+          }
           if(!qa.catalogActivityFixture)break;
           return {targets:[{id:"catalog-activity-fixture",backend:"llamaCpp",model:owned.repo,
             runtime:"Pinned fixture runtime",device:"Inert fixture device",modelFileBytes:owned.variant.bytes,maxContextTokens:4096,
             fingerprint:{modelReceiptSha256:"a".repeat(64),runtimeSha256:"b".repeat(64),
               hardwareSha256:"c".repeat(64),environmentSha256:"d".repeat(64)},baseline:{settings:[]},parameters:[]}],
             profiles:[],unavailable:null,latestProfileRunId:null};
+        case "inference_tuning_preview": {
+          if(!qa.optimizationFixture)break;
+          const request=args.request,target=qa.optimizationTarget;
+          if(request.targetId!==target.id||request.search.kind!=="sweep"||request.search.parameter!=="cpuThreads"||
+             JSON.stringify(request.search.alternatives)!=="[1,4]")break;
+          return {id:"optimization-fixture",target,workload:request.workload,
+            cases:[{kind:"baseline",profile:target.baseline},...[1,4].map(value=>({kind:"candidate",
+              profile:{settings:[{parameter:"cpuThreads",value},{parameter:"gpuLayers",value:0}]}})),
+              {kind:"baselineRepeat",profile:target.baseline}],
+            memory:{modelFileBytes:target.modelFileBytes,hostAvailableBytes:qa.optimizationFixture==="pressure"?64:8192,cgroupHeadroomBytes:null,
+              cgroupState:"noVisibleLimit",requiresAcknowledgement:qa.optimizationFixture==="pressure"}};
+        }
         case "model_list_owned": {
           if(qa.holdLibrary)await new Promise(resolve=>{
             if(qa.releaseLibrary)throw Error("Duplicate held Model Library read.");
@@ -245,7 +275,7 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
       qa.rows=rows;
       download.resolve(owned);download=null;
     };
-  },{catalog,platform,sandbox,detail,list,owned,library,failLibrary,paging});
+  },{catalog,platform,sandbox,detail,list,owned,library,failLibrary,paging,optimizationFixture});
   if (process.env.AXE_CORE) await page.addInitScript({path:process.env.AXE_CORE});
   const start=performance.now();
   await page.goto(origin+"/#"+route);
@@ -812,6 +842,97 @@ try {
     assert.equal(await page.locator("#inference-launch-model").inputValue(),mode==="outOfRange"?owned.handle:"");
     if(mode==="outOfRange")assert.equal(await page.locator("#inference-tune-contextSize").inputValue(),"");
     assert.deepEqual(await calls(page,"inference_service_review"),[]);assert.deepEqual(await calls(page,"inference_service_start"),[]);
+  });
+
+  const optimizationNoExecution=async page=>{
+    for(const name of ["inference_tuning_run","inference_tuning_profile_apply","inference_service_start","inference_service_review","inference_runtime_verify"])
+      assert.deepEqual(await calls(page,name),[],"No execution or profile mutation during optimization review");
+  };
+  const enterOptimization=async page=>{
+    const optimize=role(page,"Optimize settings");
+    assert.equal(await optimize.count(),0,"Unverified model has no optimization action");
+    await role(page,"Verify files").press("Enter");
+    await page.getByText("Files verified this session.",{exact:true}).waitFor();
+    await optimize.waitFor();
+    await optimize.evaluate(node=>node.click());
+    assert.equal(await h1(page,"Model library").count(),1,"Synthetic clicks cannot transfer a verified choice");
+    await optimize.press("Enter");
+    await h1(page,"Benchmark & Tune").waitFor();
+  };
+  for(const width of [600,1440])await test("verified-exact-model-optimization-"+width,
+      {width,height:760,route:"models",library:[{...owned,integrity:"notChecked"}],optimizationFixture:"matching"},async({page})=>{
+    await enterOptimization(page);
+    const quick=role(page,"Review CPU optimization comparison"),form=page.locator("#tuning-form-slot");
+    await quick.waitFor();
+    assert.equal(await page.locator("#tuning-target").inputValue(),"native-"+"e".repeat(64));
+    await form.getByText("Requested exact model:",{exact:false}).waitFor();
+    assert.deepEqual(await calls(page,"inference_tuning_preview"),[],"Navigation only reads current inventory");
+    await page.locator("#tuning-promptTokens").fill("64");
+    await page.locator("#tuning-generateTokens").fill("32");
+    await page.locator("#tuning-mode").selectOption("sweep");
+    const manualChoice=page.locator('[data-tuning-value="4"]');
+    await manualChoice.press("Space");
+    assert.equal(await manualChoice.isChecked(),true);
+    await quick.evaluate(node=>node.click());
+    assert.deepEqual(await calls(page,"inference_tuning_preview"),[],"Synthetic click cannot open the review");
+    await quick.press("Enter");
+    await page.getByRole("heading",{name:"Review isolated benchmark",exact:true}).waitFor();
+    assert.deepEqual(await calls(page,"inference_tuning_preview"),[["inference_tuning_preview",{request:{
+      targetId:"native-"+"e".repeat(64),workload:{pattern:"prose",promptTokens:64,generateTokens:32,repeats:3},
+      search:{kind:"sweep",parameter:"cpuThreads",alternatives:[1,4]}}}]]);
+    assert.equal(await page.locator("#tuning-review-title").evaluate(node=>node===document.activeElement),true);
+    assert.equal(await role(page,"Start reviewed benchmark").isEnabled(),true);
+    await role(page,"Cancel review").press("Enter");
+    assert.equal(await quick.evaluate(node=>node===document.activeElement),true);
+    assert.equal(await page.locator("#tuning-mode").inputValue(),"sweep");
+    assert.equal(await manualChoice.isChecked(),true,"The shortcut does not change manual comparison choices");
+    assert.equal(await page.locator("#tuning-promptTokens").inputValue(),"64");
+    assert.equal(await page.locator("#tuning-generateTokens").inputValue(),"32");
+    await optimizationNoExecution(page);await fit(page,"exact-model-optimization-"+width);
+  });
+  await test("verified-model-optimization-preserves-memory-consent",
+      {width:600,height:760,route:"models",library:[{...owned,integrity:"notChecked"}],optimizationFixture:"pressure"},async({page})=>{
+    await enterOptimization(page);
+    await role(page,"Review CPU optimization comparison").press("Enter");
+    await page.getByRole("heading",{name:"Review isolated benchmark",exact:true}).waitFor();
+    const start=role(page,"Start reviewed benchmark");
+    assert.equal(await start.isDisabled(),true);
+    await page.locator("#tuning-memory-ack").press("Space");
+    assert.equal(await start.isEnabled(),true);
+    await role(page,"Cancel review").press("Enter");
+    await optimizationNoExecution(page);
+  });
+  for(const status of ["other","empty"])await test("verified-model-optimization-refuses-"+status,
+      {width:600,height:760,route:"models",library:[{...owned,integrity:"notChecked"}],optimizationFixture:status},async({page})=>{
+    await enterOptimization(page);
+    await page.getByText("No other model was selected.",{exact:false}).waitFor();
+    await page.waitForFunction(()=>window.modelQa.calls.some(([name])=>name==="inference_tuning_inventory"));
+    await settle(page);
+    assert.equal(await page.locator("#tuning-target").count(),0);
+    assert.equal(await role(page,"Review CPU optimization comparison").count(),0);
+    assert.equal(await role(page,"Review benchmark").count(),0);
+    assert.deepEqual(await calls(page,"inference_tuning_preview"),[]);
+    await role(page,"Return to Model Library","link").waitFor();
+    if(status==="other"){
+      await role(page,"Choose another eligible setup").press("Enter");
+      await role(page,"Review benchmark").waitFor();
+      assert.equal(await page.locator("#tuning-target").inputValue(),"native-"+"e".repeat(64));
+      assert.equal(await role(page,"Review CPU optimization comparison").count(),0);
+    }
+    await optimizationNoExecution(page);await fit(page,"optimization-refused-"+status);
+  });
+  await test("verified-model-optimization-departed-inventory",
+      {width:600,height:760,route:"models",library:[{...owned,integrity:"notChecked"}],optimizationFixture:"matching"},async({page})=>{
+    await control(page,"optimizationHold",true);
+    await enterOptimization(page);
+    await page.waitForFunction(()=>typeof window.modelQa.releaseOptimization==="function");
+    await role(page,"Preferences","link").press("Enter");
+    await h1(page,"Preferences").waitFor();
+    await page.evaluate(()=>window.modelQa.releaseOptimization());
+    await settle(page);
+    assert.equal(await h1(page,"Preferences").count(),1);
+    assert.deepEqual(await calls(page,"inference_tuning_preview"),[]);
+    await optimizationNoExecution(page);
   });
 
   if(paging) {

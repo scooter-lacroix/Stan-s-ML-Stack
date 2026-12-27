@@ -11,7 +11,7 @@ const importers=Object.freeze({
 
 export function createInferenceSessionRoutes({view,invoke,announce,channel,changed,style}) {
   const loads=new Map();
-  let services=null,playground=null,tuning=null,current=null,active=null,context=null,stamp=0,lastActivity=null;
+  let services=null,playground=null,tuning=null,current=null,active=null,context=null,stamp=0,lastActivity=null,tuningChoice=null;
   const activity=()=>services?.needsRestart()?"restartRequired":services?.awaitsCleanup()?"cleanupPending":
     tuning?.activity()??(services?.blocksHostActions()?"service":null);
   const busy=()=>activity()!==null;
@@ -37,7 +37,7 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
     blockedReason:services?.needsRestart()?inferenceRestartInstruction:services?.awaitsCleanup()?inferenceCleanupInstruction:""});
   function leave() {
     stamp++;
-    active=null;
+    active=null;tuningChoice=null;
     current?.unmount();current=null;
   }
   function unavailableTuning() {
@@ -57,7 +57,9 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
         services.update(serviceContext());
         void services.ensureWatch();
         tuning??=module.createInferenceTuning({invoke,channel,announce,view,changed:activities});
-        current=tuning;current.mount(tuningContext());
+        const requested=token===stamp?takeChoice?.():null;
+        tuningChoice=requested??tuningChoice;
+        current=tuning;current.mount(tuningContext(),tuningChoice);
       } else {
         await Promise.all([server(),style("inference-"+route+".css"),route==="playground"?load("playground"):null]);
         if(token!==stamp)return;
@@ -87,7 +89,8 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
       retry.type="button";retry.className="button secondary";retry.textContent="Try again";
       retry.addEventListener("click",event=>{
         if(!event.isTrusted||token!==stamp||!view.contains(retry))return;
-        view.focus({preventScroll:true});leave();show(route,context,takeChoice);
+        const retired=route==="tuning"&&tuningChoice?{hint:tuningChoice.hint,retired:true}:null;
+        view.focus({preventScroll:true});leave();show(route,context,retired?()=>retired:takeChoice);
       });
       status.parentElement.append(retry);
     }
@@ -102,7 +105,12 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
       if(tuning&&current===tuning)tuning.update(tuningContext());
       return;
     }
+    // A capability remount of the same logical destination must not turn
+    // an earlier exact-model choice into a different default target.
+    const retained=route==="tuning"&&active==="tuning"&&capabilityChanged
+      ?current===tuning&&tuning?tuning.optimizationChoice():tuningChoice:null;
     leave();active=route;
+    tuningChoice=retained?{hint:retained.hint,retired:true}:null;
     if(route==="tuning"&&!context.enabled){unavailableTuning();return;}
     const section=document.createElement("header"),heading=document.createElement("h1"),status=document.createElement("p");
     section.className="page-head";heading.id="page-title";heading.textContent=titles[route];

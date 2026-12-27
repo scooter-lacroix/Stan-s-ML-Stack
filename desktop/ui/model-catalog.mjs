@@ -1,6 +1,6 @@
 import {chapter} from "./workbench.mjs";
 import {esc} from "./text.mjs";
-import {verifiedContextHint} from "./model-context-handoff.mjs";
+import {verifiedContextHint,verifiedOptimizationHint} from "./model-context-handoff.mjs";
 
 export const matchesFormat=(item,filter)=>filter==="all"||item.format===filter;
 const publishers = Object.freeze({any:"All publishers",unsloth:"Unsloth",bartowski:"bartowski"});
@@ -268,11 +268,11 @@ function shell(route) {
 }
 
 /** Route-scoped UI with a single event-driven native transfer across routes. */
-export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,openLibrary,onActivitySettled=()=>{}}={}) {
+export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,optimizeModel,openLibrary,onActivitySettled=()=>{}}={}) {
   let mounted=null,search=null,inspect=null,operation=null,last=null,approval=null,verification=null;
   const proofs=new Map();
   let installedVisit=null;
-  let starterAvailable=false,historyAvailable=false,measureVisit=null;
+  let starterAvailable=false,historyAvailable=false,optimizationAvailable=false,measureVisit=null;
   let launchAvailability=launchModel?true:null,launchReason="";
   const planningMarkupByBody=new WeakMap();
   let query="",publisher="any",tab="installed",results=null,searchError="",table=[],store="idle",storeAttempt=null;
@@ -542,7 +542,8 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       +'<p data-model-integrity role="status"></p><details data-model-local-planning hidden><summary>Verified context planning</summary><div data-model-local-planning-body></div>'
       +'<section data-model-past-benchmarks hidden aria-label="Past benchmark measurements">'+measureMarkup(item.handle)+'</section></details>'
       +'<div class="actions">'+action("Verify files","verify","secondary",item.handle)
-      +(launchModel?action("Choose for Services","choose","primary",item.handle):"")+'</div></li>';
+      +(launchModel?action("Choose for Services","choose","primary",item.handle):"")
+      +(optimizeModel?action("Optimize settings","optimize","secondary",item.handle):"")+'</div></li>';
   }
   function renderProofs(restoreChooseFocus=false) {
     if(mounted?.route!=="models"||mounted.hash!==location.hash)return;
@@ -602,6 +603,14 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
         const unavailable=String(locked||refreshing);
         if(choose.getAttribute("aria-disabled")!==unavailable)choose.setAttribute("aria-disabled",unavailable);
         if(restore)button.focus({preventScroll:true});
+      }
+      const optimize=row.querySelector('[data-model-action="optimize"]');
+      if(optimize){
+        const hidden=!optimizationAvailable||proof?.status!=="verified"||!verifiedOptimizationHint(item);
+        if(hidden&&!optimize.hidden&&document.activeElement===optimize)button.focus({preventScroll:true});
+        if(optimize.hidden!==hidden)optimize.hidden=hidden;
+        const unavailable=String(locked||refreshing);
+        if(optimize.getAttribute("aria-disabled")!==unavailable)optimize.setAttribute("aria-disabled",unavailable);
       }
     }
     // Keep reading controls available during a transfer, but never replace
@@ -688,10 +697,10 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     renderProofs();
   }
   function libraryControls(row) {
-    // One pinned record disclosure, its nested file details, then the two
-    // owned actions. The file-check button keeps its identity while stopping.
+    // Disclosures and owned actions retain their order during a page refresh.
+    // The file-check button keeps its identity while stopping.
     return [...row.querySelectorAll("summary"),row.querySelector('[data-model-action="verify"],[data-model-action="cancel-verify"]'),
-      row.querySelector('[data-model-action="choose"]')];
+      row.querySelector('[data-model-action="choose"]'),row.querySelector('[data-model-action="optimize"]')];
   }
   function captureLibraryView(previous) {
     const results=find("#model-library-results");
@@ -1158,6 +1167,16 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     try { launchModel({handle:item.handle}); }
     catch { announce("This verified model could not be selected for Services. Refresh your local library."); }
   }
+  function localOptimize(handle,button) {
+    const item=visibleOwnedModel(handle);
+    if(!item||!optimizationAvailable||!optimizeModel||refreshingInstalled()||transferBusy()||
+       modelProof(item)?.status!=="verified"||!mounted.node.contains(button)||button.hidden||button.disabled||
+       button.getAttribute("aria-disabled")==="true"||button.closest("[data-model-owned]")?.dataset.modelOwned!==handle)return;
+    const hint=verifiedOptimizationHint(item);
+    if(!hint)return;
+    try{optimizeModel(hint);}
+    catch{announce("This verified model could not be sent to Benchmark & Tune. Refresh your local library.");}
+  }
   function planContext(handle,button) {
     const item=visibleOwnedModel(handle),proof=item&&modelProof(item);
     if(!item||proof?.status!=="verified"||!launchModel||launchAvailability!==true||
@@ -1242,6 +1261,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       case "verify":void verifyFiles(id);break;
       case "cancel-verify":if(verification?.handle===id)cancelVerification();break;
       case "choose":localLaunch(id,button);break;
+      case "optimize":localOptimize(id,button);break;
       case "plan-context":planContext(id,button);break;
       case "read-measured-history":void readModelHistory(id,button);break;
       case "review": {
@@ -1335,6 +1355,11 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     unmount,
     cancelVerification:leaveVerifiedView,
     setLaunchAvailability,
+    setOptimizationAvailable(value){
+      const next=value===true;
+      if(next===optimizationAvailable)return;
+      optimizationAvailable=next;renderProofs();
+    },
     setHistoryAvailable(value){
       const next=value===true;
       if(next===historyAvailable)return;

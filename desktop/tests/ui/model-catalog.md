@@ -33,3 +33,26 @@ EXPECT_PAGING=1 node desktop/tests/ui/models-entrypoint.mjs . /tmp/rusty-model-b
 ```
 
 Both Chromium and WebKit passed keyboard open/choose/Escape, a failed local asset followed by a successful retry, local-library retry focus, actual cursor navigation, missing/malformed receipts, that fit precedes review, compact/wide layout and local-only network behavior. At 790 CSS px the document scrolls, and from 791 CSS px the fixed workbench scrolls. The 791–1050 px two-row header prevents overlap with the system target without removing a navigation destination. Screenshots/Axe can cause the browser harness itself to attempt inline styles in WebKit; clean no-instrumentation passes reported no such CSP violation. A 300 CSS px reflow/DPR 2 case is not an actual 200% Windows native monitor. No installed runtime, frame timing, or real GPU qualification is inferred.
+
+### Review optimization for verified files
+
+On the supported native Linux app, the exact current file proof exposes
+**Optimize settings** in the Library. This transfers a one-use, read-only
+manifest choice to Benchmark & Tune. Its existing fresh inventory must
+identify the same model receipt digest and byte count on the pinned owner
+runtime's current ready-then-stopped service generation. A different model,
+unavailable setup, malformed inventory or retired choice cannot silently
+replace the requested model. The user can deliberately return to the
+Library or choose another eligible setup.
+
+A matching setup with supported lower CPU-thread alternatives offers
+**Review CPU optimization comparison**. It reviews the current displayed
+valid workload, the reported lower thread values, and the baseline/repeat
+using the existing native read-only preview. Manual workload and comparison
+drafts are retained. The existing plan, memory acknowledgement, explicit
+Start, measured result and separately reviewed session-profile change
+remain the only execution/mutation path. Navigation or review does not
+start anything; no speed, hardware-fit or GPU qualification follows from
+the shortcut. The integrated keyboard fixture and source-controller tests
+check stale scope/lazy remounts, exact model/variant identity, review/cancel,
+manual drafts, missing/other target, and independent native plan consent.

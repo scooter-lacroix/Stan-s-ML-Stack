@@ -34,3 +34,46 @@ export function canAdoptContext(raw,model,backend) {
   return options.length===1&&Number.isSafeInteger(option.min)&&Number.isSafeInteger(option.max)&&
     option.min>=0&&option.min<=hint.contextTokens&&hint.contextTokens<=option.max;
 }
+
+// A library choice identifies a verified local manifest, not a stopped
+// service generation or a profile/run authorization.
+const optimizationKeys=["handle","repo","revision","variantId","modelFileBytes"];
+export function decodeOptimizationHint(raw) {
+  if(!raw||typeof raw!=="object"||Array.isArray(raw)||Object.keys(raw).length!==optimizationKeys.length||
+      !optimizationKeys.every(key=>Object.hasOwn(raw,key))||typeof raw.handle!=="string"||raw.handle.length!==69||!handle(raw.handle)||
+      typeof raw.repo!=="string"||!/^[a-zA-Z0-9][\w.-]{0,95}\/[a-zA-Z0-9][\w.-]{0,95}$/u.test(raw.repo)||/[\r\n]/.test(raw.repo)||
+      typeof raw.revision!=="string"||raw.revision.length!==40||!/^[a-f0-9]{40}$/.test(raw.revision)||
+      raw.variantId!=="variant-"+raw.handle.slice(5)||!Number.isSafeInteger(raw.modelFileBytes)||raw.modelFileBytes<=0)return null;
+  return {handle:raw.handle,repo:raw.repo,revision:raw.revision,variantId:raw.variantId,modelFileBytes:raw.modelFileBytes};
+}
+export function verifiedOptimizationHint(item) {
+  if(!item||item.variant?.format!=="gguf"||item.variant.pinned!==true)return null;
+  return decodeOptimizationHint({handle:item.handle,repo:item.repo,revision:item.revision,
+    variantId:item.variant.id,modelFileBytes:item.variant.bytes});
+}
+export const supportsOptimizationHandoff=context=>context?.scope==="linux"&&context.enabled===true&&
+  context.installSupported===true&&!context.restartRequired&&!context.cleanupPending&&
+  typeof context.targetLabel==="string"&&context.targetLabel.length>0;
+export function createOptimizationHandoff() {
+  let pending=null;
+  const compatible=context=>pending&&supportsOptimizationHandoff(context)&&!context.blocked&&context.targetLabel===pending.targetLabel;
+  return {
+    offer(raw,context){
+      pending=null;
+      const hint=decodeOptimizationHint(raw);
+      if(!hint||!supportsOptimizationHandoff(context)||context.blocked)return false;
+      pending={hint,targetLabel:context.targetLabel,retired:false};return true;
+    },
+    reconcile(route,context){
+      if(route!=="tuning")pending=null;
+      else if(pending&&!compatible(context))pending.retired=true;
+    },
+    take(route,context){
+      // A scope loss during lazy route loading still belongs to this choice,
+      // but must lead to an unavailable view, never another default model.
+      const result=route==="tuning"&&pending?{hint:pending.hint,retired:pending.retired||!compatible(context)}:null;
+      pending=null;return result;
+    },
+    clear(){pending=null;}
+  };
+}

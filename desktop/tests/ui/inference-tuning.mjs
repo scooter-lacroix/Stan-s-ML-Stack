@@ -4,7 +4,7 @@ import {createRequire} from "node:module";
 import {fixtureBrowserOptions,createFixtureSandboxWitness} from "./chromium-sandbox.mjs";
 
 const {chromium,webkit}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||"playwright");
-const modules=["inference-tuning.mjs","inference-eval.mjs","tuning-history.mjs","inference-tuning.css","text.mjs"];
+const modules=["inference-tuning.mjs","inference-eval.mjs","tuning-history.mjs","model-context-handoff.mjs","inference-tuning.css","text.mjs"];
 const assets=new Map(await Promise.all(modules.map(async name=>["/"+name,{
   type:name.endsWith(".css")?"text/css":"text/javascript",
   data:await readFile(new URL("../../ui/"+name,import.meta.url)),

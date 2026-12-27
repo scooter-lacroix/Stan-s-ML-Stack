@@ -1,14 +1,14 @@
 // The workstation does not load Model or runtime controllers, styles,
 // metadata or native listeners until an inference destination is opened.
 import {inferenceCleanupInstruction,inferenceRestartInstruction} from "./workbench.mjs";
-import {decodeContextHint} from "./model-context-handoff.mjs";
+import {decodeContextHint,createOptimizationHandoff,supportsOptimizationHandoff} from "./model-context-handoff.mjs";
 
 const titles=Object.freeze({models:"Model library",marketplace:"Model marketplace",services:"Inference services",
   playground:"Playground",tuning:"Benchmark & Tune"});
 const models=route=>route==="models"||route==="marketplace";
 const handle=value=>typeof value==="string"&&/^gguf-[a-f0-9]{64}$/.test(value);
 export function createModelRoutes({view,invoke,announce,channel,navigate,launchContext,changed,catalogActivitySettled}) {
-  const styles=new Map();
+  const styles=new Map(),optimization=createOptimizationHandoff();
   let catalog=null,catalogLoad=null,runtime=null,runtimeLoad=null;
   let active=null,mounted=null,platform=null,sandbox=null,context=null,note=null,choice=null;
   const includes=route=>Object.hasOwn(titles,route);
@@ -46,9 +46,23 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
       current.targetLabel===selected.targetLabel?
       selected.contextHint&&!current.blocked?{handle:selected.value,contextHint:selected.contextHint}:selected.value:null;
   }
+  function chooseOptimization(hint) {
+    if(!ownsLibrary())return;
+    if(!optimization.offer(hint,launchContext())){
+      announce("Finish the current workstation operation before choosing this model for optimization. Nothing was started.");return;
+    }
+    choice=null;
+    try{
+      navigate("tuning");
+      if(location.hash!=="#tuning")optimization.clear();
+    }catch(error){optimization.clear();throw error;}
+  }
+  function takeOptimization() {
+    return optimization.take(active==="tuning"&&location.hash==="#tuning"?"tuning":null,launchContext());
+  }
   function loadModel() {
     catalogLoad??=Promise.all([import("./model-catalog.mjs"),style("model-catalog.css")]).then(([mod])=>
-      catalog=mod.createModelCatalog({invoke,channel,announce,launchModel:choose,openLibrary:()=>navigate("models"),
+      catalog=mod.createModelCatalog({invoke,channel,announce,launchModel:choose,optimizeModel:chooseOptimization,openLibrary:()=>navigate("models"),
          onActivitySettled:catalogActivitySettled})).catch(error=>{catalogLoad=null;throw error;});
     return catalogLoad;
   }
@@ -73,6 +87,7 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
       catalog.setLaunchAvailability(context?.scope?context.enabled===true&&!context.restartRequired&&!context.cleanupPending:null,ownsLibrary(),
         context?.restartRequired?inferenceRestartInstruction:context?.cleanupPending?inferenceCleanupInstruction:"");
       catalog.setStarterAvailable(context?.scope==="linux"&&context.installSupported===true);
+      catalog.setOptimizationAvailable(supportsOptimizationHandoff(context));
       catalog.setHistoryAvailable(context?.scope==="linux"&&context.enabled===true&&context.installSupported===true&&
         !context.restartRequired&&!context.cleanupPending);
       if(mounted!==route){catalog.mount(view,route);mounted=route;note=null;}
@@ -80,7 +95,7 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
       return;
     }
     mounted=route;
-    runtime.show(route,context,route==="services"?takeChoice:null);
+    runtime.show(route,context,route==="services"?takeChoice:route==="tuning"?takeOptimization:null);
   }
   function unmount() {
     if(!active)return;
@@ -89,11 +104,18 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
     active=null;mounted=null;note=null;
   }
   function leave(route) {
-    choice=null;
+    choice=null;optimization.clear();
     runtime?.leaveForSetup(route,launchContext);
     unmount();
   }
   function show(route,os,box,settings) {
+    // The shell's state.view is updated by hashchange, after navigate has
+    // set the destination hash. An intervening render of this same mounted
+    // Library must not discard its pending choice. Any observed real hash
+    // departure or unrelated route does discard it.
+    const awaitingOptimization=location.hash==="#tuning"&&
+      (route==="tuning"||route==="models"&&active==="models"&&mounted==="models");
+    optimization.reconcile(awaitingOptimization?"tuning":null,settings);
     if(choice&&(choice.scope!==settings?.scope||choice.targetLabel!==settings?.targetLabel)) {
       choice=null;
       announce("The selected model was not sent to a different execution target.");
