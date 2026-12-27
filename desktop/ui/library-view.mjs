@@ -87,30 +87,6 @@ export function createLibrary(root, details, detailChanged = null, retained = nu
     dock.append(inspector);
   }
   const rows=retained?.rows??new Map();
-  let parking=false;
-  // Only an explicitly admitted native Linux catalogue can opt into the
-  // filtered-row layout lifetime. Unsupported engines retain display:none.
-  const canParkFiltered=typeof HTMLElement!=="undefined"&&"inert" in HTMLElement.prototype&&
-    typeof CSS!=="undefined"&&typeof CSS.supports==="function"&&CSS.supports("overflow","clip")&&CSS.supports("contain","layout paint");
-  function parkExcluded(row,parked) {
-    if(parked) {
-      row.card.setAttribute("inert","");
-      row.card.setAttribute("data-filter-parked","");
-    } else {
-      row.card.removeAttribute("data-filter-parked");
-      row.card.removeAttribute("inert");
-    }
-  }
-  function setFilterParking(requested) {
-    const enabled=requested===true&&canParkFiltered;
-    if(enabled===parking&&list.hasAttribute("data-filter-parking")===enabled)return;
-    parking=enabled;
-    if(enabled)list.setAttribute("data-filter-parking","");
-    else list.removeAttribute("data-filter-parking");
-    // A capability change may occur after a filter was already applied.
-    // Rows stay logically hidden while acquiring/releasing their parking box.
-    for(const row of rows.values())if(!row.visible)parkExcluded(row,enabled);
-  }
   let opened=null, body=retained?.body??"";
   let optionsKey=retained?.optionsKey??"", appliedTerm="", appliedCategory="",
     visible=retained?rows.size:0, filterDirty=false;
@@ -165,10 +141,7 @@ export function createLibrary(root, details, detailChanged = null, retained = nu
     const option=event.target.closest("[data-library-open],[data-library-close]");
     if (!option || !root.contains(option)) return;
     if (option.hasAttribute("data-library-close")) dismiss();
-    else {
-      const row=rows.get(option.dataset.libraryOpen);
-      if(row?.visible&&row.button===option)select(option.dataset.libraryOpen,true);
-    }
+    else if (rows.get(option.dataset.libraryOpen)?.button===option) select(option.dataset.libraryOpen,true);
   },{signal:controller.signal});
   root.addEventListener("keydown",event=>{
     if (event.key==="Escape" && opened && inspector.contains(event.target) && !event.defaultPrevented) {
@@ -180,7 +153,6 @@ export function createLibrary(root, details, detailChanged = null, retained = nu
 
   return {
     rows,
-    setFilterParking,
     open(id) { if (!rows.get(id)?.visible) return false; select(id,true); return true; },
     replace(items, selected) {
       // Restore focus to the same control when it still exists, never to
@@ -247,30 +219,13 @@ export function createLibrary(root, details, detailChanged = null, retained = nu
           // cannot reveal a previously hidden row in this same definition.
           const narrowing=!filterDirty && term.startsWith(appliedTerm) &&
             (!appliedCategory || chosenCategory===appliedCategory);
-          // Capture ownership before inert can synchronously retire focus.
-          // A search/category interaction already owns focus and keeps it.
-          const active=parking?document.activeElement:null;
-          const activeCard=active?.closest("[data-library-row]");
-          const focusedCard=activeCard&&rows.get(activeCard.dataset.libraryRow)?.card===activeCard?activeCard:null;
-          const focusedInspector=Boolean(active&&inspector.contains(active));
-          const inspectedRow=focusedInspector?rows.get(opened):null;
           visible=0;
           for (const row of rows.values()) {
             if (narrowing && !row.visible) continue;
             const match=(!chosenCategory||row.category===chosenCategory)&&(!term||row.search.includes(term));
             if (row.visible!==match) {
-              if(parking&&!match) {
-                const retireFocus=focusedCard===row.card||inspectedRow===row;
-                if(retireFocus&&document.activeElement===active)search.focus({preventScroll:true});
-                // Move a compact or wide inspector out of a parked row
-                // before it becomes inert; retain the existing one inspector.
-                if(opened===row.item.id)select(null,false);
-                if(retireFocus&&document.activeElement===document.body)search.focus({preventScroll:true});
-                parkExcluded(row,true);
-              }
-              row.visible=match;
               row.card.hidden=!match;
-              if(parking&&match)parkExcluded(row,false);
+              row.visible=match;
             }
             if (match) visible++;
           }
