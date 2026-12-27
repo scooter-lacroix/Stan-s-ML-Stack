@@ -1141,6 +1141,7 @@ function syncCatalog() {
     };
   }
   const mount=catalogMount;
+  mount.library.setFilterParking(state.startup==="ready"&&state.platform==="linux"&&state.sandbox==="native");
   if (mount.source!==state.catalog) {
     const items=indexCatalog(state.catalog);
     mount.library.replace(items,state.selected);
@@ -1494,8 +1495,9 @@ view.addEventListener("change", event => {
     updateCatalogFilters();
   }
   const id = target.dataset.component;
-  if (catalogMount?.rows.get(id)?.checkbox === target) {
-    if (state.platform==="linux" && state.sandbox==="native" && !ownsCurrentControl(target,"components")) {
+  const row=catalogMount?.rows.get(id);
+  if (row?.checkbox === target) {
+    if (!row.visible||state.platform==="linux" && state.sandbox==="native" && !ownsCurrentControl(target,"components")) {
       target.checked=state.selected.has(id);
       return;
     }

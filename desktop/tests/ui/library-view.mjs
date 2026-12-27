@@ -246,6 +246,359 @@ async function verifyFlatRowLayout(newPage,origin) {
   }
 }
 
+
+async function verifyFilteredRowLifetime(newPage,origin) {
+  const exactCss=await readFile(new URL("../../ui/library.css",import.meta.url),"utf8");
+  const marker=exactCss.indexOf("\n/* Native Linux filter lifetime boundary:");
+  assert.ok(marker>0);
+  const prior=Buffer.from(exactCss.slice(0,marker));
+  assert.equal(createHash("sha1").update("blob "+prior.length+"\0").update(prior).digest("hex"),
+    "892e126cd4c65fcf0908ef6bd4684f287f51449a","exact pre-experiment flat library CSS");
+  const items=await libraryFixtureItems(),ids=items.map(item=>item.id);
+  const match=items.filter(item=>item.search.includes("rocm")).map(item=>item.id);
+  assert.deepEqual(match,["rocm","rocm-smi"]);
+  const broad=items.filter(item=>item.search.includes("r")).map(item=>item.id);
+  assert.equal(broad.length,18);
+  const search=page=>page.getByRole("searchbox",{name:"Search components",exact:true});
+  const list=page=>page.getByRole("list",{name:"Components",exact:true});
+  const openRoute=async(page,route,title)=>{
+    await page.locator("nav [data-route="+route+"]").press("Enter");
+    await page.getByRole("heading",{name:title,exact:true,level:1}).waitFor();
+    assert.equal(await page.locator("#view").evaluate(node=>document.activeElement===node),true);
+  };
+  async function open(options,reference){
+    const page=await newPage(options);
+    try{
+      if(reference){
+        let served=false;
+        await page.route(origin+"/library.css",route=>{
+          served=true;return route.fulfill({contentType:"text/css",body:prior});
+        });
+        // A negative capability receipt exercises the shipped fallback,
+        // against the exact preceding flat stylesheet (not a guessed CSS).
+        await page.addInitScript(()=>{
+          const actual=CSS.supports.bind(CSS);
+          CSS.supports=(...args)=>args[0]==="overflow"&&args[1]==="clip"?false:actual(...args);
+        });
+        await page.goto(origin+"/#components");
+        await page.getByRole("button",{name:"CLI detected",exact:true}).waitFor();
+        assert.equal(served,true);
+      }else{
+        await page.goto(origin+"/#components");
+        await page.getByRole("button",{name:"CLI detected",exact:true}).waitFor();
+      }
+      await page.getByRole("heading",{name:"Component library",exact:true,level:1}).waitFor();
+      const supported=await page.evaluate(()=>"inert" in HTMLElement.prototype&&CSS.supports("overflow","clip")&&CSS.supports("contain","layout paint"));
+      // This is the designated Chromium qualification, not a fallback-only
+      // pass. The intentionally negative reference still exercises fallback.
+      assert.equal(supported,!reference,reference?"Explicit unsupported reference":"Chromium must support and exercise parking");
+      assert.equal(await page.locator("#catalog-list").evaluate(node=>node.hasAttribute("data-filter-parking")),!reference);
+      assert.equal(await list(page).getByRole("button").count(),22);
+      assert.equal(await list(page).getByRole("checkbox").count(),22);
+      return {page,supported};
+    }catch(error){await page.close();throw error;}
+  }
+  async function setTerm(page,term){
+    await search(page).focus();
+    await page.keyboard.press("ControlOrMeta+a");await page.keyboard.press("Backspace");
+    if(term)await search(page).pressSequentially(term);
+    assert.equal(await search(page).inputValue(),term);
+  }
+  async function snapshot(page,resetScroll=true) {
+    return page.evaluate(async reset=>{
+      const root=document.getElementById("catalog-list"),pane=document.querySelector(".workbench-scroll");
+      const fixed=matchMedia("(min-width:791px)").matches,scroll=fixed?pane:document.scrollingElement;
+      if(reset){pane.scrollTop=0;window.scrollTo(0,0);}
+      if(document.fonts)await document.fonts.ready;
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      const box=node=>{const b=node.getBoundingClientRect();return [b.x,b.y,b.width,b.height];};
+      const controls=[...root.children];
+      const visible=controls.filter(row=>!row.hidden).map(row=>({
+        id:row.dataset.libraryRow,box:box(row),controls:[...row.querySelectorAll(".library-inspect,.library-pick,input,.library-row-name,.library-row-category,.library-row-version,.library-row-status")].map(node=>({box:box(node),text:node.textContent})),
+        checked:row.querySelector("input")?.checked,expanded:row.querySelector("button")?.getAttribute("aria-expanded"),
+        inert:row.hasAttribute("inert"),parked:row.hasAttribute("data-filter-parked")}));
+      const hidden=controls.filter(row=>row.hidden).map(row=>{
+        const style=getComputedStyle(row),rect=row.getBoundingClientRect();
+        // The children may retain layout boxes, but no visible or interactive
+        // descendant belongs to the filtered-out row.
+        return {id:row.dataset.libraryRow,display:style.display,position:style.position,visibility:style.visibility,
+          pointer:style.pointerEvents,overflow:style.overflow,block:rect.height,inert:row.inert,
+          parked:row.hasAttribute("data-filter-parked"),
+          descendants:[...row.querySelectorAll("*")].every(el=>{
+            const st=getComputedStyle(el);return st.visibility==="hidden"&&st.pointerEvents==="none";
+          })};
+      });
+      const ids=[...document.querySelectorAll("[id]")].map(n=>n.id);
+      return {viewport:[innerWidth,innerHeight],scrollType:fixed?"workbench":"document",
+        scroll:[scroll.scrollWidth,scroll.scrollHeight,scroll.clientWidth,scroll.clientHeight,scroll.scrollTop],
+        documentWidth:document.documentElement.scrollWidth,list:box(root),all:controls.map(row=>row.dataset.libraryRow),
+        focus:document.activeElement.id,visible,hidden,dupes:ids.length-new Set(ids).size,
+        empty:document.getElementById("catalog-empty").hidden,tally:document.getElementById("library-results-count").textContent};
+    },resetScroll);
+  }
+  function geometry(ref,target,expected,parking,label){
+    for(const key of ["viewport","scrollType","scroll","documentWidth","all","focus","dupes","empty","tally"])
+      assert.deepEqual(target[key],ref[key],label+" "+key);
+    assert.deepEqual(target.all,ids);assert.equal(target.dupes,0);
+    assert.deepEqual(target.visible.map(row=>row.id),expected);
+    assert.deepEqual(ref.visible.map(row=>row.id),expected);
+    assert.equal(target.hidden.length,22-expected.length);
+    assert.ok(target.visible.every(row=>!row.inert&&!row.parked));
+    assert.ok(ref.hidden.every(row=>row.display==="none"&&!row.inert&&!row.parked));
+    if(parking)assert.ok(target.hidden.every(row=>row.display==="grid"&&row.position==="absolute"&&row.visibility==="hidden"&&
+      row.pointer==="none"&&row.overflow==="clip"&&row.block===0&&row.inert&&row.parked&&row.descendants),
+      label+" excluded rows alone retain zero-block inert noninteractive boxes");
+    else assert.deepEqual(target.hidden,ref.hidden,label+" unsupported engine fallback");
+    const close=(a,b,where)=>{assert.equal(a.length,b.length,where);for(let i=0;i<a.length;i++)assert.ok(Math.abs(a[i]-b[i])<=.1,where+" "+i+" "+a[i]+" vs "+b[i]);};
+    close(target.list,ref.list,label+" list box");
+    for(let i=0;i<ref.visible.length;i++){
+      const a=ref.visible[i],b=target.visible[i];
+      close(b.box,a.box,label+" row "+a.id);
+      assert.deepEqual([b.checked,b.expanded],[a.checked,a.expanded],label+" row control state");
+      assert.equal(b.controls.length,a.controls.length);
+      for(let j=0;j<a.controls.length;j++){
+        close(b.controls[j].box,a.controls[j].box,label+" row "+a.id+" control "+j);
+        assert.equal(b.controls[j].text,a.controls[j].text);
+      }
+    }
+  }
+  async function ax(page){
+    const snap=await list(page).ariaSnapshot(),session=await page.context().newCDPSession(page);
+    try{
+      const {nodes}=await session.send("Accessibility.getFullAXTree");
+      const found=items.flatMap(item=>[["button",item.title],["checkbox","Select "+item.title+" for review"]]).map(([role,name])=>{
+        const candidates=nodes.filter(n=>!n.ignored&&n.role?.value===role&&n.name?.value===name);
+        assert.ok(candidates.length<=1,"no duplicate accessible control");
+        return candidates.map(n=>({role,name,description:n.description?.value??"",checked:n.properties?.find(p=>p.name==="checked")?.value?.value??null}))[0]??null;
+      }).filter(Boolean);
+      return {snap,found};
+    }finally{await session.detach();}
+  }
+  async function verifyTransitionAnchoring(a,b,width,height){
+    const pages=[a,b],label=width+"x"+height+" nonzero transition";
+    const same=async(expected,stage)=>{
+      const reference=await snapshot(b,false),candidate=await snapshot(a,false);
+      geometry(reference,candidate,expected,true,label+" "+stage);
+      return {reference,candidate};
+    };
+    const seedScroll=page=>page.evaluate(async()=>{
+      const field=document.getElementById("catalog-search"),pane=document.querySelector(".workbench-scroll");
+      const scroll=matchMedia("(min-width:791px)").matches?pane:document.scrollingElement;
+      field.focus({preventScroll:true});
+      const position=Math.min(140,Math.floor((scroll.scrollHeight-scroll.clientHeight)/2));
+      if(position<=0)throw Error("The starting catalogue must have real nonzero scroll travel.");
+      scroll.scrollTop=position;
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      return {position,actual:scroll.scrollTop,focused:document.activeElement===field};
+    });
+    const seedBoth=async()=>{
+      const reference=await seedScroll(b),candidate=await seedScroll(a);
+      assert.deepEqual(candidate,reference,label+" matched nonzero scroll start");
+      assert.ok(candidate.actual>0&&candidate.actual===candidate.position&&candidate.focused,label+" real focused nonzero start");
+    };
+    for(const page of pages)await setTerm(page,"");
+    await seedBoth();
+    assert.ok((await same(ids,"before trusted narrowing")).candidate.scroll[4]>0);
+    for(const page of pages)await page.keyboard.insertText("r");
+    await same(broad,"after trusted narrowing");
+    // Reseed only while the broader filter is still in place. Clearing
+    // itself must retain actual scroll behavior; no reset inside snapshot.
+    await seedBoth();
+    assert.ok((await same(broad,"before trusted clear")).candidate.scroll[4]>0);
+    for(const page of pages){await page.keyboard.press("ControlOrMeta+a");await page.keyboard.press("Backspace");}
+    await same(ids,"after trusted clear");
+
+    // A real visible surviving row supplies a separate anchoring witness.
+    // Change the same input through an explicit synthetic fixture event
+    // without moving its focus or forcing the scroll owner back to the top.
+    const anchor=broad.at(-3);
+    const anchorStart=page=>page.evaluate(id=>{
+      const row=[...document.querySelectorAll("#catalog-list > [data-library-row]")].find(el=>el.dataset.libraryRow===id);
+      const control=row?.querySelector("button");
+      if(!control||row.hidden)throw Error("Missing surviving owned anchor row");
+      control.focus({preventScroll:true});row.scrollIntoView({block:"center"});
+    },anchor);
+    const update=(page,term)=>page.evaluate(value=>{
+      const field=document.getElementById("catalog-search");field.value=value;
+      field.dispatchEvent(new Event("input",{bubbles:true}));
+    },term);
+    for(const page of pages)await anchorStart(page);
+    const anchoring=await same(ids,"before focused-row narrowing");
+    assert.ok(anchoring.candidate.scroll[4]>0,label+" surviving row begins below the top");
+    assert.equal(anchoring.candidate.focus,"library-row-"+anchor);
+    for(const page of pages)await update(page,"r");
+    const narrowed=await same(broad,"after focused-row narrowing");
+    assert.equal(narrowed.candidate.focus,"library-row-"+anchor);
+    assert.ok(narrowed.candidate.scroll[4]>0,label+" filtered surviving anchor remains at nonzero travel before clear");
+    for(const page of pages)await update(page,"");
+    const cleared=await same(ids,"after focused-row clear");
+    assert.equal(cleared.candidate.focus,"library-row-"+anchor);
+    for(const page of pages)await setTerm(page,"");
+  }
+  async function verifyNoAction(page,parking){
+    const filterWitness=await page.evaluateHandle(()=>{
+      const controller=new AbortController(),inputs=[];
+      document.addEventListener("input",event=>{
+        if(event.target.id==="catalog-search")inputs.push(event.isTrusted);
+      },{signal:controller.signal,capture:true});
+      return {read:()=>inputs.slice(),stop:()=>controller.abort()};
+    });
+    try{
+      await setTerm(page,"rocm");
+      const inputs=await filterWitness.evaluate(witness=>witness.read());
+      assert.ok(inputs.length>=4&&inputs.every(Boolean),"actual trusted keyboard search inputs");
+    }finally{await filterWitness.evaluate(witness=>witness.stop());await filterWitness.dispose();}
+    const hidden=page.locator('#catalog-list [data-library-row="pytorch"]'),row=page.locator('#catalog-list [data-library-row="rocm"]');
+    const selected=row.getByRole("checkbox",{name:"Select ROCm for review"});
+    assert.equal(await hidden.evaluate(el=>el.hidden),true);
+    await search(page).focus();
+    assert.deepEqual(await hidden.evaluate(el=>{
+      const active=document.activeElement,button=el.querySelector("button"),checkbox=el.querySelector("input");
+      button.focus();checkbox.focus();button.click();checkbox.click();
+      return {focus:active===document.activeElement,checked:checkbox.checked,opened:button.getAttribute("aria-expanded")};
+    }),{focus:true,checked:false,opened:"false"},"filtered controls cannot activate, even through stale programmatic references");
+    if(parking)assert.equal(await hidden.evaluate(el=>{
+      const rect=el.querySelector("button").getBoundingClientRect();
+      const x=rect.x+Math.min(rect.width/2,4),y=rect.y+Math.min(rect.height/2,4);
+      const hit=document.elementFromPoint(x,y);
+      return !hit||!el.contains(hit);
+    }),true,"parked descendants do not own native hit testing");
+    await row.locator(".library-pick").click();
+    assert.equal(await selected.isChecked(),true);
+    await setTerm(page,"pytorch");
+    assert.equal(await row.evaluate(el=>el.hidden&&el.querySelector("input").checked),true);
+    await page.getByText("1 selection is hidden by filters.",{exact:true}).waitFor();
+    await setTerm(page,"");
+    assert.equal(await selected.isChecked(),true);
+    await row.locator(".library-pick").click();assert.equal(await selected.isChecked(),false);
+    // Out-of-band state updates can retire the active row or inspector.
+    // Dispatch the same filter input as a fixture control, without claiming
+    // that this synthetic change was trusted user input.
+    const update=term=>page.evaluate(term=>{
+      const field=document.getElementById("catalog-search");field.value=term;
+      field.dispatchEvent(new Event("input",{bubbles:true}));
+    },term);
+    const rocm=row.getByRole("button",{name:"ROCm",exact:true});
+    await rocm.press("Enter");
+    await page.getByRole("heading",{name:"ROCm",exact:true}).waitFor();
+    await update("pytorch");
+    assert.equal(await search(page).evaluate(node=>node===document.activeElement),true);
+    assert.equal(await row.evaluate(el=>el.hidden&&el.querySelector("button").getAttribute("aria-expanded")==="false"),true);
+    await setTerm(page,"");
+    // The candidate deliberately restores an affected direct row focus.
+    // The exact display:none fallback has its own browser-native behavior;
+    // record it after layout settles without inventing equal restoration.
+    await rocm.focus();await update("pytorch");
+    const directFocus=await row.evaluate(async el=>{
+      await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      const focused=document.activeElement;
+      return {target:focused===document.getElementById("catalog-search")?"search":
+        focused===document.body?"body":focused===document.getElementById("view")?"main":
+        focused?.id||focused?.tagName||"none",hiddenOwner:el.contains(focused)};
+    });
+    assert.equal(directFocus.hiddenOwner,false,"excluded row cannot retain actionable focus");
+    if(parking)assert.equal(directFocus.target,"search","parked mode restores the affected row focus before inert");
+    await setTerm(page,"");
+
+    // Both arms must reject the same genuinely held pointer. The only
+    // synthetic event here changes the same filter input during the press.
+    const pointerWitness=await page.evaluateHandle(()=>{
+      const controller=new AbortController(),pointer=[],inputs=[];
+      for(const type of ["pointerdown","pointerup"])document.addEventListener(type,event=>{
+        pointer.push({type,trusted:event.isTrusted,row:event.target.closest("[data-library-row]")?.dataset.libraryRow??null});
+      },{signal:controller.signal,capture:true});
+      document.addEventListener("input",event=>{
+        if(event.target.id==="catalog-search")inputs.push(event.isTrusted);
+      },{signal:controller.signal,capture:true});
+      return {read:()=>({pointer,inputs}),stop:()=>controller.abort()};
+    });
+    try{
+      await rocm.hover();await page.mouse.down();
+      try{await update("pytorch");}finally{await page.mouse.up();}
+      const held=await pointerWitness.evaluate(witness=>witness.read());
+      assert.deepEqual(held.pointer.map(event=>[event.type,event.trusted]),[["pointerdown",true],["pointerup",true]]);
+      assert.equal(held.pointer[0].row,"rocm","the press was on the exact now-excluded row");
+      assert.deepEqual(held.inputs,[false],"the filter change is explicitly synthetic, pointer events are trusted");
+    }finally{await pointerWitness.evaluate(witness=>witness.stop());await pointerWitness.dispose();}
+    assert.equal(await row.evaluate(el=>el.hidden&&el.querySelector("button").getAttribute("aria-expanded")==="false"),true);
+    assert.equal(await page.locator("#catalog-list [data-library-open][aria-expanded=true]").count(),0);
+    await setTerm(page,"");
+    await setTerm(page,"rocm");
+    const old=await page.locator("#catalog-list").evaluateHandle(root=>[root,...root.querySelectorAll("*")]);
+    try{
+      await openRoute(page,"overview","Control room");
+      assert.equal(await old.evaluate(nodes=>nodes.every(el=>!el.isConnected)),true);
+      await openRoute(page,"components","Component library");
+      assert.equal(await old.evaluate(nodes=>nodes.every(el=>!el.isConnected)),true);
+      await setTerm(page,"");
+      assert.equal(await list(page).getByRole("button").count(),22);
+      assert.equal(await list(page).getByRole("checkbox").count(),22);
+      assert.equal(await page.locator("#catalog-list [data-filter-parked],#catalog-list [inert]").count(),0);
+    }finally{await old.dispose();}
+    return directFocus;
+  }
+  const groups=[
+    {options:{viewport:{width:600,height:480}},cases:[[600,480],[620,600],[621,600],[790,700],[791,700],[1149,800],[1150,800],[1600,960]]},
+    {options:{viewport:{width:600,height:550},forcedColors:"active",reducedMotion:"reduce"},cases:[[600,550],[1600,960]],large:true}
+  ];
+  for(const group of groups){
+    const candidate=await open(group.options,false);let reference;
+    try{
+      reference=await open(group.options,true);
+      const a=candidate.page,b=reference.page;
+      if(group.large)for(const page of [a,b])await page.evaluate(()=>{document.documentElement.style.fontSize="200%";});
+      const retained=await a.locator("#catalog-list").evaluateHandle(root=>[...root.children].map(row=>[row,row.querySelector("button"),row.querySelector("input")]));
+      try{
+        for(const [width,height] of group.cases){
+          for(const page of [a,b])await page.setViewportSize({width,height});
+          for(const [term,expected] of [["rocm",match],["not-found-qa",[]],["",ids]]){
+            for(const page of [a,b])await setTerm(page,term);
+            const label=width+"x"+height+" "+(group.large?"large forced colors ":"")+term;
+            geometry(await snapshot(b),await snapshot(a),expected,candidate.supported,label);
+            assert.equal(await retained.evaluate(saved=>saved.every(([r,b,c],i)=>{
+              const row=document.getElementById("catalog-list").children[i];
+              return row===r&&row.querySelector("button")===b&&row.querySelector("input")===c;
+            })),true,label+" same exact row and owned control objects");
+            for(const page of [a,b]){
+              assert.equal(await list(page).getByRole("button").count(),expected.length);
+              assert.equal(await list(page).getByRole("checkbox").count(),expected.length);
+            }
+            if(width===600||width===1600)assert.deepEqual(await ax(a),await ax(b),label+" actual accessible names/roles/descriptions/state");
+            // Native Tab traversal visits each and only each currently
+            // matching row, in the same order as the actual manifest.
+            if(!expected.length)for(const page of [a,b]){
+              await search(page).focus();
+              for(let i=0;i<6;i++){
+                await page.keyboard.press("Tab");
+                assert.equal(await page.evaluate(()=>Boolean(document.activeElement.closest("#catalog-list [data-library-row]"))),false);
+              }
+            }
+            if(term==="rocm")for(const page of [a,b]){
+              await page.getByRole("button",{name:"ROCm",exact:true}).focus();
+              for(let i=0;i<expected.length;i++){
+                assert.equal(await page.evaluate(()=>document.activeElement.dataset.libraryOpen),expected[i]);
+                await page.keyboard.press("Tab");
+                assert.equal(await page.evaluate(()=>document.activeElement.dataset.component),expected[i]);
+                await page.keyboard.press("Tab");
+              }
+              assert.equal(await page.evaluate(()=>Boolean(document.activeElement.closest("#catalog-list [data-library-row]"))),false);
+            }
+          }
+        }
+      }finally{await retained.dispose();}
+      if(!group.large)for(const [width,height] of [[600,480],[1149,800],[1600,960]]){
+        for(const page of [a,b])await page.setViewportSize({width,height});
+        await verifyTransitionAnchoring(a,b,width,height);
+        // Verify the actual admitted prototype's compact-inline inspector,
+        // just-below-dock breakpoint, and wide dock. The fallback is a
+        // separate paired control, never a substitute for those cases.
+        const parkedFocus=await verifyNoAction(a,true),fallbackFocus=await verifyNoAction(b,false);
+        console.log("Filter direct-row focus "+width+"x"+height+": parked="+parkedFocus.target+", display:none fallback="+fallbackFocus.target);
+      }
+    }finally{await reference?.page.close();await candidate.page.close();}
+  }
+}
+
 export async function verifyLibraryReplacement(newPage,origin) {
   const page=await newPage({viewport:{width:600,height:550}},null);
   const fixture=origin+"/library-fixture";
@@ -422,6 +775,7 @@ export async function verifyLibraryReplacement(newPage,origin) {
     assert.equal(await heading.evaluate(el=>el===document.activeElement),true);
   } finally {await page.close();}
   await verifyFlatRowLayout(newPage,origin);
+  await verifyFilteredRowLifetime(newPage,origin);
 }
 
 export const hostLibraryFilters = {

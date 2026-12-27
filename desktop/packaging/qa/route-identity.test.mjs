@@ -20,7 +20,7 @@ function slice(s,start,end){
 // DOM and library binder fixture. This is not a native layout/timing test.
 function routeFixture(){
   let doc,view,restoredRows=0,disposed=0;
-  const byId=new Map();
+  const byId=new Map(),parkingRequests=[];
   class Node {
     constructor(id="",classes=[],attrs=[]){this.id=id;this.classes=new Set(classes);this.attrs=new Set(attrs);
       this.children=[];this.parentElement=null;this.textContent="";this.hidden=false;}
@@ -89,7 +89,10 @@ function routeFixture(){
       const list=doc.getElementById("catalog-list");
       if(retained){assert.equal(retained.list,list);restoredRows++;}
       const rows=retained?.rows??new Map();
-      return {rows,replace(items){
+      return {rows,setFilterParking(requested){
+        assert.equal(typeof requested,"boolean");
+        parkingRequests.push(requested);
+      },replace(items){
         list.replaceChildren(...items.map(item=>{
           const row=new Node("",["component","library-row"],["data-library-row"]);rows.set(item.id,{card:row});return row;
         }));
@@ -131,7 +134,8 @@ function routeFixture(){
   const navigate=route=>{next=route;vm.runInContext("syncRoute()",context);assert.equal(doc.activeElement,view);};
   const owned=(node,route)=>{globals.probeNode=node;globals.probeRoute=route;return vm.runInContext("ownsCurrentControl(probeNode,probeRoute)",context);};
   const touch=node=>{globals.probeNode=node;vm.runInContext("onWorkspaceInteraction({target:probeNode,type:'pointerdown'})",context);};
-  return {doc,view,state,navigate,capture,owned,touch,cleanup,counts:()=>({restoredRows,disposed})};
+  return {doc,view,state,navigate,capture,owned,touch,cleanup,counts:()=>({restoredRows,disposed}),
+    parkingRequests:()=>parkingRequests.slice()};
 }
 
 test("actual renderer park/swap/render path distinguishes retained and new route nodes, with original focus/disconnection/authority",()=>{
@@ -160,7 +164,18 @@ test("actual renderer park/swap/render path distinguishes retained and new route
   for(const key of ["titleId","catalogRootId","firstRowId"])assert.notEqual(staleChanged[key],changed[key],key);
   assert.equal(stale.isConnected,false);assert.equal(f.owned(stale,"components"),false);
   assert.equal(f.counts().disposed,3);
+  assert.deepEqual(f.parkingRequests(),[true,true,true,true],"native Linux opts in on every new or retained component visit");
   f.cleanup();
+});
+
+test("the actual route binder does not opt nonnative or not-ready catalogues into parking",()=>{
+  for(const change of [{sandbox:"flatpak"},{platform:"windows",sandbox:"wsl2"},{startup:"loading"}]){
+    const f=routeFixture();
+    try{
+      Object.assign(f.state,change);f.navigate("components");
+      assert.deepEqual(f.parkingRequests(),[false]);
+    }finally{f.cleanup();}
+  }
 });
 
 test("bounded weak identities expose no node content and never recycle after capacity",()=>{
