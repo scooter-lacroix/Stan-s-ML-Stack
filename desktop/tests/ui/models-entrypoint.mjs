@@ -250,7 +250,8 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
           if(qa.rows.some(row=>row.handle===args.handle)&&typeof args.events?.onmessage==="function") {
             args.events.onmessage({id:"3".repeat(32)});
             return {...qa.rows.find(row=>row.handle===args.handle),integrity:"verified",
-              ...(qa.contextHandoffFixture?{localPlanning:qa.contextPlan}:{})};
+              ...(qa.commonPlans&&Object.hasOwn(qa.commonPlans,args.handle)?{localPlanning:qa.commonPlans[args.handle]}:
+                qa.contextHandoffFixture?{localPlanning:qa.contextPlan}:{})};
           }
           break;
       }
@@ -788,6 +789,105 @@ try {
     capacity:{basis:"systemAndProcessLimit",planningBytes:contextFloor+kv*1024},
     choices:[512,1024,2048,4096].map(contextTokens=>({contextTokens,logicalFp16KvBytes:kv*contextTokens,
       illustrativeCpuBudgetBytes:contextFloor+kv*contextTokens})),largestListedWithinBudget:1024};
+  // Different exact files with the same friendly identity and deliberately
+  // disparate, separately observed capacity readings.
+  const commonModels=["1","2","3"].map(digit=>({...owned,handle:"gguf-"+digit.repeat(64),
+    revision:digit.repeat(40),integrity:"notChecked",variant:{...variant,id:"variant-"+digit.repeat(64),
+      files:[{...variant.files[0],sha256:digit.repeat(64)}]}}));
+  const commonPlan=(limit,kv,read)=>({...contextPlan,declaredContextTokens:limit,
+    logicalFp16KvBytesPerToken:kv,capacity:{basis:"hostAvailable",planningBytes:read},
+    choices:[512,1024,2048,4096,8192,16384,32768].filter(n=>n<=limit).map(contextTokens=>({contextTokens,
+      logicalFp16KvBytes:kv*contextTokens,illustrativeCpuBudgetBytes:contextFloor+kv*contextTokens})),
+    largestListedWithinBudget:[512,1024,2048,4096,8192,16384,32768].filter(n=>n<=limit&&contextFloor+kv*n<=read).at(-1)??null});
+  for(const width of [600,1440])await test("verified-model-common-context-"+width,
+    {width,height:760,route:"models",library:commonModels,optimizationFixture:"matching"},async({page})=>{
+    const panel=page.locator("#model-common-context"),result=page.locator("#model-common-result");
+    const source=Object.fromEntries(commonModels.map((m,index)=>[m.handle,index===0?commonPlan(32768,4096,1):
+      index===1?commonPlan(32768,8192,8*1024**3):commonPlan(1024,4096,1024)]));
+    await control(page,"commonPlans",source);
+    const row=m=>page.locator('[data-model-owned="'+m.handle+'"]');
+    await row(commonModels[0]).waitFor();
+    assert.equal(await panel.isVisible(),false);
+    for(const m of commonModels){
+      await row(m).getByRole("button",{name:"Verify files",exact:true}).press("Enter");
+      await row(m).getByText("Files verified this session.",{exact:true}).waitFor();
+      if(m===commonModels[0])assert.equal(await panel.isVisible(),false,"Two exact file checks are required");
+    }
+    await panel.waitFor();
+    assert.equal(await panel.evaluate(node=>node.open),false);
+    const before=await calls(page);
+    await panel.locator("summary").press("Enter");
+    const select=panel.getByRole("combobox",{name:"Common context",exact:true});
+    const budget=panel.getByRole("textbox",{name:"Hypothetical allowance (MiB, optional)",exact:true});
+    const checkbox=m=>panel.locator('[data-model-common-choice="'+m.handle+'"]');
+    assert.equal(await select.inputValue(),"");assert.equal(await budget.inputValue(),"");
+    assert.equal(await panel.getByRole("checkbox").count(),3);
+    await checkbox(commonModels[0]).evaluate(node=>node.click());
+    assert.match(await page.locator("#model-common-status").textContent(),/^0 of 4/);
+    await checkbox(commonModels[0]).evaluate(node=>{node.checked=false;});
+    for(const m of commonModels){
+      await checkbox(m).press("Space");
+      assert.equal(await checkbox(m).isChecked(),true);
+      assert.equal(await checkbox(m).evaluate(node=>node===document.activeElement),true);
+    }
+    assert.equal(await result.locator("[data-model-common-result]").count(),0);
+    await select.selectOption("1024");
+    assert.equal(await result.locator("[data-model-common-result]").count(),0,"Synthetic selection cannot create a comparison.");
+    await select.press("Home");
+    await select.evaluate(node=>{
+      window.modelQa.commonInputEvents=[];
+      node.addEventListener("input",event=>window.modelQa.commonInputEvents.push({
+        trusted:event.isTrusted,value:event.target.value
+      }));
+    });
+    await select.press("End");
+    assert.equal(await select.inputValue(),"32768");
+    const events=await page.evaluate(()=>window.modelQa.commonInputEvents);
+    assert.ok(events.length>0&&events.every(event=>event.trusted)&&events.at(-1).value==="32768");
+    assert.equal(await select.evaluate(node=>node===document.activeElement),true);
+    assert.deepEqual(await result.locator("[data-model-common-result]").evaluateAll(nodes=>nodes.map(node=>node.dataset.modelCommonResult)),
+      commonModels.map(m=>m.handle),"Same name and bytes do not conflate exact models or sort by budget");
+    const receipt=m=>result.locator('[data-model-common-result="'+m.handle+'"]');
+    assert.match(await receipt(commonModels[0]).textContent(),/Logical FP16 K\/V/);
+    assert.match(await receipt(commonModels[1]).textContent(),/Illustrative CPU budget/);
+    assert.match(await receipt(commonModels[2]).textContent(),/exceeds the declared GGUF context/);
+    assert.doesNotMatch(await receipt(commonModels[2]).textContent(),/Illustrative CPU budget|Logical FP16 K\/V/);
+    assert.doesNotMatch(await result.textContent(),/Within reading|Above reading|Estimated available host RAM|Estimated available RAM within/);
+    await budget.focus();for(const digit of "700")await budget.press(digit);
+    assert.equal(await budget.inputValue(),"700");
+    assert.equal(await budget.evaluate(node=>node===document.activeElement),true);
+    assert.match(await receipt(commonModels[0]).textContent(),/Budget within your hypothetical allowance/);
+    assert.match(await receipt(commonModels[1]).textContent(),/Budget above your hypothetical allowance/);
+    await budget.press("End");await budget.press("e");
+    assert.equal(await budget.getAttribute("aria-invalid"),"true");
+    assert.doesNotMatch(await result.textContent(),/Budget (?:within|above) your hypothetical allowance/);
+    assert.deepEqual(await calls(page),before,"Comparison, context and manual allowance are local-only.");
+    await fit(page,"verified-model-common-context-"+width);
+
+    // A current library refresh retires the tray before the response.
+    await control(page,"holdLibrary",true);
+    await role(page,"Refresh library").press("Enter");
+    await page.waitForFunction(()=>typeof window.modelQa.releaseLibrary==="function");
+    await panel.waitFor({state:"hidden"});
+    await page.evaluate(()=>window.modelQa.releaseLibrary());
+    await panel.waitFor();
+    assert.equal(await panel.evaluate(node=>node.open),false);
+    await panel.locator("summary").press("Enter");
+    assert.deepEqual(await panel.getByRole("checkbox").evaluateAll(nodes=>nodes.map(node=>node.checked)),[false,false,false]);
+    assert.equal(await select.inputValue(),"");assert.equal(await budget.inputValue(),"");
+    assert.equal(await result.locator("[data-model-common-result]").count(),0);
+    // A real route detour cannot retain a comparison, even with the same
+    // exact files and session proofs on return.
+    await checkbox(commonModels[0]).press("Space");
+    await role(page,"Browse marketplace","link").press("Enter");
+    await h1(page,"Model marketplace").waitFor();
+    await role(page,"Open model library","link").press("Enter");
+    await panel.waitFor();
+    assert.equal(await panel.evaluate(node=>node.open),false);
+    await panel.locator("summary").press("Enter");
+    assert.deepEqual(await panel.getByRole("checkbox").evaluateAll(nodes=>nodes.map(node=>node.checked)),[false,false,false]);
+    assert.equal(await select.inputValue(),"");
+  });
   const verifyForContext=async page=>{
     await role(page,"Verify files").press("Enter");
     await page.getByText("Files verified this session.",{exact:true}).waitFor();

@@ -233,7 +233,7 @@ test("actual Library-to-Tuning route controller keeps its destination through an
     'const optimization=createOptimizationHandoff(),location={hash:"#models"},view={};',
     'let active="models",mounted="models",platform="linux",sandbox="native",context=initialContext,note=null,choice=null,next=initialContext,arrival=null;',
     'const models=route=>route==="models"||route==="marketplace",navigate=route=>{location.hash="#"+route;},launchContext=()=>next,announce=()=>{};',
-    'const catalog={setLaunchAvailability(){},setStarterAvailable(){},setOptimizationAvailable(){},setHistoryAvailable(){},mount(){},unmount(){},cancelVerification(){}};',
+    'const catalog={setLaunchAvailability(){},setStarterAvailable(){},setOptimizationAvailable(){},setLocalComparisonAvailable(){},setHistoryAvailable(){},mount(){},unmount(){},cancelVerification(){}};',
     'const runtime={show(route,settings,take){arrival=take;},leave(){arrival=null;},leaveForSetup(){}};',
     'const describeModels=()=>{};',
     slice(text,"  const ownsLibrary=","  function loadModel("),

@@ -152,6 +152,7 @@ export function verifiedLocalPlanning(value,item) {
     capacity:{basis:cap.basis,planningBytes:cap.planningBytes},choices,largestListedWithinBudget:largest};
 }
 
+
 function localPlanningMarkup(plan,handle=null) {
   if(!plan)return "";
   const limit=plan.declaredContextTokens===null?(plan.contextAmbiguous?"Conflicting declaration":"Not declared in verified GGUF")
@@ -204,6 +205,113 @@ function sameOwnedRecord(left,right) {
   return left===right || left.handle===right.handle&&left.repo===right.repo&&left.revision===right.revision&&
     left.license===right.license&&sameAsset(left.variant,right.variant);
 }
+// Compare only after an explicit local file verification. A download-only
+// receipt has no planning field. A checked record may have unknown or
+// malformed planning metadata, which is never turned into an estimate.
+function comparisonEvidence(item,proof) {
+  if(!verifiedOptimizationHint(item)||proof?.status!=="verified"||
+     !Object.hasOwn(proof,"localPlanning")||!proof.item)return null;
+  try {if(!sameOwnedRecord(proof.item,item))return null;}
+  catch{return null;}
+  return {item,proof};
+}
+const comparisonLimit=4;
+const allowanceMiB=1024**2;
+export function hypotheticalAllowance(text) {
+  if(text==="")return {kind:"none",bytes:null};
+  if(typeof text!=="string"||!/^[1-9][0-9]{0,9}$/u.test(text)||String(Number(text))!==text||
+     !byteCount(Number(text)*allowanceMiB))return {kind:"invalid",bytes:null};
+  return {kind:"manual",bytes:Number(text)*allowanceMiB};
+}
+export function commonContextPlanning(entries,tokens,manual) {
+  if(!Array.isArray(entries)||entries.length<2||entries.length>comparisonLimit||!contexts.includes(tokens))return null;
+  const evidence=entries.map(entry=>comparisonEvidence(entry?.item,entry?.proof));
+  if(evidence.some(row=>!row)||new Set(evidence.map(row=>row.item.handle)).size!==evidence.length)return null;
+  const allowance=hypotheticalAllowance(manual);
+  return {contextTokens:tokens,allowance,rows:evidence.map(({item,proof})=>{
+    const plan=verifiedLocalPlanning(proof.localPlanning,item);
+    const choice=plan?.choices.find(row=>row.contextTokens===tokens);
+    const reason=!plan?"planningUnavailable":plan.contextAmbiguous?"ambiguousContext":
+      plan.declaredContextTokens===null?"unknownContext":tokens>plan.declaredContextTokens?"aboveDeclaredContext":
+      !choice?"unknownGeometry":null;
+    return {item,declaredContextTokens:plan?.declaredContextTokens??null,reason,
+      logicalFp16KvBytes:choice?.logicalFp16KvBytes??null,
+      illustrativeCpuBudgetBytes:choice?.illustrativeCpuBudgetBytes??null,
+      allowanceRelation:choice&&allowance.kind==="manual"
+        ?choice.illustrativeCpuBudgetBytes<=allowance.bytes?"withinAllowance":"aboveAllowance":null};
+  })};
+}
+// State belongs to the exact current page/visit; no saved comparison, runtime
+// choice, capacity read or IPC is associated with these controls.
+export function createCommonContextSelection() {
+  let entries=[],selected=new Set(),context="",manual="";
+  function reset() {selected.clear();context="";manual="";}
+  function reconcile(current) {
+    let next=Array.isArray(current)&&current.length<=ownedPageSize
+      ?current.map(row=>comparisonEvidence(row?.item,row?.proof)).filter(Boolean):[];
+    if(next.length<2||new Set(next.map(row=>row.item.handle)).size!==next.length)next=[];
+    const changed=entries.length!==next.length||entries.some((row,index)=>
+      row.item!==next[index].item||row.proof!==next[index].proof);
+    if(changed){reset();entries=next;}
+    return changed;
+  }
+  function toggle(handle,checked) {
+    if(typeof checked!=="boolean"||!entries.some(row=>row.item.handle===handle))return false;
+    if(checked){if(selected.size>=comparisonLimit&&!selected.has(handle))return false;selected.add(handle);}
+    else selected.delete(handle);
+    return true;
+  }
+  function chooseContext(raw) {
+    if(typeof raw!=="string"||(raw!==""&&(!contexts.includes(Number(raw))||String(Number(raw))!==raw)))return false;
+    context=raw;return true;
+  }
+  function setManual(raw) {if(typeof raw!=="string")return false;manual=raw;return true;}
+  return {reconcile,toggle,chooseContext,setManual,retire(){entries=[];reset();},
+    snapshot(){
+      const chosen=entries.filter(row=>selected.has(row.item.handle));
+      return {entries:entries.slice(),selected:new Set(selected),context,manual,
+        allowance:hypotheticalAllowance(manual),report:commonContextPlanning(chosen,Number(context),manual)};
+    }};
+}
+const comparisonReasonLabels=Object.freeze({
+  planningUnavailable:"No usable verified context planning receipt.",
+  ambiguousContext:"Conflicting declared context; context memory planning unavailable.",
+  unknownContext:"No declared context in the verified files; context memory planning unavailable.",
+  aboveDeclaredContext:"Selected context exceeds the declared GGUF context.",
+  unknownGeometry:"Complete uniform attention geometry could not be established."
+});
+export function commonContextMarkup(report) {
+  if(!report)return "";
+  return '<h3>Illustrative memory at '+report.contextTokens.toLocaleString()+' tokens</h3>'+
+    '<p class="quiet">Each row is from its own exact file check. Earlier memory readings are not used or compared. No ranking, measured fit or runtime recommendation.</p>'+
+    '<ul class="model-common-context-results">'+report.rows.map(row=>{
+      const item=row.item;
+      const label=row.reason?'<p class="model-warn">'+esc(comparisonReasonLabels[row.reason])+'</p>':
+        facts([["Logical FP16 K/V",exactSize(row.logicalFp16KvBytes)],
+          ["Illustrative CPU budget",exactSize(row.illustrativeCpuBudgetBytes)],
+          ...(row.allowanceRelation?[["Manual allowance",row.allowanceRelation==="withinAllowance"?"Budget within your hypothetical allowance":"Budget above your hypothetical allowance"]]:[])]);
+      return '<li data-model-common-result="'+esc(item.handle)+'"><h4>'+esc(item.repo)+'</h4>'+
+        '<p>'+esc(item.variant.label)+'</p>'+
+        facts([["Verified file bytes",exactSize(item.variant.bytes)],
+          ["Declared GGUF context",row.declaredContextTokens===null?"Not established":row.declaredContextTokens.toLocaleString()+" tokens"],
+          ["Pinned revision",code(item.revision)],["Model handle",code(item.handle)]])+label+'</li>';
+    }).join("")+'</ul>'+
+    '<p class="quiet">The illustrative CPU budget uses the existing file-byte floor (file bytes + floor of 20% + 512 MiB) plus raw FP16 K/V for one stream and all declared layers. Actual resident weights, allocator peaks, cache precision, GPU offload, runtime settings and generation are untested. Your optional allowance is a hypothetical number, not a RAM reading. Nothing is selected for launch or applied.</p>';
+}
+function commonContextShell() {
+  return '<details id="model-common-context" class="model-common-context" hidden>'+
+    '<summary>Compare verified models at a context</summary>'+
+    '<p>Choose two to four models on this page with an exact file check recorded this session. Select one listed context to compare the planning evidence; nothing will run.</p>'+
+    '<fieldset><legend>Models to compare (2–4)</legend><div id="model-common-options"></div></fieldset>'+
+    '<div class="model-common-fields"><div><label for="model-common-tokens">Common context</label>'+
+    '<select id="model-common-tokens"><option value="">Choose a context</option>'+
+    contexts.map(n=>'<option value="'+n+'">'+n.toLocaleString()+' tokens</option>').join("")+'</select></div>'+
+    '<div><label for="model-common-allowance">Hypothetical allowance (MiB, optional)</label>'+
+    '<input id="model-common-allowance" type="text" inputmode="numeric" maxlength="10" autocomplete="off" aria-describedby="model-common-allowance-note">'+
+    '<p id="model-common-allowance-note">Enter your own positive whole number, not measured RAM.</p></div></div>'+
+    '<p id="model-common-status" role="status"></p><div id="model-common-result"></div></details>';
+}
+
 function reviewFacts(value,target) {
   const base=identity(value);
   const variant=asset(value.variant);
@@ -257,7 +365,7 @@ function shell(route) {
       :'<div class="model-tabs" role="group" aria-label="Library views">'
       +action("Installed","installed","secondary")+action("Downloads","downloads","secondary")
       +'<a href="#marketplace">Browse marketplace</a></div><section class="model-index" aria-labelledby="model-library-title">'
-      +'<header><h2 id="model-library-title" tabindex="-1"></h2><p id="model-store-status" role="status"></p><p id="model-launch-unavailable" class="model-target-note" hidden></p></header><div id="model-library-results"></div></section>')
+      +'<header><h2 id="model-library-title" tabindex="-1"></h2><p id="model-store-status" role="status"></p><p id="model-launch-unavailable" class="model-target-note" hidden></p></header>'+commonContextShell()+'<div id="model-library-results"></div></section>')
     +'<section class="model-transfer" id="model-transfer" aria-label="Current model transfer" hidden></section>'
     +'<dialog class="model-review" aria-labelledby="model-review-title" aria-describedby="model-review-intro">'
     +'<h2 id="model-review-title" tabindex="-1">Review model download</h2>'
@@ -271,6 +379,8 @@ function shell(route) {
 export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,optimizeModel,openLibrary,onActivitySettled=()=>{}}={}) {
   let mounted=null,search=null,inspect=null,operation=null,last=null,approval=null,verification=null;
   const proofs=new Map();
+  const commonSelection=createCommonContextSelection(),commonResultMarkup=new WeakMap();
+  let commonAvailable=false;
   let installedVisit=null;
   let starterAvailable=false,historyAvailable=false,optimizationAvailable=false,measureVisit=null;
   let launchAvailability=launchModel?true:null,launchReason="";
@@ -302,6 +412,73 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
   function note(selector,text) { const node=find(selector); if (node&&node.textContent!==text) node.textContent=text; }
   function setHidden(selector,value) { const node=find(selector); if (node&&node.hidden!==value) node.hidden=value; }
   function setDisabled(selector,value) { const node=find(selector); if (node&&node.disabled!==value) node.disabled=value; }
+
+
+  function comparisonCurrent() {
+    return commonAvailable&&ownsInstalled()&&store==="ready"&&!storeAttempt&&libraryRefresh===null&&!transferBusy();
+  }
+  function retireCommonContext() {
+    commonSelection.retire();
+    const panel=find("#model-common-context");
+    if(!panel||panel.hidden&&!panel.open)return;
+    // Only hand off focus owned by this retiring control on the current page.
+    if(!panel.hidden&&ownsInstalled()&&panel.contains(document.activeElement))
+      find("#model-library-title")?.focus({preventScroll:true});
+    panel.open=false;panel.hidden=true;
+    write("#model-common-options","");
+    write("#model-common-result","");
+    const result=find("#model-common-result");
+    if(result)commonResultMarkup.delete(result);
+    note("#model-common-status","");
+  }
+  function renderCommonContext() {
+    const panel=find("#model-common-context");
+    if(!panel)return;
+    if(!comparisonCurrent()){retireCommonContext();return;}
+    const changed=commonSelection.reconcile(table.map(item=>({item,proof:modelProof(item)})));
+    const state=commonSelection.snapshot();
+    if(!state.entries.length){retireCommonContext();return;}
+    if(changed||panel.hidden){
+      if(!panel.hidden&&panel.contains(document.activeElement))
+        panel.querySelector("summary")?.focus({preventScroll:true});
+      panel.open=false;panel.hidden=false;
+      write("#model-common-options",state.entries.map(({item})=>
+        '<label class="model-common-option"><input type="checkbox" data-model-common-choice="'+esc(item.handle)+'">'+
+        '<span><strong>'+esc(item.repo)+'</strong> · '+esc(item.variant.label)+
+        '<small>Model '+esc(item.handle)+'</small></span></label>').join(""));
+    }
+    const options=find("#model-common-options");
+    for(const checkbox of options.querySelectorAll("[data-model-common-choice]")){
+      const checked=state.selected.has(checkbox.dataset.modelCommonChoice);
+      if(checkbox.checked!==checked)checkbox.checked=checked;
+      const disabled=!checked&&state.selected.size===comparisonLimit;
+      if(checkbox.disabled!==disabled)checkbox.disabled=disabled;
+    }
+    const select=find("#model-common-tokens"),allowance=find("#model-common-allowance");
+    if(select.value!==state.context)select.value=state.context;
+    if(allowance.value!==state.manual)allowance.value=state.manual;
+    const invalid=String(state.allowance.kind==="invalid");
+    if(allowance.getAttribute("aria-invalid")!==invalid)allowance.setAttribute("aria-invalid",invalid);
+    note("#model-common-status",state.selected.size+" of 4 models selected."
+      +(state.selected.size<2?" Choose at least two.":!state.context?" Choose a common context.":"")
+      +(state.allowance.kind==="invalid"?" Enter a positive whole MiB amount within the supported integer range, or leave it blank. No allowance comparison is shown.":""));
+    const result=find("#model-common-result"),markup=commonContextMarkup(state.report);
+    if(commonResultMarkup.get(result)!==markup){
+      result.innerHTML=markup;commonResultMarkup.set(result,markup);
+    }
+  }
+  function onCommonChange(event) {
+    const panel=find("#model-common-context"),input=event.target;
+    if(!panel?.open||panel.hidden||!comparisonCurrent()||!panel.contains(input))return false;
+    // Only the currently rendered admitted checkbox can edit this comparison.
+    const options=find("#model-common-options");
+    if([...options.querySelectorAll("[data-model-common-choice]")].includes(input)&&!input.disabled){
+      commonSelection.toggle(input.dataset.modelCommonChoice,input.checked);
+    }else if(input===find("#model-common-tokens"))commonSelection.chooseContext(input.value);
+    else if(input===find("#model-common-allowance"))commonSelection.setManual(input.value);
+    else return false;
+    renderCommonContext();return true;
+  }
 
   function resultsMarkup(shown) {
     if (search) return '<p class="model-empty">Searching the Hugging Face catalog…</p>';
@@ -613,6 +790,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
         if(optimize.getAttribute("aria-disabled")!==unavailable)optimize.setAttribute("aria-disabled",unavailable);
       }
     }
+    renderCommonContext();
     // Keep reading controls available during a transfer, but never replace
     // an active check's Cancel control or overlap an automatic page read.
     const busy=String(refreshing||Boolean(verification));
@@ -803,6 +981,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
 
   async function readLibrary(target={cursor:null,history:[],focus:false}) {
     if (!ownsInstalled()||storeAttempt||verification) return;
+    retireCommonContext();
     clearModelHistory();
     const started={};
     const focusMount=target.focus?mounted:null;
@@ -1106,12 +1285,14 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     if(run.id)void requestVerificationCancel(run);
   }
   function leaveVerifiedView() {
+    retireCommonContext();
     clearModelHistory();
     cancelVerification(true);
   }
   async function verifyFiles(handle) {
     const item=visibleOwnedModel(handle);
     if (!item||refreshingInstalled()||transferBusy()) return;
+    retireCommonContext();
     clearModelHistory();
     // Reuse the visit's disposal signal without retaining its detached DOM.
     const visit=mounted.events.signal, originTab=tab;
@@ -1277,6 +1458,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
   }
   function onChange(event) {
     if (!event.isTrusted) return;
+    if(onCommonChange(event))return;
     if(event.target.id==="model-format-filter") {
       const next=event.target.value;
       if(!["all","gguf","safetensors","unknown"].includes(next))return;
@@ -1301,6 +1483,9 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       contextChoice={repo:details.repo,revision:details.revision,tokens};
       estimate=null;void readEstimate();
     }
+  }
+  function onInput(event) {
+    if(event.isTrusted&&event.target===find("#model-common-allowance"))onCommonChange(event);
   }
   function onSubmit(event) {
     if (!event.target.matches("[data-model-search]")) return;
@@ -1333,7 +1518,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       mounted={node,route,events,transfer:null,hash:location.hash};
       installedVisit=route==="models"&&tab==="installed"?{}:null;
       node.innerHTML=shell(route);
-      for (const [name,handler] of [["click",onClick],["change",onChange],["submit",onSubmit]]) node.addEventListener(name,handler,options);
+      for (const [name,handler] of [["click",onClick],["change",onChange],["input",onInput],["submit",onSubmit]]) node.addEventListener(name,handler,options);
       // Native close events may be queued after a subsequent keypress. Release
       // the exact open review synchronously on Escape; a delayed close from
       // an older review must never consume the new review or its confirmation.
@@ -1359,6 +1544,9 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       const next=value===true;
       if(next===optimizationAvailable)return;
       optimizationAvailable=next;renderProofs();
+    },
+    setLocalComparisonAvailable(value){
+      commonAvailable=value===true;renderCommonContext();
     },
     setHistoryAvailable(value){
       const next=value===true;
