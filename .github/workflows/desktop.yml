@@ -525,6 +525,38 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Optional diagnostic | verify private WebKit fixture Inspector visibility
+        id: webkit-fixture-visibility
+        # Only a first ordinary same-repository owner PR synchronization with
+        # the full current head explicitly named. Never manual, never a frame gate.
+        if: >-
+          !cancelled() && steps.native-ui.outcome == 'success' && steps.linux-engine.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == '1' &&
+          github.repository == 'scooter-lacroix/Stan-s-ML-Stack' && github.event.repository.private == false &&
+          github.event.pull_request.number == 50 &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository &&
+          github.event.pull_request.user.login == github.repository_owner &&
+          contains(github.event.pull_request.body,
+            format('Verify WebKit fixture visibility at {0}.', github.event.pull_request.head.sha))
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          # The entire diagnostic deadline includes source/notice/ABI checks,
+          # signed OCR provisioning, ordinary extraction and private startup.
+          /usr/bin/timeout --signal=TERM --kill-after=5s 245s \
+            python3 -B desktop/packaging/qa/webkit-fixture-preflight/hosted.py \
+            "$RUNNER_TEMP/rusty-webkit-fixture-preflight.json"
+      - name: Retain only bounded fixture visibility and exact provenance
+        if: always() && (steps.webkit-fixture-visibility.outcome == 'success' || steps.webkit-fixture-visibility.outcome == 'failure')
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusty-stack-webkit-fixture-visibility-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/rusty-webkit-fixture-preflight.json
+          if-no-files-found: warn
+          retention-days: 14
+
   appimage-noble-compat:
     name: Standalone Debian security AppImage on Ubuntu 24.04
     needs: appimage

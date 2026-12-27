@@ -503,7 +503,7 @@ Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSaveDefaultDisposition([Int
     'Save as a new RGB PFM (no overwrite)',$saveProof,$leaf,$full)) 'ownership-unverified'
 $pfmType='RGB Portable Float Map (*.pfm)'
 Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSavePfmTypeSelectionMatches(1,0,$pfmType)) $true
-foreach ($bad in @('RGB Portable Float Map','RGB Portable Float Map (*.PFM)','All files (*.*)',$pfmType+' ')) {
+foreach ($bad in @('RGB Portable Float Map','RGB Portable Float Map (*.PFM)','All files (*.*)',($pfmType+' '))) {
     Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSavePfmTypeSelectionMatches(1,0,$bad)) $false
 }
 Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSavePfmTypeSelectionMatches(0,0,$pfmType)) $false
