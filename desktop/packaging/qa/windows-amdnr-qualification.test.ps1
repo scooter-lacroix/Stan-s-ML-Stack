@@ -20,6 +20,7 @@ function Import-QualificationDefinitions([string] $File,[string[]] $Names) {
 $functions=Import-QualificationDefinitions 'windows-amdnr-qualification.ps1' @(
     'Get-QualificationFailureCode','Get-QualificationExactTextPattern','Get-QualificationWarpFailure','Assert-QualificationSelection',
     'Read-QualificationReceipt','Assert-QualificationPlain','Get-QualificationHash','Assert-QualificationCollisionOutcome',
+    'Get-QualificationFirstSpatialWitness',
     'Find-QualificationRegisteredInspector')
 . ([scriptblock]::Create($functions -join [Environment]::NewLine))
 $functions=Import-QualificationDefinitions 'windows-amdnr-qualification-uia.ps1' @('Wait-QualificationState','Resolve-QualificationFilenameRole',
@@ -519,6 +520,159 @@ try {
         catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'output-collision-mutated-files' }
     }
 } finally { [IO.Directory]::Delete($fixture,$true) }
+# Retain a separate receipt only for a completed first spatial operation.
+# Real synthetic PFM reads provide the actual numeric and digest evidence;
+# picker records below are synthetic policy controls, not installed UI proof.
+$firstSpatialFixture=Join-Path ([IO.Path]::GetTempPath()) ('rusty-pfm-first-witness-'+[Guid]::NewGuid().ToString('N'))
+$null=[IO.Directory]::CreateDirectory($firstSpatialFixture)
+try {
+    [double[][]]$before=@(@(1.0,.2,.1),@(.2,1.0,.3),@(.2,.3,.1),@(.4,.5,.2))
+    [double[][]]$denoised=@(@(.2,1.0,.4),@(.2,.3,1.0),@(.1,.2,.9),@(.7,.2,.5))
+    [double[][]]$oracle=@(
+        @(1.359864657246183,.4667222830892061,.2130747507487729),
+        @(.1676138739019049,.5793454111761912,.5101447691861907),
+        @(.16341762410463434,.25829466932164097,.30556877585203807),
+        @(.44402920192964523,.36303320932753397,.2646819994280498))
+    $inputOne=Join-Path $firstSpatialFixture 'first.pfm'
+    $inputTwo=Join-Path $firstSpatialFixture 'second.pfm'
+    $resultPath=Join-Path $firstSpatialFixture 'computed.pfm'
+    Write-QualificationPfm $inputOne $before
+    Write-QualificationPfm $inputTwo $denoised
+    Write-QualificationPfm $resultPath $oracle
+    $initialHashes=@((Get-QualificationHash $inputOne),(Get-QualificationHash $inputTwo))
+    $image=Test-QualificationPfm $resultPath $before $denoised .65 .25
+    $afterHashes=@((Get-QualificationHash $inputOne),(Get-QualificationHash $inputTwo))
+    $open=@{state='owned-filename-value-and-open';fixtureAdmitted=$true;namedActionInvoked=$true;closed=$true;
+        typed=$false;collisionSeeded=$false;collisionSentinelVerified=$false;filenameValueSet=$true;filenameReadBack=$true}
+    $save=@{state='owned-shell-save-accepted';fixtureAdmitted=$true;namedActionInvoked=$true;closed=$true;
+        typed=$false;collisionSeeded=$false;collisionSentinelVerified=$false;filenameValueSet=$false;filenameReadBack=$false;
+        saveDefaultMatched=$true;folderWitness=$true;canonicalNative=$true;canonicalSaveLabel=$true;
+        canonicalAction='returned-transition';saveDefaultRead='combo-stem-pfm-type-match';saveTypeProof='exact-pfm-selection';
+        saveTypeOutline=@{paneRoles=1;comboRoles=0;textRoles=1;otherRoles=0;Raw='private-marker'};
+        providerOutline=@{Raw='private-marker'};filenameProvider=@{Raw='private-marker'}}
+    $image.Raw='private-marker'
+    $facts=@{Pickers=@($open,$open.Clone(),$save);Image=$image;WarpReportVerified=$true;
+        ExpectedInputHashes=$initialHashes;ObservedInputHashes=$afterHashes}
+    $witness=Get-QualificationFirstSpatialWitness @facts
+    Assert-QualificationCase ($null -ne $witness) $true
+    Assert-QualificationCase ($witness.sha256 -ceq $image.sha256 -and $witness.backend -ceq 'warp' -and $witness.nativeReportVerified -and
+        $witness.channelsChecked -eq 12 -and $witness.bytes -eq 60 -and $witness.nativeDialogs -eq 3 -and
+        $witness.inputFilesUnchanged -and $witness.outputDistinctFromInputs) $true
+    Assert-QualificationCase ($witness.save.saveTypeProof -ceq 'exact-pfm-selection' -and
+        $witness.save.saveTypeOutline.paneRoles -eq 1 -and $witness.save.saveTypeOutline.comboRoles -eq 0 -and
+        $witness.save.saveDefaultMatched -and $witness.save.folderWitness -and $witness.save.closed -and
+        -not $witness.save.collisionSeeded -and -not $witness.save.typed) $true
+    $json=$witness | ConvertTo-Json -Depth 6 -Compress
+    Assert-QualificationCase ([Text.Encoding]::UTF8.GetByteCount($json) -le 768) $true
+    Assert-QualificationCase ($json.Contains('private-marker') -or $json.Contains($firstSpatialFixture) -or
+        $json.Contains($initialHashes[0]) -or $json.Contains($initialHashes[1])) $false
+
+    foreach ($variant in @('combo-type','combo-full','edit-full','canonical','uia')) {
+        $s=$save.Clone()
+        switch -CaseSensitive ($variant) {
+            'combo-type' { $s.saveTypeOutline=@{paneRoles=0;comboRoles=1;textRoles=1;otherRoles=0};$s.canonicalAction='uncertain-transition' }
+            'combo-full' { $s.saveDefaultRead='combo-match';$s.saveTypeProof='not-requested';$s.saveTypeOutline=$null }
+            'edit-full' { $s.saveDefaultRead='edit-match';$s.saveTypeProof='not-requested';$s.saveTypeOutline=$null }
+            'canonical' { $s.canonicalSaveLabel=$false;$s.saveDefaultRead='not-read';$s.saveTypeProof='not-requested';$s.saveTypeOutline=$null }
+            'uia' { $s.canonicalNative=$false;$s.canonicalSaveLabel=$false;$s.canonicalAction='not-requested';$s.saveDefaultRead='not-read';$s.saveTypeProof='not-requested';$s.saveTypeOutline=$null }
+        }
+        $case=$facts.Clone(); $case.Pickers=@($open,$open.Clone(),$s)
+        $proof=Get-QualificationFirstSpatialWitness @case
+        Assert-QualificationCase ($null -ne $proof -and $proof.save.canonicalAction -ceq $s.canonicalAction -and
+            $proof.save.saveDefaultRead -ceq $s.saveDefaultRead -and $proof.save.saveTypeProof -ceq $s.saveTypeProof) $true
+    }
+    $failure=$facts.Clone();$failure.WarpReportVerified=$false
+    Assert-QualificationCase ($null -eq (Get-QualificationFirstSpatialWitness @failure)) $true
+    foreach ($key in @('Pickers','Image','ExpectedInputHashes','ObservedInputHashes')) {
+        $failure=$facts.Clone();$failure[$key]=$null
+        Assert-QualificationCase ($null -eq (Get-QualificationFirstSpatialWitness @failure)) $true
+    }
+    $failure=$facts.Clone();$failure.Pickers=@($open,$open.Clone())
+    Assert-QualificationCase ($null -eq (Get-QualificationFirstSpatialWitness @failure)) $true
+    $failure=$facts.Clone();$failure.Pickers=@($open,$open.Clone(),$save,$save)
+    Assert-QualificationCase ($null -eq (Get-QualificationFirstSpatialWitness @failure)) $true
+    foreach ($i in @(0,1)) {
+        $failure=$facts.Clone();$hashes=$afterHashes.Clone();$hashes[$i]=$image.sha256;$failure.ObservedInputHashes=$hashes
+        Assert-QualificationCase ($null -eq (Get-QualificationFirstSpatialWitness @failure)) $true
+        $failure=$facts.Clone();$same=$image.Clone();$same.sha256=$initialHashes[$i];$failure.Image=$same
+        Assert-QualificationCase ($null -eq (Get-QualificationFirstSpatialWitness @failure)) $true
+    }
+    foreach ($change in @(@{Key='width';Value=1},@{Key='height';Value=1},@{Key='channelsChecked';Value=11},
+        @{Key='bytes';Value=59},@{Key='sha256';Value='private-marker'})) {
+        $failure=$facts.Clone();$bad=$image.Clone();$bad[$change.Key]=$change.Value;$failure.Image=$bad
+        Assert-QualificationCase ($null -eq (Get-QualificationFirstSpatialWitness @failure)) $true
+    }
+    foreach ($change in @(@{Key='fixtureAdmitted';Value=$false},@{Key='namedActionInvoked';Value=$false},
+        @{Key='closed';Value=$false},@{Key='typed';Value=$true},@{Key='filenameValueSet';Value=$false},
+        @{Key='filenameReadBack';Value=$false},@{Key='state';Value='private-marker'})) {
+        $failure=$facts.Clone();$bad=$open.Clone();$bad[$change.Key]=$change.Value;$failure.Pickers=@($bad,$open.Clone(),$save)
+        Assert-QualificationCase ($null -eq (Get-QualificationFirstSpatialWitness @failure)) $true
+    }
+    foreach ($change in @(@{Key='fixtureAdmitted';Value=$false},@{Key='namedActionInvoked';Value=$false},
+        @{Key='closed';Value=$false},@{Key='typed';Value=$true},@{Key='collisionSeeded';Value=$true},
+        @{Key='collisionSentinelVerified';Value=$true},@{Key='folderWitness';Value=$false},
+        @{Key='saveDefaultMatched';Value=$false},@{Key='filenameValueSet';Value=$true},
+        @{Key='filenameReadBack';Value=$true},@{Key='canonicalNative';Value=$false},
+        @{Key='canonicalSaveLabel';Value=$false},@{Key='canonicalAction';Value='returned'},
+        @{Key='saveDefaultRead';Value='private-marker'},@{Key='saveTypeProof';Value='uia-selector-missing'},
+        @{Key='saveTypeOutline';Value=@{paneRoles=1;comboRoles=1;textRoles=1;otherRoles=0}},
+        @{Key='saveTypeOutline';Value=@{paneRoles=1;comboRoles=0;textRoles=0;otherRoles=0}},
+        @{Key='saveTypeOutline';Value=$null},@{Key='state';Value='owned-dialog-pending'})) {
+        $failure=$facts.Clone();$bad=$save.Clone();$bad[$change.Key]=$change.Value;$failure.Pickers=@($open,$open.Clone(),$bad)
+        Assert-QualificationCase ($null -eq (Get-QualificationFirstSpatialWitness @failure)) $true
+    }
+    # A scalar must have the producer's actual type, not merely coerce
+    # to equal the expected value or compare true against a collection.
+    foreach ($key in @('width','height','channelsChecked','bytes')) {
+        foreach ($badValue in @(@{V=@($image[$key],$image[$key])},@{V=[string]$image[$key]},@{V=$true},@{V=[long]$image[$key]})) {
+            $failure=$facts.Clone();$bad=$image.Clone();$bad[$key]=$badValue.V;$failure.Image=$bad
+            Assert-QualificationCase ($null -eq (Get-QualificationFirstSpatialWitness @failure)) $true
+        }
+    }
+    foreach ($key in @('paneRoles','comboRoles','textRoles','otherRoles')) {
+        foreach ($badValue in @(@{V=@($save.saveTypeOutline[$key],$save.saveTypeOutline[$key])},
+            @{V=[string]$save.saveTypeOutline[$key]},@{V=($save.saveTypeOutline[$key] -eq 1)},
+            @{V=[long]$save.saveTypeOutline[$key]})) {
+            $failure=$facts.Clone();$bad=$save.Clone();$bad.saveTypeOutline=$save.saveTypeOutline.Clone()
+            $bad.saveTypeOutline[$key]=$badValue.V;$failure.Pickers=@($open,$open.Clone(),$bad)
+            Assert-QualificationCase ($null -eq (Get-QualificationFirstSpatialWitness @failure)) $true
+        }
+    }
+    foreach ($i in @(0,1,2)) {
+        $failure=$facts.Clone();$pickers=$facts.Pickers.Clone();$bad=$pickers[$i].Clone()
+        $bad.state=@($bad.state,$bad.state);$pickers[$i]=$bad;$failure.Pickers=$pickers
+        Assert-QualificationCase ($null -eq (Get-QualificationFirstSpatialWitness @failure)) $true
+    }
+    foreach ($badValue in @(@{V='true'},@{V='false'},@{V=1},@{V=@($true,$false)})) {
+        $failure=$facts.Clone();$failure.WarpReportVerified=$badValue.V
+        Assert-QualificationCase ($null -eq (Get-QualificationFirstSpatialWitness @failure)) $true
+    }
+    foreach ($key in @('ExpectedInputHashes','ObservedInputHashes')) {
+        $failure=$facts.Clone();$bad=$facts[$key].Clone();$bad[0]=@($bad[0],$bad[0]);$failure[$key]=$bad
+        Assert-QualificationCase ($null -eq (Get-QualificationFirstSpatialWitness @failure)) $true
+    }
+
+    # A changed real input hash must not be projected into a success witness.
+    [IO.File]::Delete($inputOne)
+    Write-QualificationPfm $inputOne $denoised
+    $failure=$facts.Clone();$failure.ObservedInputHashes=@((Get-QualificationHash $inputOne),(Get-QualificationHash $inputTwo))
+    Assert-QualificationCase ($failure.ObservedInputHashes[0] -cne $initialHashes[0]) $true
+    Assert-QualificationCase ($null -eq (Get-QualificationFirstSpatialWitness @failure)) $true
+    # Real first-milestone failure: a copied input is not a computed output.
+    $badOutput=Join-Path $firstSpatialFixture 'bad.pfm'
+    Write-QualificationPfm $badOutput $denoised
+    try { $null=Test-QualificationPfm $badOutput $before $denoised .65 .25; throw 'Accepted uncomputed output.' }
+    catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'pfm-output-sample' }
+    # A later failure is still unverified and cannot erase the separate proof.
+    $partial=@{status='unverified';image=$null;firstSpatialWitness=$witness}
+    try {
+        Assert-QualificationCollisionOutcome -RefusalObserved $false -SeedVerified $false -ExpectedComputedHash $image.sha256
+        throw 'Accepted unverified collision.'
+    } catch { Assert-QualificationCase (Get-QualificationFailureCode $_.Exception) 'output-collision-not-refused' }
+    Assert-QualificationCase ($partial.status -ceq 'unverified' -and $null -eq $partial.image -and
+        ($partial.firstSpatialWitness | ConvertTo-Json -Depth 6 -Compress) -ceq $json) $true
+} finally { [IO.Directory]::Delete($firstSpatialFixture,$true) }
+
 Assert-QualificationCase ($probeCode -cmatch '\[IO\.File\]::Copy\(\$Marker,\$Path,\$false\)') $true
 
 # Exercise only the bounded diagnostic formatter; these synthetic captions

@@ -28,7 +28,7 @@ const catalog = manifest.components.map(item => ({
   dependencies:item.dependencies ?? [], exclusiveGroup:item.exclusive_group ?? "", minRocmVersion:item.min_rocm_version ?? ""
 }));
 const allowed = new Map([
-  ["/","index.html"], ["/app.css","app.css"], ["/library.css","library.css"], ["/library-view.mjs","library-view.mjs"], ["/runtime-owner.mjs","runtime-owner.mjs"], ["/core-python-workspace.mjs","core-python-workspace.mjs"], ["/core-inventory.mjs","core-inventory.mjs"], ["/app.mjs","app.mjs"], ["/presentation.mjs","presentation.mjs"], ["/text.mjs","text.mjs"], ["/workbench.mjs","workbench.mjs"],
+  ["/","index.html"], ["/app.css","app.css"], ["/library.css","library.css"], ["/library-view.mjs","library-view.mjs"], ["/runtime-owner.mjs","runtime-owner.mjs"], ["/core-python-workspace.mjs","core-python-workspace.mjs"], ["/core-inventory.mjs","core-inventory.mjs"], ["/core-framework-review.mjs","core-framework-review.mjs"], ["/app.mjs","app.mjs"], ["/presentation.mjs","presentation.mjs"], ["/text.mjs","text.mjs"], ["/workbench.mjs","workbench.mjs"],
   ["/operations-view.mjs","operations-view.mjs"], ["/operations.css","operations.css"],
   ["/advanced-install.mjs","advanced-install.mjs"], ["/advanced-install.css","advanced-install.css"],
   ["/preferences.mjs","preferences.mjs"], ["/preferences.css","preferences.css"],

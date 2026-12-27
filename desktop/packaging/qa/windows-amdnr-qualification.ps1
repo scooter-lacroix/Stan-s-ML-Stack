@@ -10,7 +10,7 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $receipt=[ordered]@{
     schemaVersion=1; status='unverified'; phase='preflight'; step='preflight'; failureCode=$null; elapsedMs=$null; appSha256=$null
-    foregroundAtFailure=$null; library=$null; install=$null; warp=$null; warpObservation=$null; image=$null; temporal=$null; removal=$null; filePicker=$null
+    foregroundAtFailure=$null; library=$null; install=$null; warp=$null; warpObservation=$null; firstSpatialWitness=$null; image=$null; temporal=$null; removal=$null; filePicker=$null
     physicalHardware='not-tested'; neuralInference='not-tested'; scratchCleaned=$false
 }
 $phase='preflight'
@@ -187,6 +187,95 @@ function Assert-QualificationImageScope {
 function Get-QualificationHash([string] $Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
+# Optional first-operation witness, never a qualification gate. Only already
+# checked synthetic facts and closed proof fields are copied; no provider
+# names, raw values, handles, paths, or file contents can enter the receipt.
+function Get-QualificationFirstSpatialWitness {
+    # Leave arguments uncoerced: PowerShell's typed parameter binding and
+    # collection comparisons could otherwise make malformed observations
+    # appear to be the scalar facts produced by the actual QA routines.
+    param($Pickers,$Image,$WarpReportVerified,$ExpectedInputHashes,$ObservedInputHashes)
+    if ($WarpReportVerified -isnot [bool] -or -not $WarpReportVerified -or
+        $Pickers -isnot [array] -or $Pickers.Rank -ne 1 -or $Pickers.Count -ne 3 -or
+        $Image -isnot [Collections.IDictionary] -or
+        $ExpectedInputHashes -isnot [array] -or $ExpectedInputHashes.Rank -ne 1 -or $ExpectedInputHashes.Count -ne 2 -or
+        $ObservedInputHashes -isnot [array] -or $ObservedInputHashes.Rank -ne 1 -or $ObservedInputHashes.Count -ne 2) { return $null }
+    $digest=$Image['sha256']
+    if ($digest -isnot [string] -or $digest -cnotmatch '\A[a-f0-9]{64}\z') { return $null }
+    # Test-QualificationPfm supplies Int32 dimensions, channel count and
+    # byte[].Length. Do not accept strings, arrays or Boolean substitutions.
+    foreach ($key in @('width','height','channelsChecked','bytes')) {
+        if ($Image[$key] -isnot [int]) { return $null }
+    }
+    if ($Image['width'] -ne 2 -or $Image['height'] -ne 2 -or
+        $Image['channelsChecked'] -ne 12 -or $Image['bytes'] -ne 60) { return $null }
+    for ($i=0;$i -lt 2;$i++) {
+        if ($ExpectedInputHashes[$i] -isnot [string] -or $ObservedInputHashes[$i] -isnot [string] -or
+            $ExpectedInputHashes[$i] -cnotmatch '\A[a-f0-9]{64}\z' -or
+            $ExpectedInputHashes[$i] -cne $ObservedInputHashes[$i] -or
+            $digest -ceq $ExpectedInputHashes[$i]) { return $null }
+    }
+    foreach ($picker in $Pickers) {
+        if ($picker -isnot [Collections.IDictionary]) { return $null }
+        foreach ($flag in @('fixtureAdmitted','namedActionInvoked','closed')) {
+            if ($picker[$flag] -isnot [bool] -or -not $picker[$flag]) { return $null }
+        }
+        foreach ($flag in @('typed','collisionSeeded','collisionSentinelVerified')) {
+            if ($picker[$flag] -isnot [bool] -or $picker[$flag]) { return $null }
+        }
+    }
+    for ($i=0;$i -lt 2;$i++) {
+        if ($Pickers[$i]['state'] -isnot [string] -or
+            $Pickers[$i]['state'] -cne 'owned-filename-value-and-open') { return $null }
+        foreach ($flag in @('filenameValueSet','filenameReadBack')) {
+            if ($Pickers[$i][$flag] -isnot [bool] -or -not $Pickers[$i][$flag]) { return $null }
+        }
+    }
+    $save=$Pickers[2]
+    if ($save['state'] -isnot [string] -or $save['state'] -cne 'owned-shell-save-accepted') { return $null }
+    foreach ($flag in @('saveDefaultMatched','folderWitness')) {
+        if ($save[$flag] -isnot [bool] -or -not $save[$flag]) { return $null }
+    }
+    foreach ($flag in @('filenameValueSet','filenameReadBack')) {
+        if ($save[$flag] -isnot [bool] -or $save[$flag]) { return $null }
+    }
+    $native=$save['canonicalNative']; $named=$save['canonicalSaveLabel']
+    $action=$save['canonicalAction']; $read=$save['saveDefaultRead']; $type=$save['saveTypeProof']
+    if ($native -isnot [bool] -or $named -isnot [bool] -or ($named -and -not $native) -or
+        $action -isnot [string] -or $read -isnot [string] -or $type -isnot [string]) { return $null }
+    if ($native) {
+        if ($action -cnotin @('returned-transition','uncertain-transition')) { return $null }
+    } elseif ($action -cne 'not-requested') { return $null }
+    $outline=$null
+    if ($named) {
+        if ($read -cnotin @('combo-match','edit-match','combo-stem-pfm-type-match')) { return $null }
+    } elseif ($read -cne 'not-read') { return $null }
+    if ($read -ceq 'combo-stem-pfm-type-match') {
+        $observed=$save['saveTypeOutline']
+        if ($type -cne 'exact-pfm-selection' -or $observed -isnot [Collections.IDictionary]) { return $null }
+        # Get-QualificationSaveTypeOutline supplies Int32 counts.
+        foreach ($key in @('textRoles','otherRoles','paneRoles','comboRoles')) {
+            if ($observed[$key] -isnot [int]) { return $null }
+        }
+        if ($observed['textRoles'] -ne 1 -or $observed['otherRoles'] -ne 0) { return $null }
+        if ($observed['paneRoles'] -eq 1 -and $observed['comboRoles'] -eq 0) {
+            $outline=@{paneRoles=1;comboRoles=0;textRoles=1;otherRoles=0}
+        } elseif ($observed['paneRoles'] -eq 0 -and $observed['comboRoles'] -eq 1) {
+            $outline=@{paneRoles=0;comboRoles=1;textRoles=1;otherRoles=0}
+        } else { return $null }
+    } elseif ($type -cne 'not-requested' -or $null -ne $save['saveTypeOutline']) { return $null }
+    return [ordered]@{
+        backend='warp'; nativeReportVerified=$true; nativeDialogs=3; width=2; height=2; channelsChecked=12; bytes=60;
+        sha256=$digest; inputFilesUnchanged=$true; outputDistinctFromInputs=$true
+        save=[ordered]@{
+            canonicalNative=$native; canonicalSaveLabel=$named; canonicalAction=$action
+            saveDefaultRead=$read; saveTypeProof=$type; saveTypeOutline=$outline
+            saveDefaultMatched=$true; folderWitness=$true; namedActionInvoked=$true; closed=$true
+            filenameValueSet=$false; filenameReadBack=$false; collisionSeeded=$false; collisionSentinelVerified=$false; typed=$false
+        }
+    }
+}
+
 function Assert-QualificationCollisionOutcome {
     param([bool] $RefusalObserved,[bool] $SeedVerified,[string] $ExpectedComputedHash,
         [string] $ExpectedSentinelHash,[string] $DestinationHash,[string] $SentinelSourceHash,[string] $BackupHash)
@@ -527,8 +616,21 @@ try {
     }
     $step='verify-computed-pfm-and-input-digests'
     $image=Test-QualificationPfm $output $before $denoised 0.65 0.25
-    if (($firstHash -cne (Get-QualificationHash $first)) -or ($secondHash -cne (Get-QualificationHash $second)) -or
+    $observedFirstHash=Get-QualificationHash $first
+    if ($firstHash -cne $observedFirstHash) { throw 'image-input-or-output-integrity' }
+    $observedSecondHash=Get-QualificationHash $second
+    if (($secondHash -cne $observedSecondHash) -or
         $image.sha256 -in @($firstHash,$secondHash)) { throw 'image-input-or-output-integrity' }
+
+    # The first native WARP result and both input digests already passed.
+    # Retain that closed evidence before the next dialog replaces filePicker.
+    # Projection failure supplies no witness; it cannot change the existing
+    # collision, six-picker, temporal or final qualification gates.
+    try {
+        $receipt.firstSpatialWitness=Get-QualificationFirstSpatialWitness -Pickers ($spatialPickers.ToArray()) `
+            -Image $image -WarpReportVerified $true -ExpectedInputHashes @($firstHash,$secondHash) `
+            -ObservedInputHashes @($observedFirstHash,$observedSecondHash)
+    } catch { $receipt.firstSpatialWitness=$null }
 
     $phase='exclusive-output'
     # Begin with an absent name. Keep the verified compute result as a
