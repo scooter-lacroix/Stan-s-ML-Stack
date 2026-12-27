@@ -51,6 +51,99 @@ impl TrainingContext {
     }
 }
 
+/// Optional, SHA-attested logical full-attention geometry. The pinned llama
+/// owner accepts per-layer head arrays; deliberately decline such models and
+/// unrecognized/alternate attention/cache layouts instead of guessing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct KvGeometry {
+    blocks: TrainingContext,
+    embedding: TrainingContext,
+    heads: TrainingContext,
+    kv_heads: TrainingContext,
+    key: TrainingContext,
+    value: TrainingContext,
+    unsupported: bool,
+}
+impl KvGeometry {
+    fn field(&mut self, name: &[u8]) -> Option<&mut TrainingContext> {
+        match name {
+            b"llama.block_count" => Some(&mut self.blocks),
+            b"llama.embedding_length" => Some(&mut self.embedding),
+            b"llama.attention.head_count" => Some(&mut self.heads),
+            b"llama.attention.head_count_kv" => Some(&mut self.kv_heads),
+            b"llama.attention.key_length" => Some(&mut self.key),
+            b"llama.attention.value_length" => Some(&mut self.value),
+            _ => None,
+        }
+    }
+    fn unsupported_key(name: &[u8]) -> bool {
+        // These standard attention metadata properties do not alter logical
+        // K/V dimensions; all other unrecognized attention forms are refused.
+        (name.starts_with(b"llama.attention.")
+            && !matches!(
+                name,
+                b"llama.attention.layer_norm_epsilon"
+                    | b"llama.attention.layer_norm_rms_epsilon"
+                    | b"llama.attention.max_alibi_bias"
+                    | b"llama.attention.clamp_kqv"
+            ))
+            || name.starts_with(b"llama.ssm.")
+            || name.starts_with(b"llama.recurrent.")
+            || name.starts_with(b"llama.nextn")
+            || name == b"llama.embedding_length_per_layer_input"
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn corroborate(self, later: Self) -> Self {
+        Self {
+            blocks: self.blocks.corroborate(later.blocks),
+            embedding: self.embedding.corroborate(later.embedding),
+            heads: self.heads.corroborate(later.heads),
+            kv_heads: self.kv_heads.corroborate(later.kv_heads),
+            key: self.key.corroborate(later.key),
+            value: self.value.corroborate(later.value),
+            unsupported: self.unsupported || later.unsupported,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn logical_fp16_bytes_per_token(&self) -> Option<u64> {
+        if self.unsupported {
+            return None;
+        }
+        let (blocks, _) = self.blocks.facts();
+        let (embedding, _) = self.embedding.facts();
+        let (heads, _) = self.heads.facts();
+        let (kv_heads, _) = self.kv_heads.facts();
+        let (blocks, embedding, heads, kv_heads) = (blocks?, embedding?, heads?, kv_heads?);
+        if blocks > 512
+            || embedding > 65536
+            || heads > 1024
+            || kv_heads > heads
+            || heads % kv_heads != 0
+            || embedding % heads != 0
+        {
+            return None;
+        }
+        // Exact owner revision 8317454: absent key/value length defaults to
+        // n_embd/n_head; malformed or duplicate declarations do not default.
+        let head = embedding / heads;
+        let dimension = |field: TrainingContext| match field {
+            TrainingContext::Absent => Some(head),
+            TrainingContext::Declared(n) => Some(n),
+            TrainingContext::Ambiguous => None,
+        };
+        let (key, value) = (dimension(self.key)?, dimension(self.value)?);
+        if key == 0 || value == 0 || key > 8192 || value > 8192 {
+            return None;
+        }
+        u64::from(blocks)
+            .checked_mul(u64::from(kv_heads))?
+            .checked_mul(u64::from(key).checked_add(u64::from(value))?)?
+            .checked_mul(2) // logical FP16 K and V, one stream, all layers
+    }
+}
+
 struct Scanner<R>(R);
 impl<R: Read> Scanner<R> {
     fn read<const N: usize>(&mut self) -> Result<[u8; N]> {
@@ -128,7 +221,7 @@ pub(super) fn verify_identity(
     index: usize,
     shards: usize,
     observe_launch: bool,
-) -> Result<(ChatMetadata, TrainingContext)> {
+) -> Result<(ChatMetadata, TrainingContext, KvGeometry)> {
     let mut reader = Scanner(std::io::BufReader::with_capacity(
         16 * 1024,
         file.take(HEADER_LIMIT),
@@ -147,6 +240,7 @@ pub(super) fn verify_identity(
     let mut split_count = None;
     let mut chat = Scan::new();
     let mut context = TrainingContext::Absent;
+    let mut geometry = KvGeometry::default();
     for _ in 0..pairs {
         let key = reader.string(256)?;
         let kind = reader.u32()?;
@@ -173,6 +267,19 @@ pub(super) fn verify_identity(
                     context.record(None);
                     reader.skip_value(kind, 0)?;
                 }
+            }
+            name if observe_launch && geometry.field(name).is_some() => {
+                let field = geometry.field(name).expect("recognized geometry field");
+                if kind == 4 {
+                    field.record(Some(reader.u32()?));
+                } else {
+                    field.record(None);
+                    reader.skip_value(kind, 0)?;
+                }
+            }
+            name if observe_launch && KvGeometry::unsupported_key(name) => {
+                geometry.unsupported = true;
+                reader.skip_value(kind, 0)?;
             }
             b"tokenizer.chat_template" if observe_launch => {
                 if kind == 8 {
@@ -254,7 +361,7 @@ pub(super) fn verify_identity(
     } else if split_number.is_some_and(|n| n != 0) || split_count.is_some_and(|n| n != 1) {
         return Err(format_err());
     }
-    Ok((chat.finish(), context))
+    Ok((chat.finish(), context, geometry))
 }
 
 fn token_is<R: Read, const N: usize>(reader: &mut Scanner<R>, expected: &[u8; N]) -> Result<bool> {

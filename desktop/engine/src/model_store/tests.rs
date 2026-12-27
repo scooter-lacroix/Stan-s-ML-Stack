@@ -658,6 +658,156 @@ fn only_hashed_primary_gguf_declaration_can_bound_a_worker() {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn local_context_planning_uses_verified_uniform_geometry_and_exact_shards() {
+    type Field = (&'static [u8], u32, u32);
+    fn shard(index: usize, total: usize, fields: &[Field]) -> Vec<u8> {
+        let mut bytes = g(b"llama", index, total);
+        let tensor =
+            bytes.split_off(bytes.len() - b"synthetic data only, not loadable tensors".len());
+        let count = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) + fields.len() as u64;
+        bytes[16..24].copy_from_slice(&count.to_le_bytes());
+        for &(key, kind, value) in fields {
+            metadata_string(&mut bytes, key);
+            bytes.extend(kind.to_le_bytes());
+            if kind == 9 {
+                bytes.extend(4u32.to_le_bytes());
+                bytes.extend(2u64.to_le_bytes());
+                bytes.extend(value.to_le_bytes());
+                bytes.extend(value.to_le_bytes());
+            } else {
+                bytes.extend(value.to_le_bytes());
+            }
+        }
+        bytes.extend(tensor);
+        bytes
+    }
+    let uniform: Vec<Field> = vec![
+        (b"llama.context_length", 4, 8192),
+        (b"llama.block_count", 4, 32),
+        (b"llama.embedding_length", 4, 4096),
+        (b"llama.attention.head_count", 4, 32),
+        (b"llama.attention.head_count_kv", 4, 8),
+    ];
+    let mut explicit = uniform.clone();
+    explicit.extend([
+        (b"llama.attention.key_length".as_slice(), 4, 64),
+        (b"llama.attention.value_length".as_slice(), 4, 128),
+    ]);
+    let mut duplicate = uniform.clone();
+    duplicate.push((b"llama.block_count", 4, 32));
+    let mut array = uniform.clone();
+    array[3].1 = 9;
+    let mut missing = uniform.clone();
+    missing.pop();
+    let mut wrong_type = uniform.clone();
+    wrong_type[2].1 = 5;
+    let mut zero = uniform.clone();
+    zero[4].2 = 0;
+    let mut nonuniform = uniform.clone();
+    nonuniform[4].2 = 3;
+    let mut unsupported = uniform.clone();
+    unsupported.push((b"llama.attention.sliding_window", 4, 256));
+    let mut malformed_optional = uniform.clone();
+    malformed_optional.push((b"llama.attention.key_length", 5, 128));
+    let mut nondivisible = uniform.clone();
+    nondivisible[2].2 = 4097;
+    let cases: Vec<(Vec<Field>, Vec<Field>, Option<u64>)> = vec![
+        (uniform.clone(), vec![], Some(131_072)),
+        (uniform.clone(), uniform.clone(), Some(131_072)),
+        (explicit, vec![], Some(98_304)),
+        (duplicate, vec![], None),
+        (array, vec![], None),
+        (missing.clone(), vec![], None),
+        (wrong_type, vec![], None),
+        (zero, vec![], None),
+        (nonuniform, vec![], None),
+        (unsupported, vec![], None),
+        (malformed_optional, vec![], None),
+        (nondivisible, vec![], None),
+        (uniform.clone(), vec![(b"llama.block_count", 4, 33)], None),
+        (
+            missing,
+            vec![(b"llama.attention.head_count_kv", 4, 8)],
+            None,
+        ),
+        (
+            uniform.clone(),
+            vec![(b"llama.attention.key_length", 4, 128)],
+            None,
+        ),
+        (
+            uniform,
+            vec![(b"llama.attention.sliding_window", 4, 256)],
+            None,
+        ),
+    ];
+    for (primary, secondary, wanted) in cases {
+        let (home, storage) = fixture_storage();
+        let data = vec![shard(0, 2, &primary), shard(1, 2, &secondary)];
+        let reviewed = plan(&data);
+        let handle = reviewed.variant.id.handle();
+        let fixture = Fixture {
+            bytes: data,
+            requests: RefCell::default(),
+            tag: TAG,
+            override_byte: false,
+        };
+        download::execute(
+            &storage,
+            &fixture,
+            reviewed,
+            &AtomicBool::new(false),
+            &|_| true,
+        )
+        .unwrap();
+        let store = ModelStore::new(home.path()).unwrap();
+        let (_keep, stop) = tokio::sync::watch::channel(false);
+        let result = store
+            .verify_with_planning_cancelable(handle.clone(), stop)
+            .await
+            .unwrap();
+        assert_eq!(result.model.integrity, Integrity::Verified);
+        assert_eq!(result.model.variant.context_length, Some(4096)); // card vs actual bytes
+        let planning = result.local_planning.as_ref().unwrap();
+        assert_eq!(planning.declared_context_tokens, Some(8192));
+        assert_eq!(planning.logical_fp16_kv_bytes_per_token, wanted);
+        assert_eq!(planning.choices.len(), if wanted.is_some() { 5 } else { 0 });
+        if let Some(kv) = wanted {
+            assert_eq!(planning.choices[4].context_tokens, 8192);
+            assert_eq!(planning.choices[4].logical_fp16_kv_bytes, kv * 8192);
+        }
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["handle"], serde_json::to_value(&handle).unwrap());
+        assert!(json["localPlanning"].is_object());
+        assert_eq!(
+            store
+                .owned_metadata(handle.clone())
+                .await
+                .unwrap()
+                .integrity,
+            Integrity::NotChecked
+        );
+        let verified = storage.resolve(&handle).unwrap();
+        let path = verified.entrypoint().to_owned();
+        drop(verified);
+        use std::io::{Seek, SeekFrom};
+        let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.seek(SeekFrom::End(-1)).unwrap();
+        file.write_all(&[0xff]).unwrap();
+        let (_keep, stop) = tokio::sync::watch::channel(false);
+        assert_eq!(
+            store
+                .verify_with_planning_cancelable(handle, stop)
+                .await
+                .unwrap_err()
+                .code,
+            "integrity"
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires the exact separately held, 105454144-byte pinned SmolLM2 GGUF"]
 fn exact_smollm2_file_declares_8192_tokens_in_the_verified_stream() {

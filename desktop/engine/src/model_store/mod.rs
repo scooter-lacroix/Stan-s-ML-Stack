@@ -7,6 +7,8 @@ pub(crate) use hub::ModelVariantProvenance;
 mod download;
 mod gguf;
 mod hub;
+mod local_planning;
+pub use local_planning::{LocalPlanning, ModelVerification};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod launch_view;
 pub(crate) mod storage;
@@ -352,6 +354,25 @@ impl ModelStore {
         handle: ModelHandle,
         stop: watch::Receiver<bool>,
     ) -> Result<OwnedModel> {
+        Ok(self.verify_checked(handle, stop, false).await?.model)
+    }
+
+    /// Planning uses the exact verified stream and one bounded host reading,
+    /// and is returned only to this file-check invocation, never persisted.
+    pub async fn verify_with_planning_cancelable(
+        &self,
+        handle: ModelHandle,
+        stop: watch::Receiver<bool>,
+    ) -> Result<ModelVerification> {
+        self.verify_checked(handle, stop, true).await
+    }
+
+    async fn verify_checked(
+        &self,
+        handle: ModelHandle,
+        stop: watch::Receiver<bool>,
+        planning: bool,
+    ) -> Result<ModelVerification> {
         if *stop.borrow() || stop.has_changed().is_err() {
             return Err(verification::canceled());
         }
@@ -367,11 +388,16 @@ impl ModelStore {
             tokio::time::Instant::now() + model_verify_budget(declared_bytes),
             permit,
             move |canceled| {
-                Ok(inner
-                    .storage
-                    .resolve_cancelable(&handle, canceled)?
-                    .receipt()
-                    .clone())
+                let verified = inner.storage.resolve_cancelable(&handle, canceled)?;
+                let local_planning = if planning && !canceled() {
+                    local_planning::observe(&verified)
+                } else {
+                    None
+                };
+                Ok(ModelVerification {
+                    model: verified.receipt().clone(),
+                    local_planning,
+                })
             },
         )
         .await

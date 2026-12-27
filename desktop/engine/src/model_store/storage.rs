@@ -1,6 +1,6 @@
 use super::{
     chat_metadata::ChatMetadata,
-    gguf::TrainingContext,
+    gguf::{KvGeometry, TrainingContext},
     hub::{artifact_leaf, artifact_ok, downloadable_license, lower_hex, repo_ok, variant_id},
     wire::*,
 };
@@ -260,6 +260,8 @@ impl Storage {
         let mut chat_metadata = ChatMetadata::default();
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let mut training_context = TrainingContext::Absent;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let mut kv_geometry = KvGeometry::default();
         let files = model
             .variant
             .files
@@ -271,7 +273,7 @@ impl Storage {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 let stamp = super::launch_view::ShardStamp::initial(&file)?;
                 let observe_launch = cfg!(all(target_os = "linux", target_arch = "x86_64"));
-                let (file, (_chat, _context)) =
+                let (file, (_chat, _context, _geometry)) =
                     verify_file_impl(file, f, index, shard_count, &canceled, observe_launch)
                         .map_err(|error| {
                             if error.code == "cancelled" {
@@ -287,6 +289,11 @@ impl Storage {
                         _context
                     } else {
                         training_context.corroborate(_context)
+                    };
+                    kv_geometry = if index == 0 {
+                        _geometry
+                    } else {
+                        kv_geometry.corroborate(_geometry)
                     };
                     chat_metadata = if index == 0 {
                         _chat
@@ -315,6 +322,8 @@ impl Storage {
             chat_metadata,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             training_context,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            kv_geometry,
         })
     }
     pub(crate) fn publish(&self, stage: &Path, model: &OwnedModel) -> Result<()> {
@@ -415,21 +424,41 @@ fn verify_file_impl(
     shard_count: usize,
     canceled: impl Fn() -> bool,
     observe_launch: bool,
-) -> Result<(File, (ChatMetadata, TrainingContext))> {
-    let metadata = verify_open_file(&file, planned, index, shard_count, canceled, observe_launch)?;
+) -> Result<(File, (ChatMetadata, TrainingContext, KvGeometry))> {
+    let metadata = verify_open_file_with_geometry(
+        &file,
+        planned,
+        index,
+        shard_count,
+        canceled,
+        observe_launch,
+    )?;
     Ok((file, metadata))
 }
 
 /// Re-attests bytes on the original descriptor, never a pathname. Callers
 /// own the verification phase and check exact inode metadata around the read.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) fn verify_open_file(
-    mut file: &File,
+    file: &File,
     planned: &ModelFile,
     index: usize,
     shard_count: usize,
     canceled: impl Fn() -> bool,
     observe_launch: bool,
 ) -> Result<(ChatMetadata, TrainingContext)> {
+    verify_open_file_with_geometry(file, planned, index, shard_count, canceled, observe_launch)
+        .map(|(chat, context, _)| (chat, context))
+}
+
+fn verify_open_file_with_geometry(
+    mut file: &File,
+    planned: &ModelFile,
+    index: usize,
+    shard_count: usize,
+    canceled: impl Fn() -> bool,
+    observe_launch: bool,
+) -> Result<(ChatMetadata, TrainingContext, KvGeometry)> {
     if canceled() {
         return Err(super::download::canceled());
     }

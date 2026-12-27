@@ -120,7 +120,7 @@ pub(crate) async fn model_verify(
     app: AppHandle,
     models: State<'_, Models>,
     inference: State<'_, InferenceCommands>,
-) -> Result<store::OwnedModel> {
+) -> Result<store::ModelVerification> {
     let ticket = inference.model_check_ticket()?;
     let store = models.store(&app).await?;
     inference

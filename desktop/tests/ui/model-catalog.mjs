@@ -57,7 +57,7 @@ window.completeDownload=(status)=>{
 window.completeVerify=(valid)=>{
   const current=verifyPending; verifyPending=null;
   if (!current) throw Error("No test verification");
-  if (valid===true)current.resolve(window.data.saved);
+  if (valid===true)current.resolve(window.verifyPlanning===undefined?window.data.saved:{...window.data.saved,localPlanning:window.verifyPlanning});
   else current.reject({code:valid==="cancel"?"verifyCancelled":"integrity"});
 };
 window.completeVerifyCancel=(result)=>{
@@ -565,6 +565,40 @@ try {
   assert.deepEqual((await calls(pages)).at(-1),["model_list_owned",{request:{cursor:null}}]);
   await audit(pages);
   await pages.close();
+
+  // Keyboard-only file check reveals scoped local planning, never a
+  // launch. An inconsistent new result cannot retain the old plan.
+  const planningPage=await open(300,480,{deviceScaleFactor:2},"models",[{...saved,integrity:"notChecked"}]);
+  const planningFloor=bytes+Math.floor(bytes/5)+512*1024*1024, kv=131072;
+  const planningRows=[512,1024,2048,4096].map(contextTokens=>({contextTokens,
+    logicalFp16KvBytes:kv*contextTokens,illustrativeCpuBudgetBytes:planningFloor+kv*contextTokens}));
+  const planningProof={declaredContextTokens:4096,contextAmbiguous:false,logicalFp16KvBytesPerToken:kv,
+    modelFileBytes:bytes,provisionalFileFloorBytes:planningFloor,capacity:{basis:"systemAndProcessLimit",planningBytes:planningFloor+kv*1024},
+    choices:planningRows,largestListedWithinBudget:1024};
+  await planningPage.evaluate(proof=>window.verifyPlanning=proof,planningProof);
+  await text(planningPage,"Files not checked this session.").waitFor();
+  await button(planningPage,"Verify files").press("Enter");
+  await expectCall(planningPage,"model_verify",1);
+  await planningPage.evaluate(()=>window.completeVerify(true));
+  await text(planningPage,"Files verified this session.").waitFor();
+  const planningDetails=planningPage.locator("[data-model-local-planning]");
+  await planningDetails.waitFor();
+  assert.equal(await planningDetails.evaluate(node=>node.open),false);
+  await planningDetails.locator("summary").press("Enter");
+  await text(planningPage,"Illustrative CPU planning, not measured fit").waitFor();
+  await text(planningPage,/Largest listed context within the illustrative budget/).waitFor();
+  assert.equal(await planningDetails.evaluate(node=>node.scrollWidth>node.clientWidth+1),false);
+  assert.deepEqual(await planningPage.evaluate(()=>window.launches),[]);
+  await planningPage.evaluate(proof=>window.verifyPlanning={...proof,largestListedWithinBudget:4096},planningProof);
+  await button(planningPage,"Verify files").press("Enter");
+  await expectCall(planningPage,"model_verify",2);
+  await planningPage.evaluate(()=>window.completeVerify(true));
+  await text(planningPage,"Files verified this session.").waitFor();
+  assert.equal(await planningDetails.isVisible(),false);
+  assert.equal(await button(planningPage,"Choose for Services").isVisible(),true);
+  assert.deepEqual(await planningPage.evaluate(()=>window.launches),[]);
+  await audit(planningPage);
+  await planningPage.close();
 
   const narrowMarket=await open(300,480,{deviceScaleFactor:2,...(engine==="chromium"?{forcedColors:"active"}:{})});
   await narrowMarket.evaluate(()=>document.documentElement.style.fontSize="200%");

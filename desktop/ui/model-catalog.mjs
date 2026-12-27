@@ -120,6 +120,58 @@ function owned(value) {
     &&(value.integrity==="verified"||value.integrity==="notChecked"));
   return {...base,handle:value.handle,revision:value.revision,variant,integrity:value.integrity};
 }
+// A local planning witness is optional: older/non-Linux file-check replies
+// remain valid file proofs. Do not accept an inconsistent or stale estimate.
+export function verifiedLocalPlanning(value,item) {
+  if (!value||typeof value!=="object"||Array.isArray(value)||!item?.variant||
+    value.modelFileBytes!==item.variant.bytes||!byteCount(value.modelFileBytes)) return null;
+  const floor=value.modelFileBytes+Math.floor(value.modelFileBytes/5)+512*1024*1024;
+  const limit=value.declaredContextTokens,kv=value.logicalFp16KvBytesPerToken,cap=value.capacity;
+  if(!byteCount(floor)||value.provisionalFileFloorBytes!==floor||
+    !(limit===null||Number.isInteger(limit)&&limit>0&&limit<=2147483647)||
+    typeof value.contextAmbiguous!=="boolean"||(value.contextAmbiguous&&limit!==null)||
+    !(kv===null||byteCount(kv)&&kv>0)||
+    !cap||typeof cap!=="object"||Array.isArray(cap)||typeof cap.basis!=="string"||!Object.hasOwn(planningLabels,cap.basis)||
+    !(cap.basis==="unavailable"?cap.planningBytes===null:byteCount(cap.planningBytes))||
+    !Array.isArray(value.choices))return null;
+  const expected=limit!==null&&kv!==null&&!value.contextAmbiguous
+    ?contexts.filter(n=>n<=limit):[];
+  if(value.choices.length!==expected.length)return null;
+  let largest=null;const choices=[];
+  for(const [index,tokens] of expected.entries()){
+    const raw=value.choices[index],logical=kv*tokens,budget=floor+logical;
+    if(!byteCount(logical)||!byteCount(budget)||!raw||raw.contextTokens!==tokens||
+      raw.logicalFp16KvBytes!==logical||raw.illustrativeCpuBudgetBytes!==budget)return null;
+    if(cap.planningBytes!==null&&budget<=cap.planningBytes)largest=tokens;
+    choices.push({contextTokens:tokens,logicalFp16KvBytes:logical,illustrativeCpuBudgetBytes:budget});
+  }
+  if(value.largestListedWithinBudget!==largest)return null;
+  return {declaredContextTokens:limit,contextAmbiguous:value.contextAmbiguous,
+    logicalFp16KvBytesPerToken:kv,modelFileBytes:value.modelFileBytes,provisionalFileFloorBytes:floor,
+    capacity:{basis:cap.basis,planningBytes:cap.planningBytes},choices,largestListedWithinBudget:largest};
+}
+
+function localPlanningMarkup(plan) {
+  if(!plan)return "";
+  const limit=plan.declaredContextTokens===null?(plan.contextAmbiguous?"Conflicting declaration":"Not declared in verified GGUF")
+    :plan.declaredContextTokens.toLocaleString()+" tokens";
+  const cap=plan.capacity.planningBytes;
+  const rows=plan.choices.length?facts(plan.choices.map(row=>[
+    row.contextTokens.toLocaleString()+" tokens",
+    "Raw FP16 K/V "+size(row.logicalFp16KvBytes)+" · budget "+size(row.illustrativeCpuBudgetBytes)+" · "+
+    (cap===null?"Unknown reading":row.illustrativeCpuBudgetBytes>cap?"Above reading":"Within reading")])):"";
+  return facts([["Declared GGUF context",esc(limit)],["Verified model file bytes",size(plan.modelFileBytes)],
+    [planningLabels[plan.capacity.basis],size(cap)]])
+    +'<p class="quiet">From that file check and one local memory reading taken at the time. The declared context is not tested runtime capacity.</p>'
+    +(plan.logicalFp16KvBytesPerToken!==null?'<p>Logical FP16 K/V for one stream: '+size(plan.logicalFp16KvBytesPerToken)
+        +' per token, all declared layers.</p>':'<p>Complete uniform attention geometry could not be established. Context memory planning is unavailable.</p>')
+    +(rows?'<p><strong>Illustrative CPU planning, not measured fit</strong></p>'+rows:"")
+    +(plan.largestListedWithinBudget!==null?'<p>Largest listed context within the illustrative budget: <strong>'+plan.largestListedWithinBudget.toLocaleString()
+      +' tokens</strong>. This is not a fit guarantee or a launch setting.</p>'
+      :rows&&cap!==null?'<p>None of the listed choices is within the illustrative budget for this reading.</p>':"")
+    +'<p class="quiet">The provisional budget adds 20% and 512 MiB to file bytes plus raw FP16 K/V. Files are not resident RAM. Alignment, allocator peaks, cache precision, runtime settings, GPU offload and actual generation are untested. Recheck before launch; nothing was applied.</p>';
+}
+
 function ownedPage(value,cursor) {
   const legacy=Array.isArray(value);
   const raw=legacy ? value : value?.items;
@@ -436,7 +488,8 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       +scopeCost(item.variant)+' · '+esc(item.license||"License not declared")+'</p></div>'
       +'<details><summary>Show pinned file record</summary>'
       +facts([["Source","Hugging Face"],["Revision",code(item.revision)],["Model handle",code(item.handle)]])+filesMarkup(item.variant)+'</details>'
-      +'<p data-model-integrity role="status"></p><div class="actions">'+action("Verify files","verify","secondary",item.handle)
+      +'<p data-model-integrity role="status"></p><details data-model-local-planning hidden><summary>Verified context planning</summary><div data-model-local-planning-body></div></details>'
+      +'<div class="actions">'+action("Verify files","verify","secondary",item.handle)
       +(launchModel?action("Choose for Services","choose","primary",item.handle):"")+'</div></li>';
   }
   function renderProofs(restoreChooseFocus=false) {
@@ -457,7 +510,15 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
         :proof?.status==="verified"?"Files verified this session."
         :proof?.status==="error"?proof.message:"Files not checked this session.";
       if (status.textContent!==message) status.textContent=message;
+      const planning=row.querySelector("[data-model-local-planning]"),body=row.querySelector("[data-model-local-planning-body]");
+      const modelPlan=proof?.status==="verified"?proof.localPlanning:null;
+      const planMarkup=localPlanningMarkup(modelPlan);
+      const restorePlanningFocus=!modelPlan&&!planning.hidden&&planning.contains(document.activeElement);
+      if(planning.hidden!==!modelPlan)planning.hidden=!modelPlan;
+      if(!modelPlan&&planning.open)planning.open=false;
+      if(body.innerHTML!==planMarkup)body.innerHTML=planMarkup;
       const button=row.querySelector('[data-model-action="verify"],[data-model-action="cancel-verify"]');
+      if(restorePlanningFocus)button.focus({preventScroll:true});
       const actionName=checking?"cancel-verify":"verify";
       if(button.dataset.modelAction!==actionName)button.dataset.modelAction=actionName;
       const label=checking?(cancel==="accepted"?"Cancel requested…"
@@ -999,7 +1060,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
           :"The file check finished before cancellation was confirmed. Verify again to use its result.";
         proofs.set(handle,{status:"error",item,message});
       } else {
-        proofs.set(handle,{status:"verified",item});
+        proofs.set(handle,{status:"verified",item,localPlanning:verifiedLocalPlanning(raw.localPlanning,checked)});
       }
     } catch (error) {
       if(!ownsResult())return;

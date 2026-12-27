@@ -22,7 +22,7 @@ pub(crate) use self::{file_checks::Started as FileCheckStarted, lifecycle::ViewT
 use crate::{models::Models, Workbench};
 use rusty_stack_desktop_engine::{
     inference_chat as chat, inference_service as service, inference_tuning as tuning,
-    model_store::{ModelError, ModelHandle, ModelStore, OwnedModel},
+    model_store::{ModelError, ModelHandle, ModelStore, ModelVerification},
     Host,
 };
 use serde::{Serialize, Serializer};
@@ -207,10 +207,10 @@ impl InferenceCommands {
         ticket: ViewTicket,
         handle: ModelHandle,
         events: Channel<FileCheckStarted>,
-    ) -> Result<OwnedModel, ModelError> {
+    ) -> Result<ModelVerification, ModelError> {
         self.file_checks
             .run(Kind::Model, ticket, events, |stop| {
-                store.verify_cancelable(handle, stop)
+                store.verify_with_planning_cancelable(handle, stop)
             })
             .await
             .map_err(model_check_error)
