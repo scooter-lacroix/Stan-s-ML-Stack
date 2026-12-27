@@ -63,7 +63,8 @@ async function navigate(route,heading,observer=null) {
     const routeElement=await observer.observe("find-"+route,()=>element('[data-route="' + route + '"]'));
     await observer.observe("click-"+route,()=>api("POST",routeElement+"/click",{}));
     await until(async () => await observer.observe("title-"+route,()=>execution(
-      "return {value:document.getElementById('page-title')?.textContent,at:performance.now(),origin:performance.timeOrigin};"),true)===heading,heading);
+      "const title=document.getElementById('page-title'),value=title?.textContent,result={value,at:performance.now(),origin:performance.timeOrigin};" +
+      "if(value==="+JSON.stringify(heading)+"){try{result.routeIdentity=window.__rustyQaTrace?.identifyRoute?.("+JSON.stringify(route)+",title)??null;}catch{result.routeIdentity=null;}}return result;"),true)===heading,heading);
     assert.equal(await observer.observe("focus-"+route,()=>execution(
       "return {value:document.activeElement.id,at:performance.now(),origin:performance.timeOrigin};"),true),"view","Navigation must move focus to main");
     return;
@@ -148,7 +149,7 @@ async function blankAndSimpleControl() {
   await execution("document.body.style.background='#0e0d10'; document.body.style.color='#f7f0f2'; const h=document.createElement('h1'); h.textContent='Simple WebKit baseline'; document.body.append(h);");
   const simple = await measureIdle(session.pid,execution);
   await execution(installSimpleInteractivePage);
-  const simpleInteractive = await nativeFrameSample(session.pid,{observeMemory:false,correlate:true});
+  const simpleInteractive = await nativeFrameSample(session.pid,{observeMemory:false,correlate:true,identitySurface:"control"});
   await closePackagedSession();
   return {blank,simple,simpleInteractive};
 }
@@ -295,9 +296,9 @@ async function optionalCssAblations() {
   }
 }
 
-async function nativeFrameSample(pid,{observeMemory=true,correlate=false} = {}) {
+async function nativeFrameSample(pid,{observeMemory=true,correlate=false,identitySurface=null} = {}) {
   const samples = [];
-  const observer=correlate?createHostCorrelation(()=>performance.now()):null;
+  const observer=correlate?createHostCorrelation(()=>performance.now(),identitySurface):null;
   let sampleError, peak;
   try {
     // Do not start the unchanged native inputs until the recorder itself
@@ -472,7 +473,7 @@ try {
 
   parkPointer();
   const idle = await measureIdle(pid,execution);
-  const pureFrameInteraction = await nativeFrameSample(pid,{observeMemory:false,correlate:true});
+  const pureFrameInteraction = await nativeFrameSample(pid,{observeMemory:false,correlate:true,identitySurface:"product"});
   parkPointer();
   const afterPrimaryInteraction = await measureIdle(pid,execution);
   // Retain an identical legacy run with peak-sampled PSS for comparison with

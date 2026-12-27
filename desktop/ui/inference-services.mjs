@@ -1,5 +1,6 @@
 import {inferenceCleanupInstruction,inferenceRestartInstruction,chapter,firstAnswerLink} from "./workbench.mjs";
 import {esc} from "./text.mjs";
+import {decodeContextHint,matchesContextModel,canAdoptContext} from "./model-context-handoff.mjs";
 import {createLocalServe,localServeMarkup} from "./local-serve.mjs";
 import {promptFormatFields,requestedPromptFormat,reviewPromptFormat,confirmedPromptFormat,
   decodePromptFormat,promptFormatLabel} from "./inference-prompt-format.mjs";
@@ -198,6 +199,11 @@ const base=()=>chapter("06","Local inference","Inference services",
           </div>
         ${promptFormatFields()}
         </div>
+        <section id="inference-context-offer" aria-labelledby="inference-context-offer-title" hidden>
+          <h3 id="inference-context-offer-title">Reviewed context choice</h3>
+          <p class="quiet" id="inference-context-offer-copy"></p>
+          <button type="button" class="button secondary" id="inference-context-adopt" aria-describedby="inference-context-offer-copy">Use this context</button>
+        </section>
         <details class="inference-service-settings" id="inference-service-settings" hidden>
           <summary>Advanced service settings</summary>
           <p class="quiet">Leave a field blank to use the runtime’s default. These settings apply only to this launch.</p>
@@ -284,7 +290,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   let runtimeCheck=null, runtimeNote="",runtimeRetryVisit=null;
   let modelsPending=null, modelsLoaded=false, modelsError="", suppliedModels, pagerFocus=null;
   let modelIntent=null, modelSetupDraft=null, handoffNote="", requiresModelChoice=false,pin=null,lookupPending=null;
-  let exactChoice=null, inventoryRead=0, modelsRead=0;
+  let exactChoice=null, inventoryRead=0, modelsRead=0, contextOffer=null;
   let page={cursor:null,next:null,history:[]},pickerCache=null,observedModel=null,modelReceiptId=null;
   let nativeSupported=null,watchRegistered=false,watchPending=null;
   const retired=new Set();
@@ -339,6 +345,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     if(review?.exact===previous)closeStaleExactReview(review);
   }
   function retireModelHandoff() {
+    clearContextHint();
     if(!modelSetupDraft&&!modelIntent&&!exactChoice)return;
     retireExactChoice();
     modelSetupDraft=null;modelIntent=null;lookupPending=null;handoffNote="";
@@ -794,12 +801,15 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     lookupPending=operation;
   }
   // Hint only: no service process starts from a model library selection.
-  function selectModel(handle,setup=false) {
+  function selectModel(handle,setup=false,rawHint=null) {
     if(!modelKey(handle)||!ownsServiceView())return false;
+    const contextHint=rawHint===null?null:decodeContextHint(rawHint);
+    if(rawHint!==null&&(!contextHint||contextHint.handle!==handle||context.scope!=="linux"||context.blocked))return false;
+    clearContextHint();
     modelSetupDraft=null;
     retireExactChoice();
     closeReview(false);
-    modelIntent={handle,scope:context.scope,targetLabel:context.targetLabel,setup,
+    modelIntent={handle,scope:context.scope,targetLabel:context.targetLabel,setup,contextHint,
       needsRefresh:!!(context.lookupModel||context.refreshModels)};
     handoffNote="Checking the Model library selection…";
     if(root&&context.enabled){
@@ -822,6 +832,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   function applyModelIntent(chosen) {
     if(!modelIntent||!ownsServiceView())return false;
     if(needsRestart()||awaitsCleanup()){retireModelHandoff();return false;}
+    if(context.blocked||blocksHostActions()||runtimeCheck||presetLoad||review)clearContextHint();
     if(inventoryPending||modelsPending||modelIntent.waitingForRecheck)return false;
     if(!context.enabled||nativeSupported===false) {
       if(!context.scope)return false;
@@ -830,14 +841,20 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       return false;
     }
     if(modelIntent.needsRefresh)return false;
-    const {handle,record,unavailable,binding}=modelIntent;
+    const {handle,record,unavailable,binding,contextHint}=modelIntent;
     if(inventory===null||(!modelsLoaded&&!modelsError)){
+      if(contextHint&&inventoryError)clearContextHint();
       if(modelIntent.setup&&(modelsError||inventoryError))
         handoffNote="Could not recheck your setup choice. Select Refresh inventory to try again.";
       return false;
     }
     // A failed collection has no selectable rows. A direct lookup for this
     // visit's deliberate library choice is separate, exact metadata.
+    if(contextHint&&(unavailable||!matchesContextModel(contextHint,record)||!binding||!ownsLookup(binding))){
+      modelIntent=null;pin=null;pickerCache=null;desiredModel="";requiresModelChoice=true;promptDraft=null;
+      handoffNote="The exact planned model could not be rechecked. Return to Model Library; no context was changed.";
+      return true;
+    }
     const collectionFailed=Boolean(modelsError);
     const exact=context.scope==="linux"&&nativeSupported===true&&record?.id===handle&&
       record.variantId==="variant-"+handle.slice(5)&&binding&&ownsLookup(binding);
@@ -862,6 +879,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         modelIntent={handle,scope:context.scope,targetLabel:context.targetLabel,setup:true,lookupStarted:true,waitingForRecheck:true};
         handoffNote="Rusty Llama is not ready to review. Your model choice is kept in this view. Select Refresh inventory to check again.";
       }
+      if(contextHint)handoffNote+=" The context choice was not retained; recheck the model after setup.";
       return true;
     }
     if(inventory.some(canReviewRuntime)&&!chosen){
@@ -877,6 +895,10 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     if (!selected) promptDraft=null;
     handoffNote=selected?"Selected from Model library: "+selected.label+" · "+selected.variant+".":
       "That Model library selection is not available for the current runtime or target. Choose another model to continue.";
+    if(contextHint){
+      if(canAdoptContext(contextHint,selected,chosen))contextOffer={hint:contextHint,binding,inventory};
+      else handoffNote+=" The context choice is unavailable on this runtime. No settings were changed.";
+    }
     return true;
   }
   function subscribeService(listener) {
@@ -918,6 +940,40 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     for (const control of nodes.options.querySelectorAll("[data-inference-option]")) {
       control.value=safeDraft.get(chosen.backend+":"+control.dataset.inferenceOption)??"";
     }
+  }
+  function clearContextHint() {
+    contextOffer=null;
+    if(modelIntent?.contextHint)modelIntent.contextHint=null;
+  }
+  function usableContextOffer(chosen,locked) {
+    const offer=contextOffer;
+    return offer&&ownsServiceView()&&context.scope==="linux"&&context.enabled&&!locked&&!review&&
+      !inventoryPending&&!modelsPending&&!lookupPending&&!modelIntent&&offer.inventory===inventory&&
+      ownsLookup(offer.binding)&&canAdoptContext(offer.hint,model(chosen),chosen)?offer:null;
+  }
+  function paintContextOffer(chosen,locked) {
+    const offer=usableContextOffer(chosen,locked);
+    if(!offer)contextOffer=null;
+    const focused=!offer&&document.activeElement===nodes.contextAdopt&&ownsServiceView();
+    nodes.contextOffer.hidden=!offer;
+    if(!offer){if(focused)nodes.serviceTitle.focus({preventScroll:true});return;}
+    const current=nodes.options.querySelector('[data-inference-option="contextSize"]')?.value??"";
+    setText(nodes.contextOfferCopy,"From the verified GGUF planning: "+offer.hint.contextTokens+" requested tokens. "+
+      "This is an illustrative choice, not measured fit or per-slot capacity. Current draft: "+(current||"runtime default")+
+      ". "+(chosen.state==="detected"?"Runtime files have not been checked here. ":"")+
+      "Ordinary launch review checks the exact model and runtime again.");
+  }
+  function adoptContext() {
+    const chosen=backend(),locked=blocksHostActions()||context.blocked||!!runtimeCheck||!!presetLoad;
+    const offer=usableContextOffer(chosen,locked);
+    if(!offer||nodes.contextOffer.hidden)return;
+    const field=nodes.options.querySelector('[data-inference-option="contextSize"]');
+    if(!field||field.disabled)return;
+    field.value=String(offer.hint.contextTokens);
+    safeDraft.set(chosen.backend+":contextSize",field.value);
+    clearContextHint();
+    handoffNote="Requested context set to "+field.value+" tokens. No service was started. Review the ordinary launch when ready.";
+    nodes.settings.open=true;field.focus();paintSelection();
   }
   function paintPresets() {
     if(!nodes)return;
@@ -1228,6 +1284,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     }else if(nodes.refresh.hasAttribute("aria-describedby"))nodes.refresh.removeAttribute("aria-describedby");
     optionsPaint(chosen);
     for (const control of nodes.options.querySelectorAll("[data-inference-option]")) control.disabled=locked;
+    paintContextOffer(chosen,locked);
     nodes.review.disabled=locked||!!inventoryPending||!watchRegistered||!statusKnown||!!statusError||launchNeedsRecheck()||
       !!modelsPending||!chosen||!nodes.model.value||!!modelIntent||(!!modelsError&&exact?.model.id!==nodes.model.value);
     const canCpu=canChooseCpu(chosen);
@@ -1338,6 +1395,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     nodes.cpuInvalidOption=null;
     nodes.error.textContent="";
     const pending={context:scopeVersion,inventory,exact,cpuOnly,request:{backend:chosen.backend,modelId:selected.id,settings,promptFormat},selected,presetBackend:chosen};
+    clearContextHint();paintContextOffer(chosen,true);
     review=pending;
     nodes.presetSave.open=false;
     nodes.presetName.value="";
@@ -1497,6 +1555,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const blocked=next.blocked===true,alreadyLocked=next.restartRequired===true,waiting=next.cleanupPending===true;
     const reasonChanged=unavailableReason!==context.unavailableReason||blocked!==context.blocked||alreadyLocked!==context.restartRequired||waiting!==context.cleanupPending;
     const oldModels=context.models, oldError=modelsError, wasLoaded=modelsLoaded;
+    if(changed||blocked||alreadyLocked||waiting)clearContextHint();
     if(alreadyLocked||waiting||changed&&modelIntent?.setup)retireModelHandoff();
     else if(changed){clearSetupDraft();retireExactChoice();}
     if (changed) {
@@ -1564,6 +1623,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       presetInventoryNotice:get("preset-inventory-notice"),
       presetSave:get("preset-save"),presetName:get("preset-name"),presetSaveButton:get("preset-save-button"),presetSaveStatus:get("preset-save-status"),
       presetStorageRecheck:get("preset-storage-recheck"),
+      contextOffer:get("context-offer"),contextOfferCopy:get("context-offer-copy"),contextAdopt:get("context-adopt"),
       settings:get("service-settings"),options:get("service-options"),error:get("launch-error"),review:get("launch-review"),cpuReview:get("launch-cpu-review"),
       serviceTitle:get("service-state-title"),serviceStatus:get("service-status"),serviceRecovery:get("service-recovery"),
       identity:get("service-identity"),
@@ -1606,10 +1666,12 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     on(nodes.presetName,"keydown",event=>{
       if(event.isTrusted&&event.key==="Enter"){event.preventDefault();void savePreset();}
     });
+    on(nodes.contextAdopt,"click",event=>{if(event.isTrusted)adoptContext();});
     on(nodes.form,"submit",event=>{event.preventDefault();if (event.isTrusted) void reviewLaunch();});
     on(nodes.cpuReview,"click",event=>{if(event.isTrusted)void reviewLaunch(true);});
     on(nodes.backend,"change",event=>{
       if (!event.isTrusted) return;
+      clearContextHint();
       if (promptDraft&&promptDraft.backend!==nodes.backend.value) promptDraft=null;
       paint();
     });
@@ -1618,6 +1680,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       if (promptDraft&&promptDraft.modelId!==nodes.model.value) promptDraft=null;
       const changedFromExact=exactChoice!==null,value=nodes.model.value;
       if(changedFromExact&&value!==exactChoice.model.id)retireExactChoice();
+      clearContextHint();
       desiredModel=value;modelIntent=null;modelSetupDraft=null;
       if(!exactChoice)handoffNote="";
       requiresModelChoice=changedFromExact&&!value;paintSelection();
@@ -1631,7 +1694,10 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       const chosen=backend(), option=event.target.dataset.inferenceOption;
       if(event.isTrusted&&chosen?.options.some(entry=>entry.key===option)) {
         const input=event.target;
+        const dismissContext=option==="contextSize"&&!!(contextOffer||modelIntent?.contextHint);
+        if(dismissContext)clearContextHint();
         safeDraft.set(chosen.backend+":"+option,input.value);
+        if(dismissContext)paintContextOffer(chosen,false);
         if(nodes.cpuInvalidOption===input&&input.validity.valid) {
           nodes.cpuInvalidOption=null;
           nodes.error.textContent="";
@@ -1678,6 +1744,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     }
   }
   function unmount() {
+    clearContextHint();
     localServe.unmount();
     closeReview(false);
     abandonRuntime();

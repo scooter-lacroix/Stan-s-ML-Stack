@@ -1,5 +1,6 @@
 import {chapter} from "./workbench.mjs";
 import {esc} from "./text.mjs";
+import {verifiedContextHint} from "./model-context-handoff.mjs";
 
 export const matchesFormat=(item,filter)=>filter==="all"||item.format===filter;
 const publishers = Object.freeze({any:"All publishers",unsloth:"Unsloth",bartowski:"bartowski"});
@@ -151,7 +152,7 @@ export function verifiedLocalPlanning(value,item) {
     capacity:{basis:cap.basis,planningBytes:cap.planningBytes},choices,largestListedWithinBudget:largest};
 }
 
-function localPlanningMarkup(plan) {
+function localPlanningMarkup(plan,handle=null) {
   if(!plan)return "";
   const limit=plan.declaredContextTokens===null?(plan.contextAmbiguous?"Conflicting declaration":"Not declared in verified GGUF")
     :plan.declaredContextTokens.toLocaleString()+" tokens";
@@ -159,7 +160,9 @@ function localPlanningMarkup(plan) {
   const rows=plan.choices.length?facts(plan.choices.map(row=>[
     row.contextTokens.toLocaleString()+" tokens",
     "Raw FP16 K/V "+size(row.logicalFp16KvBytes)+" · budget "+size(row.illustrativeCpuBudgetBytes)+" · "+
-    (cap===null?"Unknown reading":row.illustrativeCpuBudgetBytes>cap?"Above reading":"Within reading")])):"";
+    (cap===null?"Unknown reading":row.illustrativeCpuBudgetBytes>cap?"Above reading":"Within reading")
+    +(handle?'<div><button type="button" class="button ghost" data-model-action="plan-context" data-model-id="'+esc(handle)
+      +'" data-model-context="'+row.contextTokens+'">Review '+row.contextTokens+' tokens in Services</button></div>':"")])):"";
   return facts([["Declared GGUF context",esc(limit)],["Verified model file bytes",size(plan.modelFileBytes)],
     [planningLabels[plan.capacity.basis],size(cap)]])
     +'<p class="quiet">From that file check and one local memory reading taken at the time. The declared context is not tested runtime capacity.</p>'
@@ -271,6 +274,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
   let installedVisit=null;
   let starterAvailable=false;
   let launchAvailability=launchModel?true:null,launchReason="";
+  const planningMarkupByBody=new WeakMap();
   let query="",publisher="any",tab="installed",results=null,searchError="",table=[],store="idle",storeAttempt=null;
   let libraryPage={cursor:null,history:[],next:null,legacyLimit:false},libraryRetry=null,libraryRefresh=null;
   let selected=null,details=null,variantId="",estimate=null,contextChoice=null;
@@ -512,11 +516,19 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       if (status.textContent!==message) status.textContent=message;
       const planning=row.querySelector("[data-model-local-planning]"),body=row.querySelector("[data-model-local-planning-body]");
       const modelPlan=proof?.status==="verified"?proof.localPlanning:null;
-      const planMarkup=localPlanningMarkup(modelPlan);
+      const planMarkup=localPlanningMarkup(modelPlan,launchModel?handle:null);
       const restorePlanningFocus=!modelPlan&&!planning.hidden&&planning.contains(document.activeElement);
       if(planning.hidden!==!modelPlan)planning.hidden=!modelPlan;
       if(!modelPlan&&planning.open)planning.open=false;
-      if(body.innerHTML!==planMarkup)body.innerHTML=planMarkup;
+      if(planningMarkupByBody.get(body)!==planMarkup){
+        const focus=body.contains(document.activeElement);
+        body.innerHTML=planMarkup;planningMarkupByBody.set(body,planMarkup);
+        if(focus&&modelPlan)planning.querySelector("summary").focus({preventScroll:true});
+      }
+      for(const action of body.querySelectorAll('[data-model-action="plan-context"]')){
+        const disabled=String(locked||refreshing||launchAvailability!==true);
+        if(action.getAttribute("aria-disabled")!==disabled)action.setAttribute("aria-disabled",disabled);
+      }
       const button=row.querySelector('[data-model-action="verify"],[data-model-action="cancel-verify"]');
       if(restorePlanningFocus)button.focus({preventScroll:true});
       const actionName=checking?"cancel-verify":"verify";
@@ -635,7 +647,8 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       if(!item)continue;
       const open=[...row.querySelectorAll("details")].map(detail=>detail.open);
       const focus=libraryControls(row).indexOf(active);
-      if(open.includes(true)||focus!==-1)rows.set(item.handle,{item,open,focus});
+      const planFocus=row.contains(active)&&active?.dataset?.modelAction==="plan-context"?active.dataset.modelContext:null;
+      if(open.includes(true)||focus!==-1||planFocus!==null)rows.set(item.handle,{item,open,focus,planFocus});
     }
     return {mount:mounted,active:results?.contains(active)?active:null,
       refresh:active===results?.querySelector('[data-model-action="refresh-current"]'),rows};
@@ -649,7 +662,10 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       if(!prior||!item||item.repo!==prior.item.repo||item.revision!==prior.item.revision||
          item.license!==prior.item.license||!sameAsset(item.variant,prior.item.variant))continue;
       row.querySelectorAll("details").forEach((detail,index)=>{if(prior.open[index])detail.open=true;});
-      if(prior.focus!==-1)target=libraryControls(row)[prior.focus];
+      if(prior.planFocus!==null)target=[...row.querySelectorAll('[data-model-action="plan-context"]')].find(action=>
+        action.dataset.modelContext===prior.planFocus&&action.getAttribute("aria-disabled")!=="true")??
+        row.querySelector("[data-model-local-planning] > summary");
+      else if(prior.focus!==-1)target=libraryControls(row)[prior.focus];
     }
     // Only reclaim focus that this exact replacement retired. An outside
     // move (even a synchronous one during replacement) gets no handoff.
@@ -1083,6 +1099,20 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     try { launchModel({handle:item.handle}); }
     catch { announce("This verified model could not be selected for Services. Refresh your local library."); }
   }
+  function planContext(handle,button) {
+    const item=visibleOwnedModel(handle),proof=item&&modelProof(item);
+    if(!item||proof?.status!=="verified"||!launchModel||launchAvailability!==true||
+       refreshingInstalled()||transferBusy()||!mounted.node.contains(button)||
+       button.hidden||button.disabled||button.getAttribute("aria-disabled")==="true"||
+       button.closest("[data-model-owned]")?.dataset.modelOwned!==handle||
+       !button.closest("[data-model-local-planning]")?.open)return;
+    const tokens=Number(button.dataset.modelContext);
+    if(String(tokens)!==button.dataset.modelContext)return;
+    const contextHint=verifiedContextHint(item,proof.localPlanning,tokens);
+    if(!contextHint)return;
+    try{launchModel({handle,contextHint});}
+    catch{announce("This planning choice could not be sent to Services. Recheck the local model.");}
+  }
   function onClick(event) {
     if (!event.isTrusted) return;
     const button=event.target instanceof Element&&event.target.closest("[data-model-action]");
@@ -1153,6 +1183,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       case "verify":void verifyFiles(id);break;
       case "cancel-verify":if(verification?.handle===id)cancelVerification();break;
       case "choose":localLaunch(id,button);break;
+      case "plan-context":planContext(id,button);break;
       case "review": {
         const variant=currentAsset();
         if (canReview(details,variant)) void review({...details,variant},button);

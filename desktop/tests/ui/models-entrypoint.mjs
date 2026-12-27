@@ -173,15 +173,25 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
           return new Promise((resolve,reject)=>{downloadCancel={resolve,reject};});
         case "inference_service_watch":
         case "inference_service_status":
-          if(qa.catalogActivityFixture||qa.recentDownloadFixture)return null;
+          if(qa.catalogActivityFixture||qa.recentDownloadFixture||qa.contextHandoffFixture)return null;
           break;
         case "inference_service_inventory":
+          if(qa.contextHandoffFixture)return {nativeLocalSupported:true,backends:[
+            qa.contextHandoffFixture==="missing"?{backend:"rustyLlama",state:"missing",detail:"No pinned runtime in this fixture.",provenance:null,options:[]}:
+            {backend:"rustyLlama",state:"detected",detail:"Pinned artifact files detected; not verified.",provenance:null,
+             options:[{key:"contextSize",label:"Context size",min:1,max:qa.contextHandoffFixture==="outOfRange"?512:1048576,defaultValue:null},
+               {key:"gpuLayers",label:"GPU layers",min:0,max:512,defaultValue:null},{key:"cpuThreads",label:"CPU threads",min:1,max:8,defaultValue:null}]}
+          ]};
           if(qa.recentDownloadFixture)return {nativeLocalSupported:true,backends:[
             {backend:"rustyLlama",state:"missing",detail:"No pinned runtime in this fixture.",provenance:null,options:[]}
           ]};
           if(qa.catalogActivityFixture)return {nativeLocalSupported:true,backends:[]};
           break;
         case "inference_model_lookup":
+          if(qa.contextHandoffFixture&&args.modelId===owned.handle){
+            const row=qa.rows.find(row=>row.handle===args.modelId);
+            return qa.contextHandoffFixture==="stale"?{...row,revision:"9".repeat(40)}:row??null;
+          }
           if(qa.recentDownloadFixture&&args.modelId===owned.handle)
             return qa.rows.find(row=>row.handle===args.modelId)??null;
           break;
@@ -209,7 +219,8 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
         case "model_verify":
           if(qa.rows.some(row=>row.handle===args.handle)&&typeof args.events?.onmessage==="function") {
             args.events.onmessage({id:"3".repeat(32)});
-            return {...qa.rows.find(row=>row.handle===args.handle),integrity:"verified"};
+            return {...qa.rows.find(row=>row.handle===args.handle),integrity:"verified",
+              ...(qa.contextHandoffFixture?{localPlanning:qa.contextPlan}:{})};
           }
           break;
       }
@@ -739,6 +750,68 @@ try {
     assert.equal((await calls(page,"model_download")).length,1);
     for(const name of ["inference_tuning_preview","inference_tuning_run","inference_service_start"])
       assert.deepEqual(await calls(page,name),[]);
+  });
+
+  const contextFloor=owned.variant.bytes+Math.floor(owned.variant.bytes/5)+512*1024*1024,kv=131072;
+  const contextPlan={declaredContextTokens:4096,contextAmbiguous:false,logicalFp16KvBytesPerToken:kv,
+    modelFileBytes:owned.variant.bytes,provisionalFileFloorBytes:contextFloor,
+    capacity:{basis:"systemAndProcessLimit",planningBytes:contextFloor+kv*1024},
+    choices:[512,1024,2048,4096].map(contextTokens=>({contextTokens,logicalFp16KvBytes:kv*contextTokens,
+      illustrativeCpuBudgetBytes:contextFloor+kv*contextTokens})),largestListedWithinBudget:1024};
+  const verifyForContext=async page=>{
+    await role(page,"Verify files").press("Enter");
+    await page.getByText("Files verified this session.",{exact:true}).waitFor();
+    const details=page.locator("[data-model-local-planning]");
+    if(!await details.evaluate(node=>node.open))await details.locator("summary").press("Enter");
+    await role(page,"Review 1024 tokens in Services").waitFor();
+  };
+  await test("verified-context-choice-requires-explicit-adoption",{width:600,height:480,route:"models",library:[{...owned,integrity:"notChecked"}]},async({page})=>{
+    await control(page,"contextHandoffFixture","detected");await control(page,"contextPlan",contextPlan);
+    await verifyForContext(page);
+    await role(page,"Choose for Services").press("Enter");
+    await h1(page,"Inference services").waitFor();
+    const model=page.locator("#inference-launch-model"),context=page.locator("#inference-tune-contextSize"),
+      gpu=page.locator("#inference-tune-gpuLayers"),threads=page.locator("#inference-tune-cpuThreads");
+    await page.waitForFunction(handle=>document.querySelector("#inference-launch-model")?.value===handle,owned.handle);
+    await page.locator("#inference-service-settings > summary").press("Enter");
+    await context.fill("2048");await gpu.fill("3");await threads.fill("4");
+    await role(page,"Open model library","link").press("Enter");
+    await h1(page,"Model library").waitFor();
+    await verifyForContext(page);
+    const choice=role(page,"Review 1024 tokens in Services");
+    await choice.evaluate(node=>node.click());
+    assert.equal(await h1(page,"Model library").count(),1,"Synthetic click cannot navigate.");
+    await choice.press("Enter");
+    await h1(page,"Inference services").waitFor();
+    const offer=page.locator("#inference-context-offer"),adopt=role(page,"Use this context");
+    await offer.waitFor();
+    await offer.getByText(/Runtime files have not been checked here/).waitFor();
+    assert.equal(await model.inputValue(),owned.handle);
+    assert.equal(await context.inputValue(),"2048");assert.equal(await gpu.inputValue(),"3");assert.equal(await threads.inputValue(),"4");
+    await adopt.evaluate(node=>node.click());
+    assert.equal(await context.inputValue(),"2048","Synthetic adoption does not modify the draft.");
+    await adopt.press("Enter");
+    await offer.waitFor({state:"hidden"});
+    assert.equal(await context.inputValue(),"1024");assert.equal(await gpu.inputValue(),"3");assert.equal(await threads.inputValue(),"4");
+    assert.equal(await context.evaluate(node=>node===document.activeElement),true);
+    assert.equal(await page.locator("#inference-service-settings").evaluate(node=>node.open),true);
+    for(const name of ["inference_service_review","inference_service_start","inference_tuning_profile_apply","inference_runtime_verify"])
+      assert.deepEqual(await calls(page,name),[],"Context adoption is local draft only.");
+    assert.equal((await calls(page,"inference_model_lookup")).length,2);
+    await fit(page,"verified-context-choice");
+  });
+  for(const mode of ["stale","missing","outOfRange"])await test("verified-context-choice-refuses-"+mode,
+      {width:600,height:480,route:"models",library:[{...owned,integrity:"notChecked"}]},async({page})=>{
+    await control(page,"contextHandoffFixture",mode);await control(page,"contextPlan",contextPlan);
+    await verifyForContext(page);
+    await role(page,"Review 1024 tokens in Services").press("Enter");
+    await h1(page,"Inference services").waitFor();
+    const note=page.locator("#inference-model-handoff");
+    await note.filter({hasText:mode==="stale"?/exact planned model could not be rechecked/:mode==="missing"?/context choice was not retained/:/context choice is unavailable/}).waitFor();
+    assert.equal(await page.locator("#inference-context-offer").isVisible(),false);
+    assert.equal(await page.locator("#inference-launch-model").inputValue(),mode==="outOfRange"?owned.handle:"");
+    if(mode==="outOfRange")assert.equal(await page.locator("#inference-tune-contextSize").inputValue(),"");
+    assert.deepEqual(await calls(page,"inference_service_review"),[]);assert.deepEqual(await calls(page,"inference_service_start"),[]);
   });
 
   if(paging) {

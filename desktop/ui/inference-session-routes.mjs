@@ -66,7 +66,8 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
           current=services;current.mount(view,serviceContext());
           // Only a mounted Services visit may consume the library's choice.
           const selected=token===stamp?takeChoice?.():null;
-          if(selected)services.selectModel(selected);
+          if(typeof selected==="string")services.selectModel(selected);
+          else if(selected)services.selectModel(selected.handle,false,selected.contextHint);
           else if(token===stamp)services.resumeSetupModel();
         } else {
           const module=await load("playground");

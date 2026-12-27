@@ -1,5 +1,6 @@
 // Supplemental native-QA observations. Never feed these clocks into the frame
 // budget, change inputs, add browser calls, or infer layout/paint from rAF.
+import {readRouteIdentity,qualifyRouteIdentity} from "./route-identity.mjs";
 export const limits = Object.freeze({frames:4096,events:512,commands:512});
 // Browser timestamps in hosted WebKit are quantized to milliseconds. These
 // margins apply only to whether the optional cross-clock witness is usable.
@@ -18,7 +19,7 @@ const eventRows = [
 
 // All records are small fixed labels and monotonic times. Command paths,
 // payloads, output, user input and WebDriver/session identifiers never enter it.
-export function createHostCorrelation(now) {
+export function createHostCorrelation(now,identitySurface=null) {
   const commands=[];
   let overflow=false;
   const save = (kind,start,end,witness) => {
@@ -34,6 +35,7 @@ export function createHostCorrelation(now) {
         if(!page)return result;
         if(result && typeof result==="object" && Object.hasOwn(result,"value")){
           witness={at:result.at,origin:result.origin};
+          if(Object.hasOwn(result,"routeIdentity"))witness.routeIdentity=readRouteIdentity(result.routeIdentity);
           return result.value;
         }
         // Preserve the original assertion if the driver returned a scalar.
@@ -46,7 +48,7 @@ export function createHostCorrelation(now) {
       try { return run(); }
       finally {save(kind,start,now(),null);}
     },
-    snapshot:()=>({commands,overflow})
+    snapshot:()=>({commands,overflow,...(identitySurface===null?{}:{identitySurface})})
   };
 }
 
@@ -183,20 +185,23 @@ function hostWitness(host,page,trace) {
       captureFromReturnMs:[earliest-c.end,latest-c.end]});
   }
   return {commands,alignment:{status:"bounded",anchors:anchorCount,offsetMs:[lower,upper],
-    uncertaintyMs:upper-lower,associations}};
+    uncertaintyMs:upper-lower,associations},...(host.identitySurface===undefined?{}:{routeIdentity:qualifyRouteIdentity(host,cycles)})};
 }
 
 export function correlateTrace(trace,host) {
   // Invalid or incomplete supplemental data does not fail or change the
   // existing native acceptance calculation. It is never a positive result.
+  const identityUnavailable=host?.identitySurface===undefined?{}:{
+    routeIdentity:{status:"unavailable",reason:"clock-correlation-unavailable"}
+  };
   const page=pageWitness(trace);
-  if(page.reason)return {status:"unavailable",reason:page.reason};
+  if(page.reason)return {status:"unavailable",reason:page.reason,...identityUnavailable};
   const h=hostWitness(host,page,trace);
   const safePage={first:page.first,frames:page.frames,events:page.events,
     usableEventStamps:page.events.filter(e=>e.eventStamp!==null).length,
     observedPostDispatch:page.events.filter(e=>e.post!==null).length};
   const note="Correlation only: event stamps are browser clocks, envelopes are not exclusive handler CPU, rAF is not presentation, and command intervals are not OS delivery latency.";
-  if(h.reason)return {status:"partial",page:safePage,alignment:{status:"unavailable",reason:h.reason},note};
+  if(h.reason)return {status:"partial",page:safePage,alignment:{status:"unavailable",reason:h.reason},note,...identityUnavailable};
   return {status:h.alignment.status==="bounded"?"observed":"partial",page:safePage,
-    commands:h.commands,alignment:h.alignment,note};
+    commands:h.commands,alignment:h.alignment,note,...(h.routeIdentity?{routeIdentity:h.routeIdentity}:identityUnavailable)};
 }

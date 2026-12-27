@@ -1,6 +1,7 @@
 // The workstation does not load Model or runtime controllers, styles,
 // metadata or native listeners until an inference destination is opened.
 import {inferenceCleanupInstruction,inferenceRestartInstruction} from "./workbench.mjs";
+import {decodeContextHint} from "./model-context-handoff.mjs";
 
 const titles=Object.freeze({models:"Model library",marketplace:"Model marketplace",services:"Inference services",
   playground:"Playground",tuning:"Benchmark & Tune"});
@@ -25,11 +26,15 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
     return styles.get(name);
   }
   const ownsLibrary=()=>active==="models"&&mounted==="models"&&location.hash==="#models";
-  function choose({handle:value}) {
+  function choose({handle:value,contextHint:rawHint}) {
     if(!ownsLibrary()||!handle(value)) return;
     const next=launchContext();
     if(next?.enabled!==true||!next.scope||next.restartRequired||next.cleanupPending) return;
-    choice={value,scope:next.scope,targetLabel:next.targetLabel};
+    const contextHint=rawHint===undefined?null:decodeContextHint(rawHint);
+    if(rawHint!==undefined&&(!contextHint||contextHint.handle!==value||next.scope!=="linux"||next.blocked)){
+      announce("The context choice could not be carried to Services on this target. Nothing was changed.");return;
+    }
+    choice={value,contextHint,scope:next.scope,targetLabel:next.targetLabel};
     navigate("services");
   }
   // Carry one hint across loading and same-view retries, not route departure.
@@ -38,7 +43,8 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
     const selected=choice,current=launchContext();
     choice=null;
     return location.hash==="#services"&&current?.enabled===true&&!current.restartRequired&&!current.cleanupPending&&current.scope===selected.scope&&
-      current.targetLabel===selected.targetLabel?selected.value:null;
+      current.targetLabel===selected.targetLabel?
+      selected.contextHint&&!current.blocked?{handle:selected.value,contextHint:selected.contextHint}:selected.value:null;
   }
   function loadModel() {
     catalogLoad??=Promise.all([import("./model-catalog.mjs"),style("model-catalog.css")]).then(([mod])=>

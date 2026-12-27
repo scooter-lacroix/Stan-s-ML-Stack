@@ -1,5 +1,6 @@
 // Injected only by the disposable WebDriver harness; never bundled with the UI.
 import {limits} from "./phase-correlation.mjs";
+import {makeRouteIdentity,routeIdentityLimit} from "./route-identity.mjs";
 export const startRecorder = String.raw`
 const ready=arguments[arguments.length-1];
 const correlate=arguments.length>1&&arguments[0]===true;
@@ -7,7 +8,10 @@ const t = {frames:[],events:[],listeners:[],previous:null,handle:null,start:perf
 // Supplemental data is bounded independently of the original gate recorder.
 const c=correlate?{origin:performance.timeOrigin,first:null,frames:[],events:[],overflow:false}:null;
 const dispatches=correlate?new WeakMap():null;
-if(c)t.correlation=c;
+if(c){
+  t.correlation=c;
+  t.identifyRoute=(${makeRouteIdentity.toString()})(${routeIdentityLimit});
+}
 const bounded=(rows,limit,row)=>{
   if(rows.length>=limit){c.overflow=true;return false;}
   rows.push(row);return true;
