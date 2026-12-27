@@ -56,3 +56,27 @@ start anything; no speed, hardware-fit or GPU qualification follows from
 the shortcut. The integrated keyboard fixture and source-controller tests
 check stale scope/lazy remounts, exact model/variant identity, review/cancel,
 manual drafts, missing/other target, and independent native plan consent.
+
+### Compare locally verified models at one context
+
+On the supported unblocked native Linux app, at least two records on the
+current Installed page with exact file checks recorded this session enable a collapsed
+**Compare verified models at a context** tray. Choose two to four exact
+records and a common listed context. Each row uses only that record's
+verified file-check planning receipt. Missing, conflicting or incomplete
+geometry and contexts above the declared limit remain distinct unavailable
+estimates. Exact verified bytes and model/revision identity remain visible,
+including ties. The optional manually entered whole-MiB allowance is
+hypothetical; it is not a reading of current available RAM. Separate
+earlier readings are not combined or compared. The tray does not rank
+models, promise hardware fit or mutate any runtime settings. The existing
+per-model Services and Optimize review paths remain unchanged.
+
+Refreshing, paging, leaving the Library or changing the eligible scope,
+starting a file check, or replacing the current proof retires the tray's
+selection, context and allowance. No new IPC is used for comparison itself.
+The integrated fixture exercises actual keyboard selection, exact
+same-name records, non-estimates, manual allowance, no additional command
+calls and visit retirement at 600 and 1440 px; the independent local
+controller tests exercise bounds and malformed/unknown planning receipts.
+These are interaction/receipt tests, not installed GPU or fit evidence.
