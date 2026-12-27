@@ -207,6 +207,51 @@ function parseStructured(request,outcome) {
   return null;
 }
 
+// Keep the numeric text available independently of the decorative visual
+// comparison. Every label and unit comes from the closed workload above.
+function rateTable(caption,workloads,samples,peak,unit) {
+  return '<table class="host-op-metric-table"><caption>'+esc(caption)+'</caption>'+
+    '<thead><tr><th scope="col">Fixed workload</th><th scope="col">Reported rate ('+esc(unit)+')</th></tr></thead><tbody>'+
+    samples.map((value,i)=>'<tr><th scope="row">'+esc(workloads[i])+'</th><td><span>'+esc(String(value))+
+      '</span><meter aria-hidden="true" min="0" max="'+peak+'" value="'+value+'"></meter></td></tr>').join("")+
+    '</tbody></table>';
+}
+
+export function benchmarkMetricsMarkup(metrics) {
+  if(metrics?.state==="runtimeUnavailable")
+    return '<p class="host-op-note">The CLI reported an unavailable compute runtime. No performance measurement is shown.</p>';
+  if(metrics?.state==="failed")
+    return '<p class="host-op-note">This benchmark did not complete. No performance measurement is shown.</p>';
+  if(metrics?.state==="inventory") {
+    return '<h3>Reported device inventory</h3>'+
+      '<p class="host-op-note">'+(metrics.probeReported?
+        'The CLI reported that its basic runtime probe passed. This is inventory, not a performance measurement or verification of supported hardware or model readiness.':
+        'The CLI reported that its basic runtime probe did not establish readiness. No performance measurement is shown.')+'</p>'+
+      (metrics.devices.length?'<ul class="host-op-results-list" aria-label="CLI-reported devices">'+
+        metrics.devices.map(device=>'<li><div><strong>'+esc(device.model)+'</strong><p>Architecture: '+esc(device.architecture)+
+          ' · Reported index '+esc(String(device.index))+'</p><p>Compute units: '+(device.computeUnits===null?"Not reported":esc(String(device.computeUnits)))+
+          '</p></div><span>'+(device.memoryGB===null?"Memory not reported":esc(String(device.memoryGB))+" GB reported memory")+'</span></li>').join("")+'</ul>':
+        '<p>No discrete devices were reported by this check.</p>');
+  }
+  if(metrics?.state!=="measured")
+    return '<p class="host-op-note">No usable structured performance metrics were returned. The CLI output remains available below.</p>';
+  const {kind,peak,samples}=metrics;
+  const unit=kind==="memory"?"GB/s":kind==="matmul"?"TFLOPS":"GFLOPS";
+  const title=kind==="memory"?"Device read + write rate":kind==="matmul"?"FP16 matrix multiplication rate":"FP16 GEMM rate";
+  const workloads=kind==="memory"?["64 MiB","128 MiB","256 MiB","512 MiB"]:
+    kind==="matmul"?["512 × 512","1024 × 1024","2048 × 2048"]:["1024 × 1024 × 1024","1536 × 1536 × 1536","2048 × 2048 × 2048"];
+  const description=kind==="memory"?
+    'Fixed in-place FP32 tensor additions. The reported byte rate counts both reads and writes; it is not physical memory or host-link bandwidth.':
+    'Fixed FP16 matrix multiplications. Nominal floating-point operations divided by measured workload time; not a verified tensor-core or hardware peak.';
+  return '<div class="host-op-benchmark-metrics"><h3>'+title+'</h3><p class="host-op-note">'+description+'</p>'+
+    '<p><strong>Highest reported rate: '+esc(String(peak))+' '+unit+'</strong></p>'+
+    rateTable(title+' by workload',workloads,samples,peak,unit)+
+    (kind==="matmul"?'<dl class="host-op-command-list"><dt>BF16 highest reported rate</dt><dd>'+
+      (metrics.bf16===null?"Not measured":esc(String(metrics.bf16))+" TFLOPS")+
+      '</dd><dt>FP32 highest reported rate</dt><dd>'+esc(String(metrics.fp32))+
+      ' TFLOPS</dd></dl><p class="host-op-note">TF32 is not measured by this workload.</p>':"")+'</div>';
+}
+
 function resultsMarkup(data,canPrepare) {
   if (data?.kind==="verify") return `<p>${componentSummary(data)?.summary??(data.detected+" detected · "+data.missing+" not detected")}</p>
     <ul class="host-op-results-list" aria-label="Verified components">${data.items.map(item=>
@@ -220,6 +265,7 @@ function resultsMarkup(data,canPrepare) {
           <p>${esc(item.rationale)}</p></div><span>${esc(item.classification)}</span></li>`).join("")}</ul>` : "");
   }
   if (data?.kind==="benchmark") return `<p>CLI-reported duration: ${data.timeMs} ms.</p>`
+    +benchmarkMetricsMarkup(data.metrics)
     +(data.errors.length ? "<ul>"+data.errors.map(error=>"<li>"+esc(error)+"</li>").join("")+"</ul>" : "");
   return "";
 }

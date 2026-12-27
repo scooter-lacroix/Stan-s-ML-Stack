@@ -280,6 +280,58 @@ try {
     if (output) await responsive.screenshot({path:join(output,"operations-"+width+".png"),fullPage:true,animations:"disabled"});
     const fits=await responsive.evaluate(()=>document.documentElement.scrollWidth <= innerWidth);
     assert.equal(fits,true,"Host controls must reflow at "+width+" CSS px");
+    // Actual production parser/render path, fixed synthetic CLI wire.
+    // Each click is deliberate; no change to benchmark dispatch or result gate.
+    const sample=(name,metrics,{success=true,errors=[]}={})=>({ok:success,exitCode:success?0:1,output:JSON.stringify({
+      name,success,execution_time_ms:42,errors,results:{name:name==="gpu-capability"?"gpu-info":name,
+        success,execution_time_ms:42,metrics,errors:[...errors]}
+    })});
+    const gpu={gpu_runtime_stable:false,probe_available:true,probe_gcn_arch:"gfx1100",gpus:[{index:1,local_index:0,
+      gpu_model:"<Fixture GPU>",gcn_arch:"gfx1100",vram_gb:24,compute_units:96}]};
+    const cases=[
+      ["gpu-capability",sample("gpu-capability",gpu,{errors:["Probe failed"]}),"Reported device inventory",0],
+      ["memory-bandwidth",sample("memory-bandwidth",{hbm_peak_gb_s:135,hbm_samples_gbps:[120,125,135,130],
+        system_peak_gb_s:999,hbm_ratio:0.135}),"Device read + write rate",4],
+      ["tensor-core",sample("tensor-core",{fp16_tflops:3.4,fp16_samples_tflops:[1.2,2.3,3.4],bf16_tflops:0,
+        fp32_tflops:1.1,tf32_tflops:0}),"FP16 matrix multiplication rate",3],
+      ["gemm",sample("gemm",{fp16_peak_gflops:175.25,fp16_samples_gflops:[125,175.25,161]}),"FP16 GEMM rate",3]
+    ];
+    for(const [i,[name,reply,heading,meters]] of cases.entries()){
+      await responsive.getByLabel("Benchmark",{exact:true}).selectOption(name);
+      await button(responsive,"Run benchmark").press("Enter");
+      await waitCall(responsive,"run_host_check",i+1);
+      assert.deepEqual(await responsive.evaluate(()=>window.calls.at(-1)),["run_host_check",{request:{kind:"benchmark",name}}]);
+      await complete(responsive,reply);
+      const section=responsive.locator("#host-op-result");
+      await section.getByRole("heading",{name:heading,exact:true}).waitFor();
+      assert.equal(await section.locator("meter").count(),meters);
+      if(name==="gpu-capability") {
+        assert.equal(await section.getByText("<Fixture GPU>",{exact:true}).isVisible(),true);
+        assert.match(await section.textContent(),/did not establish readiness/);
+      }
+      if(name==="memory-bandwidth"){
+        assert.equal(await section.getByRole("table",{name:"Device read + write rate by workload"}).isVisible(),true);
+        assert.equal(await section.getByRole("rowheader",{name:"64 MiB",exact:true}).isVisible(),true);
+        assert.doesNotMatch(await section.textContent(),/999/);
+      }
+      if(name==="tensor-core")assert.match(await section.textContent(),/BF16 highest reported rateNot measured/);
+      assert.equal(await responsive.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,"Benchmark readings must fit at "+width);
+      if(process.env.AXE_CORE){
+        const findings=await responsive.evaluate(async ()=>(await window.axe.run()).violations.map(item=>[item.id,item.nodes.map(node=>node.target)]));
+        assert.deepEqual(findings,[],"Axe findings in "+name+" at "+width+": "+JSON.stringify(findings));
+      }
+    }
+    await button(responsive,"Run this check again").press("Enter");
+    await waitCall(responsive,"run_host_check",5);
+    await complete(responsive,sample("gemm",{fp16_peak_gflops:0,fp16_samples_gflops:[],mode:"degraded",
+      component:"gemm",reason:"Probe unavailable",gpu_runtime_stable:false},{success:false,errors:["Probe unavailable"]}));
+    await text(responsive,"The CLI reported an unavailable compute runtime. No performance measurement is shown.").waitFor();
+    assert.equal(await responsive.locator("#host-op-result meter").count(),0);
+    await button(responsive,"Run this check again").press("Enter");
+    await waitCall(responsive,"run_host_check",6);
+    await complete(responsive,sample("gemm",{fp16_peak_gflops:175.25,fp16_samples_gflops:[125,175.25,0]}));
+    await text(responsive,"No usable structured performance metrics were returned. The CLI output remains available below.").waitFor();
+    assert.equal(await responsive.locator("#host-op-result meter").count(),0);
     if (process.env.AXE_CORE) {
       const findings=await responsive.evaluate(async ()=>(await window.axe.run()).violations.map(item=>[item.id,item.nodes.map(node=>node.target)]));
       assert.deepEqual(findings,[],"Axe findings at "+width+" CSS px: "+JSON.stringify(findings));

@@ -282,6 +282,9 @@ export function checks(state) {
 
 export const guideSteps = ["Choose where your tools run","Connect the Rusty Stack CLI","Check before you change","Install the stack"];
 export const finalStep = guideSteps.length - 1;
+export const systemBenchmarksConnected=state=>state.startup==="ready"&&!state.probing&&
+  !state.wslSwitching&&!needsWslReview(state)&&state.runtime?.available===true;
+
 
 function platformInstructions(state) {
   if (state.platform === "windows") return '<li>Existing WSL 2 uses the default Linux distribution in <strong>Windows Subsystem for Linux</strong>. It does not see native Windows installs, and the app does not enable WSL or install a distribution.</li>'
@@ -370,6 +373,8 @@ export function guide(state,installDefault=null,saveFailed=false) {
     + (step ? button("Back","step",String(step - 1),"ghost","back") : "")
     + (step < finalStep ? button("Continue","step",String(step + 1),"primary","arrow") : button("Finish guide","action","finish","primary"))
     + button("Skip for now","action","skip","ghost") + '</div>'
-    + (step===finalStep ? '<p class="first-answer-next">Optional next lesson · '+firstAnswerLink+'</p>' : '')
+    + (step===finalStep ? '<p class="first-answer-next">Optional next lesson · '+firstAnswerLink+'</p>'
+      +'<p id="guide-benchmark-next" class="small-copy"'+(systemBenchmarksConnected(state)?"":" hidden")+'>With the connected CLI backend, you can optionally <a href="#checks">review local benchmark choices in System checks</a> inside the app. Opening Checks does not start a workload.</p>'
+      +'<p id="guide-benchmark-unavailable" class="small-copy"'+(systemBenchmarksConnected(state)?" hidden":"")+'>The existing System checks benchmarks require a connected CLI backend. They are unavailable for this target right now.</p>' : '')
     + '</section></div>';
 }

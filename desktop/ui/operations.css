@@ -93,6 +93,14 @@
 }
 .host-op-results-list li span:last-child{color:var(--host-warm); text-align:end}
 .host-op-results-list li p{color:var(--host-muted); font-size:.78rem}
+/* Reported rate values remain visible with or without the decorative meters. */
+.host-op-benchmark-metrics{display:grid; gap:.5rem; min-inline-size:0}
+.host-op-metric-table{inline-size:100%; max-inline-size:100%; border-collapse:collapse; table-layout:fixed; font-size:.82rem}
+.host-op-metric-table caption{padding:.3rem 0; text-align:start; color:var(--host-muted); font-weight:600}
+.host-op-metric-table th,.host-op-metric-table td{border-block-start:1px solid var(--host-line); padding:.42rem .3rem; text-align:start; overflow-wrap:anywhere; vertical-align:top}
+.host-op-metric-table thead th{color:var(--host-muted); font-size:.77rem}
+.host-op-metric-table td{font-variant-numeric:tabular-nums}
+.host-op-metric-table meter{display:block; inline-size:100%; max-inline-size:100%; block-size:.45rem; accent-color:var(--host-accent); margin-block-start:.28rem}
 .host-op-raw .output{max-inline-size:100%; white-space:pre-wrap; overflow-wrap:anywhere}
 .host-op-dialog{
   box-sizing:border-box; border:1px solid var(--host-line); border-radius:.9rem; min-inline-size:0;

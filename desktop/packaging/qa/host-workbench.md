@@ -24,6 +24,20 @@ they never apply changes. Wider CLI benchmarks are not selectable here,
 and those that can directly provision packages or fetch models are not
 included. The CLI may make its normal local logs/cache entries.
 
+System checks displays the current command receipt, not a native benchmark
+history. The existing four single-workload names can expose structured CLI
+readings only when the outer and inner result agree and the fixed result
+shape is usable. GPU properties are inventory; a reported runtime probe
+is not a hardware support or readiness verdict. The memory test's
+device read+write rate is shown as such; the legacy host-copy rate and
+ratio are not link-bandwidth measurements and are not surfaced as metrics.
+The matrix tests report nominal floating-point rates, not verified use
+of tensor cores. Missing or failed readings and BF16/TF32 zero placeholders
+are not measurements. The optional Guided setup link opens System checks
+only while the existing CLI backend is connected; it never runs a workload.
+The renderer fixture covers these shapes with synthetic readings. A
+physical GPU result requires a separate genuine host workload.
+
 CLI setup previews `cargo install rusty-stack --locked`. It needs Cargo and
 an interactive terminal, not an installed Rusty CLI. It installs the CLI,
 not the stack. On WSL 2 an actionable plan names the exact default

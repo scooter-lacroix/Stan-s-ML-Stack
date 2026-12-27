@@ -7,7 +7,7 @@ import {createTerminalReview} from "./terminal-review.mjs";
 import {createLibrary,libraryFacts,libraryMarkup} from "./library-view.mjs";
 import {createChecksView} from "./checks-view.mjs";
 import {parseCheckResult} from "./reports.mjs";
-import {banner, canLaunch, canRunChecks, catalogBar, catalogNotice, checkList, esc, finalStep, guide, guideSteps, guideTitles, nativeCoreSetup, guidePlatformList, guideTerminalNote, icon, indexCatalog, needsWslReview, overview, overviewActivity, overviewInventory, overviewCatalogLabel, quickCheckProgress, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, windowsTargetPicker} from "./presentation.mjs";
+import {banner, canLaunch, canRunChecks, catalogBar, catalogNotice, checkList, esc, finalStep, guide, guideSteps, guideTitles, systemBenchmarksConnected, nativeCoreSetup, guidePlatformList, guideTerminalNote, icon, indexCatalog, needsWslReview, overview, overviewActivity, overviewInventory, overviewCatalogLabel, quickCheckProgress, refreshDisabled, refreshLabel, routes, runtimeBadgeClass, runtimeTitle, scopeName, windowsTargetPicker} from "./presentation.mjs";
 
 const view = document.getElementById("view");
 const workbenchScroll = document.querySelector(".workbench-scroll");
@@ -595,7 +595,7 @@ function syncGuide() {
   const saveFailed=hostGuideSaveFailed();
   // An asynchronously restored checkpoint can replace the focused pending
   // Continue. A matching data-step on the new sidebar is not that control.
-  const restoreHeading=renderedRoute==="guide" && guideStep!==step &&
+  let restoreHeading=renderedRoute==="guide" && guideStep!==step &&
     guideCheckpoint!=="ready" && checkpoint==="ready" &&
     view.contains(document.activeElement) && document.activeElement.matches(guideProgressButtons);
   if (renderedRoute !== "guide" || guideStep !== step || guideCoreMode!==nativeCoreSetup(state)) {
@@ -658,6 +658,17 @@ function syncGuide() {
   if (step === 0 && state.platform==="windows") {
     const selector=view.querySelector("#windows-execution-target");
     if (selector) setDisabled(selector,!canSwitchTarget());
+  }
+  if (step===finalStep) {
+    const available=systemBenchmarksConnected(state);
+    const benchmarkLink=view.querySelector("#guide-benchmark-next");
+    const benchmarkUnavailable=view.querySelector("#guide-benchmark-unavailable");
+    if (benchmarkLink.hidden===available) {
+      if (!available&&benchmarkLink.contains(document.activeElement)&&routeFromLocation()==="guide")
+        restoreHeading=true;
+      benchmarkLink.hidden=!available;
+    }
+    if (benchmarkUnavailable.hidden!==available) benchmarkUnavailable.hidden=available;
   }
   if (nativeCoreSetup(state)||(step !== 1 && step !== finalStep)) return restoreHeading;
   const action = step === 1 ? "setup" : "install";
