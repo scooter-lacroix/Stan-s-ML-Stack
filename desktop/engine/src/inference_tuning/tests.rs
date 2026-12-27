@@ -109,6 +109,7 @@ struct Fixture {
     memory_reads: AtomicUsize,
     per_case_memory: Mutex<VecDeque<MemoryState>>,
     effective_slots: Arc<Mutex<VecDeque<Option<u32>>>>,
+    synthetic_elapsed_us: Arc<Mutex<VecDeque<u64>>>,
     pause_memory_once: Mutex<Option<Arc<InventoryPause>>>,
     block: Arc<AtomicBool>,
     fail_stop: Arc<AtomicBool>,
@@ -128,6 +129,7 @@ impl Default for Fixture {
             memory_reads: AtomicUsize::new(0),
             per_case_memory: Mutex::default(),
             effective_slots: Arc::default(),
+            synthetic_elapsed_us: Arc::default(),
             pause_memory_once: Mutex::new(None),
             block: Arc::default(),
             fail_stop: Arc::default(),
@@ -157,6 +159,7 @@ struct Worker {
     events: Arc<Mutex<Vec<Event>>>,
     configured: u32,
     effective_slots: Arc<Mutex<VecDeque<Option<u32>>>>,
+    synthetic_elapsed_us: Arc<Mutex<VecDeque<u64>>>,
     block: Arc<AtomicBool>,
     fail_stop: Arc<AtomicBool>,
     short: Arc<AtomicBool>,
@@ -249,6 +252,7 @@ impl TuningSweep for FixtureSweep<'_> {
                 events: self.fixture.events.clone(),
                 configured: self.target.max_context_tokens,
                 effective_slots: self.fixture.effective_slots.clone(),
+                synthetic_elapsed_us: self.fixture.synthetic_elapsed_us.clone(),
                 block: self.fixture.block.clone(),
                 fail_stop: self.fixture.fail_stop.clone(),
                 short: self.fixture.short.clone(),
@@ -289,7 +293,12 @@ impl TuningWorker for Worker {
                     } else {
                         0
                     },
-                elapsed_us: 150_000,
+                elapsed_us: self
+                    .synthetic_elapsed_us
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or(150_000),
                 first_output_us: Some(35_000),
                 first_token_us: None,
                 prefill: Some(BackendPhase {
@@ -1403,4 +1412,96 @@ async fn actual_runner_history_round_trip_cannot_authorize_a_profile() {
         })
         .await
         .is_err());
+}
+
+// Actual native state machine, synthetic timings only. Live advice cannot
+// apply a profile and history storage can neither create nor revoke advice.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn actual_runner_measured_advice_stays_separate_from_storage_and_profile_authority() {
+    let fixture = Arc::new(Fixture::default());
+    let id = format!("native-{}", "a".repeat(64));
+    {
+        let mut target = fixture.target.lock().unwrap();
+        target.id = id.clone();
+        target.fingerprint.runtime_sha256 =
+            crate::inference_service::RUSTY_LLAMA_ARCHIVE_SHA256.into();
+        target.parameters[0].values = vec![1, 2, 4];
+    }
+    fixture.synthetic_elapsed_us.lock().unwrap().extend([
+        150_000, 150_000, 140_000, 160_000, 90_000, 90_000, 85_000, 100_000, 120_000, 120_000,
+        125_000, 130_000, 155_000, 145_000, 155_000, 165_000,
+    ]);
+    let tuning = InferenceTuning::new(fixture.clone());
+    let mut request = request();
+    request.target_id = id;
+    request.search = Search::Sweep {
+        parameter: Parameter::CpuThreads,
+        alternatives: vec![1, 2],
+    };
+    let plan = tuning.preview(request).await.unwrap();
+    let report = tuning.run(&plan.id, true, false, &|_| {}).await.unwrap();
+    assert!(fixture.synthetic_elapsed_us.lock().unwrap().is_empty());
+    for storage in [
+        HistoryStorage::Saved,
+        HistoryStorage::Full,
+        HistoryStorage::NotSaved,
+        HistoryStorage::PublicationUnconfirmed,
+    ] {
+        for cleaned in [true, false] {
+            let wire = serde_json::to_value(HistoryResult::after_cleanup(
+                report.clone(),
+                storage,
+                cleaned,
+            ))
+            .unwrap();
+            assert_eq!(wire["cleanupConfirmed"], cleaned);
+            assert_eq!(
+                wire["measuredAdvisory"],
+                if cleaned {
+                    serde_json::json!({"state":"observedFaster","caseIndex":1})
+                } else {
+                    serde_json::json!({"state":"inconclusive","reason":"cleanupUnconfirmed"})
+                }
+            );
+        }
+    }
+    assert!(tuning.workspace().await.profiles.is_empty());
+    let plan = tuning
+        .profile_preview(ProfileRequest::UseCandidate {
+            run_id: report.id.clone(),
+            case_index: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.after.as_ref().unwrap().value(Parameter::CpuThreads),
+        Some(1)
+    );
+    assert!(tuning.profile_apply(&plan.id, false).await.is_err());
+    assert!(tuning.workspace().await.profiles.is_empty());
+    let applied = tuning.profile_apply(&plan.id, true).await.unwrap();
+    assert_eq!(
+        applied.active.unwrap().value(Parameter::CpuThreads),
+        Some(1)
+    );
+    let original = fixture.target.lock().unwrap().clone();
+    for mutate in [
+        (|t: &mut Target| t.fingerprint.model_receipt_sha256 = "f".repeat(64)) as fn(&mut Target),
+        |t| t.fingerprint.runtime_sha256 = "f".repeat(64),
+        |t| t.fingerprint.hardware_sha256 = "f".repeat(64),
+        |t| t.fingerprint.environment_sha256 = "f".repeat(64),
+        |t| t.max_context_tokens += 1,
+    ] {
+        *fixture.target.lock().unwrap() = original.clone();
+        mutate(&mut fixture.target.lock().unwrap());
+        assert_eq!(tuning.workspace().await.latest_profile_run_id, Some(None));
+        assert!(tuning
+            .profile_preview(ProfileRequest::UseCandidate {
+                run_id: report.id.clone(),
+                case_index: 1,
+            })
+            .await
+            .is_err());
+    }
 }

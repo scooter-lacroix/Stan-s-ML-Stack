@@ -95,6 +95,63 @@ const text = error => typeof error==="string"?error.slice(0,480):typeof error?.m
 const option = (value,name,current) => '<option value="'+esc(String(value))+'"'+(value===current?' selected':'')+'>'+esc(String(name))+'</option>';
 const action = (name,label,style="ghost",data="") => '<button type="button" class="button '+style+'" data-tuning-action="'+name+'"'+(data!==""?' data-index="'+data+'"':'')+'>'+label+'</button>';
 
+
+// Inventory profile receipts resolve possibly-committed Apply/Revert calls.
+// A loose self-comparison proves neither Rust's Setting wire shape nor that
+// these settings could belong to the reported, exactly eligible target.
+const exactNativeKeys=(value,keys)=>value!==null&&typeof value==="object"&&!Array.isArray(value)&&
+  Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
+function nativeParameterValue(backend,parameter,value) {
+  if(!Number.isSafeInteger(value)||value<0||value>0xffffffff)return false;
+  const maxBatch=limit.promptTokens[1]+limit.generateTokens[1];
+  if(backend==="llamaCpp")return parameter==="cpuThreads"?value>0:parameter==="gpuLayers"?value<=512:
+    (parameter==="batchTokens"||parameter==="microBatchTokens")&&value>=1&&value<=maxBatch;
+  if(backend==="vllm")return parameter==="schedulerTokens"?value>=1&&value<=maxBatch:
+    parameter==="schedulerSequences"&&value>=1&&value<=64;
+  return false;
+}
+function nativeProfileShape(profile,backend) {
+  if(!exactNativeKeys(profile,["settings"])||!Array.isArray(profile.settings)||profile.settings.length>6)return false;
+  const settings=new Map();
+  for(const row of profile.settings){
+    if(!exactNativeKeys(row,["parameter","value"])||typeof row.parameter!=="string"||
+       settings.has(row.parameter)||!nativeParameterValue(backend,row.parameter,row.value))return false;
+    settings.set(row.parameter,row.value);
+  }
+  return !settings.has("batchTokens")||!settings.has("microBatchTokens")||
+    settings.get("microBatchTokens")<=settings.get("batchTokens");
+}
+export function validInventoryProfileReceipt(entry,targets) {
+  if(!exactNativeKeys(entry,["targetId","fingerprint","active","canRevert"])||!id(entry.targetId)||
+     !exactNativeKeys(entry.fingerprint,fingerprints)||typeof entry.canRevert!=="boolean"||!Array.isArray(targets))return false;
+  const current=targets.filter(target=>target?.id===entry.targetId);
+  if(current.length!==1)return false;
+  const target=current[0],active=entry.active,baseline=target.baseline,backend=target.backend;
+  if(!same(entry.fingerprint,target.fingerprint)||!nativeProfileShape(active,backend)||
+     !nativeProfileShape(baseline,backend)||active.settings.length!==baseline.settings.length||
+     !Array.isArray(target.parameters)||target.parameters.length>6)return false;
+  const options=new Map();
+  for(const option of target.parameters){
+    if(!exactNativeKeys(option,["parameter","values"])||typeof option.parameter!=="string"||
+       options.has(option.parameter)||!Array.isArray(option.values)||option.values.length<2||option.values.length>8||
+       new Set(option.values).size!==option.values.length||
+       !option.values.every(value=>nativeParameterValue(backend,option.parameter,value))||
+       !option.values.includes(baseline.settings.find(row=>row.parameter===option.parameter)?.value))return false;
+    options.set(option.parameter,option.values);
+  }
+  // Native Profile::switched retains all other baseline settings and their
+  // order. A current applied override is a distinct reviewed alternative;
+  // an unmodified template is represented by an empty profiles inventory.
+  if(active.settings.some((row,index)=>row.parameter!==baseline.settings[index].parameter))return false;
+  const changed=active.settings.filter((row,index)=>row.value!==baseline.settings[index].value);
+  if(changed.length!==1)return false;
+  const [row]=changed,previous=baseline.settings.find(setting=>setting.parameter===row.parameter)?.value;
+  if(!options.get(row.parameter)?.includes(row.value))return false;
+  // The native Rusty Llama manager currently admits only a lower explicit
+  // CPU-thread setting, never a changed GPU, batch or context setting.
+  return backend!=="llamaCpp"||row.parameter==="cpuThreads"&&row.value<previous;
+}
+
 function settings(profile) {
   if (!profile?.settings?.length) return "Unmodified backend template";
   return profile.settings.filter(s=>Object.hasOwn(parameters,s.parameter)&&Number.isSafeInteger(s.value))
@@ -337,6 +394,94 @@ export function validHistoricalReport(report) {
   }))return false;
   return capacityReceiptConsistent(report);
 }
+
+// Live advice is not part of a historical report or the profile authority.
+// Independently verify an advertised candidate against the exact raw report;
+// an older/malformed reply remains readable but cannot display a recommendation.
+// Must match the native RUSTY_LLAMA_ARCHIVE_SHA256. A contract test checks
+// that the renderer and Rust owner pin cannot silently drift apart.
+const pinnedAdvisoryRuntimeSha256="2a72d51c7a251d8d5c9c4f8085da0874f5981096932b8ad09aae95ac0fec31a7";
+const advisoryReasons=Object.freeze({
+  cleanupUnconfirmed:"The owned worker's cleanup was not confirmed.",
+  cancelled:"The benchmark was canceled.",
+  profileInvalidated:"The runtime withdrew an earlier session profile.",
+  invalidEvidence:"The native benchmark evidence was not complete and consistent.",
+  noComparison:"A baseline-only run cannot establish a faster alternative. Review a supported comparison.",
+  unsupportedComparison:"No reviewed lower CPU-thread comparison on the supported native runtime qualified.",
+  incompleteComparison:"Not every scheduled case completed with matching workload and context evidence.",
+  baselineDrift:"The starting and repeat baseline ranges do not overlap.",
+  noSeparatedCandidate:"Observed ranges do not establish one faster candidate over both baselines and all other tested profiles.",
+  displayPrecision:"The observed separation is too small to distinguish at the displayed precision.",
+  unverified:"A verified live measured recommendation was not returned."
+});
+const nativeAdvisoryReasons=new Set(Object.keys(advisoryReasons).filter(reason=>reason!=="displayPrecision"&&reason!=="unverified"));
+const inconclusive=reason=>({state:"inconclusive",reason});
+export function decodeLiveAdvisory(receipt) {
+  if(!receipt||receipt.cleanupConfirmed!==true)
+    return inconclusive(receipt?.cleanupConfirmed===false?"cleanupUnconfirmed":"unverified");
+  const {measuredAdvisory:native,cleanupConfirmed,historyStorage,...report}=receipt;
+  if(!native||typeof native!=="object"||Array.isArray(native))return inconclusive("unverified");
+  if(native.state==="inconclusive"&&Object.keys(native).length===2&&Object.hasOwn(native,"reason")&&
+      typeof native.reason==="string"&&nativeAdvisoryReasons.has(native.reason))return inconclusive(native.reason);
+  if(native.state!=="observedFaster"||Object.keys(native).length!==2||!Object.hasOwn(native,"caseIndex")||
+      !Number.isSafeInteger(native.caseIndex))return inconclusive("unverified");
+  try{if(!validHistoricalReport(report))return inconclusive("unverified");}catch{return inconclusive("unverified");}
+  const {cases:entries,target,workload}=report,last=entries.length-1;
+  if(target.fingerprint.runtimeSha256!==pinnedAdvisoryRuntimeSha256||
+     report.cancelled||report.invalidatedProfile||entries.length<3||
+     !entries.every(entry=>completeCase(entry,workload)&&entry.effectiveContextTokens===entries[0].effectiveContextTokens))
+    return inconclusive("unverified");
+  const [option]=target.parameters;
+  const baselineThreads=target.baseline.settings.find(row=>row.parameter==="cpuThreads")?.value;
+  if(target.parameters.length!==1||option?.parameter!=="cpuThreads"||!Number.isSafeInteger(baselineThreads)||baselineThreads<=1||
+     !option.values.includes(baselineThreads)||new Set(option.values).size!==option.values.length||
+     !option.values.every(value=>Number.isSafeInteger(value)&&value>0&&value<=baselineThreads)||
+     !entries.slice(1,last).every(entry=>{
+       const value=entry.profile.settings.find(row=>row.parameter==="cpuThreads")?.value;
+       return Number.isSafeInteger(value)&&value>0&&value<baselineThreads&&option.values.includes(value)&&
+         sameProfile(entry.profile,{settings:target.baseline.settings.map(row=>
+           row.parameter==="cpuThreads"?{...row,value}:row)});
+     }))return inconclusive("unverified");
+  const ranges=entries.map(entry=>{
+    const rates=entry.samples.map(sample=>sample.generatedTokens*1000/sample.elapsedMs);
+    return {min:Math.min(...rates),max:Math.max(...rates)};
+  });
+  if(!ranges.every(range=>Number.isFinite(range.min)&&Number.isFinite(range.max)&&range.min>0&&range.min<=range.max))
+    return inconclusive("unverified");
+  const baseline=ranges[0],repeat=ranges[last];
+  if(baseline.min>repeat.max||repeat.min>baseline.max)return inconclusive("unverified");
+  const winners=ranges.map((range,index)=>({range,index})).filter(({range,index})=>
+    index>0&&index<last&&ranges.every((other,i)=>i===index||range.min>other.max));
+  if(winners.length!==1||winners[0].index!==native.caseIndex)return inconclusive("unverified");
+  const {range,index}=winners[0];
+  const competing=Math.max(...ranges.filter((_,i)=>i!==index).map(bounds=>bounds.max));
+  // Do not show a "faster" recommendation when the user sees the same
+  // rounded values at the normal displayed rate precision.
+  if(number(range.min)===number(competing))return inconclusive("displayPrecision");
+  const otherRanges=ranges.slice(1,last).filter((_,i)=>i+1!==index);
+  return {state:"observedFaster",caseIndex:index,range,baseline,repeat,otherMaximum:otherRanges.length?
+    Math.max(...otherRanges.map(bounds=>bounds.max)):null,
+    threads:entries[index].profile.settings.find(row=>row.parameter==="cpuThreads").value};
+}
+
+export function liveAdvisoryMarkup(advice,workload) {
+  const title='<h3>Measured recommendation</h3>';
+  if(advice.state!=="observedFaster")return '<div class="tuning-advisory">'+title+
+    '<p>No recommendation. '+esc(advisoryReasons[advice.reason])+'</p></div>';
+  const range=value=>number(value.min)+" to "+number(value.max)+" tok/s";
+  return '<div class="tuning-advisory">'+title+'<p><strong>CPU threads: '+number(advice.threads)+
+    ' — highest observed output rate among these tested profiles for this workload.</strong></p>'+
+    '<dl class="tuning-metrics"><div><dt>Recommended case range</dt><dd>'+range(advice.range)+'</dd></div>'+
+    '<div><dt>Starting baseline range</dt><dd>'+range(advice.baseline)+'</dd></div>'+
+    '<div><dt>Repeat baseline range</dt><dd>'+range(advice.repeat)+'</dd></div>'+
+    (advice.otherMaximum===null?"":'<div><dt>Other tested candidate maximum</dt><dd>'+number(advice.otherMaximum)+' tok/s</dd></div>')+
+    '</dl><p class="quiet">'+number(workload.promptTokens)+' prompt tokens · '+number(workload.generateTokens)+
+    ' requested output tokens · '+number(workload.repeats)+' samples per case. Observed end-to-end request rates only; '+
+    (workload.generateTokens===1?'one-token requests do not establish sustained throughput. ':'')+
+    'no statistical confidence, future speed, RAM/VRAM fit, or hardware qualification is implied. Review is available only for the current exact setup.</p>'+
+    '<div id="tuning-advisory-action"></div></div>';
+}
+
 export function renderHistoricalReport(row,ordinal) {
   const receipt=row.report;
   const readings=caseEvidence(receipt).map(reading=>row.cleanupConfirmed?reading:
@@ -412,6 +557,12 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   // Undefined means we have no current authority receipt; null means
   // native explicitly has no eligible report. An ID binds one report only.
   let latestProfileRunId;
+  // Never transfer advice authority across visits, pending inventory reads or
+  // departed runs. The evidence itself can still be inspected.
+  let advisoryAuthority=null,advisoryEpoch=0;
+  // A failed/malformed mutation reply does not establish whether the native
+  // profile changed. No cached profile state or latest run may resolve it.
+  let profileInventoryUnconfirmed=false;
   const target=()=>inventory.find(entry=>entry.id===selected);
   const busy=()=>pending!==null||run!==null;
   const evaluationContext=()=>({target:target()??evaluationOnly,evaluationOnly:evaluationOnly!==null,
@@ -425,6 +576,12 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   const equalTarget=(current,expected)=>current?.id===expected.id&&same(current?.fingerprint,expected.fingerprint);
   const matchesReportTarget=(current,expected)=>equalTarget(current,expected)&&current.backend===expected.backend&&
     current.modelFileBytes===expected.modelFileBytes&&sameContext(current,expected);
+  const matchesAdvisoryTarget=(current,expected)=>matchesReportTarget(current,expected)&&
+    current.model===expected.model&&current.runtime===expected.runtime&&current.device===expected.device&&
+    sameProfile(current.baseline,expected.baseline)&&current.parameters.length===expected.parameters.length&&
+    current.parameters.every((option,index)=>option.parameter===expected.parameters[index]?.parameter&&
+      option.values.length===expected.parameters[index].values.length&&
+      option.values.every((value,i)=>value===expected.parameters[index].values[i]));
   const sameTarget=expected=>matchesReportTarget(target(),expected);
   const profileMatches=(entry,current)=>entry?.targetId===current.id&&same(entry.fingerprint,current.fingerprint);
   const appliedProfile=current=>profiles.find(entry=>profileMatches(entry,current));
@@ -540,12 +697,44 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     const current=target(), slot=get("profile-action");
     if(!current||!slot)return;
     const profile=appliedProfile(current);
-    write("profile-settings",settings(profile?.active));
+    write("profile-settings",profileInventoryUnconfirmed?
+      "Session profile is unconfirmed. Refresh eligible models to check the actual state.":settings(profile?.active));
     // A confirmed change only revises these profile facts. Neither the
     // Workload form nor the existing benchmark report has changed.
-    if(profile?.canRevert===true){
+    if(!profileInventoryUnconfirmed&&profile?.canRevert===true){
       if(!slot.firstElementChild)slot.innerHTML=action("revert","Review profile revert");
     } else if(slot.firstElementChild)slot.replaceChildren();
+  }
+  function invalidateAdvisoryAuthority() {
+    advisoryAuthority=null;
+    advisoryEpoch++;
+  }
+  function acceptAdvisoryAuthority(visit,scope,epoch) {
+    if(epoch===advisoryEpoch&&sameVisit(visit)&&scope===context.targetLabel&&!context.blocked&&
+       !profileInventoryUnconfirmed&&report&&latestProfileRunId===report.id&&matchesAdvisoryTarget(target(),report.target))
+      advisoryAuthority={receipt:report,visit,scope,epoch};
+  }
+  function canReviewAdvisory(visit,rendered) {
+    return !!(rendered?.advice.state==="observedFaster"&&sameVisit(visit)&&!context.blocked&&!profileInventoryUnconfirmed&&
+      advisoryAuthority?.receipt===rendered.receipt&&advisoryAuthority.visit===visit&&advisoryAuthority.epoch===advisoryEpoch&&
+      advisoryAuthority.scope===context.targetLabel&&report===rendered.receipt&&
+      latestProfileRunId===report.id&&matchesAdvisoryTarget(target(),report.target)&&
+      !sameProfile(appliedProfile(target())?.active??null,rendered.receipt.cases[rendered.advice.caseIndex].profile));
+  }
+  function syncAdvisoryAction(visit,rendered) {
+    const slot=rendered?.adviceSlot;
+    if(!slot)return;
+    const existing=slot.querySelector("button"),eligible=canReviewAdvisory(visit,rendered);
+    if(eligible&&!existing){
+      slot.innerHTML=action("apply","Review recommended measured profile","primary",rendered.advice.caseIndex);
+      slot.firstElementChild.setAttribute("data-tuning-recommendation","true");
+    }else if(!eligible&&existing){
+      const focused=existing===document.activeElement&&document.hasFocus();
+      existing.remove();
+      if(focused&&sameVisit(visit)&&document.activeElement===document.body){
+        const title=get("results-title");title?.focus({preventScroll:true});revealFocus(title);
+      }
+    }
   }
   function sync(){
     if(!mount)return;
@@ -560,6 +749,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
         ||noWorkload&&(name==="preview"||name==="defaults")));
     });
     const results=get("results");
+    syncAdvisoryAction(mount,mount.renderedReport);
     results.querySelectorAll("button").forEach(node=>disabled(node,node!==checking&&(localLock||Boolean(context.blocked))));
     const busyNotice=get("workstation-busy"),message=context.blockedReason||workstationBusy;
     if(busyNotice.textContent!==message)busyNotice.textContent=message;
@@ -616,14 +806,14 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     sync();
   }
   function mountReport(node,receipt){
-    const readings=caseEvidence(receipt);
+    const readings=caseEvidence(receipt),advice=decodeLiveAdvisory(receipt);
     const {promptTokens,generateTokens}=receipt.workload;
     node.innerHTML='<h2 tabindex="-1" id="tuning-results-title">'+(receipt.cancelled?"Canceled benchmark":"Benchmark results")
       +'</h2><p>'+esc(receipt.target.model)+" · "+esc(receipt.target.runtime)+" · "+esc(receipt.target.device)+'</p>'
       +'<p class="quiet">Requested workload: '+promptTokens+' prompt tokens and '+generateTokens
         +(generateTokens===1?' output token. One-token results cannot show sustained throughput.':' output tokens. Rates describe requests of these lengths only.')
         +(generateTokens>1&&promptTokens+generateTokens<standardContext?' Short requests do not establish sustained throughput.':'')+'</p>'
-      +contextFacts(receipt.target,"result")+tradeoffs(readings)
+      +contextFacts(receipt.target,"result")+liveAdvisoryMarkup(advice,receipt.workload)+tradeoffs(readings)
       +'<details><summary>Exact model, runtime, hardware and environment fingerprints</summary><dl class="tuning-fingerprint">'
       +fingerprints.map(key=>'<div><dt>'+fingerprintLabels[key]+'</dt><dd><code>'+esc(receipt.target.fingerprint[key])+'</code></dd></div>').join("")+'</dl>'
       +'<p class="quiet">The model receipt identifies the source revision and file manifest. The runtime checks each model file separately; this digest is not a weight-file hash.</p></details>'
@@ -641,14 +831,15 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
         +(!complete&&entry.status==="completed"?" Not comparable at the requested token lengths or baseline.":"")+'</p>'
         +(entry.kind==="baseline"?"":comparison(reading,readings[0]))+metricMarkup(entry)+evidenceSamples(entry)
         +'</article>';}).join("");
-    return {receipt,note:node.querySelector("#tuning-report-eligibility"),candidates:[...node.querySelectorAll("[data-tuning-profile-candidate]")],
-      canApply:false};
+    return {receipt,advice,adviceSlot:node.querySelector("#tuning-advisory-action"),
+      note:node.querySelector("#tuning-report-eligibility"),candidates:[...node.querySelectorAll("[data-tuning-profile-candidate]")],canApply:false};
   }
   function syncReportEligibility(visit,rendered) {
     const {receipt,note,candidates}=rendered,current=target();
     const targetMatches=matchesReportTarget(current,receipt.target);
-    const canApply=targetMatches&&latestProfileRunId===receipt.id;
-    const message=!current?"No verified model and runtime is available to recheck this report. Profiles cannot be applied.":
+    const canApply=!profileInventoryUnconfirmed&&targetMatches&&latestProfileRunId===receipt.id;
+    const message=profileInventoryUnconfirmed?"Current profile state is unconfirmed. Refresh eligible models before reviewing a profile.":
+      !current?"No verified model and runtime is available to recheck this report. Profiles cannot be applied.":
       !targetMatches?"The currently selected model or runtime no longer matches this report. Profiles cannot be applied.":
       candidates.length&&!canApply?(latestProfileRunId===undefined?
         "This report is readable, but its profile eligibility is unconfirmed. Use Refresh eligible models to check, or run a new comparison.":
@@ -687,7 +878,8 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   }
   async function load(origin=null){
     if(busy()||review||!sameVisit(mount))return;
-    const reading=pending={kind:"inventory",view:mount,origin,scope:context.targetLabel};
+    invalidateAdvisoryAuthority();
+    const reading=pending={kind:"inventory",view:mount,origin,scope:context.targetLabel,advisoryEpoch};
     const currentRead=()=>pending===reading&&sameVisit(reading.view);
     let accepted=false,knownProfiles=false;
     origin?.setAttribute("aria-disabled","true");
@@ -698,6 +890,13 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     try {
       const response=await invoke("inference_tuning_inventory");
       if(!currentRead())return;
+      // Even A→B→A is a different scope generation. Do not publish an
+      // old read that happens to have the same final label.
+      if(reading.advisoryEpoch!==advisoryEpoch||reading.scope!==context.targetLabel){
+        latestProfileRunId=undefined;
+        error("The benchmark setup changed while checking eligible models. Refresh the current setup.");
+        return;
+      }
       if(!Array.isArray(response?.targets)||response.targets.length>32||!response.targets.every(usableTarget))
         throw new Error("The local runtime did not return verified benchmark targets.");
       if(response.evaluationOnlyTarget!=null&&reading.scope!==context.targetLabel)
@@ -705,13 +904,26 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       evaluationOnly=evaluationTargetFrom(response);
       inventory=response.targets;unavailable=response.unavailable;
       const receipts=Array.isArray(response.profiles)?response.profiles.slice(0,32):[];
-      profiles=receipts.filter(entry=>id(entry?.targetId)&&same(entry.fingerprint,entry.fingerprint)&&
-        entry.active!==null&&sameProfile(entry.active,entry.active)&&typeof entry.canRevert==="boolean");
+      profiles=receipts.filter(entry=>validInventoryProfileReceipt(entry,inventory));
       knownProfiles=response.unavailable===null&&Array.isArray(response.profiles)&&profiles.length===response.profiles.length;
       if(!target()) selected=inventory[0]?.id??"";
       const latest=response.latestProfileRunId;
       latestProfileRunId=response.unavailable===null&&(latest===null||id(latest))?latest:undefined;
       setParameter();accepted=true;
+      // A complete current profile inventory is necessary to resolve an
+      // uncertain Apply/Revert; missing or malformed profile data is not
+      // proof that the unmodified template is active.
+      const confirmedProfiles=knownProfiles&&new Set(profiles.map(entry=>entry.targetId)).size===profiles.length&&
+        profiles.every(entry=>inventory.some(current=>profileMatches(entry,current)));
+      if(confirmedProfiles){
+        const wasUnconfirmed=profileInventoryUnconfirmed;
+        profileInventoryUnconfirmed=false;
+        if(wasUnconfirmed&&target())
+          presentProfile(target(),"Refreshed the current session profile.",appliedProfile(target())?.active??null);
+        acceptAdvisoryAuthority(reading.view,reading.scope,reading.advisoryEpoch);
+      }else if(profileInventoryUnconfirmed){
+        latestProfileRunId=undefined;
+      }
     } catch(cause){if(currentRead()){
       inventory=[];evaluationOnly=null;profiles=[];latestProfileRunId=undefined;unavailable="invalidEvidence";error(text(cause),contextCorrection);
     }}
@@ -752,8 +964,11 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     return result;
   }
   async function preview(kind,button){
-    if(busy()||review||context.blocked||!target()||!sameVisit(mount))return;
+    if(busy()||review||context.blocked||!target()||!sameVisit(mount)||
+       kind!=="run"&&profileInventoryUnconfirmed)return;
     let request;const current=target();
+    const recommended=button.dataset.tuningRecommendation==="true";
+    const adviceAtActivation=recommended?advisoryAuthority:null;
     if(kind==="run"){
       const measured=readWorkload();if(!measured)return;
       if(mode==="sweep"&&!(values.size>=1&&values.size<=3)){error("Choose one to three reported alternatives.");return;}
@@ -762,6 +977,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     } else if(kind==="revert")request={kind:"revert",targetId:selected};
     else {
       const index=Number(button.dataset.index),entry=report?.cases[index];
+      if(recommended&&(!canReviewAdvisory(mount,mount.renderedReport)||index!==mount.renderedReport.advice.caseIndex))return;
       if(!report||report.cancelled||report.id!==latestProfileRunId||!matchesReportTarget(current,report.target)||
         !Number.isSafeInteger(index)||!entry||!isProfileCandidate(entry,report.workload))return;
       request={kind:"useCandidate",runId:report.id,caseIndex:index};
@@ -781,10 +997,14 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       }
       if(!sameContext(plan.target,current))
         throw new Error("The benchmark context changed before review. Refresh eligible models and review the current setup.");
+      if(recommended&&(adviceAtActivation!==advisoryAuthority||!canReviewAdvisory(mount,mount.renderedReport)||
+          plan.action!=="apply"||!matchesAdvisoryTarget(target(),plan.target)||
+          !sameProfile(plan.after,adviceAtActivation.receipt.cases[request.caseIndex].profile)))
+        throw new Error("The recommended measured profile is no longer verified for this review. Refresh the current setup.");
       const memory=kind==="run"?memoryFacts(plan.memory,current.modelFileBytes):null;
       if(kind==="run"&&(!memory||plan.target.modelFileBytes!==current.modelFileBytes))
         throw new Error("The benchmark review did not contain valid memory readings for this model receipt.");
-      review={plan,kind,memory,memoryAcknowledged:false,origin:button};
+      review={plan,kind,memory,memoryAcknowledged:false,origin:button,adviceAtActivation};
     } catch(cause){if(currentRead()&&!context.blockedReason)error(text(cause));}
     finally {
       const deliver=currentRead();
@@ -799,15 +1019,19 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   }
   async function confirm(){
     if(!review||busy()||context.blocked||!sameVisit(mount))return;
-    const {plan,kind,memory,memoryAcknowledged}=review;
-    if(!matchesReportTarget(target(),plan.target)||memory?.requiresAcknowledgement&&!memoryAcknowledged)return;
+    const {plan,kind,memory,memoryAcknowledged,adviceAtActivation}=review;
+    if(adviceAtActivation&&(adviceAtActivation!==advisoryAuthority||!canReviewAdvisory(mount,mount.renderedReport))){
+      dismiss();error("The recommended measured profile is no longer current. Refresh eligible models.");return;
+    }
+    if(!matchesReportTarget(target(),plan.target)||memory?.requiresAcknowledgement&&!memoryAcknowledged||
+       kind!=="run"&&profileInventoryUnconfirmed)return;
     const transfer=ownsReviewFocus();
     review=null;error(null);
     if(kind==="run"){
       // Native retires its previous candidate on admission, before it can
       // return a new report. A failed Invoke cannot tell us which happened.
-      latestProfileRunId=undefined;
-      const active=run={id:plan.id,progress:null,cancelling:false};
+      latestProfileRunId=undefined;invalidateAdvisoryAuthority();
+      const active=run={id:plan.id,progress:null,cancelling:false,visit:mount,scope:context.targetLabel,advisoryEpoch};
       sync();
       const progressTitle=transfer?get("progress-title"):null;
       progressTitle?.focus({preventScroll:true});
@@ -836,6 +1060,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
         report=response;
         if(response.invalidatedProfile===true)acceptProfileInvalidation(response.target);
         latestProfileRunId=!response.cancelled&&response.cases.some(entry=>isProfileCandidate(entry,response.workload))?response.id:null;
+        acceptAdvisoryAuthority(active.visit,active.scope,active.advisoryEpoch);
         completed=true;announce(response.cancelled?"Benchmark canceled.":"Benchmark report is ready.");
       } catch(cause){error(text(cause));}
       finally {
@@ -856,12 +1081,14 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       // The explicit mutation remains exclusive across navigation, but its
       // receipt never takes focus on a later visit or from another control.
       const message=kind==="revert"?"Reverting the session profile…":"Applying the session profile…";
-      const applying=pending={kind:"apply",target:plan.target,message};
+      const previousAuthority=advisoryAuthority;
+      invalidateAdvisoryAuthority();
+      const applying=pending={kind:"apply",target:plan.target,message,visit:mount,scope:context.targetLabel,advisoryEpoch};
       presentProfile(applying.target,message);
       const destination=transfer?get("profile-result"):null;
       destination?.focus({preventScroll:true});
       showReview();revealFocus(destination);changed();
-      let outcome,active;
+      let outcome,active,confirmed=false;
       try {
         const applied=await invoke("inference_tuning_profile_apply",{planId:plan.id,confirmed:true});
         if(applied?.targetId!==plan.target.id||!same(applied.fingerprint,plan.target.fingerprint))
@@ -870,14 +1097,26 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
           throw new Error("The runtime did not confirm the reviewed profile settings.");
         profiles=profiles.filter(entry=>entry?.targetId!==applied.targetId);
         if(applied.active)profiles.push(applied);
-        active=applied.active;
+        active=applied.active;confirmed=true;
         outcome=kind==="revert"?"Reverted the session profile.":"Applied the profile for the next matching app-owned launch.";
-      } catch(cause){outcome="Could not change the profile. "+text(cause);}
+      } catch(cause){
+        // The native mutation may have completed before its reply was lost
+        // or malformed. Retire both caches rather than claim it did not apply.
+        invalidateAdvisoryAuthority();
+        latestProfileRunId=undefined;profiles=[];profileInventoryUnconfirmed=true;
+        outcome="Could not confirm the profile change. It may already have changed; refresh eligible models before another profile review. "+text(cause);
+      }
       finally {
         pending=null;
+        if(confirmed&&previousAuthority?.receipt===report&&previousAuthority.visit===applying.visit&&
+           previousAuthority.scope===applying.scope)
+          acceptAdvisoryAuthority(applying.visit,applying.scope,applying.advisoryEpoch);
         if(presentProfile(applying.target,outcome,active))syncProfile();
         else announce(outcome);
-        if(sameVisit(mount))sync();
+        if(sameVisit(mount)){
+          if(profileInventoryUnconfirmed){syncProfile();showReport();}
+          else sync();
+        }
         changed();
       }
     }
@@ -954,13 +1193,14 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     const wasBlocked=context.blocked===true;
     const changedScope=context.targetLabel!==next.targetLabel;
     context=next;
+    if(changedScope||next.blocked&&!wasBlocked)invalidateAdvisoryAuthority();
     if(!sameVisit(mount))return;
     if(changedScope){
       history.update(next.targetLabel);
       evaluationOnly=null;
       get("target-scope").textContent=next.targetLabel??"";
     }
-    if(next.blockedReason&&review){dismiss();return;}
+    if(review&&(next.blockedReason||review.adviceAtActivation&&review.adviceAtActivation!==advisoryAuthority)){dismiss();return;}
     sync();
     if(wasBlocked&&!next.blocked&&!busy()&&!review)void load();
   }
@@ -971,6 +1211,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     mount(next={}){
       context=next;
       if(mount&&view.contains(mount.root))return;
+      invalidateAdvisoryAuthority();
       const events=new AbortController();
       view.innerHTML=initial();
       const root=view.querySelector(".tuning");
@@ -990,7 +1231,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     },
     unmount(){
       if(!mount)return;
-      mount.events.abort();mount=null;evaluationOnly=null;
+      mount.events.abort();mount=null;evaluationOnly=null;invalidateAdvisoryAuthority();
       evaluation.unmount();history.unmount();
       review=null;
       if(pending?.kind!=="apply")pending=null;

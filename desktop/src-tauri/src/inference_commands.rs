@@ -837,10 +837,11 @@ pub(crate) async fn inference_tuning_run(
             Some(history) => history.save(&report, cleanup_confirmed).await,
             None => tuning::HistoryStorage::NotSaved,
         };
-        Ok(tuning::HistoryResult {
+        Ok(tuning::HistoryResult::after_cleanup(
             report,
             history_storage,
-        })
+            cleanup_confirmed,
+        ))
     })
     .await
     .map_err(|_| "Could not complete the owned benchmark operation.".to_owned())?

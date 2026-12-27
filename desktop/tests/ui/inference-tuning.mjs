@@ -24,7 +24,7 @@ assets.set("/",{type:"text/html",data:'<!doctype html><html lang="en"><head><met
 assets.set("/fixture.mjs",{type:"text/javascript",data:
 ' import {createInferenceTuning} from "/inference-tuning.mjs";'+
 ' const view=createInferenceTuning({invoke(...args){return window.tuningFixture.invoke(...args)},channel:()=>({}),view:document.getElementById("view")});view.mount();'+
-' window.tuningFixture.reenter=()=>{view.unmount();view.mount();};window.tuningFixture.block=value=>view.update({blocked:value});'
+' window.tuningFixture.reenter=()=>{view.unmount();view.mount();};window.tuningFixture.block=value=>view.update({blocked:value});window.tuningFixture.scope=value=>view.update({targetLabel:value});'
 });
 const origin="http://rusty-tuning.test";
 const engine=process.env.TUNING_TEST_ENGINE==="wpe"?"wpe":"chromium";
@@ -51,7 +51,7 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
       cgroupHeadroomBytes:resourceState==="pressure"?0:null,
       cgroupState:resourceState==="unknown"?"unavailable":resourceState==="pressure"?"limited":"noVisibleLimit",
       requiresAcknowledgement:resourceState!=="healthy"};
-    let seq=0,latest=null,recent=null,profile=null,previousProfile=null,active=null,eligible=[target],pendingInventory=null,pendingBenchmarkHistory=null;
+    let seq=0,latest=null,recent=null,profile=null,previousProfile=null,active=null,eligible=[target],pendingInventory=null,pendingBenchmarkHistory=null,pendingProfilePreview=null;
     function benchmarkArchive(n){
       const recordedMs=1700000000000+n, archiveId="benchmark-"+String(recordedMs).padStart(20,"0")+"-"+"a".repeat(32);
       const sample={promptTokens:128,generatedTokens:64,elapsedMs:100,firstOutputMs:20,firstTokenMs:null,
@@ -80,7 +80,9 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
       benchmarkHistoryHold:false,benchmarkHistoryMalformed:false,
       benchmarkHistoryWaiting:()=>pendingBenchmarkHistory!==null,
       releaseBenchmarkHistory(){const ready=pendingBenchmarkHistory;pendingBenchmarkHistory=null;ready();},
-      refuseNextRun:false,preflightNextRun:false,omitLatestProfileRun:false,holdInventoryOnce:false,
+      refuseNextRun:false,preflightNextRun:false,omitLatestProfileRun:false,holdInventoryOnce:false,holdProfilePreviewOnce:false,profileApplyFault:null,profileInventoryFault:null,
+      profilePreviewHeld:()=>pendingProfilePreview!==null,
+      releaseProfilePreview(){const ready=pendingProfilePreview;pendingProfilePreview=null;ready();},
       inventoryHeld:()=>pendingInventory!==null,
       releaseInventory(){
         if(!pendingInventory)throw new Error("No eligible model snapshot held.");
@@ -95,7 +97,7 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
           .map(([id,maxContextTokens,tokens])=>({...target,id,maxContextTokens,...tokens,model:"Fixture "+id}));
       },
       changeIdentity(){target.fingerprint={...target.fingerprint,environmentSha256:"e".repeat(64)};},
-      finish({cancelled,shortened=false,malformed=false,capacity=null,invalidatedProfile,nativeRetirement=false,historyStorage}){
+      finish({cancelled,shortened=false,malformed=false,capacity=null,invalidatedProfile,nativeRetirement=false,historyStorage,adviceFixture}){
         if(!active)throw new Error("No isolated test run");
         const finished=active;active=null;
         const samples=Array.from({length:finished.plan.workload.repeats},()=>({promptTokens:finished.plan.workload.promptTokens,generatedTokens:finished.plan.workload.generateTokens}));
@@ -134,6 +136,29 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
             Object.assign(report.cases[1],{status:"failed",reason:"identityChanged",samples:[],summary:{},
               effectiveContextTokens:null,workerPeakRssBytes:null,comparable:false});
         }
+        if(adviceFixture){
+          // This branch is an exact synthetic live RunReport fixture, not a
+          // claim about real hardware. Existing older reply fixtures stay unchanged.
+          delete report.memory;
+          report.invalidatedProfile=false;
+          report.cleanupConfirmed=adviceFixture!=="unclean";
+          report.measuredAdvisory={state:"observedFaster",caseIndex:1};
+          const distribution=values=>{
+            const sorted=[...values].sort((a,b)=>a-b),mid=Math.floor(sorted.length/2);
+            return sorted.length?{count:sorted.length,min:sorted[0],median:sorted.length%2?sorted[mid]:(sorted[mid-1]+sorted[mid])/2,max:sorted.at(-1)}:null;
+          };
+          report.cases.forEach((entry,index)=>{
+            const temps=index===0?[150,140,160]:index===report.cases.length-1?[145,155,165]:index===1?[90,85,100]:[120,125,130];
+            entry.samples=Array.from({length:report.workload.repeats},(_,i)=>{
+              const elapsedMs=temps[i%temps.length],{promptTokens,generateTokens:generatedTokens}=report.workload;
+              return {promptTokens,generatedTokens,elapsedMs,firstOutputMs:null,firstTokenMs:null,
+                requestTokensPerSecond:generatedTokens*1000/elapsedMs,prefillTokensPerSecond:null,decodeTokensPerSecond:null};
+            });
+            entry.summary=Object.fromEntries(["elapsedMs","firstOutputMs","firstTokenMs","requestTokensPerSecond",
+              "prefillTokensPerSecond","decodeTokensPerSecond"].map(key=>[key,distribution(entry.samples.map(s=>s[key]).filter(x=>x!==null))]));
+          });
+          if(adviceFixture==="malformed")report.cases[1].summary.requestTokensPerSecond.max+=1;
+        }
         if(nativeRetirement){profile=null;previousProfile=null;}
         recent=cancelled||shortened||!report.cases.some(entry=>entry.kind==="candidate"&&entry.comparable)?null:report;
         finished.end(malformed?{...report,cancelled:null}:report);
@@ -153,7 +178,11 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
             const forTarget=(id,fingerprint)=>!fixture.empty&&eligible.some(entry=>entry.id===id&&
               JSON.stringify(entry.fingerprint)===JSON.stringify(fingerprint));
             const current=recent&&forTarget(recent.target.id,recent.target.fingerprint)?recent.id:null;
-            const snapshot={targets:fixture.empty?[]:eligible.map(copy),profiles:profile&&forTarget(profile.targetId,profile.fingerprint)?[profile]:[],
+            const receipts=profile&&forTarget(profile.targetId,profile.fingerprint)?[profile]:[];
+            if(fixture.profileInventoryFault==="negative"&&receipts.length)
+              receipts[0]={...receipts[0],active:{settings:[{parameter:"cpuThreads",value:-1}]}};
+            fixture.profileInventoryFault=null;
+            const snapshot={targets:fixture.empty?[]:eligible.map(copy),profiles:receipts,
               unavailable:fixture.empty?"noVerifiedTarget":eligible.length?null:"explicitContextRequired",
               ...(fixture.empty||fixture.omitLatestProfileRun?{}:{latestProfileRunId:current})};
             if(!fixture.holdInventoryOnce)return snapshot;
@@ -197,18 +226,26 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
             if(args.request.kind==="useCandidate"){
               const measured=recent?.id===args.request.runId&&recent.cases[args.request.caseIndex];
               if(!measured||measured.kind!=="candidate"||!measured.comparable)throw new Error("Incorrect measured candidate");
-              return latest={id:"tuning-"+(++seq),target:copy(recent.target),before:profile?.active??null,after:measured.profile,action:"apply"};
+              const preview=latest={id:"tuning-"+(++seq),target:copy(recent.target),before:profile?.active??null,after:measured.profile,action:"apply"};
+              if(!fixture.holdProfilePreviewOnce)return preview;
+              fixture.holdProfilePreviewOnce=false;
+              return new Promise(resolve=>{pendingProfilePreview=()=>resolve(preview);});
             }
             if(args.request.kind!=="revert"||!profile?.canRevert||args.request.targetId!==profile.targetId)
               throw new Error("Invalid profile revert");
-            return latest={id:"tuning-"+(++seq),target:copy(target),before:profile.active,after:previousProfile,action:"revert"};
+            return latest={id:"tuning-"+(++seq),target:copy(eligible.find(item=>item.id===args.request.targetId)??target),
+              before:profile.active,after:previousProfile,action:"revert"};
           }
           case "inference_tuning_profile_apply":{
             if(!args.confirmed||args.planId!==latest?.id)throw new Error("Missing exact profile approval");
             const canRevert=latest.action==="apply";
             const next={targetId:latest.target.id,fingerprint:latest.target.fingerprint,active:latest.after,canRevert};
             previousProfile=canRevert?latest.before:null;
-            profile=latest.after?next:null;return next;
+            profile=latest.after?next:null;
+            const fault=fixture.profileApplyFault;fixture.profileApplyFault=null;
+            if(fault==="lost")throw Error("Synthetic native profile reply lost after mutation.");
+            if(fault==="malformed")return {...next,targetId:"wrong-fixture-target"};
+            return next;
           }
           default: throw new Error("Unexpected IPC "+command);
         }
@@ -1212,6 +1249,155 @@ async function verifyPersistentBenchmarkHistory() {
   }
 }
 
+async function verifyMeasuredAdvisory() {
+  const pin=/RUSTY_LLAMA_ARCHIVE_SHA256: &str =\s*"([a-f0-9]{64})"/.exec(
+    await readFile(new URL("../../engine/src/inference_service/mod.rs",import.meta.url),"utf8"))?.[1];
+  assert.match(pin??"",/^[a-f0-9]{64}$/);
+  for(const width of [600,1100]){
+    const native="native-"+"c".repeat(64),fingerprint={modelReceiptSha256:"a".repeat(64),runtimeSha256:pin,
+      hardwareSha256:"c".repeat(64),environmentSha256:"d".repeat(64)};
+    const page=await open(width,false,"healthy",[[native,1024,{observedSlotContextTokens:null,modelTrainingContextTokens:null,fingerprint}]]);
+    try{
+      const result=page.locator("#tuning-results"),advice=result.locator(".tuning-advisory");
+      const recommendation=result.getByRole("button",{name:"Review recommended measured profile",exact:true});
+      const heading=page.getByRole("heading",{name:"Review measured profile",exact:true});
+      const review=async()=>{
+        const mode=page.getByRole("combobox",{name:"Test type",exact:true});
+        await mode.press("Home");await mode.press("End");
+        await page.getByRole("checkbox",{name:"1",exact:true}).press("Space");
+        await page.getByRole("checkbox",{name:"4",exact:true}).press("Space");
+        await button(page,"Review benchmark").press("Enter");
+        await button(page,"Start reviewed benchmark").press("Enter");
+        await page.waitForFunction(()=>window.tuningFixture.pending());
+      };
+      const finish=(adviceFixture,historyStorage="full")=>page.evaluate(({adviceFixture,historyStorage})=>
+        window.tuningFixture.finish({cancelled:false,adviceFixture,historyStorage}),{adviceFixture,historyStorage});
+      const applyCalls=()=>page.evaluate(()=>window.tuningFixture.calls.filter(name=>name==="inference_tuning_profile_apply").length);
+      await model(page).waitFor();await review();await finish("winner");
+      await recommendation.waitFor();
+      await advice.getByText(/highest observed output rate among these tested profiles for this workload/).waitFor();
+      await advice.getByText("Starting baseline range",{exact:true}).waitFor();
+      await advice.getByText("Repeat baseline range",{exact:true}).waitFor();
+      await recommendation.evaluate(node=>node.click());
+      assert.deepEqual(await page.evaluate(()=>window.tuningFixture.profilePreviews),[]);
+      assert.equal(await applyCalls(),0);
+      await recommendation.press("Enter");await heading.waitFor();
+      assert.deepEqual(await page.evaluate(()=>window.tuningFixture.profilePreviews),
+        [{kind:"useCandidate",runId:"tuning-1",caseIndex:1}]);
+      assert.equal(await applyCalls(),0);
+      await button(page,"Cancel review").press("Enter");
+      assert.equal(await recommendation.evaluate(node=>node===document.activeElement),true);
+      await page.evaluate(()=>{window.tuningFixture.holdInventoryOnce=true;});
+      await button(page,"Refresh eligible models").press("Enter");
+      await page.waitForFunction(()=>window.tuningFixture.inventoryHeld());
+      assert.equal(await recommendation.count(),0);
+      await advice.getByText(/highest observed output rate/).waitFor();
+      await page.evaluate(()=>window.tuningFixture.releaseInventory());
+      await recommendation.waitFor();
+
+      // Same final scope label does not revive a held inventory from an old
+      // generation. The readable measurement remains, without advice authority.
+      await page.evaluate(()=>{window.tuningFixture.holdInventoryOnce=true;});
+      await button(page,"Refresh eligible models").press("Enter");
+      await page.waitForFunction(()=>window.tuningFixture.inventoryHeld());
+      await page.evaluate(()=>{window.tuningFixture.scope("temporary");window.tuningFixture.scope(undefined);window.tuningFixture.releaseInventory();});
+      await page.getByRole("alert").getByText(/benchmark setup changed while checking eligible models/).waitFor();
+      assert.equal(await recommendation.count(),0);
+      await advice.getByText(/highest observed output rate/).waitFor();
+      await button(page,"Refresh eligible models").press("Enter");await recommendation.waitFor();
+
+      // A late recommendation preview cannot cross a scope change.
+      await page.evaluate(()=>{window.tuningFixture.holdProfilePreviewOnce=true;});
+      await recommendation.press("Enter");await page.waitForFunction(()=>window.tuningFixture.profilePreviewHeld());
+      await page.evaluate(()=>{window.tuningFixture.scope("changed-scope");window.tuningFixture.releaseProfilePreview();});
+      await page.getByRole("alert").getByText(/recommended measured profile is no longer verified/).waitFor();
+      assert.equal(await heading.count(),0);assert.equal(await recommendation.count(),0);assert.equal(await applyCalls(),0);
+      await advice.getByText(/highest observed output rate/).waitFor();
+      await button(page,"Refresh eligible models").press("Enter");await recommendation.waitFor();
+
+      // A pending owned run also belongs to its initial scope generation,
+      // even if the visible scope label returns before the result arrives.
+      await review();assert.equal(await recommendation.count(),0);
+      await page.evaluate(()=>{window.tuningFixture.scope("temporary-run");window.tuningFixture.scope("changed-scope");});
+      await finish("winner");
+      await page.locator("#tuning-progress").waitFor({state:"hidden"});
+      await advice.getByText(/highest observed output rate/).waitFor();
+      assert.equal(await recommendation.count(),0);
+      await button(page,"Refresh eligible models").press("Enter");await recommendation.waitFor();
+
+      // Admission of another run revokes the old advice; late completion in
+      // a new visit keeps the measurement readable, not the old authority.
+      await review();assert.equal(await recommendation.count(),0);
+      await page.evaluate(()=>window.tuningFixture.reenter());
+      await finish("winner");
+      await page.locator("#tuning-progress").waitFor({state:"hidden"});
+      await advice.getByText(/highest observed output rate/).waitFor();
+      assert.equal(await recommendation.count(),0);
+      await button(page,"Refresh eligible models").press("Enter");await recommendation.waitFor();
+      await recommendation.press("Enter");await heading.waitFor();
+      const requests=await page.evaluate(()=>window.tuningFixture.profilePreviews);
+      assert.equal(requests.at(-1).caseIndex,1);
+      assert.notEqual(requests.at(-1).runId,"tuning-1");
+      assert.equal(await applyCalls(),0);
+      // Native may have changed its profile before the reply was lost.
+      await page.evaluate(()=>{window.tuningFixture.profileApplyFault="lost";});
+      await button(page,"Apply for future launch").press("Enter");
+      await page.waitForFunction(()=>document.querySelector("#tuning-profile-result")?.textContent.includes("Could not confirm the profile change"));
+      await page.waitForFunction(()=>document.querySelector("#tuning-profile-settings")?.textContent.includes("Session profile is unconfirmed"));
+      assert.equal(await applyCalls(),1);assert.equal(await recommendation.count(),0);
+      assert.equal(await result.getByRole("button",{name:"Review this measured profile",exact:true}).count(),0);
+      assert.equal(await button(page,"Review profile revert").count(),0);
+      await advice.getByText(/highest observed output rate/).waitFor();
+      // Matching native target/fingerprint is insufficient: this impossible
+      // signed CPU-thread receipt cannot resolve the uncertain Apply.
+      await page.evaluate(()=>{window.tuningFixture.profileInventoryFault="negative";});
+      await button(page,"Refresh eligible models").press("Enter");
+      await page.locator("#tuning-status").filter({hasText:/Checking eligible models/}).waitFor({state:"hidden"});
+      await page.waitForFunction(()=>document.querySelector("#tuning-profile-settings")?.textContent.includes("Session profile is unconfirmed"));
+      assert.equal(await recommendation.count(),0);
+      assert.equal(await result.getByRole("button",{name:"Review this measured profile",exact:true}).count(),0);
+      assert.equal(await button(page,"Review profile revert").count(),0);
+      await button(page,"Refresh eligible models").press("Enter");
+      await page.waitForFunction(()=>document.querySelector("#tuning-profile-settings")?.textContent==="CPU threads: 1");
+      assert.equal(await recommendation.count(),0);
+
+      // A malformed Revert receipt is likewise not proof of current state.
+      await button(page,"Review profile revert").press("Enter");
+      await page.getByRole("heading",{name:"Review profile revert",exact:true}).waitFor();
+      await page.evaluate(()=>{window.tuningFixture.profileApplyFault="malformed";});
+      await button(page,"Revert for future launch").press("Enter");
+      await page.waitForFunction(()=>document.querySelector("#tuning-profile-result")?.textContent.includes("Could not confirm the profile change"));
+      assert.equal(await applyCalls(),2);assert.equal(await recommendation.count(),0);
+      await button(page,"Refresh eligible models").press("Enter");await recommendation.waitFor();
+
+      // A valid receipt still follows the original explicit native review
+      // and confirmation, without an automatic retry of earlier mutations.
+      await recommendation.press("Enter");await heading.waitFor();
+      assert.equal(await applyCalls(),2);
+      await button(page,"Apply for future launch").press("Enter");
+      await page.waitForFunction(()=>document.querySelector("#tuning-profile-settings")?.textContent==="CPU threads: 1");
+      assert.equal(await applyCalls(),3);
+      assert.equal(await recommendation.count(),0);
+
+      // A positive native claim without cleanup or with corrupt raw/summary
+      // evidence must not offer the recommendation, even when storage says saved.
+      await review();await finish("unclean","saved");
+      await advice.getByText(/No recommendation. The owned worker's cleanup was not confirmed/).waitFor();
+      assert.equal(await recommendation.count(),0);
+      await review();await finish("malformed","saved");
+      await advice.getByText(/No recommendation. A verified live measured recommendation was not returned/).waitFor();
+      assert.equal(await recommendation.count(),0);
+      const history=page.locator("#tuning-history");
+      await history.locator(":scope > summary").press("Enter");
+      await history.getByRole("button",{name:"Load benchmark history",exact:true}).press("Enter");
+      await history.getByRole("button",{name:"Inspect benchmark receipt 1",exact:true}).press("Enter");
+      assert.equal(await history.locator("[data-tuning-recommendation]").count(),0);
+      assert.equal(await history.getByText("Measured recommendation",{exact:true}).count(),0);
+      await accessible(page,"measured recommendation and saved history");
+    }finally{await page.close();}
+  }
+}
+
 async function verifyRetainedBenchmarkEvidence() {
   const page=await open(600,false);
   try {
@@ -1575,6 +1761,7 @@ try {
   await verifyProfileRunOwnership();
   await verifyRetainedBenchmarkEvidence();
   await verifyPersistentBenchmarkHistory();
+  await verifyMeasuredAdvisory();
   await verifyIndependentEvaluation();
   await verifyEvaluationRouteAdmission();
   await verifyLocalEvaluation();

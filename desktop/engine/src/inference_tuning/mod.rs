@@ -1,6 +1,7 @@
 //! Typed, opt-in inference benchmarking. No user service, path, executable,
 //! address or prompt can be supplied by the renderer. Worker adapters are Rust
 //! only and must use the same trusted native launch/cleanup authority as serving.
+mod advisory;
 mod contract;
 mod history;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -11,6 +12,7 @@ mod manager;
 mod metrics;
 mod runner;
 use crate::inference_service::{MemoryApproval, MemoryReview};
+pub use advisory::{AdvisoryReason, MeasuredAdvisory};
 pub use contract::*;
 pub use history::{
     HistoricalRun, History, HistoryPage, HistoryRequest, HistoryResult, HistoryStorage,

@@ -1,7 +1,7 @@
 //! Durable, local, read-only copies of reports returned by the native tuning
 //! authority. Archive identities are never run/review IDs; reading a receipt
 //! cannot change an active profile, select a model, or launch a worker.
-use super::RunReport;
+use super::{MeasuredAdvisory, RunReport};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Semaphore;
@@ -31,14 +31,34 @@ pub enum HistoryStorage {
     PublicationUnconfirmed,
 }
 
-/// Keep the live run response's existing fields unchanged. This additional
-/// receipt describes storage only, never authority to apply a profile.
+/// Additive live-only receipts. Neither history publication nor advisory is
+/// authority to apply a profile. The archived RunReport schema is unchanged.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryResult {
     #[serde(flatten)]
-    pub report: RunReport,
-    pub history_storage: HistoryStorage,
+    report: RunReport,
+    history_storage: HistoryStorage,
+    cleanup_confirmed: bool,
+    measured_advisory: MeasuredAdvisory,
+}
+
+impl HistoryResult {
+    /// Call only after the owned-run cleanup is actually checked. Storage
+    /// success/failure is independent of that cleanup and the recommendation.
+    pub fn after_cleanup(
+        report: RunReport,
+        history_storage: HistoryStorage,
+        cleanup_confirmed: bool,
+    ) -> Self {
+        let measured_advisory = MeasuredAdvisory::for_live_report(&report, cleanup_confirmed);
+        Self {
+            report,
+            history_storage,
+            cleanup_confirmed,
+            measured_advisory,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -325,16 +345,19 @@ mod native {
     }
 
     pub(super) fn validate(row: &HistoricalRun, key: &str) -> bool {
-        let report = &row.report;
+        row.version == 1
+            && row.archive_id == key
+            && archive_time(key) == Some(row.recorded_ms)
+            && validate_report(&row.report)
+    }
+
+    pub(super) fn validate_report(report: &RunReport) -> bool {
         let target = &report.target;
         let run_number = report
             .id
             .strip_prefix("tuning-")
             .and_then(|s| s.parse::<u64>().ok());
-        if row.version != 1
-            || row.archive_id != key
-            || archive_time(key) != Some(row.recorded_ms)
-            || !run_number.is_some_and(|n| n > 0 && report.id == format!("tuning-{n}"))
+        if !run_number.is_some_and(|n| n > 0 && report.id == format!("tuning-{n}"))
             || target.backend != Backend::LlamaCpp
             || !target
                 .id
@@ -697,6 +720,11 @@ mod native {
 }
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use native::{read_page, save_at};
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn valid_native_report(report: &RunReport) -> bool {
+    native::validate_report(report)
+}
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn read_page(
@@ -1142,17 +1170,35 @@ mod tests {
                 "publicationUnconfirmed",
             ),
         ] {
-            let mut live = serde_json::to_value(HistoryResult {
-                report: row.report.clone(),
-                history_storage: state,
-            })
-            .unwrap();
-            assert_eq!(
-                live.as_object_mut().unwrap().remove("historyStorage"),
-                Some(serde_json::json!(value))
-            );
-            assert_eq!(live, serde_json::to_value(&row.report).unwrap());
-            assert!(live.get("archiveId").is_none());
+            for cleaned in [true, false] {
+                let mut live = serde_json::to_value(HistoryResult::after_cleanup(
+                    row.report.clone(),
+                    state,
+                    cleaned,
+                ))
+                .unwrap();
+                let fields = live.as_object_mut().unwrap();
+                assert_eq!(
+                    fields.remove("historyStorage"),
+                    Some(serde_json::json!(value))
+                );
+                assert_eq!(
+                    fields.remove("cleanupConfirmed"),
+                    Some(serde_json::json!(cleaned))
+                );
+                assert_eq!(
+                    fields.remove("measuredAdvisory"),
+                    Some(if cleaned {
+                        serde_json::json!({"state":"inconclusive","reason":"noComparison"})
+                    } else {
+                        serde_json::json!({"state":"inconclusive","reason":"cleanupUnconfirmed"})
+                    })
+                );
+                assert_eq!(live, serde_json::to_value(&row.report).unwrap());
+                assert!(live.get("archiveId").is_none());
+                let stored = serde_json::to_value(&row).unwrap();
+                assert!(stored["report"].get("measuredAdvisory").is_none());
+            }
         }
     }
 
