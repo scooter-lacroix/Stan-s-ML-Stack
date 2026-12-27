@@ -5,9 +5,11 @@ use super::*;
 use std::io::ErrorKind;
 
 mod body_custody;
+mod broker_protocol;
 #[cfg(test)]
 pub(super) use body_custody::actual_body_custody_fixture;
 pub use body_custody::{AdmittedBodySet, CommitGate, HeldBody, HeldBodySet, StopDisposition};
+pub use broker_protocol::{ProtocolError, ProtocolSignal, ReviewFrameDecoder, MAX_REVIEW_BYTES};
 
 const MAX_CONSTRAINT: usize = 16 * 1024;
 
@@ -19,6 +21,7 @@ pub enum ConstraintError {
     NotApprovedAddition,
     Canceled,
     Unverified,
+    InsufficientCapacity,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,6 +107,15 @@ impl ExpectedInstallPlan {
             return Err(ConstraintError::ChangedOrMalformed);
         }
         Ok(())
+    }
+
+    /// Exact immutable missing-body identities, in the signed review order.
+    pub fn approved_install_names(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .packages
+            .iter()
+            .filter(|s| s.disposition == Disposition::Install)
+            .map(|s| s.name.as_str())
     }
 
     /// Verify bytes of one exact approved NEW package, never reinstall or

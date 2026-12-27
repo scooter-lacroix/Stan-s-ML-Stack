@@ -174,6 +174,37 @@ impl ExpectedInstallPlan {
             cancel,
         )
     }
+    /// Exact fresh stage returned by the native broker, never by renderer
+    /// request. All ancestor ownership and bytes are reverified by custody.
+    pub fn hold_broker_stage_body(
+        &self,
+        name: &str,
+        stage: &Path,
+        cancel: &AtomicBool,
+    ) -> std::result::Result<HeldBody, ConstraintError> {
+        let stock = Path::new("/var/cache/apt/archives");
+        let suffix = stage
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("rusty-stack-rocm-stage-"))
+            .ok_or(ConstraintError::NotApprovedAddition)?;
+        if unsafe { libc::getuid() != 0 || libc::geteuid() != 0 }
+            || stage.parent() != Some(stock)
+            || suffix.len() != 6
+            || !suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(ConstraintError::Unverified);
+        }
+        let seal = self
+            .0
+            .packages
+            .iter()
+            .find(|s| s.name == name && s.disposition == Disposition::Install)
+            .ok_or(ConstraintError::NotApprovedAddition)?;
+        let path = stage.join(format!("{}_{}_amd64.deb", seal.name, seal.version));
+        self.hold_body_at(name, stage, &path, 0, true, cancel)
+    }
+
     fn hold_body_at(
         &self,
         name: &str,
@@ -294,6 +325,16 @@ impl HeldBodySet {
     pub fn is_empty(&self) -> bool {
         self.bodies.is_empty()
     }
+    pub(crate) fn staged_bytes_and_plan_sha(
+        &self,
+    ) -> std::result::Result<(u64, &str), ConstraintError> {
+        let bytes = self
+            .bodies
+            .iter()
+            .try_fold(0u64, |sum, body| sum.checked_add(body.witness.body_bytes))
+            .ok_or(ConstraintError::InsufficientCapacity)?;
+        Ok((bytes, &self.plan_sha))
+    }
     pub fn revalidate(&mut self, cancel: &AtomicBool) -> std::result::Result<(), ConstraintError> {
         for body in &mut self.bodies {
             body.revalidate(cancel)?;
@@ -390,6 +431,10 @@ impl CommitGate {
             Err(ADMITTED) => StopDisposition::AlreadyAdmitted,
             Err(_) => StopDisposition::AlreadyAdmitted,
         }
+    }
+    #[cfg(test)]
+    pub(super) fn admit_for_protocol_test(&self) -> bool {
+        self.try_admit()
     }
     fn try_admit(&self) -> bool {
         self.state

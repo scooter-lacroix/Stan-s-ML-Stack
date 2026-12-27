@@ -6,6 +6,7 @@ fn main() {
     );
     println!("cargo:rerun-if-changed=native/locked_plan.cc");
     println!("cargo:rerun-if-changed=native/pins.inc");
+    println!("cargo:rerun-if-changed=native/verified_acquisition.inc");
     cc::Build::new()
         .cpp(true)
         .file("native/locked_plan.cc")

@@ -291,12 +291,56 @@ function Confirm-QualificationNamedSavePicker($Dialog,$Previous) {
     }
 }
 
-function Assert-QualificationNamedSaveDefault($Dialog,$Proof,[string] $Leaf,[string] $Path) {
+# Mixed PFM's Windows file name edit can show the bare stem. The active
+# type must be a different, semantically identified selector in this modal.
+# Do not pick a generic ComboBox by position, filename content, or native ID.
+function Find-QualificationNamedSavePfmType($Dialog,$FileNameProof) {
+    if ($Dialog.Title -cne 'Save as a new RGB PFM (no overwrite)') { return $null }
+    $names=@('Save as type:','Save as type')
+    $label=Find-QualificationShellControl $Dialog $Dialog.Scope $names @('ControlType.Text')
+    $combo=Find-QualificationShellControl $Dialog $Dialog.Scope $names @('ControlType.ComboBox')
+    if ($null -eq $label -or $null -eq $combo -or $combo.Equals($FileNameProof.Pane) -or
+        $label.Equals($FileNameProof.Label) -or $label.Equals($combo)) { return $null }
+    $raw=[System.Windows.Automation.TreeWalker]::RawViewWalker
+    $control=[System.Windows.Automation.TreeWalker]::ControlViewWalker
+    if (-not (Test-QualificationNamedSaveNode $label $Dialog $raw $control) -or
+        -not (Test-QualificationNamedSaveNode $combo $Dialog $raw $control)) { return $null }
+    $labelState=$label.Current; $comboState=$combo.Current
+    $associated=$comboState.LabeledBy
+    if ($null -eq $associated -or -not $associated.Equals($label) -or
+        $labelState.Name -cnotin $names -or $comboState.Name -cne $labelState.Name -or
+        $labelState.ControlType -ne [System.Windows.Automation.ControlType]::Text -or
+        $comboState.ControlType -ne [System.Windows.Automation.ControlType]::ComboBox) { return $null }
+    $native=[IntPtr]$comboState.NativeWindowHandle
+    if ($native -eq [IntPtr]::Zero -or $native -in @($FileNameProof.Native[0],$FileNameProof.Native[1])) { return $null }
+    Assert-QualificationShellDialog $Dialog
+    return @{Node=$combo; Label=$label; Native=$native}
+}
+
+function Assert-QualificationNamedSaveDefault($Dialog,$Proof,[string] $Leaf,[string] $Path,$Previous=$null) {
     Confirm-QualificationNamedSavePicker $Dialog $Proof
     $disposition=[RustyAmdNrQaNative]::NamedSaveDefaultDisposition($window,$Dialog.Handle,$app.Id,$Dialog.Title,
         $Proof.Native,$Leaf,$Path)
+    $type=$null; $typeHandle=[IntPtr]::Zero
+    if ($disposition -ceq 'combo-conflict-leaf-stem' -and $Leaf -ceq 'rusty-mix-output.pfm') {
+        $type=Find-QualificationNamedSavePfmType $Dialog $Proof
+        if ($null -ne $type) {
+            $typeHandle=$type.Native
+            $disposition=[RustyAmdNrQaNative]::NamedSaveQualifiedDisposition($window,$Dialog.Handle,$app.Id,$Dialog.Title,
+                $Proof.Native,$Leaf,$Path,$typeHandle)
+        } else {
+            $disposition='combo-stem-pfm-type-unverified'
+        }
+    }
     $script:receipt.filePicker.saveDefaultRead=$disposition
-    if (-not [RustyAmdNrQaNative]::IsNamedSaveReadMatch($disposition)) { throw 'native-shell-save-default-unverified' }
+    if ($null -ne $Previous -and ($disposition -cne $Previous.Disposition -or
+        $typeHandle -ne $Previous.TypeHandle -or
+        ($null -ne $type -and (-not $type.Node.Equals($Previous.Type.Node) -or
+            -not $type.Label.Equals($Previous.Type.Label))))) { throw 'native-shell-save-default-unverified' }
+    if (-not [RustyAmdNrQaNative]::IsNamedSaveQualifiedMatch($disposition,$typeHandle)) {
+        throw 'native-shell-save-default-unverified'
+    }
+    return @{Disposition=$disposition;Type=$type;TypeHandle=$typeHandle}
 }
 
 function Read-QualificationShellEditOutline($Dialog) {
@@ -686,7 +730,7 @@ function Use-QualificationShellPicker {
     if ($null -ne $namedSaveProof) {
         $script:receipt.filePicker.canonicalNative=$true
         $script:receipt.filePicker.canonicalSaveLabel=$true
-        Assert-QualificationNamedSaveDefault $dialog $namedSaveProof $leaf $Path
+        $saveDefaultProof=Assert-QualificationNamedSaveDefault $dialog $namedSaveProof $leaf $Path
         $script:receipt.filePicker.saveDefaultMatched=$true
         $null=Wait-QualificationState {
             param($owned,$markerName)
@@ -695,16 +739,20 @@ function Use-QualificationShellPicker {
         $script:receipt.filePicker.folderWitness=$true
         if ($SeedCollision) {
             if ($null -eq (Find-QualificationShellFolderMarker $dialog $markerLeaf)) { throw 'native-shell-folder-unverified' }
+            $null=Assert-QualificationNamedSaveDefault $dialog $namedSaveProof $leaf $Path $saveDefaultProof
+            if ($null -eq (Find-QualificationShellFolderMarker $dialog $markerLeaf)) { throw 'native-shell-folder-unverified' }
             Assert-QualificationShellFixture $Marker $MarkerHash
-            Assert-QualificationNamedSaveDefault $dialog $namedSaveProof $leaf $Path
             [IO.File]::Copy($Marker,$Path,$false)
             $script:receipt.filePicker.collisionSeeded=$true
             Assert-QualificationShellFixture $Path $MarkerHash
             $script:receipt.filePicker.collisionSentinelVerified=$true
         }
         if ($null -eq (Find-QualificationShellFolderMarker $dialog $markerLeaf)) { throw 'native-shell-folder-unverified' }
-        Confirm-QualificationNamedSavePicker $dialog $namedSaveProof
-        $disposition=[RustyAmdNrQaNative]::InvokeNamedSavePicker($window,$handle,$app.Id,$Title,$namedSaveProof.Native,$leaf,$Path)
+        Assert-QualificationShellFixture $Marker $MarkerHash
+        $freshDefault=Assert-QualificationNamedSaveDefault $dialog $namedSaveProof $leaf $Path $saveDefaultProof
+        if ($null -eq (Find-QualificationShellFolderMarker $dialog $markerLeaf)) { throw 'native-shell-folder-unverified' }
+        $disposition=[RustyAmdNrQaNative]::InvokeNamedSavePicker($window,$handle,$app.Id,$Title,
+            $namedSaveProof.Native,$leaf,$Path,$freshDefault.TypeHandle)
         if ($disposition -notin @(1,2)) { throw 'native-shell-action-unverified' }
         $script:receipt.filePicker.canonicalAction=if ($disposition -eq 1) {'returned'} else {'uncertain'}
         $null=Wait-QualificationState {

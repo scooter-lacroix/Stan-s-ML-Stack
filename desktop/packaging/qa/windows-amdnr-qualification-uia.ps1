@@ -502,9 +502,55 @@ public static class RustyAmdNrQaNative {
         IntPtr[] proof, string expectedLeaf, string expectedPath) {
         return IsNamedSaveReadMatch(NamedSaveDefaultDisposition(owner,dialog,pid,title,proof,expectedLeaf,expectedPath));
     }
+    const string NamedSavePfmTypeText="RGB Portable Float Map (*.pfm)";
+    const string NamedSaveStemWithPfmType="combo-stem-pfm-type-match";
+    public static bool NamedSavePfmTypeSelectionMatches(ulong count, ulong selection, string text) {
+        return count==1 && selection==0 && text==NamedSavePfmTypeText;
+    }
+    static bool NamedSaveTypeMember(IntPtr dialog, IntPtr kind, uint pid, IntPtr[] proof) {
+        if (!PickerSameNamedSaveProof(proof,proof) || kind==proof[0] || kind==proof[1] ||
+            !InDialogThread(dialog,kind,pid) || !IsWindowEnabled(kind) || ClassOf(kind)!="ComboBox") return false;
+        var style=PickerStyle(kind,-16);
+        // Only a child drop-down list: an arbitrary editable type label is not a selection.
+        return (style&0x40000000)!=0 && (style&3)==3;
+    }
+    static bool ReadNamedSavePfmType(IntPtr owner, IntPtr dialog, uint pid, string title, IntPtr[] proof, IntPtr kind) {
+        if (!StillNamedSave(owner,dialog,pid,title,proof) || !NamedSaveTypeMember(dialog,kind,pid,proof)) return false;
+        UIntPtr count, selection, freshCount, freshSelection;
+        // CB_GETCOUNT / CB_GETCURSEL are read-only, bounded, and pointer-free.
+        if (PickerMessage(kind,0x0146,UIntPtr.Zero,IntPtr.Zero,0x23,100,out count)==IntPtr.Zero ||
+            PickerMessage(kind,0x0147,UIntPtr.Zero,IntPtr.Zero,0x23,100,out selection)==IntPtr.Zero ||
+            count.ToUInt64()!=1 || selection.ToUInt64()!=0) return false;
+        var value=PickerReadText(kind,96);
+        return PickerMessage(kind,0x0146,UIntPtr.Zero,IntPtr.Zero,0x23,100,out freshCount)!=IntPtr.Zero &&
+            PickerMessage(kind,0x0147,UIntPtr.Zero,IntPtr.Zero,0x23,100,out freshSelection)!=IntPtr.Zero &&
+            NamedSavePfmTypeSelectionMatches(freshCount.ToUInt64(),freshSelection.ToUInt64(),value) &&
+            StillNamedSave(owner,dialog,pid,title,proof) && NamedSaveTypeMember(dialog,kind,pid,proof);
+    }
+    public static bool IsNamedSaveQualifiedMatch(string disposition, IntPtr typeCombo) {
+        return typeCombo==IntPtr.Zero ? IsNamedSaveReadMatch(disposition) : disposition==NamedSaveStemWithPfmType;
+    }
+    public static string NamedSaveQualifiedDisposition(IntPtr owner, IntPtr dialog, uint pid, string title,
+        IntPtr[] proof, string expectedLeaf, string expectedPath, IntPtr typeCombo) {
+        var shown=NamedSaveDefaultDisposition(owner,dialog,pid,title,proof,expectedLeaf,expectedPath);
+        if (typeCombo==IntPtr.Zero || shown!="combo-conflict-leaf-stem") return shown;
+        // Only this exact synthetic Mix fixture may use the observed stock stem
+        // presentation, and only with separately observed singleton PFM selection.
+        // Product config uses the matching .pfm filter and default extension.
+        if (expectedLeaf!="rusty-mix-output.pfm" ||
+            !ReadNamedSavePfmType(owner,dialog,pid,title,proof,typeCombo)) return "combo-stem-pfm-type-unverified";
+        var fresh=NamedSaveRead(proof[0],expectedLeaf,expectedPath);
+        if (fresh!="conflict-leaf-stem" ||
+            !ReadNamedSavePfmType(owner,dialog,pid,title,proof,typeCombo)) return "combo-stem-pfm-type-unverified";
+        return NamedSaveStemWithPfmType;
+    }
     public static int InvokeNamedSavePicker(IntPtr owner, IntPtr dialog, uint pid, string title,
         IntPtr[] proof, string expectedLeaf, string expectedPath) {
-        if (!NamedSaveDefaultMatches(owner,dialog,pid,title,proof,expectedLeaf,expectedPath) ||
+        return InvokeNamedSavePicker(owner,dialog,pid,title,proof,expectedLeaf,expectedPath,IntPtr.Zero);
+    }
+    public static int InvokeNamedSavePicker(IntPtr owner, IntPtr dialog, uint pid, string title,
+        IntPtr[] proof, string expectedLeaf, string expectedPath, IntPtr typeCombo) {
+        if (!IsNamedSaveQualifiedMatch(NamedSaveQualifiedDisposition(owner,dialog,pid,title,proof,expectedLeaf,expectedPath,typeCombo),typeCombo) ||
             !StillNamedSave(owner,dialog,pid,title,proof)) return 0;
         UIntPtr ignored;
         // One exact IDOK request. No filename write, focus change or retry.

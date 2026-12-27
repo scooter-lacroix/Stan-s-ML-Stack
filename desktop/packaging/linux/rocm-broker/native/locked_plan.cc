@@ -378,6 +378,7 @@ static std::unique_ptr<LockedPlan> create(RecordCheck check,SnapshotCheck snapsh
 // Process-global native library state is single-use; the broker is a fresh
 // process per normal OS-authorized request, not a reusable root service.
 static bool attempted=false;
+[[maybe_unused]] static bool preinitialized=false;
 extern "C" LockedPlan *rusty_rocm_plan_open(RecordCheck check,SnapshotCheck snapshot,void *ctx,uint16_t *mask) noexcept {
     try{
         if(attempted||!mask)return nullptr;
@@ -385,10 +386,12 @@ extern "C" LockedPlan *rusty_rocm_plan_open(RecordCheck check,SnapshotCheck snap
 #ifdef RUSTY_BROKER_FIXTURE
         if(!init_fixture())return nullptr;
 #else
-        if(!init_production())return nullptr;
+        if(!preinitialized&&!init_production())return nullptr;
 #endif
         auto plan=create(check,snapshot,ctx);if(!plan)return nullptr;
         *mask=plan->mask;return plan.release();
     }catch(...){return nullptr;}
 }
 extern "C" void rusty_rocm_plan_close(LockedPlan *plan) noexcept {delete plan;}
+
+#include "verified_acquisition.inc"

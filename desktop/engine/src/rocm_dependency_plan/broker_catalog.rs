@@ -186,6 +186,32 @@ impl BrokerCatalog {
         reviewed: &[u8],
         cancel: &AtomicBool,
     ) -> std::result::Result<ExpectedInstallPlan, ConstraintError> {
+        self.confirm_observed_inner(mask, reviewed, cancel, None)
+    }
+    /// Revalidate exact held archive bodies before crediting their already
+    /// consumed cache bytes. A renderer cannot supply this allowance.
+    pub fn confirm_after_acquisition(
+        &self,
+        mask: u16,
+        reviewed: &[u8],
+        cancel: &AtomicBool,
+        held: &mut HeldBodySet,
+    ) -> std::result::Result<ExpectedInstallPlan, ConstraintError> {
+        held.revalidate(cancel)?;
+        let (staged, sha) = held.staged_bytes_and_plan_sha()?;
+        let fresh = self.confirm_observed_inner(mask, reviewed, cancel, Some(staged))?;
+        if fresh.sha256()? != sha {
+            return Err(ConstraintError::ChangedOrMalformed);
+        }
+        Ok(fresh)
+    }
+    fn confirm_observed_inner(
+        &self,
+        mask: u16,
+        reviewed: &[u8],
+        cancel: &AtomicBool,
+        staged: Option<u64>,
+    ) -> std::result::Result<ExpectedInstallPlan, ConstraintError> {
         if mask == 0 || mask >> self.catalog.pins.len() != 0 {
             return Err(ConstraintError::IncompleteClosure);
         }
@@ -252,8 +278,20 @@ impl BrokerCatalog {
             .sum();
         let (td, tb) = disk_info("/opt").map_err(bad)?;
         let (cd, cb) = disk_info("/var/cache/apt/archives").map_err(bad)?;
-        if !disk_enough(td == cd, tb, cb, dl, kib, self.pins.minimum_free_bytes) {
-            return Err(ConstraintError::Unverified);
+        let largest = rows
+            .iter()
+            .filter(|r| r.existing == ExistingState::Missing)
+            .map(|r| r.pin.download_bytes)
+            .max()
+            .unwrap_or(0);
+        if !acquisition_capacity(
+            td == cd,
+            (tb, cb),
+            (dl, largest, kib),
+            self.pins.minimum_free_bytes,
+            staged,
+        ) {
+            return Err(ConstraintError::InsufficientCapacity);
         }
         if probe::status_identity().map_err(bad)? != db {
             return Err(ConstraintError::ChangedOrMalformed);
@@ -293,5 +331,122 @@ impl BrokerCatalog {
             return Err(ConstraintError::Canceled);
         }
         Ok(fresh)
+    }
+}
+
+/// The private promotion keeps the complete archive set plus one fresh copy
+/// of the largest selected package. After exact held-body verification,
+/// restore only those already-counted approved bytes to the original disk
+/// review; never discount arbitrary existing files or count them twice.
+fn acquisition_capacity(
+    shared: bool,
+    free: (u64, u64),
+    sizes: (u64, u64, u64),
+    floor: u64,
+    staged: Option<u64>,
+) -> bool {
+    let (target, cache) = free;
+    let (download, largest, installed_kib) = sizes;
+    if download == 0 || largest == 0 || largest > download {
+        return false;
+    }
+    if let Some(bytes) = staged {
+        if bytes != download {
+            return false;
+        }
+        let Some(virtual_cache) = cache.checked_add(bytes) else {
+            return false;
+        };
+        let virtual_target = if shared {
+            let Some(v) = target.checked_add(bytes) else {
+                return false;
+            };
+            v
+        } else {
+            target
+        };
+        let Some(installed) = installed_kib.checked_mul(1024) else {
+            return false;
+        };
+        let actual_target = if shared { target.min(cache) } else { target };
+        actual_target >= installed
+            && disk_enough(
+                shared,
+                virtual_target,
+                virtual_cache,
+                download,
+                installed_kib,
+                floor,
+            )
+    } else {
+        let Some(peak) = download.checked_add(largest) else {
+            return false;
+        };
+        let actual_cache = if shared { cache.min(target) } else { cache };
+        actual_cache >= peak && disk_enough(shared, target, cache, download, installed_kib, floor)
+    }
+}
+#[cfg(test)]
+mod acquisition_capacity_tests {
+    use super::*;
+    #[test]
+    fn verified_stage_capacity_has_copy_peak_without_double_counting() {
+        // 4KiB compressed total, 3KiB largest, 8KiB installed, 12KiB floor.
+        assert!(acquisition_capacity(
+            true,
+            (12288, 12288),
+            (4096, 3072, 8),
+            12288,
+            None
+        ));
+        assert!(acquisition_capacity(
+            true,
+            (8192, 8192),
+            (4096, 3072, 8),
+            12288,
+            Some(4096)
+        ));
+        assert!(!acquisition_capacity(
+            true,
+            (8191, 8191),
+            (4096, 3072, 8),
+            12288,
+            Some(4096)
+        ));
+        assert!(!acquisition_capacity(
+            true,
+            (8192, 8192),
+            (4096, 3072, 8),
+            12288,
+            Some(4095)
+        ));
+        assert!(!acquisition_capacity(
+            false,
+            (8192, 4096),
+            (4096, 3072, 8),
+            12288,
+            None
+        ));
+        assert!(acquisition_capacity(
+            false,
+            (8192, 7168),
+            (4096, 3072, 8),
+            12288,
+            None
+        ));
+        assert!(acquisition_capacity(
+            false,
+            (8192, 3072),
+            (4096, 3072, 8),
+            12288,
+            Some(4096)
+        ));
+        assert!(!acquisition_capacity(
+            false,
+            (8191, 3072),
+            (4096, 3072, 8),
+            12288,
+            Some(4096)
+        ));
     }
 }

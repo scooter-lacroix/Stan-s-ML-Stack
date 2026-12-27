@@ -476,8 +476,8 @@ foreach ($outcome in @('combo-match','edit-match')) {
 foreach ($outcome in @('combo-conflict','combo-invalid','combo-empty-edit-unverified','edit-empty','edit-conflict','edit-invalid','edit-unavailable','ownership-unverified','')) {
     Assert-QualificationCase ([RustyAmdNrQaNative]::IsNamedSaveReadMatch($outcome)) $false
 }
-# Additional failure categories are diagnostic only and cannot trigger fallback
-# or accept the stock Save. Do not expose the actual provider value.
+# Raw conflict categories never admit Save, even when a separate type
+# handle was found. No provider text escapes in the receipt.
 $diagnosticLeaf='rusty-mix-output.pfm'
 $diagnosticPath='C:\owned\rusty-mix-output.pfm'
 foreach ($case in @(
@@ -501,4 +501,25 @@ foreach ($notConflict in @('','match','invalid','empty','unavailable','ownership
 }
 Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSaveDefaultDisposition([IntPtr]::Zero,[IntPtr]::Zero,0,
     'Save as a new RGB PFM (no overwrite)',$saveProof,$leaf,$full)) 'ownership-unverified'
-Write-Output 'Internal AMDNR QA privacy, registered discovery, exact WARP receipt, owned filename role/scope, scoped wait, picker closure and distinct-byte no-overwrite oracle passed.'
+$pfmType='RGB Portable Float Map (*.pfm)'
+Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSavePfmTypeSelectionMatches(1,0,$pfmType)) $true
+foreach ($bad in @('RGB Portable Float Map','RGB Portable Float Map (*.PFM)','All files (*.*)',$pfmType+' ')) {
+    Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSavePfmTypeSelectionMatches(1,0,$bad)) $false
+}
+Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSavePfmTypeSelectionMatches(0,0,$pfmType)) $false
+Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSavePfmTypeSelectionMatches(2,0,$pfmType)) $false
+Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSavePfmTypeSelectionMatches(1,1,$pfmType)) $false
+Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSavePfmTypeSelectionMatches(1,[UInt64]::MaxValue,$pfmType)) $false
+$typeHandle=[IntPtr]101
+foreach ($bad in @('combo-conflict-leaf-stem','combo-stem-pfm-type-unverified','combo-match','edit-match',
+        'combo-conflict-path-stem','combo-conflict-duplicate-extension','ownership-unverified')) {
+    Assert-QualificationCase ([RustyAmdNrQaNative]::IsNamedSaveQualifiedMatch($bad,$typeHandle)) $false
+}
+Assert-QualificationCase ([RustyAmdNrQaNative]::IsNamedSaveQualifiedMatch('combo-match',[IntPtr]::Zero)) $true
+Assert-QualificationCase ([RustyAmdNrQaNative]::IsNamedSaveQualifiedMatch('combo-stem-pfm-type-match',[IntPtr]::Zero)) $false
+Assert-QualificationCase ([RustyAmdNrQaNative]::IsNamedSaveQualifiedMatch('combo-stem-pfm-type-match',$typeHandle)) $true
+Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSaveQualifiedDisposition([IntPtr]::Zero,[IntPtr]::Zero,0,
+    'Save as a new RGB PFM (no overwrite)',$saveProof,$leaf,$full,$typeHandle)) 'ownership-unverified'
+Assert-QualificationCase ([RustyAmdNrQaNative]::InvokeNamedSavePicker([IntPtr]::Zero,[IntPtr]::Zero,0,
+    'Save as a new RGB PFM (no overwrite)',$saveProof,$leaf,$full,$typeHandle)) 0
+Write-Output 'Internal AMDNR QA privacy, registered discovery, exact WARP receipt, owned filename and Save type proof, scoped wait, picker closure and distinct-byte no-overwrite oracle passed.'

@@ -18,7 +18,8 @@ pub use broker_catalog::BrokerCatalog;
 mod probe;
 pub use install_contract::{
     AdmittedBodySet, BodyWitness, CommitGate, ConstraintError, ExpectedInstallPlan, HeldBody,
-    HeldBodySet, InstallPreparation, StopDisposition,
+    HeldBodySet, InstallPreparation, ProtocolError, ProtocolSignal, ReviewFrameDecoder,
+    StopDisposition, MAX_REVIEW_BYTES,
 };
 
 const MANIFEST: &str = include_str!("../../packaging/qa/owner-cpu-manifest.json");
