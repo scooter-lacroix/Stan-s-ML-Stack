@@ -272,7 +272,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
   let mounted=null,search=null,inspect=null,operation=null,last=null,approval=null,verification=null;
   const proofs=new Map();
   let installedVisit=null;
-  let starterAvailable=false;
+  let starterAvailable=false,historyAvailable=false,measureVisit=null;
   let launchAvailability=launchModel?true:null,launchReason="";
   const planningMarkupByBody=new WeakMap();
   let query="",publisher="any",tab="installed",results=null,searchError="",table=[],store="idle",storeAttempt=null;
@@ -487,12 +487,60 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     const total=table.reduce((sum,item)=>sum+item.variant.bytes,0);
     return byteCount(total)?size(total):"Not measured";
   }
+  function measureMarkup(handle) {
+    return '<p class="quiet">Compare previous measured workloads for these exact files with the illustrative planning figures above.</p>'+
+      '<p data-model-history-status role="status"></p><div class="actions">'+action("Load past measurements","read-measured-history","secondary",handle)+'</div>';
+  }
+  function clearModelHistory() {
+    const old=measureVisit;
+    measureVisit=null;
+    if(!old)return;
+    old.controller?.unmount();
+    if(!old.root.isConnected)return;
+    const focused=old.root.contains(document.activeElement);
+    old.root.innerHTML=measureMarkup(old.item.handle);
+    if(focused&&document.activeElement===document.body)
+      old.root.closest("[data-model-local-planning]")?.querySelector("summary")?.focus({preventScroll:true});
+  }
+  function ownsMeasure(visit) {
+    return measureVisit===visit&&mounted===visit.mount&&ownsMount()&&historyAvailable&&
+      !refreshingInstalled()&&!transferBusy()&&visit.root.isConnected&&
+      visibleOwnedModel(visit.item.handle)===visit.item&&modelProof(visit.item)===visit.proof&&
+      visit.root.closest("[data-model-owned]")?.dataset.modelOwned===visit.item.handle;
+  }
+  async function readModelHistory(handle,button) {
+    const item=visibleOwnedModel(handle),proof=item&&modelProof(item),root=button.closest("[data-model-past-benchmarks]");
+    if(!historyAvailable||!item||item.variant.bytes<=0||proof?.status!=="verified"||!proof.localPlanning||
+       !root||root.hidden||!root.closest("[data-model-local-planning]")?.open||
+       root.closest("[data-model-owned]")?.dataset.modelOwned!==handle||
+       !mounted.node.contains(button)||button.disabled||refreshingInstalled()||transferBusy())return;
+    clearModelHistory();
+    const visit=measureVisit={item,proof,root,mount:mounted,controller:null};
+    button.setAttribute("aria-disabled","true");
+    root.querySelector("[data-model-history-status]").textContent="Opening past measurements…";
+    try{
+      // No runtime/evaluation/history controller or IPC is needed to browse
+      // models or verify files. Only this explicit read loads history tools.
+      const [history,tuning]=await Promise.all([import("./tuning-history.mjs"),import("./inference-tuning.mjs")]);
+      if(!ownsMeasure(visit))return;
+      if(!root.closest("[data-model-local-planning]")?.open){clearModelHistory();return;}
+      visit.controller=history.createTuningHistory({invoke,validateReport:tuning.validHistoricalReport,
+        renderReport:tuning.renderModelHistoricalReport,model:{handle:item.handle,bytes:item.variant.bytes},
+        ownsView:()=>ownsMeasure(visit)});
+      visit.controller.mount(root,"verified-model-history",true);
+    }catch{
+      if(!ownsMeasure(visit))return;
+      clearModelHistory();
+      root.querySelector("[data-model-history-status]").textContent="Past measurements could not be opened. Retry the read; nothing was started.";
+    }
+  }
   function card(item) {
     return '<li class="model-owned" data-model-owned="'+item.handle+'"><div><h3>'+esc(item.repo)+'</h3><p>'+esc(item.variant.label)+' · '
       +scopeCost(item.variant)+' · '+esc(item.license||"License not declared")+'</p></div>'
       +'<details><summary>Show pinned file record</summary>'
       +facts([["Source","Hugging Face"],["Revision",code(item.revision)],["Model handle",code(item.handle)]])+filesMarkup(item.variant)+'</details>'
-      +'<p data-model-integrity role="status"></p><details data-model-local-planning hidden><summary>Verified context planning</summary><div data-model-local-planning-body></div></details>'
+      +'<p data-model-integrity role="status"></p><details data-model-local-planning hidden><summary>Verified context planning</summary><div data-model-local-planning-body></div>'
+      +'<section data-model-past-benchmarks hidden aria-label="Past benchmark measurements">'+measureMarkup(item.handle)+'</section></details>'
       +'<div class="actions">'+action("Verify files","verify","secondary",item.handle)
       +(launchModel?action("Choose for Services","choose","primary",item.handle):"")+'</div></li>';
   }
@@ -516,6 +564,13 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       if (status.textContent!==message) status.textContent=message;
       const planning=row.querySelector("[data-model-local-planning]"),body=row.querySelector("[data-model-local-planning-body]");
       const modelPlan=proof?.status==="verified"?proof.localPlanning:null;
+      const measurements=row.querySelector("[data-model-past-benchmarks]");
+      if(measureVisit?.root===measurements&&!ownsMeasure(measureVisit))clearModelHistory();
+      const showMeasurements=Boolean(modelPlan&&historyAvailable);
+      if(measurements.hidden===showMeasurements)measurements.hidden=!showMeasurements;
+      const measureButton=measurements.querySelector('[data-model-action="read-measured-history"]');
+      const measureDisabled=String(locked||refreshing||measureVisit?.root===measurements);
+      if(measureButton&&measureButton.getAttribute("aria-disabled")!==measureDisabled)measureButton.setAttribute("aria-disabled",measureDisabled);
       const planMarkup=localPlanningMarkup(modelPlan,launchModel?handle:null);
       const restorePlanningFocus=!modelPlan&&!planning.hidden&&planning.contains(document.activeElement);
       if(planning.hidden!==!modelPlan)planning.hidden=!modelPlan;
@@ -624,6 +679,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
   }
   function renderLibrary() {
     if (mounted?.route!=="models") return;
+    clearModelHistory();
     for (const group of tabs) find('[data-model-action="'+group+'"]').setAttribute("aria-pressed",String(tab===group));
     note("#model-library-title",tab==="installed"?"Installed models":"Downloads this session");
     renderLaunchAvailability();
@@ -738,6 +794,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
 
   async function readLibrary(target={cursor:null,history:[],focus:false}) {
     if (!ownsInstalled()||storeAttempt||verification) return;
+    clearModelHistory();
     const started={};
     const focusMount=target.focus?mounted:null;
     const hadPage=store==="ready",retain=target.keepPage===true&&hadPage;
@@ -1040,11 +1097,13 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     if(run.id)void requestVerificationCancel(run);
   }
   function leaveVerifiedView() {
+    clearModelHistory();
     cancelVerification(true);
   }
   async function verifyFiles(handle) {
     const item=visibleOwnedModel(handle);
     if (!item||refreshingInstalled()||transferBusy()) return;
+    clearModelHistory();
     // Reuse the visit's disposal signal without retaining its detached DOM.
     const visit=mounted.events.signal, originTab=tab;
     const run={handle,id:null,cancel:null,cancelUncertain:false,cancelError:"",abandoned:false};
@@ -1184,6 +1243,7 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
       case "cancel-verify":if(verification?.handle===id)cancelVerification();break;
       case "choose":localLaunch(id,button);break;
       case "plan-context":planContext(id,button);break;
+      case "read-measured-history":void readModelHistory(id,button);break;
       case "review": {
         const variant=currentAsset();
         if (canReview(details,variant)) void review({...details,variant},button);
@@ -1275,6 +1335,13 @@ export function createModelCatalog({invoke,channel,announce=()=>{},launchModel,o
     unmount,
     cancelVerification:leaveVerifiedView,
     setLaunchAvailability,
+    setHistoryAvailable(value){
+      const next=value===true;
+      if(next===historyAvailable)return;
+      historyAvailable=next;
+      if(!next)clearModelHistory();
+      renderProofs();
+    },
     setStarterAvailable(value){
       starterAvailable=value===true;
       setHidden("[data-model-starter]",!starterAvailable);

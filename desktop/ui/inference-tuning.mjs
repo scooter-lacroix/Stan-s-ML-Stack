@@ -250,7 +250,7 @@ function caseEvidence(report) {
   return readings;
 }
 
-function tradeoffs(readings,titleId="tuning-tradeoffs-title") {
+function tradeoffs(readings,titleId="tuning-tradeoffs-title",title="Current benchmark measured tradeoffs") {
   const rows=readings.map(({entry,complete,rate,warning})=>
     '<li><h4>'+esc(cases[entry.kind]??"Case")+'</h4><p>'+esc(settings(entry.profile))+'</p><dl>'
     +'<div><dt>Median output rate</dt><dd>'+(complete?(rate?valueOf(rate.median,"tok/s"):"Not available"):"Not comparable")+'</dd></div>'
@@ -259,7 +259,7 @@ function tradeoffs(readings,titleId="tuning-tradeoffs-title") {
     +'<div><dt>Worker peak RSS</dt><dd>'+(peakRss(entry)?valueOf(entry.workerPeakRssBytes,"MiB"):"Not measured")+'</dd></div>'
     +'<div><dt>Attributed VRAM</dt><dd>Not measured</dd></div></dl>'
     +(warning?'<p class="quiet tuning-tradeoff-note">'+warning+'</p>':"")+'</li>').join("");
-  return '<section class="tuning-tradeoffs" aria-labelledby="'+titleId+'"><h3 id="'+titleId+'">Measured tradeoffs</h3>'
+  return '<section class="tuning-tradeoffs" aria-labelledby="'+esc(titleId)+'"><h3 id="'+esc(titleId)+'">'+esc(title)+'</h3>'
     +'<p class="quiet">Compare sampled speed and worker RAM for each case. No profile is chosen for you.</p>'
     +'<ul aria-label="Benchmark case comparison">'+rows+'</ul></section>';
 }
@@ -337,7 +337,7 @@ export function validHistoricalReport(report) {
   }))return false;
   return capacityReceiptConsistent(report);
 }
-export function renderHistoricalReport(row) {
+export function renderHistoricalReport(row,ordinal) {
   const receipt=row.report;
   const readings=caseEvidence(receipt).map(reading=>row.cleanupConfirmed?reading:
     {...reading,complete:false,rate:null,warning:"Worker cleanup was not confirmed. Do not compare these cases."});
@@ -346,7 +346,8 @@ export function renderHistoricalReport(row) {
       (receipt.invalidatedProfile?" At that time this run withdrew its previous session profile.":"")+'</p>'+
     '<p>'+esc(receipt.workload.pattern)+' · '+number(receipt.workload.promptTokens)+' prompt tokens · '+number(receipt.workload.generateTokens)+
       ' requested output tokens · '+number(receipt.workload.repeats)+' measured repeats'+(receipt.cancelled?' · Canceled':'')+'</p>'+
-    contextFacts(receipt.target,"result")+tradeoffs(readings,"history-tradeoffs-title")+
+    contextFacts(receipt.target,"result")+tradeoffs(readings,"history-tradeoffs-title-"+row.archiveId,
+      "Measured tradeoffs for saved benchmark receipt "+ordinal)+
     '<details><summary>Recorded fingerprints</summary><dl class="tuning-metrics">'+fingerprints.map(key=>
       '<div><dt>'+fingerprintLabels[key]+'</dt><dd><code>'+esc(receipt.target.fingerprint[key])+'</code></dd></div>').join("")+'</dl>'+
     '<p class="quiet">The model receipt digest identifies the exact manifest; it is not a model weight-file hash. These are past facts, not a new hardware or fit check.</p></details>'+
@@ -355,6 +356,35 @@ export function renderHistoricalReport(row) {
       (entry.effectiveContextTokens===null?'':' Worker reported '+number(entry.effectiveContextTokens)+' context tokens per slot.')+
       (entry.reason?' '+esc(reasons[entry.reason]):'')+'</p>'+
       metricMarkup(entry)+evidenceSamples(entry)+'</article>';}).join("");
+}
+
+export function renderModelHistoricalReport(row) {
+  const report=row.report,target=report.target,readings=caseEvidence(report);
+  const fact=(label,value)=>'<div><dt>'+esc(label)+'</dt><dd>'+esc(value)+'</dd></div>';
+  return '<h3 tabindex="-1">Past measurements for these files</h3><p>'+esc(new Date(row.recordedMs).toLocaleString())+' · '+esc(target.device)+'</p>'+
+    '<p class="quiet">Worker cleanup was confirmed. This receipt records an earlier workload on the displayed hardware scope and runtime; neither has been matched to the current setup. Historical worker RSS is not an estimate of current RAM or VRAM, and must not be added to the illustrative CPU budget above.'+
+    (report.invalidatedProfile?' At recording, this run withdrew its previous session profile.':'')+'</p>'+
+    '<dl class="model-facts">'+fact("Recorded runtime",target.runtime)+
+      fact("Measured workload",report.workload.pattern+" · "+number(report.workload.promptTokens)+" prompt tokens · "+number(report.workload.generateTokens)+
+        " generated tokens · "+number(report.workload.repeats)+" repeats per case")+
+      fact("Requested launch context",number(target.maxContextTokens)+" tokens (historical setting)")+
+      fact("Declared model training context",target.modelTrainingContextTokens==null?"Not available":number(target.modelTrainingContextTokens)+" tokens (not tested capacity)")+
+      '</dl><p class="quiet">Each case shows its measured output range and worker-reported slot. No quality ranking, inferred GPU fit, current capacity or recommended launch setting follows from this receipt.</p>'+
+    readings.map(reading=>{
+      const {entry,rate,warning}=reading;
+      return '<article><h4>'+esc(cases[entry.kind]??"Case")+'</h4><dl class="model-facts">'+
+        fact("Recorded settings",settings(entry.profile))+
+        fact("Worker-reported context per slot",number(entry.effectiveContextTokens)+" tokens")+
+        fact("Median end-to-end output",rate?valueOf(rate.median,"tok/s"):"Not available")+
+        fact("Observed output range",rate?valueOf(rate.min,"tok/s")+" to "+valueOf(rate.max,"tok/s")+" · "+rate.count+" samples":"Not available")+
+        fact("Worker peak RSS",peakRss(entry)?valueOf(entry.workerPeakRssBytes,"MiB")+" (through the last request; may include shared pages)":"Not measured")+
+        fact("Attributed VRAM","Not measured")+'</dl>'+
+        (warning?'<p class="quiet">'+esc(warning)+'</p>':"")+
+        comparison(reading,readings[0])+'</article>';
+    }).join("")+
+    '<details><summary>Recorded fingerprints</summary><dl class="model-facts">'+fingerprints.map(key=>
+      '<div><dt>'+fingerprintLabels[key]+'</dt><dd><code>'+esc(target.fingerprint[key])+'</code></dd></div>').join("")+
+    '</dl><p class="quiet">Model receipt digest identifies the verified manifest, not an individual weight-file digest.</p></details>';
 }
 
 function initial() {

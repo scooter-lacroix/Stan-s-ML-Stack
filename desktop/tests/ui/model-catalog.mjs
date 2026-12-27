@@ -32,12 +32,19 @@ const template=base.replace('<script src="./app.mjs" type="module"></script>',
   '<link rel="stylesheet" href="/model-catalog.css"><script src="/fixture.mjs" type="module"></script>')
   .replace("</nav>",fixtureNav+"</nav>");
 const localFiles=new Set(["app.css","model-catalog.css","model-catalog.mjs","model-context-handoff.mjs","model-compare.mjs","workbench.mjs","text.mjs","reports.mjs",
-  "library.css","preferences.css","advanced-install.css","operations.css","mark.svg","services.css"]);
+  "library.css","preferences.css","advanced-install.css","operations.css","mark.svg","services.css",
+  "tuning-history.mjs","inference-tuning.mjs","inference-eval.mjs"]);
 const driver=`
 import {createModelCatalog} from "/model-catalog.mjs";
 const view=document.getElementById("view"),announcer=document.getElementById("announcement");
 window.calls=[]; window.launches=[];window.reviewMode="normal";window.resumeBytes=0;window.localRows=[]; window.pageMode=false; window.badPage=false;
-let review=0,transfer,verifyPending,verifyCancelPending;
+let review=0,transfer,verifyPending,verifyCancelPending,historyPending;
+window.finishHistory=value=>{
+  const current=historyPending;historyPending=null;
+  if(!current)throw Error("No pending history read");
+  if(value==="busy")current.reject(Error("Synthetic history reader busy"));
+  else current.resolve(value);
+};
 const inspections=[];
 window.holdInspect=false;
 window.finishInspect=(fail,at=0,revision)=>{
@@ -112,6 +119,11 @@ const app=createModelCatalog({
           verifyPending={resolve,reject,events:args.events};
           if(!window.delayVerifyId)window.deliverVerifyId();
         });
+      case "inference_tuning_history":
+        return new Promise((resolve,reject)=>{
+          if(historyPending)throw Error("Concurrent history fixture read");
+          historyPending={resolve,reject};
+        });
       case "model_cancel_verify":
         if(args.id!==verifyId)return false;
         if(!window.holdVerifyCancel)return true;
@@ -123,6 +135,7 @@ const app=createModelCatalog({
     throw Error("Unexpected command");
   }
 });
+window.setHistoryAvailable=value=>app.setHistoryAvailable(value);
 function route(){const next=location.hash.slice(1);app.mount(view,next==="models"?"models":"marketplace");}
 window.addEventListener("hashchange",route);
 route();
@@ -589,13 +602,110 @@ try {
   await text(planningPage,/Largest listed context within the illustrative budget/).waitFor();
   assert.equal(await planningDetails.evaluate(node=>node.scrollWidth>node.clientWidth+1),false);
   assert.deepEqual(await planningPage.evaluate(()=>window.launches),[]);
+
+  // The current file check can disclose exact same-file historical measurements,
+  // but never imports a previous run into launch settings.
+  const reportDigest=handle.slice(5),archiveId=n=>"benchmark-"+String(n).padStart(20,"0")+"-"+"a".repeat(32);
+  const profile={settings:[{parameter:"cpuThreads",value:8},{parameter:"gpuLayers",value:0}]};
+  const sample={promptTokens:128,generatedTokens:64,elapsedMs:100,firstOutputMs:20,firstTokenMs:null,
+    requestTokensPerSecond:640,prefillTokensPerSecond:null,decodeTokensPerSecond:null};
+  const distribution=v=>({count:3,min:v,median:v,max:v});
+  const receipt=n=>({version:1,archiveId:archiveId(n),recordedMs:n,cleanupConfirmed:true,
+    report:{id:"tuning-"+n,target:{id:"native-"+"b".repeat(64),model:repo,backend:"llamaCpp",
+      runtime:"Historical runtime fixture",device:"Historical device fixture",
+      fingerprint:{modelReceiptSha256:reportDigest,runtimeSha256:"c".repeat(64),hardwareSha256:"a".repeat(64),environmentSha256:"e".repeat(64)},
+      maxContextTokens:2048,observedSlotContextTokens:1024,modelTrainingContextTokens:4096,modelFileBytes:bytes,
+      baseline:profile,parameters:[]},
+      workload:{pattern:"prose",promptTokens:128,generateTokens:64,repeats:3},cancelled:false,invalidatedProfile:false,
+      cases:[{kind:"baseline",profile,status:"completed",reason:null,samples:Array.from({length:3},()=>({...sample})),
+        effectiveContextTokens:1024,summary:{elapsedMs:distribution(100),firstOutputMs:distribution(20),firstTokenMs:null,
+          requestTokensPerSecond:distribution(640),prefillTokensPerSecond:null,decodeTokensPerSecond:null},
+        workerPeakRssBytes:17*1048576,comparable:true}]}});
+  const firstRows=Array.from({length:8},(_,i)=>receipt(9-i));
+  firstRows[1].report.target.fingerprint.modelReceiptSha256="f".repeat(64); // same model title, other exact variant
+  firstRows[2].report.target.modelFileBytes=bytes+1;
+  firstRows[3].cleanupConfirmed=false;
+  firstRows[4].report.cases[0].comparable=false;
+  firstRows[5].report.cancelled=true;firstRows[5].report.cases[0].comparable=false;
+  firstRows[6].report.target.model="Historical display label"; // still the same exact manifest
+  Object.assign(firstRows[7].report.cases[0],{status:"failed",reason:"invalidEvidence",comparable:false});
+  const pageOne={reports:firstRows,before:archiveId(2),excludedReceipts:0,storedRecords:9,capacity:128};
+  const oldOther=receipt(1);oldOther.report.target.fingerprint.modelReceiptSha256="f".repeat(64);
+  const pageTwo={reports:[oldOther],before:null,excludedReceipts:0,storedRecords:9,capacity:128};
+  const measurements=planningPage.locator("[data-model-past-benchmarks]");
+  const callsHistory=()=>calls(planningPage).then(rows=>rows.filter(([name])=>name==="inference_tuning_history"));
+  assert.equal(await measurements.isVisible(),false,"no history controls on unsupported target");
+  await planningPage.evaluate(()=>window.setHistoryAvailable(true));
+  await measurements.waitFor();
+  assert.deepEqual(await callsHistory(),[]);
+  await button(planningPage,"Load past measurements").press("Enter");
+  await expectCall(planningPage,"inference_tuning_history",1);
+  await planningPage.evaluate(value=>window.finishHistory(value),pageOne);
+  await text(planningPage,/2 matching measured receipts on this page/).waitFor();
+  assert.equal(await measurements.locator(".tuning-history-rows > li").count(),2);
+  await button(planningPage,"Inspect measured receipt 2").press("Enter");
+  await heading(planningPage,"Past measurements for these files").waitFor();
+  assert.equal(await heading(planningPage,"Past measurements for these files").evaluate(node=>node===document.activeElement),true);
+  await text(planningPage,"Historical runtime fixture").waitFor();
+  await text(planningPage,"640 tok/s").waitFor();
+  await text(planningPage,/neither has been matched to the current setup/).waitFor();
+  await text(planningPage,/Largest listed context within the illustrative budget/).waitFor();
+  assert.equal(await planningDetails.evaluate(node=>node.scrollWidth>node.clientWidth+1),false);
+  assert.equal(await measurements.locator("[data-tuning-action],[data-tuning-profile-candidate],[data-model-action=plan-context]").count(),0);
+  await button(planningPage,"Next history page").press("Enter");
+  await expectCall(planningPage,"inference_tuning_history",2);
+  assert.deepEqual((await callsHistory()).at(-1),["inference_tuning_history",{request:{before:archiveId(2)}}]);
+  await planningPage.evaluate(value=>window.finishHistory(value),pageTwo);
+  await text(planningPage,/No completed comparable measurements of these exact files on this page.*No earlier page is available/).waitFor();
+  assert.equal(await measurements.locator(".tuning-history-rows > li").count(),0);
+  assert.equal(await button(planningPage,"Next history page").isVisible(),false);
+  await button(planningPage,"Previous history page").press("Enter");
+  await expectCall(planningPage,"inference_tuning_history",3);
+  // A malformed archive is rejected; no stale model or measurements remain.
+  const malformed=structuredClone(pageOne);malformed.reports[0].report.cases[0].summary.elapsedMs.median=99;
+  await planningPage.evaluate(value=>window.finishHistory(value),malformed);
+  await text(planningPage,/Local benchmark history could not be read/).waitFor();
+  assert.equal(await measurements.locator(".tuning-history-rows > li").count(),0);
+  await button(planningPage,"Load past measurements").press("Enter");
+  await expectCall(planningPage,"inference_tuning_history",4);
+  await planningPage.evaluate(()=>window.finishHistory("busy"));
+  await text(planningPage,/Local benchmark history could not be read/).waitFor();
+  await button(planningPage,"Load past measurements").press("Enter");
+  await expectCall(planningPage,"inference_tuning_history",5);
+  // Departure abandons the renderer read, even if native completes later.
+  await planningPage.evaluate(()=>location.hash="#marketplace");
+  await heading(planningPage,"Model marketplace").waitFor();
+  await planningPage.evaluate(value=>window.finishHistory(value),pageOne);
+  await planningPage.evaluate(()=>location.hash="#models");
+  await heading(planningPage,"Model library").waitFor();
+  await planningDetails.locator(":scope > summary").press("Enter");
+  assert.equal(await measurements.locator(".tuning-history-rows > li").count(),0);
+  await button(planningPage,"Load past measurements").press("Enter");
+  await expectCall(planningPage,"inference_tuning_history",6);
+  // A new file check retires the same old verification even if the handle
+  // itself did not change. Its late history cannot restore the old plan.
   await planningPage.evaluate(proof=>window.verifyPlanning={...proof,largestListedWithinBudget:4096},planningProof);
   await button(planningPage,"Verify files").press("Enter");
   await expectCall(planningPage,"model_verify",2);
   await planningPage.evaluate(()=>window.completeVerify(true));
+  await planningPage.evaluate(value=>window.finishHistory(value),pageOne);
   await text(planningPage,"Files verified this session.").waitFor();
   assert.equal(await planningDetails.isVisible(),false);
+  assert.equal(await measurements.locator(".tuning-history-rows > li").count(),0);
+  assert.equal((await callsHistory()).length,6);
   assert.equal(await button(planningPage,"Choose for Services").isVisible(),true);
+  // An unrelated replacement that shares the friendly repo label does not
+  // inherit the old file check or its past-measurement controls.
+  await planningPage.evaluate(()=>{
+    const old=window.data.saved,replacement="9".repeat(64);
+    window.localRows=[{...old,handle:"gguf-"+replacement,variant:{...old.variant,id:"variant-"+replacement},integrity:"notChecked"}];
+  });
+  await button(planningPage,"Refresh library").press("Enter");
+  await planningPage.locator('[data-model-owned="gguf-'+"9".repeat(64)+'"]').waitFor();
+  await text(planningPage,"Files not checked this session.").waitFor();
+  assert.equal(await measurements.isVisible(),false);
+  assert.equal(await button(planningPage,"Choose for Services").isVisible(),false);
+  assert.equal((await callsHistory()).length,6);
   assert.deepEqual(await planningPage.evaluate(()=>window.launches),[]);
   await audit(planningPage);
   await planningPage.close();

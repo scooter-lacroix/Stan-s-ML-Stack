@@ -1170,7 +1170,29 @@ async function verifyPersistentBenchmarkHistory() {
       assert.equal(await apply.count(),1,"Prior history never replaces the live report, even with the same session run ID.");
       assert.equal(await history.getByRole("button",{name:"Review this measured profile",exact:true}).count(),0);
       assert.equal(await page.evaluate(()=>window.tuningFixture.profilePreviews.length),0);
+      const liveTradeoffs=current.getByRole("region",{name:"Current benchmark measured tradeoffs",exact:true});
+      const savedTradeoffs=ordinal=>history.getByRole("region",{name:"Measured tradeoffs for saved benchmark receipt "+ordinal,exact:true});
+      async function checkTradeoffLandmarks(ordinal) {
+        await liveTradeoffs.waitFor();await savedTradeoffs(ordinal).waitFor();
+        const refs=await page.locator(".tuning-tradeoffs").evaluateAll(nodes=>nodes.map(node=>{
+          const id=node.getAttribute("aria-labelledby");
+          const targets=[...document.querySelectorAll("[id]")].filter(item=>item.id===id);
+          return {id,targets:targets.length,owned:targets.length===1&&node.contains(targets[0]),title:targets[0]?.textContent};
+        }));
+        assert.equal(refs.length,2);
+        assert.equal(new Set(refs.map(ref=>ref.id)).size,2);
+        assert.ok(refs.every(ref=>ref.targets===1&&ref.owned));
+        assert.deepEqual(refs.map(ref=>ref.title).sort(),
+          ["Current benchmark measured tradeoffs","Measured tradeoffs for saved benchmark receipt "+ordinal].sort());
+      }
+      await checkTradeoffLandmarks(1);
       await accessible(page,"saved benchmark history");
+      await history.getByRole("button",{name:"Inspect benchmark receipt 2",exact:true}).press("Enter");
+      await checkTradeoffLandmarks(2);
+      assert.equal(await savedTradeoffs(1).count(),0);
+      assert.equal(await heading.evaluate(node=>node===document.activeElement),true);
+      assert.equal(await apply.count(),1);
+      await accessible(page,"second saved benchmark history");
       await page.evaluate(()=>{window.tuningFixture.benchmarkHistoryMalformed=true;});
       await history.getByRole("button",{name:"Refresh benchmark history",exact:true}).press("Enter");
       await history.getByText(/history could not be read/).waitFor();

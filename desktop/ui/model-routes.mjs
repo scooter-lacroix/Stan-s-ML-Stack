@@ -73,6 +73,8 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
       catalog.setLaunchAvailability(context?.scope?context.enabled===true&&!context.restartRequired&&!context.cleanupPending:null,ownsLibrary(),
         context?.restartRequired?inferenceRestartInstruction:context?.cleanupPending?inferenceCleanupInstruction:"");
       catalog.setStarterAvailable(context?.scope==="linux"&&context.installSupported===true);
+      catalog.setHistoryAvailable(context?.scope==="linux"&&context.enabled===true&&context.installSupported===true&&
+        !context.restartRequired&&!context.cleanupPending);
       if(mounted!==route){catalog.mount(view,route);mounted=route;note=null;}
       describeModels();
       return;
