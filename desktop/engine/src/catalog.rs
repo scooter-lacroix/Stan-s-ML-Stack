@@ -1,3 +1,5 @@
+pub mod core_framework;
+
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, sync::OnceLock};
 

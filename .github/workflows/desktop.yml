@@ -478,6 +478,35 @@ jobs:
           path: native-ui-evidence/
           if-no-files-found: error
           retention-days: 14
+      - name: Diagnostic | matched native route-only versus full input
+        id: route-ablation
+        # Same ordinary runner, after the stock artifact is uploaded. Do
+        # not repeat the stock workload, enable Inspector, or alter the gate.
+        if: >-
+          !cancelled() && steps.native-ui.outcome == 'success' && steps.linux-engine.outcome == 'success' &&
+          github.run_attempt == '1'
+        continue-on-error: true
+        timeout-minutes: 4
+        env:
+          RUSTY_QA_ROUTE_ABLATION_ONLY: '1'
+          RUSTY_QA_ROUTE_STOCK: ${{ github.workspace }}/native-ui-evidence/native-linux-ui.json
+          RUSTY_QA_ROUTE_ABI: ${{ github.workspace }}/dist/appimage-abi.json
+          RUSTY_QA_ROUTE_MAP: ${{ github.workspace }}/linux-engine-evidence/runtime-map.json
+          RUSTY_QA_ROUTE_SCOPE: ${{ github.workspace }}/linux-engine-evidence/appimage-qa-scope.json
+        run: |
+          mkdir -p route-ablation-evidence
+          printf '{"schemaVersion":1,"status":"unqualified","sourceCommit":"%s","reason":"The ordinary diagnostic wrapper did not finish; no timing accepted."}\n' "$GITHUB_SHA" > route-ablation-evidence/native-route-ablation.json
+          /usr/bin/timeout --signal=TERM --kill-after=5s 200s \
+            bash desktop/packaging/native-ui.sh dist/rusty-stack-desktop-linux-x86_64.AppImage route-ablation-evidence rusty-stack/target/debug/rusty-stack
+      - name: Retain bounded native route-ablation evidence
+        if: always() && steps.route-ablation.outcome != 'skipped'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusty-stack-native-route-ablation-${{ github.run_attempt }}
+          path: route-ablation-evidence/native-route-ablation.json
+          if-no-files-found: warn
+          retention-days: 14
       - name: Release gate | sustained 60 Hz in the hosted WebKit interaction
         run: node desktop/packaging/qa/frame-budget.mjs native-ui-evidence/native-linux-ui.json
       - name: Verify Preferences in two installed app processes with one private profile

@@ -1,4 +1,5 @@
 // Scoped offline metadata observations, not an installation or verification result.
+import {frameworkReviewPanel} from "./core-framework-review.mjs";
 const names=new Map([
   ["pytorch","PyTorch"],["triton","Triton"],["mpi4py","mpi4py"],["deepspeed","DeepSpeed"],["onnx","ONNX Runtime"],
 ]);
@@ -61,6 +62,7 @@ function resultNodes(doc,result,canReviewInference){
     }
   }
   fragment.append(el("p","These are records, not Python import, ABI, GPU or workload tests. Nothing was installed or changed."));
+  if(Object.hasOwn(result,"frameworkReview"))fragment.append(frameworkReviewPanel(doc,result.frameworkReview,"linux"));
   if(canReviewInference){
     const links=doc.createElement("div");links.className="actions";
     const inference=el("a","Review local inference setup");

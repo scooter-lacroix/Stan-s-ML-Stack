@@ -18,7 +18,7 @@ const steps=["r","ro","roc","rocm",""];
 // Above the observed stock driver's largest phase gap, without the Xdo sleep.
 const paceMs={components:85,type:80,clear:60,overview:110};
 
-function geometry(components) {
+export function geometry(components) {
   function point(selector) {
     const nodes=document.querySelectorAll(selector);
     if(nodes.length!==1)return null;
@@ -116,10 +116,10 @@ export function verifyWitness(witness,cycles,mode) {
     elapsedMs:times.at(-1)-times[0],cycleMs,gapMs:gaps};
 }
 
-function sameViewport(a,b) {
+export function sameViewport(a,b) {
   return a&&b&&a.width===b.width&&a.height===b.height&&a.dpr===b.dpr;
 }
-function samePoint(a,b){return a&&b&&a.x===b.x&&a.y===b.y;}
+export function samePoint(a,b){return a&&b&&a.x===b.x&&a.y===b.y;}
 async function points(execute,navigate) {
   await navigate("components",routes.components);
   const comps=await execute(inject(geometry,true));
@@ -136,7 +136,7 @@ function assertOwner(xdo,{pid,win}) {
   assert.equal(xdo("getwindowpid",win),String(pid),"owned input window changed");
   assert.equal(xdo("getwindowfocus"),win,"owned input window lost focus");
 }
-function nativeGeometry(xdo,session) {
+export function nativeGeometry(xdo,session) {
   assertOwner(xdo,session);
   const shell=xdo("getwindowgeometry","--shell",session.win);
   const values=Object.fromEntries(shell.split("\n").map(line=>line.split("=")));

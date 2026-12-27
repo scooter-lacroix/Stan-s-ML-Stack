@@ -58,6 +58,55 @@ operation. An available Linux recipe alone does not establish WSL support.
 | `permanent-env` 1.0.0 | Rusty-specific Linux shell/profile behavior, not a native vendor SDK. Windows equivalent requires a reversible app-owned per-process profile, not global PATH/profile edits or synthesized HIP visibility masks. Exercise inherited, empty and unset values. Changes inside an approved WSL distro are separate from Windows. |
 | `llama-cpp` latest | Exact [owner release] publishes a Linux x64 artifact only: 44,403,219 bytes SHA-256 `2a72d51c7a251d8d5c9c4f8085da0874f5981096932b8ad09aae95ac0fec31a7`, private source revision `8317454b64456fd372b21f6218f435376578b49c`, ROCm 7.2.1 dependency. It's the Rusty Stack source of truth, not upstream source or another binary. Qualify that same version on a compatible Linux/explicit WSL lane. Native Windows requires an authentic owner PE/DLL closure and actual stream; availability of the Windows SDK does not supply it. |
 
+## Explicit AMD PyTorch review candidates (2026-12-27)
+
+These are separate, read-only review records, not installable catalog
+components. Keep the CLI manifest's ROCm 7.14.1, PyTorch 2.13.0 and Triton
+3.7.0 unchanged, and do not change the pinned owner Rusty Llama release
+or its ROCm 7.2.1 dependency. The existing CLI's
+`https://download.pytorch.org/whl/rocm7.14/torch/` index did not list
+a 2.13.0 ROCm7.14 Linux x64 wheel; it listed 2.14.0, 2.14.1 and 2.15.0.
+The matching publisher-hashed CP313 metadata for PyTorch 2.14.1
+(SHA-256 `211b59d98462e856ef285c26e5ee494568a5e442b491e9aa033fe8a2b7b7920b`)
+requires `rocm[device-all,libraries]==7.14.*` and
+`triton-rocm~=3.8.0` on Linux (Python < 3.15). This is not a safe
+substitute for the pinned Triton 3.7.0 generation.
+
+| Explicit review | Evidence and limits |
+| --- | --- |
+| Native Linux / x64 CP312 or CP313 / gfx1100 or gfx1030 | AMD's [7.14.1 framework table][AMD 7.14.1 frameworks] lists PyTorch 2.12.0 and its [PyTorch install guide][AMD PyTorch setup] specifies the selected-device 2.12.0+rocm7.14.1, torchvision 0.27.0+rocm7.14.1 and torchaudio 2.11.0+rocm7.14.1 tuple. Direct reads of the [AMD multi-arch Torch index] and matching vision, audio and selected-device overlay subindexes returned the exact x64 CP312/313 binary names. None of these observed entries carried whole-file SHA-256 or PEP 658 metadata; the runtime selector was listed as `rocm-7.14.1.tar.gz`, not a prebuilt wheel. Architecture listing is not per-SKU, OS/driver or installed hardware qualification. |
+| Native Windows / x64 CP313 / gfx1100 | The [10.2 Windows framework table][Windows framework table] lists PyTorch 2.15.0 for gfx1100; AMD's setup guide specifies vision 0.29.2 and audio 2.11.1. First-party [AMD Torch index] lists the matching CP313 Torch and gfx1100 overlay, with vision/audio and vision overlay tagged `py3-none-win_amd64`. The earlier static closure audit established missing immutable whole-file hashes and a dynamic runtime selector. The 10.2 SDK archive is not that wheel runtime. |
+| Native Windows / x64 CP313 / gfx1030 | First-party gfx1030 Torch and vision overlays are listed, including the 2.15.0 tuple above. The Windows framework table omits gfx1030. This is an artifact-only observation, not a support verdict or an install offer. |
+
+The version-specific Linux gfx1100 CP313 HEAD observations were:
+Torch 202,649,421 bytes (AMD object version `sqJOSx03DPtHF.jS6Qw7Cv6T3Ak1E7NM`),
+vision 1,106,181 bytes (`csQHsPQqDUQDU.C.t5ZiXZNX7EOGyM5E`),
+audio 1,455,345 bytes (`h_UOs4eZ0I9n_TkHolTN3jr4bOCICGuf`),
+Torch overlay 51,006,203 bytes (`PpFW8we7tXfXPoeCpAFTyO99CCFXtjz.`),
+and vision overlay 140,768 bytes (`55hpvD0YwnlUbgy0oNAuJQr4AxEeDhil`).
+The headers provided CRC32/composite checksums, not whole-file SHA-256.
+A bounded read of AMD's 24,350-byte ROCm selector source object
+`384V8qGdWTaKGtxYmHITfjFSA_cVceK3` yielded independently calculated
+SHA-256 `ffea97f6a9da9987a9260f9e635995b27a44dd6985d1b2b1663431356aaf669b`.
+Its package metadata names `rocm-sdk-core==7.14.1` plus corresponding
+libraries and device extras including gfx1100/gfx1030. No code was run
+and no binary wheel bodies were fetched. This is versioned source
+evidence, not a vendor signature or a sealed runtime wheelhouse.
+
+Before enabling these native reviews for installation, verify a complete
+binary wheel closure (not just the five displayed top-level/device
+artifacts), build and pin any runtime selector outside the user's environment,
+and verify hashes and the exact target. Use a separate named environment with
+ordinary user authority; do not resolve from PyPI as a fallback, perform a
+system SDK/driver change, alter the owner Llama runtime, or silently upgrade
+Triton. Local package metadata, SDK presence and an import are not
+readiness: the actual mapped AMD runtime, selected GPU, synchronized finite
+forward/backward results and durable receipt must be demonstrated.
+
+[AMD 7.14.1 frameworks]: https://rocm.docs.amd.com/en/docs-7.14.1/about/release-notes.html#ai-ecosystem-support
+[AMD PyTorch setup]: https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html
+[AMD multi-arch Torch index]: https://repo.amd.com/rocm/whl-multi-arch/torch/
+
 ## Existing Windows recipe boundary
 
 These are the five normal native entries and the separate internal-only

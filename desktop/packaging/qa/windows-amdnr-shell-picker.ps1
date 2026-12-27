@@ -304,41 +304,94 @@ function Confirm-QualificationNamedSavePicker($Dialog,$Previous) {
     }
 }
 
-# Mixed PFM's Windows file name edit can show the bare stem. The active
-# type must be a different, semantically identified selector in this modal.
-# Do not pick a generic ComboBox by position, filename content, or native ID.
+# Mixed PFM's Windows filename can show the bare stem. Native UIA may expose
+# the stock file-type selector as ComboBox or Pane. Neither role alone is
+# proof: only its own exact labeled HWND is sent to the native verifier, which
+# still requires a distinct child ComboBox/CBS_DROPDOWNLIST in the same thread
+# and the singleton selected PFM entry. Never search a Pane's descendants for
+# a resembling selector, infer one by position/ID, or set a filename/type.
+function Resolve-QualificationNamedSaveTypeMatch {
+    param([object[]] $Candidates,$FileNameProof)
+    $names=@('Save as type:','Save as type')
+    $labels=@($Candidates | Where-Object { $_.Role -ceq 'ControlType.Text' })
+    $selectors=@($Candidates | Where-Object { $_.Role -cin @('ControlType.ComboBox','ControlType.Pane') })
+    if ($labels.Count -ne 1) {
+        return @{Proof=$null;Reason=$(if ($labels.Count -eq 0) {'uia-label-missing'} else {'uia-label-ambiguous'})}
+    }
+    if ($selectors.Count -ne 1) {
+        return @{Proof=$null;Reason=$(if ($selectors.Count -eq 0) {'uia-selector-missing'} else {'uia-selector-ambiguous'})}
+    }
+    if ($Candidates.Count -ne 2 -or $null -eq $FileNameProof -or
+        $null -eq $FileNameProof.Pane -or $null -eq $FileNameProof.Label -or
+        $null -eq $FileNameProof.Native -or $FileNameProof.Native.Count -ne 4) {
+        return @{Proof=$null;Reason='uia-distinct-members-unverified'}
+    }
+    $label=$labels[0]; $selector=$selectors[0]
+    if ($null -eq $label.Node -or $null -eq $selector.Node -or
+        $selector.Node.Equals($FileNameProof.Pane) -or $selector.Node.Equals($FileNameProof.Label) -or
+        $label.Node.Equals($FileNameProof.Pane) -or $label.Node.Equals($FileNameProof.Label) -or
+        $selector.Node.Equals($label.Node)) {
+        return @{Proof=$null;Reason='uia-distinct-members-unverified'}
+    }
+    if (-not $label.Eligible -or -not $selector.Eligible) {
+        return @{Proof=$null;Reason='uia-member-scope-unverified'}
+    }
+    if ($label.Name -cnotin $names -or $selector.Name -cne $label.Name -or
+        $null -eq $selector.Label -or -not $selector.Label.Equals($label.Node)) {
+        return @{Proof=$null;Reason='uia-label-relationship-unverified'}
+    }
+    if ($selector.NativeHandle -isnot [IntPtr] -or $selector.NativeHandle -eq [IntPtr]::Zero -or
+        $selector.NativeHandle -in @($FileNameProof.Native[0],$FileNameProof.Native[1])) {
+        return @{Proof=$null;Reason='uia-native-handle-unverified'}
+    }
+    return @{Proof=@{Node=$selector.Node;Label=$label.Node;Native=$selector.NativeHandle;
+        Role=$selector.Role;Name=$selector.Name};Reason='uia-members-verified'}
+}
+
+function Test-QualificationSameNamedSaveTypeProof($Current,$Previous) {
+    if ($null -eq $Current -or $null -eq $Previous) { return ($null -eq $Current -and $null -eq $Previous) }
+    return ($Current.Native -eq $Previous.Native -and $Current.Role -ceq $Previous.Role -and
+        $Current.Name -ceq $Previous.Name -and $Current.Node.Equals($Previous.Node) -and
+        $Current.Label.Equals($Previous.Label))
+}
+
 function Find-QualificationNamedSavePfmType($Dialog,$FileNameProof) {
     $script:receipt.filePicker.saveTypeProof='uia-title-unverified'
-    if ($Dialog.Title -cne 'Save as a new RGB PFM (no overwrite)') { return $null }
+    if ($Dialog.Title -cne 'Save as a new RGB PFM (no overwrite)' -or $null -eq $Dialog.Scope) { return $null }
+    Assert-QualificationShellDialog $Dialog
     $names=@('Save as type:','Save as type')
-    $script:receipt.filePicker.saveTypeProof='uia-label-query'
-    $label=Find-QualificationShellControl $Dialog $Dialog.Scope $names @('ControlType.Text')
-    $script:receipt.filePicker.saveTypeProof='uia-selector-query'
-    $combo=Find-QualificationShellControl $Dialog $Dialog.Scope $names @('ControlType.ComboBox') -SaveTypeOutline
-    if ($null -eq $label) { $script:receipt.filePicker.saveTypeProof='uia-label-missing'; return $null }
-    if ($null -eq $combo) { $script:receipt.filePicker.saveTypeProof='uia-selector-missing'; return $null }
-    $script:receipt.filePicker.saveTypeProof='uia-distinct-members-unverified'
-    if ($combo.Equals($FileNameProof.Pane) -or
-        $label.Equals($FileNameProof.Label) -or $label.Equals($combo)) { return $null }
+    $element=[System.Windows.Automation.AutomationElement]
+    $condition=[System.Windows.Automation.PropertyCondition]
     $raw=[System.Windows.Automation.TreeWalker]::RawViewWalker
     $control=[System.Windows.Automation.TreeWalker]::ControlViewWalker
-    $script:receipt.filePicker.saveTypeProof='uia-member-scope-unverified'
-    if (-not (Test-QualificationNamedSaveNode $label $Dialog $raw $control) -or
-        -not (Test-QualificationNamedSaveNode $combo $Dialog $raw $control)) { return $null }
-    $script:receipt.filePicker.saveTypeProof='uia-label-relationship-unverified'
-    $labelState=$label.Current; $comboState=$combo.Current
-    $associated=$comboState.LabeledBy
-    if ($null -eq $associated -or -not $associated.Equals($label) -or
-        $labelState.Name -cnotin $names -or $comboState.Name -cne $labelState.Name -or
-        $labelState.ControlType -ne [System.Windows.Automation.ControlType]::Text -or
-        $comboState.ControlType -ne [System.Windows.Automation.ControlType]::ComboBox) { return $null }
-    $script:receipt.filePicker.saveTypeProof='uia-native-handle-unverified'
-    $native=[IntPtr]$comboState.NativeWindowHandle
-    if ($native -eq [IntPtr]::Zero -or $native -in @($FileNameProof.Native[0],$FileNameProof.Native[1])) { return $null }
-    $script:receipt.filePicker.saveTypeProof='uia-fresh-dialog-unverified'
+    $clauses=@(foreach ($name in $names) { $condition::new($element::NameProperty,$name) })
+    $match=[System.Windows.Automation.OrCondition]::new([System.Windows.Automation.Condition[]]$clauses)
+    $script:receipt.filePicker.saveTypeProof='uia-selector-query'
+    $nodes=$Dialog.Scope.FindAll([System.Windows.Automation.TreeScope]::Descendants,$match)
+    if ($nodes.Count -gt 32) { throw 'native-shell-scope-unbounded' }
+    # One exact-name observation for the label and both admitted roles. The
+    # same bounded outline is diagnostic only; even a hidden/foreign extra
+    # exact-name object vetoes the proof rather than being silently discarded.
+    $observations=@(foreach ($node in $nodes) {
+        $state=$node.Current
+        $owned=($state.ProcessId -eq $app.Id -and (Test-QualificationWithinDialog $node $Dialog.Scope $raw))
+        $enabled=($state.IsEnabled -and -not $state.IsOffscreen)
+        $role=$state.ControlType.ProgrammaticName
+        $eligible=($owned -and $enabled -and -not $state.IsPassword -and
+            (Test-QualificationNamedSaveNode $node $Dialog $raw $control))
+        $label=$null; $native=[IntPtr]::Zero
+        if ($eligible -and $role -cin @('ControlType.ComboBox','ControlType.Pane')) {
+            $label=$state.LabeledBy
+            $native=[IntPtr]$state.NativeWindowHandle
+        }
+        @{Node=$node;Name=$state.Name;Role=$role;Owned=$owned;Enabled=$enabled;
+            Eligible=$eligible;Label=$label;NativeHandle=$native}
+    })
+    $script:receipt.filePicker.saveTypeOutline=Get-QualificationSaveTypeOutline $observations $names
     Assert-QualificationShellDialog $Dialog
-    $script:receipt.filePicker.saveTypeProof='uia-members-verified'
-    return @{Node=$combo; Label=$label; Native=$native}
+    $resolved=Resolve-QualificationNamedSaveTypeMatch $observations $FileNameProof
+    $script:receipt.filePicker.saveTypeProof=$resolved.Reason
+    return $resolved.Proof
 }
 
 function Assert-QualificationNamedSaveDefault($Dialog,$Proof,[string] $Leaf,[string] $Path,$Previous=$null) {
@@ -363,8 +416,7 @@ function Assert-QualificationNamedSaveDefault($Dialog,$Proof,[string] $Leaf,[str
     $script:receipt.filePicker.saveDefaultRead=$disposition
     if ($null -ne $Previous -and ($disposition -cne $Previous.Disposition -or
         $typeHandle -ne $Previous.TypeHandle -or
-        ($null -ne $type -and (-not $type.Node.Equals($Previous.Type.Node) -or
-            -not $type.Label.Equals($Previous.Type.Label))))) { throw 'native-shell-save-default-unverified' }
+        -not (Test-QualificationSameNamedSaveTypeProof $type $Previous.Type))) { throw 'native-shell-save-default-unverified' }
     if (-not [RustyAmdNrQaNative]::IsNamedSaveQualifiedMatch($disposition,$typeHandle)) {
         throw 'native-shell-save-default-unverified'
     }

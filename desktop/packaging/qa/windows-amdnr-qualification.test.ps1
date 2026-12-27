@@ -213,7 +213,8 @@ Assert-QualificationCase ($nativeClosure -cmatch '\[RustyAmdNrQaNative\]::HasClo
 $selectors=@('Resolve-QualificationShellMatch','Get-QualificationFileLeafNames',
     'Resolve-QualificationShellFilename','Test-QualificationShellSaveDefault','Get-QualificationShellFixturePath',
     'Test-QualificationCanonicalPickerEligibility','Test-QualificationNamedSaveEligibility',
-    'Resolve-QualificationNamedSaveMatch')
+    'Resolve-QualificationNamedSaveMatch','Resolve-QualificationNamedSaveTypeMatch',
+    'Test-QualificationSameNamedSaveTypeProof')
 $selection=Import-QualificationDefinitions 'windows-amdnr-shell-picker.ps1' $selectors
 . ([scriptblock]::Create($selection -join [Environment]::NewLine))
 
@@ -299,6 +300,86 @@ foreach ($change in @(@{Key='Eligible';Value=$false},@{Key='Name';Value='PFM fil
 }
 $foreignLabel=$label.Clone(); $foreignLabel.Eligible=$false
 Assert-QualificationCase ($null -eq (Resolve-QualificationNamedSaveMatch @($foreignLabel,$pane))) $true
+# Save type: the exact owned labeled Pane can identify the HWND of a native
+# drop-down list, but UIA is not sufficient to establish that native role.
+# Both roles are admitted by the same pure matcher and require the same
+# native verify/selection proof exercised below.
+$typeFilename=@{Pane='filename-pane';Label='filename-label';Native=[IntPtr[]]@(11,12,71,72)}
+$typeLabel=@{Node='type-label';Name='Save as type:';Role='ControlType.Text';Eligible=$true}
+$typePane=@{Node='type-pane';Name='Save as type:';Role='ControlType.Pane';Eligible=$true;
+    Label='type-label';NativeHandle=[IntPtr]101}
+$typeCombo=$typePane.Clone(); $typeCombo.Role='ControlType.ComboBox'
+foreach ($selector in @($typePane,$typeCombo)) {
+    foreach ($name in @('Save as type:','Save as type')) {
+        $matchingLabel=$typeLabel.Clone(); $matchingLabel.Name=$name
+        $matchingSelector=$selector.Clone(); $matchingSelector.Name=$name
+        $match=Resolve-QualificationNamedSaveTypeMatch @($matchingLabel,$matchingSelector) $typeFilename
+        Assert-QualificationCase $match.Reason 'uia-members-verified'
+        Assert-QualificationCase ($match.Proof.Node -ceq 'type-pane' -and $match.Proof.Label -ceq 'type-label' -and
+            $match.Proof.Native -eq [IntPtr]101 -and $match.Proof.Role -ceq $selector.Role -and
+            $match.Proof.Name -ceq $name) $true
+        $reverse=Resolve-QualificationNamedSaveTypeMatch @($matchingSelector,$matchingLabel) $typeFilename
+        Assert-QualificationCase (Test-QualificationSameNamedSaveTypeProof $match.Proof $reverse.Proof) $true
+    }
+}
+$acceptedType=(Resolve-QualificationNamedSaveTypeMatch @($typeLabel,$typePane) $typeFilename).Proof
+foreach ($change in @(
+    @{Key='Name';Value='Save as type';Reason='uia-label-relationship-unverified'},
+    @{Key='Name';Value='save as type:';Reason='uia-label-relationship-unverified'},
+    @{Key='Label';Value='unrelated-label';Reason='uia-label-relationship-unverified'},
+    @{Key='Label';Value=$null;Reason='uia-label-relationship-unverified'},
+    @{Key='Node';Value='filename-pane';Reason='uia-distinct-members-unverified'},
+    @{Key='Node';Value='filename-label';Reason='uia-distinct-members-unverified'},
+    @{Key='Node';Value='type-label';Reason='uia-distinct-members-unverified'},
+    @{Key='Node';Value=$null;Reason='uia-distinct-members-unverified'},
+    @{Key='Eligible';Value=$false;Reason='uia-member-scope-unverified'},
+    @{Key='NativeHandle';Value=[IntPtr]::Zero;Reason='uia-native-handle-unverified'},
+    @{Key='NativeHandle';Value=[IntPtr]11;Reason='uia-native-handle-unverified'},
+    @{Key='NativeHandle';Value=[IntPtr]12;Reason='uia-native-handle-unverified'},
+    @{Key='NativeHandle';Value=101;Reason='uia-native-handle-unverified'},
+    @{Key='NativeHandle';Value=$null;Reason='uia-native-handle-unverified'},
+    @{Key='Role';Value='ControlType.Edit';Reason='uia-selector-missing'},
+    @{Key='Role';Value='ControlType.Custom';Reason='uia-selector-missing'},
+    @{Key='Role';Value='controltype.Pane';Reason='uia-selector-missing'})) {
+    $changed=$typePane.Clone(); $changed[$change.Key]=$change.Value
+    $result=Resolve-QualificationNamedSaveTypeMatch @($typeLabel,$changed) $typeFilename
+    Assert-QualificationCase ($null -eq $result.Proof) $true
+    Assert-QualificationCase $result.Reason $change.Reason
+}
+foreach ($change in @(
+    @{Key='Name';Value='PFM filename:';Reason='uia-label-relationship-unverified'},
+    @{Key='Node';Value='filename-pane';Reason='uia-distinct-members-unverified'},
+    @{Key='Node';Value='filename-label';Reason='uia-distinct-members-unverified'},
+    @{Key='Eligible';Value=$false;Reason='uia-member-scope-unverified'},
+    @{Key='Role';Value='ControlType.Custom';Reason='uia-label-missing'})) {
+    $changed=$typeLabel.Clone(); $changed[$change.Key]=$change.Value
+    $result=Resolve-QualificationNamedSaveTypeMatch @($changed,$typePane) $typeFilename
+    Assert-QualificationCase ($null -eq $result.Proof) $true
+    Assert-QualificationCase $result.Reason $change.Reason
+}
+$extra=$typePane.Clone(); $extra.Eligible=$false
+$decoy=@{Node='decoy';Name='Save as type:';Role='ControlType.Custom';Eligible=$true}
+foreach ($case in @(
+    @{Candidates=@($typeLabel,$typePane,$typeCombo);Reason='uia-selector-ambiguous'},
+    @{Candidates=@($typeLabel,$typePane,$extra);Reason='uia-selector-ambiguous'},
+    @{Candidates=@($typeLabel,$typeLabel,$typePane);Reason='uia-label-ambiguous'},
+    @{Candidates=@($typeLabel,$typePane,$typePane);Reason='uia-selector-ambiguous'},
+    @{Candidates=@($typeLabel,$typePane,$decoy);Reason='uia-distinct-members-unverified'},
+    @{Candidates=@($typeLabel);Reason='uia-selector-missing'},
+    @{Candidates=@($typePane);Reason='uia-label-missing'})) {
+    $result=Resolve-QualificationNamedSaveTypeMatch $case.Candidates $typeFilename
+    Assert-QualificationCase ($null -eq $result.Proof) $true
+    Assert-QualificationCase $result.Reason $case.Reason
+}
+Assert-QualificationCase ($null -eq (Resolve-QualificationNamedSaveTypeMatch @($typeLabel,$typePane) $null).Proof) $true
+Assert-QualificationCase (Test-QualificationSameNamedSaveTypeProof $null $null) $true
+Assert-QualificationCase (Test-QualificationSameNamedSaveTypeProof $acceptedType $null) $false
+Assert-QualificationCase (Test-QualificationSameNamedSaveTypeProof $null $acceptedType) $false
+foreach ($change in @(@{Key='Native';Value=[IntPtr]102},@{Key='Node';Value='replacement'},
+    @{Key='Label';Value='replacement'},@{Key='Role';Value='ControlType.ComboBox'},@{Key='Name';Value='Save as type'})) {
+    $changed=$acceptedType.Clone(); $changed[$change.Key]=$change.Value
+    Assert-QualificationCase (Test-QualificationSameNamedSaveTypeProof $changed $acceptedType) $false
+}
 $saveProof=[IntPtr[]]@(11,12,71,72)
 Assert-QualificationCase ([RustyAmdNrQaNative]::PickerSameNamedSaveProof($saveProof,$saveProof)) $true
 for ($i=0;$i -lt $saveProof.Length;$i++) {

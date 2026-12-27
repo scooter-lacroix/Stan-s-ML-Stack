@@ -4,6 +4,7 @@ import {chapter,controlRoom,guideControls,firstAnswerLink,guideSaveFailure as gu
 import {banner,esc,frameDiagnosticsPanel} from "./presentation.mjs";
 import {readTemporalSettings,refreshTemporalHelp,temporalControls,temporalMode} from "./temporal-controls.mjs";
 import {createLibrary,libraryFacts,libraryMarkup} from "./library-view.mjs";
+import {frameworkReviewPanel} from "./core-framework-review.mjs";
 
 const guideKey = "rusty-stack.windows-guide.v1";
 const graphicsId = "amd-nr-stage";
@@ -476,8 +477,11 @@ export function createWindowsNativeView({startup,invoke,channel,view,modal,activ
         description:"Find approved recipes, inspect local observations, and review changes on this Windows PC.",
         searchLabel:"Search native components",query,
         extras:'<span id="library-native-action"></span>',
-        context:'<div id="library-native-context"></div><div id="native-operation"></div>',
+        context:'<div id="library-native-context"></div><div id="native-operation"></div>'
+          +(startup&&Object.hasOwn(startup,"frameworkReview")?'<div id="native-framework-review"></div>':''),
       });
+      const frameworkSlot=view.querySelector("#native-framework-review");
+      if(frameworkSlot)frameworkSlot.append(frameworkReviewPanel(view.ownerDocument,startup.frameworkReview,"windows"));
       nativeLibrary=createLibrary(view,nativeRecipeDetails);
       nativeLibrary.replace(items,null);
     } else {

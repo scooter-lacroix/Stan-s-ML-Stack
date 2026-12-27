@@ -324,6 +324,38 @@ try {
     try { return await api("GET","/status",undefined,700); }
     catch { return null; }
   },"the loopback WebDriver");
+  if(process.env.RUSTY_QA_ROUTE_ABLATION_ONLY==="1"){
+    const output=path.join(out,"native-route-ablation.json");
+    let report;
+    try {
+      const {openRouteProvenance}=await import("./native-route-host.mjs");
+      const {runNativeRouteAblation}=await import("./native-route-ablation.mjs");
+      const provenance=openRouteProvenance({appRun});
+      report=await runNativeRouteAblation({
+        open:openPackagedSession,close:closePackagedSession,execute:execution,
+        executeAsync:script=>api("POST","/session/"+id+"/execute/async",{script,args:[]}),
+        navigate,park:parkPointer,xdo,provenance,
+        prepare:async(surface,{win})=>{
+          await resize(win,1600,960);
+          if(surface==="simple"){
+            await api("POST","/session/"+id+"/url",{url:"about:blank"});
+            assert.equal(await execution("return location.href;"),"about:blank");
+            await execution(installSimpleInteractivePage);
+          }
+          parkPointer();
+        }
+      });
+    } catch(error) {
+      // Never retry with different guards or let a diagnostic replace the
+      // uploaded stock evidence. OS read failures are named without paths.
+      report={schemaVersion:1,status:"unqualified",scope:"diagnostic only; stock gate unchanged",
+        sourceCommit:process.env.GITHUB_SHA,reason:error?.code&&error.code!=="ERR_ASSERTION"?
+          "Ordinary witness unavailable ("+String(error.code).slice(0,40)+").":
+          String(error?.message??error).slice(0,300)};
+    }
+    await writeFile(output,JSON.stringify(report,null,2)+"\n");
+    console.log("Native route-ablation diagnostic: "+report.status+" (stock gate unchanged).");
+  } else {
   const {pid,win} = await openPackagedSession();
   await resize(win,1600,960);
   parkPointer();
@@ -703,6 +735,7 @@ try {
   }
 
   console.log("Verified real native AppImage, 12 screenshots, including actual library inspectors at all three sizes, responsive layout, catalog search, keyboard focus, guide navigation, native workbench scrolling and genuine bench --list through the host.");
+  }
 } finally {
   if (id) await api("DELETE","/session/" + id,undefined,5000).catch(error => console.error(error.message));
   driver.kill("SIGTERM");

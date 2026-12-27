@@ -261,3 +261,35 @@ fn actual_cpython_venv_layout_can_be_inspected_without_importing_packages() {
     );
     assert_eq!(before, b"Name: mpi4py\nVersion: 4.1.2\n");
 }
+
+#[test]
+fn published_triton_rocm_distribution_counts_as_metadata_not_runtime_readiness() {
+    let home = tempfile::tempdir().unwrap();
+    let sites = environment(&home.path().join(STACK).join("global"));
+    record(
+        &sites,
+        "triton_rocm-3.8.0",
+        "Name: triton-rocm\nVersion: 3.8.0\n",
+    );
+    assert_eq!(
+        state(&python_environments(home.path()).0, "triton"),
+        (&State::Observed, Some("3.8.0"))
+    );
+    let wire = serde_json::to_value(scan_core_components(home.path())).unwrap();
+    assert_eq!(wire["frameworkReview"]["catalogTriton"], "3.7.0");
+    assert_eq!(
+        wire["frameworkReview"]["candidates"][0]["runtimeVerified"],
+        false
+    );
+    assert_eq!(
+        wire["frameworkReview"]["candidates"][0]["installAvailable"],
+        false
+    );
+    // A second recognized representation remains ambiguous; never prefer
+    // the newer/AMD-named one or infer that either is suitable.
+    record(&sites, "triton-3.7.0", "Name: triton\nVersion: 3.7.0\n");
+    assert_eq!(
+        state(&python_environments(home.path()).0, "triton"),
+        (&State::Unverified, None)
+    );
+}

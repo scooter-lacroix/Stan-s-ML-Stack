@@ -14,7 +14,7 @@ const MAX_DIRECTORY_ENTRIES: usize = 4096;
 const MAX_METADATA: u64 = 128 * 1024;
 const PACKAGES: [(&str, &[&str]); 5] = [
     ("pytorch", &["torch"]),
-    ("triton", &["triton", "pytorch-triton-rocm"]),
+    ("triton", &["triton", "pytorch-triton-rocm", "triton-rocm"]),
     ("mpi4py", &["mpi4py"]),
     ("deepspeed", &["deepspeed"]),
     (
@@ -83,6 +83,7 @@ pub struct CoreInventory {
     managed_default: Environment,
     desktop_workspace: Environment,
     mpi_workspace: Environment,
+    framework_review: Option<crate::catalog::core_framework::CoreFrameworkReview>,
 }
 
 /// Scope matches the canonical CLI global and the app's named workspace.
@@ -103,6 +104,7 @@ pub fn scan_core_components(home: &Path) -> CoreInventory {
         managed_default,
         desktop_workspace,
         mpi_workspace,
+        framework_review: crate::catalog::core_framework::framework_review(crate::Host::Linux),
     }
 }
 

@@ -76,6 +76,8 @@ pub struct ComponentRecipe {
 pub struct Descriptor {
     pub schema: u8,
     pub components: Vec<&'static ComponentRecipe>,
+    #[serde(rename = "frameworkReview")]
+    pub framework_review: Option<crate::catalog::core_framework::CoreFrameworkReview>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -287,6 +289,9 @@ pub fn descriptor() -> Option<Descriptor> {
         Some(Descriptor {
             schema: 1,
             components: installer::recipes().collect(),
+            framework_review: crate::catalog::core_framework::framework_review(
+                crate::Host::Windows,
+            ),
         })
     }
     #[cfg(not(windows))]
