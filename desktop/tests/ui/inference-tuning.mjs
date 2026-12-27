@@ -67,6 +67,32 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
             requestTokensPerSecond:distribution(640),prefillTokensPerSecond:null,decodeTokensPerSecond:null},
           workerPeakRssBytes:17*1048576,comparable:true
         }))};
+      if(fixture.benchmarkHistoryCompareFixture){
+        // Exact synthetic historical wire records; independent observations,
+        // no real benchmark. Keep the existing default archive fixtures intact.
+        const explicit=threads=>({settings:[{parameter:"cpuThreads",value:threads},{parameter:"gpuLayers",value:0}]});
+        report.target.id="native-"+n.toString(16).repeat(64);
+        report.target.observedSlotContextTokens=1024;
+        report.target.modelTrainingContextTokens=2048;
+        if(n!==6){
+          report.target.baseline=explicit(8);
+          for(const [index,c] of report.cases.entries())c.profile=explicit(index===1?4:8);
+        }
+        if(n===7)report.target.fingerprint={...report.target.fingerprint,hardwareSha256:"f".repeat(64)};
+        const summarize=values=>{
+          const sorted=values.filter(v=>v!==null).sort((a,b)=>a-b),mid=Math.floor(sorted.length/2);
+          return sorted.length?{count:sorted.length,min:sorted[0],max:sorted.at(-1),median:
+            sorted.length%2?sorted[mid]:(sorted[mid-1]+sorted[mid])/2}:null;
+        };
+        report.cases.forEach((c,index)=>{
+          const durations=n===8&&index===2?[210,220,230]:[90+n+index,100+n+index,110+n+index];
+          c.samples=durations.map((elapsedMs,i)=>({promptTokens:128,generatedTokens:64,elapsedMs,
+            firstOutputMs:i===1?null:10+i,firstTokenMs:null,requestTokensPerSecond:64000/elapsedMs,
+            prefillTokensPerSecond:null,decodeTokensPerSecond:null}));
+          c.summary=Object.fromEntries(Object.keys(c.summary).map(key=>[key,summarize(c.samples.map(v=>v[key]))]));
+          if(n===8&&index===1)c.workerPeakRssBytes=null;
+        });
+      }
       return {version:1,archiveId,recordedMs,cleanupConfirmed:n!==10,report};
     }
     function benchmarkPage(before){
@@ -1230,6 +1256,14 @@ async function verifyPersistentBenchmarkHistory() {
       assert.equal(await heading.evaluate(node=>node===document.activeElement),true);
       assert.equal(await apply.count(),1);
       await accessible(page,"second saved benchmark history");
+      // Old default-profile archives stay independently inspectable but
+      // cannot be paired; their comparison cannot replace live Apply.
+      await history.getByRole("button",{name:"Select receipt 2 for comparison",exact:true}).press("Enter");
+      await history.getByRole("button",{name:"Select receipt 3 for comparison",exact:true}).press("Enter");
+      await history.getByRole("button",{name:"Compare selected receipts",exact:true}).press("Enter");
+      await history.getByText(/missing\/default or unsupported recorded settings/).waitFor();
+      assert.equal(await history.locator(".tuning-history-paired-case").count(),0);
+      assert.equal(await apply.count(),1);assert.equal(await page.evaluate(()=>window.tuningFixture.profilePreviews.length),0);
       await page.evaluate(()=>{window.tuningFixture.benchmarkHistoryMalformed=true;});
       await history.getByRole("button",{name:"Refresh benchmark history",exact:true}).press("Enter");
       await history.getByText(/history could not be read/).waitFor();
@@ -1245,6 +1279,105 @@ async function verifyPersistentBenchmarkHistory() {
       await history.getByText(/8 reports shown/).waitFor();
       assert.equal(await page.evaluate(()=>window.tuningFixture.calls.filter(command=>command==="inference_tuning_run").length),1);
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth===document.documentElement.clientWidth),true);
+    }finally{await page.close();}
+  }
+}
+
+async function verifySavedBenchmarkComparison() {
+  for(const width of [600,1440]){
+    const native="native-"+"b".repeat(64),page=await open(width,false,"healthy",[[native,1024,{observedSlotContextTokens:null,modelTrainingContextTokens:null}]]);
+    try{
+      const history=page.locator("#tuning-history"),summary=history.locator(":scope > summary"),
+        controls=history.locator("[data-history-compare-controls]"),comparison=history.locator("[data-history-compare-result]"),
+        select=n=>history.getByRole("button",{name:"Select receipt "+n+" for comparison",exact:true}),
+        compare=history.getByRole("button",{name:"Compare selected receipts",exact:true}),
+        refresh=history.getByRole("button",{name:"Refresh benchmark history",exact:true}),
+        status=history.locator("[data-history-compare-status]");
+      await model(page).waitFor();
+      await page.evaluate(()=>{window.tuningFixture.benchmarkHistoryCompareFixture=true;});
+      await summary.press("Enter");
+      await history.getByRole("button",{name:"Load benchmark history",exact:true}).press("Enter");
+      await history.getByText(/8 reports shown/).waitFor();
+      const before=await page.evaluate(()=>window.tuningFixture.calls.slice());
+      await select(2).evaluate(node=>node.click());
+      assert.equal(await select(2).getAttribute("aria-pressed"),"false");
+      assert.equal(await compare.getAttribute("aria-disabled"),"true");
+      await select(2).press("Enter");assert.equal(await select(2).evaluate(node=>node===document.activeElement),true);
+      await select(3).press("Space");assert.equal(await select(3).evaluate(node=>node===document.activeElement),true);
+      assert.equal(await select(2).getAttribute("aria-pressed"),"true");
+      assert.equal(await select(3).getAttribute("aria-pressed"),"true");
+      assert.equal(await select(4).getAttribute("aria-disabled"),"true");
+      assert.match(await status.textContent(),/A: receipt 2 · B: receipt 3/);
+      await compare.evaluate(node=>node.click());assert.equal(await comparison.isVisible(),false);
+      await compare.press("Enter");
+      const heading=comparison.getByRole("heading",{name:"Saved benchmark comparison",exact:true});
+      await heading.waitFor();assert.equal(await heading.evaluate(node=>node===document.activeElement),true);
+      await comparison.getByText("Matching recorded conditions only; separate historical observations.",{exact:true}).waitFor();
+      await comparison.getByText(/Different stopped-service generations/).waitFor();
+      await comparison.getByText(/starting and repeat baseline ranges do not overlap/).waitFor();
+      assert.equal(await comparison.locator(".tuning-history-paired-case").count(),3);
+      assert.equal(await comparison.getByText("Time to first observed token",{exact:true}).count(),6);
+      assert.equal(await comparison.getByText("Not observed",{exact:true}).count(),6);
+      assert.equal(await comparison.getByText("Attributed VRAM",{exact:true}).count(),6);
+      assert.equal(await comparison.locator("button,[data-tuning-action],[data-tuning-profile-candidate]").count(),0);
+      await comparison.locator("summary").filter({hasText:"Recorded identity for A"}).press("Enter");
+      assert.equal(await comparison.locator("code").filter({hasText:/benchmark-00000001700000000009-/}).count(),1);
+      await comparison.locator("summary").filter({hasText:"Recorded identity for A"}).press("Enter");
+      await history.getByRole("button",{name:"Inspect benchmark receipt 2",exact:true}).press("Enter");
+      await history.getByRole("heading",{name:"Historical benchmark details",exact:true}).waitFor();
+      assert.equal(await comparison.isVisible(),true);
+      await accessible(page,"paired saved benchmark receipts "+width);
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth===document.documentElement.clientWidth),true);
+      assert.deepEqual(await page.evaluate(()=>window.tuningFixture.calls),before,"Pairing and existing inspection make no IPC calls");
+
+      await select(3).press("Enter");assert.equal(await comparison.isVisible(),false);
+      await select(4).click();
+      await compare.press("Enter");
+      await comparison.getByText("Recorded visible hardware-scope fingerprint differs.",{exact:true}).waitFor();
+      assert.equal(await comparison.locator(".tuning-history-paired-case").count(),0);
+
+      // An errored refresh retires the pair and cannot re-enable it on the
+      // retained old inspector. Only an admitted new page restores selection.
+      await page.evaluate(()=>{window.tuningFixture.benchmarkHistoryMalformed=true;});
+      await refresh.press("Enter");
+      await history.getByText(/history could not be read/).waitFor();
+      assert.equal(await comparison.isVisible(),false);
+      assert.equal(await compare.getAttribute("aria-disabled"),"true");
+      assert.equal(await select(2).getAttribute("aria-disabled"),"true");
+      await history.getByRole("heading",{name:"Historical benchmark details",exact:true}).waitFor();
+      await page.evaluate(()=>{window.tuningFixture.benchmarkHistoryMalformed=false;window.tuningFixture.benchmarkHistoryHold=true;});
+      await refresh.press("Enter");
+      await page.waitForFunction(()=>window.tuningFixture.benchmarkHistoryWaiting());
+      const outside=page.getByRole("button",{name:"Review benchmark",exact:true});
+      await outside.focus();await page.evaluate(()=>window.tuningFixture.releaseBenchmarkHistory());
+      await history.getByText(/8 reports shown/).waitFor();
+      assert.equal(await outside.evaluate(node=>node===document.activeElement),true);
+      assert.equal(await select(2).getAttribute("aria-pressed"),"false");
+      await select(2).press("Enter");await select(3).press("Enter");await compare.press("Enter");
+      await heading.waitFor();
+      await summary.press("Enter");assert.equal(await comparison.isVisible(),false);
+      await summary.press("Enter");assert.equal(await select(2).getAttribute("aria-pressed"),"false");
+      assert.equal(await compare.getAttribute("aria-disabled"),"true");
+
+      await select(2).press("Enter");await select(3).press("Enter");await compare.press("Enter");
+      await history.getByRole("button",{name:"Next history page",exact:true}).press("Enter");
+      await history.getByText(/2 reports shown/).waitFor();
+      assert.equal(await comparison.isVisible(),false);
+      assert.equal(await compare.getAttribute("aria-disabled"),"true");
+      assert.equal(await select(1).getAttribute("aria-pressed"),"false");
+      await history.getByRole("button",{name:"Previous history page",exact:true}).press("Enter");
+      await history.getByText(/8 reports shown/).waitFor();
+      await select(2).press("Enter");await select(3).press("Enter");await compare.press("Enter");
+      await page.evaluate(()=>{window.tuningFixture.benchmarkHistoryHold=true;});
+      await refresh.press("Enter");await page.waitForFunction(()=>window.tuningFixture.benchmarkHistoryWaiting());
+      await page.evaluate(()=>{window.tuningFixture.scope("different recorded target");window.tuningFixture.scope(undefined);
+        window.tuningFixture.releaseBenchmarkHistory();});
+      await history.getByText("No history loaded.",{exact:true}).waitFor();
+      assert.equal(await controls.isVisible(),false);
+      assert.equal(await comparison.isVisible(),false);
+      assert.equal(await select(2).count(),0);
+      assert.equal(await page.evaluate(()=>window.tuningFixture.calls.some(command=>
+        ["inference_tuning_run","inference_tuning_preview","inference_tuning_profile_apply","inference_tuning_profile_preview"].includes(command))),false);
     }finally{await page.close();}
   }
 }
@@ -1761,6 +1894,7 @@ try {
   await verifyProfileRunOwnership();
   await verifyRetainedBenchmarkEvidence();
   await verifyPersistentBenchmarkHistory();
+  await verifySavedBenchmarkComparison();
   await verifyMeasuredAdvisory();
   await verifyIndependentEvaluation();
   await verifyEvaluationRouteAdmission();

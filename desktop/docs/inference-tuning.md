@@ -40,3 +40,33 @@ The result identifies the highest observed output rate among those tested profil
 Exercise real renderer controls with trusted keyboard and pointer actions: empty inventory, unsupported knobs/context, preview/cancel/no execution, sequential apply and revert, failure or race after fingerprint changes, disabled conflicting buttons, committed profile evidence in fresh owned launch. Test deterministic synthetic fixes at narrow and wide viewport, with actual focus restoration and reduced motion. Backend fixtures assert bounds, malformed/ambiguous timing, shortened generation, unchanged user service and order/cleanup. Any genuine CPU/GPU result must name exact model/runtime/device and record unsupported metrics/precision. A fixture, installed browser, or loopback fixture is not a hardware qualification.
 
 API references for protocol interpretation (not approval to use upstream binaries): [llama.cpp endpoint contract](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) and [vLLM per-request metrics](https://docs.vllm.ai/en/latest/features/per_request_metrics/). Exact deployed fork/version must independently prove these fields. Where neither does, corresponding rates remain unavailable.
+
+### Compare saved benchmark runs
+
+In Benchmark & Tune, load the local history and select two distinct receipts
+on the current page, then choose **Compare selected receipts**. A/B refer to
+your selection order and archive identifiers, not the potentially reused live
+run identifiers. The original Inspect receipt action remains available. The
+comparison uses only already loaded records and clears when the page is read
+again (even if the read fails), the history closes, or its scope/visit changes.
+
+To pair observations, both historical receipts must contain complete,
+cleanup-confirmed comparable measurements with the same recorded model
+receipt and file bytes, runtime digest, visible hardware-scope and GPU launch
+environment digests, recorded captions, contexts, exact workload fields and
+ordered case profiles, and explicit recorded CPU threads and GPU layers. A
+missing/default setting, declined or shortened run, unconfirmed cleanup,
+retired override, or other mismatch is identified without combining its
+numbers. Matching fields do not establish identical physical hardware,
+benchmark code, fixed input contents, boot/thermal conditions, or current
+scope. Different stopped-service generations are disclosed.
+
+The paired cases show each independent observed end-to-end request output
+range and sample count, optional observed first token/text timings with
+separate counts, and historical worker peak RSS (which can include shared
+pages). Missing timings or RAM observations remain unknown; physical VRAM
+was not measured. Starting/repeat baseline separation is flagged, and
+baseline-only receipts have no drift check. Nothing claims a controlled
+speedup, statistical confidence, rank, recommended profile, current model fit,
+or hardware qualification. The existing live review/apply authority is
+unchanged and no additional IPC is required for choosing or comparing.

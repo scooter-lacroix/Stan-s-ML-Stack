@@ -66,3 +66,17 @@
 #tuning-history [data-history-detail] {border-block-start:1px solid var(--line);padding-block-start:.75rem;overflow-wrap:anywhere}
 #tuning-history [tabindex="-1"] {scroll-margin-block-start:.85rem}
 #tuning-history button[aria-disabled="true"] {cursor:not-allowed}
+
+/* Pair only two explicitly chosen, immutable observations. */
+.tuning-history-compare{margin-block:.65rem;border-block-start:1px solid var(--line);padding-block-start:.65rem;overflow-wrap:anywhere}
+.tuning-history-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.65rem;margin-block:.5rem}
+.tuning-history-provenance,.tuning-history-paired-case .tuning-history-pair>div{min-inline-size:0;border:1px solid var(--line);border-radius:5px;padding:.55rem .68rem}
+.tuning-history-provenance h4,.tuning-history-paired-case h4,.tuning-history-paired-case h5{margin-block:0 .35rem}
+.tuning-history-paired-case{border-block-start:1px solid var(--line);padding-block:.65rem}
+.tuning-history-paired-case dl{display:grid;gap:.35rem;margin:0}
+.tuning-history-paired-case dd{margin:0;overflow-wrap:anywhere;font-weight:600}
+.tuning-history-paired-case dd small{display:block;color:var(--muted);font-weight:400}
+.tuning-history-paired-case dt{color:var(--muted)}
+#tuning-history [data-benchmark-history="select-compare"][aria-pressed="true"]{border-color:var(--purple);color:var(--purple)}
+@media(max-width:700px){.tuning-history-pair{grid-template-columns:minmax(0,1fr)}}
+@media(forced-colors:active){#tuning-history [data-benchmark-history="select-compare"][aria-pressed="true"]{border-color:Highlight;color:LinkText}}

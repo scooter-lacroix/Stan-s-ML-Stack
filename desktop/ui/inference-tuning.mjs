@@ -1,6 +1,6 @@
 import {esc} from "./text.mjs";
 import {createModelEvaluation} from "./inference-eval.mjs";
-import {createTuningHistory,historyStorageMessage} from "./tuning-history.mjs";
+import {createTuningHistory,decodeHistoryPage,historyStorageMessage} from "./tuning-history.mjs";
 import {decodeOptimizationHint,supportsOptimizationHandoff} from "./model-context-handoff.mjs";
 
 const limit = {promptTokens:[16,8192],generateTokens:[1,512],repeats:[2,5]};
@@ -529,6 +529,170 @@ export function liveAdvisoryMarkup(advice,workload) {
     '<div id="tuning-advisory-action"></div></div>';
 }
 
+
+// Two distinct native archive rows, not live run IDs. This is deliberately
+// stricter than historical inspection; a valid old report can lack the
+// explicit settings or complete evidence needed to pair observations.
+const historyMismatchLabels=Object.freeze({
+  invalidReceipt:"The two distinct saved receipts could not be verified.",
+  cleanup:"Worker cleanup was not confirmed for both receipts.",
+  incomplete:"Both reports must contain complete, comparable samples for every recorded case.",
+  retiredProfile:"One report withdrew its previous session profile at recording.",
+  unknownProfile:"One or more profiles have missing/default or unsupported recorded settings; exact explicit CPU threads and GPU layers are required.",
+  model:"Model receipt identity or exact recorded file bytes differ.",
+  runtime:"Runtime archive fingerprint differs.",
+  hardware:"Recorded visible hardware-scope fingerprint differs.",
+  environment:"Recorded GPU launch-environment fingerprint differs.",
+  captions:"Recorded model, runtime or device descriptions differ.",
+  context:"Recorded requested/previous/declared context or actual worker-reported slot differs.",
+  workload:"Recorded pattern, prompt/output counts or repeat count differ.",
+  roster:"Recorded baseline and ordered test-case profiles or parameter choices differ."
+});
+function explicitArchivedProfile(profile) {
+  return nativeProfileShape(profile,"llamaCpp")&&profile.settings.length===2&&
+    profile.settings.some(row=>row.parameter==="cpuThreads")&&profile.settings.some(row=>row.parameter==="gpuLayers");
+}
+function sameArchivedProfile(a,b) {
+  return explicitArchivedProfile(a)&&explicitArchivedProfile(b)&&
+    a.settings.every((row,index)=>row.parameter===b.settings[index].parameter&&row.value===b.settings[index].value);
+}
+function archivedTargetShape(target) {
+  if(!usableTarget(target)||target.backend!=="llamaCpp"||target.id.length!==71||
+     !/^native-[a-f0-9]{64}$/.test(target.id)||!exactNativeKeys(target.fingerprint,fingerprints)||
+     !fingerprints.every(k=>target.fingerprint[k].length===64&&digest(target.fingerprint[k]))||
+     ![target.model,target.runtime,target.device].every(v=>v.trim()===v&&!/[\p{Cc}]/u.test(v))||
+     ![target.observedSlotContextTokens,target.modelTrainingContextTokens].every(v=>v===null||validContext(v,1))||
+     !nativeProfileShape(target.baseline,"llamaCpp")||target.parameters.length>1)return false;
+  if(!target.parameters.length)return true;
+  const [option]=target.parameters,threads=target.baseline.settings.find(row=>row.parameter==="cpuThreads")?.value;
+  return exactNativeKeys(option,["parameter","values"])&&option.parameter==="cpuThreads"&&
+    option.values.length>=2&&option.values.length<=4&&new Set(option.values).size===option.values.length&&
+    option.values.includes(threads)&&option.values.every(v=>nativeParameterValue("llamaCpp","cpuThreads",v)&&v<=threads);
+}
+function archivedProfileRoster(report) {
+  if(!explicitArchivedProfile(report.target.baseline)||!report.cases.every(entry=>explicitArchivedProfile(entry.profile)))return false;
+  const baseline=report.target.baseline,option=report.target.parameters[0],threads=baseline.settings.find(row=>row.parameter==="cpuThreads").value;
+  return report.cases.every(entry=>{
+    if(entry.kind!=="candidate")return sameArchivedProfile(entry.profile,baseline);
+    const chosen=entry.profile.settings.find(row=>row.parameter==="cpuThreads").value;
+    return option?.values.includes(chosen)&&chosen<threads&&sameArchivedProfile(entry.profile,
+      {settings:baseline.settings.map(row=>row.parameter==="cpuThreads"?{...row,value:chosen}:row)});
+  });
+}
+function observedDistribution(values) {
+  if(!values.length)return null;
+  const sorted=[...values].sort((a,b)=>a-b),middle=Math.floor(sorted.length/2);
+  return {count:sorted.length,min:sorted[0],max:sorted.at(-1),median:
+    sorted.length%2?sorted[middle]:(sorted[middle-1]+sorted[middle])/2};
+}
+function archivedObservation(entry) {
+  // The admitted report already corroborates each summary against raw
+  // samples. Recompute request rate directly from actual output / elapsed
+  // time and retain independently observed optional counts, never fill zero.
+  return {output:observedDistribution(entry.samples.map(s=>s.generatedTokens*1000/s.elapsedMs)),
+    firstToken:observedDistribution(entry.samples.map(s=>s.firstTokenMs).filter(v=>v!==null)),
+    firstText:observedDistribution(entry.samples.map(s=>s.firstOutputMs).filter(v=>v!==null)),
+    workerPeakRssBytes:peakRss(entry)?entry.workerPeakRssBytes:null};
+}
+function archivePairRow(row) {
+  const runId=row?.report?.id;
+  if(typeof row?.archiveId!=="string"||row.archiveId.length!==63||typeof runId!=="string"||
+     runId.length>27||runId.trim()!==runId||!/^tuning-[1-9][0-9]*$/.test(runId)||
+     BigInt(runId.slice(7))>18446744073709551615n)return false;
+  return decodeHistoryPage({reports:[row],before:null,excludedReceipts:0,storedRecords:1,capacity:128},validHistoricalReport)!==null;
+}
+export function compareSavedBenchmarks(a,b) {
+  try{
+    if(!archivePairRow(a)||!archivePairRow(b)||a.archiveId===b.archiveId)
+      return {state:"unavailable",reasons:["invalidReceipt"],receipts:[]};
+    const receipts=[a,b],reports=receipts.map(row=>row.report),[ra,rb]=reports,[ta,tb]=reports.map(r=>r.target);
+    if(!reports.every(r=>archivedTargetShape(r.target)&&r.cases.every(entry=>nativeProfileShape(entry.profile,"llamaCpp"))))
+      return {state:"unavailable",reasons:["invalidReceipt"],receipts:[]};
+    const issues=[];
+    const flag=(condition,reason)=>{if(condition)issues.push(reason);};
+    flag(receipts.some(row=>row.cleanupConfirmed!==true),"cleanup");
+    flag(reports.some(r=>r.cancelled||!r.cases.every(entry=>completeCase(entry,r.workload)&&
+      entry.effectiveContextTokens===r.cases[0].effectiveContextTokens)),"incomplete");
+    flag(reports.some(r=>r.invalidatedProfile),"retiredProfile");
+    const explicit=reports.every(archivedProfileRoster);
+    flag(!explicit,"unknownProfile");
+    flag(ta.fingerprint.modelReceiptSha256!==tb.fingerprint.modelReceiptSha256||ta.modelFileBytes!==tb.modelFileBytes,"model");
+    flag(ta.fingerprint.runtimeSha256!==tb.fingerprint.runtimeSha256,"runtime");
+    flag(ta.fingerprint.hardwareSha256!==tb.fingerprint.hardwareSha256,"hardware");
+    flag(ta.fingerprint.environmentSha256!==tb.fingerprint.environmentSha256,"environment");
+    flag(["model","runtime","device"].some(key=>ta[key]!==tb[key]),"captions");
+    flag(!sameContext(ta,tb)||ra.cases[0].effectiveContextTokens!==rb.cases[0].effectiveContextTokens,"context");
+    flag(!workloadMatches(ra.workload,rb.workload),"workload");
+    flag(explicit&&(!sameArchivedProfile(ta.baseline,tb.baseline)||ta.parameters.length!==tb.parameters.length||
+      ta.parameters.some((option,index)=>{const other=tb.parameters[index];return option.parameter!==other.parameter||
+        option.values.length!==other.values.length||option.values.some((v,i)=>v!==other.values[i]);})||
+      ra.cases.length!==rb.cases.length||ra.cases.some((entry,index)=>entry.kind!==rb.cases[index].kind||
+        !sameArchivedProfile(entry.profile,rb.cases[index].profile))),"roster");
+    if(issues.length)return {state:"unavailable",reasons:issues,receipts};
+    const pairs=ra.cases.map((entry,index)=>({kind:entry.kind,profile:entry.profile,
+      observed:[archivedObservation(entry),archivedObservation(rb.cases[index])]}));
+    const drift=[0,1].map(i=>{
+      if(pairs.length===1)return null;
+      const first=pairs[0].observed[i].output,last=pairs.at(-1).observed[i].output;
+      return first.min>last.max||last.min>first.max;
+    });
+    return {state:"recordedMatch",receipts,pairs,drift,workload:ra.workload,
+      effectiveContextTokens:ra.cases[0].effectiveContextTokens,sameGeneration:ta.id===tb.id};
+  }catch{return {state:"unavailable",reasons:["invalidReceipt"],receipts:[]};}
+}
+function archivedCompareProvenance(row,slot) {
+  const t=row.report.target;
+  const tokens=value=>value===null?"Not recorded":number(value)+" tokens";
+  const context=(label,value)=>'<div><dt>'+label+'</dt><dd>'+tokens(value)+'</dd></div>';
+  return '<div class="tuning-history-provenance"><h4>Receipt '+slot+' · '+esc(new Date(row.recordedMs).toLocaleString())+'</h4>'+
+    '<p>'+esc(t.model)+' · '+esc(t.runtime)+'</p><p>'+esc(t.device)+' · '+
+    (row.cleanupConfirmed?"Cleanup confirmed at recording":"Cleanup not confirmed at recording")+'</p>'+
+    '<details><summary>Recorded identity for '+slot+'</summary><dl class="tuning-metrics">'+
+    '<div><dt>Archive ID</dt><dd><code>'+esc(row.archiveId)+'</code></dd></div>'+
+    '<div><dt>Stopped-service generation</dt><dd><code>'+esc(t.id)+'</code></dd></div>'+
+    '<div><dt>Model file bytes</dt><dd>'+number(t.modelFileBytes)+' bytes</dd></div>'+
+    context("Recorded requested launch context",t.maxContextTokens)+
+    context("Recorded prior worker slot",t.observedSlotContextTokens)+
+    context("Recorded GGUF training context",t.modelTrainingContextTokens)+
+    fingerprints.map(key=>'<div><dt>'+fingerprintLabels[key]+'</dt><dd><code>'+esc(t.fingerprint[key])+'</code></dd></div>').join("")+
+    '</dl></details></div>';
+}
+export function renderSavedBenchmarkComparison(a,b) {
+  const result=compareSavedBenchmarks(a,b);
+  const title='<h3 tabindex="-1">Saved benchmark comparison</h3>';
+  const provenance=result.receipts.length?'<div class="tuning-history-pair">'+result.receipts.map((row,index)=>
+    archivedCompareProvenance(row,index===0?"A":"B")).join("")+'</div>':"";
+  if(result.state!=="recordedMatch")return title+provenance+
+    '<p class="quiet"><strong>These saved receipts cannot be paired as matching recorded observations.</strong> Their original details remain separately inspectable.</p>'+
+    '<ul>'+result.reasons.map(reason=>'<li>'+esc(historyMismatchLabels[reason])+'</li>').join("")+'</ul>';
+  const format=(distribution,unit)=>distribution?
+    valueOf(distribution.median,unit)+' median <small>'+valueOf(distribution.min,unit)+' to '+valueOf(distribution.max,unit)+
+      ' · '+distribution.count+' observed samples</small>':"Not observed";
+  const measure=(label,value)=>'<div><dt>'+label+'</dt><dd>'+value+'</dd></div>';
+  const columns=pairs=>pairs.map(({kind,profile,observed})=>
+    '<article class="tuning-history-paired-case"><h4>'+esc(cases[kind])+' · '+esc(settings(profile))+'</h4>'+
+    '<div class="tuning-history-pair">'+observed.map((reading,index)=>
+      '<div><h5>Receipt '+(index===0?"A":"B")+'</h5><dl>'+
+      measure("End-to-end request output",format(reading.output,"tok/s"))+
+      measure("Time to first observed token",format(reading.firstToken,"ms"))+
+      measure("Time to first streamed text",format(reading.firstText,"ms"))+
+      measure("Worker peak RSS",reading.workerPeakRssBytes===null?"Not measured":
+        valueOf(reading.workerPeakRssBytes,"MiB")+' <small>'+number(reading.workerPeakRssBytes)+' bytes; may include shared pages</small>')+
+      measure("Attributed VRAM","Not measured")+'</dl></div>').join("")+'</div></article>').join("");
+  const w=result.workload;
+  return title+provenance+'<p><strong>Matching recorded conditions only; separate historical observations.</strong></p>'+
+    '<p>'+esc(w.pattern)+' · '+number(w.promptTokens)+' prompt tokens · '+number(w.generateTokens)+' output tokens · '+
+    number(w.repeats)+' repeats per case · '+number(result.effectiveContextTokens)+' worker-reported context tokens per slot.</p>'+
+    '<p class="quiet">'+(result.sameGeneration?"Same recorded stopped-service generation.":"Different stopped-service generations.")+
+    ' The model/runtime and recorded scope fingerprints match, not independently measured physical hardware. Fixed input digests, benchmark code revision, boot/thermal state and current scope were not established by these receipts.</p>'+
+    (result.drift[0]===null?'<p class="quiet">Baseline-only receipts; no repeat baseline to assess drift.</p>':
+      result.drift.some(Boolean)?'<p class="quiet"><strong>Baseline drift:</strong> '+result.drift.map((v,i)=>v?"Receipt "+(i===0?"A":"B"):"").filter(Boolean).join(" and ")+
+      ' starting and repeat baseline ranges do not overlap. Do not infer a performance change.</p>':
+      '<p class="quiet">Each receipt’s starting and repeat baseline ranges overlap; that does not establish statistical repeatability.</p>')+
+    columns(result.pairs)+'<p class="quiet">'+(w.generateTokens===1?"One-token requests do not measure sustained throughput. ":"")+
+    'Displayed rates are rounded; equal displayed values are not evidence of equivalence. Worker RSS is a historical process peak, not allocated system RAM or VRAM. No controlled speedup, statistical confidence, rank, recommendation, current model fit or hardware qualification follows. No settings will change.</p>';
+}
+
 export function renderHistoricalReport(row,ordinal) {
   const receipt=row.report;
   const readings=caseEvidence(receipt).map(reading=>row.cleanupConfirmed?reading:
@@ -615,7 +779,8 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   const evaluationContext=()=>({target:target()??evaluationOnly,evaluationOnly:evaluationOnly!==null,
     blocked:context.blocked||busy()||review!==null});
   const evaluation=createModelEvaluation({invoke,channel,announce,changed:()=>{sync();changed();}});
-  const history=createTuningHistory({invoke,validateReport:validHistoricalReport,renderReport:renderHistoricalReport});
+  const history=createTuningHistory({invoke,validateReport:validHistoricalReport,renderReport:renderHistoricalReport,
+    renderComparison:renderSavedBenchmarkComparison});
   const activity=()=>run||evaluation.activity()?"benchmark":pending?.kind==="apply"?"profile":null;
   const refresh=()=>action("refresh","Refresh eligible models");
   const get = name=>mount?.root.querySelector("#tuning-"+name);
