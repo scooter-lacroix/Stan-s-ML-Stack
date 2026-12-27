@@ -15,6 +15,8 @@ use std::{
 mod broker_catalog;
 mod install_contract;
 pub use broker_catalog::BrokerCatalog;
+#[cfg(test)]
+pub(crate) use install_contract::acquisition_fixture_plan;
 mod probe;
 pub use install_contract::{
     AdmittedBodySet, BodyWitness, CommitGate, ConstraintError, ExpectedInstallPlan, HeldBody,

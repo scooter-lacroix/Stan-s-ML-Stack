@@ -1,8 +1,9 @@
-// Read-only ROCm owner dependency plan. Native input is a fixed review command
-// plus its own stop ID. No renderer path, package ID, version, URL or install.
+// Fixed native review and optional acquisition-only preparation. Native input
+// is a native-owned single-use receipt ID, never package, path, command or URL.
 const scope="localUbuntuNobleAmd64OsNamespaceOwnerRocm721DependenciesOnly";
 const identity="1a02bc5960a8074d77e2037e76888682ded942a83b801c60bdf2e67f7b921138";
 const broker="exactTransactionBrokerUnavailable";
+const available="exactArchivePreparationAvailable";
 // Exact display-side projection of owner-cpu-manifest.json; native remains authoritative.
 // The receipt tests pin the manifest digest, compare every package field and test budget boundaries.
 const minimumFreeBytes=10737418240;
@@ -64,11 +65,13 @@ function packageRow(row){
   return row.existing===(row.observed.length===0?"missing":exact?"exactPackage":"conflict");
 }
 export function readRocmReview(raw){
-  if(!shape(raw,["dependencies","installation"])||raw.installation!==broker)return null;
+  const ready=raw?.installation===available;
+  if(ready){if(!shape(raw,["dependencies","installation","preparationId"])||!idOk(raw.preparationId))return null;}
+  else if(!shape(raw,["dependencies","installation"])||raw.installation!==broker)return null;
   const d=raw.dependencies;
   if(!shape(d,["state","scope","ownerManifestSha256","requiredLibraryRoot","signedCatalogVerified","nativeResolverObserved","installationAuthorized",
     "packages","legacyPackagesNeedingReview","proposedAmdDownloadBytes","proposedAmdInstalledKib","additionalPackagesNeedingReview",
-    "targetFreeBytes","packageCacheFreeBytes","sharedVolume"])||!Object.hasOwn(status,d.state)||d.scope!==scope||
+    "targetFreeBytes","packageCacheFreeBytes","sharedVolume"])||typeof d.state!=="string"||!Object.hasOwn(status,d.state)||d.scope!==scope||
     d.ownerManifestSha256!==identity||d.requiredLibraryRoot!=="/opt/rocm-7.2.1/lib"||
     typeof d.signedCatalogVerified!=="boolean"||typeof d.nativeResolverObserved!=="boolean"||d.installationAuthorized!==false||
     !positive(d.proposedAmdDownloadBytes)||d.proposedAmdDownloadBytes>2598492624||!positive(d.proposedAmdInstalledKib)||d.proposedAmdInstalledKib>7904001||
@@ -106,6 +109,7 @@ export function readRocmReview(raw){
     (d.state==="existingTreeNeedsReview"&&(!fullRows||conflicting||!missing.length||hasDisk))||
     (["resolverUnavailable","localCatalogMismatch"].includes(d.state)&&!enoughDisk)||
     (["unsupportedHost","canceled","catalogUnavailable"].includes(d.state)&&(d.signedCatalogVerified||fullRows||hasDisk)))return null;
+  if(ready&&d.state!=="transactionObserved")return null;
   return d;
 }
 
@@ -127,9 +131,12 @@ export function makeRocmReviewProbe({invoke,channel}){
     signal.addEventListener("abort",stop,{once:true});
     try{
       const raw=await invoke("inference_rocm_dependency_review",{events});
-      if(signal.aborted)return {kind:"unconfirmed"};
       const receipt=readRocmReview(raw);
-      return receipt?{kind:"receipt",receipt}:{kind:"unconfirmed"};
+      if(signal.aborted){
+        if(receipt&&raw.installation===available)void Promise.resolve().then(()=>invoke("inference_rocm_dependency_prepare_discard",{id:raw.preparationId})).catch(()=>{});
+        return {kind:"unconfirmed"};
+      }
+      return receipt?{kind:"receipt",receipt,...(raw.installation===available?{preparationId:raw.preparationId}:{})}:{kind:"unconfirmed"};
     }catch(e){
       if(e==="rocmReviewCanceled")return {kind:"stopped"};
       if(!signal.aborted&&e==="rocmReviewBusy")return {kind:"busy"};
@@ -139,6 +146,49 @@ export function makeRocmReviewProbe({invoke,channel}){
   };
 }
 
+const acquisitionCopy=Object.freeze({
+  brokerUnavailable:"The independently qualified system helper is unavailable. Recheck matching packages.",
+  authorizationUnavailable:"Administrator authorization was not available or did not finish. No preparation was confirmed.",
+  reviewMalformed:"The reviewed transaction could not be submitted. Recheck matching packages.",
+  reviewMalformedOrStopped:"The helper did not accept a complete review; no preparation was confirmed. Recheck matching packages.",
+  nativeOwnerUnavailable:"The helper could not start its owned acquisition supervisor. Recheck matching packages.",
+  acquisitionStoppedNotInstalled:"Preparation stopped. Nothing was installed.",
+  exactNativeMethodUnavailable:"The exact native transfer method is unavailable. Nothing was installed.",
+  publisherOrHostUnverified:"The helper could not reverify the signed catalog or supported host. Nothing was installed.",
+  exactNativeTransactionUnavailable:"The helper could not confirm the lock-bound transaction. Nothing was installed.",
+  freshReviewRequired:"The package state or signed plan changed. Check matching packages again. Nothing was installed.",
+  exactArchiveAcquisitionFailed:"The exact reviewed archives could not be acquired and verified. Nothing was installed.",
+  archiveStageCapacityUnavailable:"The private archive stage does not have the required capacity. Nothing was installed.",
+  nativeOwnerOrStageCleanupUncertain:"The helper did not confirm process or archive-stage cleanup. Close and reopen Desktop before starting another workstation operation.",
+  archiveStageCleanupUncertain:"The helper did not confirm private archive-stage cleanup. Close and reopen Desktop before starting another workstation operation.",
+  exactArchiveBodiesVerifiedPrivateStageRemovedNotInstalled:"All exact reviewed archive bytes were verified and the private stage was removed. Nothing was installed or retained for later installation.",
+  completedBeforeStop:"Verification finished and the private stage was removed before Stop took effect. Nothing was installed or retained."
+});
+export function readRocmPreparation(raw){
+  return shape(raw,["result","installed"])&&raw.installed===false&&typeof raw.result==="string"&&Object.hasOwn(acquisitionCopy,raw.result)?raw.result:null;
+}
+export function makeRocmPreparationProbe({invoke}){
+  return async(id,signal)=>{
+    if(!idOk(id))return {kind:"unconfirmed"};
+    // The native slot recognizes Stop even before its reviewed operation
+    // takes ownership of the receipt. The promise settles only after join.
+    const stop=()=>{void Promise.resolve().then(()=>invoke("inference_rocm_dependency_prepare_cancel",{id})).catch(()=>{});};
+    signal.addEventListener("abort",stop,{once:true});
+    try{
+      if(signal.aborted){stop();return {kind:"stopUnconfirmed"};}
+      const raw=await invoke("inference_rocm_dependency_prepare",{id});
+      const result=readRocmPreparation(raw);
+      if(!result)return {kind:signal.aborted?"stopUnconfirmed":"unconfirmed"};
+      // Preserve the cleanup receipt even after Stop. A result never grants
+      // install authority. A success racing Stop must not say it was stopped.
+      return {kind:"preparation",result:signal.aborted&&result==="exactArchiveBodiesVerifiedPrivateStageRemovedNotInstalled"?"completedBeforeStop":result};
+    }catch(e){
+      if(e==="rocmPreparationReviewRequired")return {kind:"reviewRequired"};
+      if(e==="rocmReviewBusy")return {kind:"busy"};
+      return {kind:signal.aborted?"stopUnconfirmed":"unconfirmed"};
+    }finally{signal.removeEventListener("abort",stop);}
+  };
+}
 const idle="Check the exact publisher catalog, package records and read-only system package-manager plan. Only small signed metadata is fetched; no software is installed.";
 const copy={
   checking:"Checking the signed package metadata and local package manager…",
@@ -147,38 +197,52 @@ const copy={
   busy:"Another workstation operation is active. Finish it before reviewing matching packages.",
   unsupported:status.unsupportedHost,
   unconfirmed:"Desktop did not confirm a dependency plan. Check again.",
-  stopUnconfirmed:"No result was accepted after Stop. Check again."
+  stopUnconfirmed:"No result was accepted after Stop. Check again before another attempt.",
+  preparing:"Preparing only the reviewed archives. Administrator authorization may open separately; nothing will be installed.",
+  preparationStopping:"Stop requested. Waiting for the exact helper to exit and confirm cleanup. Dismiss any still-open authorization dialog.",
+  reviewRequired:"This exact review expired or changed. Check matching packages again."
 };
 // Checks is a top-level section below h1; First Answer and the component
 // inspector already own an h2. Keep the nested result one level below either.
 const markup=topLevel=>(topLevel?'<h2>Matching ROCm dependencies</h2>':'<h3>Matching ROCm dependencies</h3>')
   +'<p>Rusty Llama’s exact ROCm 7.2.1 libraries are needed even for CPU-only inference.</p>'
   +'<div class="actions"><button type="button" class="button secondary" data-rocm-review aria-describedby="rocm-plan-status">Check matching ROCm packages</button>'
+  +'<button type="button" class="button secondary" data-rocm-prepare aria-describedby="rocm-prepare-note rocm-plan-status" hidden>Download and verify reviewed packages</button>'
   +'<button type="button" class="button ghost" data-rocm-stop aria-describedby="rocm-plan-status" hidden>Stop dependency review</button></div>'
   +'<p role="status" aria-atomic="true" id="rocm-plan-status">'+idle+'</p>'
   +'<div data-rocm-result hidden><p data-rocm-facts></p><details data-rocm-details><summary data-rocm-count></summary><ul data-rocm-packages></ul></details>'
   +'<div data-rocm-extra hidden>'+(topLevel?'<h3>Additional packages needing review</h3>':'<h4>Additional packages needing review</h4>')+'<ul data-rocm-additions></ul></div></div>'
-  +'<p class="quiet" data-rocm-install-boundary>Installation is not available in this build: the system package manager cannot yet be bound to an exact, previously reviewed transaction. This check does not install packages or start inference.</p>';
+  +'<p class="quiet" data-rocm-prepare-note id="rocm-prepare-note" hidden>This optional step downloads the displayed missing packages and checks their exact bytes in a private temporary stage. It needs administrator authorization, removes the stage afterward, and does not install anything.</p>'
+  +'<p class="quiet" data-rocm-install-boundary>Installation is not available in this build: the exact transaction is not yet qualified for package installation. This check does not install packages or start inference.</p>';
 const size=n=>n===0?"0 bytes":n<1024**2?(n/1024).toFixed(1)+" KiB":
   n<1024**3?(n/1024**2).toFixed(1)+" MiB":(n/1024**3).toFixed(2)+" GiB";
 const existingText={missing:"Not installed",exactPackage:"Exact package recorded",conflict:"Needs review"};
 
 export function createRocmDependencyReview({invoke,channel,owns,interactive=()=>true}){
   const probe=makeRocmReviewProbe({invoke,channel});
+  const prepareProbe=makeRocmPreparationProbe({invoke});
   let mount=null;
   const current=m=>mount===m&&m.root.isConnected&&owns(m.root);
   const canAct=m=>current(m)&&interactive();
   function paint(m){
     if(!current(m))return;
-    const focused=m.root.ownerDocument.activeElement===m.stop;
+    const active=m.root.ownerDocument.activeElement;
+    const focused=active===m.stop||active===m.prepare;
     const showStop=!!m.job;
+    const acquisition=m.job?.type==="prepare";
+    const ready=idOk(m.preparationId)&&m.phase==="receipt";
+    m.prepare.hidden=!ready;
+    m.prepareNote.hidden=!ready;
+    m.prepare.setAttribute("aria-disabled",String(showStop));
+    m.boundary.textContent=ready||acquisition||m.phase==="preparation"?"Installation remains unavailable; this optional step verifies archives only.":m.receipt?.state==="transactionObserved"?"Installation is not available in this build. No independently qualified archive preparation helper is available for this review, or a fresh review is required.":"Installation is not available in this build. This review does not install packages or start inference.";
     m.check.setAttribute("aria-disabled",String(showStop));
     m.stop.setAttribute("aria-disabled",String(m.job?.stopRequested===true));
     m.stop.hidden=!showStop;
-    m.stop.textContent=m.job?.stopRequested?"Stop requested":"Stop dependency review";
-    m.check.textContent=m.job?"Checking matching ROCm packages…":m.phase==="idle"?"Check matching ROCm packages":"Recheck matching ROCm packages";
-    m.status.textContent=m.phase==="idle"?idle:m.receipt?status[m.receipt.state]:copy[m.phase];
-    if(focused&&!showStop&&interactive())m.check.focus({preventScroll:true});
+    m.stop.textContent=m.job?.stopRequested?"Stop requested":acquisition?"Stop archive preparation":"Stop dependency review";
+    m.check.textContent=m.job?(acquisition?"Preparing reviewed packages…":"Checking matching ROCm packages…"):m.phase==="idle"?"Check matching ROCm packages":"Recheck matching ROCm packages";
+    m.status.textContent=m.phase==="idle"?idle:m.phase==="receipt"?status[m.receipt.state]:m.phase==="preparation"?acquisitionCopy[m.preparationResult]:copy[m.phase];
+    if(focused&&interactive()&&active===m.prepare&&m.prepare.hidden&&showStop)m.stop.focus({preventScroll:true});
+    else if(focused&&!showStop&&interactive()&&(active===m.stop||m.prepare.hidden))m.check.focus({preventScroll:true});
   }
   function result(m,d){
     if(!current(m))return;
@@ -209,26 +273,49 @@ export function createRocmDependencyReview({invoke,channel,owns,interactive=()=>
     }
     m.facts.textContent=facts.join(" ");
   }
+  function discard(m){
+    const id=m.preparationId;m.preparationId=null;
+    if(idOk(id))void Promise.resolve().then(()=>invoke("inference_rocm_dependency_prepare_discard",{id})).catch(()=>{});
+  }
   async function review(m){
     if(!canAct(m)||m.job)return;
-    const job={cancel:new AbortController(),stopRequested:false};
+    discard(m);
+    const job={type:"review",cancel:new AbortController(),stopRequested:false};
     m.job=job;m.phase="checking";m.receipt=null;result(m,null);paint(m);
     let reply;
     try{reply=await probe(job.cancel.signal);}catch{reply={kind:"unconfirmed"};}
-    if(m.job!==job||!current(m))return;
+    if(m.job!==job||!current(m)){
+      if(idOk(reply.preparationId))void Promise.resolve().then(()=>invoke("inference_rocm_dependency_prepare_discard",{id:reply.preparationId})).catch(()=>{});
+      return;
+    }
     m.job=null;
     m.phase=job.stopRequested&&reply.kind!=="stopped"?"stopUnconfirmed":reply.kind;
     m.receipt=m.phase==="receipt"?reply.receipt:null;
+    m.preparationId=m.phase==="receipt"?reply.preparationId:null;
+    if(m.phase!=="receipt"&&idOk(reply.preparationId))void Promise.resolve().then(()=>invoke("inference_rocm_dependency_prepare_discard",{id:reply.preparationId})).catch(()=>{});
     result(m,m.receipt);paint(m);
+  }
+  async function prepare(m){
+    if(!canAct(m)||m.job||m.phase!=="receipt"||!idOk(m.preparationId))return;
+    const id=m.preparationId;m.preparationId=null;
+    const job={type:"prepare",cancel:new AbortController(),stopRequested:false};
+    m.job=job;m.phase="preparing";paint(m);
+    let reply;
+    try{reply=await prepareProbe(id,job.cancel.signal);}catch{reply={kind:"unconfirmed"};}
+    // A busy or interrupted attempt may leave an unconsumed native review;
+    // explicit recheck is always required after preparation is attempted.
+    void Promise.resolve().then(()=>invoke("inference_rocm_dependency_prepare_discard",{id})).catch(()=>{});
+    if(m.job!==job||!current(m))return;
+    m.job=null;m.phase=reply.kind;m.preparationResult=reply.result;paint(m);
   }
   function stop(m){
     if(!canAct(m)||!m.job||m.job.stopRequested)return;
-    m.job.stopRequested=true;m.phase="stopping";paint(m);m.job.cancel.abort();
+    m.job.stopRequested=true;m.phase=m.job.type==="prepare"?"preparationStopping":"stopping";paint(m);m.job.cancel.abort();
   }
   function retire(){
     const old=mount;mount=null;
     if(!old)return;
-    old.listeners.abort();old.job?.cancel.abort();old.job=null;
+    old.listeners.abort();old.job?.cancel.abort();old.job=null;discard(old);
     old.check.setAttribute("aria-disabled","true");old.stop.hidden=true;
   }
   return {attach(root){
@@ -236,12 +323,12 @@ export function createRocmDependencyReview({invoke,channel,owns,interactive=()=>
     retire();
     if(!root||!root.isConnected||!owns(root))return;
     root.innerHTML=markup(root.hasAttribute("data-rocm-top-level"));
-    const q=s=>root.querySelector(s),m={root,listeners:new AbortController(),job:null,phase:"idle",receipt:null,
-      check:q("[data-rocm-review]"),stop:q("[data-rocm-stop]"),status:q("#rocm-plan-status"),results:q("[data-rocm-result]"),
+    const q=s=>root.querySelector(s),m={root,listeners:new AbortController(),job:null,phase:"idle",receipt:null,preparationId:null,preparationResult:null,
+      check:q("[data-rocm-review]"),prepare:q("[data-rocm-prepare]"),prepareNote:q("[data-rocm-prepare-note]"),boundary:q("[data-rocm-install-boundary]"),stop:q("[data-rocm-stop]"),status:q("#rocm-plan-status"),results:q("[data-rocm-result]"),
       details:q("[data-rocm-details]"),count:q("[data-rocm-count]"),facts:q("[data-rocm-facts]"),packages:q("[data-rocm-packages]"),
       extra:q("[data-rocm-extra]"),additions:q("[data-rocm-additions]")};
     mount=m;
-    for(const [node,action] of [[m.check,()=>review(m)],[m.stop,()=>stop(m)]])
+    for(const [node,action] of [[m.check,()=>review(m)],[m.prepare,()=>prepare(m)],[m.stop,()=>stop(m)]])
       node.addEventListener("click",event=>{if(event.isTrusted&&!node.hidden&&node.getAttribute("aria-disabled")!=="true")void action();},{signal:m.listeners.signal});
     paint(m);
   }};

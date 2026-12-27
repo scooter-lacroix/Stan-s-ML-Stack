@@ -507,41 +507,83 @@ public static class RustyAmdNrQaNative {
     public static bool NamedSavePfmTypeSelectionMatches(ulong count, ulong selection, string text) {
         return count==1 && selection==0 && text==NamedSavePfmTypeText;
     }
-    static bool NamedSaveTypeMember(IntPtr dialog, IntPtr kind, uint pid, IntPtr[] proof) {
-        if (!PickerSameNamedSaveProof(proof,proof) || kind==proof[0] || kind==proof[1] ||
-            !InDialogThread(dialog,kind,pid) || !IsWindowEnabled(kind) || ClassOf(kind)!="ComboBox") return false;
+    // The reason is always a bounded diagnostic, never provider text, HWNDs,
+    // styles, message results, or raw selection contents.
+    static bool NamedSaveTypeMember(IntPtr dialog, IntPtr kind, uint pid, IntPtr[] proof, out string reason) {
+        reason="member-proof-unverified";
+        if (!PickerSameNamedSaveProof(proof,proof) || kind==proof[0] || kind==proof[1]) return false;
+        reason="member-thread-unverified";
+        if (!InDialogThread(dialog,kind,pid)) return false;
+        reason="member-disabled";
+        if (!IsWindowEnabled(kind)) return false;
+        reason="member-class-unverified";
+        if (ClassOf(kind)!="ComboBox") return false;
         var style=PickerStyle(kind,-16);
         // Only a child drop-down list: an arbitrary editable type label is not a selection.
+        reason="member-style-unverified";
         return (style&0x40000000)!=0 && (style&3)==3;
     }
-    static bool ReadNamedSavePfmType(IntPtr owner, IntPtr dialog, uint pid, string title, IntPtr[] proof, IntPtr kind) {
-        if (!StillNamedSave(owner,dialog,pid,title,proof) || !NamedSaveTypeMember(dialog,kind,pid,proof)) return false;
+    static bool ReadNamedSavePfmType(IntPtr owner, IntPtr dialog, uint pid, string title, IntPtr[] proof, IntPtr kind,
+        out string reason) {
+        reason="dialog-unverified";
+        if (!StillNamedSave(owner,dialog,pid,title,proof) || !NamedSaveTypeMember(dialog,kind,pid,proof,out reason)) return false;
         UIntPtr count, selection, freshCount, freshSelection;
         // CB_GETCOUNT / CB_GETCURSEL are read-only, bounded, and pointer-free.
-        if (PickerMessage(kind,0x0146,UIntPtr.Zero,IntPtr.Zero,0x23,100,out count)==IntPtr.Zero ||
-            PickerMessage(kind,0x0147,UIntPtr.Zero,IntPtr.Zero,0x23,100,out selection)==IntPtr.Zero ||
-            count.ToUInt64()!=1 || selection.ToUInt64()!=0) return false;
+        reason="count-query-unavailable";
+        if (PickerMessage(kind,0x0146,UIntPtr.Zero,IntPtr.Zero,0x23,100,out count)==IntPtr.Zero) return false;
+        reason="selection-query-unavailable";
+        if (PickerMessage(kind,0x0147,UIntPtr.Zero,IntPtr.Zero,0x23,100,out selection)==IntPtr.Zero) return false;
+        reason="count-not-singleton";
+        if (count.ToUInt64()!=1) return false;
+        reason="selection-not-first";
+        if (selection.ToUInt64()!=0) return false;
         var value=PickerReadText(kind,96);
-        return PickerMessage(kind,0x0146,UIntPtr.Zero,IntPtr.Zero,0x23,100,out freshCount)!=IntPtr.Zero &&
-            PickerMessage(kind,0x0147,UIntPtr.Zero,IntPtr.Zero,0x23,100,out freshSelection)!=IntPtr.Zero &&
-            NamedSavePfmTypeSelectionMatches(freshCount.ToUInt64(),freshSelection.ToUInt64(),value) &&
-            StillNamedSave(owner,dialog,pid,title,proof) && NamedSaveTypeMember(dialog,kind,pid,proof);
+        reason="fresh-count-query-unavailable";
+        if (PickerMessage(kind,0x0146,UIntPtr.Zero,IntPtr.Zero,0x23,100,out freshCount)==IntPtr.Zero) return false;
+        reason="fresh-selection-query-unavailable";
+        if (PickerMessage(kind,0x0147,UIntPtr.Zero,IntPtr.Zero,0x23,100,out freshSelection)==IntPtr.Zero) return false;
+        if (!NamedSavePfmTypeSelectionMatches(freshCount.ToUInt64(),freshSelection.ToUInt64(),value)) {
+            reason=freshCount.ToUInt64()!=1 ? "fresh-count-not-singleton" :
+                freshSelection.ToUInt64()!=0 ? "fresh-selection-not-first" :
+                value==null ? "display-unavailable" : "display-mismatch";
+            return false;
+        }
+        reason="fresh-dialog-unverified";
+        if (!StillNamedSave(owner,dialog,pid,title,proof) || !NamedSaveTypeMember(dialog,kind,pid,proof,out reason)) return false;
+        reason="exact-pfm-selection";
+        return true;
     }
     public static bool IsNamedSaveQualifiedMatch(string disposition, IntPtr typeCombo) {
         return typeCombo==IntPtr.Zero ? IsNamedSaveReadMatch(disposition) : disposition==NamedSaveStemWithPfmType;
     }
     public static string NamedSaveQualifiedDisposition(IntPtr owner, IntPtr dialog, uint pid, string title,
         IntPtr[] proof, string expectedLeaf, string expectedPath, IntPtr typeCombo) {
+        string unusedReason;
+        return NamedSaveQualifiedDisposition(owner,dialog,pid,title,proof,expectedLeaf,expectedPath,typeCombo,out unusedReason);
+    }
+    public static string NamedSaveQualifiedDisposition(IntPtr owner, IntPtr dialog, uint pid, string title,
+        IntPtr[] proof, string expectedLeaf, string expectedPath, IntPtr typeCombo, out string reason) {
         var shown=NamedSaveDefaultDisposition(owner,dialog,pid,title,proof,expectedLeaf,expectedPath);
-        if (typeCombo==IntPtr.Zero || shown!="combo-conflict-leaf-stem") return shown;
+        reason="type-not-requested";
+        if (typeCombo==IntPtr.Zero) return shown;
+        reason="native-filename-stem-unverified";
+        if (shown!="combo-conflict-leaf-stem") return shown;
         // Only this exact synthetic Mix fixture may use the observed stock stem
         // presentation, and only with separately observed singleton PFM selection.
         // Product config uses the matching .pfm filter and default extension.
-        if (expectedLeaf!="rusty-mix-output.pfm" ||
-            !ReadNamedSavePfmType(owner,dialog,pid,title,proof,typeCombo)) return "combo-stem-pfm-type-unverified";
+        reason="fixture-leaf-unverified";
+        if (expectedLeaf!="rusty-mix-output.pfm") return "combo-stem-pfm-type-unverified";
+        if (!ReadNamedSavePfmType(owner,dialog,pid,title,proof,typeCombo,out reason)) {
+            reason="first-"+reason;
+            return "combo-stem-pfm-type-unverified";
+        }
         var fresh=NamedSaveRead(proof[0],expectedLeaf,expectedPath);
-        if (fresh!="conflict-leaf-stem" ||
-            !ReadNamedSavePfmType(owner,dialog,pid,title,proof,typeCombo)) return "combo-stem-pfm-type-unverified";
+        reason="fresh-filename-stem-unverified";
+        if (fresh!="conflict-leaf-stem") return "combo-stem-pfm-type-unverified";
+        if (!ReadNamedSavePfmType(owner,dialog,pid,title,proof,typeCombo,out reason)) {
+            reason="second-"+reason;
+            return "combo-stem-pfm-type-unverified";
+        }
         return NamedSaveStemWithPfmType;
     }
     public static int InvokeNamedSavePicker(IntPtr owner, IntPtr dialog, uint pid, string title,

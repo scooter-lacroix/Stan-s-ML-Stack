@@ -122,6 +122,8 @@ pub(crate) struct InferenceCommands {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     runtime_installer: Arc<owner_install::Controller>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    rocm_acquisition: Arc<rocm_dependencies::AcquisitionController>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     core_workspace: Arc<
         scoped_setup::Controller<
             rusty_stack_desktop_engine::linux_python_workspace::ReviewedTarget,
@@ -227,6 +229,7 @@ impl InferenceCommands {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             self.runtime_installer.retire_revoked();
+            self.rocm_acquisition.retire_revoked();
             self.core_workspace.retire_revoked();
             self.training_data.retire_revoked();
             self.local_serve.retire();

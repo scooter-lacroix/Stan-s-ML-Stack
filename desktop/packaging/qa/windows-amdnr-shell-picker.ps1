@@ -23,8 +23,19 @@ function Assert-QualificationShellDialog($Dialog) {
     }
 }
 
+# Diagnostic only: counts from the exact, already bounded and owned-visible
+# observations. Never retain provider names, automation IDs, values or handles.
+function Get-QualificationSaveTypeOutline {
+    param([object[]] $Candidates,[string[]] $Names)
+    $exact=@($Candidates | Where-Object { $_.Owned -and $_.Enabled -and $_.Name -cin $Names })
+    $text=@($exact | Where-Object { $_.Role -ceq 'ControlType.Text' }).Count
+    $combo=@($exact | Where-Object { $_.Role -ceq 'ControlType.ComboBox' }).Count
+    $pane=@($exact | Where-Object { $_.Role -ceq 'ControlType.Pane' }).Count
+    return @{textRoles=$text; comboRoles=$combo; paneRoles=$pane; otherRoles=($exact.Count-$text-$combo-$pane)}
+}
+
 function Find-QualificationShellControl {
-    param($Dialog,[System.Windows.Automation.AutomationElement] $Root,[string[]] $Names,[string[]] $Roles)
+    param($Dialog,[System.Windows.Automation.AutomationElement] $Root,[string[]] $Names,[string[]] $Roles,[switch] $SaveTypeOutline)
     if ($null -eq $Root) { return $null }
     Assert-QualificationShellDialog $Dialog
     $clauses=@(foreach ($label in $Names) {
@@ -45,6 +56,8 @@ function Find-QualificationShellControl {
             Owned=($state.ProcessId -eq $app.Id -and (Test-QualificationWithinDialog $node $Root $walker))
         }
     })
+    # This uses the same bounded observations as the existing unique selector.
+    if ($SaveTypeOutline) { $script:receipt.filePicker.saveTypeOutline=Get-QualificationSaveTypeOutline $observations $Names }
     $found=Resolve-QualificationShellMatch $observations $Names $Roles
     Assert-QualificationShellDialog $Dialog
     if ($null -ne $found) { return $found.Node }
@@ -295,29 +308,42 @@ function Confirm-QualificationNamedSavePicker($Dialog,$Previous) {
 # type must be a different, semantically identified selector in this modal.
 # Do not pick a generic ComboBox by position, filename content, or native ID.
 function Find-QualificationNamedSavePfmType($Dialog,$FileNameProof) {
+    $script:receipt.filePicker.saveTypeProof='uia-title-unverified'
     if ($Dialog.Title -cne 'Save as a new RGB PFM (no overwrite)') { return $null }
     $names=@('Save as type:','Save as type')
+    $script:receipt.filePicker.saveTypeProof='uia-label-query'
     $label=Find-QualificationShellControl $Dialog $Dialog.Scope $names @('ControlType.Text')
-    $combo=Find-QualificationShellControl $Dialog $Dialog.Scope $names @('ControlType.ComboBox')
-    if ($null -eq $label -or $null -eq $combo -or $combo.Equals($FileNameProof.Pane) -or
+    $script:receipt.filePicker.saveTypeProof='uia-selector-query'
+    $combo=Find-QualificationShellControl $Dialog $Dialog.Scope $names @('ControlType.ComboBox') -SaveTypeOutline
+    if ($null -eq $label) { $script:receipt.filePicker.saveTypeProof='uia-label-missing'; return $null }
+    if ($null -eq $combo) { $script:receipt.filePicker.saveTypeProof='uia-selector-missing'; return $null }
+    $script:receipt.filePicker.saveTypeProof='uia-distinct-members-unverified'
+    if ($combo.Equals($FileNameProof.Pane) -or
         $label.Equals($FileNameProof.Label) -or $label.Equals($combo)) { return $null }
     $raw=[System.Windows.Automation.TreeWalker]::RawViewWalker
     $control=[System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $script:receipt.filePicker.saveTypeProof='uia-member-scope-unverified'
     if (-not (Test-QualificationNamedSaveNode $label $Dialog $raw $control) -or
         -not (Test-QualificationNamedSaveNode $combo $Dialog $raw $control)) { return $null }
+    $script:receipt.filePicker.saveTypeProof='uia-label-relationship-unverified'
     $labelState=$label.Current; $comboState=$combo.Current
     $associated=$comboState.LabeledBy
     if ($null -eq $associated -or -not $associated.Equals($label) -or
         $labelState.Name -cnotin $names -or $comboState.Name -cne $labelState.Name -or
         $labelState.ControlType -ne [System.Windows.Automation.ControlType]::Text -or
         $comboState.ControlType -ne [System.Windows.Automation.ControlType]::ComboBox) { return $null }
+    $script:receipt.filePicker.saveTypeProof='uia-native-handle-unverified'
     $native=[IntPtr]$comboState.NativeWindowHandle
     if ($native -eq [IntPtr]::Zero -or $native -in @($FileNameProof.Native[0],$FileNameProof.Native[1])) { return $null }
+    $script:receipt.filePicker.saveTypeProof='uia-fresh-dialog-unverified'
     Assert-QualificationShellDialog $Dialog
+    $script:receipt.filePicker.saveTypeProof='uia-members-verified'
     return @{Node=$combo; Label=$label; Native=$native}
 }
 
 function Assert-QualificationNamedSaveDefault($Dialog,$Proof,[string] $Leaf,[string] $Path,$Previous=$null) {
+    $script:receipt.filePicker.saveTypeProof='not-requested'
+    $script:receipt.filePicker.saveTypeOutline=$null
     Confirm-QualificationNamedSavePicker $Dialog $Proof
     $disposition=[RustyAmdNrQaNative]::NamedSaveDefaultDisposition($window,$Dialog.Handle,$app.Id,$Dialog.Title,
         $Proof.Native,$Leaf,$Path)
@@ -326,8 +352,10 @@ function Assert-QualificationNamedSaveDefault($Dialog,$Proof,[string] $Leaf,[str
         $type=Find-QualificationNamedSavePfmType $Dialog $Proof
         if ($null -ne $type) {
             $typeHandle=$type.Native
+            $nativeReason='native-query-unverified'
             $disposition=[RustyAmdNrQaNative]::NamedSaveQualifiedDisposition($window,$Dialog.Handle,$app.Id,$Dialog.Title,
-                $Proof.Native,$Leaf,$Path,$typeHandle)
+                $Proof.Native,$Leaf,$Path,$typeHandle,[ref]$nativeReason)
+            $script:receipt.filePicker.saveTypeProof=$nativeReason
         } else {
             $disposition='combo-stem-pfm-type-unverified'
         }
@@ -681,6 +709,7 @@ function Use-QualificationShellPicker {
     $script:receipt.filePicker=[ordered]@{
         state='owned-dialog-pending'; filenameProvider=$null; canonicalNative=$false; canonicalSaveLabel=$false; canonicalAction='not-requested'; editOutline=$null; providerOutline=$null; fixtureAdmitted=$false
         folderWitness=$false; filenameValueSet=$false; filenameReadBack=$false; saveDefaultMatched=$false; saveDefaultRead='not-read'
+        saveTypeProof='not-requested'; saveTypeOutline=$null
         namedActionInvoked=$false; collisionSeeded=$false; collisionSentinelVerified=$false; typed=$false; closed=$false
     }
     if ($markerLeaf -cne "witness-$scenario.pfm") { throw 'native-shell-fixture-invalid' }

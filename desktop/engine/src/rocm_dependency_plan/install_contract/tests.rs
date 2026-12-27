@@ -22,7 +22,7 @@ fn fixture() -> (Pins, VerifiedCatalog, Vec<PackageReview>, Changes) {
     };
     (p, catalog, rows, changes)
 }
-fn prepare_fixture() -> ExpectedInstallPlan {
+pub(super) fn prepare_fixture() -> ExpectedInstallPlan {
     let (p, catalog, rows, changes) = fixture();
     prepare(
         &p,

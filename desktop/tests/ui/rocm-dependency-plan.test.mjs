@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {createHash} from "node:crypto";
 import {readFile} from "node:fs/promises";
-import {readRocmReview,makeRocmReviewProbe} from "../../ui/rocm-dependency-plan.mjs";
+import {readRocmReview,makeRocmReviewProbe,readRocmPreparation,makeRocmPreparationProbe} from "../../ui/rocm-dependency-plan.mjs";
 
 const manifestBytes=await readFile(new URL("../../packaging/qa/owner-cpu-manifest.json",import.meta.url));
 const manifest=JSON.parse(manifestBytes);
@@ -29,6 +29,7 @@ test("native review receipt remains a read-only exact plan",()=>{
     r=>{r.dependencies.packages[0].pin.sha256="bad";},
     r=>{r.dependencies.packages[1]=r.dependencies.packages[0];},
     r=>{r.dependencies.scope="physicalAmdHost";},r=>{r.dependencies.state="installed";},
+    r=>{r.dependencies.state=["transactionObserved"];},r=>{r.dependencies.state={state:"transactionObserved"};},
     r=>{r.dependencies.proposedAmdDownloadBytes++;},
     r=>{r.dependencies.nativeResolverObserved=false;},
     r=>{r.dependencies.additionalPackagesNeedingReview=[{name:"libc6",version:"3",architecture:"amd64"}];},
@@ -150,4 +151,57 @@ test("reported native Stop is distinct from acknowledgment and stale receipts",a
     return fixture();
   }});
   assert.equal((await next(new AbortController().signal)).kind,"receipt");
+});
+
+test("only an exact transaction receipt can expose a one-use preparation ID",()=>{
+  const ready=fixture();ready.installation="exactArchivePreparationAvailable";ready.preparationId="a".repeat(32);
+  assert.equal(readRocmReview(ready).installationAuthorized,false);
+  for(const mutate of [
+    r=>delete r.preparationId,r=>r.preparationId="wrong",r=>r.installation="exactTransactionBrokerUnavailable",
+    r=>r.dependencies.installationAuthorized=true,
+    r=>{r.dependencies.state="additionalPackagesNeedReview";r.dependencies.additionalPackagesNeedingReview=[{name:"pciutils",version:"1",architecture:"amd64"}];},
+    r=>r.command="pkexec",r=>r.preparationId="/tmp/helper"
+  ]){const bad=structuredClone(ready);mutate(bad);assert.equal(readRocmReview(bad),null);}
+});
+test("preparation outcomes cannot claim installation or unknown success",()=>{
+  const verified={result:"exactArchiveBodiesVerifiedPrivateStageRemovedNotInstalled",installed:false};
+  assert.equal(readRocmPreparation(verified),verified.result);
+  assert.equal(readRocmPreparation({result:"completedBeforeStop",installed:false}),"completedBeforeStop");
+  for(const v of [{...verified,installed:true},{...verified,command:"install"},{...verified,result:[verified.result]},{...verified,result:{result:verified.result}},{result:"installed",installed:false},null]){
+    assert.equal(readRocmPreparation(v),null);
+  }
+});
+test("Stop submits only same native review ID and waits for actual result",async()=>{
+  const id="e".repeat(32),calls=[];
+  let release;const held=new Promise(r=>{release=r;});
+  const probe=makeRocmPreparationProbe({invoke:(cmd,args)=>{
+    calls.push([cmd,args]);
+    if(cmd==="inference_rocm_dependency_prepare")return held;
+    return Promise.resolve(true);
+  }});
+  const stop=new AbortController();let settled=false;
+  const job=probe(id,stop.signal).then(r=>{settled=true;return r;});
+  stop.abort();await Promise.resolve();await Promise.resolve();
+  assert.equal(settled,false);
+  assert.deepEqual(calls,[["inference_rocm_dependency_prepare",{id}],["inference_rocm_dependency_prepare_cancel",{id}]]);
+  release({result:"archiveStageCleanupUncertain",installed:false});
+  assert.deepEqual(await job,{kind:"preparation",result:"archiveStageCleanupUncertain"});
+});
+test("late success after requested Stop is explicitly completed-before-Stop",async()=>{
+  const id="b".repeat(32);let release;const held=new Promise(r=>{release=r;});
+  const stop=new AbortController();
+  const probe=makeRocmPreparationProbe({invoke:cmd=>cmd==="inference_rocm_dependency_prepare"?held:Promise.resolve(true)});
+  const job=probe(id,stop.signal);stop.abort();
+  release({result:"exactArchiveBodiesVerifiedPrivateStageRemovedNotInstalled",installed:false});
+  assert.deepEqual(await job,{kind:"preparation",result:"completedBeforeStop"});
+});
+test("abandoned read-only review discards an acquired but never displayed preparation ID",async()=>{
+  const id="c".repeat(32),ready=fixture();ready.installation="exactArchivePreparationAvailable";ready.preparationId=id;
+  let release;const held=new Promise(r=>{release=r;});const calls=[];
+  const probe=makeRocmReviewProbe({channel:()=>({}),invoke:(cmd,args)=>{
+    calls.push([cmd,args]);return cmd==="inference_rocm_dependency_review"?held:Promise.resolve(true);
+  }});
+  const stop=new AbortController(),job=probe(stop.signal);stop.abort();release(ready);
+  assert.deepEqual(await job,{kind:"unconfirmed"});await Promise.resolve();
+  assert.deepEqual(calls.slice(1),[["inference_rocm_dependency_prepare_discard",{id}]]);
 });

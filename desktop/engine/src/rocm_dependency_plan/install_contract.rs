@@ -304,3 +304,7 @@ pub(super) fn prepare(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) fn acquisition_fixture_plan() -> ExpectedInstallPlan {
+    tests::prepare_fixture()
+}

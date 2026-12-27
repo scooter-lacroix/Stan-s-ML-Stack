@@ -520,6 +520,33 @@ Assert-QualificationCase ([RustyAmdNrQaNative]::IsNamedSaveQualifiedMatch('combo
 Assert-QualificationCase ([RustyAmdNrQaNative]::IsNamedSaveQualifiedMatch('combo-stem-pfm-type-match',$typeHandle)) $true
 Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSaveQualifiedDisposition([IntPtr]::Zero,[IntPtr]::Zero,0,
     'Save as a new RGB PFM (no overwrite)',$saveProof,$leaf,$full,$typeHandle)) 'ownership-unverified'
+$reason=''
+Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSaveQualifiedDisposition([IntPtr]::Zero,[IntPtr]::Zero,0,
+    'Save as a new RGB PFM (no overwrite)',$saveProof,$leaf,$full,$typeHandle,[ref]$reason)) 'ownership-unverified'
+Assert-QualificationCase $reason 'native-filename-stem-unverified'
+Assert-QualificationCase ([RustyAmdNrQaNative]::NamedSaveQualifiedDisposition([IntPtr]::Zero,[IntPtr]::Zero,0,
+    'Save as a new RGB PFM (no overwrite)',$saveProof,$leaf,$full,[IntPtr]::Zero,[ref]$reason)) 'ownership-unverified'
+Assert-QualificationCase $reason 'type-not-requested'
 Assert-QualificationCase ([RustyAmdNrQaNative]::InvokeNamedSavePicker([IntPtr]::Zero,[IntPtr]::Zero,0,
     'Save as a new RGB PFM (no overwrite)',$saveProof,$leaf,$full,$typeHandle)) 0
+# The outline reports only bounded role counts, excluding irrelevant, disabled,
+# or out-of-scope candidates. No provider name/value/native identities escape.
+$outlineFn=(Import-QualificationDefinitions 'windows-amdnr-shell-picker.ps1' @('Get-QualificationSaveTypeOutline')) -join [Environment]::NewLine
+. ([scriptblock]::Create($outlineFn))
+$typeNames=@('Save as type:','Save as type')
+$outlineCandidates=@(
+    @{Name='Save as type:';Role='ControlType.Text';Owned=$true;Enabled=$true;Raw='private-fixture-value'},
+    @{Name='Save as type:';Role='ControlType.Pane';Owned=$true;Enabled=$true;Raw='private-fixture-value'},
+    @{Name='Save as type';Role='ControlType.ComboBox';Owned=$true;Enabled=$true},
+    @{Name='Save as type';Role='ControlType.Custom';Owned=$true;Enabled=$true},
+    @{Name='Save as type';Role='ControlType.ComboBox';Owned=$false;Enabled=$true},
+    @{Name='Save as type';Role='ControlType.ComboBox';Owned=$true;Enabled=$false},
+    @{Name='PFM filename:';Role='ControlType.ComboBox';Owned=$true;Enabled=$true},
+    @{Name='save as type:';Role='ControlType.ComboBox';Owned=$true;Enabled=$true})
+$typeOutline=Get-QualificationSaveTypeOutline $outlineCandidates $typeNames
+Assert-QualificationCase $typeOutline.Keys.Count 4
+foreach ($key in @('textRoles','comboRoles','paneRoles','otherRoles')) {
+    Assert-QualificationCase $typeOutline[$key] 1
+}
+Assert-QualificationCase (($typeOutline | ConvertTo-Json -Compress) -cmatch 'private-fixture-value|Save as type|PFM filename') $false
 Write-Output 'Internal AMDNR QA privacy, registered discovery, exact WARP receipt, owned filename and Save type proof, scoped wait, picker closure and distinct-byte no-overwrite oracle passed.'

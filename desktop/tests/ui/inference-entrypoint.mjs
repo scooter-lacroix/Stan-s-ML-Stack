@@ -642,6 +642,16 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
         }
         case "inference_rocm_dependency_review_cancel":
           return Boolean(api.pendingRocmReview&&args.id===api.pendingRocmReview.id);
+        case "inference_rocm_dependency_prepare":
+          if(api.rocmReceipt?.installation!=="exactArchivePreparationAvailable"||
+            args.id!==api.rocmReceipt.preparationId||api.rocmPreparationConsumed)throw "rocmPreparationReviewRequired";
+          api.rocmPreparationConsumed=true;
+          return new Promise(resolve=>{api.pendingRocmPreparation={id:args.id,
+            finish:result=>resolve({result,installed:false})};});
+        case "inference_rocm_dependency_prepare_cancel":
+          return Boolean(api.pendingRocmPreparation&&args.id===api.pendingRocmPreparation.id);
+        case "inference_rocm_dependency_prepare_discard":
+          return Boolean(args.id===api.rocmReceipt?.preparationId);
         case "inference_runtime_verify":{
           if(typeof args.events?.onmessage!=="function")break;
           if(runtimeProofFixture==="detected"||runtimeProofFixture==="retry"){
@@ -2185,6 +2195,55 @@ try{
       await layout(page,"ROCm read-only review "+width);
     });
   }
+  for(const width of [600,1200]){
+    await test("first-answer-rocm-reviewed-preparation-"+width,{width,height:600,route:"first-answer",cliAvailable:false},async({page})=>{
+      const panel=page.locator("[data-rocm-plan]"),check=role(panel,"Check matching ROCm packages");
+      const prepare=role(panel,"Download and verify reviewed packages"),id="a".repeat(32);
+      await check.waitFor();
+      const receipt=fixtureRocmReview();receipt.installation="exactArchivePreparationAvailable";receipt.preparationId=id;
+      await page.evaluate(receipt=>{window.inferenceQa.rocmReceipt=receipt;},receipt);
+      assert.equal(await prepare.count(),0);
+      await check.press("Enter");await prepare.waitFor();
+      await panel.getByText(/removes the stage afterward/).waitFor();
+      assert.deepEqual(await calls(page,"inference_rocm_dependency_prepare"),[]);
+      await prepare.evaluate(node=>node.click());
+      assert.deepEqual(await calls(page,"inference_rocm_dependency_prepare"),[]);
+      await prepare.press("Enter");
+      await expectCalls(page,"inference_rocm_dependency_prepare",1);
+      const stop=role(panel,"Stop archive preparation");await stop.waitFor();
+      assert.equal(await stop.evaluate(n=>n===n.ownerDocument.activeElement),true);
+      await stop.press("Enter");
+      await expectCalls(page,"inference_rocm_dependency_prepare_cancel",1);
+      assert.deepEqual(await calls(page,"inference_rocm_dependency_prepare"),[["inference_rocm_dependency_prepare",{id}]]);
+      assert.deepEqual(await calls(page,"inference_rocm_dependency_prepare_cancel"),[["inference_rocm_dependency_prepare_cancel",{id}]]);
+      await panel.getByText(/Waiting for the exact helper to exit/).waitFor();
+      assert.equal(await panel.locator("[data-rocm-prepare]").isVisible(),false);
+      await page.evaluate(()=>window.inferenceQa.pendingRocmPreparation.finish("exactArchiveBodiesVerifiedPrivateStageRemovedNotInstalled"));
+      await panel.getByText(/Verification finished.*before Stop took effect/).waitFor();
+      await expectCalls(page,"inference_rocm_dependency_prepare_discard",1);
+      assert.equal(await panel.locator("[data-rocm-prepare]").isVisible(),false);
+      assert.equal(await role(page,"Continue with checked runtime").getAttribute("aria-disabled"),"true");
+      assert.deepEqual((await calls(page)).filter(([name])=>/^(inference_service_(review|start)|inference_owner_install|open_host_terminal)/.test(name)),[]);
+      await layout(page,"ROCm acquisition-only preparation "+width);
+    });
+  }
+  await test("checks-rocm-preparation-departure-cancels-exact-id",{width:600,route:"checks",cliAvailable:false},async({page})=>{
+    const panel=page.locator("[data-rocm-plan]"),check=role(panel,"Check matching ROCm packages");
+    const receipt=fixtureRocmReview(),id="b".repeat(32);
+    receipt.installation="exactArchivePreparationAvailable";receipt.preparationId=id;
+    await check.waitFor();
+    await page.evaluate(receipt=>{window.inferenceQa.rocmReceipt=receipt;},receipt);
+    await check.press("Enter");await role(panel,"Download and verify reviewed packages").press("Enter");
+    await expectCalls(page,"inference_rocm_dependency_prepare",1);
+    await role(page,"Workspace","link").press("Enter");await head(page,"Control room").waitFor();
+    await expectCalls(page,"inference_rocm_dependency_prepare_cancel",1);
+    await page.goBack();await check.waitFor();
+    await page.evaluate(()=>window.inferenceQa.pendingRocmPreparation.finish("acquisitionStoppedNotInstalled"));
+    await expectCalls(page,"inference_rocm_dependency_prepare_discard",1);await settle(page);
+    assert.equal(await panel.locator("[data-rocm-result]").isVisible(),false);
+    assert.equal(await panel.locator("[data-rocm-prepare]").isVisible(),false);
+    assert.deepEqual(await calls(page,"inference_rocm_dependency_prepare_cancel"),[["inference_rocm_dependency_prepare_cancel",{id}]]);
+  });
   await test("checks-rocm-review-depart-before-id",{width:600,route:"checks",cliAvailable:false},async({page})=>{
     const panel=page.locator("[data-rocm-plan]"),check=role(panel,"Check matching ROCm packages");
     await check.waitFor();
