@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {verifyWitness,compareArms,nativeOnlyWorkload,runNativeInputIsolation,verifyHostOnsets,compareCadence,makePacer} from "./native-input-isolation.mjs";
+import {startRecorder,finishWorkload,takeRecorder,cleanupRecorder} from "./phase-trace.mjs";
 const cycle=["click-components","arrive-components","search-focus","input-0","input-1","input-2","input-3","input-4","click-overview","arrive-overview"];
 function witness(mode,cycles=4,spacing=20){
   return {mode,bad:false,end:true,events:Array.from({length:cycles},()=>cycle).flat().map((kind,i)=>({kind,at:10+i*spacing}))};
@@ -92,17 +93,17 @@ test("reversed paired orchestrator admits eight arms without a mid-sample WebDri
       assert.ok(m);cycles=Number(m[1]);mode=m[2];witnessLive=true;
       return true;
     }
-    if(script.includes("__rustyQaTrace.finish=")){assert.equal(recording,true);recording=false;return null;}
+    if(script===finishWorkload){assert.equal(recording,true);recording=false;return null;}
     if(script.includes("__rustyQaInputWitness?.finish")){
       assert.equal(recording,false);
       if(!witnessLive)return null;witnessLive=false;return witness(mode,cycles);
     }
-    if(script.includes("delete window.__rustyQaTrace"))return null;
+    if(script===cleanupRecorder){assert.equal(recording,false);return null;}
     throw Error("unexpected browser command");
   };
   const executeAsync=async script=>{
-    if(script.includes("const ready=arguments[0]")){assert.equal(recording,false);recording=true;return true;}
-    if(script.includes("const complete=()=>done(")){
+    if(script===startRecorder){assert.equal(recording,false);recording=true;return true;}
+    if(script===takeRecorder){
       assert.equal(recording,false);observed.push(mode);
       const frames=Array.from({length:181},(_,i)=>({at:17*(i+1),delta:17}));
       return {frames,events:[{phase:"navigation-click:components",at:10}],start:0,finish:1000};

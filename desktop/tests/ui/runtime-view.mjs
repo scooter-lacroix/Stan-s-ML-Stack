@@ -435,7 +435,11 @@ async function verifyHostGuideWelcomeStorage(newPage,origin,catalog) {
       await completeProbe();
       assert.equal(await notice.textContent(),guideSaveFailure);
       await link(page,"Guided setup").press("Enter");
-      await lesson(page,"Choose where your tools run").waitFor();
+      // Overview also names the next lesson with this heading. Wait for the
+      // actual Guide visit before attempting a second keyboard navigation.
+      await Promise.all([page.waitForURL(url=>url.hash==="#guide"),
+        lesson(page,"Choose where your tools run").and(page.locator("#guide-step-title")).waitFor(),
+        page.locator('a[data-route="guide"][aria-current="page"]').waitFor()]);
       const workspace=link(page,"Workspace");
       assert.equal(await workspace.getAttribute("href"),"#overview");
       const probe=await workspace.evaluateHandle(control=>{
