@@ -31,7 +31,7 @@ const fixtureNav=base.includes('data-route="models"')?"":'<a href="#models" data
 const template=base.replace('<script src="./app.mjs" type="module"></script>',
   '<link rel="stylesheet" href="/model-catalog.css"><script src="/fixture.mjs" type="module"></script>')
   .replace("</nav>",fixtureNav+"</nav>");
-const localFiles=new Set(["app.css","model-catalog.css","model-catalog.mjs","model-compare.mjs","workbench.mjs","text.mjs","reports.mjs",
+const localFiles=new Set(["app.css","model-catalog.css","model-catalog.mjs","model-context-handoff.mjs","model-compare.mjs","workbench.mjs","text.mjs","reports.mjs",
   "library.css","preferences.css","advanced-install.css","operations.css","mark.svg","services.css"]);
 const driver=`
 import {createModelCatalog} from "/model-catalog.mjs";

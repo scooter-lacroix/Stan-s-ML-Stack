@@ -13,7 +13,7 @@ const witnessFixtureSandbox=createFixtureSandboxWitness(mode,browser);
 const dir=fileURLToPath(new URL("../../ui/",import.meta.url));
 const assets=new Map();
 for(const file of ["app.css","inference-services.css","inference-playground.css","inference-services.mjs",
-  "local-serve.mjs","inference-playground.mjs","inference-chat-context.mjs","inference-chat-archive.mjs","inference-chat-wire.mjs","inference-prompt-format.mjs","inference-presets.mjs","workbench.mjs","reports.mjs","text.mjs"]){
+  "model-context-handoff.mjs","local-serve.mjs","inference-playground.mjs","inference-chat-context.mjs","inference-chat-archive.mjs","inference-chat-wire.mjs","inference-prompt-format.mjs","inference-presets.mjs","workbench.mjs","reports.mjs","text.mjs"]){
   assets.set("/"+file,{body:await readFile(join(dir,file)),contentType:file.endsWith("css")?"text/css":"text/javascript"});
 }
 assets.set("/",{contentType:"text/html",body:`<!doctype html><html lang="en"><head><meta charset="utf-8">
