@@ -5,6 +5,7 @@ use serde_json::json;
 fn result_and_error_wire_keep_existing_fields_and_explicit_target() {
     let report = HostCheckReport {
         target: HostActionTarget::FlatpakHost {},
+        benchmark_observation: None,
         report: Report {
             ok: false,
             exit_code: Some(127),

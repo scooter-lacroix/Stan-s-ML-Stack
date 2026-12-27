@@ -31,7 +31,7 @@ pub use host::review_windows_wsl;
 pub use host::wsl_approval::WslApproval;
 pub use host::{
     check, check_host, open_host_terminal, preview_host_action, probe, Capabilities, Check, Host,
-    HostCheckError, HostCheckReport, Probe, Runtime,
+    HostBenchmarkObservation, HostCheckError, HostCheckReport, Probe, Runtime,
 };
 pub use install_options::InstallOptions;
 pub use process::{Report, RunError};

@@ -1,0 +1,1010 @@
+[
+  {
+    "id": "inventory",
+    "name": "gpu-capability",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gpu-capability\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gpu-info\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"gpu_runtime_stable\":true,\"probe_available\":true,\"probe_gcn_arch\":\"gfx1030\",\"gpus\":[{\"index\":2,\"local_index\":0,\"gpu_model\":\"Synthetic /fixture/private GPU\",\"gcn_arch\":\"gfx1100\",\"vram_gb\":24,\"compute_units\":96,\"max_clock_mhz\":0,\"tensor_cores\":true}]}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "inventory",
+        "probeReported": true,
+        "devices": [
+          {
+            "index": 2,
+            "memoryGb": 24.0,
+            "computeUnits": 96
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "inventory-unstable",
+    "name": "gpu-capability",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gpu-capability\",\"success\":true,\"execution_time_ms\":42,\"errors\":[\"fixture /private\"],\"results\":{\"name\":\"gpu-info\",\"success\":true,\"execution_time_ms\":42,\"errors\":[\"fixture /private\"],\"metrics\":{\"gpu_runtime_stable\":false,\"probe_available\":true,\"probe_gcn_arch\":\"gfx1030\",\"gpus\":[{\"index\":2,\"local_index\":0,\"gpu_model\":\"Synthetic /fixture/private GPU\",\"gcn_arch\":\"gfx1100\",\"vram_gb\":24,\"compute_units\":96,\"max_clock_mhz\":0,\"tensor_cores\":true}]}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "inventory",
+        "probeReported": false,
+        "devices": [
+          {
+            "index": 2,
+            "memoryGb": 24.0,
+            "computeUnits": 96
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "inventory-probe-unavailable",
+    "name": "gpu-capability",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gpu-capability\",\"success\":true,\"execution_time_ms\":42,\"errors\":[\"fixture\"],\"results\":{\"name\":\"gpu-info\",\"success\":true,\"execution_time_ms\":42,\"errors\":[\"fixture\"],\"metrics\":{\"gpu_runtime_stable\":false,\"probe_available\":false,\"gpus\":[{\"index\":2,\"local_index\":0,\"gpu_model\":\"Synthetic /fixture/private GPU\",\"gcn_arch\":\"gfx1100\",\"vram_gb\":24,\"compute_units\":96,\"max_clock_mhz\":0,\"tensor_cores\":true}]}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "inventory",
+        "probeReported": false,
+        "devices": [
+          {
+            "index": 2,
+            "memoryGb": 24.0,
+            "computeUnits": 96
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "inventory-empty",
+    "name": "gpu-capability",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gpu-capability\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gpu-info\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"gpu_runtime_stable\":true,\"probe_available\":true,\"probe_gcn_arch\":\"gfx1030\",\"gpus\":[]}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "inventory",
+        "probeReported": true,
+        "devices": []
+      }
+    }
+  },
+  {
+    "id": "inventory-zero",
+    "name": "gpu-capability",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gpu-capability\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gpu-info\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"gpu_runtime_stable\":true,\"probe_available\":true,\"probe_gcn_arch\":\"gfx1030\",\"gpus\":[{\"index\":2,\"local_index\":0,\"gpu_model\":\"Synthetic /fixture/private GPU\",\"gcn_arch\":\"gfx1100\",\"vram_gb\":0,\"compute_units\":0,\"max_clock_mhz\":0,\"tensor_cores\":true}]}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "inventory",
+        "probeReported": true,
+        "devices": [
+          {
+            "index": 2,
+            "memoryGb": null,
+            "computeUnits": null
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "no-gpu",
+    "name": "gpu-capability",
+    "report": {
+      "ok": false,
+      "exitCode": 1,
+      "output": "{\"name\":\"gpu-capability\",\"success\":false,\"execution_time_ms\":42,\"errors\":[\"torch.cuda is not available\"],\"results\":{\"name\":\"gpu-info\",\"success\":false,\"execution_time_ms\":42,\"errors\":[\"torch.cuda is not available\"],\"metrics\":{}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": false,
+      "durationMs": 42,
+      "metrics": {
+        "state": "failed"
+      }
+    }
+  },
+  {
+    "id": "gpu-marker-mode",
+    "name": "gpu-capability",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gpu-capability\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gpu-info\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"gpu_runtime_stable\":true,\"probe_available\":true,\"probe_gcn_arch\":\"gfx1030\",\"gpus\":[{\"index\":2,\"local_index\":0,\"gpu_model\":\"Synthetic /fixture/private GPU\",\"gcn_arch\":\"gfx1100\",\"vram_gb\":24,\"compute_units\":96,\"max_clock_mhz\":0,\"tensor_cores\":true}],\"mode\":\"degraded\"}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gpu-marker-probe_gcn_arch",
+    "name": "gpu-capability",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gpu-capability\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gpu-info\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"gpu_runtime_stable\":true,\"probe_available\":true,\"probe_gcn_arch\":null,\"gpus\":[{\"index\":2,\"local_index\":0,\"gpu_model\":\"Synthetic /fixture/private GPU\",\"gcn_arch\":\"gfx1100\",\"vram_gb\":24,\"compute_units\":96,\"max_clock_mhz\":0,\"tensor_cores\":true}]}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gpu-marker-probe_available",
+    "name": "gpu-capability",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gpu-capability\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gpu-info\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"gpu_runtime_stable\":true,\"probe_available\":false,\"probe_gcn_arch\":\"gfx1030\",\"gpus\":[{\"index\":2,\"local_index\":0,\"gpu_model\":\"Synthetic /fixture/private GPU\",\"gcn_arch\":\"gfx1100\",\"vram_gb\":24,\"compute_units\":96,\"max_clock_mhz\":0,\"tensor_cores\":true}]}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gpu-marker-gpu_runtime_stable",
+    "name": "gpu-capability",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gpu-capability\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gpu-info\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"gpu_runtime_stable\":\"false\",\"probe_available\":true,\"probe_gcn_arch\":\"gfx1030\",\"gpus\":[{\"index\":2,\"local_index\":0,\"gpu_model\":\"Synthetic /fixture/private GPU\",\"gcn_arch\":\"gfx1100\",\"vram_gb\":24,\"compute_units\":96,\"max_clock_mhz\":0,\"tensor_cores\":true}]}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gpu-marker-reason",
+    "name": "gpu-capability",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gpu-capability\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gpu-info\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"gpu_runtime_stable\":true,\"probe_available\":true,\"probe_gcn_arch\":\"gfx1030\",\"gpus\":[{\"index\":2,\"local_index\":0,\"gpu_model\":\"Synthetic /fixture/private GPU\",\"gcn_arch\":\"gfx1100\",\"vram_gb\":24,\"compute_units\":96,\"max_clock_mhz\":0,\"tensor_cores\":true}],\"reason\":\"synthetic private\"}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gpu-duplicate-index",
+    "name": "gpu-capability",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gpu-capability\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gpu-info\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"gpu_runtime_stable\":true,\"probe_available\":true,\"probe_gcn_arch\":\"gfx1030\",\"gpus\":[{\"index\":2,\"local_index\":0,\"gpu_model\":\"Synthetic /fixture/private GPU\",\"gcn_arch\":\"gfx1100\",\"vram_gb\":24,\"compute_units\":96,\"max_clock_mhz\":0,\"tensor_cores\":true},{\"index\":2,\"local_index\":1,\"gpu_model\":\"Synthetic /fixture/private GPU\",\"gcn_arch\":\"gfx1100\",\"vram_gb\":24,\"compute_units\":96,\"max_clock_mhz\":0,\"tensor_cores\":true}]}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gpu-string-counter",
+    "name": "gpu-capability",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gpu-capability\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gpu-info\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"gpu_runtime_stable\":true,\"probe_available\":true,\"probe_gcn_arch\":\"gfx1030\",\"gpus\":[{\"index\":\"2\",\"local_index\":0,\"gpu_model\":\"Synthetic /fixture/private GPU\",\"gcn_arch\":\"gfx1100\",\"vram_gb\":24,\"compute_units\":96,\"max_clock_mhz\":0,\"tensor_cores\":true}]}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gpu-control-label",
+    "name": "gpu-capability",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gpu-capability\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gpu-info\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"gpu_runtime_stable\":true,\"probe_available\":true,\"probe_gcn_arch\":\"gfx1030\",\"gpus\":[{\"index\":2,\"local_index\":0,\"gpu_model\":\"bad\\nlabel\",\"gcn_arch\":\"gfx1100\",\"vram_gb\":24,\"compute_units\":96,\"max_clock_mhz\":0,\"tensor_cores\":true}]}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "memory",
+    "name": "memory-bandwidth",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"memory-bandwidth\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"memory-bandwidth\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"hbm_samples_gbps\":[125.25,132.5,141.75,130],\"hbm_peak_gb_s\":141.75,\"system_peak_gb_s\":222.25,\"system_samples_gbps\":[11,22,33,222.25],\"hbm_ratio\":0.64}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "measured",
+        "kind": "memory",
+        "peak": 141.75,
+        "samples": [
+          125.25,
+          132.5,
+          141.75,
+          130.0
+        ]
+      }
+    }
+  },
+  {
+    "id": "tensor",
+    "name": "tensor-core",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"tensor-core\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"tensor-core\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_tflops\":[1.2,2.3,3.4],\"fp16_tflops\":3.4,\"bf16_tflops\":0,\"fp32_tflops\":1.1,\"tf32_tflops\":0}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "measured",
+        "kind": "matmul",
+        "peak": 3.4,
+        "samples": [
+          1.2,
+          2.3,
+          3.4
+        ],
+        "bf16": null,
+        "fp32": 1.1
+      }
+    }
+  },
+  {
+    "id": "tensor-bf16",
+    "name": "tensor-core",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"tensor-core\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"tensor-core\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_tflops\":[1.2,2.3,3.4],\"fp16_tflops\":3.4,\"bf16_tflops\":2.4,\"fp32_tflops\":1.1,\"tf32_tflops\":0}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "measured",
+        "kind": "matmul",
+        "peak": 3.4,
+        "samples": [
+          1.2,
+          2.3,
+          3.4
+        ],
+        "bf16": 2.4,
+        "fp32": 1.1
+      }
+    }
+  },
+  {
+    "id": "gemm",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "measured",
+        "kind": "gemm",
+        "peak": 175.25,
+        "samples": [
+          125.0,
+          175.25,
+          161.0
+        ]
+      }
+    }
+  },
+  {
+    "id": "diagnostics-truncated",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": true
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "measured",
+        "kind": "gemm",
+        "peak": 175.25,
+        "samples": [
+          125.0,
+          175.25,
+          161.0
+        ]
+      }
+    }
+  },
+  {
+    "id": "memory-bandwidth-degraded",
+    "name": "memory-bandwidth",
+    "report": {
+      "ok": false,
+      "exitCode": 1,
+      "output": "{\"name\":\"memory-bandwidth\",\"success\":false,\"execution_time_ms\":42,\"errors\":[\"fixture /private\"],\"results\":{\"name\":\"memory-bandwidth\",\"success\":false,\"execution_time_ms\":42,\"errors\":[\"fixture /private\"],\"metrics\":{\"hbm_samples_gbps\":[125.25,132.5,141.75,130],\"hbm_peak_gb_s\":141.75,\"system_peak_gb_s\":222.25,\"system_samples_gbps\":[11,22,33,222.25],\"hbm_ratio\":0.64,\"mode\":\"degraded\",\"component\":\"memory-bandwidth\",\"reason\":\"fixture /private\",\"gpu_runtime_stable\":false}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": false,
+      "durationMs": 42,
+      "metrics": {
+        "state": "runtimeUnavailable"
+      }
+    }
+  },
+  {
+    "id": "tensor-core-degraded",
+    "name": "tensor-core",
+    "report": {
+      "ok": false,
+      "exitCode": 1,
+      "output": "{\"name\":\"tensor-core\",\"success\":false,\"execution_time_ms\":42,\"errors\":[\"fixture /private\"],\"results\":{\"name\":\"tensor-core\",\"success\":false,\"execution_time_ms\":42,\"errors\":[\"fixture /private\"],\"metrics\":{\"fp16_samples_tflops\":[1.2,2.3,3.4],\"fp16_tflops\":3.4,\"bf16_tflops\":0,\"fp32_tflops\":1.1,\"tf32_tflops\":0,\"mode\":\"degraded\",\"component\":\"tensor-core\",\"reason\":\"fixture /private\",\"gpu_runtime_stable\":false}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": false,
+      "durationMs": 42,
+      "metrics": {
+        "state": "runtimeUnavailable"
+      }
+    }
+  },
+  {
+    "id": "gemm-degraded",
+    "name": "gemm",
+    "report": {
+      "ok": false,
+      "exitCode": 1,
+      "output": "{\"name\":\"gemm\",\"success\":false,\"execution_time_ms\":42,\"errors\":[\"fixture /private\"],\"results\":{\"name\":\"gemm\",\"success\":false,\"execution_time_ms\":42,\"errors\":[\"fixture /private\"],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25,\"mode\":\"degraded\",\"component\":\"gemm\",\"reason\":\"fixture /private\",\"gpu_runtime_stable\":false}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": false,
+      "durationMs": 42,
+      "metrics": {
+        "state": "runtimeUnavailable"
+      }
+    }
+  },
+  {
+    "id": "gemm-marker-gpu_runtime_stable-false",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25,\"gpu_runtime_stable\":\"false\"}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gemm-marker-gpu_runtime_stable-None",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25,\"gpu_runtime_stable\":null}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gemm-marker-probe_available-False",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25,\"probe_available\":false}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gemm-marker-probe_gcn_arch-gfx1100",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25,\"probe_gcn_arch\":\"gfx1100\"}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gemm-marker-mode-None",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25,\"mode\":null}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gemm-marker-component-gemm",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25,\"component\":\"gemm\"}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gemm-marker-reason-fixture",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25,\"reason\":\"fixture\"}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gemm-zero",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,0],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gemm-short",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gemm-scalar",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,\"175.25\",161],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gemm-negative",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,-1],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "gemm-incorrect-max",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":176}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "tensor-tf32",
+    "name": "tensor-core",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"tensor-core\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"tensor-core\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_tflops\":[1.2,2.3,3.4],\"fp16_tflops\":3.4,\"bf16_tflops\":0,\"fp32_tflops\":1.1,\"tf32_tflops\":1}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "inner-wrong-name",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"memory-bandwidth\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "inner-duration",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":43,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "inner-errors",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[\"mismatch\"],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "legacy-empty",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "inner-success",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":false,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": true,
+      "durationMs": 42,
+      "metrics": {
+        "state": "unavailable"
+      }
+    }
+  },
+  {
+    "id": "output-truncated",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": true,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "unusable",
+      "reason": "outputTruncated"
+    }
+  },
+  {
+    "id": "exit-contradiction",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 1,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "unusable",
+      "reason": "exitContract"
+    }
+  },
+  {
+    "id": "signal",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": null,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "unusable",
+      "reason": "exitContract"
+    }
+  },
+  {
+    "id": "invalid-json",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "unusable",
+      "reason": "malformedJson"
+    }
+  },
+  {
+    "id": "wrong-outer-name",
+    "name": "memory-bandwidth",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "unusable",
+      "reason": "outerContract"
+    }
+  },
+  {
+    "id": "duplicate-outer",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "unusable",
+      "reason": "malformedJson"
+    },
+    "nativeOnly": true
+  },
+  {
+    "id": "duplicate-metric",
+    "name": "gemm",
+    "report": {
+      "ok": true,
+      "exitCode": 0,
+      "output": "{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25,\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "unusable",
+      "reason": "malformedJson"
+    },
+    "nativeOnly": true
+  },
+  {
+    "id": "failed-with-partial",
+    "name": "gemm",
+    "report": {
+      "ok": false,
+      "exitCode": 1,
+      "output": "{\"name\":\"gemm\",\"success\":false,\"execution_time_ms\":42,\"errors\":[\"failure\"],\"results\":{\"name\":\"gemm\",\"success\":true,\"execution_time_ms\":42,\"errors\":[\"failure\"],\"metrics\":{\"fp16_samples_gflops\":[125,175.25,161],\"fp16_peak_gflops\":175.25}}}",
+      "diagnostics": "synthetic diagnostic /fixture/private",
+      "outputTruncated": false,
+      "diagnosticsTruncated": false
+    },
+    "expected": {
+      "state": "receipt",
+      "reportedSuccess": false,
+      "durationMs": 42,
+      "metrics": {
+        "state": "failed"
+      }
+    }
+  }
+]

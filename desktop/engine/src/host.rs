@@ -13,6 +13,8 @@ const HOST: &str = include_str!("host.sh");
 const PROBE_LIMIT: Duration = Duration::from_secs(8);
 const CHECK_LIMIT: Duration = Duration::from_secs(180);
 
+mod benchmark_receipt;
+pub use benchmark_receipt::HostBenchmarkObservation;
 pub(crate) mod wsl_approval;
 use wsl_approval::WslApproval;
 
@@ -338,6 +340,24 @@ pub struct HostCheckReport {
     pub target: HostActionTarget,
     #[serde(flatten)]
     pub report: Report,
+    #[serde(
+        rename = "benchmarkObservation",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub benchmark_observation: Option<HostBenchmarkObservation>,
+}
+
+impl HostCheckReport {
+    fn with_benchmark_observation(mut self, request: &HostCheckRequest) -> Self {
+        if let HostCheckRequest::Benchmark { name } = request {
+            self.benchmark_observation = Some(HostBenchmarkObservation::project(
+                *name,
+                &self.target,
+                &self.report,
+            ));
+        }
+        self
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -394,6 +414,7 @@ pub async fn check_host(
         cancel,
     )
     .await
+    .map(|report| report.with_benchmark_observation(&request))
 }
 
 async fn run_host_check(
@@ -436,7 +457,11 @@ async fn check_using(
         Err(error) => Err(error.into()),
     };
     match result {
-        Ok(report) => Ok(HostCheckReport { target, report }),
+        Ok(report) => Ok(HostCheckReport {
+            target,
+            report,
+            benchmark_observation: None,
+        }),
         Err(error) => Err(HostCheckError {
             target: Some(target),
             error,

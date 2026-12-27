@@ -38,6 +38,19 @@ only while the existing CLI backend is connected; it never runs a workload.
 The renderer fixture covers these shapes with synthetic readings. A
 physical GPU result requires a separate genuine host workload.
 
+The native bridge also projects the terminal result of the existing four
+typed benchmark requests into an additive `benchmarkObservation` v1
+field. Other checks and transport errors omit it. It retains complete
+bounded canonical stdout-derived numeric readings, closed outcome states
+and stream flags, but no free-form provider/device label, diagnostic text,
+path, distribution name, or result hash. The source scope is only the
+resolved transport kind. `bridgeCompleted` describes the direct bridge
+exit and drained streams, including an explicitly truncated capture;
+`workerCleanup: unconfirmed` and `cliIdentity: unverified` deliberately
+state the unresolved descendant cleanup and ambient companion identity.
+The field is a prospective native input boundary, not a durable archive,
+verified hardware identity, additional benchmark, or new UI authority.
+
 CLI setup previews `cargo install rusty-stack --locked`. It needs Cargo and
 an interactive terminal, not an installed Rusty CLI. It installs the CLI,
 not the stack. On WSL 2 an actionable plan names the exact default

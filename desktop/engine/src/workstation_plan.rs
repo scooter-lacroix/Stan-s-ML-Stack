@@ -11,7 +11,7 @@ pub enum VerifyMode {
     Build,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Benchmark {
     GpuCapability,
@@ -20,7 +20,7 @@ pub enum Benchmark {
     Gemm,
 }
 impl Benchmark {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::GpuCapability => "gpu-capability",
             Self::MemoryBandwidth => "memory-bandwidth",
