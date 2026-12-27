@@ -128,6 +128,30 @@ avoids purging the entire managed directory, notes the risk, and points to
 separate explicit uninstall and install steps for someone choosing to do
 that work in their own terminal after reviewing/backing up the target.
 
+### CLI-reported observations notebook
+
+On supported native Linux (x86_64) only, a terminal result from one of
+these four explicitly requested benchmark checks can append one record to
+an app-owned local `cli-reported-observations-v1` notebook. No new worker,
+benchmark or command is started. Transport errors, cancellation and timeout
+errors do not produce records; a terminal failed/unusable/unavailable result
+retains only its closed status. Device inventory retains numeric properties,
+not labels or duration. Valid fixed performance results retain only their
+validated numeric workload readings. Every row is conspicuously labeled
+**CLI identity unverified • helper cleanup not confirmed**. This is not
+verified hardware, inference-tuning history, a comparison or replay tool.
+
+The existing app-local parent must already exist and be safely owned. The
+notebook creates only its own bounded private directory/record, never a
+missing external ancestor. Reads create nothing. At most 128 correctly named
+records are admitted; malformed named files count toward capacity and are
+excluded on read without repair or deletion. Records are limited to 8 KiB,
+pages at eight entries, and scans at 256 names. Same-directory no-replace
+publication, file and directory sync, held path checks and a separate writer
+lease distinguish saved, full, not-saved and unconfirmed publication. WSL and
+Flatpak are not storage targets. The Checks disclosure reads only on explicit
+Load/Refresh/Older; historical records cannot start a check or apply settings.
+
 ## Local genuine CLI receipt
 
 From the exact reviewed checkout:

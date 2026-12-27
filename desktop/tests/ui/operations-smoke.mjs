@@ -336,6 +336,75 @@ try {
       const findings=await responsive.evaluate(async ()=>(await window.axe.run()).violations.map(item=>[item.id,item.nodes.map(node=>node.target)]));
       assert.deepEqual(findings,[],"Axe findings at "+width+" CSS px: "+JSON.stringify(findings));
     }
+    // Read-only notebook is explicit. The fake native replies contain closed
+    // synthetic observations, not any real GPU/companion/run history.
+    const notebook=responsive.locator("#host-op-notebook");
+    const load=()=>notebook.getByRole("button",{name:/^(Load|Refresh latest) observations$/});
+    const archive=n=>"cli-observation-"+String(n).padStart(20,"0")+"-"+"a".repeat(32);
+    const savedRow=(n,name,outcome)=>({version:1,archiveId:archive(n),recordedMs:n,benchmark:name,
+      sourceScope:"linux",transport:"bridgeCompleted",cliIdentity:"unverified",workerCleanup:"unconfirmed",
+      outputTruncated:false,diagnosticsTruncated:false,outcome});
+    const saved=savedRow(107,"gemm",{status:"gemm",durationMs:42,peak:175.25,samples:[125,175.25,161]});
+    const failed=savedRow(106,"gpu-capability",{status:"failed"});
+    const page={records:[saved,failed],before:archive(100),storedRecords:9,excludedRecords:6,capacity:128};
+    const historyCount=()=>responsive.evaluate(()=>window.calls.filter(([command])=>command==="host_benchmark_history").length);
+    assert.equal(await historyCount(),0,"No automatic notebook reads");
+    await notebook.locator(":scope > summary").press("Enter");
+    assert.equal(await historyCount(),0);
+    await load().press("Enter");await waitCall(responsive,"host_benchmark_history",1);
+    assert.deepEqual(await responsive.evaluate(()=>window.calls.at(-1)),["host_benchmark_history",{request:{before:null}}]);
+    await complete(responsive,page);
+    await text(responsive,"Observation notebook page loaded.").waitFor();
+    assert.equal(await notebook.locator(".host-op-notebook-list > li").count(),2);
+    assert.equal(await notebook.getByText(/CLI identity unverified • helper cleanup not confirmed/).count(),4);
+    await notebook.locator(".host-op-notebook-list > li:first-child summary").press("Enter");
+    await notebook.getByText("Reported peak: 175.25 GFLOPS",{exact:true}).waitFor();
+    assert.equal(await notebook.locator(".host-op-notebook-list button,.host-op-notebook-list a").count(),0);
+    assert.equal(await responsive.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    if(process.env.AXE_CORE){
+      const findings=await responsive.evaluate(async ()=>(await window.axe.run()).violations.map(item=>[item.id,item.nodes.map(node=>node.target)]));
+      assert.deepEqual(findings,[],"Axe findings in notebook at "+width+": "+JSON.stringify(findings));
+    }
+    await notebook.getByRole("button",{name:"Older observations"}).press("Enter");
+    await waitCall(responsive,"host_benchmark_history",2);
+    assert.deepEqual(await responsive.evaluate(()=>window.calls.at(-1)),["host_benchmark_history",{request:{before:archive(100)}}]);
+    await complete(responsive,{records:[savedRow(99,"gpu-capability",{status:"inventory",probeReported:false,
+      devices:[{index:2,memoryGb:24,computeUnits:96}]})],before:null,storedRecords:9,excludedRecords:0,capacity:128});
+    await notebook.getByText(/Reported device inventory/).waitFor();
+    assert.equal(await notebook.getByRole("button",{name:"Older observations"}).isVisible(),false);
+    assert.equal(await load().evaluate(node=>document.activeElement===node),true,"Final older page returns focus to Refresh");
+    await load().press("Enter");await waitCall(responsive,"host_benchmark_history",3);
+    const oldRow=notebook.locator(".host-op-notebook-list > li:first-child summary");
+    await oldRow.press("Enter");
+    assert.equal(await oldRow.evaluate(node=>document.activeElement===node),true,"Inspect an old row while Refresh is pending");
+    await complete(responsive,page);
+    await text(responsive,"Observation notebook page loaded.").waitFor();
+    assert.equal(await load().evaluate(node=>document.activeElement===node),true,"Replacing a focused old row returns focus to Refresh");
+    await load().press("Enter");await waitCall(responsive,"host_benchmark_history",4);
+    const unrelated=responsive.getByLabel("Benchmark",{exact:true});
+    await unrelated.press("Escape");
+    assert.equal(await unrelated.evaluate(node=>document.activeElement===node),true);
+    await complete(responsive,page);
+    await text(responsive,"Observation notebook page loaded.").waitFor();
+    assert.equal(await unrelated.evaluate(node=>document.activeElement===node),true,"Late page must not steal unrelated focus");
+    await button(responsive,"Run this check again").press("Enter");await waitCall(responsive,"run_host_check",7);
+    await complete(responsive,{...sample("gemm",{fp16_peak_gflops:175.25,fp16_samples_gflops:[125,175.25,161]}),
+      benchmarkHistoryStorage:"saved"});
+    await text(responsive,"Saved a local CLI-reported observation. CLI identity unverified • helper cleanup not confirmed.").waitFor();
+    await notebook.getByText("A benchmark was requested since this page was read. Refresh for current saved entries.",{exact:true}).waitFor();
+    assert.equal(await historyCount(),4);
+    await load().press("Enter");await waitCall(responsive,"host_benchmark_history",5);
+    await responsive.evaluate(()=>{window.patchContext({scope:"wsl2",targetLabel:"fixture distribution",ready:false});
+      window.patchContext({scope:"linux",targetLabel:"fixture Linux",ready:true});});
+    await complete(responsive,page);
+    await responsive.evaluate(async()=>{await Promise.resolve();await Promise.resolve();});
+    assert.equal(await notebook.locator(".host-op-notebook-list").count(),0,"Scope roundtrip discards a late old read");
+    await load().press("Enter");await waitCall(responsive,"host_benchmark_history",6);
+    await responsive.evaluate(()=>{window.leave();window.enter();});
+    await complete(responsive,page);
+    await responsive.evaluate(async()=>{await Promise.resolve();await Promise.resolve();});
+    assert.equal(await notebook.locator(".host-op-notebook-list").count(),0,"Route departure discards a late old read");
+    assert.equal(await historyCount(),6);
     await responsive.close();
   }
   console.log("Operations typed IPC, outcomes, cancellation, modal/focus, and responsive fixture passed.");

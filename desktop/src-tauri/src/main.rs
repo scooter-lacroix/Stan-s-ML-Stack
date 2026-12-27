@@ -13,7 +13,7 @@ use std::sync::{
     Arc, Mutex, MutexGuard,
 };
 use tauri::{Manager, State};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OnceCell, Semaphore};
 #[cfg(windows)]
 use wsl_scope::WslReview;
 
@@ -21,6 +21,7 @@ struct Workbench {
     // The app stays in the same host/Flatpak context for this process lifetime.
     host: engine::Host,
     check: Mutex<Option<watch::Sender<bool>>>,
+    benchmark_notebook: OnceCell<engine::BenchmarkNotebook>,
     native: native_job::NativeJob,
     #[cfg(windows)]
     wsl: Mutex<WslReview>,
@@ -191,17 +192,83 @@ async fn run_check(
     engine::check(state.host, reviewed.as_deref(), kind, rx).await
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostCheckReply {
+    #[serde(flatten)]
+    report: engine::HostCheckReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    benchmark_history_storage: Option<engine::NotebookStorage>,
+}
+
+async fn benchmark_notebook<'a>(
+    app: &tauri::AppHandle,
+    state: &'a Workbench,
+) -> Result<&'a engine::BenchmarkNotebook, String> {
+    if !engine::BenchmarkNotebook::supported(state.host) {
+        return Err("CLI-reported observations are unavailable on this target.".into());
+    }
+    state
+        .benchmark_notebook
+        .get_or_try_init(|| async {
+            app.path()
+                .app_local_data_dir()
+                .map(engine::BenchmarkNotebook::new)
+                .map_err(|_| {
+                    "The app’s observation notebook directory could not be located.".to_owned()
+                })
+        })
+        .await
+}
+
 #[tauri::command]
 async fn run_host_check(
     request: engine::HostCheckRequest,
     wsl_view: Option<u64>,
+    app: tauri::AppHandle,
     state: State<'_, Workbench>,
-) -> Result<engine::HostCheckReport, engine::HostCheckError> {
+) -> Result<HostCheckReply, engine::HostCheckError> {
     let (rx, _running) = state.begin_check()?;
     let reviewed = state
         .reviewed_wsl(wsl_view)
         .map_err(engine::RunError::from)?;
-    engine::check_host(state.host, reviewed.as_deref(), request, rx).await
+    let report = engine::check_host(state.host, reviewed.as_deref(), request, rx).await?;
+    // Only the actual terminal typed receipt is eligible. No new command is
+    // dispatched and no renderer-provided JSON can request a save.
+    let benchmark_history_storage = if report.benchmark_observation.is_some() {
+        Some(if !engine::BenchmarkNotebook::supported(state.host) {
+            engine::NotebookStorage::UnsupportedTarget
+        } else if let Ok(notebook) = benchmark_notebook(&app, &state).await {
+            // The check permit is retained while awaited normally. If the
+            // caller leaves, the already-terminal notebook publication keeps
+            // its own owned writer lease, not ownership of this check permit.
+            notebook.save_terminal(state.host, &report).await
+        } else {
+            engine::NotebookStorage::NotSaved
+        })
+    } else {
+        None
+    };
+    Ok(HostCheckReply {
+        report,
+        benchmark_history_storage,
+    })
+}
+
+#[tauri::command]
+async fn host_benchmark_history(
+    request: engine::NotebookRequest,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, Workbench>,
+) -> Result<engine::NotebookPage, String> {
+    if window.label() != "main" {
+        return Err("CLI-reported observations are unavailable on this target.".into());
+    }
+    benchmark_notebook(&app, &state)
+        .await?
+        .page(state.host, request)
+        .await
 }
 
 #[tauri::command]
@@ -526,6 +593,7 @@ fn main() {
         .manage(Workbench {
             host: engine::Host::current(),
             check: Mutex::new(None),
+            benchmark_notebook: OnceCell::new(),
             probe: Semaphore::new(1),
             native: native_job::NativeJob::default(),
             #[cfg(windows)]
@@ -539,6 +607,7 @@ fn main() {
             probe_runtime,
             run_check,
             run_host_check,
+            host_benchmark_history,
             cancel_check,
             preview_host_action,
             open_host_terminal,
@@ -634,10 +703,37 @@ mod lease_tests {
     use super::*;
 
     #[test]
+    fn ordinary_host_check_reply_preserves_existing_wire_without_notebook_field() {
+        let reply = HostCheckReply {
+            report: engine::HostCheckReport {
+                target: engine::HostActionTarget::Linux {},
+                report: engine::Report {
+                    ok: true,
+                    exit_code: Some(0),
+                    output: "fixture".into(),
+                    diagnostics: String::new(),
+                    output_truncated: false,
+                    diagnostics_truncated: false,
+                },
+                benchmark_observation: None,
+            },
+            benchmark_history_storage: None,
+        };
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            serde_json::json!({
+                "target":{"kind":"linux"},"ok":true,"exitCode":0,"output":"fixture","diagnostics":"",
+                "outputTruncated":false,"diagnosticsTruncated":false
+            })
+        );
+    }
+
+    #[test]
     fn terminal_receipt_and_check_cannot_own_the_workstation_together() {
         let workbench = Workbench {
             host: engine::Host::Linux,
             check: Mutex::new(None),
+            benchmark_notebook: OnceCell::new(),
             native: native_job::NativeJob::default(),
             #[cfg(windows)]
             wsl: Mutex::new(WslReview::default()),

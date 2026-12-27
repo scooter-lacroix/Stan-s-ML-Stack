@@ -1,7 +1,7 @@
 import {esc} from "./text.mjs";
 import {advancedInstallMarkup,mountAdvancedInstall,manualInstallHelp} from "./advanced-install.mjs";
 import {targetsByScope,validatedPlan} from "./host-plan.mjs";
-import {componentSummary,parseCheckResult} from "./reports.mjs";
+import {componentSummary,parseCheckResult,decodeNotebookPage,notebookStorageMessage} from "./reports.mjs";
 
 const modes = Object.freeze({
   core: ["Core checks", "--full", "Inspect the core software detected by the CLI."],
@@ -56,12 +56,23 @@ function markup() {
           </div>
         </div>
         <div class="host-op-row">
-          <div><h3>Run a benchmark</h3><p>Runs one local workload. It may briefly use the GPU and require installed ROCm or Python tools.</p></div>
+          <div><h3>Run a benchmark</h3><p>Runs one local workload. It may briefly use the GPU and require installed ROCm or Python tools.</p>
+            <p id="host-op-notebook-run-note" hidden>On supported native Linux, a completed request can save a bounded local CLI-reported observation. No raw output is saved in the notebook.</p></div>
           <div class="host-op-control">
             <label for="host-op-benchmark">Benchmark</label>
             <select id="host-op-benchmark">${benchmarkOptions}</select>${button("benchmark","Run benchmark")}
           </div>
         </div>
+        <details id="host-op-notebook" class="host-op-disclosure"><summary>CLI-reported observations</summary>
+          <p>Read-only records from earlier requests, not verified benchmarks or hardware comparisons.</p>
+          <p id="host-op-notebook-unavailable">Saved observations are available only on supported native Linux (x86_64).</p>
+          <div id="host-op-notebook-controls" hidden>
+            <div class="host-op-buttons"><button type="button" class="button ghost" data-notebook-action="load">Load observations</button>
+              <button type="button" class="button ghost" data-notebook-action="older" hidden>Older observations</button></div>
+            <p id="host-op-notebook-status" class="host-op-note" role="status"></p>
+            <div id="host-op-notebook-records"></div>
+          </div>
+        </details>
         <details class="host-op-disclosure"><summary>CLI commands for diagnostics</summary>
           <dl class="host-op-command-list"><dt>Verification</dt><dd><code id="host-op-verify-argv"></code></dd>
           <dt>Benchmark</dt><dd><code id="host-op-benchmark-argv"></code></dd></dl>
@@ -252,6 +263,47 @@ export function benchmarkMetricsMarkup(metrics) {
       ' TFLOPS</dd></dl><p class="host-op-note">TF32 is not measured by this workload.</p>':"")+'</div>';
 }
 
+const notebookLabel="CLI identity unverified • helper cleanup not confirmed";
+const notebookStatuses=Object.freeze({unusable:"Unusable terminal result",unavailable:"No usable readings",failed:"Benchmark failed",
+  runtimeUnavailable:"CLI reported runtime unavailable",inventory:"Reported device inventory",
+  memory:"Reported device read + write rate",matmul:"Reported matrix multiplication rate",gemm:"Reported GEMM rate"});
+const notebookReasons=Object.freeze({outputTruncated:"Output capture was incomplete.",exitContract:"Unexpected command exit status.",
+  malformedJson:"Unusable structured output.",outerContract:"Mismatched command result."});
+
+function notebookDetails(outcome){
+  if(outcome.status==="unusable")return '<p>'+notebookReasons[outcome.reason]+'</p>';
+  if(outcome.status==="inventory")return '<p>'+(outcome.probeReported?"CLI reported that its basic runtime probe passed; this is not a readiness verdict.":
+    "CLI reported that its basic runtime probe did not establish readiness.")+'</p>'+
+    (outcome.devices.length?'<ul class="host-op-results-list">'+outcome.devices.map(d=>
+      '<li><div><strong>Reported device index '+d.index+'</strong><p>Compute units: '+(d.computeUnits===null?"Not reported":d.computeUnits)+
+      '</p></div><span>'+(d.memoryGb===null?"Memory not reported":d.memoryGb+" GB reported memory")+'</span></li>').join("")+'</ul>':
+      '<p>No discrete devices were reported.</p>');
+  if(!["memory","matmul","gemm"].includes(outcome.status))return '<p>No performance measurement was saved.</p>';
+  const memory=outcome.status==="memory",matmul=outcome.status==="matmul";
+  const unit=memory?"GB/s":matmul?"TFLOPS":"GFLOPS";
+  const sizes=memory?["64 MiB","128 MiB","256 MiB","512 MiB"]:matmul?["512 × 512","1024 × 1024","2048 × 2048"]:
+    ["1024 × 1024 × 1024","1536 × 1536 × 1536","2048 × 2048 × 2048"];
+  return '<p>CLI-reported duration: '+outcome.durationMs+' ms.</p><p>Reported peak: '+outcome.peak+' '+unit+'</p>'+
+    '<ul class="host-op-results-list">'+outcome.samples.map((rate,i)=>'<li><span>'+sizes[i]+'</span><span>'+rate+' '+unit+'</span></li>').join("")+'</ul>'+
+    (memory?'<p>Fixed read + write workload rate, not measured physical or host-link bandwidth.</p>':
+      '<p>Nominal workload operation rate, not verified tensor-core use or hardware peak.</p>')+
+    (matmul?'<p>BF16 reported peak: '+(outcome.bf16===null?"Not measured":outcome.bf16+" TFLOPS")+
+      ' · FP32 reported peak: '+outcome.fp32+' TFLOPS. TF32 was not measured.</p>':"");
+}
+
+export function notebookRowsMarkup(page){
+  return '<p>'+page.storedRecords+' stored entries · capacity '+page.capacity+'.</p>'+
+    (page.excludedRecords?'<p>'+page.excludedRecords+' unreadable or invalid '+(page.excludedRecords===1?"entry was":"entries were")+
+      ' excluded on this page. Files were not removed.</p>':"")+
+    (page.records.length?'<ol class="host-op-notebook-list">'+page.records.map(row=>{
+      const date=new Date(row.recordedMs);
+      return '<li><details><summary><strong>'+esc(benchmarks[row.benchmark])+'</strong> · <time datetime="'+esc(date.toISOString())+'">'+
+        esc(date.toLocaleString())+'</time><br><span>'+notebookStatuses[row.outcome.status]+' · '+notebookLabel+'</span></summary>'+
+        '<p class="host-op-note">'+notebookLabel+'</p>'+notebookDetails(row.outcome)+
+        (row.diagnosticsTruncated?'<p>CLI diagnostics were partial.</p>':"")+'</details></li>';
+    }).join("")+'</ol>':'<p>No usable saved observations on this page.</p>');
+}
+
 function resultsMarkup(data,canPrepare) {
   if (data?.kind==="verify") return `<p>${componentSummary(data)?.summary??(data.detected+" detected · "+data.missing+" not detected")}</p>
     <ul class="host-op-results-list" aria-label="Verified components">${data.items.map(item=>
@@ -289,7 +341,77 @@ const outputLimit = 128*1024;
 export function createOperations({invoke,createReceipt,announce=()=>{},onActivityChange=()=>{},requestCancellation=()=>invoke("cancel_check"),ownsReceiptFocus=()=>true,beginObservation=()=>null,onObservation=()=>"observed",reviewHost=()=>{},receiptCurrent=()=>true,defaultsFor=()=>null}) {
   let context=emptyContext, preferred=defaultsForChoices(), choices=defaultsForChoices(), entries=new Map();
   let mount=null, job=null, result=null, review=null, launch=null, receiptNote=null, pendingCancellation=null;
+  let notebookPage=null,notebookPending=null,notebookGeneration=0,notebookPublication=0,notebookMessage="",notebookStale=false;
   const busy=()=>Boolean(job||review||launch||pendingCancellation);
+  const notebookSupported=()=>context.scope==="linux";
+  function resetNotebook(){
+    notebookGeneration++;
+    notebookPage=null;notebookPending=null;notebookMessage="";notebookStale=false;
+  }
+  function markNotebookStale(){
+    if(!notebookSupported())return;
+    notebookPublication++;
+    if(notebookPage)notebookStale=true;
+  }
+  function syncNotebook(){
+    if(!mount)return;
+    const {nodes}=mount;
+    const available=notebookSupported();
+    if(nodes.notebookRunNote.hidden===available)nodes.notebookRunNote.hidden=!available;
+    if(nodes.notebookUnavailable.hidden!==available)nodes.notebookUnavailable.hidden=available;
+    if(nodes.notebookControls.hidden===available)nodes.notebookControls.hidden=!available;
+    const replaceRecords=mount.notebookPage!==notebookPage;
+    const load=nodes.notebookControls.querySelector('[data-notebook-action="load"]');
+    const older=nodes.notebookControls.querySelector('[data-notebook-action="older"]');
+    if(available){
+      nodeText(load,notebookPage?"Refresh latest observations":"Load observations");
+      sayDisabled(load,Boolean(notebookPending||busy()||context.blocked));
+      // Hand off before hiding/removing the currently focused notebook item.
+      // A late refresh must not move focus from any other control or route.
+      const focused=document.activeElement;
+      if((replaceRecords&&nodes.notebookRecords.contains(focused)||
+          !older.hidden&&!notebookPage?.before&&focused===older)&&
+          ownsReceiptFocus()&&load.isConnected&&nodes.notebookControls.closest("details")?.open){
+        load.focus({preventScroll:true});
+      }
+    }
+    if(replaceRecords){
+      mount.notebookPage=notebookPage;
+      nodes.notebookRecords.innerHTML=available&&notebookPage?notebookRowsMarkup(notebookPage):"";
+    }
+    if(!available){
+      nodeText(nodes.notebookStatus,"");
+      return;
+    }
+    if(older.hidden===Boolean(notebookPage?.before))older.hidden=!notebookPage?.before;
+    sayDisabled(older,Boolean(notebookPending||busy()||context.blocked||notebookStale));
+    nodeText(nodes.notebookStatus,notebookMessage||(notebookStale?"A benchmark was requested since this page was read. Refresh for current saved entries.":""));
+  }
+  async function loadNotebook(before=null){
+    if(!mount||!notebookSupported()||notebookPending||busy()||context.blocked)return;
+    if(before!==null&&(!notebookPage||notebookPage.before!==before||notebookStale))return;
+    const flight={owner:mount,generation:notebookGeneration,publication:notebookPublication};
+    notebookPending=flight;notebookMessage="Loading local CLI-reported observations…";syncNotebook();
+    try{
+      const response=await invoke("host_benchmark_history",{request:{before}});
+      if(notebookPending!==flight||mount!==flight.owner||notebookGeneration!==flight.generation||!notebookSupported())return;
+      if(notebookPublication!==flight.publication){
+        notebookMessage="A benchmark was requested during this read. Refresh for current saved entries.";
+        if(notebookPage)notebookStale=true;
+        return;
+      }
+      const page=decodeNotebookPage(response,before);
+      if(!page)throw Error("Invalid observation notebook page.");
+      notebookPage=page;notebookStale=false;notebookMessage="Observation notebook page loaded.";
+    }catch{
+      if(notebookPending===flight&&mount===flight.owner&&notebookGeneration===flight.generation&&notebookSupported())
+        notebookMessage="The local observation notebook could not be read. Refresh to try again.";
+    }finally{
+      if(notebookPending===flight&&mount===flight.owner&&notebookGeneration===flight.generation&&notebookSupported()){
+        notebookPending=null;syncNotebook();
+      }
+    }
+  }
   const getTarget=()=>choices.target==="named" ? {kind:"named",name:choices.name} : {kind:"managedGlobal"};
   const terminalAllowed=()=>context.ready && context.terminal && !context.blocked;
 
@@ -434,6 +556,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       <p class="host-op-note">${esc(outputMessage)}${Number.isInteger(result.exitCode) ? " Exit code: "+result.exitCode+"." : ""}</p>
       ${result.diagnosticsTruncated ? '<p class="host-op-note">CLI diagnostics exceeded the capture limit and are partial.</p>' : ""}
       ${resultsMarkup(result.structured,context.corePython===true&&context.scope==="linux")}
+      ${result.historyMessage ? '<p class="host-op-note">'+esc(result.historyMessage)+'</p>' : ""}
       ${result.output ? '<details class="host-op-raw" data-report-stream="output"><summary>Raw CLI output</summary></details>' : ""}
       ${result.diagnostics ? '<details class="host-op-raw" data-report-stream="diagnostics"><summary>CLI diagnostics</summary></details>' : ""}
       <div class="host-op-buttons">${button("retry","Run this check again")}</div>`;
@@ -446,6 +569,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
   function sync() {
     syncResult();
     syncControls();
+    syncNotebook();
   }
   function activityChanged() {
     sync();
@@ -458,6 +582,10 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
         && (request.components.some(id=>!entries.has(id))||conflictGroup(entries,request.components))) {
       announce("The previous selection changed. Choose compatible components and try again.");
       return;
+    }
+    if(request.kind==="benchmark"){
+      markNotebookStale();
+      notebookMessage="";
     }
     const active={request,evidence:beginObservation(),cancelPending:false,cancelAccepted:false,cancelError:""};
     job=active;
@@ -475,6 +603,10 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       outcome={target:raw?.target,ok:typeof raw?.ok==="boolean"?raw.ok:null,exitCode:raw?.exitCode,output,diagnostics,outputTruncated,
         diagnosticsTruncated:raw?.diagnosticsTruncated===true || (raw?.diagnostics?.length??0)>diagnostics.length};
       outcome.structured=parseStructured(request,outcome);
+      if(request.kind==="benchmark"){
+        outcome.historyMessage=notebookStorageMessage(raw?.benchmarkHistoryStorage)||
+          (notebookSupported()?"Notebook publication was not confirmed for this result.":"");
+      }
     } catch (error) {
       outcome={target:error?.target,error};
     }
@@ -640,6 +772,13 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
 
   function onClick(event) {
     if (!event.isTrusted) return;
+    const notebookControl=event.target instanceof Element&&event.target.closest("[data-notebook-action]");
+    if(notebookControl){
+      if(notebookControl.getAttribute("aria-disabled")==="true")return;
+      if(notebookControl.dataset.notebookAction==="load")void loadNotebook();
+      if(notebookControl.dataset.notebookAction==="older"&&notebookPage?.before)void loadNotebook(notebookPage.before);
+      return;
+    }
     const control=event.target instanceof Element && event.target.closest("[data-host-op]");
     if (!control || control.getAttribute("aria-disabled")==="true") return;
     const action=control.dataset.hostOp;
@@ -709,6 +848,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
   function unmount() {
     if (!mount) return;
     const departed=mount;
+    resetNotebook();
     mount=null;
     departed.events.abort();
     departed.host.replaceChildren();
@@ -726,7 +866,8 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       host.innerHTML=markup();
       const names=["mode","benchmark","environment","name","name-field","target-path","verify-help","verify-argv","benchmark-argv",
         "terminal-help","scan-scope","experimental","component-fields","component-picker","selection-count","selection-info","scan-argv","receipt",
-        "result","diagnostics","plan-title","plan-intro","plan-body","plan-error"];
+         "result","diagnostics","plan-title","plan-intro","plan-body","plan-error","notebook-run-note","notebook-unavailable",
+        "notebook-controls","notebook-status","notebook-records"];
       const nodes=Object.fromEntries(names.map(name=>[name.replace(/-([a-z])/g,(_,letter)=>letter.toUpperCase()),host.querySelector("#host-op-"+name)]));
       nodes.dialog=host.querySelector("dialog");
       nodes.closePlan=host.querySelector('[data-host-op="close-plan"]');
@@ -753,6 +894,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       // update cannot replace an admitted request's session under it.
       if (changedScope&&busy()) return;
       if (changedScope) {
+        resetNotebook();
         result=null;
         receiptNote=null;
         mount?.advanced.reset();

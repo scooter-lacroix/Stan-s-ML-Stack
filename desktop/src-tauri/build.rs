@@ -3,6 +3,7 @@ const COMMANDS: &[&str] = &[
     "probe_runtime",
     "run_check",
     "run_host_check",
+    "host_benchmark_history",
     "cancel_check",
     "preview_host_action",
     "open_host_terminal",

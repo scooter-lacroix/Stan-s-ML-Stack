@@ -14,7 +14,10 @@ const PROBE_LIMIT: Duration = Duration::from_secs(8);
 const CHECK_LIMIT: Duration = Duration::from_secs(180);
 
 mod benchmark_receipt;
-pub use benchmark_receipt::HostBenchmarkObservation;
+pub use benchmark_receipt::{
+    BenchmarkNotebook, HostBenchmarkObservation, NotebookPage, NotebookRecord, NotebookRequest,
+    NotebookStorage,
+};
 pub(crate) mod wsl_approval;
 use wsl_approval::WslApproval;
 

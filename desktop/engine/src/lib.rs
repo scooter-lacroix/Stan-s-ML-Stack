@@ -30,8 +30,9 @@ pub use catalog::{catalog, checked_selection, Component};
 pub use host::review_windows_wsl;
 pub use host::wsl_approval::WslApproval;
 pub use host::{
-    check, check_host, open_host_terminal, preview_host_action, probe, Capabilities, Check, Host,
-    HostBenchmarkObservation, HostCheckError, HostCheckReport, Probe, Runtime,
+    check, check_host, open_host_terminal, preview_host_action, probe, BenchmarkNotebook,
+    Capabilities, Check, Host, HostBenchmarkObservation, HostCheckError, HostCheckReport,
+    NotebookPage, NotebookRecord, NotebookRequest, NotebookStorage, Probe, Runtime,
 };
 pub use install_options::InstallOptions;
 pub use process::{Report, RunError};

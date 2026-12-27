@@ -177,3 +177,80 @@ export function parseCheckResult(kind, outcome, expected="full") {
   if (kind==="benchmark") return report?.success===(code===0)?report:null;
   return report;
 }
+// Local CLI-reported observation notebook wire. This is separate from
+// verified inference-tuning history and never provides a replay or profile action.
+const exactFields=(value,keys)=>object(value)&&Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
+const notebookId=id=>{
+  if(typeof id!=="string"||id.length!==69||!/^cli-observation-\d{20}-[a-f0-9]{32}$/.test(id))return null;
+  const encoded=id.slice("cli-observation-".length,"cli-observation-".length+20);
+  const ms=Number(encoded);
+  return validCounter(ms)&&ms<=8640000000000000&&String(ms).padStart(20,"0")===encoded?ms:null;
+};
+const unusableReasons=["outputTruncated","exitContract","malformedJson","outerContract"];
+function notebookOutcome(record){
+  const o=record.outcome;
+  if(!object(o)||typeof o.status!=="string")return false;
+  if(record.outputTruncated&&(o.status!=="unusable"||o.reason!=="outputTruncated"))return false;
+  switch(o.status){
+    case "unusable":return exactFields(o,["status","reason"])&&typeof o.reason==="string"&&unusableReasons.includes(o.reason);
+    case "unavailable":case "failed":case "runtimeUnavailable":return exactFields(o,["status"]);
+    case "inventory":{
+      if(record.benchmark!=="gpu-capability"||!exactFields(o,["status","probeReported","devices"])||
+          typeof o.probeReported!=="boolean"||!Array.isArray(o.devices)||o.devices.length>64)return false;
+      const seen=new Set();
+      return o.devices.every(device=>{
+        if(!exactFields(device,["index","memoryGb","computeUnits"])||!validCounter(device.index)||seen.has(device.index)||
+            !(device.memoryGb===null||rate(device.memoryGb))||
+            !(device.computeUnits===null||validCounter(device.computeUnits)&&device.computeUnits>0))return false;
+        seen.add(device.index);return true;
+      });
+    }
+    case "memory":
+      return record.benchmark==="memory-bandwidth"&&exactFields(o,["status","durationMs","peak","samples"])&&
+        validCounter(o.durationMs)&&rateSamples(o.samples,4,o.peak);
+    case "matmul":
+      return record.benchmark==="tensor-core"&&exactFields(o,["status","durationMs","peak","samples","bf16","fp32"])&&
+        validCounter(o.durationMs)&&rateSamples(o.samples,3,o.peak)&&(o.bf16===null||rate(o.bf16))&&rate(o.fp32);
+    case "gemm":
+      return record.benchmark==="gemm"&&exactFields(o,["status","durationMs","peak","samples"])&&
+        validCounter(o.durationMs)&&rateSamples(o.samples,3,o.peak);
+    default:return false;
+  }
+}
+function notebookRecord(row){
+  return exactFields(row,["version","archiveId","recordedMs","benchmark","sourceScope","transport","cliIdentity",
+    "workerCleanup","outputTruncated","diagnosticsTruncated","outcome"])&&row.version===1&&
+    notebookId(row.archiveId)!==null&&notebookId(row.archiveId)===row.recordedMs&&typeof row.benchmark==="string"&&
+    Object.hasOwn(benchmarkNames,row.benchmark)&&row.sourceScope==="linux"&&row.transport==="bridgeCompleted"&&
+    row.cliIdentity==="unverified"&&row.workerCleanup==="unconfirmed"&&typeof row.outputTruncated==="boolean"&&
+    typeof row.diagnosticsTruncated==="boolean"&&notebookOutcome(row);
+}
+
+export function decodeNotebookPage(value,before=null){
+  if(!(before===null||notebookId(before)!==null)||
+      !exactFields(value,["records","before","storedRecords","excludedRecords","capacity"])||value.capacity!==128||
+      !validCounter(value.storedRecords)||value.storedRecords>256||!validCounter(value.excludedRecords)||
+      !Array.isArray(value.records)||value.records.length>8)return null;
+  const count=value.records.length+value.excludedRecords;
+  if(count>8||count>value.storedRecords||(before===null&&value.before===null&&count!==value.storedRecords))return null;
+  const next=value.before;
+  if(next!==null&&(notebookId(next)===null||count!==8||value.storedRecords<=count||(before!==null&&next>=before)))return null;
+  let prior=before;
+  for(const row of value.records){
+    if(!notebookRecord(row)||(prior!==null&&row.archiveId>=prior)||(next!==null&&row.archiveId<next))return null;
+    prior=row.archiveId;
+  }
+  return value;
+}
+
+export function notebookStorageMessage(state){
+  if(typeof state!=="string")return "";
+  switch(state){
+    case "saved":return "Saved a local CLI-reported observation. CLI identity unverified • helper cleanup not confirmed.";
+    case "full":return "The observation notebook is full (128 stored entries). This run was not saved; earlier entries were retained.";
+    case "notSaved":return "This observation was not saved to the local notebook.";
+    case "publicationUnconfirmed":return "Notebook publication could not be confirmed. Refresh the notebook to check; do not assume it was saved.";
+    case "unsupportedTarget":return "Saved CLI-reported observations are unavailable on this target.";
+    default:return "";
+  }
+}

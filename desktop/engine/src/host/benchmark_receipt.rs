@@ -13,6 +13,11 @@ use serde::{
 use serde_json::{Map, Number, Value};
 use std::{collections::HashSet, fmt};
 
+mod notebook;
+pub use notebook::{
+    BenchmarkNotebook, NotebookPage, NotebookRecord, NotebookRequest, NotebookStorage,
+};
+
 const MAX_SAFE: u64 = (1 << 53) - 1;
 // Existing process::capture retains at most this many bytes per stream. The
 // lossy UTF-8 conversion can expand them; do not grant a larger transcript.

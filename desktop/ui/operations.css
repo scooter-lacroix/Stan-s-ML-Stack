@@ -101,6 +101,12 @@
 .host-op-metric-table thead th{color:var(--host-muted); font-size:.77rem}
 .host-op-metric-table td{font-variant-numeric:tabular-nums}
 .host-op-metric-table meter{display:block; inline-size:100%; max-inline-size:100%; block-size:.45rem; accent-color:var(--host-accent); margin-block-start:.28rem}
+/* Read-only local observation rows; numeric facts remain plain text. */
+.host-op-notebook-list{list-style:none; padding:0; margin:.5rem 0; min-inline-size:0}
+.host-op-notebook-list > li{border-block-start:1px solid var(--host-line); padding:.42rem 0}
+.host-op-notebook-list summary{cursor:pointer; color:var(--host-ink); font-size:.84rem; overflow-wrap:anywhere}
+.host-op-notebook-list summary span{color:var(--host-muted); font-size:.75rem}
+.host-op-notebook-list details > p{margin-block-start:.35rem}
 .host-op-raw .output{max-inline-size:100%; white-space:pre-wrap; overflow-wrap:anywhere}
 .host-op-dialog{
   box-sizing:border-box; border:1px solid var(--host-line); border-radius:.9rem; min-inline-size:0;
