@@ -557,6 +557,55 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Optional diagnostic | correlate trusted input with WebKit prepaint Event Timing
+        id: native-event-timing
+        # One exact same-repository owner synchronization, after all ordinary
+        # receipts and the unchanged gate. Never manual or a release gate.
+        if: >-
+          !cancelled() && steps.native-ui.outcome == 'success' && steps.linux-engine.outcome == 'success' &&
+          github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.run_attempt == '1' &&
+          github.repository == 'scooter-lacroix/Stan-s-ML-Stack' &&
+          github.event.pull_request.number == 50 &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository &&
+          github.event.pull_request.user.login == github.repository_owner &&
+          contains(github.event.pull_request.body,
+            format('Measure WebKit event timing at {0}.', github.event.pull_request.head.sha))
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          RUSTY_QA_EVENT_TIMING_ONLY: "1"
+          RUSTY_QA_EVENT_TIMING_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          evidence="$RUNNER_TEMP/rusty-event-timing-evidence"
+          mkdir -p "$evidence"
+          printf '%s\n' '{"schema":1,"status":"incomplete","reason":"diagnostic-not-completed"}' > "$evidence/native-event-timing.json"
+          facts="$(node --input-type=module -e '
+            import {readFileSync} from "node:fs";
+            import assert from "node:assert/strict";
+            const read=name=>JSON.parse(readFileSync("native-ui-evidence/"+name,"utf8"));
+            const w=read("native-linux-unattached.json").runtime.webkit;
+            const v=read("native-ordinary-visual.json");
+            assert.ok(w.bundled===true&&w.version==="2.54.5"&&v.sourceCommit===process.env.GITHUB_SHA&&
+              v.artifactName==="rusty-stack-desktop-linux-x86_64.AppImage"&&/^[a-f0-9]{64}$/.test(v.artifactSha256));
+            console.log(w.version+" "+v.artifactSha256);
+          ')"
+          read -r RUSTY_QA_EVENT_TIMING_WEBKIT_VERSION RUSTY_QA_EVENT_TIMING_BUNDLE_SHA <<< "$facts"
+          export RUSTY_QA_EVENT_TIMING_WEBKIT_VERSION RUSTY_QA_EVENT_TIMING_BUNDLE_SHA
+          RUSTY_QA_EVENT_TIMING_STOCK_SHA="$(sha256sum native-ui-evidence/native-linux-ui.json | cut -d' ' -f1)"
+          export RUSTY_QA_EVENT_TIMING_STOCK_SHA
+          /usr/bin/timeout --signal=TERM --kill-after=5s 90s \
+            bash desktop/packaging/native-ui.sh dist/rusty-stack-desktop-linux-x86_64.AppImage "$evidence" rusty-stack/target/debug/rusty-stack
+      - name: Retain only bounded native Event Timing phase observations
+        if: always() && (steps.native-event-timing.outcome == 'success' || steps.native-event-timing.outcome == 'failure')
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rusty-stack-webkit-event-timing-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/rusty-event-timing-evidence/native-event-timing.json
+          if-no-files-found: warn
+          retention-days: 14
+
   appimage-noble-compat:
     name: Standalone Debian security AppImage on Ubuntu 24.04
     needs: appimage

@@ -345,7 +345,49 @@ try {
     try { return await api("GET","/status",undefined,700); }
     catch { return null; }
   },"the loopback WebDriver");
-  if(process.env.RUSTY_QA_ROUTE_ABLATION_ONLY==="1"){
+  if(process.env.RUSTY_QA_EVENT_TIMING_ONLY==="1"){
+    // Separate exact-head optional QA after the ordinary artifact/gate.
+    // Use only the same extracted AppImage, rootless WebDriver and fixture
+    // workload. No stock route, profile, memory or renderer instrumentation.
+    const output=path.join(out,"native-event-timing.json");
+    const {runNativeEventTimingDiagnostic,publishEventTimingReceipt}=await import("./native-event-timing.mjs");
+    let report={schema:1,status:"incomplete",reason:"diagnostic-preflight"};
+    try{
+      const head=process.env.RUSTY_QA_EVENT_TIMING_HEAD,checkout=process.env.GITHUB_SHA;
+      const stockSha=process.env.RUSTY_QA_EVENT_TIMING_STOCK_SHA;
+      const bundleExpected=process.env.RUSTY_QA_EVENT_TIMING_BUNDLE_SHA;
+      const version=process.env.RUSTY_QA_EVENT_TIMING_WEBKIT_VERSION;
+      assert.ok([head,checkout].every(value=>/^[a-f0-9]{40}$/.test(value??""))&&
+        [stockSha,bundleExpected].every(value=>/^[a-f0-9]{64}$/.test(value??""))&&version==="2.54.5");
+      const bundleSha=(await execNative("sha256sum",[process.env.RUSTY_QA_APPIMAGE_BUNDLE],{
+        timeout:30000,encoding:"utf8"})).stdout.slice(0,64);
+      assert.equal(bundleSha,bundleExpected);
+      report={headCommit:head,checkoutCommit:checkout,bundleSha256:bundleSha,
+        stockCaptureSha256:stockSha,webkitVersion:version,
+        webkitSourceCommit:"0916716e063b4a878ca5fc898e97929308156899",
+        ...await runNativeEventTimingDiagnostic({
+          open:openPackagedSession,close:closePackagedSession,execute:execution,
+          executeAsync:(script,args)=>api("POST","/session/"+id+"/execute/async",{script,args}),
+          workload:()=>runNavigationTyping({navigate,element,api,xdo}),
+          prepare:async(surface,{win})=>{
+            const bounds=await resize(win,1600,960);
+            if(surface==="control"){
+              await api("POST","/session/"+id+"/url",{url:"about:blank"});
+              assert.equal(await execution("return location.href;"),"about:blank");
+              await execution(installSimpleInteractivePage);
+            }
+            parkPointer();
+            return {width:bounds.width,height:bounds.height};
+          }
+        })};
+    }catch{
+      // Never retain an exception message, path, arbitrary event or fallback
+      // to another renderer when the normal boundary refuses the observation.
+      report={schema:1,status:"incomplete",reason:"diagnostic-preflight-or-runtime"};
+    }
+    await publishEventTimingReceipt(output,report);
+    console.log("Optional native Event Timing: "+report.status+" (stock gate unchanged).");
+  } else if(process.env.RUSTY_QA_ROUTE_ABLATION_ONLY==="1"){
     const output=path.join(out,"native-route-ablation.json");
     let report;
     try {
