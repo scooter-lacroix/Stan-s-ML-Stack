@@ -21,14 +21,20 @@ export function libraryMarkup({description, searchLabel, query="", extras="", co
 
 function rowMarkup(item, selected) {
   const id=esc(item.id), name=esc(item.title), rowId=esc(keyOf(item.id));
-  return '<li class="component library-row" data-library-row="'+id+'"'+(item.native?' data-native-card="'+id+'"':'')+'>'
-    +'<div class="library-row-line"><button type="button" class="library-inspect" id="'+rowId+'" data-library-open="'+id+'"'
-    +' aria-labelledby="'+rowId+'-name" aria-describedby="'+rowId+'-meta" aria-controls="library-inspector" aria-expanded="false">'
-    +'<span class="library-row-name" id="'+rowId+'-name">'+name+'</span><span class="library-row-meta" id="'+rowId+'-meta">'
-    +'<span class="library-row-category">'+esc(item.label)+'</span><span class="library-row-version">'+esc(item.version||"Not reported")+'</span>'
-    +'<span class="library-row-status">'+esc(item.status||"Not reported")+'</span></span></button>'
+  // Description leaves have their own namespace, not component row IDs.
+  const categoryId=esc("library-field-category-"+item.id),versionId=esc("library-field-version-"+item.id),statusId=esc("library-field-status-"+item.id);
+  // A single row grid and a single inspect grid keep both native controls
+  // and all text, without remounting a row-line or nested metadata wrapper.
+  return '<li class="component library-row" data-library-row="'+id+'"'+(selected?' data-library-selectable':'')
+    +(item.native?' data-native-card="'+id+'"':'')+'>'
+    +'<button type="button" class="library-inspect" id="'+rowId+'" data-library-open="'+id+'"'
+    +' aria-labelledby="'+rowId+'-name" aria-describedby="'+categoryId+' '+versionId+' '+statusId+'" aria-controls="library-inspector" aria-expanded="false">'
+    +'<span class="library-row-name" id="'+rowId+'-name">'+name+'</span>'
+    +'<span class="library-row-category" id="'+categoryId+'">'+esc(item.label)+'</span>'
+    +'<span class="library-row-version" id="'+versionId+'">'+esc(item.version||"Not reported")+'</span>'
+    +'<span class="library-row-status" id="'+statusId+'">'+esc(item.status||"Not reported")+'</span></button>'
     +(selected?'<label class="library-pick"><input type="checkbox" aria-label="Select '+name+' for review" data-component="'+id+'"'
-      +(selected.has(item.id)?' checked':'')+'></label>':'')+'</div></li>';
+      +(selected.has(item.id)?' checked':'')+'></label>':'')+'</li>';
 }
 
 export function libraryFacts(pairs) {
