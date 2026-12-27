@@ -23,6 +23,7 @@
     "allow-inference-eval-preview",
     "allow-inference-eval-run",
     "allow-inference-eval-cancel",
+    "allow-inference-tuning-history",
     "allow-inference-tuning-inventory",
     "allow-inference-tuning-preview",
     "allow-inference-tuning-run",

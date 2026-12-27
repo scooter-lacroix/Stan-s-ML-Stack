@@ -1,5 +1,5 @@
 use super::{Profile, Target, Unavailable, Workload};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug)]
 pub struct BackendPhase {
@@ -19,8 +19,8 @@ pub struct Sample {
     pub decode: Option<BackendPhase>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Reading {
     pub prompt_tokens: u32,
     pub generated_tokens: u32,
@@ -74,8 +74,8 @@ impl Sample {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Distribution {
     pub count: usize,
     pub median: f64,
@@ -102,8 +102,8 @@ fn summarize(readings: &[Reading], get: impl Fn(&Reading) -> Option<f64>) -> Opt
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Summary {
     pub elapsed_ms: Option<Distribution>,
     pub first_output_ms: Option<Distribution>,
@@ -126,16 +126,16 @@ impl Summary {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum CaseKind {
     Baseline,
     Candidate,
     BaselineRepeat,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum CaseStatus {
     Completed,
     Failed,
@@ -143,8 +143,8 @@ pub enum CaseStatus {
     Skipped,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CaseReport {
     pub kind: CaseKind,
     pub profile: Profile,
@@ -175,8 +175,8 @@ impl CaseReport {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RunReport {
     pub id: String,
     pub target: Target,

@@ -601,6 +601,7 @@ fn main() {
             inference_commands::evaluation::inference_eval_preview,
             inference_commands::evaluation::inference_eval_run,
             inference_commands::evaluation::inference_eval_cancel,
+            inference_commands::inference_tuning_history,
             inference_commands::inference_tuning_inventory,
             inference_commands::inference_tuning_preview,
             inference_commands::inference_tuning_run,

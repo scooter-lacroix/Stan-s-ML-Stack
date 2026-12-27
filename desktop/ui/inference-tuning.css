@@ -50,7 +50,7 @@
   .tuning-tradeoffs li,.tuning-tradeoffs li:first-child {border-color:CanvasText}
 }
 
-#tuning-evaluation > summary {font-size:1.15rem;font-weight:650;cursor:pointer}
+#tuning-history > summary,#tuning-evaluation > summary {font-size:1.15rem;font-weight:650;cursor:pointer}
 .evaluation-inner {margin-block-start:.6rem;min-inline-size:0}
 .evaluation-inner > section {border-block-start:1px solid var(--line);margin-block:.85rem;padding-block-start:.75rem}
 .evaluation-inner button[aria-disabled="true"] {cursor:not-allowed}
@@ -59,3 +59,10 @@
 .evaluation-evidence > li {margin-block:.55rem;overflow-wrap:anywhere}
 .evaluation-identity dd,.evaluation-model-proof {overflow-wrap:anywhere}
 .evaluation-inner [tabindex="-1"] {scroll-margin-block-start:.85rem}
+
+.tuning-history-rows {list-style:none;padding:0;margin:.7rem 0;display:grid;gap:.55rem}
+.tuning-history-rows>li {min-inline-size:0;border-block-start:1px solid var(--line);padding-block:.55rem;overflow-wrap:anywhere}
+.tuning-history-rows>li .button {margin-block-start:.35rem}
+#tuning-history [data-history-detail] {border-block-start:1px solid var(--line);padding-block-start:.75rem;overflow-wrap:anywhere}
+#tuning-history [tabindex="-1"] {scroll-margin-block-start:.85rem}
+#tuning-history button[aria-disabled="true"] {cursor:not-allowed}

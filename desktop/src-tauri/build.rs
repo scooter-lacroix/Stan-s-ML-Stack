@@ -59,6 +59,7 @@ const COMMANDS: &[&str] = &[
     "inference_eval_preview",
     "inference_eval_run",
     "inference_eval_cancel",
+    "inference_tuning_history",
     "inference_tuning_inventory",
     "inference_tuning_preview",
     "inference_tuning_run",

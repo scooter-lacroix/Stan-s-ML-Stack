@@ -1345,3 +1345,62 @@ async fn larger_workload_cancel_pressure_or_another_generation_keeps_the_exact_p
     assert!(tuning.profile_for(&next).is_none());
     assert!(tuning.profile_for(&profile_target).unwrap().can_revert);
 }
+
+// The real native tuning state machine returns a report using a wholly
+// synthetic worker. Archiving and reopening it must not grant a new session
+// the old run's profile authority, even when its session sequence restarts.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn actual_runner_history_round_trip_cannot_authorize_a_profile() {
+    let fixture = Arc::new(Fixture::default());
+    let id = format!("native-{}", "a".repeat(64));
+    fixture.target.lock().unwrap().id = id.clone();
+    let tuning = InferenceTuning::new(fixture.clone());
+    let mut request = request();
+    request.target_id = id;
+    request.search = Search::Sweep {
+        parameter: Parameter::CpuThreads,
+        alternatives: vec![2],
+    };
+    let plan = tuning.preview(request).await.unwrap();
+    let report = tuning.run(&plan.id, true, false, &|_| {}).await.unwrap();
+    assert!(report.cases[1].comparable);
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("app");
+    assert_eq!(
+        History::new(app.clone()).save(&report, true).await,
+        HistoryStorage::Saved
+    );
+    let listing = History::new(app)
+        .page_while(HistoryRequest::default(), || true)
+        .await
+        .unwrap();
+    let saved = &listing.reports[0];
+    assert_eq!(saved.report.id, report.id);
+    assert_eq!(saved.report.target, report.target);
+    assert_eq!(saved.report.workload, report.workload);
+    assert!(saved.report.cases[1].comparable);
+    assert_ne!(saved.archive_id, saved.report.id);
+    assert!(tuning
+        .profile_preview(ProfileRequest::UseCandidate {
+            run_id: saved.archive_id.clone(),
+            case_index: 1
+        })
+        .await
+        .is_err());
+    assert!(tuning
+        .profile_preview(ProfileRequest::UseCandidate {
+            run_id: report.id.clone(),
+            case_index: 1
+        })
+        .await
+        .is_ok());
+    let restarted = InferenceTuning::new(fixture);
+    assert!(restarted
+        .profile_preview(ProfileRequest::UseCandidate {
+            run_id: saved.report.id.clone(),
+            case_index: 1
+        })
+        .await
+        .is_err());
+}

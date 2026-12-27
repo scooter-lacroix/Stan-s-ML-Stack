@@ -1,5 +1,6 @@
 import {esc} from "./text.mjs";
 import {createModelEvaluation} from "./inference-eval.mjs";
+import {createTuningHistory,historyStorageMessage} from "./tuning-history.mjs";
 
 const limit = {promptTokens:[16,8192],generateTokens:[1,512],repeats:[2,5]};
 const standardWorkload = Object.freeze({pattern:"prose",promptTokens:128,generateTokens:64,repeats:3});
@@ -249,7 +250,7 @@ function caseEvidence(report) {
   return readings;
 }
 
-function tradeoffs(readings) {
+function tradeoffs(readings,titleId="tuning-tradeoffs-title") {
   const rows=readings.map(({entry,complete,rate,warning})=>
     '<li><h4>'+esc(cases[entry.kind]??"Case")+'</h4><p>'+esc(settings(entry.profile))+'</p><dl>'
     +'<div><dt>Median output rate</dt><dd>'+(complete?(rate?valueOf(rate.median,"tok/s"):"Not available"):"Not comparable")+'</dd></div>'
@@ -258,7 +259,7 @@ function tradeoffs(readings) {
     +'<div><dt>Worker peak RSS</dt><dd>'+(peakRss(entry)?valueOf(entry.workerPeakRssBytes,"MiB"):"Not measured")+'</dd></div>'
     +'<div><dt>Attributed VRAM</dt><dd>Not measured</dd></div></dl>'
     +(warning?'<p class="quiet tuning-tradeoff-note">'+warning+'</p>':"")+'</li>').join("");
-  return '<section class="tuning-tradeoffs" aria-labelledby="tuning-tradeoffs-title"><h3 id="tuning-tradeoffs-title">Measured tradeoffs</h3>'
+  return '<section class="tuning-tradeoffs" aria-labelledby="'+titleId+'"><h3 id="'+titleId+'">Measured tradeoffs</h3>'
     +'<p class="quiet">Compare sampled speed and worker RAM for each case. No profile is chosen for you.</p>'
     +'<ul aria-label="Benchmark case comparison">'+rows+'</ul></section>';
 }
@@ -277,6 +278,85 @@ function comparison(reading,baseline) {
   return parts.length?'<p class="quiet">Change from the starting baseline. Compare the sample ranges and final baseline before deciding.</p><ul>'+parts.join("")+'</ul>':"";
 }
 
+// Only bounded historical data enters the read-only renderer; it is never
+// assigned to the live report or used in its profile eligibility calculation.
+export function validHistoricalReport(report) {
+  const keys=(v,names)=>v&&typeof v==="object"&&!Array.isArray(v)&&Object.keys(v).length===names.length&&names.every(k=>Object.hasOwn(v,k));
+  if(!keys(report,["id","target","workload","cancelled","invalidatedProfile","cases"])||
+     typeof report.id!=="string"||!/^tuning-[1-9][0-9]*$/.test(report.id)||report.id.length>27||
+     !keys(report.target,["id","model","backend","runtime","device","fingerprint","maxContextTokens","observedSlotContextTokens",
+       "modelTrainingContextTokens","modelFileBytes","baseline","parameters"])||
+     !Array.isArray(report.target.parameters)||!report.target.parameters.every(entry=>entry&&typeof entry==="object")||
+     !usableTarget(report.target)||report.target.backend!=="llamaCpp"||!/^native-[a-f0-9]{64}$/.test(report.target.id)||
+     !sameProfile(report.target.baseline,report.target.baseline)||
+     typeof report.cancelled!=="boolean"||typeof report.invalidatedProfile!=="boolean"||
+     !Array.isArray(report.cases)||![1,3,4,5].includes(report.cases.length))return false;
+  const w=report.workload;
+  if(!keys(w,["pattern","promptTokens","generateTokens","repeats"])||!["prose","code","table"].includes(w.pattern)||
+     !Object.keys(limit).every(key=>inRange(w[key],limit[key]))||w.promptTokens+w.generateTokens>workloadBudget(report.target))return false;
+  const positive=(x,max)=>Number.isFinite(x)&&x>0&&x<=max;
+  const near=(a,b)=>Number.isFinite(a)&&Number.isFinite(b)&&Math.abs(a-b)<=Math.max(Math.abs(a),Math.abs(b),1)*1e-12;
+  const sampleValid=sample=>keys(sample,["promptTokens","generatedTokens","elapsedMs","firstOutputMs","firstTokenMs",
+    "requestTokensPerSecond","prefillTokensPerSecond","decodeTokensPerSecond"])&&
+    inRange(sample.promptTokens,[1,w.promptTokens])&&inRange(sample.generatedTokens,[1,w.generateTokens])&&
+    positive(sample.elapsedMs,45000)&&positive(sample.requestTokensPerSecond,sample.generatedTokens*1000000)&&
+    near(sample.requestTokensPerSecond,sample.generatedTokens*1000/sample.elapsedMs)&&
+    [sample.firstOutputMs,sample.firstTokenMs].every(value=>value===null||positive(value,sample.elapsedMs))&&
+    (sample.prefillTokensPerSecond===null||positive(sample.prefillTokensPerSecond,sample.promptTokens*1000000))&&
+    (sample.decodeTokensPerSecond===null||positive(sample.decodeTokensPerSecond,sample.generatedTokens*1000000));
+  const distribution=(summary,values)=>{
+    if(!values.length)return summary===null;
+    const ordered=[...values].sort((a,b)=>a-b),middle=Math.floor(ordered.length/2);
+    return keys(summary,["count","median","min","max"])&&summary.count===ordered.length&&
+      near(summary.min,ordered[0])&&near(summary.max,ordered.at(-1))&&
+      near(summary.median,ordered.length%2?ordered[middle]:(ordered[middle-1]+ordered[middle])/2);
+  };
+  const metricKeys=metrics.map(([key])=>key);
+  if(!report.cases.every((entry,index)=>{
+    const kind=index===0?"baseline":index===report.cases.length-1?"baselineRepeat":"candidate";
+    if(!keys(entry,["kind","profile","status","reason","samples","effectiveContextTokens","summary","workerPeakRssBytes","comparable"])||
+      entry.kind!==kind||!sameProfile(entry.profile,entry.profile)||!Object.hasOwn(statuses,entry.status)||
+      !(entry.reason===null||Object.hasOwn(reasons,entry.reason))||typeof entry.comparable!=="boolean"||
+      !Array.isArray(entry.samples)||entry.samples.length>w.repeats||!entry.samples.every(sampleValid)||
+      !(entry.workerPeakRssBytes===null||Number.isSafeInteger(entry.workerPeakRssBytes)&&entry.workerPeakRssBytes>=0)||
+      !keys(entry.summary,metricKeys)||!metricKeys.every(key=>distribution(entry.summary[key],
+        entry.samples.map(sample=>sample[key]).filter(value=>value!==null))))return false;
+    if(kind!=="candidate"&&!sameProfile(entry.profile,report.target.baseline))return false;
+    if(entry.status==="completed")return entry.reason===null&&entry.samples.length===w.repeats;
+    if(entry.reason===null)return false;
+    if(entry.status==="skipped")return !entry.samples.length&&entry.effectiveContextTokens===null&&entry.workerPeakRssBytes===null;
+    return entry.status==="cancelled"?entry.reason==="cancelled":entry.reason!=="cancelled";
+  }))return false;
+  const target=report.target;
+  if(report.cases.length>1&&!target.parameters.some(option=>{
+    const original=target.baseline.settings.find(row=>row.parameter===option.parameter)?.value;
+    const alternatives=report.cases.slice(1,-1).map(entry=>entry.profile.settings.find(row=>row.parameter===option.parameter)?.value);
+    return Number.isSafeInteger(original)&&new Set(alternatives).size===alternatives.length&&alternatives.every((value,index)=>
+      Number.isSafeInteger(value)&&value!==original&&option.values.includes(value)&&sameProfile(report.cases[index+1].profile,
+        {settings:target.baseline.settings.map(row=>row.parameter===option.parameter?{...row,value}:row)}));
+  }))return false;
+  return capacityReceiptConsistent(report);
+}
+export function renderHistoricalReport(row) {
+  const receipt=row.report;
+  const readings=caseEvidence(receipt).map(reading=>row.cleanupConfirmed?reading:
+    {...reading,complete:false,rate:null,warning:"Worker cleanup was not confirmed. Do not compare these cases."});
+  return '<h3 tabindex="-1">Historical benchmark details</h3><p>'+esc(receipt.target.model)+" · "+esc(receipt.target.runtime)+" · "+esc(receipt.target.device)+'</p>'+
+    '<p class="quiet">Read-only saved observation. No profile can be applied from history. '+(row.cleanupConfirmed?"Worker cleanup was confirmed at recording.":"Worker cleanup was not confirmed at recording.")+
+      (receipt.invalidatedProfile?" At that time this run withdrew its previous session profile.":"")+'</p>'+
+    '<p>'+esc(receipt.workload.pattern)+' · '+number(receipt.workload.promptTokens)+' prompt tokens · '+number(receipt.workload.generateTokens)+
+      ' requested output tokens · '+number(receipt.workload.repeats)+' measured repeats'+(receipt.cancelled?' · Canceled':'')+'</p>'+
+    contextFacts(receipt.target,"result")+tradeoffs(readings,"history-tradeoffs-title")+
+    '<details><summary>Recorded fingerprints</summary><dl class="tuning-metrics">'+fingerprints.map(key=>
+      '<div><dt>'+fingerprintLabels[key]+'</dt><dd><code>'+esc(receipt.target.fingerprint[key])+'</code></dd></div>').join("")+'</dl>'+
+    '<p class="quiet">The model receipt digest identifies the exact manifest; it is not a model weight-file hash. These are past facts, not a new hardware or fit check.</p></details>'+
+    readings.map(reading=>{const entry=reading.entry;return '<article class="tuning-case"><h4>'+esc(cases[entry.kind])+' · '+esc(statuses[entry.status])+
+      '</h4><p>'+esc(settings(entry.profile))+'</p><p>'+entry.samples.length+' of '+receipt.workload.repeats+' measured samples.'+
+      (entry.effectiveContextTokens===null?'':' Worker reported '+number(entry.effectiveContextTokens)+' context tokens per slot.')+
+      (entry.reason?' '+esc(reasons[entry.reason]):'')+'</p>'+
+      metricMarkup(entry)+evidenceSamples(entry)+'</article>';}).join("");
+}
+
 function initial() {
   return '<section class="tuning" aria-labelledby="page-title">'
     +'<header class="page-head"><p class="eyebrow">Inference performance</p><h1 id="page-title" tabindex="-1">Benchmark &amp; Tune</h1>'
@@ -290,6 +370,7 @@ function initial() {
     +'<progress id="tuning-progress-count" aria-label="Recorded measurement samples"></progress><div class="actions">'
     +action("cancel","Cancel benchmark")+'</div></section>'
     +'<section id="tuning-results" class="surface tuning-panel" aria-labelledby="tuning-results-title" hidden></section>'
+    +'<details class="surface tuning-panel" id="tuning-history"><summary>Benchmark history</summary></details>'
     +'<details class="surface tuning-panel" id="tuning-evaluation"><summary>Model evaluation and local leaderboard</summary></details></section>';
 }
 
@@ -306,6 +387,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   const evaluationContext=()=>({target:target()??evaluationOnly,evaluationOnly:evaluationOnly!==null,
     blocked:context.blocked||busy()||review!==null});
   const evaluation=createModelEvaluation({invoke,channel,announce,changed:()=>{sync();changed();}});
+  const history=createTuningHistory({invoke,validateReport:validHistoricalReport,renderReport:renderHistoricalReport});
   const activity=()=>run||evaluation.activity()?"benchmark":pending?.kind==="apply"?"profile":null;
   const refresh=()=>action("refresh","Refresh eligible models");
   const get = name=>mount?.root.querySelector("#tuning-"+name);
@@ -516,6 +598,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       +fingerprints.map(key=>'<div><dt>'+fingerprintLabels[key]+'</dt><dd><code>'+esc(receipt.target.fingerprint[key])+'</code></dd></div>').join("")+'</dl>'
       +'<p class="quiet">The model receipt identifies the source revision and file manifest. The runtime checks each model file separately; this digest is not a weight-file hash.</p></details>'
       +'<p class="quiet">Median and observed range, not a guarantee. Rates based on backend timings are shown only when present. Request timings exclude model load and warmup. Worker peak RAM includes both.</p>'
+      +'<p class="quiet">'+esc(historyStorageMessage(receipt.historyStorage))+'</p>'
       +'<p class="quiet" id="tuning-report-eligibility" hidden></p>'
       +readings.map((reading,index)=>{const {entry,complete}=reading;return '<article class="tuning-case"'
         +(entry.kind==="candidate"&&complete?' data-tuning-profile-candidate="'+index+'"':"")+'><h3>'+esc(cases[entry.kind]??"Case")+' · '+esc(statuses[entry.status]??"Not verified")
@@ -843,6 +926,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     context=next;
     if(!sameVisit(mount))return;
     if(changedScope){
+      history.update(next.targetLabel);
       evaluationOnly=null;
       get("target-scope").textContent=next.targetLabel??"";
     }
@@ -862,6 +946,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
       const root=view.querySelector(".tuning");
       mount={root,events,hash:location.hash};
       evaluation.mount(get("evaluation"),evaluationContext());
+      history.mount(get("history"),context.targetLabel);
       get("target-scope").textContent=context.targetLabel??"";
       root.addEventListener("click",click,{signal:events.signal});
       root.addEventListener("input",input,{signal:events.signal});
@@ -876,7 +961,7 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     unmount(){
       if(!mount)return;
       mount.events.abort();mount=null;evaluationOnly=null;
-      evaluation.unmount();
+      evaluation.unmount();history.unmount();
       review=null;
       if(pending?.kind!=="apply")pending=null;
     },

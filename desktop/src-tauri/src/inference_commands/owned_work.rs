@@ -129,7 +129,7 @@ pub(super) async fn run_tuning(
     chan: Channel<tuning::Progress>,
     ticket: ViewTicket,
     activity: Activity,
-) -> Result<tuning::RunReport, String> {
+) -> Result<(tuning::RunReport, bool), String> {
     ticket.ensure_open()?;
     let notify = |update| {
         if ticket.ensure_open().is_err() || chan.send(update).is_err() {
@@ -152,10 +152,11 @@ pub(super) async fn run_tuning(
             (&mut run).await
         }
     };
-    if !cleanup_confirmed(&services).await {
+    let cleaned = cleanup_confirmed(&services).await;
+    if !cleaned {
         activity.protect_uncertain(None);
     }
-    result
+    result.map(|report| (report, cleaned))
 }
 
 // A bounded wait only when a native worker still owns cleanup. There is no

@@ -2,6 +2,7 @@
 //! address or prompt can be supplied by the renderer. Worker adapters are Rust
 //! only and must use the same trusted native launch/cleanup authority as serving.
 mod contract;
+mod history;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod host_scope;
 pub mod llama_backend;
@@ -11,6 +12,9 @@ mod metrics;
 mod runner;
 use crate::inference_service::{MemoryApproval, MemoryReview};
 pub use contract::*;
+pub use history::{
+    HistoricalRun, History, HistoryPage, HistoryRequest, HistoryResult, HistoryStorage,
+};
 pub use manager::{InteractivePlan, ManagerAuthority};
 pub use metrics::*;
 use serde::Serialize;

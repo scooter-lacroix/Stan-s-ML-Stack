@@ -136,6 +136,7 @@ pub(crate) struct InferenceCommands {
     chats: chat::Chats,
     file_checks: file_checks::FileChecks,
     evaluation_history: OnceCell<rusty_stack_desktop_engine::inference_eval::History>,
+    tuning_history: OnceCell<tuning::History>,
 }
 
 struct Binding {
@@ -711,6 +712,40 @@ async fn tuning_state(
         .clone())
 }
 
+async fn tuning_history<'a>(
+    app: &AppHandle,
+    inference: &'a InferenceCommands,
+) -> Result<&'a tuning::History, String> {
+    inference
+        .tuning_history
+        .get_or_try_init(|| async {
+            app.path()
+                .app_local_data_dir()
+                .map(tuning::History::new)
+                .map_err(|_| {
+                    "The app’s own benchmark history directory could not be located.".into()
+                })
+        })
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn inference_tuning_history(
+    request: tuning::HistoryRequest,
+    app: AppHandle,
+    workbench: State<'_, Workbench>,
+    inference: State<'_, InferenceCommands>,
+) -> Result<tuning::HistoryPage, String> {
+    owned_work::require_native(workbench.host, service::Backend::RustyLlama)?;
+    let view = inference.hub.ticket()?;
+    let history = tuning_history(&app, &inference).await?;
+    let reader = view.clone();
+    view.until_closed(history.page_while(request, move || {
+        reader.closed.has_changed().is_ok() && !*reader.closed.borrow()
+    }))
+    .await
+}
+
 #[tauri::command]
 pub(crate) async fn inference_tuning_inventory(
     app: AppHandle,
@@ -759,9 +794,10 @@ pub(crate) async fn inference_tuning_run(
     confirmed: bool,
     memory_acknowledged: bool,
     progress: Channel<tuning::Progress>,
+    app: AppHandle,
     workbench: State<'_, Workbench>,
     inference: State<'_, InferenceCommands>,
-) -> Result<tuning::RunReport, String> {
+) -> Result<tuning::HistoryResult, String> {
     if !confirmed {
         return Err("Review and confirm the benchmark first.".into());
     }
@@ -783,15 +819,29 @@ pub(crate) async fn inference_tuning_run(
             .hub
             .reviewed_activity(&workbench.operation, ReviewKind::Benchmark, &plan_id)?;
 
-    tauri::async_runtime::spawn(owned_work::run_tuning(
-        services,
-        state,
-        plan_id,
-        memory_acknowledged,
-        progress,
-        ticket,
-        activity,
-    ))
+    // Storage is optional and cannot prevent a reviewed benchmark. Only
+    // a native report after the existing owned-run drain can enter history.
+    let history = tuning_history(&app, &inference).await.ok().cloned();
+    tauri::async_runtime::spawn(async move {
+        let (report, cleanup_confirmed) = owned_work::run_tuning(
+            services,
+            state,
+            plan_id,
+            memory_acknowledged,
+            progress,
+            ticket,
+            activity,
+        )
+        .await?;
+        let history_storage = match history {
+            Some(history) => history.save(&report, cleanup_confirmed).await,
+            None => tuning::HistoryStorage::NotSaved,
+        };
+        Ok(tuning::HistoryResult {
+            report,
+            history_storage,
+        })
+    })
     .await
     .map_err(|_| "Could not complete the owned benchmark operation.".to_owned())?
 }

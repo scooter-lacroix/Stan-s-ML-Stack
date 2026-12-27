@@ -217,6 +217,25 @@ fn blocked(planned: &super::CasePlan, reason: Unavailable) -> CaseReport {
     }
 }
 
+/// The runner and durable history use the same exact stop boundary.
+pub(super) fn stops_cohort(index: usize, entry: &CaseReport) -> bool {
+    matches!(
+        entry.reason,
+        Some(
+            Unavailable::ActiveService
+                | Unavailable::MemoryReviewChanged
+                | Unavailable::IdentityChanged
+                | Unavailable::EffectiveContextUnverified
+                | Unavailable::EffectiveContextTooSmall
+                | Unavailable::EffectiveContextChanged
+                | Unavailable::SlotContextInconsistent
+                | Unavailable::WorkerUnavailable
+                | Unavailable::Deadline
+                | Unavailable::Cancelled
+        )
+    ) || (index == 0 && entry.status != CaseStatus::Completed)
+}
+
 pub(crate) async fn run(
     backend: &dyn TuningBackend,
     plan: Plan,
@@ -271,22 +290,7 @@ pub(crate) async fn run(
             unreachable!("a failed preparation always skips")
         };
         let entry = case(&**sweep, &plan, index, window, &mut cohort).await;
-        if matches!(
-            entry.reason,
-            Some(
-                Unavailable::ActiveService
-                    | Unavailable::MemoryReviewChanged
-                    | Unavailable::IdentityChanged
-                    | Unavailable::EffectiveContextUnverified
-                    | Unavailable::EffectiveContextTooSmall
-                    | Unavailable::EffectiveContextChanged
-                    | Unavailable::SlotContextInconsistent
-                    | Unavailable::WorkerUnavailable
-                    | Unavailable::Deadline
-                    | Unavailable::Cancelled
-            )
-        ) || (index == 0 && entry.status != CaseStatus::Completed)
-        {
+        if stops_cohort(index, &entry) {
             skip = entry.reason;
         }
         cases.push(entry);

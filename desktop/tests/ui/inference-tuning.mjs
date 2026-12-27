@@ -4,7 +4,7 @@ import {createRequire} from "node:module";
 import {fixtureBrowserOptions,createFixtureSandboxWitness} from "./chromium-sandbox.mjs";
 
 const {chromium,webkit}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||"playwright");
-const modules=["inference-tuning.mjs","inference-eval.mjs","inference-tuning.css","text.mjs"];
+const modules=["inference-tuning.mjs","inference-eval.mjs","tuning-history.mjs","inference-tuning.css","text.mjs"];
 const assets=new Map(await Promise.all(modules.map(async name=>["/"+name,{
   type:name.endsWith(".css")?"text/css":"text/javascript",
   data:await readFile(new URL("../../ui/"+name,import.meta.url)),
@@ -51,9 +51,35 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
       cgroupHeadroomBytes:resourceState==="pressure"?0:null,
       cgroupState:resourceState==="unknown"?"unavailable":resourceState==="pressure"?"limited":"noVisibleLimit",
       requiresAcknowledgement:resourceState!=="healthy"};
-    let seq=0,latest=null,recent=null,profile=null,previousProfile=null,active=null,eligible=[target],pendingInventory=null;
+    let seq=0,latest=null,recent=null,profile=null,previousProfile=null,active=null,eligible=[target],pendingInventory=null,pendingBenchmarkHistory=null;
+    function benchmarkArchive(n){
+      const recordedMs=1700000000000+n, archiveId="benchmark-"+String(recordedMs).padStart(20,"0")+"-"+"a".repeat(32);
+      const sample={promptTokens:128,generatedTokens:64,elapsedMs:100,firstOutputMs:20,firstTokenMs:null,
+        requestTokensPerSecond:640,prefillTokensPerSecond:null,decodeTokensPerSecond:null};
+      const distribution=value=>({count:3,min:value,median:value,max:value});
+      const samples=Array.from({length:3},()=>({...sample}));
+      const report={id:"tuning-1",target:{...(eligible[0]??target),id:eligible[0]?.id?.startsWith("native-")?eligible[0].id:"native-"+"b".repeat(64),
+        observedSlotContextTokens:null,modelTrainingContextTokens:null},
+        workload:{pattern:"prose",promptTokens:128,generateTokens:64,repeats:3},cancelled:false,invalidatedProfile:false,
+        cases:[["baseline",8],["candidate",4],["baselineRepeat",8]].map(([kind,threads])=>({
+          kind,profile:fixed(threads),status:"completed",reason:null,samples,effectiveContextTokens:1024,
+          summary:{elapsedMs:distribution(100),firstOutputMs:distribution(20),firstTokenMs:null,
+            requestTokensPerSecond:distribution(640),prefillTokensPerSecond:null,decodeTokensPerSecond:null},
+          workerPeakRssBytes:17*1048576,comparable:true
+        }))};
+      return {version:1,archiveId,recordedMs,cleanupConfirmed:n!==10,report};
+    }
+    function benchmarkPage(before){
+      const all=Array.from({length:10},(_,i)=>benchmarkArchive(10-i)).filter(row=>before===null||row.archiveId<before);
+      const reports=all.slice(0,8);
+      if(fixture.benchmarkHistoryMalformed&&reports.length)reports[0].report.cases[0].summary.elapsedMs.count=9;
+      return {reports,before:all.length>8?reports.at(-1).archiveId:null,excludedReceipts:0,storedRecords:10,capacity:128};
+    }
     const fixture=window.tuningFixture={
       empty,calls:[],previews:[],profilePreviews:[],pending:()=>active!==null,
+      benchmarkHistoryHold:false,benchmarkHistoryMalformed:false,
+      benchmarkHistoryWaiting:()=>pendingBenchmarkHistory!==null,
+      releaseBenchmarkHistory(){const ready=pendingBenchmarkHistory;pendingBenchmarkHistory=null;ready();},
       refuseNextRun:false,preflightNextRun:false,omitLatestProfileRun:false,holdInventoryOnce:false,
       inventoryHeld:()=>pendingInventory!==null,
       releaseInventory(){
@@ -69,11 +95,11 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
           .map(([id,maxContextTokens,tokens])=>({...target,id,maxContextTokens,...tokens,model:"Fixture "+id}));
       },
       changeIdentity(){target.fingerprint={...target.fingerprint,environmentSha256:"e".repeat(64)};},
-      finish({cancelled,shortened=false,malformed=false,capacity=null,invalidatedProfile,nativeRetirement=false}){
+      finish({cancelled,shortened=false,malformed=false,capacity=null,invalidatedProfile,nativeRetirement=false,historyStorage}){
         if(!active)throw new Error("No isolated test run");
         const finished=active;active=null;
         const samples=Array.from({length:finished.plan.workload.repeats},()=>({promptTokens:finished.plan.workload.promptTokens,generatedTokens:finished.plan.workload.generateTokens}));
-        const report={...finished.plan,cancelled,...(invalidatedProfile===undefined?{}:{invalidatedProfile}),
+        const report={...finished.plan,cancelled,...(historyStorage===undefined?{}:{historyStorage}),...(invalidatedProfile===undefined?{}:{invalidatedProfile}),
           cases:finished.plan.cases.map((entry,index)=>({
           ...entry,status:cancelled?"cancelled":"completed",reason:cancelled?"cancelled":null,
           effectiveContextTokens:cancelled?null:finished.plan.target.maxContextTokens,
@@ -116,6 +142,13 @@ async function open(width,empty,resourceState="healthy",targetChoices=null) {
         fixture.calls.push(command);
         const copy=raw=>JSON.parse(JSON.stringify(raw));
         switch(command){
+          case "inference_tuning_history": {
+            const before=args.request.before;
+            const snapshot=benchmarkPage(before);
+            if(!fixture.benchmarkHistoryHold)return snapshot;
+            fixture.benchmarkHistoryHold=false;
+            return new Promise(resolve=>{pendingBenchmarkHistory=()=>resolve(snapshot);});
+          }
           case "inference_tuning_inventory": {
             const forTarget=(id,fingerprint)=>!fixture.empty&&eligible.some(entry=>entry.id===id&&
               JSON.stringify(entry.fingerprint)===JSON.stringify(fingerprint));
@@ -1098,6 +1131,65 @@ async function verifyProfileRunOwnership() {
   } finally {await page.close();}
 }
 
+async function verifyPersistentBenchmarkHistory() {
+  for(const width of [600,1100]){
+    const native="native-"+"b".repeat(64),page=await open(width,false,"healthy",[[native,1024,{observedSlotContextTokens:null,modelTrainingContextTokens:null}]]);
+    try {
+      const history=page.locator("#tuning-history"),rows=history.locator(".tuning-history-rows > li");
+      const load=history.getByRole("button",{name:"Load benchmark history",exact:true});
+      await model(page).waitFor();
+      assert.equal(await page.evaluate(()=>window.tuningFixture.calls.includes("inference_tuning_history")),false);
+      await history.locator(":scope > summary").press("Enter");
+      await load.evaluate(node=>node.click());
+      assert.equal(await page.evaluate(()=>window.tuningFixture.calls.includes("inference_tuning_history")),false);
+      await load.press("Enter");
+      await history.getByText(/8 reports shown/).waitFor();
+      assert.equal(await rows.count(),8);
+      await history.getByRole("button",{name:"Inspect benchmark receipt 1",exact:true}).press("Enter");
+      const heading=history.getByRole("heading",{name:"Historical benchmark details",exact:true});
+      await heading.waitFor();assert.equal(await heading.evaluate(node=>node===document.activeElement),true);
+      await history.getByText(/Worker cleanup was not confirmed at recording/).waitFor();
+      assert.equal(await history.locator('[data-tuning-profile-candidate],[data-tuning-action]').count(),0);
+      await history.getByRole("button",{name:"Next history page",exact:true}).press("Enter");
+      await history.getByText(/2 reports shown/).waitFor();
+      assert.equal(await rows.count(),2);
+      await history.getByRole("button",{name:"Previous history page",exact:true}).press("Enter");
+      await history.getByText(/8 reports shown/).waitFor();
+      const mode=page.getByRole("combobox",{name:"Test type",exact:true});
+      await mode.press("Home");await mode.press("End");
+      await page.getByRole("checkbox",{name:"4",exact:true}).press("Space");
+      await button(page,"Review benchmark").press("Enter");
+      await button(page,"Start reviewed benchmark").press("Enter");
+      await page.waitForFunction(()=>window.tuningFixture.pending());
+      await page.evaluate(()=>window.tuningFixture.finish({cancelled:false,historyStorage:"full"}));
+      const current=page.locator("#tuning-results");
+      const apply=current.getByRole("button",{name:"Review this measured profile",exact:true});
+      await apply.waitFor();
+      await current.getByText(/history is full. This report was not saved/i).waitFor();
+      await history.getByRole("button",{name:"Inspect benchmark receipt 1",exact:true}).press("Enter");
+      assert.equal(await apply.count(),1,"Prior history never replaces the live report, even with the same session run ID.");
+      assert.equal(await history.getByRole("button",{name:"Review this measured profile",exact:true}).count(),0);
+      assert.equal(await page.evaluate(()=>window.tuningFixture.profilePreviews.length),0);
+      await accessible(page,"saved benchmark history");
+      await page.evaluate(()=>{window.tuningFixture.benchmarkHistoryMalformed=true;});
+      await history.getByRole("button",{name:"Refresh benchmark history",exact:true}).press("Enter");
+      await history.getByText(/history could not be read/).waitFor();
+      assert.equal(await apply.count(),1);
+      await page.evaluate(()=>{window.tuningFixture.benchmarkHistoryMalformed=false;window.tuningFixture.benchmarkHistoryHold=true;});
+      await history.getByRole("button",{name:"Refresh benchmark history",exact:true}).press("Enter");
+      await page.waitForFunction(()=>window.tuningFixture.benchmarkHistoryWaiting());
+      await page.evaluate(()=>{window.tuningFixture.reenter();window.tuningFixture.releaseBenchmarkHistory();});
+      await history.locator(":scope > summary").press("Enter");
+      await history.getByText("No history loaded.",{exact:true}).waitFor();
+      assert.equal(await history.locator('[data-tuning-profile-candidate],[data-tuning-action]').count(),0);
+      await history.getByRole("button",{name:"Load benchmark history",exact:true}).press("Enter");
+      await history.getByText(/8 reports shown/).waitFor();
+      assert.equal(await page.evaluate(()=>window.tuningFixture.calls.filter(command=>command==="inference_tuning_run").length),1);
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth===document.documentElement.clientWidth),true);
+    }finally{await page.close();}
+  }
+}
+
 async function verifyRetainedBenchmarkEvidence() {
   const page=await open(600,false);
   try {
@@ -1460,6 +1552,7 @@ try {
   await verifyOwnerProfileRetirement();
   await verifyProfileRunOwnership();
   await verifyRetainedBenchmarkEvidence();
+  await verifyPersistentBenchmarkHistory();
   await verifyIndependentEvaluation();
   await verifyEvaluationRouteAdmission();
   await verifyLocalEvaluation();
