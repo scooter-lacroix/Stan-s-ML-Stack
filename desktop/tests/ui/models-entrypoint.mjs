@@ -869,8 +869,24 @@ try {
     assert.deepEqual(await calls(page,"inference_tuning_preview"),[],"Navigation only reads current inventory");
     await page.locator("#tuning-promptTokens").fill("64");
     await page.locator("#tuning-generateTokens").fill("32");
-    await page.locator("#tuning-mode").selectOption("sweep");
+    // selectOption dispatches untrusted DOM events. Tuning intentionally
+    // admits only trusted input, so use real keyboard selection as in the
+    // standalone tuning QA and prove the controller rendered the sweep.
+    const mode=page.getByRole("combobox",{name:"Test type",exact:true});
+    await mode.press("Home");
+    await mode.evaluate(node=>{
+      window.modelQa.optimizationModeEvents=[];
+      node.addEventListener("input",event=>window.modelQa.optimizationModeEvents.push({
+        trusted:event.isTrusted,value:event.target.value
+      }));
+    });
+    await mode.press("End");
+    assert.equal(await mode.inputValue(),"sweep");
+    const modeEvents=await page.evaluate(()=>window.modelQa.optimizationModeEvents);
+    assert.ok(modeEvents.length>0&&modeEvents.every(event=>event.trusted)&&modeEvents.at(-1).value==="sweep",
+      "Keyboard selection must emit trusted sweep input");
     const manualChoice=page.locator('[data-tuning-value="4"]');
+    await manualChoice.waitFor({state:"visible"});
     await manualChoice.press("Space");
     assert.equal(await manualChoice.isChecked(),true);
     await quick.evaluate(node=>node.click());
