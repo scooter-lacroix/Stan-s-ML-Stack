@@ -1111,3 +1111,85 @@ async fn revoking_a_review_never_stops_an_unrelated_active_worker_or_a_newer_rev
         .stage(&newer.variant.id.handle())
         .exists());
 }
+
+/// Same production descriptor scanner as the actual owned-model launch.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires the independently held exact trained First Answer starter GGUF"]
+fn exact_trained_first_answer_starter_has_digest_bound_chat_metadata() {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let pin: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../packaging/qa/trained-first-answer-model.json"
+    ))
+    .expect("compiled trained model pin");
+    let path = std::path::PathBuf::from(
+        std::env::var_os("RUSTY_QA_TRAINED_FIRST_ANSWER_GGUF").expect("held exact fixture file"),
+    );
+    assert!(path.is_absolute());
+    assert_eq!(path.canonicalize().ok().as_ref(), Some(&path));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .expect("ordinary held fixture");
+    let before = file.metadata().unwrap();
+    assert!(before.is_file() && before.nlink() == 1 && before.mode() & 0o022 == 0);
+    assert_eq!(before.uid(), unsafe { libc::getuid() });
+    let planned = ModelFile {
+        name: pin["name"].as_str().unwrap().into(),
+        bytes: pin["bytes"].as_u64().unwrap(),
+        sha256: pin["sha256"].as_str().unwrap().into(),
+    };
+    let (metadata, context) =
+        storage::verify_open_file(&file, &planned, 0, 1, || false, true).unwrap();
+    let after = file.metadata().unwrap();
+    assert_eq!(
+        (
+            before.len(),
+            before.ino(),
+            before.dev(),
+            before.mtime(),
+            before.mtime_nsec(),
+            before.ctime(),
+            before.ctime_nsec()
+        ),
+        (
+            after.len(),
+            after.ino(),
+            after.dev(),
+            after.mtime(),
+            after.mtime_nsec(),
+            after.ctime(),
+            after.ctime_nsec()
+        )
+    );
+    assert_eq!(
+        context.facts(),
+        (
+            Some(u32::try_from(pin["trainingContext"].as_u64().unwrap()).unwrap()),
+            false
+        )
+    );
+    match metadata {
+        super::chat_metadata::ChatMetadata::Declared {
+            sha256,
+            smol_framing,
+        } => {
+            assert!(smol_framing);
+            assert_eq!(
+                hub::lower_hex(&sha256),
+                pin["templateSha256"].as_str().unwrap()
+            );
+        }
+        _ => panic!("the exact trained fixture lacks recognized ChatML declarations"),
+    }
+    let mut wrong = planned;
+    wrong.sha256 = "0".repeat(64);
+    assert_eq!(
+        storage::verify_open_file(&file, &wrong, 0, 1, || false, true)
+            .unwrap_err()
+            .code,
+        "integrity"
+    );
+    println!("TRAINED_FIRST_ANSWER_GGUF_VERIFIED");
+}

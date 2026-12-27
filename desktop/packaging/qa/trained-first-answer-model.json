@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "repo": "bartowski/SmolLM2-135M-Instruct-GGUF",
+  "revision": "09816acd5d99df7be770d85ea30822623dab342c",
+  "baseModel": "HuggingFaceTB/SmolLM2-135M-Instruct",
+  "license": "apache-2.0",
+  "name": "SmolLM2-135M-Instruct-Q4_K_M.gguf",
+  "bytes": 105454432,
+  "sha256": "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
+  "trainingContext": 8192,
+  "templateSha256": "872be49dbb638044ad01b60388f48d469ff2980e5f0dccdc22ec907db54d0788",
+  "cardSha256": "09b1f05942d11f5c47aac9789dde6fa8e431cdd541028532a7fb6f1c0e63d939"
+}
