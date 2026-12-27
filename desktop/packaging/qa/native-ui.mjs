@@ -9,6 +9,7 @@ import {promisify} from "node:util";
 import {setTimeout as sleep} from "node:timers/promises";
 import {findAppPid,sampleProcessTree} from "./process-tree.mjs";
 import {runNavigationTyping} from "./native-workload.mjs";
+import {createHostCorrelation,correlateTrace} from "./phase-correlation.mjs";
 import {measureIdle,summarizeIdle} from "./render-idle.mjs";
 import {associateTrace,cleanupRecorder,finishWorkload,installSimpleInteractivePage,startRecorder,takeRecorder} from "./phase-trace.mjs";
 import {analyzeScrollTrace,cleanupScrollRecorder,endScrollWork,inspectScrollViewport,makeSimpleScrollDocument,
@@ -54,7 +55,19 @@ const element = async selector => {
   return "/session/" + id + "/element/" + elementId(value);
 };
 async function click(selector) { await api("POST",(await element(selector)) + "/click",{}); }
-async function navigate(route,heading) {
+async function navigate(route,heading,observer=null) {
+  if(observer){
+    // These are exactly the existing find/click/title/focus calls, with the
+    // same polling and assertions. Return page-clock anchors inside existing
+    // title/focus replies; no extra browser execution or measured input.
+    const routeElement=await observer.observe("find-"+route,()=>element('[data-route="' + route + '"]'));
+    await observer.observe("click-"+route,()=>api("POST",routeElement+"/click",{}));
+    await until(async () => await observer.observe("title-"+route,()=>execution(
+      "return {value:document.getElementById('page-title')?.textContent,at:performance.now(),origin:performance.timeOrigin};"),true)===heading,heading);
+    assert.equal(await observer.observe("focus-"+route,()=>execution(
+      "return {value:document.activeElement.id,at:performance.now(),origin:performance.timeOrigin};"),true),"view","Navigation must move focus to main");
+    return;
+  }
   await click('[data-route="' + route + '"]');
   await until(async () => await readTitle() === heading,heading);
   assert.equal(await execution("return document.activeElement.id;"),"view","Navigation must move focus to main");
@@ -135,7 +148,7 @@ async function blankAndSimpleControl() {
   await execution("document.body.style.background='#0e0d10'; document.body.style.color='#f7f0f2'; const h=document.createElement('h1'); h.textContent='Simple WebKit baseline'; document.body.append(h);");
   const simple = await measureIdle(session.pid,execution);
   await execution(installSimpleInteractivePage);
-  const simpleInteractive = await nativeFrameSample(session.pid,{observeMemory:false});
+  const simpleInteractive = await nativeFrameSample(session.pid,{observeMemory:false,correlate:true});
   await closePackagedSession();
   return {blank,simple,simpleInteractive};
 }
@@ -282,13 +295,14 @@ async function optionalCssAblations() {
   }
 }
 
-async function nativeFrameSample(pid,{observeMemory=true} = {}) {
+async function nativeFrameSample(pid,{observeMemory=true,correlate=false} = {}) {
   const samples = [];
+  const observer=correlate?createHostCorrelation(()=>performance.now()):null;
   let sampleError, peak;
   try {
     // Do not start the unchanged native inputs until the recorder itself
     // has seen a complete interval. This avoids censoring initial route work.
-    assert.equal(await api("POST","/session/"+id+"/execute/async",{script:startRecorder,args:[]}),true,
+    assert.equal(await api("POST","/session/"+id+"/execute/async",{script:startRecorder,args:correlate?[true]:[]}),true,
       "The native frame recorder did not bracket the first interaction");
     if (observeMemory) {
       samples.push(sampleProcessTree(pid));
@@ -297,7 +311,12 @@ async function nativeFrameSample(pid,{observeMemory=true} = {}) {
         catch (err) { sampleError ??= err; clearInterval(peak); }
       },250);
     }
-    await runNavigationTyping({navigate,element,api,xdo});
+    await runNavigationTyping(observer?{
+      navigate:(route,heading)=>navigate(route,heading,observer),
+      element:selector=>observer.observe("find-search",()=>element(selector)),
+      api:(method,route,body)=>observer.observe("type-search",()=>api(method,route,body)),
+      xdo:(...args)=>observer.sync("clear-key",()=>xdo(...args))
+    }:{navigate,element,api,xdo});
     await execution(finishWorkload);
     const trace = await api("POST","/session/" + id + "/execute/async",{script:takeRecorder,args:[]});
     const raw = trace.frames.slice(0,180).map(frame => frame.delta);
@@ -312,7 +331,8 @@ async function nativeFrameSample(pid,{observeMemory=true} = {}) {
     return {frameTimesMs:raw, percentilesMs:{p50:quantile(.5),p95:quantile(.95),p99:quantile(.99),max:sorted.at(-1)},
       countAbove20ms:sorted.filter(n => n > 20).length,countAbove34ms:sorted.filter(n => n > 34).length,
       processSampleCount:samples.length, maxObservedRssKiB:max("totalRssKiB"), maxObservedPssKiB:max("totalPssKiB"),
-      observedEvents:trace.events, phaseTrace:associateTrace(trace)};
+      observedEvents:trace.events, phaseTrace:associateTrace(trace),
+      ...(observer?{correlation:correlateTrace(trace,observer.snapshot())}:{})};
   } finally {
     clearInterval(peak);
     await execution(cleanupRecorder);
@@ -452,7 +472,7 @@ try {
 
   parkPointer();
   const idle = await measureIdle(pid,execution);
-  const pureFrameInteraction = await nativeFrameSample(pid,{observeMemory:false});
+  const pureFrameInteraction = await nativeFrameSample(pid,{observeMemory:false,correlate:true});
   parkPointer();
   const afterPrimaryInteraction = await measureIdle(pid,execution);
   // Retain an identical legacy run with peak-sampled PSS for comparison with

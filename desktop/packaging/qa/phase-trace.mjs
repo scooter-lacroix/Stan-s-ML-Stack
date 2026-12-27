@@ -1,14 +1,41 @@
 // Injected only by the disposable WebDriver harness; never bundled with the UI.
+import {limits} from "./phase-correlation.mjs";
 export const startRecorder = String.raw`
-const ready=arguments[0];
+const ready=arguments[arguments.length-1];
+const correlate=arguments.length>1&&arguments[0]===true;
 const t = {frames:[],events:[],listeners:[],previous:null,handle:null,start:performance.now(),finish:null,done:false};
+// Supplemental data is bounded independently of the original gate recorder.
+const c=correlate?{origin:performance.timeOrigin,first:null,frames:[],events:[],overflow:false}:null;
+const dispatches=correlate?new WeakMap():null;
+if(c)t.correlation=c;
+const bounded=(rows,limit,row)=>{
+  if(rows.length>=limit){c.overflow=true;return false;}
+  rows.push(row);return true;
+};
 const listen=(target,type,labelFor)=>{
   const record=event=>{
     const phase=labelFor(event);
-    if(phase) t.events.push({phase,at:performance.now()});
+    if(phase){
+      const at=performance.now();
+      t.events.push({phase,at});
+      if(c){
+        const row={phase,capture:at,stamp:event.timeStamp,post:null};
+        if(bounded(c.events,${limits.events},row))dispatches.set(event,row);
+      }
+    }
   };
   target.addEventListener(type,record,{capture:true,passive:true});
-  t.listeners.push([target,type,record]);
+  t.listeners.push([target,type,record,true]);
+  if(c){
+    // Pair only the same event object; stopped propagation remains missing.
+    // This observer does not read layout, mutate input, or stop propagation.
+    const post=event=>{
+      const row=dispatches.get(event);
+      if(row){row.post=performance.now();dispatches.delete(event);}
+    };
+    target.addEventListener(type,post,{capture:false,passive:true});
+    t.listeners.push([target,type,post,false]);
+  }
 };
 listen(document,"click",event=>{
   const link=event.target?.closest?.("[data-route]");
@@ -18,6 +45,7 @@ listen(window,"hashchange",()=>location.hash === "#overview" ? "overview-reentry
 listen(document,"beforeinput",event=>event.target?.id === "catalog-search" ? "beforeinput" : null);
 listen(document,"input",event=>event.target?.id === "catalog-search" ? "input" : null);
 function next(at) {
+  if(c)bounded(c.frames,${limits.frames},{stamp:at,entry:performance.now()});
   if (t.previous!==null) t.frames.push({at,delta:at-t.previous});
   t.previous=at;
   if (t.finish!==null && t.frames.length>=180 && at>=t.finish+17) {
@@ -29,6 +57,7 @@ function next(at) {
 }
 // Start the same trusted workload only after one actual complete interval.
 t.handle=requestAnimationFrame(firstAt=>{
+  if(c)c.first={stamp:firstAt,entry:performance.now()};
   t.previous=firstAt;
   t.handle=requestAnimationFrame(secondAt=>{
     next(secondAt);
@@ -41,14 +70,15 @@ export const finishWorkload = "window.__rustyQaTrace.finish=performance.now();";
 export const takeRecorder = String.raw`
 const t=window.__rustyQaTrace;
 const done=arguments[0];
-const complete=()=>done({frames:t.frames,events:t.events,start:t.start,finish:t.finish});
+const complete=()=>done({frames:t.frames,events:t.events,start:t.start,finish:t.finish,
+  ...(t.correlation?{correlation:t.correlation}:{})});
 if(t.done)complete(); else t.onDone=complete;
 `;
 export const cleanupRecorder = String.raw`
 const t=window.__rustyQaTrace;
 if(t) {
   cancelAnimationFrame(t.handle);
-  for(const [target,type,record] of t.listeners)target.removeEventListener(type,record,true);
+  for(const [target,type,record,capture] of t.listeners)target.removeEventListener(type,record,capture);
   delete window.__rustyQaTrace;
 }
 `;
