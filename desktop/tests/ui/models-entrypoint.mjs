@@ -755,10 +755,16 @@ try {
       await h1(page,"Model library").waitFor();
     };
     const oldRow=page=>page.locator('[data-model-owned="'+oldModel.handle+'"]');
-    const summary=(row,level=1)=>row.locator(level===1?":scope > details > summary":":scope > details > details > summary");
+    const pinnedRecordSummary=row=>row.locator("summary").filter({hasText:/^Show pinned file record$/});
+    const pinnedFilesSummary=row=>row.locator("summary").filter({hasText:/^Pinned file details \(\d+\)$/});
     const focused=locator=>locator.evaluate(node=>node===document.activeElement);
     const cursor=locator=>locator.evaluate(node=>getComputedStyle(node).cursor);
-    const filesOpen=row=>row.locator("details").evaluateAll(nodes=>nodes.map(node=>node.open));
+    const filesOpen=async row=>{
+      // Planning is a separate disclosure and is unavailable on these never-verified rows.
+      assert.equal(await row.locator("[data-model-local-planning]").evaluate(node=>node.hidden&&!node.open),true);
+      return Promise.all([pinnedRecordSummary(row),pinnedFilesSummary(row)].map(summary=>
+        summary.evaluate(node=>node.parentElement.open)));
+    };
     const finishAndHold=async(page,rows)=>{
       await page.evaluate(rows=>{window.modelQa.holdLibrary=true;window.modelQa.finish(rows);},rows);
       await page.waitForFunction(()=>typeof window.modelQa.releaseLibrary==="function");
@@ -788,7 +794,7 @@ try {
         const choose=role(receipt,"Choose for Services");
         const proof=receipt.getByRole("status");
         await proof.getByText("Files verified this session.",{exact:true}).waitFor();
-        await summary(receipt).press("Enter");
+        await pinnedRecordSummary(receipt).press("Enter");
         await receipt.getByText(revision,{exact:true}).waitFor();
         assert.equal(await choose.getAttribute("data-model-id"),owned.handle);
         assert.deepEqual(await calls(page,"model_list_owned"),[firstPage,firstPage]);
@@ -838,14 +844,14 @@ try {
       await startTransferFromMarket(page);
       await role(page,"Next page").press("Enter");
       const row=oldRow(page),verification=role(row,"Verify files");
-      await summary(row).press("Enter");
-      await summary(row,2).press("Enter");
+      await pinnedRecordSummary(row).press("Enter");
+      await pinnedFilesSummary(row).press("Enter");
       const pageTwo=page.locator("#model-store-status").filter({hasText:/Page 2/});
-      assert.equal(await focused(summary(row,2)),true);
+      assert.equal(await focused(pinnedFilesSummary(row)),true);
       assert.deepEqual(await filesOpen(row),[true,true]);
       await finishAndHold(page,[owned,oldModel]);
       await pageTwo.waitFor();
-      assert.equal(await focused(summary(row,2)),true);
+      assert.equal(await focused(pinnedFilesSummary(row)),true);
       assert.deepEqual(await filesOpen(row),[true,true]);
       assert.equal(await role(page,"Previous page").getAttribute("aria-disabled"),"true");
       assert.equal(await verification.getAttribute("aria-disabled"),"true");
@@ -854,7 +860,7 @@ try {
       await pageTwo.filter({hasText:/first page could not be refreshed/}).waitFor();
       assert.equal(await verification.getAttribute("aria-disabled"),"false");
       assert.notEqual(await cursor(verification),"wait");
-      assert.equal(await focused(summary(row,2)),true);
+      assert.equal(await focused(pinnedFilesSummary(row)),true);
       assert.deepEqual(await filesOpen(row),[true,true]);
       await control(page,"holdLibrary",true);
       await role(page,"Refresh library").press("Enter");
@@ -862,12 +868,12 @@ try {
       await page.keyboard.press("Shift+Tab");
       assert.equal(await focused(verification),true);
       await page.keyboard.press("Shift+Tab");
-      assert.equal(await focused(summary(row,2)),true);
+      assert.equal(await focused(pinnedFilesSummary(row)),true);
       await release(page);
       await page.locator("#model-store-status").filter({hasText:/Page 1 · 2 models shown/}).waitFor();
       assert.deepEqual(await page.locator("[data-model-owned]").evaluateAll(rows=>rows.map(row=>row.dataset.modelOwned)),
         [owned.handle,oldModel.handle]);
-      assert.equal(await focused(summary(row,2)),true);
+      assert.equal(await focused(pinnedFilesSummary(row)),true);
       assert.deepEqual(await filesOpen(row),[true,true]);
       assert.deepEqual(await calls(page,"model_list_owned"),[firstPage,
         ["model_list_owned",{request:{cursor:many[23].handle}}],firstPage,firstPage]);
@@ -878,8 +884,8 @@ try {
       forcedColors:"active",library:[oldModel]},async ({page})=>{
       await startTransferFromMarket(page);
       const row=oldRow(page);
-      await summary(row).press("Enter");
-      assert.equal(await focused(summary(row)),true);
+      await pinnedRecordSummary(row).press("Enter");
+      assert.equal(await focused(pinnedRecordSummary(row)),true);
       const replacement={...oldModel,variant:{...oldModel.variant,
         files:[{...oldModel.variant.files[0],sha256:"1".repeat(64)}]}};
       await finishAndHold(page,[owned,replacement]);
