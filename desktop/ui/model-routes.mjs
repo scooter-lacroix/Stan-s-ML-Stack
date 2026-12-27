@@ -60,20 +60,10 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
   function takeOptimization() {
     return optimization.take(active==="tuning"&&location.hash==="#tuning"?"tuning":null,launchContext());
   }
-  function localComparisonSupported(settings) {
-    return platform==="linux"&&sandbox==="native"&&settings?.scope==="linux"&&
-      settings.enabled===true&&settings.installSupported===true&&!settings.blocked&&!settings.restartRequired&&!settings.cleanupPending;
-  }
   function loadModel() {
     catalogLoad??=Promise.all([import("./model-catalog.mjs"),style("model-catalog.css")]).then(([mod])=>
       catalog=mod.createModelCatalog({invoke,channel,announce,launchModel:choose,optimizeModel:chooseOptimization,openLibrary:()=>navigate("models"),
-         onActivitySettled:()=>{
-           // The catalog itself paints file-check completion. Recheck the
-           // actual current workstation guard after that operation settles,
-           // even when the enclosing Models route does not render again.
-           if(ownsLibrary())catalog.setLocalComparisonAvailable(localComparisonSupported(launchContext()));
-           catalogActivitySettled?.();
-         }})).catch(error=>{catalogLoad=null;throw error;});
+         onActivitySettled:catalogActivitySettled})).catch(error=>{catalogLoad=null;throw error;});
     return catalogLoad;
   }
   function loadRuntime() {
@@ -98,7 +88,6 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
         context?.restartRequired?inferenceRestartInstruction:context?.cleanupPending?inferenceCleanupInstruction:"");
       catalog.setStarterAvailable(context?.scope==="linux"&&context.installSupported===true);
       catalog.setOptimizationAvailable(supportsOptimizationHandoff(context));
-      catalog.setLocalComparisonAvailable(localComparisonSupported(context));
       catalog.setHistoryAvailable(context?.scope==="linux"&&context.enabled===true&&context.installSupported===true&&
         !context.restartRequired&&!context.cleanupPending);
       if(mounted!==route){catalog.mount(view,route);mounted=route;note=null;}
