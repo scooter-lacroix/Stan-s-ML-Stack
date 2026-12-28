@@ -760,7 +760,7 @@ function initial() {
     +'<details class="surface tuning-panel" id="tuning-evaluation"><summary>Model evaluation and local leaderboard</summary></details></section>';
 }
 
-export function createInferenceTuning({invoke,channel,announce=()=>{},view,changed=()=>{}}) {
+export function createInferenceTuning({invoke,channel,announce=()=>{},view,changed=()=>{},reviewOptimizationSetup}) {
   // A null draft follows the selected target's quick preset. The first
   // workload edit keeps the whole draft until the user explicitly resets it.
   let mount=null,inventory=[],evaluationOnly=null,profiles=[],selected="",draft=null,mode="baseline",param="",values=new Set();
@@ -855,6 +855,12 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
   }
   const disabled=(node,value)=>{if(node && node.disabled!==value)node.disabled=value;};
   function supported() {return target()?.parameters.find(entry=>entry.parameter===param);}
+  function canReviewOptimizationSetup(){
+    return Boolean(reviewOptimizationSetup&&sameVisit(mount)&&mount.optimization?.hint&&
+      !mount.optimization.retired&&supportsOptimizationHandoff(context)&&!context.blocked&&loaded&&!target()&&
+      (unavailable===null||["readyBaselineRequired","explicitContextRequired","noVerifiedTarget",
+        "effectiveContextUnverified","effectiveContextChanged"].includes(unavailable)));
+  }
   function updateForm(knownProfiles=false) {
     const node=get("form-slot");
     if (!node) return;
@@ -873,9 +879,12 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
         !loaded&&!optimization.retired?"Checking the requested model":"No eligible benchmark for the requested model":"No eligible local benchmark")+'</h2>'
         +optimizationChoice+'<p>'+esc(optimization?.retired?"This model choice is no longer current on this target. Return to Model Library and choose it again.":
           loaded?(reasons[unavailable]??reasons.noVerifiedTarget):"Looking for a verified local runtime and model…")+'</p>'
-        +(optimization?'<p class="quiet">No other model was selected. In Model Library, choose these exact files for Services, review an explicit context size and CPU threads, then start and stop the model before refreshing here.</p>':"")
+        +(optimization?'<p class="quiet">No other model was selected. '+(canReviewOptimizationSetup()?
+          'Review these exact files in Services. Choose an explicit context size and CPU threads, confirm your launch, wait for Ready, then Stop. The stopped-model receipt can return here for a fresh eligibility check.':
+          'Return to Model Library to recheck the exact files before choosing a service setup.')+'</p>':"")
         +'<p class="quiet">An installed runtime alone is not enough. Tuning never attaches to a running chat service or downloads model files.</p>'
-        +'<div class="actions">'+(optimization?.retired?"":refresh())+otherSetup+
+        +'<div class="actions">'+(canReviewOptimizationSetup()?action("optimization-setup","Review this model in Services","primary"):"")+
+        (optimization?.retired?"":refresh())+otherSetup+
         (optimization?'<a href="#models">Return to Model Library</a>':"")+'</div></section>';
       sync();
       if(optimization&&!node.contains(place)&&focusKey!==null&&
@@ -1412,6 +1421,9 @@ export function createInferenceTuning({invoke,channel,announce=()=>{},view,chang
     if(name==="confirm"){void confirm();return;}
     if(busy()||review||evaluation.locksTuning())return;
     if(name==="refresh")void load(button);
+    else if(name==="optimization-setup"&&canReviewOptimizationSetup()){
+      reviewOptimizationSetup(mount.optimization.hint);
+    }
     else if(name==="optimization-other"&&mount.optimization&&!context.blocked){
       const focused=document.activeElement===button;
       mount.optimization=null;clearOptimizationInventory();invalidateAdvisoryAuthority();

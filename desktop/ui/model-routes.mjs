@@ -1,7 +1,7 @@
 // The workstation does not load Model or runtime controllers, styles,
 // metadata or native listeners until an inference destination is opened.
 import {inferenceCleanupInstruction,inferenceRestartInstruction} from "./workbench.mjs";
-import {decodeContextHint,createOptimizationHandoff,supportsOptimizationHandoff} from "./model-context-handoff.mjs";
+import {decodeContextHint,decodeOptimizationHint,createOptimizationHandoff,supportsOptimizationHandoff} from "./model-context-handoff.mjs";
 
 const titles=Object.freeze({models:"Model library",marketplace:"Model marketplace",services:"Inference services",
   playground:"Playground",tuning:"Benchmark & Tune"});
@@ -42,12 +42,19 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
     if(active!=="services"||!choice)return null;
     const selected=choice,current=launchContext();
     choice=null;
+    if(selected.optimizationHint){
+      if(location.hash!=="#services")return null;
+      return {optimizationHint:selected.optimizationHint,retired:selected.retired||
+        !supportsOptimizationHandoff(current)||current.blocked||current.scope!==selected.scope||
+        current.targetLabel!==selected.targetLabel};
+    }
     return location.hash==="#services"&&current?.enabled===true&&!current.restartRequired&&!current.cleanupPending&&current.scope===selected.scope&&
       current.targetLabel===selected.targetLabel?
       selected.contextHint&&!current.blocked?{handle:selected.value,contextHint:selected.contextHint}:selected.value:null;
   }
-  function chooseOptimization(hint) {
-    if(!ownsLibrary())return;
+  const ownsRuntime=route=>active===route&&mounted===route&&location.hash==="#"+route;
+  function chooseOptimization(hint,source="models") {
+    if(source==="models"?!ownsLibrary():source!=="services"||!ownsRuntime("services"))return;
     if(!optimization.offer(hint,launchContext())){
       announce("Finish the current workstation operation before choosing this model for optimization. Nothing was started.");return;
     }
@@ -56,6 +63,18 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
       navigate("tuning");
       if(location.hash!=="#tuning")optimization.clear();
     }catch(error){optimization.clear();throw error;}
+  }
+  // A deliberate Tune recovery transfers no execution or file-check authority.
+  // Services must re-read the exact owned metadata, and review launch normally.
+  function reviewOptimizationSetup(raw) {
+    if(!ownsRuntime("tuning"))return;
+    const next=launchContext(),hint=decodeOptimizationHint(raw);
+    if(!hint||!supportsOptimizationHandoff(next)||next.blocked)return;
+    choice={optimizationHint:hint,retired:false,scope:next.scope,targetLabel:next.targetLabel};
+    try{
+      navigate("services");
+      if(location.hash!=="#services")choice=null;
+    }catch(error){choice=null;throw error;}
   }
   function takeOptimization() {
     return optimization.take(active==="tuning"&&location.hash==="#tuning"?"tuning":null,launchContext());
@@ -78,7 +97,8 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
   }
   function loadRuntime() {
     runtimeLoad??=import("./inference-session-routes.mjs").then(mod=>runtime=mod.createInferenceSessionRoutes({
-      view,invoke,announce,channel,changed,style
+      view,invoke,announce,channel,changed,style,reviewOptimizationSetup,
+      reviewStoppedOptimization:hint=>chooseOptimization(hint,"services")
     })).catch(error=>{runtimeLoad=null;throw error;});
     return runtimeLoad;
   }
@@ -125,9 +145,16 @@ export function createModelRoutes({view,invoke,announce,channel,navigate,launchC
     // Library must not discard its pending choice. Any observed real hash
     // departure or unrelated route does discard it.
     const awaitingOptimization=location.hash==="#tuning"&&
-      (route==="tuning"||route==="models"&&active==="models"&&mounted==="models");
+      (route==="tuning"||route==="models"&&active==="models"&&mounted==="models"||
+        route==="services"&&active==="services"&&mounted==="services");
     optimization.reconcile(awaitingOptimization?"tuning":null,settings);
-    if(choice&&(choice.scope!==settings?.scope||choice.targetLabel!==settings?.targetLabel)) {
+    const awaitingSetup=location.hash==="#services"&&
+      (route==="services"||route==="tuning"&&active==="tuning"&&mounted==="tuning");
+    if(choice?.optimizationHint){
+      if(!awaitingSetup)choice=null;
+      else if(!supportsOptimizationHandoff(settings)||settings.blocked||
+        choice.scope!==settings?.scope||choice.targetLabel!==settings?.targetLabel)choice.retired=true;
+    }else if(choice&&(choice.scope!==settings?.scope||choice.targetLabel!==settings?.targetLabel)) {
       choice=null;
       announce("The selected model was not sent to a different execution target.");
     }

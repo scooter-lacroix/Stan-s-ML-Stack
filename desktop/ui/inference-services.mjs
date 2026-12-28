@@ -1,6 +1,6 @@
 import {inferenceCleanupInstruction,inferenceRestartInstruction,chapter,firstAnswerLink} from "./workbench.mjs";
 import {esc} from "./text.mjs";
-import {decodeContextHint,matchesContextModel,canAdoptContext} from "./model-context-handoff.mjs";
+import {decodeContextHint,matchesContextModel,canAdoptContext,decodeOptimizationHint,matchesOptimizationModel} from "./model-context-handoff.mjs";
 import {createLocalServe,localServeMarkup} from "./local-serve.mjs";
 import {promptFormatFields,requestedPromptFormat,reviewPromptFormat,confirmedPromptFormat,
   decodePromptFormat,promptFormatLabel} from "./inference-prompt-format.mjs";
@@ -158,7 +158,8 @@ function decodeModels(candidate) {
     const format=quantization?"GGUF "+quantization:"GGUF";
     const variant=text(model.variant.label,180)&&model.variant.label.trim()?model.variant.label:format;
     const variantId=typeof model.variant.id==="string"&&/^variant-[0-9a-f]{64}$/.test(model.variant.id)?model.variant.id:null;
-    models.push({id:model.handle,label:model.repo,revision:model.revision,format,variant,variantId,verified:model.integrity==="verified"});
+    const modelFileBytes=Number.isSafeInteger(model.variant.bytes)&&model.variant.bytes>0?model.variant.bytes:null;
+    models.push({id:model.handle,label:model.repo,revision:model.revision,format,variant,variantId,modelFileBytes,verified:model.integrity==="verified"});
   }
   return models;
 }
@@ -167,7 +168,7 @@ function sameModels(before,after) {
   return before===after||before.length===after.length&&before.every((item,index)=>{
     const next=after[index];
     return item.id===next.id&&item.label===next.label&&item.revision===next.revision&&item.format===next.format&&
-      item.variant===next.variant&&item.variantId===next.variantId&&item.verified===next.verified;
+      item.variant===next.variant&&item.variantId===next.variantId&&item.modelFileBytes===next.modelFileBytes&&item.verified===next.verified;
   });
 }
 
@@ -236,6 +237,7 @@ const base=()=>chapter("06","Local inference","Inference services",
         <button type="button" class="button ghost" id="inference-service-stop" hidden>Stop service</button>
         <button type="button" class="button ghost" id="inference-status-refresh" hidden>Refresh service status</button>
         <a class="button primary" href="#playground" id="inference-service-play" hidden>Open Playground</a>
+        <button type="button" class="button primary" id="inference-optimization-return" hidden>Review stopped model in Benchmark &amp; Tune</button>
       </div>
       <details id="inference-service-logs" hidden>
         <summary>Recent process logs</summary>
@@ -283,14 +285,14 @@ const base=()=>chapter("06","Local inference","Inference services",
 
 // No request is issued by constructing the factory. One read on route entry,
 // plus user refreshes and backend channel events; no polling or URL fetch.
-export function createInferenceServices({invoke,announce=()=>{},createChannel,onBusyChange=()=>{},presetStorage=createPresetStorage()}) {
+export function createInferenceServices({invoke,announce=()=>{},createChannel,onBusyChange=()=>{},presetStorage=createPresetStorage(),reviewStoppedOptimization}) {
   let context={scope:null,targetLabel:"",enabled:false,unavailableReason:"",models:EMPTY_MODELS,blocked:false};
   let scopeVersion=0;
   let root=null, nodes=null, listeners=null, inventory=null, inventoryPending=null, inventoryError="";
   let runtimeCheck=null, runtimeNote="",runtimeRetryVisit=null;
   let modelsPending=null, modelsLoaded=false, modelsError="", suppliedModels, pagerFocus=null;
   let modelIntent=null, modelSetupDraft=null, handoffNote="", requiresModelChoice=false,pin=null,lookupPending=null;
-  let exactChoice=null, inventoryRead=0, modelsRead=0, contextOffer=null;
+  let exactChoice=null, inventoryRead=0, modelsRead=0, contextOffer=null,optimizationReturn=null,optimizationRefused=false;
   let page={cursor:null,next:null,history:[]},pickerCache=null,observedModel=null,modelReceiptId=null;
   let nativeSupported=null,watchRegistered=false,watchPending=null;
   const retired=new Set();
@@ -346,6 +348,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   }
   function retireModelHandoff() {
     clearContextHint();
+    if(modelIntent?.optimizationHint||optimizationReturn){refuseOptimizationSetup();return;}
     if(!modelSetupDraft&&!modelIntent&&!exactChoice)return;
     retireExactChoice();
     modelSetupDraft=null;modelIntent=null;lookupPending=null;handoffNote="";
@@ -357,7 +360,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   function rememberReviewedSetupVisit() {
     // A trusted explicit detour can carry only a non-authoritative form hint.
     // Never infer a missing runtime from a slow lookup or retain its result.
-    if(modelSetupDraft||!ownsServiceView()||!canKeepSetupDraft(context)||!modelIntent||
+    if(modelSetupDraft||!ownsServiceView()||!canKeepSetupDraft(context)||!modelIntent||modelIntent.optimizationHint||
       modelIntent.scope!==context.scope||modelIntent.targetLabel!==context.targetLabel||!modelKey(modelIntent.handle))return;
     modelSetupDraft={handle:modelIntent.handle,scope:context.scope,targetLabel:context.targetLabel};
   }
@@ -607,7 +610,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     // together. Only an independent runtime recovery can bypass that read.
     return ownsServiceView()&&context.scope==="linux"&&context.enabled&&nativeSupported!==false&&
       !context.blocked&&!blocksHostActions()&&!review&&!runtimeCheck&&!presetLoad&&
-      !lookupPending&&!modelIntent&&!modelSetupDraft&&!exactChoice;
+      !lookupPending&&!modelIntent&&!modelSetupDraft&&!exactChoice&&!optimizationReturn;
   }
   function canRetryRuntimeAlone() {
     if(!modelsPending||inventoryPending||!permitsRuntimeRetry())return false;
@@ -801,15 +804,16 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     lookupPending=operation;
   }
   // Hint only: no service process starts from a model library selection.
-  function selectModel(handle,setup=false,rawHint=null) {
+  function selectModel(handle,setup=false,rawHint=null,optimizationHint=null) {
     if(!modelKey(handle)||!ownsServiceView())return false;
     const contextHint=rawHint===null?null:decodeContextHint(rawHint);
     if(rawHint!==null&&(!contextHint||contextHint.handle!==handle||context.scope!=="linux"||context.blocked))return false;
     clearContextHint();
+    optimizationReturn=null;optimizationRefused=false;
     modelSetupDraft=null;
     retireExactChoice();
     closeReview(false);
-    modelIntent={handle,scope:context.scope,targetLabel:context.targetLabel,setup,contextHint,
+    modelIntent={handle,scope:context.scope,targetLabel:context.targetLabel,setup,contextHint,optimizationHint,
       needsRefresh:!!(context.lookupModel||context.refreshModels)};
     handoffNote="Checking the Model library selection…";
     if(root&&context.enabled){
@@ -818,6 +822,23 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     }
     paintSelection();
     return true;
+  }
+  function refuseOptimizationSetup(){
+    clearContextHint();optimizationReturn=null;optimizationRefused=true;
+    modelIntent=null;modelSetupDraft=null;lookupPending=null;
+    retireExactChoice();closeReview(false);
+    pin=null;pickerCache=null;desiredModel="";requiresModelChoice=true;promptDraft=null;
+    if(nodes)nodes.model.value="";
+    handoffNote="The exact optimization model could not be rechecked for this target. Return to Model Library and verify it again. No settings were changed.";
+  }
+  function selectOptimizationModel(raw,retired){
+    if(!ownsServiceView())return;
+    const hint=decodeOptimizationHint(raw);
+    if(!hint||retired!==false||context.scope!=="linux"||!context.enabled||context.blocked||
+      nativeSupported===false||!context.lookupModel||blocksHostActions()){
+      refuseOptimizationSetup();paintSelection();return;
+    }
+    selectModel(hint.handle,false,null,hint);
   }
   function resumeSetupModel() {
     // A settled recheck that hit a read error can be retried with fresh
@@ -832,7 +853,10 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
   function applyModelIntent(chosen) {
     if(!modelIntent||!ownsServiceView())return false;
     if(needsRestart()||awaitsCleanup()){retireModelHandoff();return false;}
-    if(context.blocked||blocksHostActions()||runtimeCheck||presetLoad||review)clearContextHint();
+    if(context.blocked||blocksHostActions()||runtimeCheck||presetLoad||review){
+      if(modelIntent.optimizationHint){refuseOptimizationSetup();return true;}
+      clearContextHint();
+    }
     if(inventoryPending||modelsPending||modelIntent.waitingForRecheck)return false;
     if(!context.enabled||nativeSupported===false) {
       if(!context.scope)return false;
@@ -841,8 +865,9 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       return false;
     }
     if(modelIntent.needsRefresh)return false;
-    const {handle,record,unavailable,binding,contextHint}=modelIntent;
+    const {handle,record,unavailable,binding,contextHint,optimizationHint}=modelIntent;
     if(inventory===null||(!modelsLoaded&&!modelsError)){
+      if(optimizationHint&&(inventoryError||modelsError)){refuseOptimizationSetup();return true;}
       if(contextHint&&inventoryError)clearContextHint();
       if(modelIntent.setup&&(modelsError||inventoryError))
         handoffNote="Could not recheck your setup choice. Select Refresh inventory to try again.";
@@ -855,6 +880,9 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       handoffNote="The exact planned model could not be rechecked. Return to Model Library; no context was changed.";
       return true;
     }
+    if(optimizationHint&&(unavailable||!matchesOptimizationModel(optimizationHint,record)||!binding||!ownsLookup(binding))){
+      refuseOptimizationSetup();return true;
+    }
     const collectionFailed=Boolean(modelsError);
     const exact=context.scope==="linux"&&nativeSupported===true&&record?.id===handle&&
       record.variantId==="variant-"+handle.slice(5)&&binding&&ownsLookup(binding);
@@ -866,6 +894,11 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const rusty=inventory.find(row=>row.backend==="rustyLlama");
     if(!unavailable&&record?.id===handle&&canKeepSetupDraft(context)&&
         (rusty?.state==="missing"||rusty?.state==="unverified")){
+      if(optimizationHint){
+        refuseOptimizationSetup();
+        handoffNote="This model needs the pinned Rusty Llama runtime before optimization. Review runtime setup, then verify this model again in Model Library.";
+        return true;
+      }
       pin=null;pickerCache=null;desiredModel="";requiresModelChoice=true;promptDraft=null;
       if(rusty.state==="missing"){
         // Only authoritative absence permits keeping the exact form hint
@@ -895,6 +928,11 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     if (!selected) promptDraft=null;
     handoffNote=selected?"Selected from Model library: "+selected.label+" · "+selected.variant+".":
       "That Model library selection is not available for the current runtime or target. Choose another model to continue.";
+    if(optimizationHint&&selected&&matchesOptimizationModel(optimizationHint,selected)){
+      optimizationReturn={hint:optimizationHint,attempt:null,readyId:null,requestedStop:null};
+      handoffNote="Selected exact optimization model: "+selected.label+" · "+selected.variant+
+        " · Revision "+selected.revision.slice(0,12)+". Choose explicit context size and CPU threads in Advanced service settings. Review and confirm the launch, wait for Ready, then Stop here to return to Benchmark & Tune.";
+    }
     if(contextHint){
       if(canAdoptContext(contextHint,selected,chosen))contextOffer={hint:contextHint,binding,inventory};
       else handoffNote+=" The context choice is unavailable on this runtime. No settings were changed.";
@@ -1173,6 +1211,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       // Never promote a discovered row or cache a verification receipt.
       inventory=inventory.map(row=>row.backend===verified.backend?{...row,options:verified.options}:row);
       retireExactChoice();
+      optimizationReturn=null;optimizationRefused=false;
       desiredBackend=verified.backend;
       desiredModel=model.id;
       pin=model;
@@ -1292,6 +1331,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     nodes.cpuReview.disabled=!canCpu||nodes.review.disabled;
     paintPresets();
     paintPresetSave();
+    paintOptimizationReturn();
     if (inventory!==rowsKey) {
       rowsKey=inventory;
       nodes.backendList.innerHTML=(inventory??[]).map(row=>'<li><div><strong>'+esc(backendLabels[row.backend])+
@@ -1300,6 +1340,27 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
           "verified release artifact":"verified managed environment")+' · '+esc(row.provenance.version)+
           (row.provenance.revision?' · '+esc(row.provenance.revision):"")+'</p>':"")+'</li>').join("");
     }
+  }
+  // The shortcut remains a draft only. The existing ordered service status
+  // owns Ready and stopped states; a Stop acknowledgement cannot unlock it.
+  function optimizationReturnHint(){
+    const recovery=optimizationReturn;
+    if(!recovery||!reviewStoppedOptimization||!ownsServiceView()||context.scope!=="linux"||
+      !context.enabled||context.blocked||nativeSupported!==true||needsRestart()||awaitsCleanup()||
+      !statusKnown||statusError||statusRead||watchPending||launchIssue||stopFailure||review||
+      inventoryPending||modelsPending||lookupPending||modelIntent||runtimeCheck||presetLoad||
+      !matchesOptimizationModel(recovery.hint,model(backend())))return null;
+    if(recovery.attempt&&snapshot?.phase==="ready"&&confirmsLaunch(snapshot,recovery.attempt))
+      recovery.readyId=snapshot.id;
+    return snapshot?.purpose==="interactive"&&snapshot.backend==="rustyLlama"&&
+      snapshot.modelId===recovery.hint.handle&&snapshot.id===recovery.readyId&&snapshot.id===recovery.requestedStop&&
+      snapshot.phase==="stopped"&&!blocksHostActions()?recovery.hint:null;
+  }
+  function paintOptimizationReturn(){
+    if(!nodes)return;
+    const button=nodes.optimizationReturn,show=Boolean(optimizationReturnHint());
+    if(!show&&!button.hidden&&document.activeElement===button)nodes.serviceTitle.focus({preventScroll:true});
+    button.hidden=!show;
   }
   function paintStatus() {
     if (!nodes) return;
@@ -1352,6 +1413,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     nodes.logs.hidden=!interactive;
     logPaint();
     localServe.update(serviceView(true),context.enabled&&context.scope==="linux"&&nativeSupported===true);
+    paintOptimizationReturn();
   }
   function paint() {paintSelection();paintStatus();}
   async function reviewLaunch(cpuOnly=false) {
@@ -1415,6 +1477,9 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       const evidence=decodeLaunchReview(payload,chosen.options);
       if(!evidence||(pending.cpuOnly&&evidence.settings.gpuLayers!==0))
         throw new Error("The runtime returned an unexpected launch review. Nothing was started.");
+      if(optimizationReturn&&matchesOptimizationModel(optimizationReturn.hint,selected)&&
+        evidence.modelFileBytes!==optimizationReturn.hint.modelFileBytes)
+        throw new Error("The exact model file size changed. Recheck it in Model Library before starting.");
       pending.evidence=evidence;
       paintPresetSave();
       for(const option of chosen.options) {
@@ -1484,6 +1549,11 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       reviewedModel:approved.selected,pending:true,needsAck:launchIssue!==null};
     const {reviewId}=approved.evidence;
     const memoryAcknowledged=nodes.memoryAck.checked;
+    if(optimizationReturn){
+      if(matchesOptimizationModel(optimizationReturn.hint,approved.selected)){
+        optimizationReturn.attempt=attempt;optimizationReturn.readyId=null;optimizationReturn.requestedStop=null;
+      }else optimizationReturn=null;
+    }
     launch=attempt;launchIssue=null;
     setStatusError();
     paint();
@@ -1525,6 +1595,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     if (needsRestart()||awaitsCleanup()||localServe.blocksWorker(snapshot?.id)||awaitsAcknowledgedLaunch()||!context.enabled||!activeSnapshot(snapshot)||snapshot.purpose!=="interactive"||stopping||snapshot.phase==="stopping") return;
     const {id,modelId,backend}=snapshot, expectedScope=scopeVersion;
     const request=stopping={id};
+    if(optimizationReturn?.readyId===id)optimizationReturn.requestedStop=id;
     setStatusError();stopFailure=null;
     paintStatus();notice();onBusyChange();
     const pending=()=>scopeVersion===expectedScope&&stopping===request;
@@ -1555,7 +1626,10 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     const blocked=next.blocked===true,alreadyLocked=next.restartRequired===true,waiting=next.cleanupPending===true;
     const reasonChanged=unavailableReason!==context.unavailableReason||blocked!==context.blocked||alreadyLocked!==context.restartRequired||waiting!==context.cleanupPending;
     const oldModels=context.models, oldError=modelsError, wasLoaded=modelsLoaded;
-    if(changed||blocked||alreadyLocked||waiting)clearContextHint();
+    if(changed||blocked||alreadyLocked||waiting){
+      clearContextHint();
+      if(modelIntent?.optimizationHint||optimizationReturn)refuseOptimizationSetup();
+    }
     if(alreadyLocked||waiting||changed&&modelIntent?.setup)retireModelHandoff();
     else if(changed){clearSetupDraft();retireExactChoice();}
     if (changed) {
@@ -1588,6 +1662,9 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         modelIntent.record=null;
         modelIntent.binding=null;
         modelIntent.unavailable=false;
+      } else if(optimizationRefused){
+        requiresModelChoice=true;
+        handoffNote="The target changed before the exact optimization model could be rechecked. Return to Model Library and verify it again.";
       } else handoffNote="";
     }
     let models=changed?EMPTY_MODELS:oldModels;
@@ -1629,7 +1706,8 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       identity:get("service-identity"),
       benchmarkAnnouncement:get("benchmark-announcement"),
       serviceRuntime:get("service-runtime"),serviceFormat:get("service-format"),serviceModel:get("service-model"),serviceError:get("service-error"),
-      stop:get("service-stop"),statusRefresh:get("status-refresh"),play:get("service-play"),logs:get("service-logs"),logNote:get("service-log-note"),
+      stop:get("service-stop"),statusRefresh:get("status-refresh"),play:get("service-play"),optimizationReturn:get("optimization-return"),
+      logs:get("service-logs"),logNote:get("service-log-note"),
       logTail:get("service-log-tail"),refresh:get("inventory-refresh"),backendList:get("backend-list"),
       backendPanel:root.querySelector(".inference-backend-panel"),
       runtimeCheck:get("runtime-check"),runtimeAction:get("runtime-check-action"),runtimeStatus:get("runtime-check-status"),
@@ -1671,7 +1749,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     on(nodes.cpuReview,"click",event=>{if(event.isTrusted)void reviewLaunch(true);});
     on(nodes.backend,"change",event=>{
       if (!event.isTrusted) return;
-      clearContextHint();
+      clearContextHint();optimizationReturn=null;
       if (promptDraft&&promptDraft.backend!==nodes.backend.value) promptDraft=null;
       paint();
     });
@@ -1680,7 +1758,7 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
       if (promptDraft&&promptDraft.modelId!==nodes.model.value) promptDraft=null;
       const changedFromExact=exactChoice!==null,value=nodes.model.value;
       if(changedFromExact&&value!==exactChoice.model.id)retireExactChoice();
-      clearContextHint();
+      clearContextHint();optimizationReturn=null;optimizationRefused=false;
       desiredModel=value;modelIntent=null;modelSetupDraft=null;
       if(!exactChoice)handoffNote="";
       requiresModelChoice=changedFromExact&&!value;paintSelection();
@@ -1718,16 +1796,22 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
         void refreshInventory(listeners.signal);
         return;
       }
-      const recheck=currentExactChoice()?.model.id;
+      const recheck=currentExactChoice()?.model.id,optimizationHint=optimizationReturn?.hint;
       retireExactChoice();
       runtimeNote="";
       void refreshInventory();void refreshModels();
-      if(recheck)selectModel(recheck,true);
+      if(optimizationHint)selectOptimizationModel(optimizationHint,false);
+      else if(recheck)selectModel(recheck,true);
       else resumeSetupModel();
     });
     on(nodes.runtimeAction,"click",event=>{if(event.isTrusted)void verifyRuntime();});
     on(nodes.statusRefresh,"click",event=>{if (event.isTrusted) void refreshStatus();});
     on(nodes.stop,"click",event=>{if (event.isTrusted) void stop();});
+    on(nodes.optimizationReturn,"click",event=>{
+      if(!event.isTrusted||nodes.optimizationReturn.hidden)return;
+      const hint=optimizationReturnHint();
+      if(hint)reviewStoppedOptimization(hint);
+    });
     on(nodes.logs,"toggle",logPaint);
     on(nodes.formatAck,"change",event=>{if(event.isTrusted)reviewReadiness();});
     on(nodes.memoryAck,"change",event=>{if(event.isTrusted)reviewReadiness();});
@@ -1744,6 +1828,11 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     }
   }
   function unmount() {
+    // A capability remount at the same hash does not make a retired exact
+    // selection a default model (including a second A→B→A scope change).
+    if(location.hash==="#services"){
+      if(modelIntent?.optimizationHint||optimizationReturn)refuseOptimizationSetup();
+    }else {optimizationReturn=null;optimizationRefused=false;}
     clearContextHint();
     localServe.unmount();
     closeReview(false);
@@ -1751,12 +1840,13 @@ export function createInferenceServices({invoke,announce=()=>{},createChannel,on
     // Discard only an unfinished library handoff for this view. The last
     // rendered model selection remains available, including off-page models.
     if(root&&modelIntent){modelIntent=null;lookupPending=null;handoffNote="";}
+    if(optimizationRefused){requiresModelChoice=true;desiredModel="";}
     retireExactChoice();
     presetLoad=null;presetDelete=null;pagerFocus=null;
     listeners?.abort();
     listeners=null;runtimeRetryVisit=null;
     root=null;nodes=null;
   }
-  return {mount,update,unmount,ensureWatch,refreshStatus,currentService,subscribeService,blocksHostActions,selectModel,
+  return {mount,update,unmount,ensureWatch,refreshStatus,currentService,subscribeService,blocksHostActions,selectModel,selectOptimizationModel,
     leaveForSetup,rememberReviewedSetupVisit,allowSetupChecks,setupChecksActive,resumeSetupModel,needsRestart,awaitsCleanup};
 }

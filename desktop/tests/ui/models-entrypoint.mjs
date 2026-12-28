@@ -115,8 +115,17 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
     window.addEventListener("securitypolicyviolation",event=>{qa.violations.push({directive:event.effectiveDirective,origin:event.blockedURI});});
     const target={kind:sandbox==="flatpak"?"flatpakHost":"linux"};
     const runtime={available:true,detail:"Discovered the fixture CLI on the selected target."};
+    const serviceSnapshot=(phase,revision)=>({id:"f".repeat(32),modelId:owned.handle,backend:"rustyLlama",
+      purpose:"interactive",phase,revision,detail:"Inert fixture "+phase,logs:[],logsTruncated:false,
+      promptFormat:{format:"chatMl",provenance:"matchedModelMetadata"}});
+    qa.emitService=(phase,revision)=>{
+      if(!qa.recoveryWatch?.onmessage)throw Error("No fixture service observer");
+      qa.serviceReceipt=serviceSnapshot(phase,revision);
+      qa.recoveryWatch.onmessage(qa.serviceReceipt);
+    };
     window.__TAURI__={core:{Channel:class{},invoke:async(name,args)=>{
-      qa.calls.push([name,name==="model_download"?{request:args.request}:name==="model_verify"?{handle:args.handle}:args??null]);
+      qa.calls.push([name,name==="model_download"?{request:args.request}:name==="model_verify"?{handle:args.handle}:
+        name==="inference_service_watch"?{channel:typeof args.events?.onmessage==="function"}:args??null]);
       switch (name) {
         case "startup": return {platform,sandbox,version:"0.1.0",catalog,runtime:{available:null,detail:"Not checked yet"},capabilities:{},smokeRequired:true,
           ...(optimizationFixture?{nativeInferenceSupported:platform==="linux"&&sandbox==="native"}:{})};
@@ -173,10 +182,18 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
           if(!download||downloadCancel||args.reviewId!=="review-"+"e".repeat(64))break;
           return new Promise((resolve,reject)=>{downloadCancel={resolve,reject};});
         case "inference_service_watch":
+          if(qa.optimizationRecovery){qa.recoveryWatch=args.events;return qa.serviceReceipt??null;}
+          // Other fixtures only observe an empty service.
         case "inference_service_status":
+          if(qa.optimizationRecovery)return qa.serviceReceipt??null;
           if(qa.catalogActivityFixture||qa.recentDownloadFixture||qa.contextHandoffFixture||qa.optimizationFixture)return null;
           break;
         case "inference_service_inventory":
+          if(qa.optimizationRecovery)return {nativeLocalSupported:true,backends:[{
+            backend:"rustyLlama",state:"detected",detail:"Inert detected release",provenance:null,
+            options:[{key:"contextSize",label:"Context size",min:1,max:1048576,defaultValue:null},
+              {key:"gpuLayers",label:"GPU layers",min:0,max:512,defaultValue:null},
+              {key:"cpuThreads",label:"CPU threads",min:1,max:8,defaultValue:null}]}]};
           if(qa.contextHandoffFixture)return {nativeLocalSupported:true,backends:[
             qa.contextHandoffFixture==="missing"?{backend:"rustyLlama",state:"missing",detail:"No pinned runtime in this fixture.",provenance:null,options:[]}:
             {backend:"rustyLlama",state:"detected",detail:"Pinned artifact files detected; not verified.",provenance:null,
@@ -189,12 +206,40 @@ async function open({width=600,height=480,deviceScaleFactor=1,forcedColors="none
           if(qa.catalogActivityFixture)return {nativeLocalSupported:true,backends:[]};
           break;
         case "inference_model_lookup":
+          if(qa.optimizationRecovery&&args.modelId===owned.handle){
+            const row={...owned,integrity:"notChecked"};
+            if(qa.optimizationRecovery==="missing")return null;
+            if(qa.optimizationRecovery==="bytes")return {...row,variant:{...row.variant,bytes:row.variant.bytes+1}};
+            if(qa.optimizationRecovery==="wrongRepo")return {...row,repo:"fixture/Other"};
+            if(qa.optimizationRecovery==="revision")return {...row,revision:"9".repeat(40)};
+            if(qa.optimizationRecovery==="variant")return {...row,variant:{...row.variant,id:"variant-"+"f".repeat(64)}};
+            return row;
+          }
           if(qa.contextHandoffFixture&&args.modelId===owned.handle){
             const row=qa.rows.find(row=>row.handle===args.modelId);
             return qa.contextHandoffFixture==="stale"?{...row,revision:"9".repeat(40)}:row??null;
           }
           if(qa.recentDownloadFixture&&args.modelId===owned.handle)
             return qa.rows.find(row=>row.handle===args.modelId)??null;
+          break;
+        case "inference_service_review":
+          if(qa.optimizationRecovery==="normal"&&args.request.modelId===owned.handle){
+            qa.recoveryReview=args.request;
+            return {reviewId:"1".repeat(32),effectiveSettings:args.request.settings,
+              memory:{modelFileBytes:owned.variant.bytes,hostAvailableBytes:8192,cgroupHeadroomBytes:null,
+                cgroupState:"noVisibleLimit",requiresAcknowledgement:false}};
+          }
+          break;
+        case "inference_service_start":
+          if(qa.optimizationRecovery==="normal"&&args.request.modelId===owned.handle&&
+             args.consent?.confirmed===true&&args.consent.reviewId==="1".repeat(32)&&
+             args.consent.memoryAcknowledged===false&&JSON.stringify(args.request.settings)===JSON.stringify(qa.recoveryReview?.settings)){
+            qa.serviceReceipt=serviceSnapshot("starting",0);return qa.serviceReceipt;
+          }
+          break;
+        case "inference_service_stop":
+          if(qa.optimizationRecovery==="normal"&&args.id===qa.serviceReceipt?.id&&qa.serviceReceipt.phase==="ready")
+            return serviceSnapshot("stopped",3); // Acknowledgement alone is not a native terminal observation.
           break;
         case "inference_tuning_inventory":
           if(qa.optimizationFixture){
@@ -1022,6 +1067,88 @@ try {
     assert.equal(await page.locator("#tuning-promptTokens").inputValue(),"64");
     assert.equal(await page.locator("#tuning-generateTokens").inputValue(),"32");
     await optimizationNoExecution(page);await fit(page,"exact-model-optimization-"+width);
+  });
+  for(const width of [600,1440])await test("exact-first-optimization-service-roundtrip-"+width,
+      {width,height:760,route:"models",library:[{...owned,integrity:"notChecked"}],optimizationFixture:"empty"},async({page})=>{
+    await control(page,"optimizationRecovery","normal");
+    await enterOptimization(page);
+    const recover=role(page,"Review this model in Services");
+    await recover.waitFor();
+    await recover.evaluate(node=>node.click());
+    assert.equal(await h1(page,"Benchmark & Tune").count(),1);
+    await recover.press("Enter");
+    await h1(page,"Inference services").waitFor();
+    const note=page.locator("#inference-model-handoff"),model=page.locator("#inference-launch-model");
+    await note.filter({hasText:"Selected exact optimization model:"}).waitFor();
+    assert.equal(await model.inputValue(),owned.handle);
+    assert.deepEqual(await calls(page,"inference_model_lookup"),[["inference_model_lookup",{modelId:owned.handle}]]);
+    await role(page,"Refresh inventory").press("Enter");
+    await page.waitForFunction(()=>window.modelQa.calls.filter(([name])=>name==="inference_model_lookup").length===2);
+    await note.filter({hasText:"Selected exact optimization model:"}).waitFor();
+    assert.equal(await model.inputValue(),owned.handle);
+    await optimizationNoExecution(page);
+    await page.locator("#inference-service-settings > summary").press("Enter");
+    await page.locator("#inference-tune-contextSize").fill("4096");
+    await page.locator("#inference-tune-cpuThreads").fill("8");
+    await page.locator("#inference-tune-gpuLayers").fill("0");
+    const review=role(page,"Review service launch"),start=role(page,"Start local service"),
+      returned=role(page,"Review stopped model in Benchmark & Tune");
+    await page.waitForFunction(()=>!document.querySelector("#inference-launch-review").disabled);
+    await review.press("Enter");await start.waitFor();await role(page,"Cancel").press("Enter");
+    assert.equal(await page.locator("#inference-tune-contextSize").inputValue(),"4096");
+    assert.equal(await page.locator("#inference-tune-cpuThreads").inputValue(),"8");
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+    await review.press("Enter");await start.waitFor();
+    await page.waitForFunction(()=>!document.querySelector("#inference-review-start").disabled);
+    await start.press("Enter");
+    await page.waitForFunction(()=>window.modelQa.serviceReceipt?.phase==="starting");
+    assert.equal(await returned.count(),0);
+    await page.evaluate(()=>window.modelQa.emitService("ready",1));
+    await role(page,"Stop service").waitFor();
+    assert.equal(await returned.count(),0);
+    await role(page,"Stop service").press("Enter");
+    await page.waitForFunction(()=>window.modelQa.calls.some(([name])=>name==="inference_service_stop"));
+    await settle(page);
+    assert.equal(await returned.count(),0,"Stop acknowledgement must not offer the return");
+    await page.evaluate(()=>window.modelQa.emitService("stopped",3));
+    await returned.waitFor();
+    await control(page,"optimizationFixture","matching");
+    await returned.press("Enter");
+    await h1(page,"Benchmark & Tune").waitFor();
+    await role(page,"Review CPU optimization comparison").waitFor();
+    assert.equal(await page.locator("#tuning-target").inputValue(),"native-"+"e".repeat(64));
+    assert.equal((await calls(page,"inference_tuning_inventory")).length,2);
+    for(const name of ["inference_tuning_preview","inference_tuning_run","inference_tuning_profile_apply"])
+      assert.deepEqual(await calls(page,name),[],"Explicit stopped-model return is only fresh inventory");
+    assert.equal((await calls(page,"inference_service_start")).length,1);
+    assert.equal((await calls(page,"inference_service_stop")).length,1);
+    await fit(page,"exact-first-optimization-service-roundtrip-"+width);
+  });
+  for(const mismatch of ["missing","bytes","wrongRepo","revision","variant"])
+    await test("exact-first-optimization-recheck-refuses-"+mismatch,
+      {width:600,height:760,route:"models",library:[{...owned,integrity:"notChecked"}],optimizationFixture:"empty"},async({page})=>{
+      await control(page,"optimizationRecovery",mismatch);
+      await enterOptimization(page);
+      await role(page,"Review this model in Services").press("Enter");
+      await h1(page,"Inference services").waitFor();
+      await page.locator("#inference-model-handoff").filter({hasText:"exact optimization model could not be rechecked"}).waitFor();
+      assert.equal(await page.locator("#inference-launch-model").inputValue(),"");
+      assert.equal(await role(page,"Review service launch").isDisabled(),true);
+      await optimizationNoExecution(page);
+  });
+  await test("exact-first-optimization-refresh-rechecks-full-identity",
+      {width:600,height:760,route:"models",library:[{...owned,integrity:"notChecked"}],optimizationFixture:"empty"},async({page})=>{
+    await control(page,"optimizationRecovery","normal");
+    await enterOptimization(page);await role(page,"Review this model in Services").press("Enter");
+    const note=page.locator("#inference-model-handoff");
+    await note.filter({hasText:"Selected exact optimization model:"}).waitFor();
+    await control(page,"optimizationRecovery","wrongRepo");
+    await role(page,"Refresh inventory").press("Enter");
+    await note.filter({hasText:"exact optimization model could not be rechecked"}).waitFor();
+    assert.equal(await page.locator("#inference-launch-model").inputValue(),"");
+    assert.equal(await role(page,"Review service launch").isDisabled(),true);
+    assert.equal((await calls(page,"inference_model_lookup")).length,2);
+    await optimizationNoExecution(page);
   });
   await test("verified-model-optimization-preserves-memory-consent",
       {width:600,height:760,route:"models",library:[{...owned,integrity:"notChecked"}],optimizationFixture:"pressure"},async({page})=>{

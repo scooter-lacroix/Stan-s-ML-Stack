@@ -9,7 +9,7 @@ const importers=Object.freeze({
   tuning:()=>import("./inference-tuning.mjs")
 });
 
-export function createInferenceSessionRoutes({view,invoke,announce,channel,changed,style}) {
+export function createInferenceSessionRoutes({view,invoke,announce,channel,changed,style,reviewOptimizationSetup,reviewStoppedOptimization}) {
   const loads=new Map();
   let services=null,playground=null,tuning=null,current=null,active=null,context=null,stamp=0,lastActivity=null,tuningChoice=null;
   const activity=()=>services?.needsRestart()?"restartRequired":services?.awaitsCleanup()?"cleanupPending":
@@ -28,7 +28,7 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
   function server() {
     if(services)return Promise.resolve(services);
     return load("service").then(module=>{
-      services??=module.createInferenceServices({invoke,announce,createChannel:channel,onBusyChange:activities});
+      services??=module.createInferenceServices({invoke,announce,createChannel:channel,onBusyChange:activities,reviewStoppedOptimization});
       return services;
     });
   }
@@ -56,7 +56,7 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
         // the same native gate once without running a service inventory scan.
         services.update(serviceContext());
         void services.ensureWatch();
-        tuning??=module.createInferenceTuning({invoke,channel,announce,view,changed:activities});
+        tuning??=module.createInferenceTuning({invoke,channel,announce,view,changed:activities,reviewOptimizationSetup});
         const requested=token===stamp?takeChoice?.():null;
         tuningChoice=requested??tuningChoice;
         current=tuning;current.mount(tuningContext(),tuningChoice);
@@ -69,6 +69,7 @@ export function createInferenceSessionRoutes({view,invoke,announce,channel,chang
           // Only a mounted Services visit may consume the library's choice.
           const selected=token===stamp?takeChoice?.():null;
           if(typeof selected==="string")services.selectModel(selected);
+          else if(selected?.optimizationHint)services.selectOptimizationModel(selected.optimizationHint,selected.retired);
           else if(selected)services.selectModel(selected.handle,false,selected.contextHint);
           else if(token===stamp)services.resumeSetupModel();
         } else {

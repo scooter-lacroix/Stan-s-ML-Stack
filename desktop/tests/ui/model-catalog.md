@@ -43,7 +43,18 @@ identify the same model receipt digest and byte count on the pinned owner
 runtime's current ready-then-stopped service generation. A different model,
 unavailable setup, malformed inventory or retired choice cannot silently
 replace the requested model. The user can deliberately return to the
-Library or choose another eligible setup.
+Library or choose another eligible setup. If no stopped baseline exists, a
+trusted **Review this model in Services** transfers only that exact manifest
+identity. Services reads the current owned metadata again (including file
+bytes); a missing/mismatched record or stale target is not replaced by another
+model. The operator chooses explicit settings and separately reviews and
+confirms a normal launch. After that exact worker reaches Ready and the
+operator requests Stop, only the ordered stopped observation offers
+**Review stopped model in Benchmark & Tune**. Stop acknowledgement alone
+does not offer it. That deliberate return runs the existing fresh eligibility
+check; it cannot establish readiness, apply settings or start a benchmark.
+If the required runtime is missing, set it up in Components and verify the
+model again in Library before repeating this flow.
 
 A matching setup with supported lower CPU-thread alternatives offers
 **Review CPU optimization comparison**. It reviews the current displayed

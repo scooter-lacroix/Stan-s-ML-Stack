@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {readFileSync} from "node:fs";
-import {createOptimizationHandoff,decodeOptimizationHint,verifiedOptimizationHint,supportsOptimizationHandoff} from "../../ui/model-context-handoff.mjs";
+import {createOptimizationHandoff,decodeOptimizationHint,verifiedOptimizationHint,supportsOptimizationHandoff,matchesOptimizationModel} from "../../ui/model-context-handoff.mjs";
 import {resolveOptimizationTarget,cpuOptimizationAlternatives,exactOptimizationCases} from "../../ui/inference-tuning.mjs";
 
 const digest="c".repeat(64),pin="2a72d51c7a251d8d5c9c4f8085da0874f5981096932b8ad09aae95ac0fec31a7";
@@ -262,4 +262,84 @@ test("actual Library-to-Tuning route controller keeps its destination through an
   const departedNonModel=create();departedNonModel.choose();departedNonModel.navigate("preferences");
   departedNonModel.leave("preferences");departedNonModel.navigate("tuning");departedNonModel.render("tuning");
   assert.equal(departedNonModel.take(),null);
+});
+
+test("service recovery only accepts the precise metadata identity, including bytes",()=>{
+  const model={id:hint.handle,label:hint.repo,revision:hint.revision,variantId:hint.variantId,modelFileBytes:hint.modelFileBytes};
+  assert.equal(matchesOptimizationModel(hint,model),true);
+  for(const bad of [null,{}, {...model,id:other.id},{...model,label:"same-looking/model"},
+    {...model,revision:"b".repeat(40)},{...model,variantId:"variant-"+"f".repeat(64)},
+    {...model,modelFileBytes:null},{...model,modelFileBytes:129}])
+    assert.equal(matchesOptimizationModel(hint,bad),false);
+});
+
+test("actual bidirectional route callbacks preserve only the current exact choice across the next render",()=>{
+  const text=source("model-routes.mjs"),make=new Function("createOptimizationHandoff","decodeOptimizationHint","supportsOptimizationHandoff","hint","initialContext",[
+    'const optimization=createOptimizationHandoff(),location={hash:"#tuning"},view={};',
+    'let active="tuning",mounted="tuning",platform="linux",sandbox="native",context=initialContext,note=null,choice=null,next=initialContext,arrival=null;',
+    'const models=route=>route==="models"||route==="marketplace",navigate=route=>{location.hash="#"+route;},launchContext=()=>next,announce=()=>{};',
+    'const catalog={setLaunchAvailability(){},setStarterAvailable(){},setOptimizationAvailable(){},setLocalComparisonAvailable(){},setHistoryAvailable(){},mount(){},unmount(){},cancelVerification(){}};',
+    'const runtime={show(route,settings,take){arrival=take;},leave(){arrival=null;},leaveForSetup(){}};',
+    'const describeModels=()=>{};',
+    slice(text,"  const ownsLibrary=","  function loadModel("),
+    slice(text,"  function mount(route) {","  async function observePreviousInference("),
+    'return {recover:()=>reviewOptimizationSetup(hint),resume:()=>chooseOptimization(hint,"services"),render(route,settings=initialContext){next=settings;show(route,"linux","native",settings);},',
+    'navigate:route=>navigate(route),take:()=>arrival?.(),leave,hash:()=>location.hash};'
+  ].join("\n"));
+  const create=()=>make(createOptimizationHandoff,decodeOptimizationHint,supportsOptimizationHandoff,hint,{...context});
+  const good=create();good.recover();assert.equal(good.hash(),"#services");
+  good.render("tuning");good.render("services");assert.deepEqual(good.take(),{optimizationHint:hint,retired:false});
+  assert.equal(good.take(),null);
+  good.resume();good.render("services");good.render("tuning");
+  assert.deepEqual(good.take(),{hint,retired:false});assert.equal(good.take(),null);
+  for(const change of [{blocked:true},{enabled:false},{installSupported:false},{targetLabel:"Different"},{restartRequired:true},{cleanupPending:true}]){
+    const stale=create();stale.recover();stale.render("tuning",{...context,...change});stale.render("tuning",context);
+    stale.render("services");assert.deepEqual(stale.take(),{optimizationHint:hint,retired:true});
+  }
+  const away=create();away.recover();away.navigate("marketplace");away.render("marketplace");
+  away.navigate("services");away.render("services");assert.equal(away.take(),null);
+  const blocked=create();blocked.render("tuning",{...context,blocked:true});blocked.recover();assert.equal(blocked.hash(),"#tuning");
+});
+
+test("actual tuning recovery action requires a current unavailable baseline, not retired or malformed evidence",()=>{
+  const text=source("inference-tuning.mjs"),make=new Function("supportsOptimizationHandoff","hint","context",
+    'const mount={optimization:{hint,retired:false}},reviewOptimizationSetup=()=>{}; let current=true,loaded=true,eligible=null,unavailable="readyBaselineRequired";'+
+    'const sameVisit=()=>current,target=()=>eligible;'+slice(text,"  function canReviewOptimizationSetup(){","  function updateForm(")+
+    'return {check:canReviewOptimizationSetup,retire:()=>mount.optimization.retired=true,leave:()=>current=false,'+
+    'pending:()=>loaded=false,target:()=>eligible={},block:()=>context.blocked=true,unavailable:value=>unavailable=value};');
+  for(const reason of [null,"readyBaselineRequired","explicitContextRequired","noVerifiedTarget","effectiveContextUnverified","effectiveContextChanged"]){
+    const fixture=make(supportsOptimizationHandoff,hint,{...context});fixture.unavailable(reason);assert.equal(fixture.check(),true);
+  }
+  for(const reason of ["activeService","invalidEvidence","identityChanged","unsupportedBackend",undefined]){
+    const fixture=make(supportsOptimizationHandoff,hint,{...context});fixture.unavailable(reason);assert.equal(fixture.check(),false);
+  }
+  for(const reason of ["retire","leave","pending","target","block"]){
+    const fixture=make(supportsOptimizationHandoff,hint,{...context});fixture[reason]();assert.equal(fixture.check(),false);
+  }
+});
+
+test("actual stopped-model return waits for this exact launch Ready and explicit Stop then a native terminal",()=>{
+  const text=source("inference-services.mjs"),make=new Function("hint","matchesOptimizationModel",[
+    'const context={scope:"linux",enabled:true,blocked:false},reviewStoppedOptimization=()=>{}; let owned=true,statusKnown=true,statusError="",statusRead=null,watchPending=null,launchIssue=null,stopFailure=null,review=null;',
+    'let inventoryPending=null,modelsPending=null,lookupPending=null,modelIntent=null,runtimeCheck=null,presetLoad=null,nativeSupported=true,restart=false,cleanup=false,locked=false;',
+    'const modelRecord={id:hint.handle,label:hint.repo,revision:hint.revision,variantId:hint.variantId,modelFileBytes:hint.modelFileBytes};',
+    'const ownsServiceView=()=>owned,needsRestart=()=>restart,awaitsCleanup=()=>cleanup,model=()=>modelRecord,backend=()=>({backend:"rustyLlama"}),blocksHostActions=()=>locked;',
+    'const confirmsLaunch=(snapshot,attempt)=>snapshot.id===attempt.id&&snapshot.modelId===hint.handle&&snapshot.purpose==="interactive"&&snapshot.backend==="rustyLlama";',
+    'let snapshot={phase:"stopped",id:"prior",modelId:hint.handle,purpose:"interactive",backend:"rustyLlama"};',
+    'let optimizationReturn={hint,attempt:null,readyId:null,requestedStop:null};',
+    slice(text,"  function optimizationReturnHint(){","  function paintOptimizationReturn()"),
+    'return {check:optimizationReturnHint,start(){optimizationReturn.attempt={id:"new"}},phase(phase,id="new",extra={}){snapshot={...snapshot,id,phase,...extra};},',
+    'stop(){if(optimizationReturn.readyId===snapshot.id)optimizationReturn.requestedStop=snapshot.id;},lock:()=>locked=true,scope:()=>context.scope="wsl2",unknown:()=>statusError="error",changed:()=>modelRecord.modelFileBytes++};'
+  ].join("\n"));
+  const create=()=>make(hint,matchesOptimizationModel);
+  const valid=create();assert.equal(valid.check(),null);valid.start();valid.phase("ready");assert.equal(valid.check(),null);
+  valid.stop();assert.equal(valid.check(),null);valid.phase("stopping");assert.equal(valid.check(),null);
+  valid.phase("stopped");assert.deepEqual(valid.check(),hint);
+  for(const state of ["starting","failed","stopping","ready"]){valid.phase(state);assert.equal(valid.check(),null);}
+  const unobserved=create();unobserved.start();unobserved.phase("stopped");assert.equal(unobserved.check(),null);
+  const notStopped=create();notStopped.start();notStopped.phase("ready");notStopped.check();notStopped.phase("stopped");assert.equal(notStopped.check(),null);
+  for(const invalid of ["lock","scope","unknown","changed"]){
+    const fixture=create();fixture.start();fixture.phase("ready");fixture.check();fixture.stop();fixture.phase("stopped");fixture[invalid]();assert.equal(fixture.check(),null);
+  }
+  const otherWorker=create();otherWorker.start();otherWorker.phase("ready");otherWorker.check();otherWorker.stop();otherWorker.phase("stopped","other");assert.equal(otherWorker.check(),null);
 });

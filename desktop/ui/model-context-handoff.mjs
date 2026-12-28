@@ -51,6 +51,14 @@ export function verifiedOptimizationHint(item) {
   return decodeOptimizationHint({handle:item.handle,repo:item.repo,revision:item.revision,
     variantId:item.variant.id,modelFileBytes:item.variant.bytes});
 }
+// Service lookup is metadata only; the normal launch and fresh tuning
+// inventory still attest actual files, runtime and stopped generation.
+export function matchesOptimizationModel(raw,model) {
+  const hint=decodeOptimizationHint(raw);
+  return Boolean(hint&&model&&model.id===hint.handle&&model.label===hint.repo&&
+    model.revision===hint.revision&&model.variantId===hint.variantId&&
+    model.modelFileBytes===hint.modelFileBytes);
+}
 export const supportsOptimizationHandoff=context=>context?.scope==="linux"&&context.enabled===true&&
   context.installSupported===true&&!context.restartRequired&&!context.cleanupPending&&
   typeof context.targetLabel==="string"&&context.targetLabel.length>0;
