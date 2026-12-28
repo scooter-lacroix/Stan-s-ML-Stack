@@ -56,11 +56,58 @@ const shell='<h2>Train a local model</h2><p>First supported recipe: pinned SmolL
  +'<section data-run-plan hidden aria-label="Training start review"><h3>Confirm native training</h3><p data-run-plan-facts></p>'
  +'<p class="quiet">Start will verify the dataset digest again and verify the pinned runtime and model bytes. The sealed input is kept only for this owned attempt; it is not a durable dataset copy.</p>'
  +'<div class="actions"><button type="button" class="button primary" data-run-start>Start reviewed training</button><button type="button" class="button ghost" data-run-discard>Cancel review</button></div></section>'
- +'<section data-run-job hidden aria-label="Training job status"><h3>Training job</h3><p data-run-phase></p><progress data-run-progress aria-label="Verified training steps" max="1" value="0"></progress>'
- +'<p data-run-metrics></p><p data-run-result></p><p data-run-resume-note></p><div class="actions"><button type="button" class="button secondary" data-run-pause>Pause at checkpoint</button><button type="button" class="button ghost" data-run-stop>Stop training</button></div></section>'
+ +'<section data-run-job hidden aria-label="Training job status"><h3>Training job</h3><p data-run-phase></p>'
+ +'<details><summary>Job and dataset identity</summary><p class="small-copy training-data-digest" data-run-job-identity></p><p class="small-copy training-data-digest" data-run-job-dataset></p></details>'
+ +'<progress data-run-progress aria-label="Verified training steps" max="1" value="0"></progress><p class="training-data-digest" data-run-metrics></p>'
+ +'<p class="training-data-digest" data-run-samples-summary></p><details data-run-samples hidden><summary>Step-by-step observed metrics</summary>'
+ +'<table class="training-data-digest"><caption>Metrics observed in this app session for this attempt</caption><thead><tr><th scope="col">Step</th><th scope="col">Loss</th><th scope="col">Tokens in row</th></tr></thead><tbody data-run-sample-rows></tbody></table></details>'
+ +'<p class="training-data-digest" data-run-result></p><p class="training-data-digest" data-run-resume-note></p><p data-run-resume-match></p><div class="actions"><button type="button" class="button secondary" data-run-pause>Pause at checkpoint</button><button type="button" class="button ghost" data-run-stop>Stop training</button></div></section>'
  +'<p role="status" aria-live="polite" aria-atomic="true" data-run-status></p>';
 export function createTrainingRun({invoke,channel,owns,interactive=()=>true,consumeDataset=()=>{}}){
   let slot=null,n=null,dataset=null,plan=null,job=null,available=null,status="",pending=null,epoch=0,request=0,streamAttempt=null,setupOffer=null,setupActive=null,setupRecheck=false;
+  // Only retain bounded metrics from accepted receipts for the current attempt.
+  // This is an in-session view, not a durable history or a recovered curve.
+  const samples=new Map();
+  let samplesChanged=true;
+  function adoptJob(raw){
+    // A durable-record recheck can confirm a lower revision of the same
+    // attempt. Keep observations at the unchanged step, not after a rewind.
+    if(!raw||!job||raw.jobId!==job.jobId||raw.attemptId!==job.attemptId||
+      !sameFacts(raw.dataset,job.dataset)||raw.steps!==job.steps||raw.step<job.step){
+      samplesChanged=samplesChanged||samples.size>0;samples.clear();
+    }
+    if(raw&&raw.step>0&&(raw.loss!==null||raw.tokens!==null)){
+      const previous=samples.get(raw.step);
+      if(!previous||previous.loss!==raw.loss||previous.tokens!==raw.tokens){
+        samples.set(raw.step,{step:raw.step,loss:raw.loss,tokens:raw.tokens});samplesChanged=true;
+      }
+    }
+    job=raw;
+  }
+  const shownMetric=value=>value===null?"Not reported":String(value);
+  function renderMetrics(){
+    const rows=[...samples.values()].sort((a,b)=>a.step-b.step),last=rows.at(-1);
+    n["samples-summary"].textContent=!job?"":rows.length?
+      "Metrics observed for "+rows.length+" of "+job.steps+" training steps in this app session for this attempt. Latest observed step "+last.step+
+        " · Loss: "+shownMetric(last.loss)+" · Tokens in row: "+shownMetric(last.tokens)+". Not a saved history.":
+      "No measured step metrics were observed in this app session for this attempt. Previous metrics cannot be recovered from this status.";
+    n.samples.hidden=!rows.length;
+    // These rows contain only validated finite nonnegative numbers or the
+    // fixed Not reported label. No data, paths, receipt text or markup enters.
+    if(samplesChanged){
+      n["sample-rows"].innerHTML=rows.map(r=>"<tr><th scope=\"row\">"+r.step+"</th><td>"+shownMetric(r.loss)+"</td><td>"+shownMetric(r.tokens)+"</td></tr>").join("");
+      samplesChanged=false;
+    }
+  }
+  function resultSummary(value){
+    if(!value)return "";
+    const prefix=value.error==="recordUnavailable"?"Observed receipt hashes; durable outcome not confirmed. ":"";
+    if(value.resultReceiptSha256!==null)
+      return prefix+"Result SHA-256 "+value.resultReceiptSha256+" · Adapter SHA-256 "+value.adapterSha256+" · State SHA-256 "+value.stateSha256;
+    if(value.checkpointReceiptSha256!==null)
+      return prefix+"Checkpoint SHA-256 "+value.checkpointReceiptSha256+" · State SHA-256 "+value.stateSha256;
+    return "";
+  }
   const current=()=>Boolean(slot?.isConnected&&owns(slot));
   const preflightReasons=["checking","pythonUnavailable","isolationUnavailable","isolationCleanupUncertain","spaceUnavailable","storageUnavailable"];
   function preflightFailure(error){
@@ -93,11 +140,20 @@ export function createTrainingRun({invoke,channel,owns,interactive=()=>true,cons
     n["plan-facts"].textContent=plan?plan.dataset.records+" records · "+plan.dataset.bytes+" bytes · SHA-256 "+plan.dataset.sha256+" · "+plan.steps+" total steps"+(plan.resumeStep?" · resume at step "+plan.resumeStep:""):"";
     disable(n.start,Boolean(pending||!plan));disable(n.discard,Boolean(pending||!plan));
     n.job.hidden=!job;
-    n.phase.textContent=job?(job.error==="recordUnavailable"?"The result receipt could not be durably confirmed. Refresh to recheck the exact record.":job.error==="publicationUncertain"?"Native publication is unverified. Existing artifacts and prior checkpoint are retained.":desc[job.phase]):"";
+    n.phase.textContent=job?((available===null?"Last observed: ":"")+(job.error==="recordUnavailable"?"The result receipt could not be durably confirmed. Refresh to recheck the exact record.":job.error==="publicationUncertain"?"Native publication is unverified. Existing artifacts and prior checkpoint are retained.":desc[job.phase])):"";
+    n["job-identity"].textContent=job?"Job "+job.jobId+" · Attempt "+job.attemptId:"";
+    n["job-dataset"].textContent=job?"Dataset "+job.dataset.records.toLocaleString()+" records · "+job.dataset.bytes.toLocaleString()+" bytes · Longest row "+job.dataset.longestLineBytes.toLocaleString()+" bytes · SHA-256 "+job.dataset.sha256:"";
     n.progress.max=job?.steps??1;n.progress.value=job?.step??0;
-    n.metrics.textContent=job?"Step "+job.step+" of "+job.steps+(job.loss===null?"":" · Loss "+job.loss)+(job.tokens===null?"":" · Tokens "+job.tokens):"";
-    n.result.textContent=job?.phase==="completed"?"Result SHA-256 "+job.resultReceiptSha256+" · Adapter SHA-256 "+job.adapterSha256+" · State SHA-256 "+job.stateSha256:job?.phase==="paused"?"Checkpoint SHA-256 "+job.checkpointReceiptSha256:"";
-    n["resume-note"].textContent=job?.error==="cleanupUncertain"?"Worker cleanup could not be verified; any verified receipt is retained. No further job can start.":job?.phase==="paused"?"To resume, choose and validate the original dataset again. Its exact SHA-256, byte and row counts must match; no remembered file path is reused.":job?.priorPause?"Prior checkpoint SHA-256 "+job.priorPause.receiptSha256:"";
+    n.metrics.textContent=job?"Step "+job.step+" of "+job.steps+" · Loss: "+shownMetric(job.loss)+" · Tokens in row: "+shownMetric(job.tokens):"";
+    renderMetrics();
+    n.result.textContent=resultSummary(job);
+    n["resume-note"].textContent=job?[
+      job.error==="cleanupUncertain"?"Worker cleanup could not be verified; any verified receipt is retained. No further job can start.":"",
+      job.phase==="paused"?"To resume, choose and validate the original dataset again. Its exact SHA-256, byte and row counts must match; no remembered file path is reused.":"",
+      job.priorPause?"Prior checkpoint SHA-256 "+job.priorPause.receiptSha256+" · State SHA-256 "+job.priorPause.stateSha256+" · Step "+job.priorPause.step+" · Producer attempt "+job.priorPause.producerAttemptId:""
+    ].filter(Boolean).join(" "):"";
+    n["resume-match"].textContent=job?.phase!=="paused"?"":!dataset?"No dataset is currently selected for resume. Use dataset validation above.":
+      sameFacts(dataset,job.dataset)?"The selected dataset matches the checkpoint facts. Native review and Start will still verify it.":"The selected dataset does not match the checkpoint facts. Select and validate the original bytes before reviewing resume.";
     n.pause.hidden=!activePhase(job?.phase);n.stop.hidden=n.pause.hidden&&job?.phase!=="paused";n.stop.textContent=job?.phase==="paused"?"End paused job":"Stop training";
     disable(n.pause,Boolean(pending||["busy","recheckRequired"].includes(available)||!["loading","training"].includes(job?.phase)));
     disable(n.stop,Boolean(pending||["busy","recheckRequired"].includes(available)||job?.phase==="stopping"||!activePhase(job?.phase)&&job?.phase!=="paused"));
@@ -114,7 +170,7 @@ export function createTrainingRun({invoke,channel,owns,interactive=()=>true,cons
       if(raw.revision===job.revision)return jobKeys.every(k=>k==="dataset"?sameFacts(raw.dataset,job.dataset):k==="priorPause"?JSON.stringify(raw[k])===JSON.stringify(job[k]):raw[k]===job[k]);
     }
     if(!replace&&job&&activePhase(job.phase)&&(job.jobId!==raw.jobId||job.attemptId!==raw.attemptId))return false;
-    job=raw;if(requiresRecheck())available="recheckRequired";return true;
+    adoptJob(raw);if(requiresRecheck())available="recheckRequired";return true;
   }
   async function refresh(message=""){
     if(pending)return;const token=++request;pending="refresh";status="Checking training status…";paint();
@@ -129,8 +185,8 @@ export function createTrainingRun({invoke,channel,owns,interactive=()=>true,cons
       // another Desktop process. Retire the old channel before adopting it.
       if(raw.job===null||streamAttempt&&raw.job.attemptId!==streamAttempt)streamAttempt=null;
       if(plan&&(raw.job?.jobId!==job?.jobId||raw.job?.attemptId!==job?.attemptId||raw.job?.revision!==job?.revision||raw.availability!=="readyForReview"))discardPlan();
-      if(raw.job!==null){if(job?.error==="recordUnavailable"&&raw.job.jobId===job.jobId&&raw.job.attemptId===job.attemptId&&raw.job.error!=="recordUnavailable")job=raw.job;else acceptJob(raw.job,null,true);}
-      else job=null;
+      if(raw.job!==null){if(job?.error==="recordUnavailable"&&raw.job.jobId===job.jobId&&raw.job.attemptId===job.attemptId&&raw.job.error!=="recordUnavailable")adoptJob(raw.job);else acceptJob(raw.job,null,true);}
+      else adoptJob(null);
       status=message;
     }catch{if(token===request){available=null;status="Training status unavailable. Refresh to retry."}}
     finally{if(token===request){pending=null;paint();}}
@@ -249,10 +305,10 @@ export function createTrainingRun({invoke,channel,owns,interactive=()=>true,cons
 
   function attach(next){
     if(next===slot)return;
-    epoch++;discardPlan();discardSetup();slot=next;n=null;
+    epoch++;discardPlan();discardSetup();slot=next;n=null;samplesChanged=true;
     if(!next)return;
     next.innerHTML=shell;
-    n=Object.fromEntries(["availability","refresh","setup-review","setup-plan","setup-facts","setup-start","setup-discard","setup-progress","setup-meter","setup-detail","setup-cancel","config","steps","review","resume","plan","plan-facts","start","discard","job","phase","progress","metrics","result","resume-note","pause","stop","status"].map(k=>[k,next.querySelector("[data-run-"+k+"]")]));
+    n=Object.fromEntries(["availability","refresh","setup-review","setup-plan","setup-facts","setup-start","setup-discard","setup-progress","setup-meter","setup-detail","setup-cancel","config","steps","review","resume","plan","plan-facts","start","discard","job","phase","job-identity","job-dataset","progress","metrics","samples-summary","samples","sample-rows","result","resume-note","resume-match","pause","stop","status"].map(k=>[k,next.querySelector("[data-run-"+k+"]")]));
     for(const [node,fn] of [[n.refresh,refresh],[n["setup-review"],setupReview],[n["setup-start"],setupStart],[n["setup-discard"],()=>{discardSetup();status="Setup review canceled.";paint();}],[n["setup-cancel"],setupCancel],[n.review,()=>review(false)],[n.resume,()=>review(true)],[n.start,start],[n.discard,()=>{discardPlan();status="Review canceled.";paint();}],[n.pause,()=>control("pause")],[n.stop,()=>control("stop")]]){
       node.onclick=e=>{if(e.isTrusted&&current()&&slot===next&&interactive()&&!node.closest("[hidden]")&&node.getAttribute("aria-disabled")!=="true")void fn();};
     }

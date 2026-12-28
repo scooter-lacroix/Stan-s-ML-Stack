@@ -18,8 +18,8 @@ class Control{
 function dom(){
   const doc={activeElement:null},n={};
   for(const k of ["setup-plan","setup-progress","plan","job","config"])n[k]=new Control(doc);
-  for(const k of ["availability","refresh","setup-review","setup-facts","setup-start","setup-discard","setup-meter","setup-detail","setup-cancel","steps","review","resume","plan-facts","start","discard","phase","progress","metrics","result","resume-note","pause","stop","status"]){
-    const parent=["setup-facts","setup-start","setup-discard"].includes(k)?n["setup-plan"]:["setup-meter","setup-detail","setup-cancel"].includes(k)?n["setup-progress"]:["plan-facts","start","discard"].includes(k)?n.plan:["phase","progress","metrics","result","resume-note","pause","stop"].includes(k)?n.job:n.config;
+  for(const k of ["availability","refresh","setup-review","setup-facts","setup-start","setup-discard","setup-meter","setup-detail","setup-cancel","steps","review","resume","plan-facts","start","discard","phase","job-identity","job-dataset","progress","metrics","samples-summary","samples","sample-rows","result","resume-note","resume-match","pause","stop","status"]){
+    const parent=["setup-facts","setup-start","setup-discard"].includes(k)?n["setup-plan"]:["setup-meter","setup-detail","setup-cancel"].includes(k)?n["setup-progress"]:["plan-facts","start","discard"].includes(k)?n.plan:["phase","job-identity","job-dataset","progress","metrics","samples-summary","samples","sample-rows","result","resume-note","resume-match","pause","stop"].includes(k)?n.job:n.config;
     n[k]=new Control(doc,parent);
   }
   return {n,slot:{ownerDocument:doc,isConnected:true,innerHTML:"",querySelector(s){return n[s.slice("[data-run-".length,-1)];}}};
@@ -172,4 +172,107 @@ test("native readiness refusals prevent download and training, including changed
   f.click(d,"setup-start");f.work[1].reject("isolationUnavailable");await flush();
   assert.match(d.n.status.textContent,/isolated worker environment/);
   f.click(d,"setup-review");f.click(d,"review");assert.equal(f.work.length,2);
+});
+
+test("accepted measured rows survive publishing, missing rows stay unknown, and a new attempt resets the trace",async()=>{
+  const f=fixture(),d=dom();f.attach(d);await flush();f.controller.setDataset(data());
+  d.n.steps.value="4";
+  f.click(d,"review");f.work[0].resolve({...plan(),steps:4});await flush();
+  f.click(d,"start");
+  const events=f.work[1].args.events;
+  events.onmessage(job({revision:3,phase:"training",steps:4,step:1,loss:0,tokens:12}));
+  f.work[1].resolve(job({steps:4}));await flush();
+  events.onmessage(job({revision:4,phase:"training",steps:4,step:3,loss:0.75,tokens:31}));
+  events.onmessage(job({revision:2,phase:"training",steps:4,step:2,loss:0.4,tokens:17}));
+  assert.match(d.n["samples-summary"].textContent,/2 of 4 training steps/);
+  const rows='<tr><th scope="row">1</th><td>0</td><td>12</td></tr><tr><th scope="row">3</th><td>0.75</td><td>31</td></tr>';
+  assert.equal(d.n["sample-rows"].innerHTML,rows);
+  assert.equal(d.n.samples.hidden,false);
+  assert.match(d.n["job-identity"].textContent,new RegExp(ids[3]));
+  assert.match(d.n["job-dataset"].textContent,/SHA-256 a{64}/);
+  events.onmessage(job({revision:5,phase:"publishing",steps:4,step:4}));
+  assert.match(d.n.metrics.textContent,/Loss: Not reported · Tokens in row: Not reported/);
+  assert.match(d.n["samples-summary"].textContent,/Latest observed step 3/);
+  assert.match(d.n["samples-summary"].textContent,/Not a saved history/);
+  const finished=job({revision:6,phase:"completed",steps:4,step:4,resultReceiptSha256:"d".repeat(64),adapterSha256:"e".repeat(64),stateSha256:"f".repeat(64)});
+  events.onmessage(finished);
+  assert.match(d.n.result.textContent,/Adapter SHA-256 e{64}/);
+  assert.equal(d.n["sample-rows"].innerHTML,rows);
+  f.status("readyForReview",finished);f.click(d,"refresh");await flush();
+  assert.equal(d.n["sample-rows"].innerHTML,rows);
+  // An in-session remount of the same attempt can render what was observed.
+  const b=dom();f.attach(null);f.attach(b);await flush();
+  assert.equal(b.n["sample-rows"].innerHTML,rows);
+  f.status("readyForReview",job({jobId:ids[4],attemptId:ids[5],phase:"training",revision:1,step:1,loss:0.25,tokens:3}));
+  f.click(b,"refresh");await flush();
+  assert.match(b.n["samples-summary"].textContent,/1 of 2 training steps/);
+  assert.equal(b.n["sample-rows"].innerHTML,'<tr><th scope="row">1</th><td>0.25</td><td>3</td></tr>');
+  events.onmessage(job({revision:99,steps:4,step:4,phase:"training",loss:0.9,tokens:8}));
+  assert.match(b.n["job-identity"].textContent,new RegExp(ids[5]));
+  f.status("busy",null);f.click(b,"refresh");await flush();
+  assert.equal(b.n.job.hidden,true);assert.equal(b.n.samples.hidden,true);assert.equal(b.n["sample-rows"].innerHTML,"");
+});
+
+test("result and checkpoint hashes remain honestly visible during uncertain receipt publication",async()=>{
+  const hashes={resultReceiptSha256:"d".repeat(64),adapterSha256:"e".repeat(64),stateSha256:"f".repeat(64)};
+  const f=fixture("recheckRequired",job({phase:"failed",revision:6,step:2,error:"recordUnavailable",...hashes})),d=dom();
+  f.attach(d);await flush();
+  assert.match(d.n.phase.textContent,/could not be durably confirmed/);
+  assert.match(d.n.result.textContent,/Observed receipt hashes; durable outcome not confirmed/);
+  assert.match(d.n.result.textContent,/Adapter SHA-256 e{64}/);
+  assert.doesNotMatch(d.n.result.textContent,/verified result/);
+  f.controller.setDataset(data());f.click(d,"review");assert.equal(f.work.length,0);
+  f.status("readyForReview",job({phase:"completed",revision:5,step:2,...hashes}));f.click(d,"refresh");await flush();
+  assert.match(d.n.phase.textContent,/completed with a verified result/);
+  assert.doesNotMatch(d.n.result.textContent,/not confirmed/);
+  assert.match(d.n["samples-summary"].textContent,/No measured step metrics were observed/);
+  const checkpoint=job({attemptId:ids[4],phase:"failed",revision:8,step:1,error:"recordUnavailable",checkpointReceiptSha256:"b".repeat(64),stateSha256:"c".repeat(64)});
+  f.status("recheckRequired",checkpoint);f.click(d,"refresh");await flush();
+  assert.match(d.n.result.textContent,/Observed receipt hashes; durable outcome not confirmed/);
+  assert.match(d.n.result.textContent,/Checkpoint SHA-256 b{64} · State SHA-256 c{64}/);
+  const priorPause={producerAttemptId:ids[3],step:1,receiptSha256:"1".repeat(64),stateSha256:"2".repeat(64)};
+  f.status("recheckRequired",job({attemptId:ids[4],revision:9,phase:"failed",step:1,error:"cleanupUncertain",priorPause}));
+  f.click(d,"refresh");await flush();
+  assert.match(d.n["resume-note"].textContent,/cleanup could not be verified/);
+  assert.match(d.n["resume-note"].textContent,/Prior checkpoint SHA-256 1{64}/);
+  assert.match(d.n["resume-note"].textContent,/State SHA-256 2{64}/);
+  // Invalid status must not promote the preceding observation to a fresh result.
+  f.status("unrecognized",null);f.click(d,"refresh");await flush();
+  assert.match(d.n.phase.textContent,/^Last observed:/);
+  assert.match(d.n.status.textContent,/unverified training status/);
+});
+
+test("paused job explains missing and mismatched dataset facts before exact reselection review",async()=>{
+  const paused=job({revision:5,phase:"paused",step:1,checkpointReceiptSha256:"d".repeat(64),stateSha256:"e".repeat(64)});
+  const f=fixture("readyForReview",paused),d=dom();f.attach(d);await flush();
+  assert.match(d.n["resume-match"].textContent,/No dataset is currently selected/);
+  assert.match(d.n.result.textContent,/Checkpoint SHA-256 d{64} · State SHA-256 e{64}/);
+  assert.match(d.n["job-dataset"].textContent,/4 records · 80 bytes/);
+  for(const delta of [{sha256:"b".repeat(64)},{bytes:81},{records:3},{longestLineBytes:21}]){
+    f.controller.setDataset(data(ids[5],delta));assert.match(d.n["resume-match"].textContent,/does not match/);f.click(d,"resume");
+  }
+  assert.equal(f.work.length,0);
+  f.controller.setDataset(data(ids[5]));assert.match(d.n["resume-match"].textContent,/matches the checkpoint facts/);
+  assert.match(d.n["resume-match"].textContent,/Native review and Start will still verify/);
+  f.click(d,"resume");assert.deepEqual(f.work[0].args,{datasetId:ids[5],steps:2,resumeJobId:ids[2]});
+});
+
+test("authoritative same-attempt recovery preserves unchanged-position observations but resets a rewind",async()=>{
+  const f=fixture("readyForReview",job({revision:3,phase:"training",steps:4,step:1,loss:1,tokens:14})),d=dom();
+  f.attach(d);await flush();
+  f.status("readyForReview",job({revision:5,phase:"training",steps:4,step:3,loss:0.5,tokens:16}));
+  f.click(d,"refresh");await flush();
+  const checkpoint={checkpointReceiptSha256:"c".repeat(64),stateSha256:"d".repeat(64)};
+  const uncertain=job({revision:7,phase:"failed",steps:4,step:3,error:"recordUnavailable",...checkpoint});
+  f.status("recheckRequired",uncertain);f.click(d,"refresh");await flush();
+  assert.match(d.n["samples-summary"].textContent,/2 of 4 training steps/);
+  f.status("readyForReview",job({revision:6,phase:"paused",steps:4,step:3,...checkpoint}));
+  f.click(d,"refresh");await flush();
+  assert.match(d.n["samples-summary"].textContent,/2 of 4 training steps/);
+  f.status("recheckRequired",job({revision:8,phase:"failed",steps:4,step:3,error:"recordUnavailable",...checkpoint}));
+  f.click(d,"refresh");await flush();
+  f.status("readyForReview",job({revision:2,phase:"paused",steps:4,step:1,...checkpoint}));
+  f.click(d,"refresh");await flush();
+  assert.equal(d.n["sample-rows"].innerHTML,"");
+  assert.match(d.n["samples-summary"].textContent,/No measured step metrics were observed/);
 });
