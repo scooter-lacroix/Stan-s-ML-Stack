@@ -55,7 +55,14 @@ On a native Linux x86-64 build, open **Overview → Check or prepare Core**,
 then **Check Core components**. With no CLI, network or install, Desktop
 looks for Python distribution records for PyTorch, Triton, mpi4py, DeepSpeed
 and ONNX Runtime in the Rusty-managed default, Desktop workspace and named MPI4Py environment.
-It also checks the standard and pinned ROCm version marker paths. Missing
+It also checks the standard and pinned ROCm version marker paths, plus the
+current CLI-created TheRock SDK release directories under `~/.mlstack/rocm`.
+The latter reads the `rocm` distribution metadata in each fixed named
+workspace using the existing `pyvenv.cfg` and `lib/python3.x/site-packages`
+layout; other layouts remain unverified. The recorded package version may
+differ from its directory label.
+A user-space record does not identify an active runtime or qualify the pinned
+Rusty Llama provider. Unlisted release directories are not searched. Missing
 records are local to the indicated locations, not a claim that a component
 is absent from the computer. Package records do not verify an import, ROCm
 ABI, GPU or workload. No environment executes during this check.

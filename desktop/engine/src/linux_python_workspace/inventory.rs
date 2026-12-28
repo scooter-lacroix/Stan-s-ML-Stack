@@ -3,6 +3,9 @@
 use super::{
     owned_link, preparation_record, read_scoped_text, Directory, Recipe, ENVS, STACK, STORE,
 };
+use crate::distro_coverage::{
+    THEROCK_LATEST_RELEASE, THEROCK_PREVIEW_RELEASE, THEROCK_STABLE_RELEASE,
+};
 use serde::Serialize;
 use std::{
     fs, io,
@@ -12,6 +15,19 @@ use std::{
 
 const MAX_DIRECTORY_ENTRIES: usize = 4096;
 const MAX_METADATA: u64 = 128 * 1024;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum SdkSlot {
+    Stable,
+    Latest,
+    Preview,
+}
+const SDK_RELEASES: [(SdkSlot, &str); 3] = [
+    (SdkSlot::Stable, THEROCK_STABLE_RELEASE),
+    (SdkSlot::Latest, THEROCK_LATEST_RELEASE),
+    (SdkSlot::Preview, THEROCK_PREVIEW_RELEASE),
+];
+const SDK_PACKAGES: [(&str, &[&str]); 1] = [("rocm", &["rocm"])];
 const PACKAGES: [(&str, &[&str]); 5] = [
     ("pytorch", &["torch"]),
     ("triton", &["triton", "pytorch-triton-rocm", "triton-rocm"]),
@@ -76,10 +92,19 @@ impl Environment {
 }
 
 #[derive(Debug, Serialize)]
+struct UserSpaceSdk {
+    slot: SdkSlot,
+    release: &'static str,
+    #[serde(flatten)]
+    evidence: Evidence,
+}
+
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoreInventory {
     rocm_default: Evidence,
     rocm_pinned: Evidence,
+    rocm_user_space: [UserSpaceSdk; SDK_RELEASES.len()],
     managed_default: Environment,
     desktop_workspace: Environment,
     mpi_workspace: Environment,
@@ -89,7 +114,8 @@ pub struct CoreInventory {
 /// Scope matches the canonical CLI global and the app's named workspace.
 /// Unknown, unlisted and unreadable environments aren't reported absent.
 pub fn scan_core_components(home: &Path) -> CoreInventory {
-    let (managed_default, desktop_workspace, mpi_workspace) = python_environments_for_all(home);
+    let (managed_default, desktop_workspace, mpi_workspace, rocm_user_space) =
+        python_environments_for_all(home);
     let opt = Path::new("/opt");
     let (rocm_default, rocm_pinned) = match Directory::open_as(opt, opt.to_owned(), 0) {
         Ok(dir) => (rocm(&dir, "rocm", true), rocm(&dir, "rocm-7.2.1", false)),
@@ -101,6 +127,7 @@ pub fn scan_core_components(home: &Path) -> CoreInventory {
     CoreInventory {
         rocm_default,
         rocm_pinned,
+        rocm_user_space,
         managed_default,
         desktop_workspace,
         mpi_workspace,
@@ -118,17 +145,24 @@ fn error_state(error: &io::Error) -> State {
 
 #[cfg(test)]
 fn python_environments(home: &Path) -> (Environment, Environment) {
-    let (global, workspace, _) = python_environments_for_all(home);
+    let (global, workspace, _, _) = python_environments_for_all(home);
     (global, workspace)
 }
 
-fn python_environments_for_all(home: &Path) -> (Environment, Environment, Environment) {
+type LocalInventory = (
+    Environment,
+    Environment,
+    Environment,
+    [UserSpaceSdk; SDK_RELEASES.len()],
+);
+
+fn python_environments_for_all(home: &Path) -> LocalInventory {
     let Ok(home) = Directory::open(home, home.to_owned()) else {
-        return three_envs(State::Unverified);
+        return empty_local_inventory(State::Unverified);
     };
     let stack = match home.open_child(STACK) {
         Ok(stack) => stack,
-        Err(e) => return three_envs(error_state(&e)),
+        Err(e) => return empty_local_inventory(error_state(&e)),
     };
     let global = read_env(stack.open_child("global"));
     let inspect = |recipe: Recipe| match stack.open_child(ENVS) {
@@ -151,18 +185,60 @@ fn python_environments_for_all(home: &Path) -> (Environment, Environment, Enviro
     };
     let workspace = inspect(Recipe::Workspace);
     let mpi = inspect(Recipe::Mpi4py);
+    let sdk = scan_user_space_sdk(&stack);
     if home.check().is_err() || stack.check().is_err() {
-        three_envs(State::Unverified)
+        empty_local_inventory(State::Unverified)
     } else {
-        (global, workspace, mpi)
+        (global, workspace, mpi, sdk)
     }
 }
 
-fn three_envs(state: State) -> (Environment, Environment, Environment) {
+fn sdk_rows(state: State) -> [UserSpaceSdk; SDK_RELEASES.len()] {
+    SDK_RELEASES.map(|(slot, release)| UserSpaceSdk {
+        slot,
+        release,
+        evidence: Evidence::state(state),
+    })
+}
+
+// The existing CLI's exact per-release SDK venv layout. No directory
+// search under ~/.mlstack/rocm, no interpreter or environment code, no
+// use of user-supplied paths or discovery of unlisted releases.
+fn scan_user_space_sdk(stack: &Directory) -> [UserSpaceSdk; SDK_RELEASES.len()] {
+    let sdk = match stack.open_child("rocm") {
+        Ok(sdk) => sdk,
+        Err(error) => return sdk_rows(error_state(&error)),
+    };
+    let rows = SDK_RELEASES.map(|(slot, release)| {
+        let evidence = match sdk.open_child(release) {
+            Ok(env) => match scan_package_records(&env, &SDK_PACKAGES) {
+                // Report the distribution's actual record separately from
+                // its directory label. Local build suffixes and a different
+                // recorded version never prove the named release or ABI.
+                Ok(mut records) => records.remove(0).evidence,
+                Err(_) => Evidence::state(State::Unverified),
+            },
+            Err(error) => Evidence::state(error_state(&error)),
+        };
+        UserSpaceSdk {
+            slot,
+            release,
+            evidence,
+        }
+    });
+    if sdk.check().is_err() {
+        sdk_rows(State::Unverified)
+    } else {
+        rows
+    }
+}
+
+fn empty_local_inventory(state: State) -> LocalInventory {
     (
         Environment::state(state),
         Environment::state(state),
         Environment::state(state),
+        sdk_rows(state),
     )
 }
 
@@ -187,7 +263,7 @@ fn read_env(dir: io::Result<Directory>) -> Environment {
         Ok(dir) => dir,
         Err(e) => return Environment::state(error_state(&e)),
     };
-    scan_packages(&env)
+    scan_package_records(&env, &PACKAGES)
         .map(|packages| Environment {
             state: State::Observed,
             packages,
@@ -195,14 +271,17 @@ fn read_env(dir: io::Result<Directory>) -> Environment {
         .unwrap_or_else(|_| Environment::state(State::Unverified))
 }
 
-fn scan_packages(env: &Directory) -> io::Result<Vec<Package>> {
+fn scan_package_records<const N: usize>(
+    env: &Directory,
+    packages: &[(&'static str, &[&str]); N],
+) -> io::Result<Vec<Package>> {
     let owner = env.file.metadata()?.uid();
     let cfg = read_scoped_text(env, "pyvenv.cfg", owner, 0o022, 8192, false)?;
     let minor = python_minor(&cfg).ok_or(io::ErrorKind::InvalidData)?;
     let lib = env.open_child("lib")?;
     let version = lib.open_child(&format!("python3.{minor}"))?;
     let sites = version.open_child("site-packages")?;
-    let mut rows: [Option<Evidence>; PACKAGES.len()] = std::array::from_fn(|_| None);
+    let mut rows: [Option<Evidence>; N] = std::array::from_fn(|_| None);
     for (i, entry) in fs::read_dir(sites.names(""))?.enumerate() {
         if i >= MAX_DIRECTORY_ENTRIES {
             return Err(io::ErrorKind::InvalidData.into());
@@ -216,7 +295,7 @@ fn scan_packages(env: &Directory) -> io::Result<Vec<Package>> {
             continue;
         };
         let normalized = distribution_key(distribution);
-        let Some(idx) = PACKAGES
+        let Some(idx) = packages
             .iter()
             .position(|(_, aliases)| aliases.contains(&normalized.as_str()))
         else {
@@ -242,7 +321,7 @@ fn scan_packages(env: &Directory) -> io::Result<Vec<Package>> {
     for dir in [env, &lib, &version, &sites] {
         dir.check().map_err(|_| io::ErrorKind::InvalidData)?;
     }
-    Ok(PACKAGES
+    Ok(packages
         .iter()
         .zip(rows)
         .map(|((id, _), row)| Package {

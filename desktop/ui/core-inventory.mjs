@@ -12,6 +12,8 @@ const rocmNames=new Map([
   ["rocmDefault","System ROCm marker · /opt/rocm"],
   ["rocmPinned","Rusty Llama dependency marker · /opt/rocm-7.2.1"],
 ]);
+const sdkSlots=new Set(["stable","latest","preview"]);
+const sdkRelease=/^(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,2})(?![\s\S])/;
 const version=/^[0-9][A-Za-z0-9.+_!-]{0,63}(?![\s\S])/;
 const absent=new Set(["notObserved","unverified"]);
 function validEvidence(row){
@@ -20,6 +22,12 @@ function validEvidence(row){
 }
 export function validCoreInventory(value){
   if(!value||[...rocmNames.keys()].some(key=>!validEvidence(value[key])))return false;
+  const sdk=value.rocmUserSpace;
+  if(!Array.isArray(sdk)||sdk.length!==sdkSlots.size||
+      new Set(sdk.map(row=>row?.slot)).size!==sdkSlots.size||
+      new Set(sdk.map(row=>row?.release)).size!==sdkSlots.size||
+      !sdk.every(row=>sdkSlots.has(row?.slot)&&Object.keys(row).sort().join(",")==="release,slot,state,version"&&
+        typeof row.release==="string"&&sdkRelease.test(row.release)&&validEvidence(row)))return false;
   return [...scopeNames.keys()].every(key=>{
     const env=value[key];
     if(!Array.isArray(env?.packages))return false;
@@ -31,7 +39,7 @@ export function validCoreInventory(value){
 }
 const initial="Check known local paths before deciding what you need.";
 const shell='<p class="instrument-label">Linux · Core inventory</p><h2>Check existing Core components</h2>'
-  +'<p>No CLI is required. Desktop reads records at the three listed Python locations and the default and pinned ROCm paths. Other installations are outside this check.</p>'
+  +'<p>No CLI is required. Desktop reads records at the three listed Python locations, the default and pinned ROCm paths, and the current CLI-managed user-space SDK release locations. Other installations are outside this check.</p>'
   +'<div class="actions"><button type="button" class="button secondary" data-core-inventory-check>Check Core components</button></div>'
   +'<p data-core-inventory-status role="status" aria-atomic="true"></p><div data-core-inventory-result hidden></div>';
 
@@ -51,6 +59,14 @@ function resultNodes(doc,result,canReviewInference){
   const fragment=doc.createDocumentFragment();
   fragment.append(el("h3","ROCm filesystem observations"),
     facts([...rocmNames].map(([key,label])=>[label,observation(result[key],"Path not seen")])));
+  const sdk=new Map(result.rocmUserSpace.map(row=>[row.slot,row]));
+  fragment.append(el("h3","CLI-managed user-space ROCm SDK records"),
+    el("p","These fixed release directories are separate from /opt/rocm and from the pinned Rusty Llama dependency check. A record does not identify an active runtime."),
+    facts([...sdkSlots].map(slot=>{
+      const row=sdk.get(slot);
+      const record=observation(row,"No ROCm record at this location");
+      return ["~/.mlstack/rocm/"+row.release,record+(row.state==="observed"&&row.version!==row.release?" · version differs from directory label":"")];
+    })));
   for(const [key,label] of scopeNames){
     const env=result[key];
     fragment.append(el("h3",label));

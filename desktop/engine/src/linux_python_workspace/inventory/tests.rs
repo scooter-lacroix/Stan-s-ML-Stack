@@ -293,3 +293,204 @@ fn published_triton_rocm_distribution_counts_as_metadata_not_runtime_readiness()
         (&State::Unverified, None)
     );
 }
+
+fn sdk_inventory(home: &Path) -> [UserSpaceSdk; SDK_RELEASES.len()] {
+    python_environments_for_all(home).3
+}
+
+#[test]
+fn fixed_cli_sdk_slots_read_actual_rocm_distribution_metadata_only() {
+    let home = tempfile::tempdir().unwrap();
+    let unprepared = sdk_inventory(home.path());
+    assert!(unprepared
+        .iter()
+        .all(|row| row.evidence.state == State::NotObserved));
+    assert!(!home.path().join(STACK).exists());
+    let root = home.path().join(STACK).join("rocm");
+    let slots = [
+        (THEROCK_STABLE_RELEASE, "7.14.0"),
+        (THEROCK_LATEST_RELEASE, "7.14.1+local.1"),
+        (THEROCK_PREVIEW_RELEASE, "10.1.1"),
+    ];
+    for (release, actual) in slots {
+        let dir = root.join(release);
+        let sites = environment(&dir);
+        fs::write(dir.join("pyvenv.cfg"), "home = /nothing-to-run\nimplementation = CPython\nversion_info = 3.12.8\nuv = 0.11.0\n").unwrap();
+        // Deliberately do not create a bin/python executable. The observed
+        // package record is a filesystem fact, not executable readiness.
+        fs::write(
+            sites.join("sitecustomize.py"),
+            "raise RuntimeError('must not run')",
+        )
+        .unwrap();
+        let data = format!(
+            "Metadata-Version: 2.4\nName: rocm\nVersion: {actual}\n\nDescription not exposed."
+        );
+        let path = record(&sites, &format!("rocm-{actual}"), &data);
+        assert_eq!(fs::read_to_string(path).unwrap(), data);
+    }
+    // Never read or enumerate unlisted SDK generations, even an apparent
+    // valid distribution record or a link to an unrelated directory.
+    let extra = environment(&root.join("9.99.99"));
+    record(&extra, "rocm-9.99.99", "Name: rocm\nVersion: 9.99.99\n");
+    symlink(home.path(), root.join("arbitrary-link")).unwrap();
+    let rows = sdk_inventory(home.path());
+    assert_eq!(
+        rows.map(|row| (
+            row.slot,
+            row.release,
+            row.evidence.state,
+            row.evidence.version
+        )),
+        [
+            (
+                SdkSlot::Stable,
+                THEROCK_STABLE_RELEASE,
+                State::Observed,
+                Some("7.14.0".into())
+            ),
+            (
+                SdkSlot::Latest,
+                THEROCK_LATEST_RELEASE,
+                State::Observed,
+                Some("7.14.1+local.1".into())
+            ),
+            (
+                SdkSlot::Preview,
+                THEROCK_PREVIEW_RELEASE,
+                State::Observed,
+                Some("10.1.1".into())
+            ),
+        ]
+    );
+    let wire = serde_json::to_value(scan_core_components(home.path())).unwrap();
+    assert_eq!(
+        wire["rocmUserSpace"][1],
+        serde_json::json!({"slot":"latest","release":"7.14.1","state":"observed","version":"7.14.1+local.1"})
+    );
+    let wire = wire.to_string();
+    assert!(!wire.contains("9.99.99"));
+    assert!(!wire.contains("Description not exposed"));
+    assert!(!wire.contains(home.path().to_str().unwrap()));
+}
+
+#[test]
+fn sdk_missing_metadata_is_distinct_from_malformed_and_conflicting_records() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(STACK).join("rocm");
+    let stable = environment(&root.join(THEROCK_STABLE_RELEASE));
+    record(
+        &stable,
+        "rocm_core-7.14.0",
+        "Name: rocm-core\nVersion: 7.14.0\n",
+    );
+    let latest = environment(&root.join(THEROCK_LATEST_RELEASE));
+    record(&latest, "rocm-7.14.1", "Name: rocm\nVersion: 7.14.0\n");
+    let preview = environment(&root.join(THEROCK_PREVIEW_RELEASE));
+    record(&preview, "rocm-10.1.0", "Name: rocm\nVersion: 10.1.0\n");
+    record(&preview, "ROCM-10.1.1", "Name: ROCM\nVersion: 10.1.1\n");
+    let rows = sdk_inventory(home.path());
+    assert_eq!(
+        rows.map(|row| row.evidence.state),
+        [State::NotObserved, State::Unverified, State::Unverified]
+    );
+    for row in sdk_inventory(home.path()) {
+        assert!(row.evidence.version.is_none());
+    }
+    fs::write(
+        root.join(THEROCK_STABLE_RELEASE).join("pyvenv.cfg"),
+        "implementation = PyPy\nversion_info = 3.12.3\n",
+    )
+    .unwrap();
+    assert_eq!(
+        sdk_inventory(home.path())[0].evidence.state,
+        State::Unverified
+    );
+}
+
+#[test]
+fn sdk_keeps_existing_uv_hardlink_compatibility_but_refuses_links_and_unsafe_entries() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(STACK).join("rocm");
+    let stable = environment(&root.join(THEROCK_STABLE_RELEASE));
+    let data = "Name: rocm\nVersion: 7.14.0\n";
+    let meta = record(&stable, "rocm-7.14.0", data);
+    let cache = home.path().join("inert-uv-cache-record");
+    fs::hard_link(&meta, &cache).unwrap();
+    assert_eq!(
+        sdk_inventory(home.path())[0].evidence.state,
+        State::Observed
+    );
+    assert_eq!(fs::read_to_string(&cache).unwrap(), data);
+    let outside = tempfile::tempdir().unwrap();
+    let external = environment(outside.path());
+    record(&external, "rocm-7.14.1", "Name: rocm\nVersion: 7.14.1\n");
+    symlink(outside.path(), root.join(THEROCK_LATEST_RELEASE)).unwrap();
+    let preview = environment(&root.join(THEROCK_PREVIEW_RELEASE));
+    let path = record(&preview, "rocm-10.1.0", "");
+    fs::remove_file(&path).unwrap();
+    symlink(&meta, &path).unwrap();
+    assert_eq!(
+        sdk_inventory(home.path()).map(|row| row.evidence.state),
+        [State::Observed, State::Unverified, State::Unverified]
+    );
+    fs::remove_file(&path).unwrap();
+    let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: owned temporary fixture path and live NUL-terminated pointer.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert_eq!(
+        sdk_inventory(home.path())[2].evidence.state,
+        State::Unverified
+    );
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, vec![b'x'; MAX_METADATA as usize + 1]).unwrap();
+    assert_eq!(
+        sdk_inventory(home.path())[2].evidence.state,
+        State::Unverified
+    );
+    fs::set_permissions(&meta, fs::Permissions::from_mode(0o666)).unwrap();
+    assert_eq!(
+        sdk_inventory(home.path())[0].evidence.state,
+        State::Unverified
+    );
+    fs::rename(&root, root.with_file_name("rocm-real")).unwrap();
+    symlink(root.with_file_name("rocm-real"), &root).unwrap();
+    assert!(sdk_inventory(home.path())
+        .iter()
+        .all(|row| row.evidence.state == State::Unverified));
+}
+
+#[test]
+fn sdk_bounded_walk_and_layout_refusal_never_report_false_absence() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(STACK).join("rocm");
+    let stable = environment(&root.join(THEROCK_STABLE_RELEASE));
+    for i in 0..=MAX_DIRECTORY_ENTRIES {
+        fs::write(stable.join(i.to_string()), "").unwrap();
+    }
+    assert_eq!(
+        sdk_inventory(home.path())[0].evidence.state,
+        State::Unverified
+    );
+    fs::remove_dir_all(&stable).unwrap();
+    symlink(home.path(), &stable).unwrap();
+    assert_eq!(
+        sdk_inventory(home.path())[0].evidence.state,
+        State::Unverified
+    );
+    let latest = environment(&root.join(THEROCK_LATEST_RELEASE));
+    fs::set_permissions(
+        root.join(THEROCK_LATEST_RELEASE),
+        fs::Permissions::from_mode(0o777),
+    )
+    .unwrap();
+    record(&latest, "rocm-7.14.1", "Name: rocm\nVersion: 7.14.1\n");
+    assert_eq!(
+        sdk_inventory(home.path())[1].evidence.state,
+        State::Unverified
+    );
+    assert_eq!(
+        sdk_inventory(home.path())[2].evidence.state,
+        State::NotObserved
+    );
+}

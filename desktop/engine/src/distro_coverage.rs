@@ -8,6 +8,11 @@ use crate::distro_classification::{
     classify_distro_family, default_package_manager, therock_repository_directory,
 };
 pub use crate::distro_classification::{DistroFamily, PackageManager, TheRockRepositoryDirectory};
+/// CLI release labels for fixed metadata locations, not a Desktop recipe or
+/// runtime compatibility claim. Exposed on every target as descriptive facts.
+pub use crate::distro_classification::{
+    THEROCK_LATEST_RELEASE, THEROCK_PREVIEW_RELEASE, THEROCK_STABLE_RELEASE,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DistroCoverage {

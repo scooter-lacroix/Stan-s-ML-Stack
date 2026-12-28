@@ -6,6 +6,12 @@
 //! publisher availability, compatible runtime, or permission to execute.
 use serde::{Deserialize, Serialize};
 
+// Exact CLI TheRock user-space releases. Desktop uses these only to name
+// fixed inventory directories, never as an installation or loader grant.
+pub const THEROCK_STABLE_RELEASE: &str = "7.14.0";
+pub const THEROCK_LATEST_RELEASE: &str = "7.14.1";
+pub const THEROCK_PREVIEW_RELEASE: &str = "10.1.0";
+
 /// Linux distribution family classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DistroFamily {

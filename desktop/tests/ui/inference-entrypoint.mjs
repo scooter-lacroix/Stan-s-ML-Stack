@@ -472,6 +472,9 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           if(args!==undefined)throw Error("Native Core inventory accepts no arguments.");
           const evidence=(state,version=null)=>({state,version});
           const result={rocmDefault:evidence("observed","7.2.4"),rocmPinned:evidence("notObserved"),
+            rocmUserSpace:[{slot:"stable",release:"7.14.0",...evidence("observed","7.14.0")},
+              {slot:"latest",release:"7.14.1",...evidence("observed","7.14.1+local.1")},
+              {slot:"preview",release:"10.1.0",...evidence("notObserved")}],
             managedDefault:{state:"observed",packages:[
               {id:"pytorch",...evidence("observed","2.13.0+rocm7.2")},
               {id:"triton",...evidence("unverified")},{id:"mpi4py",...evidence("notObserved")},
@@ -480,6 +483,7 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
               {state:"observed",packages:["pytorch","triton","mpi4py","deepspeed","onnx"].map(id=>({id,...(id==="mpi4py"?evidence("observed","4.1.2"):evidence("notObserved"))}))}:
               {state:"notObserved",packages:[]}};
           if(api.malformedCoreResult)result.managedDefault.packages[0].version="<scr"+"ipt>";
+          if(api.malformedSdkResult)result.rocmUserSpace[2].release="../other";
           if(api.holdCoreResult){
             api.holdCoreResult=false;
             return new Promise(resolve=>{api.finishCoreResult=()=>resolve(result);});
@@ -3900,6 +3904,14 @@ try{
       await fire(page,"finishCoreResult");
       await role(inventory,"Rusty-managed default · ~/.mlstack/global","heading").waitFor();
       await text(inventory,"2.13.0+rocm7.2 · record found").waitFor();
+      await role(inventory,"CLI-managed user-space ROCm SDK records","heading").waitFor();
+      await text(inventory,"~/.mlstack/rocm/7.14.0").waitFor();
+      await text(inventory,"7.14.0 · record found").waitFor();
+      await text(inventory,"~/.mlstack/rocm/7.14.1").waitFor();
+      await text(inventory,"7.14.1+local.1 · record found · version differs from directory label").waitFor();
+      await text(inventory,"~/.mlstack/rocm/10.1.0").waitFor();
+      await text(inventory,"No ROCm record at this location").waitFor();
+      await inventory.getByText(/A record does not identify an active runtime/).waitFor();
       await text(inventory,"No environment seen at this location.").first().waitFor();
       await inventory.getByText(/not Python import, ABI, GPU or workload tests/).waitFor();
       assert.equal(await focused(check),true);
@@ -3919,10 +3931,15 @@ try{
     await page.goBack();await head(page,"Core environment setup").waitFor();
     await inventory.getByText("Check known local paths before deciding what you need.",{exact:true}).waitFor();
     assert.equal(await inventory.getByText(/2.13.0/).count(),0);
+    assert.equal(await inventory.getByText(/7.14.1\+local.1/).count(),0);
     await page.evaluate(()=>window.inferenceQa.malformedCoreResult=true);
     await check.press("Enter");
     await inventory.getByText(/could not verify this inventory response/).waitFor();
     assert.equal(await inventory.getByRole("heading",{name:/ROCm filesystem/}).count(),0);
+    await page.evaluate(()=>{window.inferenceQa.malformedCoreResult=false;window.inferenceQa.malformedSdkResult=true;});
+    await check.press("Enter");await expectCalls(page,"core_component_inventory",3);
+    await inventory.getByText(/could not verify this inventory response/).waitFor();
+    assert.equal(await inventory.getByRole("heading",{name:/CLI-managed user-space/}).count(),0);
   });
   for(const [width,outcome] of [[600,"stopped"],[1200,"preparedWithDiagnostics"]]){
     await test("native-mpi-recipe-reviewed-"+outcome,{route:"core-setup",width,cliAvailable:false},async({page})=>{

@@ -211,11 +211,14 @@ impl RocmChannel {
 
     /// Get the ROCm version string for this channel.
     pub fn version(&self) -> &'static str {
+        use crate::platform::distro_classification::{
+            THEROCK_LATEST_RELEASE, THEROCK_PREVIEW_RELEASE, THEROCK_STABLE_RELEASE,
+        };
         match self {
             RocmChannel::Legacy => "7.2.4",
-            RocmChannel::Stable => "7.14.0",
-            RocmChannel::Latest => "7.14.1",
-            RocmChannel::Preview => "10.1.0",
+            RocmChannel::Stable => THEROCK_STABLE_RELEASE,
+            RocmChannel::Latest => THEROCK_LATEST_RELEASE,
+            RocmChannel::Preview => THEROCK_PREVIEW_RELEASE,
         }
     }
 
