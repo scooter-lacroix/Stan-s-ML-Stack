@@ -9,13 +9,30 @@ const offer=(state="ready",key=id)=>({state,destination:"/private/home/.mlstack/
 function deferred(){let resolve,reject;const promise=new Promise((y,n)=>{resolve=y;reject=n;});return {promise,resolve,reject};}
 const turn=()=>new Promise(r=>setImmediate(r));
 function surface(doc){
-  const nodes=new Map();
+  const nodes=new Map(),nested=new Map();
+  function element(){
+    const attrs=new Map();
+    return Object.assign(new EventTarget(),{ownerDocument:doc,isConnected:true,textContent:"",hidden:false,disabled:false,
+      focus(){doc.activeElement=this;},setAttribute(k,v){attrs.set(k,v);},getAttribute(k){return attrs.get(k)??null;},
+      removeAttribute(k){attrs.delete(k);}});
+  }
   return {ownerDocument:doc,innerHTML:"",
-    querySelector(q){const name=q.match(/^\[data-owner-([a-z-]+)\]$/)[1];if(!nodes.has(name)){
-      const attrs=new Map();nodes.set(name,{textContent:"",hidden:false,disabled:false,
-        focus(){doc.activeElement=this;},setAttribute(k,v){attrs.set(k,v);},getAttribute(k){return attrs.get(k)??null;},
-        removeAttribute(k){attrs.delete(k);}});
-    }return nodes.get(name);}};
+    querySelector(q){
+      const name=q.match(/^\[data-owner-([a-z-]+)\]$/)?.[1];
+      if(!name || !this.innerHTML.includes("data-owner-"+name))return null;
+      if(!nodes.has(name)){
+        const node=element();
+        if(name==="dependencies")node.querySelector=selector=>{
+          const field=selector.match(/^\[(data-dependency-(?:check|stop|model|setup))\]$/)?.[1];
+          const token=field || (selector==="#first-dependency-status"?'id="first-dependency-status"':null);
+          if(!token || !this.innerHTML.includes(token))return null;
+          if(!nested.has(selector))nested.set(selector,element());
+          return nested.get(selector);
+        };
+        nodes.set(name,node);
+      }
+      return nodes.get(name);
+    }};
 }
 function scene(){
   let active=null,interactive=true; const doc={activeElement:null}, calls=[], updates=[], jobs=[];
@@ -52,6 +69,9 @@ test("only a trusted explicit review followed by a separate consent starts any t
   s.jobs[1][1].resolve({outcome:"installed"});await turn();
   assert.match(s.node("status").textContent,/^Installed\./);assert.equal(s.node("verify").hidden,false);
   assert.equal(s.doc.activeElement,s.node("check"));assert.equal(s.calls.length,2);
+  const panel=s.node("dependencies");assert.equal(panel.hidden,false);
+  assert.equal(panel.querySelector("[data-dependency-model]").getAttribute("aria-disabled"),"true");
+  assert.match(panel.querySelector("#first-dependency-status").textContent,/haven’t been checked/);
 });
 test("mount loss retires only the late ready review, and never submits it",async()=>{
   const s=scene(),old=s.attach();s.click("check");s.leave();s.attach();s.jobs[0][1].resolve(offer());await turn();
@@ -59,6 +79,8 @@ test("mount loss retires only the late ready review, and never submits it",async
   s.click("apply",old);s.click("apply");assert.equal(s.calls.length,2);
   s.click("check");s.jobs[1][1].resolve(offer("existing"));await turn();assert.equal(s.node("apply").hidden,true);
   assert.match(s.node("status").textContent,/Nothing will be replaced/);assert.equal(s.node("verify").hidden,false);
+  assert.equal(s.node("dependencies").hidden,false);
+  assert.equal(s.node("dependencies").querySelector("[data-dependency-model]").getAttribute("aria-disabled"),"true");
 });
 test("dialogs do not suppress actual result or move focus; accepted Stop isn't a stopped result",async()=>{
   const s=scene();s.attach();s.click("check");s.modal(true);

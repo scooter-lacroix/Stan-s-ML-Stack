@@ -709,6 +709,60 @@ async function verifyDepartingTargetChange({newPage,origin},width,height,bridge)
   } finally { await page.close(); }
 }
 
+// Observe only the real pane/landmark APIs, not elapsed time. A zero scroll
+// write and a preventScroll focus can both require layout of their current
+// contents. The route must already own its destination tree at each call.
+async function verifyCatalogLandingOrder(page,origin) {
+  await page.goto(origin+"/?route-landing#components");
+  await page.getByRole("button",{name:"CLI detected",exact:true}).waitFor();
+  const field=page.getByRole("searchbox",{name:"Search components"});
+  await field.focus();
+  await page.keyboard.type("rocm");
+  await page.getByText("2 of 22 shown",{exact:true}).waitFor();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.press("Backspace");
+  await page.getByText("22 of 22 shown",{exact:true}).waitFor();
+  const pane=page.locator(".workbench-scroll");
+  const startedDeep=await pane.evaluate(element=>{element.scrollTop=element.scrollHeight;return element.scrollTop;});
+  assert.ok(startedDeep>0,"Catalog must start scrolled below its origin");
+  await pane.evaluate(element=>{
+    const main=document.getElementById("view"),observations=[];
+    const record=(kind,value)=>observations.push([kind,location.hash,main.querySelector("#page-title")?.textContent,value]);
+    let target=element,descriptor;
+    while(target && !(descriptor=Object.getOwnPropertyDescriptor(target,"scrollTop")))target=Object.getPrototypeOf(target);
+    if(!descriptor?.get || !descriptor?.set)throw Error("Native scrollTop accessor not available");
+    Object.defineProperty(element,"scrollTop",{configurable:true,get(){return descriptor.get.call(this);},
+      set(value){record("scroll",value);return descriptor.set.call(this,value);}});
+    const focus=main.focus;
+    main.focus=function(options){record("focus",options?.preventScroll);return Reflect.apply(focus,this,arguments);};
+    window.__rustyLandingObservations=observations;
+  });
+  async function checkLanding(route) {
+    const name=titles[route];
+    await page.getByRole("heading",{name,level:1,exact:true}).waitFor();
+    const receipt=await pane.evaluate(element=>({
+      steps:window.__rustyLandingObservations.splice(0),
+      top:element.scrollTop,active:document.activeElement.id
+    }));
+    assert.deepEqual(receipt,{steps:[["scroll","#"+route,name,0],["focus","#"+route,name,true]],top:0,active:"view"},
+      "Synchronous route landing may only scroll/focus the committed destination");
+  }
+  for(const route of ["overview","components"]) {
+    await page.locator('nav [data-route="'+route+'"]').focus();
+    await page.keyboard.press("Enter");
+    await checkLanding(route);
+  }
+  // Browser history can leave an actual departing control focused. No old
+  // search field should win focus on the destination or regain it on return.
+  await field.focus();
+  await page.keyboard.type("rocm");
+  await page.getByText("2 of 22 shown",{exact:true}).waitFor();
+  await page.goBack();await checkLanding("overview");
+  await page.goForward();await checkLanding("components");
+  assert.equal(await field.inputValue(),"rocm");
+  await page.getByText("2 of 22 shown",{exact:true}).waitFor();
+}
+
 export async function verifyRouteFocus({newPage,origin}) {
   for (const [settings,bridge] of [
     [{width:600,height:480}, {}],
@@ -763,6 +817,7 @@ export async function verifyRouteFocus({newPage,origin}) {
       await focused("overview");
       // The empty native-Windows fixture is not a deep-scroll test.
       if (!bridge.platform) await verifyLandmarkIndicator(page,origin);
+      if (!bridge.platform && width===1600) await verifyCatalogLandingOrder(page,origin);
       if (!bridge.platform && (width===600||width===1600)) {
         await verifyUntouchedOverviewReturn(page,origin,width,height);
         await verifyUntouchedComponentsReturn(page,origin,width,height);

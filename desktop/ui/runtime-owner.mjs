@@ -1,5 +1,7 @@
 // The view never accepts a path, transport URL or program as input. It can
 // confirm only the native offer just shown in the exact mounted inspector.
+import {runtimeCheckMarkup,modelSetupMarkup,mountRuntimeCheck} from "./first-answer-runtime-check.mjs";
+import {makeDependencyProbe} from "./runtime-dependency-probe.mjs";
 const states=new Set(["ready","existing","readOnly","noExec","lowSpace"]);
 const number=value=>Number.isSafeInteger(value)&&value>=0;
 const mib=value=>(value/(1024*1024)).toLocaleString(undefined,{maximumFractionDigits:1})+" MiB";
@@ -26,12 +28,42 @@ const content='<h3>Install Rusty Llama</h3><p>Set up the pinned Rusty Stack runt
   +'<div class="actions"><button class="button secondary" type="button" data-owner-check>Check this computer</button>'
   +'<button class="button primary" type="button" data-owner-apply hidden>Install reviewed release</button>'
   +'<button class="button ghost" type="button" data-owner-cancel hidden>Stop installation</button>'
-  +'<a href="#services" class="button secondary" data-owner-verify hidden>Open Inference services to verify files</a></div>';
+  +'<a href="#services" class="button secondary" data-owner-verify hidden>Open Inference services to verify files</a></div>'
+  +'<section data-owner-dependencies hidden aria-label="Runtime dependency check"><h4>Check the installed runtime</h4>'
+  +'<p>Check whether the pinned build can load on this computer. No model is downloaded and no service starts.</p>'
+  +runtimeCheckMarkup+'<div class="actions">'+modelSetupMarkup+'</div></section>';
 
-export function createOwnerInstaller({invoke,channel,owns,interactive=()=>true}){
+export function createOwnerInstaller({invoke,channel,owns,interactive=()=>true,openModelSetup}){
   let mount=null,view=null,plan=null,job=null,checking=false,sequence=0;
-  let note="",last=null;
+  let note="",last=null,dependencyBinding=null,dependencyControls=null,dependencyPending=null;
   const current=()=>mount&&owns(mount);
+  const probeDependencies=makeDependencyProbe({invoke,channel});
+  function retireDependencies(){
+    dependencyBinding=null;
+    dependencyControls?.dispose();dependencyControls=null;
+  }
+  function syncDependencies(){
+    const slot=view.dependencies;
+    // An incomplete publication must be rescanned before the workflow can
+    // continue. A previously observed folder is not a dependency receipt.
+    const offered=!job&&!checking&&(plan?.state==="existing"||last?.checkDependencies===true);
+    slot.hidden=!offered;
+    if(!offered){retireDependencies();return;}
+    if(dependencyControls)return;
+    const binding=dependencyBinding={slot,owner:mount};
+    const ownsPanel=root=>root===slot&&current()&&mount===binding.owner&&
+      dependencyBinding===binding&&slot.isConnected&&!slot.hidden;
+    dependencyControls=mountRuntimeCheck(slot,{
+      owns:ownsPanel,readBinding:()=>ownsPanel(slot)?binding:null,interactive,canCancel:true,
+      openModelSetup:()=>{if(ownsPanel(slot)&&interactive())openModelSetup();},
+      async probe(signal){
+        if(dependencyPending)return {kind:"busy"};
+        dependencyPending=binding;paint();
+        try{return await probeDependencies(signal);}
+        finally{if(dependencyPending===binding){dependencyPending=null;paint();}}
+      }
+    });
+  }
   function discard(id){if(typeof id==="string"&&/^[0-9a-f]{32}$/.test(id))
     void invoke("inference_owner_install_discard",{id}).catch(()=>{});}
   const ariaDisabled=(n,value)=>{const v=String(value);if(n.getAttribute("aria-disabled")!==v)n.setAttribute("aria-disabled",v);};
@@ -40,7 +72,7 @@ export function createOwnerInstaller({invoke,channel,owns,interactive=()=>true})
     if(!current())return;
     const n=view,focused=mount.ownerDocument.activeElement;
     const nodes={check:n.check,apply:n.apply,cancel:n.cancel};
-    n.check.hidden=Boolean(job);ariaDisabled(n.check,checking);
+    n.check.hidden=Boolean(job);ariaDisabled(n.check,checking||dependencyPending!==null);
     label(n.check,checking?"Checking this computer…":plan||last?"Check again":"Check this computer");
     n.apply.hidden=Boolean(job)||plan?.state!=="ready";n.cancel.hidden=!job;
     // A lost Stop acknowledgment must permit a deliberate retry of just this job.
@@ -56,13 +88,14 @@ export function createOwnerInstaller({invoke,channel,owns,interactive=()=>true})
       const p=job.progress;n.meter.max=p.total;n.meter.value=p.bytes;
       label(n.amount,(p.phase==="downloading"?"Downloading ":"Verifying and staging ")+mib(p.bytes)+" of "+mib(p.total));
     }else if(job){n.meter.removeAttribute("value");label(n.amount,"Waiting for the first measured bytes.");}
+    syncDependencies();
     if(interactive()&&Object.values(nodes).includes(focused)&&focused.hidden){
       const target=job?n.cancel:!n.apply.hidden?n.apply:n.check;
       if(!target.disabled)target.focus({preventScroll:true});
     }
   }
   async function check(){
-    if(!current()||job||checking)return;
+    if(!current()||job||checking||dependencyPending)return;
     const at=++sequence;
     discard(plan?.id);plan=null;last=null;checking=true;note="Checking the install location and free space. Nothing will be downloaded.";paint();
     try{
@@ -74,7 +107,7 @@ export function createOwnerInstaller({invoke,channel,owns,interactive=()=>true})
     finally{if(at===sequence){checking=false;paint();}}
   }
   async function apply(){
-    if(!current()||job||checking||plan?.state!=="ready")return;
+    if(!current()||job||checking||dependencyPending||plan?.state!=="ready")return;
     const reviewed=plan.id;
     const run={id:reviewed,downloads:plan.archiveBytes,staged:plan.installedBytes,progress:null,accepted:false,stopping:false};job=run;
     plan=null;last=null;note="Starting the installation you reviewed.";paint();
@@ -88,7 +121,7 @@ export function createOwnerInstaller({invoke,channel,owns,interactive=()=>true})
         run.progress=p;paint();
       };
       const result=await invoke("inference_owner_install",{id:reviewed,progress:updates});
-      if(result?.outcome==="installed")last={verify:true,note:"Installed. Check again to see the retained folder, then verify the files in Inference services."};
+      if(result?.outcome==="installed")last={verify:true,checkDependencies:true,note:"Installed. Check whether the runtime can load before choosing a model. You can also verify the files in Inference services."};
       else if(result?.outcome==="rescan")last={verify:true,note:"The files are visible, but Desktop could not confirm the final folder sync. Check again and verify the files; do not reinstall automatically."};
       else if(result?.outcome==="stopped")last={verify:false,note:"Installation stopped before the files were published. Check again if you want to retry."};
       else last={verify:false,note:"Desktop could not confirm the install outcome. Check this computer before retrying."};
@@ -106,12 +139,13 @@ export function createOwnerInstaller({invoke,channel,owns,interactive=()=>true})
   }
   function attach(slot){
     if(mount===slot)return;
+    retireDependencies();
     ++sequence;checking=false;discard(plan?.id);plan=null;mount=slot;view=null;
     if(!job)note=last?.note||"Start with a read-only check. Nothing is installed until you confirm.";
     if(!slot)return;
     slot.innerHTML=content;
     const get=key=>slot.querySelector("[data-owner-"+key+"]");
-    view=Object.fromEntries(["check","apply","cancel","verify","facts","location","revision","size","space","status","meter","amount"].map(k=>[k,get(k)]));
+    view=Object.fromEntries(["check","apply","cancel","verify","facts","location","revision","size","space","status","meter","amount","dependencies"].map(k=>[k,get(k)]));
     view.wrap=get("meter-wrap");
     for(const [key,action] of [["check",check],["apply",apply],["cancel",stop]]){
       const button=view[key];button.onclick=e=>{if(e.isTrusted&&slot===mount&&current()&&interactive()&&!button.hidden&&button.getAttribute("aria-disabled")!=="true")void action();};

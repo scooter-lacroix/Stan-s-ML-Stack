@@ -314,7 +314,8 @@ function attachOwner(slot) {
   if(!slot)return;
   ownerLoading??=import("./runtime-owner.mjs").then(module=>{
     ownerInstaller=module.createOwnerInstaller({invoke,channel:()=>new window.__TAURI__.core.Channel(),
-      owns:node=>ownsCurrentControl(node,"components")&&node===ownerSlot,interactive:()=>!modal.open});
+      owns:node=>nativeOwnerSupported()&&ownsCurrentControl(node,"components")&&node===ownerSlot,interactive:()=>!modal.open,
+      openModelSetup:()=>navigate("marketplace")});
     ownerInstaller.attach(ownerSlot);
   }).catch(()=>{if(ownerSlot)ownerSlot.textContent="The install controls could not load. Reopen this component to retry.";ownerLoading=null;});
 }
@@ -756,12 +757,14 @@ function guideRetrySuccessor(active) {
   return null;
 }
 
-function render(quickCheckLauncher=null,navigating=false) {
+function render(quickCheckLauncher=null,navigating=false,landingAfterMount=false) {
   // Off-route evidence, Guide, catalog or activity updates must never
   // reveal a parked copy. Regular rendering retires it before any work.
   if (!navigating) parkedOverview=parkedCatalog=null;
   const active = document.activeElement;
-  const saved = focusIdentity(active);
+  // Navigation explicitly lands on main; an identity from the departing
+  // route is not a request to restore a control on the next page.
+  const saved = landingAfterMount ? null : focusIdentity(active);
   let restoreGuideHeading=false, quickCheckFocus=null;
   // Retry belongs to the exact mounted button, never a later Guide visit.
   if (guideRetry && (state.view!=="guide" || routeFromLocation()!=="guide" || !view.contains(guideRetry))) guideRetry=null;
@@ -870,13 +873,22 @@ function syncRoute(guideInstall=null) {
   ++routeVisit;
   view.setAttribute("aria-label",routeTitles[next]);
   const desktop = fixedChrome.matches;
-  // Reset the old content before replacing it, not during the new layout.
-  if (desktop) workbenchScroll.scrollTop = 0;
-  // Focus the already-mounted landmark before replacing its contents.
-  view.focus({preventScroll:true});
-  render(null,true);
-  if (!desktop) window.scrollTo(0,0);
-  if (!guideInstall && document.activeElement!==view && !modal.open) view.focus({preventScroll:true});
+  // On the native Linux workbench, do not ask the engine to scroll or
+  // focus the departing catalog (or Workspace) immediately before removing
+  // it. The catalog may still have a pending layout after revealing rows.
+  // Commit the destination synchronously first; never defer user input.
+  const landAfterMount=desktop && state.platform==="linux" && state.sandbox==="native" && !modal.open
+    && ((from==="components" && next==="overview") || (from==="overview" && next==="components"));
+  if (!landAfterMount) {
+    if (desktop) workbenchScroll.scrollTop = 0;
+    view.focus({preventScroll:true});
+  }
+  render(null,true,landAfterMount);
+  if (landAfterMount) workbenchScroll.scrollTop = 0;
+  else if (!desktop) window.scrollTo(0,0);
+  // An already focused main still has a new destination name. Reaffirm it
+  // after commit on this path, just as the ordinary pre-render path does.
+  if (!guideInstall && (landAfterMount || document.activeElement!==view) && !modal.open) view.focus({preventScroll:true});
   checksView.routeArrived(from,next,document.activeElement===view);
   if (guideInstall && from==="guide" && next==="checks" && !modal.open && document.activeElement===view &&
       routeFromLocation()===next && activeScope()===guideInstall.scope && state.evidenceRevision===guideInstall.evidence) {

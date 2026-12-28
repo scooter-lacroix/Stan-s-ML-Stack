@@ -13,7 +13,7 @@ function outcome(value){
 }
 
 const text={
-  idle:"Runtime dependencies haven’t been checked in this guide. Verifying the runtime files alone does not check whether they can load here.",
+  idle:"Runtime dependencies haven’t been checked. Verifying the runtime files alone does not check whether they can load here.",
   checking:"Checking whether the installed Rusty Llama build can load its local dependencies. No download or model run is started.",
   stopping:"Stop requested. Waiting for the dependency check to finish.",
   filesMissing:"Desktop did not find the pinned Rusty Llama files on this target. Check again after the matching files are installed.",
@@ -24,7 +24,7 @@ const text={
   busy:"The dependency check couldn’t start while another local operation is active. Finish that operation, then check again.",
   resolved:"The loader resolved this runtime’s dependencies during this check. No model or GPU was tested. A completed model reply is the proof of inference.",
   stopped:"The dependency check stopped. No result was accepted; check again to continue.",
-  unconfirmed:"Desktop could not confirm the dependency-check result. Check again before continuing this guide.",
+  unconfirmed:"Desktop could not confirm the dependency-check result. Check again before continuing.",
   stopUnconfirmed:"No dependency result was accepted after Stop. Check again to continue."
 };
 

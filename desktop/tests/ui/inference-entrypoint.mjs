@@ -4095,8 +4095,13 @@ try{
       await fire(page,"finishOwnerInstall",outcome);
       await slot.getByText(outcome==="installed"?/^Installed\./:/^Installation stopped/).waitFor();
       await role(slot,"Check again").press("Enter");
-      if(outcome==="installed")await role(slot,"Open Inference services to verify files","link").waitFor();
-      else await role(slot,"Install reviewed release").waitFor();
+      if(outcome==="installed"){
+        await role(slot,"Open Inference services to verify files","link").waitFor();
+        await role(slot,"Check runtime dependencies").waitFor();
+      } else {
+        await role(slot,"Install reviewed release").waitFor();
+        assert.equal(await role(slot,"Check runtime dependencies").count(),0);
+      }
       assert.equal((await calls(page,"inference_owner_install_review")).length,2,"Only the explicit recheck asked the native side to rescan.");
       assert.deepEqual(await calls(page,"preview_host_action"),[]);
       assert.equal((await calls(page,"inference_owner_install")).length,1);
@@ -4104,6 +4109,69 @@ try{
       await layout(page,"Owner runtime reviewed install "+width);
     });
   }
+  for(const [width,existing] of [[600,false],[1200,true]]) {
+    await test("owner-install-dependencies-to-model-setup-"+(existing?"existing":"fresh"),{route:"overview",width,cliAvailable:false},async({page})=>{
+      await page.locator("#connection-label").filter({hasText:"CLI not detected"}).waitFor();
+      if(existing)await page.evaluate(()=>{window.inferenceQa.ownerInstalled=true;});
+      await role(page,"Set up local inference","link").press("Enter");
+      const slot=page.locator("#runtime-owner-setup"),panel=slot.getByRole("region",{name:"Runtime dependency check"});
+      assert.equal(await panel.count(),0,"Unchecked component does not offer runtime continuation.");
+      await role(slot,"Check this computer").press("Enter");
+      if(!existing){
+        await role(slot,"Install reviewed release").press("Enter");
+        await page.waitForFunction(()=>typeof window.inferenceQa.finishOwnerInstall==="function");
+        assert.equal(await panel.count(),0,"No runtime check before the install receipt.");
+        await fire(page,"finishOwnerInstall","installed");
+      }
+      const check=role(panel,"Check runtime dependencies"),next=role(panel,"Continue with checked runtime");
+      await check.waitFor();
+      assert.equal(await next.getAttribute("aria-disabled"),"true");
+      assert.deepEqual(await calls(page,"inference_runtime_dependencies"),[]);
+      await page.evaluate(()=>{window.inferenceQa.dependencyReceipt={
+        state:"missingRocmDependency",missingDependency:"libamdhip64.so.7"};});
+      await check.press("Enter");
+      await panel.getByRole("status").filter({hasText:"The loader could not find libamdhip64.so.7"}).waitFor();
+      assert.equal(await next.getAttribute("aria-disabled"),"true");
+      await next.press("Enter");
+      assert.equal(await page.evaluate(()=>location.hash),"#components");
+      await page.evaluate(()=>{window.inferenceQa.dependencyReceipt={state:"resolvedAtCheck",missingDependency:null};});
+      await role(panel,"Check runtime dependencies again").press("Enter");
+      await panel.getByRole("status").filter({hasText:"No model or GPU was tested"}).waitFor();
+      assert.equal(await next.getAttribute("aria-disabled"),"false");
+      assert.equal(await page.evaluate(()=>location.hash),"#components");
+      assert.deepEqual(await calls(page,"inference_runtime_dependencies"),Array(2).fill(["inference_runtime_dependencies",{channel:true}]));
+      await next.press("Enter");
+      await head(page,"Model marketplace").waitFor();
+      assert.equal((await calls(page,"inference_owner_install")).length,existing?0:1);
+      assert.deepEqual(await calls(page,"model_search"),[]);
+      assert.deepEqual(await calls(page,"inference_service_start"),[]);
+      assert.deepEqual(await calls(page,"open_host_terminal"),[]);
+    });
+  }
+  await test("owner-loader-check-does-not-follow-a-departed-inspector",{route:"overview",width:1200,cliAvailable:false},async({page})=>{
+    await page.locator("#connection-label").filter({hasText:"CLI not detected"}).waitFor();
+    await page.evaluate(()=>{window.inferenceQa.ownerInstalled=true;window.inferenceQa.holdDependency=true;});
+    await role(page,"Set up local inference","link").press("Enter");
+    const slot=page.locator("#runtime-owner-setup");
+    await role(slot,"Check this computer").press("Enter");
+    await role(slot,"Check runtime dependencies").press("Enter");
+    await page.waitForFunction(()=>!!window.inferenceQa.pendingDependency);
+    await page.locator('nav [data-route="overview"]').press("Enter");
+    await head(page,"Control room").waitFor();
+    const id=await page.evaluate(()=>{const pending=window.inferenceQa.pendingDependency;
+      pending.announce();return pending.id;});
+    await expectCalls(page,"inference_runtime_dependencies_cancel",1);
+    assert.deepEqual(await calls(page,"inference_runtime_dependencies_cancel"),[["inference_runtime_dependencies_cancel",{id}]]);
+    await page.evaluate(()=>{window.inferenceQa.pendingDependency.finish();window.inferenceQa.holdDependency=false;});
+    await role(page,"Set up local inference","link").press("Enter");
+    assert.equal(await role(slot,"Continue with checked runtime").count(),0);
+    await role(slot,"Check this computer").press("Enter");
+    const next=role(slot,"Continue with checked runtime");
+    await next.waitFor();
+    assert.equal(await next.getAttribute("aria-disabled"),"true");
+    assert.equal((await calls(page,"inference_runtime_dependencies")).length,1);
+    assert.deepEqual(await calls(page,"inference_service_start"),[]);
+  });
   await test("departing-owner-stop-never-revives-with-catalog-return",{route:"overview",width:1200},async({page})=>{
     const open=async(route,title)=>{
       await page.locator("nav [data-route="+route+"]").press("Enter");
