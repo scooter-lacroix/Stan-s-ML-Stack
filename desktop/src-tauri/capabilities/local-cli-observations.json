@@ -1,0 +1,8 @@
+{
+  "identifier": "local-cli-observations",
+  "description": "The local main Linux window may read bounded CLI-reported observation notebook pages. No save command, filesystem path, executable, target, or process authority.",
+  "local": true,
+  "windows": ["main"],
+  "platforms": ["linux"],
+  "permissions": ["allow-host-benchmark-history"]
+}

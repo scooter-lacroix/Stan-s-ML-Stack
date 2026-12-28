@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Rusty Stack
+Comment=Workstation studio for the Rusty Stack toolchain
+Exec=rusty-stack-desktop
+Icon=io.github.scooterlacroix.RustyStack
+Terminal=false
+Categories=Development;
+Keywords=ROCm;Machine Learning;GPU;CLI;

@@ -1,0 +1,8 @@
+{
+  "identifier": "local-training-data",
+  "description": "The bundled local main window may open a native single-file dataset chooser, validate and recheck the exact held dataset, and cancel or discard its review. No renderer-provided path, contents, training runtime, filesystem browsing API, copy, or network authority.",
+  "local": true,
+  "windows": ["main"],
+  "platforms": ["linux"],
+  "permissions": ["allow-training-data-select", "allow-training-data-recheck", "allow-training-data-cancel"]
+}

@@ -1,0 +1,296 @@
+name: Exact owner CPU backend 3a0ff2ec (one run)
+on:
+  pull_request:
+    types: [synchronize]
+    paths: ['.github/workflows/owner-cpu-3a0f-once.yml']
+
+# The repository, the history receipts, and the source are public.
+# No checkout token, package publication, or environment secrets.
+permissions: {}
+concurrency:
+  group: exact-owner-cpu-backend-3a0ff2ec
+  cancel-in-progress: false
+
+jobs:
+  owner-cpu-3a0f:
+    if: >-
+      github.event_name == 'pull_request' && github.event.action == 'synchronize' &&
+      github.run_attempt == '1' && github.repository_id == '969399116' &&
+      github.actor == 'scooter-lacroix' && github.actor_id == '47616017' &&
+      github.event.sender.id == 47616017 && github.event.pull_request.number == 50 &&
+      github.event.pull_request.draft == true && github.event.pull_request.state == 'open' &&
+      github.event.pull_request.head.repo.id == 969399116 &&
+      github.event.pull_request.base.repo.id == 969399116 &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.base.sha == 'cb29f70d4fdb8f0810289a772b090f402eb03dc3' &&
+      github.event.before == '3a0ff2ec9791b2f9213880fa4c61f990cbd593b5' &&
+      github.event.after == github.event.pull_request.head.sha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 42
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      SOURCE_SHA: '3a0ff2ec9791b2f9213880fa4c61f990cbd593b5'
+      MANIFEST_SHA256: '1a02bc5960a8074d77e2037e76888682ded942a83b801c60bdf2e67f7b921138'
+    steps:
+      - name: Require the owner, the one live run, and a fresh run-specific claim
+        timeout-minutes: 5
+        env:
+          STANDARD_HOSTED: ${{ runner.environment }}
+        shell: bash
+        run: |
+          python3 -B -I - <<'PY'
+          import datetime
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import re
+          import shutil
+          import time
+          import urllib.parse
+          import urllib.request
+
+          REPO = "scooter-lacroix/Stan-s-ML-Stack"
+          API_REPO = "https://api.github.com/repos/" + REPO
+          REPO_ID, OWNER_ID = 969399116, 47616017
+          OWNER, PR = "scooter-lacroix", 50
+          BASE = "cb29f70d4fdb8f0810289a772b090f402eb03dc3"
+          SOURCE = "3a0ff2ec9791b2f9213880fa4c61f990cbd593b5"
+          BRANCH = "feat/rusty-stack-desktop"
+          WORKFLOW = ".github/workflows/owner-cpu-3a0f-once.yml"
+          FOCUS_TREE = "3010c2bd55317ac9e1a545b34c39417ca3614b85"
+          FOCUS_PATHS = {"desktop/ui/app.css", "desktop/ui/app.mjs", "desktop/tests/ui/route-focus.mjs"}
+          PRIOR_RUN = 47080681564
+          REQUIRED_JOBS = {144163490523, 144163490528, 144163490688}
+          MIN_FREE = 10 * 1024**3
+          CLAIM_PREFIX = "Run only this CPU-only Rusty Stack backend proof:"
+          MAX_BYTES = 512 * 1024
+
+          class Blocked(Exception):
+              pass
+
+          def require(condition, reason):
+              if not condition:
+                  raise Blocked(reason)
+
+          def person(data):
+              return isinstance(data, dict) and data.get("id") == OWNER_ID and data.get("login") == OWNER
+
+          def repository(data):
+              return (data.get("id") == REPO_ID and data.get("full_name") == REPO
+                      and data.get("private") is False and person(data["owner"]))
+
+          def pull_matches(pull, head):
+              return (
+                  pull.get("number") == PR and pull.get("state") == "open"
+                  and pull.get("draft") is True and person(pull["user"])
+                  and repository(pull["head"]["repo"]) and repository(pull["base"]["repo"])
+                  and pull["head"]["ref"] == BRANCH and pull["head"]["sha"] == head
+                  and pull["base"]["ref"] == "main" and pull["base"]["sha"] == BASE
+              )
+
+          def check_event(event, env):
+              head = event.get("after", "")
+              require(re.fullmatch(r"[0-9a-f]{40}", head) and head != SOURCE
+                      and env.get("SOURCE_SHA") == SOURCE
+                      and env.get("GITHUB_EVENT_NAME") == "pull_request"
+                      and env.get("GITHUB_RUN_ATTEMPT") == "1"
+                      and env.get("GITHUB_REPOSITORY") == REPO
+                      and env.get("GITHUB_REPOSITORY_ID") == str(REPO_ID)
+                      and env.get("GITHUB_ACTOR") == OWNER
+                      and env.get("GITHUB_ACTOR_ID") == str(OWNER_ID)
+                      and event.get("action") == "synchronize"
+                      and event.get("before") == SOURCE and event.get("number") == PR
+                      and repository(event["repository"]) and person(event["sender"])
+                      and pull_matches(event["pull_request"], head), "event-boundary")
+              rid = env.get("GITHUB_RUN_ID", "")
+              require(re.fullmatch(r"[1-9][0-9]{0,19}", rid), "run-id")
+              return head, int(rid)
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  raise Blocked("metadata-redirect")
+
+          def api(path, query=None):
+              url = API_REPO + path
+              if query:
+                  url += "?" + urllib.parse.urlencode(query)
+              req = urllib.request.Request(url, headers={
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2026-03-10",
+              })
+              opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+              try:
+                  with opener.open(req, timeout=8) as response:
+                      require(response.status == 200 and not response.headers.get("Link"),
+                              "metadata-response")
+                      remaining = response.headers.get("X-RateLimit-Remaining", "")
+                      require(remaining.isdecimal() and int(remaining) > 0, "metadata-rate-limit")
+                      data = response.read(MAX_BYTES + 1)
+                      require(0 < len(data) <= MAX_BYTES, "metadata-size")
+                      return json.loads(data)
+              except (OSError, ValueError):
+                  raise Blocked("metadata-unavailable") from None
+
+          def current_run(get, run_id, head):
+              run = get(f"/actions/runs/{run_id}")
+              workflow_id = run.get("workflow_id")
+              require(run.get("id") == run_id and run.get("event") == "pull_request"
+                      and run.get("run_attempt") == 1 and run.get("head_sha") == head
+                      and run.get("head_branch") == BRANCH and run.get("path") == WORKFLOW
+                      and run.get("status") == "in_progress"
+                      and person(run["actor"]) and person(run["triggering_actor"])
+                      and repository(run["repository"]) and repository(run["head_repository"])
+                      and type(workflow_id) is int and workflow_id > 0, "run-identity")
+              return workflow_id, run["created_at"]
+
+          def one_run(get, workflow_id, run_id, head):
+              ledger = get(f"/actions/workflows/{workflow_id}/runs", {"per_page": 20})
+              runs = ledger["workflow_runs"]
+              require(ledger.get("total_count") == 1 and len(runs) == 1
+                      and runs[0].get("id") == run_id and runs[0].get("head_sha") == head
+                      and runs[0].get("run_attempt") == 1, "run-already-used-or-unverified")
+
+          def check_launcher(get, head):
+              launch = get(f"/commits/{head}")
+              parents = launch["parents"]
+              files = launch["files"]
+              require(launch.get("sha") == head and len(parents) == 1
+                      and len(files) == 1 and files[0].get("filename") == WORKFLOW
+                      and files[0].get("status") == "added", "launcher-diff")
+              focus = parents[0]["sha"]
+              require(re.fullmatch(r"[0-9a-f]{40}", focus), "launcher-parent")
+              commit = get(f"/commits/{focus}")
+              require(commit.get("sha") == focus and commit["parents"][0]["sha"] == SOURCE
+                      and len(commit["parents"]) == 1
+                      and commit["commit"]["tree"]["sha"] == FOCUS_TREE
+                      and {file["filename"] for file in commit["files"]} == FOCUS_PATHS
+                      and len(commit["files"]) == len(FOCUS_PATHS), "reviewed-focus-parent")
+
+          def prerequisite_jobs(get):
+              data = get(f"/actions/runs/{PRIOR_RUN}/attempts/1/jobs", {"per_page": 100})
+              jobs = data["jobs"]
+              require(data.get("total_count") == len(jobs) <= 100, "prerequisite-coverage")
+              found = [j for j in jobs if j.get("id") in REQUIRED_JOBS]
+              require(len(found) == len(REQUIRED_JOBS)
+                      and {j["id"] for j in found} == REQUIRED_JOBS
+                      and all(j.get("head_sha") == SOURCE and j.get("run_attempt") == 1
+                              and j.get("run_id") == PRIOR_RUN and j.get("status") == "completed"
+                              and j.get("conclusion") == "success" for j in found),
+                      "prerequisites-not-proven")
+
+          def exact_claim(head, run_id):
+              return (f"{CLAIM_PREFIX} source `{SOURCE}`, launcher `{head}`, "
+                      f"GitHub run `{run_id}`, attempt 1.")
+
+          def github_time(value):
+              require(re.fullmatch(r"[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z", value),
+                      "metadata-time")
+              return datetime.datetime.fromisoformat(value)
+
+          def check_claim(comments, head, run_id, created_at, now):
+              require(type(comments) is list and len(comments) <= 20, "claim-coverage")
+              owner_claims = [c for c in comments
+                              if person(c["user"]) and c.get("author_association") == "OWNER"
+                              and c["body"].startswith(CLAIM_PREFIX)]
+              if not owner_claims:
+                  return None
+              require(len(owner_claims) == 1, "ambiguous-claim")
+              claim = owner_claims[0]
+              timestamp = github_time(claim["created_at"])
+              claim_id = claim.get("id")
+              require(type(claim_id) is int and claim_id > 0
+                      and claim.get("issue_url") == API_REPO + f"/issues/{PR}"
+                      and claim.get("performed_via_github_app") is None
+                      and claim["body"] == exact_claim(head, run_id)
+                      and claim["updated_at"] == claim["created_at"]
+                      and github_time(created_at) <= timestamp <= now
+                      and now - timestamp <= datetime.timedelta(minutes=10), "wrong-or-stale-claim")
+              return claim_id
+
+          def await_claim(get, head, run_id, created_at):
+              deadline = time.monotonic() + 240
+              while time.monotonic() < deadline:
+                  comments = get(f"/issues/{PR}/comments", {"since": created_at, "per_page": 20})
+                  require(time.monotonic() < deadline, "claim-deadline")
+                  claim_id = check_claim(comments, head, run_id, created_at,
+                                         datetime.datetime.now(datetime.timezone.utc))
+                  if claim_id is not None:
+                      return claim_id
+                  # Only a successful, complete "no claim yet" response can
+                  # wait. Failed metadata is never retried.
+                  time.sleep(min(15, max(0, deadline - time.monotonic())))
+              raise Blocked("claim-not-received")
+
+          def main():
+              env = os.environ
+              event_path = Path(env["GITHUB_EVENT_PATH"])
+              require(event_path.stat().st_size <= MAX_BYTES, "event-size")
+              event = json.loads(event_path.read_bytes())
+              head, run_id = check_event(event, env)
+              stock = platform.freedesktop_os_release()
+              require(env.get("STANDARD_HOSTED") == "github-hosted"
+                      and stock.get("ID") == "ubuntu" and stock.get("VERSION_ID") == "24.04"
+                      and platform.machine() == "x86_64" and os.getuid() == os.geteuid() != 0
+                      and not Path("/dev/kfd").exists() and not Path("/dev/dri").exists()
+                      and len(os.sched_getaffinity(0)) >= 2
+                      and shutil.disk_usage(env["RUNNER_TEMP"]).free >= MIN_FREE, "stock-host-and-disk")
+              workflow_id, created_at = current_run(api, run_id, head)
+              github_time(created_at)
+              one_run(api, workflow_id, run_id, head)
+              check_launcher(api, head)
+              prerequisite_jobs(api)
+              claim_id = await_claim(api, head, run_id, created_at)
+              require(pull_matches(api(f"/pulls/{PR}"), head), "live-pr-changed")
+              require(current_run(api, run_id, head) == (workflow_id, created_at), "live-run-changed")
+              one_run(api, workflow_id, run_id, head)
+              latest = api(f"/issues/comments/{claim_id}")
+              require(check_claim([latest], head, run_id, created_at,
+                                  datetime.datetime.now(datetime.timezone.utc)) == claim_id,
+                      "live-claim-changed")
+              print("Exact owner, run claim and earlier prerequisites verified.")
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Blocked as why:
+                  raise SystemExit("Owner CPU proof blocked: " + str(why)) from None
+              except (OSError, KeyError, IndexError, TypeError, ValueError, AttributeError):
+                  raise SystemExit("Owner CPU proof blocked: invalid metadata or host") from None
+          PY
+      - name: Prepare the exact public engine source and release toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          checkout="$RUNNER_TEMP/owner-cpu-immutable-source"
+          mkdir "$checkout"
+          export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          git -C "$checkout" init -q
+          git -C "$checkout" -c http.followRedirects=false fetch --quiet --depth=1 --no-tags --no-recurse-submodules \
+            https://github.com/scooter-lacroix/Stan-s-ML-Stack.git "$SOURCE_SHA"
+          test "$(git -C "$checkout" rev-parse --verify FETCH_HEAD)" = "$SOURCE_SHA"
+          git -C "$checkout" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$checkout" rev-parse --verify HEAD)" = "$SOURCE_SHA"
+          test -z "$(git -C "$checkout" status --porcelain --untracked-files=normal)"
+          printf '%s  %s\n' "$MANIFEST_SHA256" "$checkout/desktop/packaging/qa/owner-cpu-manifest.json" \
+            | sha256sum -c --status
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Run only the unchanged one-shot backend witness
+        id: cpu
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          checkout="$RUNNER_TEMP/owner-cpu-immutable-source"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/owner-cpu-rust-target"
+          python3 -B "$checkout/desktop/packaging/qa/owner-cpu-run.py" \
+            --approval "$MANIFEST_SHA256" --head "$SOURCE_SHA" --checkout "$checkout" \
+            --work-parent "$RUNNER_TEMP" --evidence "$RUNNER_TEMP/owner-cpu-3a0f-result.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && (steps.cpu.outcome == 'success' || steps.cpu.outcome == 'failure')
+        with:
+          name: owner-runtime-cpu-only-3a0ff2ec
+          path: ${{ runner.temp }}/owner-cpu-3a0f-result.json
+          if-no-files-found: warn
+          retention-days: 3

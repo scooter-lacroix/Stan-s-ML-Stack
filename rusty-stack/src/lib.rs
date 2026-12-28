@@ -60,6 +60,8 @@ pub mod test_support {
 
 #[cfg(feature = "tui")]
 pub mod app;
+#[cfg(feature = "tui")]
+pub mod install_options;
 
 #[cfg(feature = "tui")]
 pub mod widgets;
@@ -97,6 +99,15 @@ pub fn set_repo_root(scripts_dir: &str) {
 /// event loop, and cleanup.
 #[cfg(feature = "tui")]
 pub fn run_tui() -> anyhow::Result<()> {
+    run_tui_with_install_options(install_options::InstallOptions::default())
+}
+
+/// Open the same installer with reviewed defaults for just this invocation.
+#[cfg(feature = "tui")]
+pub fn run_tui_with_install_options(
+    options: install_options::InstallOptions,
+) -> anyhow::Result<()> {
+    options.validate().map_err(anyhow::Error::msg)?;
     use crate::app::App;
     use crossterm::execute;
     use crossterm::terminal::{
@@ -141,7 +152,7 @@ pub fn run_tui() -> anyhow::Result<()> {
 
     let scripts_dir = detect_scripts_dir();
     set_repo_root(&scripts_dir);
-    let mut app = App::new(scripts_dir);
+    let mut app = App::with_install_options(scripts_dir, options);
 
     let tick_rate = Duration::from_millis(100);
     let mut last_tick = Instant::now();

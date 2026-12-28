@@ -18,53 +18,10 @@ use std::path::Path;
 // Public Types
 // ===========================================================================
 
-/// Linux distribution family classification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DistroFamily {
-    Debian,
-    Arch,
-    Rhel,
-    Suse,
-    Unknown,
-}
-
-impl DistroFamily {
-    /// Human-readable label.
-    pub fn label(self) -> &'static str {
-        match self {
-            DistroFamily::Debian => "debian",
-            DistroFamily::Arch => "arch",
-            DistroFamily::Rhel => "rhel",
-            DistroFamily::Suse => "suse",
-            DistroFamily::Unknown => "unknown",
-        }
-    }
-}
-
-/// Known package managers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum PackageManager {
-    Apt,
-    Pacman,
-    Dnf,
-    Yum,
-    Zypper,
-    Unknown,
-}
-
-impl PackageManager {
-    /// Human-readable label.
-    pub fn label(self) -> &'static str {
-        match self {
-            PackageManager::Apt => "apt",
-            PackageManager::Pacman => "pacman",
-            PackageManager::Dnf => "dnf",
-            PackageManager::Yum => "yum",
-            PackageManager::Zypper => "zypper",
-            PackageManager::Unknown => "unknown",
-        }
-    }
-}
+// Keep public detection types at their existing API path, but share the
+// classification and source-directory mapping with the Desktop engine.
+use super::distro_classification::{classify_distro_family, default_package_manager};
+pub use super::distro_classification::{DistroFamily, PackageManager};
 
 /// Complete distribution information detected from the system.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -168,13 +125,7 @@ pub fn detect_package_manager(info: &DistroInfo) -> PackageManager {
     }
 
     // Family-based detection
-    match info.family {
-        DistroFamily::Debian => PackageManager::Apt,
-        DistroFamily::Arch => PackageManager::Pacman,
-        DistroFamily::Rhel => PackageManager::Dnf,
-        DistroFamily::Suse => PackageManager::Zypper,
-        DistroFamily::Unknown => PackageManager::Unknown,
-    }
+    default_package_manager(info.family)
 }
 
 /// Parse a key-value file (like `/etc/os-release`) into a map.
@@ -247,45 +198,6 @@ fn parse_lsb_release(info: &mut DistroInfo) -> bool {
     info.codename = map.get("DISTRIB_CODENAME").cloned().unwrap_or_default();
 
     !info.id.is_empty()
-}
-
-/// Determine the distro family from the distro ID and ID_LIKE fields.
-fn classify_distro_family(id: &str, id_like: &str) -> DistroFamily {
-    let id_lower = id.to_lowercase();
-    let id_like_lower = id_like.to_lowercase();
-
-    // Direct ID matches
-    match id_lower.as_str() {
-        "debian" | "ubuntu" | "linuxmint" | "pop" | "elementary" | "kali" | "mx" | "devuan"
-        | "raspbian" => return DistroFamily::Debian,
-        "arch" | "manjaro" | "cachyos" | "endeavouros" | "garuda" | "arco" | "artix"
-        | "rebornos" => return DistroFamily::Arch,
-        "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "ol" | "oracle" | "scientific"
-        | "centos-stream" => return DistroFamily::Rhel,
-        "opensuse-leap" | "opensuse-tumbleweed" | "opensuse" | "sles" | "suse" | "sle" => {
-            return DistroFamily::Suse
-        }
-        _ => {}
-    }
-
-    // ID_LIKE matches
-    if id_like_lower.contains("debian") || id_like_lower.contains("ubuntu") {
-        return DistroFamily::Debian;
-    }
-    if id_like_lower.contains("arch") {
-        return DistroFamily::Arch;
-    }
-    if id_like_lower.contains("fedora")
-        || id_like_lower.contains("rhel")
-        || id_like_lower.contains("centos")
-    {
-        return DistroFamily::Rhel;
-    }
-    if id_like_lower.contains("suse") {
-        return DistroFamily::Suse;
-    }
-
-    DistroFamily::Unknown
 }
 
 /// Check if a distro ID is a known rolling release.

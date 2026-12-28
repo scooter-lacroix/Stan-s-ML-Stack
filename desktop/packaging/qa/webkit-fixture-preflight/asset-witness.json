@@ -1,0 +1,312 @@
+{
+  "commit": "0ce88f68eb70acf97c1667c8733587e68d138b4d",
+  "tree": "0251c7577dfde7d6c7ce560db8c2c7c15fedf105",
+  "files": [
+    {
+      "path": "desktop/tests/ui/smoke.mjs",
+      "sha": "b877566c076768ac492d0ad15eba9552ce1b57d1",
+      "size": 117258,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/advanced-install.css",
+      "sha": "4dfedcd2ce1b9d15b48ce633ff54997e355d2ba4",
+      "size": 3620,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/advanced-install.mjs",
+      "sha": "6acc46cb12ff0b3bd963c0eaee1d26c6eb2fcb47",
+      "size": 10462,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/app.css",
+      "sha": "24cb95caf48d1e5b124789a60bc617ce3530f58d",
+      "size": 38761,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/app.mjs",
+      "sha": "aa234a0d0111472088c192589ac2ded9d6e2ccf6",
+      "size": 80350,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/checks-view.mjs",
+      "sha": "4ffee333bbf3a6b920f010722b986c4ec18e0bf1",
+      "size": 7284,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/core-inventory.mjs",
+      "sha": "45448670992b796656d7f0100612fd22ac6f28f0",
+      "size": 5890,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/core-python-workspace.mjs",
+      "sha": "ae40dc09bb944d80e1c99ea5647267bbd2a78fde",
+      "size": 13691,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/first-answer-runtime-check.mjs",
+      "sha": "5b948e4c3f1c36bf3fd68602ba20dfe169a64a62",
+      "size": 7287,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/first-answer.mjs",
+      "sha": "587c6ce6ec286fefe4fce4eb71ed007d2fb7d633",
+      "size": 7875,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/frame-diagnostics.mjs",
+      "sha": "c3c8b1bc730f760e252648c8b8740ee1cf9179ef",
+      "size": 15883,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/frame-timing.mjs",
+      "sha": "2fc11cd3d3c092e4b455d9915ae916e62bd0839a",
+      "size": 9008,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/host-plan.mjs",
+      "sha": "08072e5702cdef228313a2c327d37ea91e8c4151",
+      "size": 1760,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/index.html",
+      "sha": "4e2b7f34a86ccd4d0da2c52381d3c1d4d7729826",
+      "size": 2969,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/inference-chat-archive.mjs",
+      "sha": "b45c73cb0d110485cf0cb0fec3d654a7b6cbde37",
+      "size": 3257,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/inference-chat-context.mjs",
+      "sha": "ee1625bcb3d619aede1ee79118508cad561a1ad0",
+      "size": 20117,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/inference-chat-wire.mjs",
+      "sha": "0bcf3cdf7a3b0103f379fd51344e3c00c0ab0876",
+      "size": 1207,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/inference-eval.mjs",
+      "sha": "edb5be0507cb1eb5357884aaf4567f2c624148ed",
+      "size": 42727,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/inference-playground.css",
+      "sha": "e913cd66df887197e4706c7389871df03e968a07",
+      "size": 7250,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/inference-playground.mjs",
+      "sha": "802c4de1d2124986034c7f2dc57d43b372dd4fc5",
+      "size": 43387,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/inference-presets.mjs",
+      "sha": "8165387f71ec6dc746d98a331023b2e49a10478f",
+      "size": 10057,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/inference-prompt-format.mjs",
+      "sha": "735218d21a272b35462b0b73a802c0046920eeae",
+      "size": 2166,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/inference-services.css",
+      "sha": "e85873bdfac12020154fc9b68306d99baabcf3d6",
+      "size": 8431,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/inference-services.mjs",
+      "sha": "03c0e236a6b26705bfc826c4a79a8671cc474307",
+      "size": 98371,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/inference-session-routes.mjs",
+      "sha": "2c6f6733d64b348485dce75a353f2d53885f7449",
+      "size": 6328,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/inference-tuning.css",
+      "sha": "5f7ea350bf5c731f5d429b72ddb96389073cf95e",
+      "size": 3849,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/inference-tuning.mjs",
+      "sha": "89a140acc3ee1f9ad9c847a260541822a297561b",
+      "size": 58012,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/library-view.mjs",
+      "sha": "16c792bebd2668b86510b9cb75c4eddeed7efbd6",
+      "size": 12827,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/library.css",
+      "sha": "7e8dfc93a076df7adf1d60c6774f103757f311ed",
+      "size": 7173,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/local-serve.mjs",
+      "sha": "1121a30ef22eaf3c3f26d5cfe5c6cd6b5acc037b",
+      "size": 29538,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/mark.svg",
+      "sha": "4f224ab49e0014583233b8b43f98dd815dd93956",
+      "size": 206,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/model-catalog.css",
+      "sha": "ffd676e0523f1258ff0020f79ca3f0ef5574efa7",
+      "size": 9450,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/model-catalog.mjs",
+      "sha": "f5ccf30926ede779a2e3c157274b653fa07c1ce5",
+      "size": 71105,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/model-compare.mjs",
+      "sha": "2404ea0c3a98cb9df70bf43391c36b07ec7b235f",
+      "size": 7105,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/model-routes.mjs",
+      "sha": "948cee318b3c86b912e4250c243fa389f1406547",
+      "size": 6947,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/operations-view.mjs",
+      "sha": "12dcff82304b57050440196797d845d00c1f9e0f",
+      "size": 39679,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/operations.css",
+      "sha": "78fee79de6a86851fa22ebb465172c85c8ae9549",
+      "size": 7241,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/preferences.css",
+      "sha": "cbb746fb12c1e9a77a7b4cee0f8c786cd1494513",
+      "size": 2736,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/preferences.mjs",
+      "sha": "435b9394ae17a986e4b35380b7958ca7c66dc880",
+      "size": 19937,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/presentation.mjs",
+      "sha": "0bd283226dcb574b12e85c2d8705a3d4a82f19d5",
+      "size": 32577,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/reports.mjs",
+      "sha": "4f6aae9e2f8b32a3109074a82bb162127a6572cc",
+      "size": 5382,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/rocm-dependency-plan.mjs",
+      "sha": "7e4e3be6e714e62f3190f0289e36ac5164bff391",
+      "size": 17456,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/runtime-dependency-probe.mjs",
+      "sha": "d4efcc6312a6f41db060d8af336624f13e7cacfb",
+      "size": 2503,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/runtime-owner.mjs",
+      "sha": "6d82f00c52c5404ff1c17ff9a97281b3d6a303e9",
+      "size": 9078,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/temporal-controls.mjs",
+      "sha": "966cc9f548147251297592e5f837a38e07b1444a",
+      "size": 4389,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/terminal-review.mjs",
+      "sha": "19a428ed759cd62a4a9ead0b1a9073901d39fe4c",
+      "size": 8074,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/text.mjs",
+      "sha": "d3f01d60c625c4b1f8eb6c2007940b7253ad248e",
+      "size": 171,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/training-data.mjs",
+      "sha": "a755a02964545b0e2736556eb3b18f337fc4ee4e",
+      "size": 9319,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/windows-native.mjs",
+      "sha": "b8a91202527ddd99d695467be0f6a628a3a8f412",
+      "size": 76363,
+      "mode": "100644"
+    },
+    {
+      "path": "desktop/ui/workbench.mjs",
+      "sha": "a9720b03266b1689e316ecb60611c19aede0fe04",
+      "size": 11190,
+      "mode": "100644"
+    },
+    {
+      "path": "rusty-stack/src/core/fixtures/baseline_manifest.json",
+      "sha": "b0973f228fc981ed0a7010e0b967775fd73573d9",
+      "size": 4257,
+      "mode": "100644"
+    }
+  ]
+}

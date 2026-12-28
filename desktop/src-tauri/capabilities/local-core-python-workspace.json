@@ -1,0 +1,18 @@
+{
+  "identifier": "local-core-python-workspace",
+  "description": "The main Linux window may inspect fixed Core metadata and review and prepare the fixed named per-user Python workspace with offline Python inputs or the explicitly reviewed, fixed official MPI4Py wheel. No system MPI package is installed. It cannot choose an executable, command, name, environment or destination.",
+  "local": true,
+  "windows": [
+    "main"
+  ],
+  "platforms": [
+    "linux"
+  ],
+  "permissions": [
+    "allow-core-component-inventory",
+    "allow-core-python-workspace-review",
+    "allow-core-python-workspace-prepare",
+    "allow-core-python-workspace-cancel",
+    "allow-core-python-workspace-discard"
+  ]
+}

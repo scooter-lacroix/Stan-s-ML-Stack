@@ -1,0 +1,40 @@
+{
+  "url": "https://stable.repo.amd.com/rocm/core/tarball/therock-dist-windows-multiarch-10.2.0.tar.gz",
+  "bytes": 5617984006,
+  "sha256": "cac6dc4b98cd22308b3a98fb2a19015e895693b90f7a7c51cf943a228130518a",
+  "vendor_object_version": "N_dvUwjfBKh4BIBKU3lbSt2kmKk6NT.f",
+  "memberCount": 17177,
+  "expandedBytes": 16333916110,
+  "types": {
+    "b'5'": 919,
+    "b'0'": 16258
+  },
+  "critical": {
+    ".info/version": {
+      "bytes": 8,
+      "sha256": "8b5969cf20acfa2ba9f3ebf72ec0f6bc2478cd3b08d7bee4ee37259c83479107"
+    },
+    "bin/amdhip64_7.dll": {
+      "bytes": 17362896,
+      "sha256": "5d88a505027b6a5b1c1ea4d4a76b7a9fa4c866a238679d20bee923f78ed38232"
+    },
+    "bin/hipInfo.exe": {
+      "bytes": 35280,
+      "sha256": "3e65d379e0a4f8e61feb4bf33a06c42be5f679640c962315cfda819a94503ccd"
+    },
+    "bin/rocm_kpack.dll": {
+      "bytes": 193488,
+      "sha256": "453b5d4344996b3629eb431d7f89276344dd34a5b94224de61be60d256227e9a"
+    }
+  },
+  "abnormalNames": [],
+  "links": [],
+  "longestPath": 144,
+  "seconds": 503,
+  "hipVersionHeader": {
+    "bytes": 426,
+    "sha256": "fc60b51aae84626428a24d29fdfd0e6330774118291d5c1d6bf21ad0f087812d"
+  },
+  "independentOriginPasses": 2,
+  "signatureScope": "Archive SHA-256 was independently calculated from AMD's HTTPS origin; not a vendor-published cryptographic archive signature."
+}

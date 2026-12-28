@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "suite": "noble",
+  "rocmRelease": "7.2.1",
+  "amdKeyFingerprint": "CA8BB4727A47B4D09B4EE8969386B48A1A693C5C",
+  "amdKeySha256": "2de99e2354646a90d9903e2a669fc4e36b02c1bbff7075c481e12d7edab2c88b",
+  "amdIndexBytes": 61330,
+  "amdIndexSha256": "739224fb69cef365b96e96699073e84f066d2d8a8547273bebbca17712dc38cc",
+  "minimumFreeBytes": 10737418240,
+  "packages": [
+    ["hipblaslt", "1.2.2", 1613836012, 4872664, "334e6b2c2c779517740a31b884efb0f86db7dc0d781a0fce688da26d1ff2f458"],
+    ["rocsolver", "3.32.0", 767998096, 1694806, "a59fe733f0b5953d2b2704feb21520c55f329fef7f4a368f1cdc2e9f9efa53b2"],
+    ["rocblas", "5.2.0", 164793360, 763928, "b02c03d59cadb428e20142d1765664dda4c852720d158d40e9d2781781b196ef"],
+    ["comgr", "3.0.0", 40334664, 469139, "237aa75c2bd9f1c23532b5c0681e0ef01c45bff607fdf314b05bc0cca44e5087"],
+    ["hip-runtime-amd", "7.2.53211", 9959856, 83859, "e94b1466208e91ddee85db475658113c71db565fee6f3f39e973ab2b6c1552d8"],
+    ["hsa-rocr", "1.18.0", 912124, 13901, "3485899502a1ca8b058a4ae35890f8c7713625aebe0fb6938ff7fe3921d64b30"],
+    ["roctracer", "4.1.70201", 294240, 1705, "4f99f047ee429a591b40a6c41909cadc28d22eedf5066a98cc29336d3a15bfbf"],
+    ["rocprofiler-register", "0.6.0", 194264, 1809, "4c1d580f4dbe456b98c1965fc0c575a113f463a10055186d2bb5c5a92e6eaefd"],
+    ["hipblas", "3.2.0", 118160, 1780, "117363fb1cd6a5885e2ff81ee8816c2aaed5c226c72cb962cb45ac11cac2f6d8"],
+    ["rocm-core", "7.2.1", 29140, 303, "d25ef0c49da9af08fb5b3d9c05ea16369a62ddb54428cdc3518c078474d45d1a"],
+    ["rocminfo", "1.0.0", 22708, 107, "fecfd9b9f113c85b8bbf9c71fa7169fac1819a5004f03ccd883f4c969a540346"]
+  ],
+  "fork": {
+    "revision": "8317454b64456fd372b21f6218f435376578b49c",
+    "bytes": 44403219,
+    "sha256": "2a72d51c7a251d8d5c9c4f8085da0874f5981096932b8ad09aae95ac0fec31a7"
+  },
+  "model": {
+    "repo": "julienkay/tiny-random-LlamaForCausalLM-GGUF",
+    "revision": "94855b6a30056740ce288c15db6a97a57542c769",
+    "name": "model-q8_0.gguf",
+    "bytes": 3461920,
+    "sha256": "35a449b0b4ec527086feb7e80fb65d2425449182631530eda39737162d36f317",
+    "license": "apache-2.0"
+  }
+}

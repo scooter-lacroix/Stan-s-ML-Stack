@@ -1,0 +1,25 @@
+.preferences-layout{display:grid;max-inline-size:70rem;margin-inline:0;border-block-end:1px solid var(--line)}
+.preferences-group{display:grid;grid-template-columns:minmax(12rem,.72fr) minmax(0,1.35fr);gap:clamp(.78rem,2.8vw,2rem);padding:clamp(1rem,1.9vw,1.55rem) 0;align-items:start;background:transparent;border:0;border-block-start:1px solid var(--line);border-radius:0}
+.preferences-group:first-child{border-block-start:2px solid var(--red-solid)}
+.preferences-copy h2,.preferences-review h2{font-size:1.08rem}
+.preferences-copy p,.preferences-field p,.preferences-review p,.preferences-status{color:var(--muted);margin:.35rem 0 0;overflow-wrap:anywhere}
+.preferences-fields,.preferences-field{display:grid;gap:.4rem;min-inline-size:0}
+.preferences-fields{gap:.9rem}
+.preferences-field label{color:var(--ink);font-weight:650}
+.preferences-field p{font-size:.81rem;margin:0}
+.preferences-field :is(select,input){inline-size:100%;max-inline-size:37rem;min-block-size:2.6rem;margin:0;padding:.43rem .63rem;border:1px solid #716766;border-radius:5px;background:var(--bg);color:var(--ink)}
+.preferences-field:has(>select){position:relative;max-inline-size:37rem}
+.preferences-field>select{appearance:none;padding-inline-end:2rem}
+.preferences-field:has(>select)::after{content:"";position:absolute;pointer-events:none;inline-size:.46rem;block-size:.46rem;inset-inline-end:.88rem;inset-block-end:1.17rem;border-inline-end:1px solid currentColor;border-block-end:1px solid currentColor;transform:rotate(45deg);color:var(--ink)}
+.preferences-field:has(>select:disabled)::after{color:var(--subtle)}
+.preferences-field button{justify-self:start}
+.preferences-field[hidden]{display:none}
+.preferences-value{margin:0;overflow-wrap:anywhere}
+.preferences-review{display:grid;gap:.6rem;padding:clamp(1rem,2.4vw,1.6rem)}
+.preferences-status{min-block-size:1.5em}
+@media(max-width:760px){.preferences-group{grid-template-columns:1fr;gap:.75rem}}
+:root[data-preference-motion="reduced"] *,
+:root[data-preference-motion="reduced"] *::before,
+:root[data-preference-motion="reduced"] *::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}
+:root[data-preference-report-wrap="scroll"] [data-report-stream] pre.output{white-space:pre;overflow-wrap:normal;overflow-x:auto}
+@media(forced-colors:active){.preferences-copy p,.preferences-field p,.preferences-review p,.preferences-status{color:CanvasText}.preferences-group{background:Canvas;border-color:CanvasText}.preferences-group:first-child{border-block-start-color:Highlight}.preferences-field :is(select,input){background:Field;color:FieldText;border-color:FieldText}.preferences-field>select{appearance:auto}.preferences-field:has(>select)::after{display:none}}

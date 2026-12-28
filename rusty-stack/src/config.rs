@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Python backend for managed environments.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -93,6 +93,15 @@ pub struct InstallerConfig {
 
 impl InstallerConfig {
     pub fn load_or_default(scripts_dir: &str) -> Result<Self> {
+        Self::load(scripts_dir, false)
+    }
+
+    #[cfg(feature = "tui")]
+    pub(crate) fn load_for_install_review(scripts_dir: &str) -> Result<Self> {
+        Self::load(scripts_dir, true)
+    }
+
+    fn load(scripts_dir: &str, reviewed: bool) -> Result<Self> {
         let config_path = config_file_path()?;
         let log_dir = config_path
             .parent()
@@ -106,10 +115,16 @@ impl InstallerConfig {
             config_path.clone(),
         );
 
-        if config_path.exists() {
+        let existing = if reviewed {
+            read_reviewed_config(&config_path)?
+        } else if config_path.exists() {
             let raw = fs::read_to_string(&config_path).context("Failed to read config file")?;
-            let value: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
-            config.apply_from_value(&value);
+            Some(serde_json::from_str(&raw).unwrap_or_else(|_| json!({})))
+        } else {
+            None
+        };
+        if let Some(ref value) = existing {
+            config.apply_from_value(value);
         } else {
             // Only try to save if we can, but don't crash if we can't
             let _ = config.save(None);
@@ -119,6 +134,14 @@ impl InstallerConfig {
     }
 
     pub fn save(&self, existing: Option<Value>) -> Result<()> {
+        self.save_preserving(existing, |_| false)
+    }
+
+    pub(crate) fn save_preserving(
+        &self,
+        existing: Option<Value>,
+        preserve: impl Fn(&str) -> bool,
+    ) -> Result<()> {
         if let Some(parent) = self.config_path.parent() {
             fs::create_dir_all(parent).context("Failed to create config directory")?;
         }
@@ -142,10 +165,19 @@ impl InstallerConfig {
         user_prefs["theme"] = json!(self.theme);
         user_prefs["performance_profile"] = json!(self.performance_profile);
         user_prefs["python_backend"] = json!(self.python_backend);
-        user_prefs["vllm_version_lag"] = json!(self.vllm_version_lag);
-        user_prefs["vllm_version_min_age_days"] = json!(self.vllm_version_min_age_days);
-        user_prefs["onnx_install_method"] = json!(self.onnx_install_method);
-        user_prefs["onnx_version"] = json!(self.onnx_version);
+        for (key, current) in [
+            ("vllm_version_lag", json!(self.vllm_version_lag)),
+            (
+                "vllm_version_min_age_days",
+                json!(self.vllm_version_min_age_days),
+            ),
+            ("onnx_install_method", json!(self.onnx_install_method)),
+            ("onnx_version", json!(self.onnx_version)),
+        ] {
+            if !preserve(key) {
+                user_prefs[key] = current;
+            }
+        }
         value["user_preferences"] = user_prefs;
 
         fs::write(&self.config_path, serde_json::to_string_pretty(&value)?)
@@ -268,11 +300,40 @@ fn normalize_install_method(input: &str) -> String {
     }
 }
 
-pub fn config_file_path() -> Result<PathBuf> {
+pub(crate) fn config_location() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let config_dir = PathBuf::from(home).join(".mlstack").join("config");
-    fs::create_dir_all(&config_dir).context("Failed to create config directory")?;
-    Ok(config_dir.join("config.json"))
+    PathBuf::from(home).join(".mlstack/config/config.json")
+}
+
+pub fn config_file_path() -> Result<PathBuf> {
+    let path = config_location();
+    if let Some(directory) = path.parent() {
+        fs::create_dir_all(directory).context("Failed to create config directory")?;
+    }
+    Ok(path)
+}
+
+/// Preserve reviewed values only from a still-readable, valid configuration.
+/// This protects against known read/parse errors, not concurrent writers:
+/// the ordinary configuration read/modify/write is not an atomic transaction.
+pub(crate) fn read_reviewed_config(path: &Path) -> Result<Option<Value>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => anyhow::bail!("The existing config is not a regular file"),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).context("Could not inspect the existing config"),
+    }
+    let raw = fs::read_to_string(path).context("Could not read the existing config")?;
+    let existing: Value =
+        serde_json::from_str(&raw).context("The existing config is not valid JSON")?;
+    if !existing.is_object()
+        || existing
+            .get("user_preferences")
+            .is_some_and(|prefs| !prefs.is_object())
+    {
+        anyhow::bail!("The existing config and its user_preferences must be JSON objects");
+    }
+    Ok(Some(existing))
 }
 
 #[cfg(test)]

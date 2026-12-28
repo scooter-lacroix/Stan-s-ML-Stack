@@ -265,6 +265,12 @@ enum Subcommands {
         /// Install into the single managed global env ~/.mlstack/global/ (default).
         #[arg(long)]
         global: bool,
+
+        #[command(flatten)]
+        options: rusty_stack::install_options::InstallOptions,
+
+        #[arg(long, hide = true, conflicts_with_all = ["env", "global", "onnx_method", "onnx_version", "vllm_version_lag", "vllm_min_age_days"])]
+        options_schema: bool,
     },
 }
 
@@ -3364,11 +3370,20 @@ mod install_impl {
     /// pins it for the installer, prints the sourcing command + path, then
     /// launches the installer. `--env <name>` isolates all components into
     /// `~/.mlstack/envs/<name>/`; `--global` (default) uses `~/.mlstack/global/`.
-    pub fn run(env: Option<String>, global: bool) {
+    pub fn run(
+        env: Option<String>,
+        global: bool,
+        options: rusty_stack::install_options::InstallOptions,
+    ) {
         let _log_guard = rusty_stack::logging::init_logging("install");
         use rusty_stack::platform::environment::{
             ensure_global_venv, ensure_named_venv, resolve_canonical_python_bin,
         };
+        // A reviewed, explicitly chosen target outranks an inherited named
+        // selector even before the CLI resolves its bootstrap interpreter.
+        if options.is_active() && (global || env.is_some()) {
+            std::env::remove_var("MLSTACK_ENV_NAME");
+        }
         let bootstrap = resolve_canonical_python_bin();
 
         match env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3413,7 +3428,7 @@ mod install_impl {
         println!("\nLaunching installer…");
         #[cfg(feature = "tui")]
         {
-            if let Err(e) = rusty_stack::run_tui() {
+            if let Err(e) = rusty_stack::run_tui_with_install_options(options) {
                 eprintln!("TUI error: {e}");
                 process::exit(1);
             }
@@ -3491,8 +3506,29 @@ fn main() {
         }) => {
             reinstall_impl::run(keep_rocm, purge_dir, None);
         }
-        Some(Subcommands::Install { env, global }) => {
-            install_impl::run(env, global);
+        Some(Subcommands::Install {
+            env,
+            global,
+            options,
+            options_schema,
+        }) => {
+            if options_schema {
+                println!("{}", rusty_stack::install_options::INSTALL_OPTIONS_SCHEMA);
+                return;
+            }
+            if let Err(message) = options.validate() {
+                use clap::CommandFactory;
+                Cli::command()
+                    .error(clap::error::ErrorKind::ArgumentConflict, message)
+                    .exit();
+            }
+            if options.is_active()
+                && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
+            {
+                eprintln!("Reviewed installer options require an interactive terminal. No installation was started.");
+                process::exit(2);
+            }
+            install_impl::run(env, global, options);
         }
         None => {
             // No subcommand — launch TUI

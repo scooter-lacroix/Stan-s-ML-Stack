@@ -211,11 +211,14 @@ impl RocmChannel {
 
     /// Get the ROCm version string for this channel.
     pub fn version(&self) -> &'static str {
+        use crate::platform::distro_classification::{
+            THEROCK_LATEST_RELEASE, THEROCK_PREVIEW_RELEASE, THEROCK_STABLE_RELEASE,
+        };
         match self {
             RocmChannel::Legacy => "7.2.4",
-            RocmChannel::Stable => "7.14.0",
-            RocmChannel::Latest => "7.14.1",
-            RocmChannel::Preview => "10.1.0",
+            RocmChannel::Stable => THEROCK_STABLE_RELEASE,
+            RocmChannel::Latest => THEROCK_LATEST_RELEASE,
+            RocmChannel::Preview => THEROCK_PREVIEW_RELEASE,
         }
     }
 
@@ -419,38 +422,13 @@ impl RocmInstaller {
     /// Repo directory name for a distro on the TheRock multi-arch repo
     /// (e.g. `ubuntu2404`, `debian12`, `rhel9`, `sles16`). `None` if unsupported.
     pub fn therock_distro_dir(distro: &DistroFacade) -> Option<String> {
-        let v = distro.version();
-        let major = v.split('.').next().unwrap_or("");
-        if distro.uses_apt() {
-            if distro.id() == "debian" {
-                return match major {
-                    "12" | "13" => Some(format!("debian{major}")),
-                    _ => None,
-                };
-            }
-            let compact = v.replace('.', "");
-            match compact.as_str() {
-                "2204" | "2404" | "2604" => Some(format!("ubuntu{compact}")),
-                _ => match distro.codename() {
-                    "jammy" => Some("ubuntu2204".into()),
-                    "noble" => Some("ubuntu2404".into()),
-                    _ => None,
-                },
-            }
-        } else if distro.uses_dnf() || distro.uses_yum() {
-            match major {
-                "8" | "9" | "10" => Some(format!("rhel{major}")),
-                _ => None,
-            }
-        } else if distro.uses_zypper() {
-            match major {
-                "15" => Some("sles15".into()),
-                "16" => Some("sles16".into()),
-                _ => None,
-            }
-        } else {
-            None
-        }
+        crate::platform::distro_classification::therock_repository_directory(
+            distro.package_manager(),
+            distro.id(),
+            distro.version(),
+            distro.codename(),
+        )
+        .map(|directory| directory.as_str().to_owned())
     }
 
     /// Per-GPU metapackage name, e.g. `amdrocm7.14-gfx1100`.

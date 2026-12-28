@@ -1,0 +1,17 @@
+{
+  "identifier": "local-owner-install",
+  "description": "The bundled Linux main window can prepare, install and stop only the pinned owner runtime at its fixed per-user location.",
+  "local": true,
+  "windows": [
+    "main"
+  ],
+  "platforms": [
+    "linux"
+  ],
+  "permissions": [
+    "allow-inference-owner-install-review",
+    "allow-inference-owner-install",
+    "allow-inference-owner-install-cancel",
+    "allow-inference-owner-install-discard"
+  ]
+}

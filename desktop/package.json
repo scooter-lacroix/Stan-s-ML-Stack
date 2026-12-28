@@ -1,0 +1,12 @@
+{
+  "name": "rusty-stack-desktop",
+  "private": true,
+  "description": "Native package tools for the Rusty Stack Desktop app",
+  "scripts": {
+    "bundle:appimage": "tauri build --ci --bundles appimage -- --locked",
+    "bundle:nsis": "tauri build --ci --bundles nsis -- --locked"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0"
+  }
+}

@@ -1,0 +1,70 @@
+.advanced-install{
+  padding-block:.85rem; min-inline-size:0; container:advanced-install / inline-size;
+}
+.advanced-install > summary::marker{color:var(--host-warm)}
+.advanced-install-intro strong{color:var(--host-ink)}
+.advanced-install-intro > p + p{margin-block-start:.25rem}
+.advanced-install-fields{
+  display:grid; grid-template-columns:minmax(0,1fr);
+  gap:.74rem .85rem; margin-block:.72rem .55rem;
+}
+.advanced-install-pair{
+  margin:0; min-inline-size:0; padding:.52rem .8rem .74rem;
+  border:1px solid var(--host-line); border-radius:var(--radius);
+}
+.advanced-install-pair legend{
+  padding-inline:.3rem; color:var(--host-ink); font-size:.93rem; font-weight:675; overflow-wrap:anywhere;
+}
+.advanced-install-pair > p{margin:0 0 .66rem}
+.advanced-install-pair-fields{
+  display:grid; grid-template-columns:minmax(0,1fr); align-items:start; gap:.7rem .85rem;
+}
+.advanced-install-fields .host-op-control{max-inline-size:none}
+.advanced-install-fields .host-op-control label{font-size:.81rem; line-height:1.3; overflow-wrap:anywhere}
+.advanced-install-fields .host-op-control p{margin:0; font-size:.76rem; line-height:1.4}
+.advanced-install-fields select{font-size:.91rem}
+.advanced-install-fields select:disabled{cursor:not-allowed}
+@container advanced-install (min-width:32rem){
+  .advanced-install-pair-fields{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@container advanced-install (min-width:47rem){
+  .advanced-install-fields{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .advanced-install-pair-fields{grid-template-columns:minmax(0,1fr)}
+}
+.advanced-install-guide{
+  min-inline-size:0; max-inline-size:70ch; margin-block:1rem .15rem;
+}
+.advanced-install-guide h3{color:var(--host-ink); font-size:.94rem; line-height:1.35}
+.advanced-install-guide > p,.advanced-install-recovery > p{margin-block:.3rem .55rem}
+.advanced-install-step{border-block-start:1px solid var(--host-line,var(--line))}
+.advanced-install-step:last-child{border-block-end:1px solid var(--host-line,var(--line))}
+.advanced-install-step > summary{
+  position:relative; display:block; list-style:none;
+  padding:.52rem .12rem; padding-inline-start:1.1rem;
+  cursor:pointer; color:var(--host-ink,var(--ink));
+  font-size:.83rem; font-weight:650; line-height:1.38; overflow-wrap:anywhere;
+}
+/* Keep native disclosure semantics without platform-specific emoji markers. */
+.advanced-install-step > summary::-webkit-details-marker{display:none}
+.advanced-install-step > summary::before{
+  content:""; position:absolute; inset-inline-start:.15rem; inset-block-start:.92rem;
+  inline-size:.42rem; block-size:.42rem;
+  border-block-end:2px solid var(--host-warm,var(--gold));
+  border-inline-end:2px solid var(--host-warm,var(--gold)); transform:rotate(-45deg);
+}
+.advanced-install-step[open] > summary::before{transform:rotate(45deg)}
+.advanced-install-step > summary:hover{color:var(--host-warm,var(--gold))}
+.advanced-install-step-body{
+  padding:0 .15rem .67rem .95rem; color:var(--host-muted,var(--muted));
+  font-size:.83rem; line-height:1.5; overflow-wrap:anywhere;
+}
+.advanced-install-step-body > p + p{margin-block-start:.45rem}
+.advanced-install-step-body :is(kbd,strong){color:var(--host-ink,var(--ink))}
+.advanced-install-reference{display:grid; gap:.22rem; margin:.58rem 0 0}
+.advanced-install-reference dt{font-weight:650; color:var(--host-ink)}
+.advanced-install-reference dt:not(:first-child){margin-block-start:.32rem}
+.advanced-install-reference dd{margin:0}
+.advanced-install-count{margin-block-start:.55rem}
+@media(forced-colors:active){
+  .advanced-install-fields select:disabled{color:GrayText; border-color:GrayText}
+}

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Rusty Stack Internal QA",
+  "identifier": "io.github.scooterlacroix.RustyStack.internal",
+  "bundle": {
+    "resources": {
+      "../target/amd-nr-internal/payload/": "amd-nr-internal/"
+    },
+    "shortDescription": "Owner-held Rusty Stack QA build with offline graphics stages",
+    "longDescription": "Internal validation only. Includes a separately built GPL-3.0-or-later AMDNR stage and corresponding source; do not redistribute this installer."
+  }
+}

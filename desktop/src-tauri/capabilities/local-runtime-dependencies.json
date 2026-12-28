@@ -1,0 +1,20 @@
+{
+  "identifier": "local-runtime-dependencies",
+  "description": "The local Linux main window can check the fixed pinned runtime through the system loader, review the fixed matching ROCm package plan, and optionally prepare only a native-owned exact reviewed archive transaction if the distro helper is qualified; no install, path, model, package, command or URL input.",
+  "local": true,
+  "windows": [
+    "main"
+  ],
+  "platforms": [
+    "linux"
+  ],
+  "permissions": [
+    "allow-inference-runtime-dependencies",
+    "allow-inference-runtime-dependencies-cancel",
+    "allow-inference-rocm-dependency-review",
+    "allow-inference-rocm-dependency-review-cancel",
+    "allow-inference-rocm-dependency-prepare",
+    "allow-inference-rocm-dependency-prepare-cancel",
+    "allow-inference-rocm-dependency-prepare-discard"
+  ]
+}

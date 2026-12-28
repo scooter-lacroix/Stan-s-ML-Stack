@@ -1,0 +1,8 @@
+{
+  "identifier": "native-windows-components",
+  "description": "Only the packaged local Windows workbench may inspect or request a reviewed per-user native component operation; no renderer-defined URL, path, shell or program.",
+  "local": true,
+  "windows": ["main"],
+  "platforms": ["windows"],
+  "permissions": ["allow-wsl-request-connection", "allow-wsl-disconnect", "allow-windows-native-discover", "allow-windows-native-apply", "allow-windows-native-cancel", "allow-windows-native-image"]
+}
