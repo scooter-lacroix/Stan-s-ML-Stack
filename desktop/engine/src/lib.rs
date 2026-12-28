@@ -1,6 +1,11 @@
 //! GUI-independent command and data policy. No generic command, executable, path,
 //! or shell string can be supplied by the renderer.
 mod catalog;
+// The CLI owns distribution classification and source mappings; do not
+// create a competing Desktop detector or bundle the installer with it.
+#[path = "../../../rusty-stack/src/platform/distro_classification.rs"]
+mod distro_classification;
+pub mod distro_coverage;
 mod host;
 #[cfg(unix)]
 mod host_env;

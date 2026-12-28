@@ -24,6 +24,7 @@ files=(
     LICENSE desktop/Cargo.toml desktop/Cargo.lock desktop/src-tauri desktop/ui
     desktop/engine/Cargo.toml desktop/engine/build.rs desktop/engine/build_support desktop/engine/src desktop/packaging
     rusty-stack/src/core/fixtures/baseline_manifest.json
+    rusty-stack/src/platform/distro_classification.rs
 )
 if [[ "$working_tree" == true ]]; then
     # Intentionally limited to the same runtime inputs as the tracked archive.

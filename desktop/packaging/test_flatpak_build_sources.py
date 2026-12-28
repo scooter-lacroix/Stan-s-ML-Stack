@@ -14,6 +14,7 @@ CANONICAL = (
     "desktop/engine/build.rs",
     "desktop/engine/build_support/attestation.rs",
     "desktop/engine/build_support/eval_provenance.rs",
+    "rusty-stack/src/platform/distro_classification.rs",
 )
 BUNDLE = "rusty-stack-desktop-linux-x86_64.flatpak"
 STUB = """
@@ -35,7 +36,7 @@ elif command == "flatpak-builder":
     paths = [str(p.relative_to(source)) for p in source.rglob("*") if p.is_file()]
     Path(os.environ["STAGED"]).write_text(json.dumps({
         name: (source / name).read_bytes().hex()
-        for name in paths if name.startswith("desktop/engine/")
+        for name in paths if name.startswith("desktop/engine/") or name == "rusty-stack/src/platform/distro_classification.rs"
     }))
 elif command == "flatpak":
     assert args[0] == "build-bundle"

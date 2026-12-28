@@ -6,6 +6,10 @@ on:
       - '.github/workflows/desktop.yml'
       - 'desktop/**'
       - 'rusty-stack/src/core/fixtures/baseline_manifest.json'
+      - 'rusty-stack/src/platform/distro_classification.rs'
+      - 'rusty-stack/src/platform/detection.rs'
+      - 'rusty-stack/src/platform/mod.rs'
+      - 'rusty-stack/src/installers/components/rocm.rs'
       - 'rusty-stack/src/install_options.rs'
       - 'rusty-stack/tests/install_options_cli.rs'
       - 'rusty-stack/src/app.rs'
@@ -93,6 +97,9 @@ jobs:
         run: |
           cargo test --locked --test install_options_cli
           cargo test --locked --lib install_options::tests::actual_tui_prefills_after_load_without_persisting_reviewed_values
+          cargo test --locked --lib platform::detection::tests -- --test-threads=1
+          cargo test --locked --lib platform::distro_classification::tests
+          cargo test --locked --lib installers::components::rocm::tests::test_therock_
       - id: desktop_chromium
         name: Verify pinned Chromium for workbench browser QA
         # Earlier independent failures still fail this required job.

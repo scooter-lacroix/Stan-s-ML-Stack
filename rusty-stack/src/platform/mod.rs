@@ -24,6 +24,7 @@
 
 pub mod control_shell;
 pub mod detection;
+pub(crate) mod distro_classification;
 pub mod environment;
 #[cfg(unix)]
 pub mod linux;
