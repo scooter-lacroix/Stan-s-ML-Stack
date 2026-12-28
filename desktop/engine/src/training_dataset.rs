@@ -1,12 +1,12 @@
-//! Private native dataset validation foundation. No picker, IPC, copying,
-//! tokenization, trainer, admission or persistent data storage in this module.
+//! Private native dataset validation and sealed admission foundation. No picker,
+//! IPC, tokenizer, trainer launch or persistent data storage in this module.
 //!
 //! Only the trusted native controller may create a Selection immediately from
 //! a user-confirmed native file picker result. Never accept a path from a
 //! renderer payload. Selection/ReviewedDataset are deliberately not wire types.
 //! The scalar manifest describes bytes read during validation, not permission
-//! to train. Revalidation is required before any later use; a future controller
-//! must pin and independently hash the actual bytes admitted to its own stage.
+//! to train. The admitted stage is created only after explicit native consent;
+//! it independently hashes the exact sealed bytes, not a renderer digest.
 //! Cooperative cancel at read/record boundaries is not a guarantee that a
 //! blocked kernel filesystem read can be interrupted.
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use std::{
     ffi::CString,
     fmt,
     fs::{File, Metadata, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
@@ -45,6 +45,7 @@ pub enum DatasetError {
     UnsafeSource,
     UnsupportedFilesystem,
     Changed,
+    StageUnavailable,
     TooLarge,
     EmptyDataset,
     TooManyRecords { line: u32 },
@@ -67,6 +68,9 @@ impl fmt::Display for DatasetError {
             Self::UnsupportedFilesystem => f.write_str("This dataset filesystem is not qualified."),
             Self::Changed => {
                 f.write_str("The selected dataset changed. Select and review it again.")
+            }
+            Self::StageUnavailable => {
+                f.write_str("The private dataset stage could not be created or sealed.")
             }
             Self::TooLarge => f.write_str("The dataset exceeds the 64 MiB limit."),
             Self::EmptyDataset => f.write_str("The dataset contains no records."),
@@ -328,14 +332,18 @@ impl Selection {
         self,
         mut canceled: impl FnMut() -> bool,
     ) -> Result<ReviewedDataset, DatasetError> {
-        let manifest = self.scan(&mut canceled)?;
+        let manifest = self.scan(&mut canceled, None)?;
         Ok(ReviewedDataset {
             selection: self,
             manifest,
         })
     }
 
-    fn scan(&self, canceled: &mut impl FnMut() -> bool) -> Result<DatasetManifest, DatasetError> {
+    fn scan(
+        &self,
+        canceled: &mut impl FnMut() -> bool,
+        mut stage: Option<&mut File>,
+    ) -> Result<DatasetManifest, DatasetError> {
         check_cancel(canceled)?;
         let mut file = self.reader()?;
         check_cancel(canceled)?;
@@ -365,6 +373,11 @@ impl Selection {
             }
             hash.update(&buffer[..n]);
             parser.push(&buffer[..n], canceled)?;
+            if let Some(stage) = stage.as_deref_mut() {
+                stage
+                    .write_all(&buffer[..n])
+                    .map_err(|_| DatasetError::StageUnavailable)?;
+            }
         }
         if bytes != self.stamp.len {
             return Err(DatasetError::Changed);
@@ -389,8 +402,8 @@ impl Selection {
 }
 
 /// Reviewed but not a training grant. Only contains native selection and its
-/// scalar manifest. Future trainer integration must reverify the bytes in its
-/// owned copy, not rely on this historical receipt or a renderer digest.
+/// scalar manifest. The future trainer must consume a freshly sealed owned
+/// stage rather than rely on this historical receipt or a renderer digest.
 pub struct ReviewedDataset {
     selection: Selection,
     manifest: DatasetManifest,
@@ -403,11 +416,133 @@ impl ReviewedDataset {
     /// Re-read held exact source and require the same receipt. Does not copy
     /// or expose raw bytes. A changed pathname/source requires new selection.
     pub fn revalidate(&self, mut canceled: impl FnMut() -> bool) -> Result<(), DatasetError> {
-        if self.selection.scan(&mut canceled)? == self.manifest {
+        if self.selection.scan(&mut canceled, None)? == self.manifest {
             Ok(())
         } else {
             Err(DatasetError::Changed)
         }
+    }
+}
+
+/// Private owned corpus bytes for one admitted native job. The original
+/// selected pathname is no longer needed. Both the data and its receipt
+/// are immutable after sealing. This deliberately is not a persistent
+/// checkpoint or permission to launch a trainer, nor a wire type.
+pub struct StagedDataset {
+    file: File,
+    manifest: DatasetManifest,
+}
+
+const DATA_SEALS: libc::c_int =
+    libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+
+impl ReviewedDataset {
+    /// Call only after deliberate data-retention consent and an owned work
+    /// lease, reserving the aggregate bounded dataset/output budget before
+    /// allocating this memfd. This is not a secure-erasure or no-swap promise.
+    /// Consume the native review, copy exact bytes and independently
+    /// re-hash the sealed stage; never follow a new source pathname.
+    pub fn stage_for_training(
+        self,
+        mut canceled: impl FnMut() -> bool,
+    ) -> Result<StagedDataset, DatasetError> {
+        check_cancel(&mut canceled)?;
+        let label = c"rusty-training-dataset";
+        // SAFETY: static C string and supported Linux memfd flags.
+        let fd = unsafe {
+            libc::memfd_create(label.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
+        if fd < 0 {
+            return Err(DatasetError::StageUnavailable);
+        }
+        // SAFETY: the newly returned descriptor is uniquely owned.
+        let mut stage = unsafe { File::from_raw_fd(fd) };
+        // No disk namespace or persistent path, owner-only permission.
+        // SAFETY: the owned descriptor is alive and mode is a plain scalar.
+        if unsafe { libc::fchmod(stage.as_raw_fd(), 0o600) } != 0 {
+            return Err(DatasetError::StageUnavailable);
+        }
+        let actual = self.selection.scan(&mut canceled, Some(&mut stage))?;
+        if actual != self.manifest {
+            return Err(DatasetError::Changed);
+        }
+        check_cancel(&mut canceled)?;
+        // SAFETY: the memfd is alive, created with sealing enabled; no
+        // writable mappings exist. Seal even future writes through duplicates.
+        if unsafe { libc::fcntl(stage.as_raw_fd(), libc::F_ADD_SEALS, DATA_SEALS) } != 0 {
+            return Err(DatasetError::StageUnavailable);
+        }
+        let staged = StagedDataset {
+            file: stage,
+            manifest: actual,
+        };
+        let mut reader = staged.open_reader()?;
+        let mut hash = Sha256::new();
+        let mut bytes = 0u64;
+        let mut buffer = Zeroizing::new([0u8; READ_BYTES]);
+        loop {
+            check_cancel(&mut canceled)?;
+            let n = match reader.read(&mut buffer[..]) {
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(DatasetError::StageUnavailable),
+            };
+            if n == 0 {
+                break;
+            }
+            bytes += n as u64;
+            if bytes > staged.manifest.bytes() {
+                return Err(DatasetError::Changed);
+            }
+            hash.update(&buffer[..n]);
+        }
+        let digest: String = hash
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        check_cancel(&mut canceled)?;
+        if bytes != staged.manifest.bytes() || digest != staged.manifest.sha256() {
+            return Err(DatasetError::Changed);
+        }
+        Ok(staged)
+    }
+}
+
+impl StagedDataset {
+    pub fn manifest(&self) -> &DatasetManifest {
+        &self.manifest
+    }
+
+    /// Native-only fresh read descriptor, starting at offset zero. Use
+    /// as the stdin of the exact qualified trainer, never pass a source
+    /// path to a renderer/service. The held original remains CLOEXEC.
+    pub fn open_reader(&self) -> Result<File, DatasetError> {
+        // SAFETY: read-only fcntl of the held descriptor.
+        let seals = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GET_SEALS) };
+        if seals < 0 || seals & DATA_SEALS != DATA_SEALS {
+            return Err(DatasetError::StageUnavailable);
+        }
+        let name = PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()));
+        let reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(name)
+            .map_err(|_| DatasetError::StageUnavailable)?;
+        let original = self
+            .file
+            .metadata()
+            .map_err(|_| DatasetError::StageUnavailable)?;
+        let read = reader
+            .metadata()
+            .map_err(|_| DatasetError::StageUnavailable)?;
+        if read.dev() != original.dev()
+            || read.ino() != original.ino()
+            || read.len() != self.manifest.bytes()
+        {
+            return Err(DatasetError::StageUnavailable);
+        }
+        Ok(reader)
     }
 }
 

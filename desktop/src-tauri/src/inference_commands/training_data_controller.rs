@@ -85,6 +85,23 @@ impl Controller {
         slot.review = None;
         Ok(self.admit(&mut slot, view, id))
     }
+    pub(super) fn review_manifest(
+        &self,
+        view: &watch::Receiver<bool>,
+        id: &str,
+    ) -> Result<rusty_stack_desktop_engine::training_dataset::DatasetManifest, Error> {
+        let mut slot = self.lock();
+        Self::reap(&mut slot);
+        if slot.active.is_some() {
+            return Err(Error::Busy);
+        }
+        slot.review
+            .as_ref()
+            .filter(|r| r.bound.matches(view, id))
+            .map(|r| r.data.manifest().clone())
+            .ok_or(Error::Stale)
+    }
+
     pub(super) fn begin_recheck(
         self: &Arc<Self>,
         view: watch::Receiver<bool>,

@@ -15,7 +15,7 @@ const fixedChrome = window.matchMedia("(min-width: 791px)");
 const modal = document.getElementById("confirmation");
 const announcement = document.getElementById("announcement");
 const routeTitles = Object.freeze({
-  overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup","first-answer":"Your first local answer","core-setup":"Core environment setup","training-data":"Prepare training data",preferences:"Preferences",models:"Model library",
+  overview:"Control room",components:"Component library",checks:"System checks",guide:"Guided setup","first-answer":"Your first local answer","core-setup":"Core environment setup","training-data":"Local model training",preferences:"Preferences",models:"Model library",
   marketplace:"Model marketplace",services:"Inference services",playground:"Playground",tuning:"Benchmark & Tune"
 });
 const oldGuideKey = "rusty-stack.guide.v1";
@@ -263,7 +263,7 @@ function syncCoreSetup(){
         +'<section class="surface summary" id="core-python-workspace" aria-label="Named Python workspace"><p role="status">Opening workspace controls…</p></section>'
         :'<section class="surface summary"><h2>Python workspace setup is unavailable here</h2><p>This in-app preparation is for the supported native Linux package. It does not run on Windows, WSL, or the Flatpak host.</p></section>')
       +'<div class="actions"><a href="#guide">Back to guided setup</a> · <a href="#components">Browse components</a> · <a href="#first-answer">First-answer walkthrough</a>'
-      +(trainingDataSupported()?' · <a href="#training-data">Prepare training data</a>':'')+'</div>';
+      +(trainingDataSupported()?' · <a href="#training-data">Local model training</a>':'')+'</div>';
   }
   if(!supported)return;
   const slot=view.querySelector("#core-python-workspace"),inventory=view.querySelector("#core-inventory");
@@ -283,29 +283,33 @@ function syncCoreSetup(){
     }
   },()=>{coreLoadError=true;if(state.view==="core-setup"&&routeFromLocation()==="core-setup")syncCoreSetup();});
 }
-let trainingDataController=null,trainingDataModule=null,trainingDataKey=null,trainingDataLoadError=false;
+let trainingDataController=null,trainingRunController=null,trainingDataModule=null,trainingDataKey=null,trainingDataLoadError=false;
 function trainingDataSupported(){
   return state.startup==="ready"&&state.platform==="linux"&&state.sandbox==="native"&&state.nativeTrainingDataSupported;
 }
 function syncTrainingData(){
   const supported=trainingDataSupported(),key=supported?"supported":state.startup==="loading"?"loading":"unavailable";
   if(renderedRoute!=="training-data"||trainingDataKey!==key){
-    trainingDataController?.attach(null);trainingDataKey=key;
-    view.innerHTML=chapter("05","Guided setup / training data","Prepare training data",
-      "Validate a local dataset before future trainer integration. This step does not start training.")
-      +(supported?'<section class="surface summary" id="training-data" aria-label="Dataset preparation"><p role="status">Opening dataset controls…</p></section>'
-      :'<section class="surface summary"><h2>Dataset preparation unavailable</h2><p>This read-only preparation is supported by the native Linux x86-64 app. It does not run on Windows, WSL or Flatpak.</p></section>')
+    trainingDataController?.attach(null);trainingRunController?.attach(null);trainingDataKey=key;
+    view.innerHTML=chapter("05","Guided setup / training","Local model training",
+      "Review local dataset bytes, verify the supported training recipe, and start or resume a native job.")
+      +(supported?'<section class="surface summary" id="training-data" aria-label="Dataset preparation"><p role="status">Opening dataset controls…</p></section><section class="surface summary" id="training-run" aria-label="Native model training"><p role="status">Opening training controls…</p></section>'
+      :'<section class="surface summary"><h2>Dataset preparation unavailable</h2><p>Dataset preparation and the supported native training recipe are available in the Linux x86-64 app. It does not run on Windows, WSL or Flatpak.</p></section>')
       +'<div class="actions"><a href="#core-setup">Back to Core setup</a></div>';
   }
   if(!supported)return;
   const slot=view.querySelector("#training-data");
-  if(trainingDataController){trainingDataController.attach(slot);return;}
+  if(trainingDataController){trainingDataController.attach(slot);trainingRunController.attach(view.querySelector("#training-run"));return;}
   if(trainingDataLoadError){slot.textContent="Dataset controls could not load. Reopen the app to try again.";return;}
-  trainingDataModule??=import("./training-data.mjs").then(module=>{
-    trainingDataController=module.createTrainingData({invoke,channel:()=>new window.__TAURI__.core.Channel(),
-      owns:node=>trainingDataSupported()&&ownsCurrentControl(node,"training-data"),interactive:()=>!modal.open});
-    if(state.view==="training-data"&&routeFromLocation()==="training-data"&&trainingDataSupported())
+  trainingDataModule??=Promise.all([import("./training-data.mjs"),import("./training-run.mjs")]).then(([data,run])=>{
+    const controls={invoke,channel:()=>new window.__TAURI__.core.Channel(),
+      owns:node=>trainingDataSupported()&&ownsCurrentControl(node,"training-data"),interactive:()=>!modal.open};
+    trainingRunController=run.createTrainingRun({...controls,consumeDataset:id=>trainingDataController.consume(id)});
+    trainingDataController=data.createTrainingData({...controls,onReceipt:receipt=>trainingRunController.setDataset(receipt)});
+    if(state.view==="training-data"&&routeFromLocation()==="training-data"&&trainingDataSupported()){
       trainingDataController.attach(view.querySelector("#training-data"));
+      trainingRunController.attach(view.querySelector("#training-run"));
+    }
   },()=>{trainingDataLoadError=true;if(state.view==="training-data"&&routeFromLocation()==="training-data")syncTrainingData();});
 }
 function attachOwner(slot) {
@@ -774,7 +778,7 @@ function render(quickCheckLauncher=null,navigating=false,landingAfterMount=false
   if (state.startup!=="loading") guideRetry=null;
   syncRail();
   if(state.view!=="core-setup"&&renderedRoute==="core-setup"){coreController?.attach(null);coreInventory?.attach(null);corePresentation=null;}
-  if(state.view!=="training-data"&&renderedRoute==="training-data"){trainingDataController?.attach(null);trainingDataKey=null;}
+  if(state.view!=="training-data"&&renderedRoute==="training-data"){trainingDataController?.attach(null);trainingRunController?.attach(null);trainingDataKey=null;}
   if (state.view!=="first-answer"&&firstAnswerControls){firstAnswerControls.dispose();firstAnswerControls=null;}
   if (state.view !== "checks") checksView.reset();
   if (state.view!=="checks" || nativeSelected()) operations.unmount();

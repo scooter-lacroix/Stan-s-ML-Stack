@@ -37,7 +37,7 @@ function errorText(error){
   return "Desktop could not complete the dataset check. Choose the file again.";
 }
 const shell='<h2>Check your dataset</h2><p>Choose one local UTF-8 JSON Lines (.jsonl) file. Each row must contain exactly one nonempty text string, such as <code>{"text":"An example"}</code>. Maximum 64 MiB, 100,000 rows and 256 KiB per physical line.</p>'
-  +'<p class="quiet">This reads the selected file only. File names and text are not sent to this page; only counts and the SHA-256 digest are shown. The system file chooser may keep its usual recent-file history. The app copies or changes no dataset files and loads or trains no model.</p>'
+  +'<p class="quiet">This reads the selected file only. File names and text are not sent to this page; only counts and the SHA-256 digest are shown. The system file chooser may keep its usual recent-file history. This check copies or changes no files and loads or trains no model; a separate explicit training review is required.</p>'
   +'<div class="actions"><button type="button" class="button primary" data-dataset-choose>Choose dataset file</button>'
   +'<button type="button" class="button ghost" data-dataset-stop hidden>Cancel validation</button></div>'
   +'<p role="status" aria-live="polite" aria-atomic="true" data-dataset-status></p>'
@@ -46,9 +46,10 @@ const shell='<h2>Check your dataset</h2><p>Choose one local UTF-8 JSON Lines (.j
   +'<p class="quiet">This is a read-only format and identity check, not training readiness. Rechecking reads the exact same held selection and compares its digest. A recheck requires a review issued within the last 10 minutes. Leaving this page clears the displayed review and requests its release.</p>'
   +'<div class="actions"><button class="button secondary" type="button" data-dataset-recheck>Recheck same file</button>'
   +'<button class="button ghost" type="button" data-dataset-discard>Discard review</button></div></section>';
-export function createTrainingData({invoke,channel,owns,interactive=()=>true}){
+export function createTrainingData({invoke,channel,owns,interactive=()=>true,onReceipt=()=>{}}){
   let slot=null,n=null,job=null,receipt=null,status=initial;
   const current=()=>Boolean(slot&&slot.isConnected&&owns(slot));
+  function setReceipt(next){receipt=next;onReceipt(next);}
   const disabled=(node,value)=>node.setAttribute("aria-disabled",String(value));
   function forget(id){if(idValid(id))void Promise.resolve().then(()=>invoke("training_data_cancel",{id})).catch(()=>{});}
   function paint(){
@@ -89,7 +90,7 @@ export function createTrainingData({invoke,channel,owns,interactive=()=>true}){
   }
   async function start(rechecked){
     if(!current()||job||rechecked&&!receipt)return;
-    const previous=receipt,old=previous?.id;receipt=null;
+    const previous=receipt,old=previous?.id;setReceipt(null);
     if(!rechecked)forget(old);
     const active={id:null,wanted:false,accepted:false,sending:false,rechecked,previous:rechecked?previous:null};
     job=active;status=rechecked?"Rechecking the previously selected file…":"Opening the native file chooser…";paint();
@@ -114,7 +115,7 @@ export function createTrainingData({invoke,channel,owns,interactive=()=>true}){
         forget(raw.id);
         status="Selection no longer shown. Choose a file again to review.";
       }else{
-        receipt=raw;
+        setReceipt(raw);
         status=rechecked?"The exact file identity and SHA-256 still match.":"Dataset format and SHA-256 checked.";
       }
     }catch(error){
@@ -125,7 +126,7 @@ export function createTrainingData({invoke,channel,owns,interactive=()=>true}){
   }
   function attach(next){
     if(next===slot)return;
-    forget(receipt?.id);receipt=null;
+    forget(receipt?.id);setReceipt(null);
     if(job){job.wanted=true;void stop(job);}
     slot=next;n=null;
     if(!job)status=initial;if(!next)return;
@@ -138,5 +139,5 @@ export function createTrainingData({invoke,channel,owns,interactive=()=>true}){
     }
     paint();
   }
-  return {attach};
+  return {attach,consume(id){if(receipt?.id===id){setReceipt(null);status="The dataset review was consumed by the native training attempt.";paint();}}};
 }

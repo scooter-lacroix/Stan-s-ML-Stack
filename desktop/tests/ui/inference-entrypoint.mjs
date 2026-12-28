@@ -446,6 +446,9 @@ async function open({width=600,height=480,dpr=1,forced="none",colorScheme="dark"
           if(!api.legacyWrapperFixture||args.kind!=="verify")throw Error("Unexpected host check");
           return {target:scope,ok:false,exitCode:1,output:JSON.stringify({mode:"full",total:1,passed:0,failed:1,all_passed:false,
             items:[{component_id:"ml-stack-core",label:"ML Stack Core",installed:false}]}),diagnostics:""};
+        case "training_run_status":
+          if(!args||Object.keys(args).length!==0)throw Error("Training status fixture accepts no arguments.");
+          return api.trainingStatus??{availability:"cacheUnavailable",job:null};
         case "training_data_select":
         case "training_data_recheck": {
           const rechecked=name==="training_data_recheck";
@@ -3820,9 +3823,9 @@ try{
   }
   for(const width of [600,1200]){
     await test("training-data-review-recheck-"+width,{route:"core-setup",width,cliAvailable:false},async({page})=>{
-      const link=role(page,"Prepare training data","link");
+      const link=role(page,"Local model training","link");
       await link.waitFor();await link.press("Enter");
-      await head(page,"Prepare training data").waitFor();
+      await head(page,"Local model training").waitFor();
       const panel=page.locator("#training-data"),chooseData=role(panel,"Choose dataset file");
       await chooseData.waitFor();
       assert.deepEqual(await calls(page,"training_data_select"),[]);
@@ -3843,6 +3846,46 @@ try{
       assert.equal(await panel.getByRole("button",{name:/start.*train/i}).count(),0);
     });
   }
+  for(const width of [600,1200]){
+    await test("training-observed-steps-and-result-"+width,{route:"training-data",width,cliAvailable:false},async({page})=>{
+      const run=page.locator("#training-run"),refresh=role(run,"Refresh training status");
+      await refresh.waitFor();await expectCalls(page,"training_run_status",1);
+      const facts={schema:"rusty-training-text-jsonl/v1",bytes:120,records:4,longestLineBytes:30,sha256:"a".repeat(64)};
+      const base={jobId:"1".repeat(32),attemptId:"2".repeat(32),revision:1,phase:"training",steps:4,step:1,dataset:facts,loss:0,tokens:12,
+        checkpointReceiptSha256:null,stateSha256:null,resultReceiptSha256:null,adapterSha256:null,error:null,priorPause:null};
+      const status=async(availability,job)=>{
+        await page.evaluate(value=>{window.inferenceQa.trainingStatus=value;},{availability,job});
+        await run.locator('[data-run-refresh][aria-disabled="false"]').waitFor();
+        await refresh.press("Enter");
+        await run.locator('[data-run-refresh][aria-disabled="false"]').waitFor();
+      };
+      await status("readyForReview",base);
+      await run.locator("[data-run-samples-summary]").filter({hasText:/1 of 4 training steps/}).waitFor();
+      await status("readyForReview",{...base,revision:3,step:3,loss:0.75,tokens:31});
+      await run.locator("[data-run-samples-summary]").filter({hasText:/2 of 4 training steps/}).waitFor();
+      await status("readyForReview",{...base,revision:4,phase:"publishing",step:4,loss:null,tokens:null});
+      await run.locator("[data-run-metrics]").filter({hasText:/Loss: Not reported · Tokens in row: Not reported/}).waitFor();
+      await run.locator("[data-run-samples] summary").press("Enter");
+      const table=run.getByRole("table",{name:"Metrics observed in this app session for this attempt"});
+      await table.waitFor();
+      assert.deepEqual(await table.getByRole("rowheader").allTextContents(),["1","3"]);
+      assert.deepEqual(await table.getByRole("cell").allTextContents(),["0","12","0.75","31"]);
+      const completed={...base,revision:5,phase:"completed",step:4,loss:null,tokens:null,
+        resultReceiptSha256:"c".repeat(64),adapterSha256:"d".repeat(64),stateSha256:"e".repeat(64)};
+      await status("recheckRequired",{...completed,revision:6,phase:"failed",error:"recordUnavailable"});
+      await run.locator("[data-run-result]").filter({hasText:/Observed receipt hashes; durable outcome not confirmed/}).waitFor();
+      assert.match(await run.locator("[data-run-result]").textContent(),/Adapter SHA-256 d{64}/);
+      await status("readyForReview",completed);
+      await run.locator("[data-run-phase]").filter({hasText:/^Training completed with a verified result\.$/}).waitFor();
+      assert.equal(await table.getByRole("row").count(),3);
+      await run.getByText("Job and dataset identity",{exact:true}).press("Enter");
+      await run.locator("[data-run-job-dataset]").filter({hasText:/SHA-256 a{64}/}).waitFor();
+      await layout(page,"Training observed step receipts "+width);
+      await snap(page,"training-observed-steps-"+width);
+      // Read-only presentation is verified without constructing or starting a training plan.
+      assert.deepEqual((await calls(page)).filter(([name])=>/^training_(?:run_(?!status)|setup_)/.test(name)),[]);
+    });
+  }
   await test("training-data-cancel-before-id",{route:"training-data"},async({page})=>{
     const panel=page.locator("#training-data");
     await page.evaluate(()=>window.inferenceQa.holdDatasetId=true);
@@ -3861,7 +3904,7 @@ try{
     await role(page,"Back to Core setup","link").press("Enter");await head(page,"Core environment setup").waitFor();
     await fire(page,"datasetStage");await expectCalls(page,"training_data_cancel",1);
     await fire(page,"datasetFinish",{});await expectCalls(page,"training_data_cancel",2);
-    await role(page,"Prepare training data","link").press("Enter");await head(page,"Prepare training data").waitFor();
+    await role(page,"Local model training","link").press("Enter");await head(page,"Local model training").waitFor();
     await role(panel,"Choose dataset file").waitFor();
     assert.equal(await panel.locator("[data-dataset-digest]").textContent(),"");
     assert.deepEqual(await calls(page,"training_data_recheck"),[]);
