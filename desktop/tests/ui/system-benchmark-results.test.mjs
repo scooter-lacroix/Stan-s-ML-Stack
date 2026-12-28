@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {parseCheckResult} from "../../ui/reports.mjs";
-import {benchmarkMetricsMarkup} from "../../ui/operations-view.mjs";
+import {benchmarkMetricsMarkup,benchmarkAttemptSummary} from "../../ui/operations-view.mjs";
 import {guide,systemBenchmarksConnected} from "../../ui/presentation.mjs";
 
 // Synthetic values only, using the exact nested single-workload wire emitted
@@ -124,7 +124,7 @@ test("native setup final lesson only links to existing optional CLI-backed bench
   assert.equal(systemBenchmarksConnected(state),true);
   assert.match(markup,/id="guide-benchmark-next" class="small-copy">With the connected CLI backend/);
   assert.match(markup,/id="guide-benchmark-unavailable" class="small-copy" hidden/);
-  assert.match(markup,/<a href="#checks">review local benchmark choices in System checks<\/a>/);
+  assert.match(markup,/<a href="#checks">open System checks and review the guided four-workload benchmark sequence<\/a>/);
   assert.match(markup,/Opening Checks does not start a workload/);
   assert.doesNotMatch(markup,/data-host-op="benchmark"/);
   for(const unavailable of [{...state,runtime:{available:false}},{...state,probing:true},
@@ -168,4 +168,19 @@ test("successful receipts cannot carry absent-canonical runtime markers or contr
   const differentProbe=project(output("gpu-capability",{...inventory,probe_gcn_arch:"gfx1030"}));
   assert.equal(differentProbe.state,"inventory");
   assert.equal(differentProbe.devices[0].architecture,"gfx1100");
+});
+
+test("guided sequence retains only validated workload outcome summaries",()=>{
+  const observe=wire=>benchmarkAttemptSummary({structured:result(wire)});
+  assert.equal(observe(output("gpu-capability",inventory)),"Inventory reported · runtime probe reported ready");
+  assert.equal(observe(output("gpu-capability",{...inventory,gpu_runtime_stable:false},{errors:["Probe failed"]})),"Inventory reported · runtime probe not confirmed");
+  assert.equal(observe(output("memory-bandwidth",memory)),"Highest CLI-reported rate: 141.75 GB/s");
+  assert.equal(observe(output("tensor-core",tensor)),"Highest CLI-reported rate: 3.4 TFLOPS");
+  assert.equal(observe(output("gemm",gemm)),"Highest CLI-reported rate: 175.25 GFLOPS");
+  assert.equal(observe(output("gemm",{...gemm,fp16_samples_gflops:[125,175.25,0]})),"No usable reading from latest attempt");
+  assert.equal(observe(output("gemm",{mode:"degraded",component:"gemm",gpu_runtime_stable:false,reason:"Probe unavailable"},{success:false,errors:["Unavailable"]})),"Compute runtime unavailable · no rate");
+  assert.equal(observe(output("gemm",{},{success:false,errors:["Failed"]})),"Attempt failed · no rate");
+  assert.equal(benchmarkAttemptSummary({error:{kind:"canceled"}}),"Attempt cancelled");
+  assert.equal(benchmarkAttemptSummary({error:{kind:"timeout"}}),"Attempt timed out");
+  assert.equal(benchmarkAttemptSummary({structured:result(output("gemm",gemm),"memory-bandwidth")}),"No usable reading from latest attempt");
 });

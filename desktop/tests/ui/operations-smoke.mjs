@@ -15,7 +15,8 @@ const fixture=`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta 
 <div id="operations"></div></main><div class="announcer" id="announcer" role="status"></div></body></html>`;
 const fixtureScript=`
 import {createOperations} from "/operations-view.mjs";
-let pending,pendingCancel;
+let pending,pendingCancel,evidence=1;
+window.advanceEvidence=()=>{evidence++;view.clearHostEvidence();view.update(ctx);};
 const ctx={scope:"linux",targetLabel:"this Linux machine",ready:true,terminal:true,blocked:false,catalog:[
   {id:"pytorch"},{id:"rocm"},{id:"flash-attn-ck",exclusiveGroup:"Flash Attention"},{id:"flash-attn-triton",exclusiveGroup:"Flash Attention"}, {id:"bad-name\\n"}]};
 window.calls=[];
@@ -37,6 +38,9 @@ const view=createOperations({
   },
   announce(text) { document.getElementById("announcer").textContent=text; },
   createReceipt:()=>({}),
+  beginObservation:()=>evidence,
+  onObservation:ticket=>ticket===evidence?"observed":"stale",
+  receiptCurrent:target=>window.fixtureRejectReceipt!==true,
   defaultsFor:scope=>scope==="wsl2"?{verifyMode:"build",benchmarkName:"memory-bandwidth",installTarget:{kind:"named",name:"qa-lab"}}:window.fixtureDefault
 });
 window.shellBusy=()=>view.blocksHostActions();
@@ -406,6 +410,81 @@ try {
     assert.equal(await notebook.locator(".host-op-notebook-list").count(),0,"Route departure discards a late old read");
     assert.equal(await historyCount(),6);
     await responsive.close();
+  }
+  // Each suite action is an explicit trusted single-workload request. A
+  // cancelled, malformed or failed report cannot start the next workload.
+  for(const width of [390,1440]) {
+    const page=await openPage(width);
+    const suite=page.locator("#host-op-suite");
+    const row=id=>suite.locator('[data-suite-case="'+id+'"]');
+    const control=id=>row(id).getByRole("button");
+    const status=id=>row(id).locator("[data-suite-result]");
+    const calls=()=>page.evaluate(()=>window.calls);
+    const assertStatus=async(id,expected)=>{await page.waitForFunction(([id,expected])=>
+      document.querySelector('[data-suite-case="'+id+'"] [data-suite-result]').textContent===expected,[id,expected]);};
+    await suite.locator("summary").press("Enter");
+    assert.deepEqual(await calls(),[]);
+    await control("gemm").evaluate(node=>node.click());
+    assert.deepEqual(await calls(),[],"Untrusted click cannot run a suite workload");
+    await control("memory-bandwidth").press("Enter");
+    await waitCall(page,"run_host_check",1);
+    assert.deepEqual(await calls(),[["run_host_check",{request:{kind:"benchmark",name:"memory-bandwidth"}}]]);
+    await assertStatus("memory-bandwidth","Attempt in progress");
+    assert.equal(await control("gemm").isDisabled(),true);
+    const measured={name:"memory-bandwidth",success:true,execution_time_ms:42,errors:[],results:{name:"memory-bandwidth",success:true,execution_time_ms:42,errors:[],metrics:{hbm_peak_gb_s:135,hbm_samples_gbps:[120,125,135,130]}}};
+    await complete(page,{ok:true,exitCode:0,output:JSON.stringify(measured),benchmarkHistoryStorage:"saved"});
+    await assertStatus("memory-bandwidth","Highest CLI-reported rate: 135 GB/s");
+    await row("memory-bandwidth").getByText(/Notebook: Saved a local CLI-reported observation/).waitFor();
+    assert.equal((await calls()).length,1,"Completion never starts another workload");
+    await page.evaluate(()=>{window.leave();window.enter();});
+    await suite.locator("summary").press("Enter");
+    await assertStatus("memory-bandwidth","Highest CLI-reported rate: 135 GB/s");
+    await control("gemm").press("Enter");
+    await waitCall(page,"run_host_check",2);
+    await page.evaluate(()=>{window.deferCancellation=true;});
+    await button(page,"Cancel check").press("Enter");
+    await complete(page,{kind:"canceled",message:"Stopped"},true);
+    await assertStatus("gemm","Attempt cancelled");
+    assert.equal(await control("gpu-capability").isDisabled(),true);
+    await page.evaluate(()=>window.completeCancel());
+    assert.equal(await control("gpu-capability").isDisabled(),false);
+    assert.deepEqual(await calls(),[["run_host_check",{request:{kind:"benchmark",name:"memory-bandwidth"}}],
+      ["run_host_check",{request:{kind:"benchmark",name:"gemm"}}],["cancel_check",null]]);
+    assert.match(await row("memory-bandwidth").locator("[data-suite-notebook]").textContent(),/Saved a local CLI-reported observation/);
+    await control("memory-bandwidth").press("Enter");
+    await waitCall(page,"run_host_check",3);
+    await assertStatus("memory-bandwidth","Attempt in progress");
+    await complete(page,{ok:true,exitCode:0,output:"not a report"});
+    await assertStatus("memory-bandwidth","No usable reading from latest attempt");
+    assert.equal(await status("gemm").textContent(),"Attempt cancelled");
+    assert.equal((await calls()).length,4,"Retry is a single explicit request");
+    await control("gpu-capability").press("Enter");await waitCall(page,"run_host_check",4);
+    assert.deepEqual((await calls()).at(-1),["run_host_check",{request:{kind:"benchmark",name:"gpu-capability"}}]);
+    const gpu={name:"gpu-capability",success:true,execution_time_ms:42,errors:["Probe failed"],results:{name:"gpu-info",success:true,execution_time_ms:42,errors:["Probe failed"],metrics:{gpu_runtime_stable:false,probe_available:true,probe_gcn_arch:"gfx1100",gpus:[]}}};
+    await complete(page,{ok:true,exitCode:0,output:JSON.stringify(gpu),benchmarkHistoryStorage:"full"});
+    await assertStatus("gpu-capability","Inventory reported · runtime probe not confirmed");
+    assert.match(await row("gpu-capability").locator("[data-suite-notebook]").textContent(),/full/i);
+    await control("tensor-core").press("Enter");await waitCall(page,"run_host_check",5);
+    assert.deepEqual((await calls()).at(-1),["run_host_check",{request:{kind:"benchmark",name:"tensor-core"}}]);
+    await complete(page,{kind:"timeout",message:"Fixture timeout"},true);
+    await assertStatus("tensor-core","Attempt timed out");
+    assert.match(await row("gpu-capability").locator("[data-suite-notebook]").textContent(),/full/i);
+    await control("gemm").press("Enter");await waitCall(page,"run_host_check",6);
+    await page.evaluate(()=>{window.fixtureRejectReceipt=true;});
+    await complete(page,{ok:true,exitCode:0,output:JSON.stringify({...measured,name:"gemm",results:{...measured.results,name:"gemm",metrics:{fp16_peak_gflops:175.25,fp16_samples_gflops:[125,175.25,161]}}})});
+    await assertStatus("gemm","Not attempted");
+    await page.evaluate(()=>{window.fixtureRejectReceipt=false;});
+    await control("tensor-core").press("Enter");await waitCall(page,"run_host_check",7);
+    await page.evaluate(()=>window.advanceEvidence());
+    await assertStatus("tensor-core","Not attempted");
+    await complete(page,{ok:false,exitCode:1,output:JSON.stringify({name:"tensor-core",success:false,execution_time_ms:12,errors:["Fixture"]})});
+    for(const id of ["gpu-capability","gemm","memory-bandwidth","tensor-core"])await assertStatus(id,"Not attempted");
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    if(process.env.AXE_CORE){const findings=await page.evaluate(async()=> (await window.axe.run()).violations.map(item=>[item.id,item.nodes.map(node=>node.target)]));assert.deepEqual(findings,[]);}
+    await page.evaluate(()=>{window.patchContext({scope:"wsl2",targetLabel:"fixture WSL",ready:false});window.patchContext({scope:"linux",targetLabel:"fixture Linux",ready:true});});
+    await assertStatus("memory-bandwidth","Not attempted");await assertStatus("gemm","Not attempted");
+    assert.equal((await calls()).length,8);
+    await page.close();
   }
   console.log("Operations typed IPC, outcomes, cancellation, modal/focus, and responsive fixture passed.");
 } finally {

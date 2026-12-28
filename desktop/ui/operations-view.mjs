@@ -27,6 +27,11 @@ const nameRule = "Use 1–64 letters (A–Z), digits, underscores or hyphens. St
 const options = entries => entries.map(([id,label]) => '<option value="'+id+'">'+label+'</option>').join("");
 const verifyOptions = options(Object.entries(modes).map(([id,[label]])=>[id,label]));
 const benchmarkOptions = options(Object.entries(benchmarks));
+const benchmarkWorkloads=Object.freeze(Object.entries(benchmarks));
+const suiteMarkup=()=>`<details id="host-op-suite" class="host-op-disclosure"><summary>Guided system benchmark sequence</summary>
+  <p>Run the four workloads available in Desktop, one at a time. Inspect each result before choosing another. The GPU workloads may require ROCm or Python tools and use GPU memory. Nothing runs automatically.</p>
+  <p class="host-op-note">Latest settled attempts for this identified target are shown here until the app closes or the target changes. These are CLI-reported observations, not verified hardware limits or comparisons. Saved observations are separate.</p>
+  <p id="host-op-suite-progress" class="host-op-note"></p><ol class="host-op-suite-list" role="list">${benchmarkWorkloads.map(([id,label])=>`<li data-suite-case="${id}"><div><strong>${label}</strong><p data-suite-result>Not attempted</p><p data-suite-notebook hidden></p></div><button type="button" class="button ghost" data-host-op="benchmark-suite" data-suite-run="${id}" aria-label="Run ${label}">Run</button></li>`).join("")}</ol></details>`;
 const button = (id,label,kind="ghost") => '<button type="button" class="button '+kind+'" data-host-op="'+id+'">'+label+'</button>';
 const nodeText = (node,text) => { if (node.textContent !== text) node.textContent = text; };
 const disabled = (node,value) => { if (node.disabled !== value) node.disabled = value; };
@@ -63,6 +68,7 @@ function markup() {
             <select id="host-op-benchmark">${benchmarkOptions}</select>${button("benchmark","Run benchmark")}
           </div>
         </div>
+        ${suiteMarkup()}
         <details id="host-op-notebook" class="host-op-disclosure"><summary>CLI-reported observations</summary>
           <p>Read-only records from earlier requests, not verified benchmarks or hardware comparisons.</p>
           <p id="host-op-notebook-unavailable">Saved observations are available only on supported native Linux (x86_64).</p>
@@ -263,6 +269,22 @@ export function benchmarkMetricsMarkup(metrics) {
       ' TFLOPS</dd></dl><p class="host-op-note">TF32 is not measured by this workload.</p>':"")+'</div>';
 }
 
+// An attempt is not synonymous with a measurement. Reuse only validated
+// structured metrics, never raw rates, failed probes or a zero fallback.
+export function benchmarkAttemptSummary(result) {
+  if(result?.error?.kind==="canceled")return "Attempt cancelled";
+  if(result?.error?.kind==="timeout")return "Attempt timed out";
+  const metrics=result?.structured?.kind==="benchmark"?result.structured.metrics:null;
+  if(metrics?.state==="inventory")return "Inventory reported · runtime probe "+(metrics.probeReported?"reported ready":"not confirmed");
+  if(metrics?.state==="measured") {
+    const unit={memory:"GB/s",matmul:"TFLOPS",gemm:"GFLOPS"}[metrics.kind];
+    if(unit)return "Highest CLI-reported rate: "+metrics.peak+" "+unit;
+  }
+  if(metrics?.state==="runtimeUnavailable")return "Compute runtime unavailable · no rate";
+  if(metrics?.state==="failed")return "Attempt failed · no rate";
+  return "No usable reading from latest attempt";
+}
+
 const notebookLabel="CLI identity unverified • helper cleanup not confirmed";
 const notebookStatuses=Object.freeze({unusable:"Unusable terminal result",unavailable:"No usable readings",failed:"Benchmark failed",
   runtimeUnavailable:"CLI reported runtime unavailable",inventory:"Reported device inventory",
@@ -342,6 +364,23 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
   let context=emptyContext, preferred=defaultsForChoices(), choices=defaultsForChoices(), entries=new Map();
   let mount=null, job=null, result=null, review=null, launch=null, receiptNote=null, pendingCancellation=null;
   let notebookPage=null,notebookPending=null,notebookGeneration=0,notebookPublication=0,notebookMessage="",notebookStale=false;
+  const suiteAttempts=new Map();
+  let suiteEvidence=null,suiteGeneration=0;
+  function clearSuite(){suiteAttempts.clear();suiteEvidence=null;++suiteGeneration;}
+  function syncSuite(){
+    if(!mount)return;
+    const {nodes,suiteRows}=mount;
+    const running=job?.request.kind==="benchmark"&&job.suiteGeneration===suiteGeneration?job.request.name:null;
+    nodeText(nodes.suiteProgress,suiteAttempts.size+" of "+benchmarkWorkloads.length+" workloads with a settled attempt on the current target.");
+    for(const [id,{status,notebook}] of suiteRows){
+      const attempt=suiteAttempts.get(id);
+      const text=running===id?"Attempt in progress":attempt?.summary??"Not attempted";
+      nodeText(status,text);
+      const note=attempt?.history?"Notebook: "+attempt.history:"";
+      if(notebook.hidden!==!note)notebook.hidden=!note;
+      nodeText(notebook,note);
+    }
+  }
   const busy=()=>Boolean(job||review||launch||pendingCancellation);
   const notebookSupported=()=>context.scope==="linux";
   function resetNotebook(){
@@ -469,7 +508,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
     nodes.receipt.hidden=!receiptNote;
     nodes.receipt.classList.toggle("host-op-emphasis",receiptNote?.error===true);
     for (const [id,node] of buttons) {
-      const forbidden=blocked || (["verify","benchmark","scan","upgrade"].includes(id)&&!context.ready)
+      const forbidden=blocked || (["verify","benchmark","benchmark-suite","scan","upgrade"].includes(id)&&!context.ready)
         || ((id==="scan"&&choices.scanScope==="selected"||id==="update")&&!selectionReady)
         || ((id==="install"||id==="reinstall")&&nameInvalid);
       sayDisabled(node,forbidden);
@@ -570,6 +609,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
     syncResult();
     syncControls();
     syncNotebook();
+    syncSuite();
   }
   function activityChanged() {
     sync();
@@ -588,6 +628,13 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       notebookMessage="";
     }
     const active={request,evidence:beginObservation(),cancelPending:false,cancelAccepted:false,cancelError:""};
+    if(request.kind==="benchmark"){
+      if(suiteEvidence!==active.evidence)clearSuite();
+      suiteEvidence=active.evidence;
+      active.suiteGeneration=suiteGeneration;
+      // A retry supersedes this row's previous measurement immediately.
+      suiteAttempts.delete(request.name);
+    }
     job=active;
     result=null;
     receiptNote=null;
@@ -614,9 +661,14 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
     job=null;
     const disposition=onObservation(active.evidence,labelFor(request),outcome,request.kind==="verify"?request.mode:null,outcome.structured);
     if (disposition==="stale") {
-      result=null;activityChanged();announce("The execution target was rechecked. The earlier check result was discarded.");return;
+      clearSuite();result=null;activityChanged();announce("The execution target was rechecked. The earlier check result was discarded.");return;
     }
     result=disposition==="unknown"?{request,error:{kind:"host",message:"The execution target could not be identified. Refresh the connection."}}:{request,...outcome};
+    if(disposition==="unknown")clearSuite();
+    if(request.kind==="benchmark"&&active.suiteGeneration===suiteGeneration&&suiteEvidence===active.evidence&&beginObservation()===active.evidence){
+      if(disposition==="observed"&&receiptCurrent(outcome.target,active.evidence))suiteAttempts.set(request.name,{summary:benchmarkAttemptSummary(result),history:result.historyMessage??""});
+      else if(disposition==="cancelled-before-target")suiteAttempts.set(request.name,{summary:"Attempt cancelled before target observation",history:""});
+    }
     activityChanged();
     announce(labelFor(request)+": "+titleForResult(result).toLowerCase()+".");
   }
@@ -789,6 +841,12 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
     if (action==="retry"&&result) { void run(result.request,{moveFocus:true}); return; }
     if (action==="verify") { void run({kind:"verify",mode:choices.mode}); return; }
     if (action==="benchmark") { void run({kind:"benchmark",name:choices.benchmark}); return; }
+    if (action==="benchmark-suite") {
+      const name=control.dataset.suiteRun;
+      if (mount?.nodes.suite.open&&mount.suiteRows.get(name)?.button===control&&ownsReceiptFocus())
+        void run({kind:"benchmark",name});
+      return;
+    }
     if (action==="upgrade") { void run({kind:"upgradeCheck"}); return; }
     if (action==="scan"||action==="update") {
       const components=selectedComponents(entries,choices.selected);
@@ -867,7 +925,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       const names=["mode","benchmark","environment","name","name-field","target-path","verify-help","verify-argv","benchmark-argv",
         "terminal-help","scan-scope","experimental","component-fields","component-picker","selection-count","selection-info","scan-argv","receipt",
          "result","diagnostics","plan-title","plan-intro","plan-body","plan-error","notebook-run-note","notebook-unavailable",
-        "notebook-controls","notebook-status","notebook-records"];
+        "notebook-controls","notebook-status","notebook-records","suite","suite-progress"];
       const nodes=Object.fromEntries(names.map(name=>[name.replace(/-([a-z])/g,(_,letter)=>letter.toUpperCase()),host.querySelector("#host-op-"+name)]));
       nodes.dialog=host.querySelector("dialog");
       nodes.closePlan=host.querySelector('[data-host-op="close-plan"]');
@@ -876,7 +934,9 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       const events=new AbortController();
       const options={signal:events.signal};
       const advanced=mountAdvancedInstall(host.querySelector(".advanced-install"),host.querySelector("#host-op-advanced-count"),events.signal);
-      mount={host,nodes,buttons,events,advanced,targets:host.querySelectorAll("[data-host-target]"),catalog:null,job:null,result:null};
+      const suiteRows=new Map(Array.from(nodes.suite.querySelectorAll("[data-suite-case]"),row=>[row.dataset.suiteCase,
+        {button:row.querySelector("[data-suite-run]"),status:row.querySelector("[data-suite-result]"),notebook:row.querySelector("[data-suite-notebook]")}]));
+      mount={host,nodes,buttons,events,advanced,suiteRows,targets:host.querySelectorAll("[data-host-target]"),catalog:null,job:null,result:null};
       host.addEventListener("click",onClick,options);
       host.addEventListener("input",onChange,options);
       host.addEventListener("toggle",onToggle,{...options,capture:true});
@@ -893,6 +953,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       // The parent target picker is gated by blocksHostActions(). A racing
       // update cannot replace an admitted request's session under it.
       if (changedScope&&busy()) return;
+      if (changedScope || context.targetLabel!==next.targetLabel || suiteEvidence!==null&&suiteEvidence!==beginObservation())clearSuite();
       if (changedScope) {
         resetNotebook();
         result=null;
@@ -911,7 +972,7 @@ export function createOperations({invoke,createReceipt,announce=()=>{},onActivit
       sync();
     },
     runningEvidence:()=>job?.evidence??null,
-    clearHostEvidence(){result=null;receiptNote=null;},
+    clearHostEvidence(){result=null;receiptNote=null;clearSuite();},
     unmount,
     blocksHostActions:busy
   };

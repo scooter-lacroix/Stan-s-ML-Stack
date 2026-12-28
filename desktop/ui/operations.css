@@ -142,3 +142,7 @@
   .host-op-control input[type="text"]::placeholder{color:FieldText}
   .host-operations .button[aria-disabled=true]{color:GrayText; border-color:GrayText}
 }
+
+.host-op-suite-list{list-style:none;padding:0;margin:.4rem 0;min-inline-size:0}
+.host-op-suite-list>li{display:flex;flex-wrap:wrap;gap:.45rem .8rem;align-items:center;justify-content:space-between;padding:.48rem 0;border-block-start:1px solid var(--host-line);overflow-wrap:anywhere}
+.host-op-suite-list>li>div{flex:1 1 12rem;min-inline-size:0}.host-op-suite-list>li p{font-size:.83rem;color:var(--host-muted)}

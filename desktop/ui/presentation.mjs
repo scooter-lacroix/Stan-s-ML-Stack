@@ -374,7 +374,7 @@ export function guide(state,installDefault=null,saveFailed=false) {
     + (step < finalStep ? button("Continue","step",String(step + 1),"primary","arrow") : button("Finish guide","action","finish","primary"))
     + button("Skip for now","action","skip","ghost") + '</div>'
     + (step===finalStep ? '<p class="first-answer-next">Optional next lesson · '+firstAnswerLink+'</p>'
-      +'<p id="guide-benchmark-next" class="small-copy"'+(systemBenchmarksConnected(state)?"":" hidden")+'>With the connected CLI backend, you can optionally <a href="#checks">review local benchmark choices in System checks</a> inside the app. Opening Checks does not start a workload.</p>'
+      +'<p id="guide-benchmark-next" class="small-copy"'+(systemBenchmarksConnected(state)?"":" hidden")+'>With the connected CLI backend, you can optionally <a href="#checks">open System checks and review the guided four-workload benchmark sequence</a> inside the app. Opening Checks does not start a workload.</p>'
       +'<p id="guide-benchmark-unavailable" class="small-copy"'+(systemBenchmarksConnected(state)?" hidden":"")+'>The existing System checks benchmarks require a connected CLI backend. They are unavailable for this target right now.</p>' : '')
     + '</section></div>';
 }
