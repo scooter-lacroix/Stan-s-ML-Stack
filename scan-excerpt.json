@@ -1,0 +1,14 @@
+{
+  "plan": {
+    "summary": {
+      "candidate": 1,
+      "experimental": 1,
+      "selected": 2
+    }
+  },
+  "apply": null,
+  "summary": {
+    "status": "scan_only",
+    "scan_only": true
+  }
+}
