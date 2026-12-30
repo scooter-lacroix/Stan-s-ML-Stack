@@ -1,22 +1,41 @@
 # Rusty Stack
 
+**Set up and maintain local AI tools on AMD GPUs.**
+
+Rusty Stack helps you see what's already installed, plan changes to your ROCm
+and ML components, and verify the resulting environment. Use the Rust CLI to
+inspect one component or the terminal UI to work through a setup interactively.
+
+[Project site](https://scooter-lacroix.github.io/Stan-s-ML-Stack/) ·
+[Install](#installation) ·
+[Releases](https://github.com/scooter-lacroix/Stan-s-ML-Stack/releases) ·
+[Crate documentation](https://docs.rs/crate/rusty-stack/0.4.1)
+
+## Preview a change before applying it
+
+Already have a Radeon machine and want to know what `llama.cpp` needs? With
+[Rusty Stack v0.4.1](https://github.com/scooter-lacroix/Stan-s-ML-Stack/releases/tag/v0.4.1)
+installed, scan for the runtime and its dependencies:
+
+```bash
+rusty-stack update --scan-only --json llama-cpp
+```
+
+The output shows what the scanner found and the planner's proposed changes.
+This command does not install components or apply updates. The plan depends on
+your OS, GPU and existing packages.
+
+Linux is the primary platform. Windows builds are alpha; supported components
+depend on your setup. See [Windows support](#windows-support-alpha) and the
+[beginner guide](docs/guides/beginners_guide.md).
+
 <p align="center">
-  <img src="assets/ml_stack_logo.png" alt="ML Stack Logo" width="100%"/>
+  <img src="assets/ml_stack_logo.png" alt="Rusty Stack" width="480"/>
 </p>
-
-## Overview
-
-**Rusty Stack** is a comprehensive machine learning environment optimized for AMD GPUs. It provides a complete set of tools and libraries for training and deploying machine learning models, with a focus on large language models (LLMs) and deep learning.
-
-Formerly known as "Stan's ML Stack", this project has been fully migrated to Rusty Stack — a native Rust CLI and TUI installer that replaces the original shell scripts and Python UIs. The primary package is published on crates.io as `rusty-stack`, enabling `cargo install rusty-stack --locked`. The Python package (`Rusty-Stack`) remains available on PyPI as a compatibility wrapper. See [MIGRATION.md](MIGRATION.md) for the complete migration guide.
-
-This stack is designed to work with AMD's ROCm platform, providing CUDA compatibility through HIP, allowing you to run most CUDA-based machine learning code on AMD GPUs with minimal modifications.
-
-For a detailed guide to help you get started from the ground up, head over to [Beginners Guide](docs/guides/beginners_guide.md) and you'll find all the resources you need!
 
 ### Key Features
 
-- **AMD GPU Optimization**: Fully optimized for AMD GPUs, including the 7900 XTX, 7800 XT and 7700 XT
+- **AMD GPU setup**: ROCm and ML component workflows for Radeon systems; check support for your hardware and component
 - **ROCm Integration**: Seamless integration with AMD's ROCm platform
 - **PyTorch Support**: PyTorch with ROCm support for deep learning
 - **ONNX Runtime**: Optimized inference with ROCm support
@@ -35,7 +54,7 @@ For a detailed guide to help you get started from the ground up, head over to [B
 - **Failure Isolation**: Individual component failures contained without cascading to other components
 - **Shell Parity Migration**: Rust-native installers match legacy shell script behavior for seamless transition
 - **Opt-in Anonymous Telemetry**: 180-second stability benchmark with anonymous HTTPS submission
-- **Windows Cross-Compilation**: Full Windows support with WSL2 bridging, path translation, and service management
+- **Windows builds (alpha)**: WSL2 bridging, path translation, and service management; component availability varies
 - **Rusty Llama CUDA Isolation**: llama.cpp installs are forced through HIP/ROCm CMake flags with CUDA, Vulkan, and Metal disabled, plus CMake cache and ROCm linkage checks
 
 ### 🦙 Rusty Llama — Optimized Llama.cpp Runtime
@@ -51,7 +70,7 @@ Install Rusty Stack first with `cargo install rusty-stack --locked`, then instal
 
 ## Windows Support (ALPHA)
 
-> **Windows support is in ALPHA testing. We are openly accepting testers!** The easiest way to become a tester is to test on your system/hardware, and when issues are encountered, open an issue following the issue template.
+> **Windows support is in ALPHA testing. We are openly accepting testers!** If you find an issue, include whether you used native Windows or WSL2 and which component you tried.
 
 ## Hardware Requirements
 
@@ -728,6 +747,12 @@ print(y)
 
 ## Contributing
 
+Found a setup issue? Share your OS, GPU, Rusty Stack and ROCm versions, the
+component you selected, and the smallest relevant excerpt of the plan or error.
+Remove tokens, usernames, and private paths before posting.
+[Open an issue](https://github.com/scooter-lacroix/Stan-s-ML-Stack/issues/new/choose)
+or start with the [contribution guide](CONTRIBUTING.md).
+
 Contributions to Rusty Stack are welcome! Please follow these steps:
 
 1. Fork the repository
@@ -744,7 +769,7 @@ Contributions to Rusty Stack are welcome! Please follow these steps:
 
 ## License
 
-Rusty Stack (formerly Stan's ML Stack) is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
+See [LICENSE](LICENSE) and the [licensing policy](LICENSING-MITNC.md) for material-specific terms.
 
 ## Acknowledgements
 
@@ -753,12 +778,6 @@ Rusty Stack (formerly Stan's ML Stack) is licensed under the MIT License. See th
 - ONNX Runtime team for their inference engine
 - All other open-source projects included in this stack
 
-## Contact
+## Support the project
 
-- Author: Stanley Chisango (Scooter Lacroix)
-- Email: scooterlacroix@gmail.com
-- GitHub: https://github.com/scooter-lacroix
-- X: https://x.com/scooter_lacroix
-- Patreon: https://patreon.com/ScooterLacroix
-
-If this code saved you time, consider supporting the project! ☕
+[Report an issue](https://github.com/scooter-lacroix/Stan-s-ML-Stack/issues/new/choose) · [Patreon](https://patreon.com/ScooterLacroix)
