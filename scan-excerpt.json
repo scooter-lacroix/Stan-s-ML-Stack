@@ -1,9 +1,9 @@
 {
   "plan": {
     "summary": {
-      "candidate": 1,
-      "experimental": 1,
-      "selected": 2
+      "candidate": 7,
+      "experimental": 0,
+      "selected": 0
     }
   },
   "apply": null,

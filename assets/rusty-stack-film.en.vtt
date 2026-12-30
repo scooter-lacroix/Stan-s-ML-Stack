@@ -1,0 +1,59 @@
+WEBVTT
+
+1
+00:00:00.428 --> 00:00:02.158
+You’ve got the graphics card.
+
+2
+00:00:03.438 --> 00:00:05.757
+You want to run
+a language model on it.
+
+3
+00:00:07.178 --> 00:00:09.674
+It’s the bit in between
+that takes the evening.
+
+4
+00:00:11.228 --> 00:00:13.073
+Rusty Stack detects your hardware
+
+5
+00:00:13.075 --> 00:00:15.801
+and builds a plan around
+the tools you choose.
+
+6
+00:00:17.518 --> 00:00:19.813
+Choose llama.cpp.
+
+7
+00:00:19.815 --> 00:00:21.973
+See the AMD software it needs first,
+
+8
+00:00:21.975 --> 00:00:23.445
+and what’s experimental.
+
+9
+00:00:25.178 --> 00:00:27.677
+Review the plan
+without installing a thing.
+
+10
+00:00:30.378 --> 00:00:33.052
+Then choose what to install,
+and check what’s there.
+
+11
+00:00:36.098 --> 00:00:37.033
+Less setup.
+
+12
+00:00:37.035 --> 00:00:38.319
+More time with your model.
+
+13
+00:00:40.778 --> 00:00:42.920
+Get Rusty Stack on GitHub.
+

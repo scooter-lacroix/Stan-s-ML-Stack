@@ -1,0 +1,17 @@
+You’ve got the graphics card.
+
+You want to run a language model on it.
+
+It’s the bit in between that takes the evening.
+
+Rusty Stack detects your hardware and builds a plan around the tools you choose.
+
+Choose llama.cpp. See the AMD software it needs first, and what’s experimental.
+
+Review the plan without installing a thing.
+
+Then choose what to install, and check what’s there.
+
+Less setup. More time with your model.
+
+Get Rusty Stack on GitHub.
