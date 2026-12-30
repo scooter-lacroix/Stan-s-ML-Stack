@@ -9,7 +9,7 @@
 //! - **VAL-INSTALL-004**: Triton installer correct pip command
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // ===========================================================================
 // Types
@@ -162,58 +162,52 @@ impl TritonInstaller {
         }
     }
 
-    /// Construct the build prerequisites pip install command.
-    ///
-    /// Installs pybind11, cmake, ninja, and other build tools.
+    /// Stage missing build prerequisites while preserving the selected venv.
     pub fn build_prerequisites_command(&self) -> ShellCommand {
-        let use_break = self.supports_break_system_packages();
-        let mut args = vec!["-m".to_string(), "pip".to_string(), "install".to_string()];
-        if use_break {
-            args.push("--break-system-packages".to_string());
-        }
-        args.extend([
-            "--upgrade".to_string(),
-            "--no-cache-dir".to_string(),
-            "pip".to_string(),
-            "setuptools".to_string(),
-            "wheel".to_string(),
-            "packaging".to_string(),
-            "pybind11".to_string(),
-            "cmake".to_string(),
-            "ninja".to_string(),
-        ]);
-
+        use crate::installers::common::managed_python_build_tools::guarded_component_prerequisites_command;
+        let cmd = guarded_component_prerequisites_command(
+            &self.config.python_bin,
+            "Triton",
+            &["pip", "setuptools", "wheel", "packaging", "pybind11", "cmake", "ninja"],
+        );
         ShellCommand {
-            program: self.config.python_bin.clone(),
-            args,
+            program: cmd.program,
+            args: cmd.args,
             env: vec![],
             working_dir: None,
         }
     }
 
-    /// Construct the Triton pip install from source command.
+    /// Construct the Triton wheel build without installing into any venv.
     ///
     /// This builds Triton from the cloned source with ROCm flags:
     /// - GPU_ARCHS=gfx1100
     /// - TRITON_ROCM=1
     /// - MAX_JOBS=<nproc-1>
-    pub fn build_pip_install_command(&self, src_dir: &str) -> ShellCommand {
-        let use_break = self.supports_break_system_packages();
-        let mut args = vec!["-m".to_string(), "pip".to_string(), "install".to_string()];
-        if use_break {
-            args.push("--break-system-packages".to_string());
-        }
-        args.extend([
-            "--no-build-isolation".to_string(),
-            "--no-deps".to_string(),
-            ".".to_string(),
-        ]);
+    pub fn build_wheel_command(&self, src_dir: &Path, wheelhouse: &Path) -> ShellCommand {
+        let args = [
+            "-I",
+            "-m",
+            "pip",
+            "--isolated",
+            "wheel",
+            "--no-build-isolation",
+            "--check-build-dependencies",
+            "--no-deps",
+            "--no-index",
+            "--wheel-dir",
+            &wheelhouse.to_string_lossy(),
+            ".",
+        ]
+        .map(str::to_string)
+        .to_vec();
 
         let nproc = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(1))
             .unwrap_or(4);
 
         let env = vec![
+            ("PIP_CONFIG_FILE".to_string(), "/dev/null".to_string()),
             ("GPU_ARCHS".to_string(), self.config.gpu_arch.clone()),
             ("TRITON_ROCM".to_string(), "1".to_string()),
             ("MAX_JOBS".to_string(), nproc.to_string()),
@@ -227,11 +221,7 @@ impl TritonInstaller {
         }
     }
 
-    /// Check whether pip supports --break-system-packages.
-    fn supports_break_system_packages(&self) -> bool {
-        // Python 3.11+ has this flag; assume true on modern systems
-        true
-    }
+
 }
 
 // ===========================================================================
@@ -299,12 +289,21 @@ mod tests {
 
     #[test]
     fn test_prerequisites_command() {
-        let installer = TritonInstaller::with_defaults();
+        let installer = TritonInstaller::new(TritonConfig {
+            python_bin: "/managed/env/bin/python".to_string(),
+            ..Default::default()
+        });
         let cmd = installer.build_prerequisites_command();
-        assert_eq!(cmd.program, "python3");
-        assert!(cmd.args.contains(&"pybind11".to_string()));
-        assert!(cmd.args.contains(&"cmake".to_string()));
-        assert!(cmd.args.contains(&"ninja".to_string()));
+        assert_eq!(cmd.program, "/managed/env/bin/python");
+        assert_eq!(&cmd.args[..2], ["-I", "-c"]);
+        assert_eq!(cmd.args[3], "Triton");
+        let requirements: Vec<String> = serde_json::from_str(&cmd.args[4]).unwrap();
+        assert_eq!(
+            requirements,
+            ["pip", "setuptools", "wheel", "packaging", "pybind11", "cmake", "ninja"]
+        );
+        assert!(cmd.args.iter().any(|arg| arg == "setuptools==79.0.1"));
+        assert!(!cmd.args.iter().any(|arg| arg == "--upgrade"));
     }
 
     #[test]
@@ -313,10 +312,15 @@ mod tests {
             gpu_arch: "gfx1100".to_string(),
             ..Default::default()
         });
-        let cmd = installer.build_pip_install_command("/tmp/triton-rocm/triton/python");
+        let cmd = installer.build_wheel_command(Path::new("/private/triton/source"), Path::new("/private/triton/wheels"));
+        assert!(cmd.args.iter().any(|arg| arg == "wheel"));
+        assert!(cmd.args.iter().any(|arg| arg == "--no-index"));
+        assert!(!cmd.args.iter().any(|arg| arg == "install"));
         assert_eq!(cmd.program, "python3");
         assert!(cmd.args.contains(&"--no-build-isolation".to_string()));
         assert!(cmd.args.contains(&"--no-deps".to_string()));
+        assert!(cmd.args.contains(&"--isolated".to_string()));
+        assert!(!cmd.args.contains(&"--break-system-packages".to_string()));
         assert!(cmd.args.contains(&".".to_string()));
 
         // Verify ROCm environment variables

@@ -270,76 +270,28 @@ fn detect_gpu_from_rocminfo(rocminfo_cmd: &str, info: &mut GPUInfo) -> bool {
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let agents = crate::gpu::parse_rocminfo_text(&stdout);
     let mut gpu_count = 0usize;
-    let mut current_marketing_name = String::new();
-    let mut current_device_type = String::new();
-
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-
-        // Track marketing name (within Agent section)
-        if trimmed.starts_with("Marketing Name:") {
-            current_marketing_name = trimmed
-                .strip_prefix("Marketing Name:")
-                .unwrap_or("")
-                .trim()
-                .to_string();
+    let mut first_gpu_model: Option<String> = None;
+    for agent in agents.iter().filter(|agent| agent.is_gpu) {
+        let name = agent.marketing_name.as_deref().or(agent.gfx_arch.as_deref()).unwrap_or("AMD GPU");
+        let integrated = crate::gpu::device_is_integrated(
+            agent.marketing_name.as_deref(), None, agent.gfx_arch.as_deref(), None,
+        );
+        if !integrated {
+            gpu_count += 1;
+            if info.model.is_empty() { info.model = name.to_string(); }
+        } else if first_gpu_model.is_none() {
+            first_gpu_model = Some(name.to_string());
         }
-
-        // Track device type to distinguish GPU from CPU
-        if trimmed.starts_with("Device Type:") {
-            current_device_type = trimmed
-                .strip_prefix("Device Type:")
-                .unwrap_or("")
-                .trim()
-                .to_string();
-        }
-
-        // Count GPU agents (Name: lines that aren't CPU)
-        if line.contains("Name:") {
-            let name = line.replace("Name:", "").trim().to_string();
-            if !name.is_empty() && !name.to_lowercase().contains("cpu") {
-                gpu_count += 1;
-                if info.model.is_empty() {
-                    info.model = name;
-                }
-            }
-        }
-
-        // Detect GPU architecture from Name field
-        if trimmed.starts_with("Name:") && trimmed.contains("gfx") {
-            if let Some(name_value) = trimmed.strip_prefix("Name:") {
-                let name_value = name_value.trim();
-                if let Some(after_gfx) = name_value.strip_prefix("gfx") {
-                    let gfx_num: String = after_gfx
-                        .chars()
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect();
-                    if !gfx_num.is_empty() && gfx_num.len() >= 3 {
-                        // Only set architecture for dGPUs (not iGPUs, not CPUs).
-                        // Use the combined classifier so a nameless agent
-                        // (empty marketing name) with gfx1036/gfx1103 is caught
-                        // via the gfx-arch signal rather than slipping into the
-                        // dGPU architecture path.
-                        let gfx_arch = format!("gfx{gfx_num}");
-                        let is_igpu = crate::gpu::device_is_integrated(
-                            Some(&current_marketing_name),
-                            None,
-                            Some(&gfx_arch),
-                            None,
-                        );
-                        if !is_igpu && current_device_type == "GPU" && info.architecture.is_empty()
-                        {
-                            info.architecture = get_correct_gfx_from_marketing_name(
-                                &current_marketing_name,
-                                &gfx_num,
-                            );
-                        }
-                    }
-                }
+        if !integrated && info.architecture.is_empty() {
+            if let Some(arch) = agent.gfx_arch.as_deref() {
+                let suffix = arch.strip_prefix("gfx").unwrap_or(arch);
+                info.architecture = get_correct_gfx_from_marketing_name(name, suffix);
             }
         }
     }
+    if info.model.is_empty() { info.model = first_gpu_model.unwrap_or_default(); }
 
     // Stage 1: gpu_count must exclude the iGPU. Reuse the canonical discrete
     // detector (no "0" fallback) so an iGPU-only / no-dGPU host reports 0 rather

@@ -95,8 +95,8 @@ Stan's ML Stack is designed to work with AMD GPUs and provides comprehensive mac
 |-----------|-------------|------|--------------|-------------|-------------|
 | RX 7900 XTX | GFX1100 | 24GB | ✅ Full | ⭐⭐⭐⭐⭐ | ✅ Yes |
 | RX 7900 XT | GFX1100 | 20GB | ✅ Full | ⭐⭐⭐⭐⭐ | ✅ Yes |
-| RX 7800 XT | GFX1100 | 16GB | ✅ Full | ⭐⭐⭐⭐ | ✅ Yes |
-| RX 7700 XT | GFX1100 | 12GB | ✅ Full | ⭐⭐⭐ | ✅ Yes |
+| RX 7800 XT | GFX1101 | 16GB | ✅ Full | ⭐⭐⭐⭐ | ✅ Yes |
+| RX 7700 XT | GFX1101 | 12GB | ✅ Full | ⭐⭐⭐ | ✅ Yes |
 | RX 6900 XT | GFX1030 | 16GB | ✅ Full | ⭐⭐⭐⭐ | ✅ Yes |
 | RX 6800 XT | GFX1030 | 16GB | ✅ Full | ⭐⭐⭐⭐ | ✅ Yes |
 | RX 6800 | GFX1030 | 16GB | ✅ Full | ⭐⭐⭐ | ✅ Yes |

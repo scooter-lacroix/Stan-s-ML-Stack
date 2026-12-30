@@ -17,6 +17,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use super::environment::resolve_user_home;
+use crate::installers::components::freetoken;
 
 // ===========================================================================
 // Public Types
@@ -224,6 +225,14 @@ pub fn known_components() -> &'static [ComponentInfo] {
                 python_import: None,
                 clone_dir: None,
             },
+            ComponentInfo {
+                id: "freetoken".into(),
+                display_name: "FreeToken (HIP)".into(),
+                detection_method: DetectionMethod::CommandBased,
+                installer_script: String::new(), // Native Rust installer
+                python_import: None,
+                clone_dir: None,
+            },
             // UI/UX
             ComponentInfo {
                 id: "comfyui".into(),
@@ -342,16 +351,7 @@ pub fn is_component_installed_with_home(id: &str, home: &Path) -> bool {
 /// Path-based detection for ROCm and permanent-env.
 fn detect_path_based(info: &ComponentInfo, home: &Path) -> bool {
     match info.id.as_str() {
-        "rocm" => {
-            // ROCm: version file must exist AND rocminfo must be runnable
-            let version_file_exists = Path::new("/opt/rocm/.info/version").exists();
-            let rocminfo_works = Command::new("rocminfo")
-                .arg("--version")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            version_file_exists && rocminfo_works
-        }
+        "rocm" => crate::installer::active_rocm_installed_for(&home.to_string_lossy()),
         "permanent-env" => {
             // Check for marker string in ~/.mlstack_env
             let env_file = home.join(".mlstack_env");
@@ -370,6 +370,20 @@ fn detect_path_based(info: &ComponentInfo, home: &Path) -> bool {
 // Command-based detection
 // -----------------------------------------------------------------------
 
+/// Does `import freetoken` succeed under FreeToken's own interpreter?
+///
+/// The stack env prepends the RCCL overlay shim to PYTHONPATH, whose
+/// sitecustomize re-execs torch-bearing interpreters through ld.so and breaks
+/// the venv's site resolution. FreeToken never touches NCCL/RCCL, so the
+/// overlay is SHIELDED here rather than honoured — the honest signal is the
+/// import itself. Shared by detection and version lookup so both ask the same
+/// question through the same (resolver-chosen) interpreter.
+fn freetoken_import_ok(home: &Path) -> bool {
+    crate::component_status::freetoken_import_bounded(
+        &freetoken::freetoken_resolved_venv_python(home),
+    )
+}
+
 /// Command-based detection for tools like rocm-smi.
 fn detect_command_based(info: &ComponentInfo, home: &Path) -> bool {
     match info.id.as_str() {
@@ -379,15 +393,25 @@ fn detect_command_based(info: &ComponentInfo, home: &Path) -> bool {
             .map(|o| o.status.success())
             .unwrap_or(false),
         "llama-cpp" => {
-            // Prefer installer contract: binary under ~/.mlstack/components/llama-cpp/bin
-            // must be functional. Fall back to PATH lookup for manual/system installs.
+            use crate::installers::components::llama_cpp::{
+                has_active_generation, is_llama_cli_functional, is_llama_cli_on_path,
+            };
+            // An active generation is authoritative, including a failed check.
+            // PATH fallback is only for manual/system installs.
             let home_str = home.to_string_lossy();
-            crate::installers::components::llama_cpp::is_llama_cli_functional(&home_str)
-                || Command::new("llama-cli")
-                    .arg("--help")
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false)
+            is_llama_cli_functional(&home_str)
+                || (!has_active_generation(&home_str) && is_llama_cli_on_path())
+        }
+        "freetoken" => {
+            // Dedicated venv: the import only exists under the venv python
+            // (never the global env). Sanitized env: the stack's RCCL
+            // sitecustomize (found via PYTHONPATH) re-execs torch-bearing
+            // interpreters through ld.so and breaks venv site resolution —
+            // freetoken never uses RCCL, so the overlay is shielded.
+            //
+            // Readiness is verified launch capability, not mere file presence.
+            // Keep the status and registry on the same bounded import contract.
+            freetoken_import_ok(home) && freetoken::launcher_receipt_present(home)
         }
         _ => false,
     }
@@ -485,22 +509,8 @@ pub fn get_version_with_home(id: &str, home: &Path) -> String {
 fn get_version_path_based(info: &ComponentInfo, home: &Path) -> String {
     match info.id.as_str() {
         "rocm" => {
-            // Try version file first, then rocminfo fallback
-            if let Ok(content) = std::fs::read_to_string("/opt/rocm/.info/version") {
-                let v = content.trim().to_string();
-                if !v.is_empty() {
-                    return v;
-                }
-            }
-            if let Ok(output) = Command::new("rocminfo").arg("--version").output() {
-                if output.status.success() {
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    if let Some(line) = stdout.lines().next() {
-                        return line.trim().to_string();
-                    }
-                }
-            }
-            "unknown".to_string()
+            let (_, version, _) = crate::installer::active_rocm_settings_for(&home.to_string_lossy());
+            if version.is_empty() { "unknown".to_string() } else { version }
         }
         "permanent-env" => {
             if is_component_installed_with_home("permanent-env", home) {
@@ -542,6 +552,47 @@ fn get_version_command_based(info: &ComponentInfo, home: &Path) -> String {
             }
             if detect_command_based(info, home) {
                 return "installed".to_string();
+            }
+            "not installed".to_string()
+        }
+        "freetoken" => {
+            // Report a version only from the receipt-owned runtime. A stale
+            // launcher or an arbitrary `FREETOKEN_VENV_PYTHON` is not proof of
+            // an install; bound execution and sanitize inherited Python env.
+            let active = freetoken::freetoken_active_generation(home);
+            let venv = freetoken::freetoken_resolved_venv_dir_from_snapshot(home, active.as_ref());
+            let python = freetoken::freetoken_venv_python_in(&venv);
+            let ready = freetoken::launcher_receipt_present_at_snapshot(home, &venv, active.as_ref());
+            if ready {
+                let mut cmd = freetoken::freetoken_probe_command(
+                    &python,
+                    home,
+                    "import freetoken; print(getattr(freetoken, '__version__', ''))",
+                );
+                if let Some(output) = crate::proc_util::run_command_timeout(
+                    &mut cmd,
+                    "query FreeToken version",
+                    std::time::Duration::from_secs(10),
+                ) {
+                    if output.status.success() {
+                        if output.stdout.len() > 256 {
+                            return "installed".to_string();
+                        }
+                        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                        if !value.is_empty() && value.chars().all(|c| !c.is_control()) {
+                            if let Some(version) = regex::Regex::new(
+                                r"^v?([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[-+][A-Za-z0-9.-]+)?)$",
+                            )
+                            .ok()
+                            .and_then(|re| re.captures(&value))
+                            .and_then(|captures| captures.get(1))
+                            {
+                                return version.as_str().to_string();
+                            }
+                        }
+                        return "installed".to_string();
+                    }
+                }
             }
             "not installed".to_string()
         }
@@ -918,8 +969,8 @@ mod tests {
         // the expected-ids list when adding a component.
         assert_eq!(
             components.len(),
-            22,
-            "Registry must contain exactly 22 known components, found {}",
+            23,
+            "Registry must contain exactly 23 known components, found {}",
             components.len()
         );
     }
@@ -949,6 +1000,7 @@ mod tests {
             "rocm-smi",
             "permanent-env",
             "llama-cpp",
+            "freetoken",
         ];
         let components = known_components();
         for expected in &expected_ids {
@@ -984,6 +1036,7 @@ mod tests {
             "rocm-smi",
             "permanent-env",
             "llama-cpp",
+            "freetoken",
         ];
         for id in &ids {
             assert!(
@@ -1393,7 +1446,7 @@ mod tests {
     #[test]
     fn test_installer_scripts_for_installable_components() {
         // rocm-smi, permanent-env, and native Rust components don't have installer scripts
-        let no_script = ["rocm-smi", "permanent-env", "llama-cpp"];
+        let no_script = ["rocm-smi", "permanent-env", "llama-cpp", "freetoken"];
         for c in known_components() {
             if !no_script.contains(&c.id.as_str()) {
                 assert!(
@@ -1426,6 +1479,128 @@ mod tests {
             println!("{}: {}", display_name(&c.id), version);
         }
         // Test passes if we get here without panicking
+    }
+
+    // -----------------------------------------------------------------------
+    // R21: a leftover `~/.mlstack/bin/ft` is not an install receipt
+    // -----------------------------------------------------------------------
+
+    /// The launcher shim, a venv layout and a stub interpreter that answers the
+    /// import probe. Everything is explicit about `home` — no `$HOME` reads.
+    #[cfg(unix)]
+    fn freetoken_fixture(home: &Path, launcher: bool, venv: bool) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let venv_python = freetoken::freetoken_resolved_venv_python(home);
+        if launcher {
+            let path = freetoken::freetoken_launcher_path(home);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let target = venv_python.parent().unwrap().join("ft");
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\n# rusty-stack freetoken launcher\nexec \"{}\" \"$@\"\n", target.display()),
+            ).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        if venv {
+            std::fs::create_dir_all(venv_python.parent().unwrap()).unwrap();
+            std::fs::write(
+                freetoken::freetoken_venv_dir_for(
+                    freetoken::freetoken_venv_python_override().as_deref(),
+                    home,
+                )
+                .join("bin/ft"),
+                "#!/bin/sh\nexit 0\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                freetoken::freetoken_venv_dir_for(
+                    freetoken::freetoken_venv_python_override().as_deref(),
+                    home,
+                )
+                .join("bin/ft"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            // Stands in for the venv interpreter: exit 0 iff import was asked
+            // for. `import freetoken` must succeed, the version probe must
+            // print something.
+            std::fs::write(
+                &venv_python,
+                "#!/bin/sh
+probe=\"${3:-$2}\"
+case \"$probe\" in\n  *__version__*) echo 0.1.3 ;;\n  *'import freetoken'*) exit 0 ;;\n  *) exit 1 ;;\nesac\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&venv_python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        venv_python
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_freetoken_launcher_without_venv_is_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        // The exact contradiction the review found: launcher present, venv gone.
+        freetoken_fixture(home, true, false);
+        assert!(
+            !is_component_installed_with_home("freetoken", home),
+            "a launcher whose target is missing must not read as installed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_freetoken_launcher_and_importing_venv_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        freetoken_fixture(home, true, true);
+        assert!(is_component_installed_with_home("freetoken", home));
+        // ... and the version query agrees, through the same interpreter.
+        assert_eq!(get_version_with_home("freetoken", home), "0.1.3");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_freetoken_nothing_present_is_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        freetoken_fixture(home, false, false);
+        assert!(!is_component_installed_with_home("freetoken", home));
+        assert_eq!(get_version_with_home("freetoken", home), "not installed");
+    }
+
+    // -----------------------------------------------------------------------
+    // R22: the registry honours FREETOKEN_VENV_PYTHON
+    // -----------------------------------------------------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn test_freetoken_registry_uses_the_shared_venv_resolver() {
+        // The registry must not re-derive the venv path by hand: it has to ask
+        // the SAME resolver `component_status` uses, or the two surfaces
+        // disagree about which interpreter to probe (the review's R22).
+        //
+        // Asserted against the CURRENT environment rather than by mutating it:
+        // cargo runs these tests on parallel threads, so a `set_var` here would
+        // leak into whichever test happened to be running beside it. Both
+        // branches are real assertions — honours the override when set, falls
+        // back to the supplied `home` when not.
+        let home = PathBuf::from("/home/host");
+        let resolved = freetoken::freetoken_resolved_venv_python(&home);
+        match freetoken::freetoken_venv_python_override() {
+            Some(pinned) => assert_eq!(resolved, PathBuf::from(pinned)),
+            None => assert_eq!(
+                resolved,
+                freetoken::freetoken_venv_python_in(&home.join(".mlstack/venvs/freetoken")),
+                "without an override the caller's home is canonical"
+            ),
+        }
+        // The override-to-venv rule the registry relies on.
+        assert_eq!(
+            freetoken::freetoken_venv_dir_for(Some("/opt/ft/venv/bin/python"), &home),
+            PathBuf::from("/opt/ft/venv")
+        );
     }
 
     #[test]

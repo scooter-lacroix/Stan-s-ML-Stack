@@ -106,8 +106,8 @@ mod tests {
     #[test]
     fn test_gpu_arch_info_default() {
         let info = GpuArchInfo::default();
-        assert_eq!(info.gpu_arch, "gfx1100");
-        assert_eq!(info.hsa_override_gfx_version, "11.0.0");
+        assert!(info.gpu_arch.is_empty());
+        assert!(info.hsa_override_gfx_version.is_empty());
     }
 
     #[test]
@@ -139,10 +139,10 @@ mod tests {
     }
 
     #[test]
-    fn test_gpu_arch_info_unknown_falls_back() {
+    fn test_gpu_arch_info_unknown_does_not_invent_hsa_override() {
         let info = GpuArchInfo::from_arch("gfx9999");
         assert_eq!(info.gpu_arch, "gfx9999");
-        assert_eq!(info.hsa_override_gfx_version, "11.0.0"); // default fallback
+        assert!(info.hsa_override_gfx_version.is_empty());
     }
 
     #[test]
@@ -452,13 +452,13 @@ mod tests {
     #[test]
     fn test_gpu_arch_from_marketing_name_none() {
         let arch = detect_correct_gpu_arch(None);
-        assert_eq!(arch.gpu_arch, "gfx1100"); // default fallback
+        assert!(arch.gpu_arch.is_empty());
     }
 
     #[test]
     fn test_gpu_arch_from_marketing_name_unknown() {
         let arch = detect_correct_gpu_arch(Some("Unknown GPU"));
-        assert_eq!(arch.gpu_arch, "gfx1100"); // default fallback
+        assert!(arch.gpu_arch.is_empty());
     }
 
     // --- Integration: detect_discrete_gpus filtering ---

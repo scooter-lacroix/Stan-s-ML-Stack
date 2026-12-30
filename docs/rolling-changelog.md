@@ -1,5 +1,143 @@
 # Rolling Changelog — Session 54e587ea (post-v0.3.1, uncommitted)
 
+---
+
+## FreeToken SSD tier at RAM-tier speed: piecewise graphs + pinned staging (2026-08-23)
+
+### Result
+File-backed (`FREETOKEN_EXPERT_BANK_STORAGE=file`) Ornith-1.5-35B Q4_K_M on a
+7900 XTX: **34-35 → 38-41 tok/s sustained (40.7 peak)** — parity with the
+pinned-RAM tier's ~39, coherent chat/reasoning/code outputs verified.
+
+### Piecewise CUDA graphs (`engine/piecewise.py`, `engine/graph.py`)
+The file tier's miss copies are host-driven (the GPU cannot fault page-cache
+pages), which made the monolithic decode graph uncapturable — file mode ran
+fully eager. Now the trunk is captured as a chain of segments ending at each
+layer's ensure/copy seam (`OffloadMoELayer` calls `capture_seam` after
+`ensure_experts`, whose LRU bookkeeping is device-side and capturable); the
+runner replays `seg[i]` -> staged miss fetch -> `seg[i+1]`. Cross-seam
+activations are kept alive so the shared graph pool cannot recycle their
+storage mid-chain. Only the expert fetch pays eager dispatch.
+`FREETOKEN_FILE_PIECEWISE=0` falls back to fully eager.
+
+### Pinned staging ring (`moe/file_staging.py`)
+Replaces per-row driver-staged pageable H2D: rows pack into a 2-deep pinned
+ring (plain memcpys, page-cache friendly), cross as one large async H2D per
+chunk, scatter device-side into the slot cache; chunk k+1 packs while chunk k
+drains. The three per-layer-step host syncs (.item() + two .tolist()) collapse
+into one D2H through a pinned index buffer. Prefill whole-layer copies route
+through the same ring. Byte-exact vs naive copy incl. ring rotation;
+`FREETOKEN_FILE_STAGING_MB` sizes the ring (default 32).
+
+### Pre-warm semantics fix + readahead
+`prewarm_from_profile` admitted min(cache_size, E) experts PER LAYER — with
+auto-sized caches that tried to admit every expert of every layer, churning
+the whole pack through a slot map that could not hold it. Now defaults to
+cache_size/num_layers per layer (9101-slot cache -> 227x40 = 9080 admissions,
+no eviction churn) and issues POSIX_FADV_WILLNEED for exactly the admitted
+byte ranges before copying (pack path plumbed ExpertBanks -> cache).
+
+---
+
+## FreeToken multi-GPU rail: pynccl -> RCCL verified on 2x gfx1100 (2026-08-23)
+
+### Why only one GPU was used
+`ft serve` defaults to `--tensor-parallel-size 1`, and the GGUF expert
+path is TP=1-only upstream (gemma4 loader asserts the same: k-quant
+blocks cannot be inner-dim sliced without requantization).
+
+### Fixed — pynccl builds and runs against RCCL on HIP
+- Link `-lrccl`; include rccl.h + the HIP runtime header instead of the
+  vendored NVIDIA-only nccl 2.27 header; accept kDLROCM DLPack tensors
+  (torch on ROCm types tensors kDLROCM).
+- **Platform finding**: the stock system librccl is BROKEN for
+  cross-GPU collectives on this host — even torch's own
+  ProcessGroupNCCL fails ("operation cannot be performed in the present
+  state", abort in rccl enqueue). The stack's repaired RCCL overlay
+  (~/.mlstack/components/rccl/active, PYTHONPATH sitecustomize +
+  MLSTACK_RCCL_OVERLAY_*) fixes it: pynccl all_reduce verified correct
+  on RX 7900 XTX + RX 7800 XT (both the direct and symmetric-memory
+  buffer paths).
+- Launcher (~/.mlstack/bin/ft) now strips ONLY the onnxruntime
+  PYTHONPATH entry and keeps the RCCL overlay vars, so TP>1 works when
+  invoked through the stack; single-GPU serving unaffected.
+
+**Scope of the RCCL workaround:** The result above describes that test setup,
+not a universal need for an overlay. A healthy native RCCL collective does
+not require the repair. An overlay is considered only for a recognized
+failure on a supported runtime. Validate an all-reduce on both intended GPUs
+and a small supported TP=2 serving workload on the target machine.
+
+### Remaining for full TP=2 GGUF serving (scoped)
+The dense weights + attention TP machinery work via the engine; the
+GGUF k-quant expert banks need a sharding story: either dequant ->
+intermediate-split -> requant per rank, or expert-parallel (each GPU
+owns half the experts, all-to-all instead of all-reduce). Upstream's
+gemma4 GGUF loader has the same TP=1 restriction.
+
+---
+
+## FreeToken GGUF serving on ROCm: Ornith-1.5-35B end-to-end (2026-08-23)
+
+### Added — qwen35moe GGUF adapter (fork `feature/rocm`)
+Native GGUF loading for the hybrid GDN/MoE architecture: config from llama.cpp
+KV metadata, dense weights bf16-dequantized (norms verbatim — llama.cpp
+pre-bakes the Gemma +1), experts as a new `ggml` offload-bank format (native
+Q4_K/Q6_K bytes, mixed quants requantized to uniform; matched round-trip
+encoder at +0.12% over the Q4_K nibble floor). Three layout facts decoded and
+verified per-head against HF ground truth (cos 0.98-0.999): GDN value heads
+stored de-interleaved ([even|odd]) across all v-dim tensors; ssm_a =
+-exp(A_log); attention q|gate half keeps per-head interleave. MTP layer
+dropped. Dedicated venv install, all kernels HIP-green.
+
+### Fixed — four HIP kernel bugs found by the e2e loop
+1. ROCm 7 64-bit shuffle masks silently excluded wave64's upper 32-lane
+   segment -> Q8_1 activation quantizer corrupt -> ALL MMVQ results zero on
+   gfx1100. Fixed with mask-less `__shfl_xor(width=32)`.
+2. `launch_pdl` kwarg rejected by ROCm Triton even when False (crashed graph
+   capture); PTX tanh/ex2 intrinsics ('f' constraint) un-compilable on
+   AMDGCN -> libdevice/tl.exp2 under IS_AMD constexpr.
+3. ld/st PTX cache hints in fast_index_copy (invalid 'l' constraint) ->
+   __ldg/plain stores; extended the HIP API shim; functional
+   host_ptr_identity probe.
+4. Q4_K CPU dequant + requantizer (validated vs the GPU kernel on real
+   checkpoint data).
+
+### Verified end-to-end on 2× RX 7900 XTX (gfx1100, ROCm 7.2.4)
+`ft serve` Ornith-1.5-35B-A3B (Q4_K_M GGUF): llama.cpp-parity next tokens
+("The capital of France is Paris"), coherent chat + reasoning channel,
+~39 tok/s decode, attention=triton + MoE=offload auto-selected, CUDA graphs
+captured. Subsystem validations: 37/37 upstream attention/rotary tests, GDN
+chunk/decode vs the pure-torch reference, full offload loop (decode+prefill)
+at ~1.1%, multi-expert MMVQ on real banks at 0.6-1.2%.
+
+---
+
+## FreeToken: first-class MoE serving component on ROCm (2026-08-22)
+
+### Added — `freetoken` component (VAL-INSTALL-050..054)
+MoE-offload LLM serving engine (FlashML-org) as a first-class rusty-stack
+component, built from the `scooter-lacroix/FreeToken` fork's `feature/rocm`
+branch (5-commit upstreamable series: CppExtension HIP shim, tvm-ffi
+`backend="hip"` rail, GGUF hipify + ROCm 7 64-bit-mask shuffle fix, HIP-aware
+arch gates, README ROCm section). Deliberate divergence from the
+megatron/flash-attn pattern: installs into a **dedicated venv**
+(`~/.mlstack/venvs/freetoken`) because FreeToken's pins (transformers>=5.5,
+numpy<2.5) are ahead of the global env's vllm/megatron set. Torch comes from
+the same ROCm wheel index as the sealed core; launcher shim
+`~/.mlstack/bin/ft` sanitizes PYTHONPATH (onnxruntime/RCCL shims must not
+shadow venv imports); install-time HIP smoke test (backend→triton, pinned
+identity, LRU slot cache) is timeout-guarded. Full registration sweep:
+NATIVE_COMPONENT_IDS (42), dep closure [pytorch, rocm], TUI entry,
+detection/registry (venv python + FREETOKEN_VENV_PYTHON), manifest
+(0.1.2-rocm.1, Candidate), uninstall, enhanced verification, dispatch tests.
+Docs: `docs/extensions/freetoken_guide.md`, `docs/guides/freetoken_amd_guide.md`.
+Submodule: `Fork/FreeToken` → scooter-lacroix fork, branch `feature/rocm`.
+Verified on 2× RX 7900 XTX (gfx1100, ROCm 7.2.4, torch 2.13+rocm7.2):
+extensions build+import, index/store JIT kernels numerics via hipcc, GGUF
+Q4_K dequant on real checkpoint data, engine auto-backend → triton, HIP
+CUDA-graph capture, flashlib `lru_ensure` slot-cache invariants.
+
 Staging log of all work this session (pre- and post-context-compaction), to be
 merged into the root `CHANGELOG.md` under a new version section when the build
 is prod-ready. Grouped by theme; root-cause explanations kept verbatim where
@@ -132,7 +270,9 @@ pulling it — FA-Triton just benefits from it being present.
   `GITHUB_INSTALLER_TOKEN` → build-time embedded `LLAMA_CPP_DEPLOY_TOKEN`
   (`option_env!`) → none. Token is injected at build time, never committed; scope
   read-only to the single repo (still recoverable via `strings` — inherent to
-  client-side secrets).
+  client-side secrets). This describes the previous release path. The current
+  pinned public HIP archive downloads without installer credentials, and private
+  source builds use operator-provided access rather than an embedded token.
 - **Label fix:** llama.cpp component renamed "llama.cpp (HIP/ROCm)" →
   **"Rusty Llama (llama.cpp)"**.
 

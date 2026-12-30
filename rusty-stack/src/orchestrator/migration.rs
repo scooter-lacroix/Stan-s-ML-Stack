@@ -341,15 +341,9 @@ pub fn detect_component_status_with_home(component_id: &str, home: &Path) -> Det
 fn check_partial_installation(component_id: &str, home: &Path) -> ComponentInstallStatus {
     match component_id {
         "rocm" => {
-            // Partial: version file exists but rocminfo doesn't work
-            let version_file = Path::new("/opt/rocm/.info/version").exists();
-            let rocminfo_works = std::process::Command::new("rocminfo")
-                .arg("--version")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-
-            if version_file && !rocminfo_works {
+            let user_home = home.to_string_lossy();
+            let (_, version, _) = crate::installer::active_rocm_settings_for(&user_home);
+            if !version.is_empty() && !crate::installer::active_rocm_installed_for(&user_home) {
                 ComponentInstallStatus::NeedsUpdate
             } else {
                 ComponentInstallStatus::NotInstalled

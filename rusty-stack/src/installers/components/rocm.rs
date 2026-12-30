@@ -11,6 +11,446 @@
 
 use crate::installers::common::DistroFacade;
 use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// Return the AMD-supported Ubuntu codename for the legacy `amdgpu-install`
+/// distribution endpoint. Debian's apt package manager is not enough to make
+/// that endpoint valid; unsupported versions must not be pointed at Noble.
+fn legacy_ubuntu_codename(distro: &DistroFacade) -> Result<&'static str, String> {
+    if distro.id() != "ubuntu" {
+        return Err(format!("Legacy ROCm apt installer supports Ubuntu 22.04/24.04 only, not {} {}", distro.id(), distro.version()));
+    }
+    match distro.version().split('.').next().unwrap_or("") {
+        "22" if distro.version().starts_with("22.04") => Ok("jammy"),
+        "24" if distro.version().starts_with("24.04") => Ok("noble"),
+        _ => Err(format!("Legacy ROCm apt installer does not support Ubuntu {}", distro.version())),
+    }
+}
+
+/// A single, verified TheRock SDK installation. The Python interpreter and SDK
+/// prefix are discovered together from the same site-packages directory so
+/// callers cannot accidentally combine metadata from one wheel with payload
+/// files from another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TheRockSdk {
+    pub python: PathBuf,
+    pub prefix: PathBuf,
+    pub version: String,
+}
+
+fn valid_therock_version(version: &str) -> bool {
+    let mut parts = version.split('.');
+    (0..3).all(|_| {
+        parts.next().is_some_and(|part| {
+            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    }) && parts.next().is_none()
+}
+
+fn real_directory(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|metadata| metadata.is_dir())
+}
+
+pub(crate) const THEROCK_GENERATION_OWNER_SUFFIX: &str = ".rusty-owned";
+pub(crate) const THEROCK_GENERATION_OWNER_MAGIC: &[u8] = b"rusty-therock-sdk-v1\n";
+
+/// Stable advisory lock shared by wheel staging and explicit cleanup. Do not
+/// remove the lock inode itself, or two callers can acquire different locks.
+pub(crate) fn lock_therock_sdk_root(root: &Path) -> anyhow::Result<std::fs::File> {
+    use anyhow::Context;
+    anyhow::ensure!(real_directory(root), "ROCm SDK root is not a real directory: {}", root.display());
+    let lock_path = root.join(".rusty-sdk.lock");
+    match lock_path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => anyhow::bail!("ROCm SDK lock is not a regular file: {}", lock_path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(all(unix, feature = "unix-deps"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let lock = options.open(&lock_path)
+        .with_context(|| format!("open ROCm SDK lock {}", lock_path.display()))?;
+    anyhow::ensure!(lock.metadata()?.is_file(), "ROCm SDK lock is not a regular file: {}", lock_path.display());
+    lock.try_lock()
+        .map_err(|error| anyhow::anyhow!("ROCm SDK install/uninstall could not acquire {}: {error}; retry once the other operation finishes", lock_path.display()))?;
+    Ok(lock)
+}
+
+fn ensure_sdk_directory(dir: &Path) -> anyhow::Result<()> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && real_directory(dir) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Select one immutable generation without following pointers outside its
+/// managed root. Historical installations were direct version directories;
+/// continue to use those until a successful repair publishes a generation.
+fn resolve_therock_sdk_venv(home: &Path, version: &str) -> Option<PathBuf> {
+    if !valid_therock_version(version) {
+        return None;
+    }
+    let mlstack = home.join(".mlstack");
+    let root = mlstack.join("rocm");
+    if !real_directory(&mlstack) || !real_directory(&root) {
+        return None;
+    }
+    match root.join(format!("{version}.active")).read_link() {
+        Ok(target) => {
+            let mut parts = target.components();
+            use std::path::Component::Normal;
+            let (Some(Normal(generations)), Some(Normal(id)), Some(Normal(venv)), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return None;
+            };
+            let id = id.to_str()?;
+            let nonce = id.strip_prefix(version)?.strip_prefix('-')?;
+            if generations != ".generations"
+                || venv != "venv"
+                || nonce.is_empty()
+                || !nonce.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            {
+                return None;
+            }
+            let generations = root.join(generations);
+            let generation = generations.join(id);
+            let venv = generation.join(venv);
+            (real_directory(&generations) && real_directory(&generation) && real_directory(&venv))
+                .then_some(venv)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let historical = root.join(version);
+            real_directory(&historical).then_some(historical)
+        }
+        Err(_) => None,
+    }
+}
+
+const THEROCK_DEVEL_RECEIPT: &str = ".rusty-therock-devel-prefix";
+
+/// The vendor creates files and links in the staged environment. Readers
+/// subsequently validate this receipt and layout without invoking the SDK CLI.
+fn validate_therock_devel_prefix(python_site: &Path, prefix: &Path) -> Option<PathBuf> {
+    let prefix = prefix.canonicalize().ok()?;
+    if prefix.parent() != Some(python_site)
+        || !prefix.file_name()?.to_str()?.starts_with("_rocm_sdk_devel")
+    {
+        return None;
+    }
+    let contains = |path: &Path| {
+        path.is_file() && path.canonicalize().is_ok_and(|real| real.starts_with(python_site))
+    };
+    for path in ["bin/hipcc", "bin/rocminfo", "include/hip/hip_runtime.h"] {
+        if !contains(&prefix.join(path)) {
+            return None;
+        }
+    }
+    // TheRock has shipped both ordinary and host-triplet CMake paths.
+    let is_hip_cmake = |root: &Path| {
+        contains(&root.join("hip/hip-config.cmake"))
+            || contains(&root.join("hip-lang/hip-lang-config.cmake"))
+    };
+    let cmake_exists = ["lib", "lib64"].iter().any(|lib| {
+        let lib = prefix.join(lib);
+        is_hip_cmake(&lib.join("cmake"))
+            || std::fs::read_dir(&lib).is_ok_and(|entries| {
+                entries.filter_map(Result::ok).any(|entry| is_hip_cmake(&entry.path().join("cmake")))
+            })
+    });
+    cmake_exists.then_some(prefix)
+}
+
+fn recorded_therock_devel_sdk(venv: &Path, version: &str) -> Option<TheRockSdk> {
+    let receipt = venv.join(THEROCK_DEVEL_RECEIPT);
+    let meta = receipt.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 1024 {
+        return None;
+    }
+    let recorded = std::fs::read_to_string(receipt).ok()?;
+    let relative = Path::new(recorded.trim_end_matches(['\n', '\r']));
+    if !relative.components().all(|component| matches!(component, std::path::Component::Normal(_))) {
+        return None;
+    }
+    let venv = venv.canonicalize().ok()?;
+    let prefix = venv.join(relative);
+    let site = prefix.parent()?.canonicalize().ok()?;
+    if !site.starts_with(&venv) || site.file_name()? != "site-packages" {
+        return None;
+    }
+    let prefix = validate_therock_devel_prefix(&site, &prefix)?;
+    let python = venv.join("bin/python");
+    python.is_file().then(|| TheRockSdk { python, prefix, version: version.to_string() })
+}
+
+fn run_staged_therock_command(
+    mut command: std::process::Command,
+    label: &str,
+    timeout: std::time::Duration,
+) -> anyhow::Result<std::process::Output> {
+    let output = crate::proc_util::run_command_timeout(&mut command, label, timeout)
+        .ok_or_else(|| anyhow::anyhow!("{label} could not run or exceeded its probe budget"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() };
+        let short_detail: String = detail.chars().take(1200).collect();
+        anyhow::bail!("{label} failed ({}): {short_detail}", output.status);
+    }
+    Ok(output)
+}
+
+fn validate_staged_rocminfo(sdk: &TheRockSdk) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let mut cmd = std::process::Command::new(sdk.prefix.join("bin/rocminfo"));
+    cmd.env("ROCM_PATH", &sdk.prefix)
+        .env("ROCM_HOME", &sdk.prefix)
+        .env("HIP_PATH", &sdk.prefix)
+        .env_remove("HSA_OVERRIDE_GFX_VERSION")
+        .env_remove("HIP_CLANG_PATH")
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LD_PRELOAD");
+    for name in ["ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"] {
+        cmd.env_remove(name);
+    }
+    let output = run_staged_therock_command(
+        cmd,
+        "staged TheRock rocminfo",
+        std::time::Duration::from_secs(30),
+    ).context("The old SDK remains active. Check AMDGPU/KFD availability and the current user's render/video access; group changes require a new login")?;
+    anyhow::ensure!(
+        crate::gpu::parse_rocminfo_text(&String::from_utf8_lossy(&output.stdout))
+            .iter().any(|agent| agent.is_gpu && agent.gfx_arch.is_some()),
+        "staged TheRock rocminfo did not report an AMD GPU agent; old SDK remains active"
+    );
+    Ok(())
+}
+
+/// A staged venv stays at its final path from creation onward. Relocating it
+/// after installing wheels would invalidate their absolute shebangs. Only the
+/// active pointer moves; prior generations may still be used by open shells.
+pub(crate) struct StagedTheRockSdk {
+    root: PathBuf,
+    generation: Option<tempfile::TempDir>,
+    owner_marker: PathBuf,
+    version: String,
+    _lock: std::fs::File,
+}
+
+impl StagedTheRockSdk {
+    pub(crate) fn new(home: &Path, version: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(valid_therock_version(version), "invalid TheRock SDK version {version}");
+        let mlstack = home.join(".mlstack");
+        let root = mlstack.join("rocm");
+        let generations = root.join(".generations");
+        ensure_sdk_directory(&mlstack)?;
+        ensure_sdk_directory(&root)?;
+        let lock = lock_therock_sdk_root(&root)?;
+        ensure_sdk_directory(&generations)?;
+        let generation = tempfile::Builder::new()
+            .prefix(&format!("{version}-"))
+            .tempdir_in(&generations)?;
+        let id = generation.path().file_name().and_then(|name| name.to_str())
+            .ok_or_else(|| anyhow::anyhow!("invalid ROCm SDK generation ID"))?;
+        let owner_marker = generations.join(format!("{id}{THEROCK_GENERATION_OWNER_SUFFIX}"));
+        let mut marker = std::fs::OpenOptions::new().write(true).create_new(true).open(&owner_marker)?;
+        if let Err(error) = std::io::Write::write_all(&mut marker, THEROCK_GENERATION_OWNER_MAGIC)
+            .and_then(|_| marker.sync_all())
+        {
+            let _ = std::fs::remove_file(&owner_marker);
+            return Err(error.into());
+        }
+        Ok(Self {
+            root, generation: Some(generation), owner_marker, version: version.to_string(), _lock: lock,
+        })
+    }
+
+    fn generation_path(&self) -> &Path {
+        self.generation.as_ref().expect("generation is being prepared").path()
+    }
+
+    pub(crate) fn venv(&self) -> PathBuf {
+        self.generation_path().join("venv")
+    }
+
+    /// Prove uv created an isolated venv at the exact target before running
+    /// pip, and return the selected interpreter's own site-packages directory.
+    pub(crate) fn python_site(&self) -> anyhow::Result<PathBuf> {
+        let venv = self.venv();
+        let expected = venv.canonicalize()?;
+        let config = std::fs::read_to_string(venv.join("pyvenv.cfg"))?;
+        anyhow::ensure!(real_directory(&venv) && config.lines().filter_map(|line| line.split_once('='))
+            .any(|(key, value)| key.trim() == "include-system-site-packages" && value.trim() == "false"),
+            "staged ROCm SDK did not create its own isolated Python venv");
+        let mut command = std::process::Command::new(venv.join("bin/python"));
+        command.args(["-I", "-c", concat!(
+            "import os, sys, sysconfig\n",
+            "root = os.path.realpath(sys.prefix)\n",
+            "site = os.path.realpath(sysconfig.get_path('purelib'))\n",
+            "if (sys.prefix == sys.base_prefix or root != sys.argv[1]\n",
+            "        or os.path.commonpath((site, root)) != root or site == root):\n",
+            "    sys.exit(1)\n",
+            "print(site)\n",
+        )]).arg(&expected);
+        let output = crate::proc_util::run_command_timeout(
+            &mut command,
+            "verify staged ROCm SDK Python environment",
+            std::time::Duration::from_secs(10),
+        ).filter(|output| output.status.success())
+            .ok_or_else(|| anyhow::anyhow!("staged ROCm SDK Python does not target {}", venv.display()))?;
+        let site = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim_end_matches(['\n', '\r']));
+        anyhow::ensure!(site != expected && site.starts_with(&expected),
+            "staged ROCm SDK Python returned a site outside {}", venv.display());
+        Ok(site)
+    }
+
+    /// Initialize the vendor devel layout and attest the exact staged SDK
+    /// before ever exposing it through the version pointer.
+    pub(crate) fn publish_verified(self, python_site: &Path) -> anyhow::Result<()> {
+        use anyhow::Context;
+        let version = self.version.clone();
+        self.publish(|venv| {
+            let venv_root = venv.canonicalize()?;
+            anyhow::ensure!(
+                python_site.starts_with(&venv_root) && python_site.file_name().is_some_and(|name| name == "site-packages"),
+                "staged TheRock Python site does not belong to the staged venv"
+            );
+            let python = venv.join("bin/python");
+            let vendor = |args: &[&str], label: &str, seconds: u64| {
+                let mut cmd = std::process::Command::new(&python);
+                cmd.args(["-I", "-m", "rocm_sdk"]).args(args).env("VIRTUAL_ENV", venv)
+                    .env_remove("LD_LIBRARY_PATH").env_remove("LD_PRELOAD");
+                run_staged_therock_command(cmd, label, std::time::Duration::from_secs(seconds))
+            };
+            let observed = vendor(&["version"], "staged TheRock SDK version", 15)?;
+            anyhow::ensure!(std::str::from_utf8(&observed.stdout)?.trim() == version,
+                "staged TheRock SDK package did not report expected version {version}");
+            vendor(&["init"], "initialize staged TheRock development links", 180)?;
+            let root = vendor(&["path", "--root"], "locate initialized staged TheRock prefix", 60)?;
+            let root = Path::new(std::str::from_utf8(&root.stdout)?.trim_end_matches(['\n', '\r']));
+            anyhow::ensure!(root.is_absolute(),
+                "staged TheRock returned a non-absolute development prefix");
+            let prefix = validate_therock_devel_prefix(python_site, root)
+                .context("staged TheRock development prefix is outside its verified Python site or lacks HIP headers, CMake files, or runtime tools")?;
+            let sdk = TheRockSdk { python, prefix, version };
+            anyhow::ensure!(crate::component_status::therock_sdk_probe(&sdk),
+                "staged TheRock hipcc failed verification; old SDK remains active");
+            validate_staged_rocminfo(&sdk)?;
+            let relative = sdk.prefix.strip_prefix(&venv_root)?;
+            let mut receipt = std::fs::OpenOptions::new().write(true).create_new(true)
+                .open(venv.join(THEROCK_DEVEL_RECEIPT))?;
+            std::io::Write::write_all(&mut receipt, relative.as_os_str().as_encoded_bytes())?;
+            Ok(())
+        })
+    }
+
+    fn publish(mut self, verify: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        verify(&self.venv())?;
+        #[cfg(unix)]
+        {
+            let pointer = self.root.join(format!("{}.active", self.version));
+            match pointer.symlink_metadata() {
+                Ok(metadata) if metadata.file_type().is_symlink() => {}
+                Ok(_) => anyhow::bail!("refusing to replace non-symlink SDK pointer {}", pointer.display()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            let target = PathBuf::from(".generations")
+                .join(self.generation_path().file_name().expect("temp generation has a name"))
+                .join("venv");
+            let pending = self.generation_path().join(".activate");
+            std::os::unix::fs::symlink(target, &pending)?;
+            // Same filesystem and no intermediate unlinked state. On any
+            // pre-publication failure, the guard removes only this attempt.
+            std::fs::rename(pending, pointer)?;
+            let _ = self.generation.take().expect("generation is being published").keep();
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!("TheRock SDK activation is only supported on Unix")
+    }
+}
+
+impl Drop for StagedTheRockSdk {
+    fn drop(&mut self) {
+        if let Some(generation) = self.generation.take() {
+            // Keep the sidecar if removal fails; uninstall can retry even
+            // after a partially removed directory no longer has its receipt.
+            if generation.close().is_ok() {
+                let _ = std::fs::remove_file(&self.owner_marker);
+            }
+        }
+    }
+}
+
+/// Locate the selected TheRock SDK only when one site-packages tree contains
+/// matching wheel metadata and the complete SDK payload. We intentionally do
+/// not infer a prefix from a different Python site's `_rocm_sdk_core` folder.
+pub fn active_therock_sdk(home: &Path, version: &str) -> Option<TheRockSdk> {
+    let venv = resolve_therock_sdk_venv(home, version)?;
+    if venv.file_name().is_some_and(|name| name == "venv") {
+        return recorded_therock_devel_sdk(&venv, version);
+    }
+    // Only historical direct version directories can fall back to core; a
+    // modern generation missing its attested devel receipt is not complete.
+    therock_sdk_in_venv(&venv, version)
+}
+
+pub(crate) fn therock_sdk_in_venv(venv: &Path, version: &str) -> Option<TheRockSdk> {
+    let python = venv.join("bin/python");
+    if !python.is_file() {
+        return None;
+    }
+    let normalized = version.replace('.', "_");
+    let py_dirs = std::fs::read_dir(venv.join("lib")).ok()?;
+    for py in py_dirs.filter_map(Result::ok) {
+        let site = py.path().join("site-packages");
+        let sdk = site.join("_rocm_sdk_core");
+        let matching_dist = std::fs::read_dir(&site).ok().is_some_and(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                (name.starts_with(&format!("rocm_sdk_core-{version}"))
+                    || name.starts_with(&format!("rocm_sdk_core_{normalized}")))
+                    && name.ends_with(".dist-info")
+            })
+        });
+        if !matching_dist
+            || !matches!(
+                std::fs::read_to_string(sdk.join(".info/version")),
+                Ok(installed) if installed.trim() == version
+            )
+            || !sdk.join("bin/hipcc").is_file()
+        {
+            continue;
+        }
+        let has_library = std::fs::read_dir(sdk.join("lib")).is_ok_and(|entries| {
+            entries.filter_map(Result::ok).any(|entry| {
+                entry.path().is_file()
+                    && entry.file_name().to_string_lossy().to_ascii_lowercase().contains(".so")
+            })
+        });
+        if has_library {
+            return Some(TheRockSdk { python, prefix: sdk, version: version.to_string() });
+        }
+    }
+    None
+}
+
+/// Return the root containing the actual TheRock SDK files.
+pub fn active_therock_sdk_prefix(home: &Path, version: &str) -> Option<PathBuf> {
+    active_therock_sdk(home, version).map(|sdk| sdk.prefix)
+}
+
+/// The venv Python remains necessary for interpreter-based SDK/version probes.
+pub fn active_therock_sdk_python(home: &Path, version: &str) -> Option<PathBuf> {
+    active_therock_sdk(home, version).map(|sdk| sdk.python)
+}
 
 // ===========================================================================
 // Types
@@ -370,6 +810,60 @@ pub struct RepoConfig {
     pub file_path: String,
 }
 
+// GnuPG's colon output puts the primary fingerprint after "pub" and
+// signing subkey fingerprints after "sub". Accept exactly one public primary
+// and only its own fingerprint, never a fingerprint on a subkey.
+const THEROCK_PRIMARY_PIN_AWK: &str = r#"
+    $1 == "pub" { primary++; pending = 1; next }
+    $1 == "sec" || $1 == "ssb" { secret++; next }
+    $1 == "sub" { pending = 0; next }
+    $1 == "fpr" && pending {
+        if ($10 == expected) matches++;
+        pending = 0;
+    }
+    END { exit !(primary == 1 && matches == 1 && secret == 0) }
+"#;
+
+/// Fetch and normalize the one pinned AMD key before writing package trust.
+/// The root-only scratch directory and GnuPG home are never shared between
+/// installs; neither package manager ever reads the untrusted download.
+fn therock_repo_key_script(destination: &str, rpm: bool) -> String {
+    let export_format = if rpm { "--armor" } else { "" };
+    let rpm_import = if rpm {
+        r#"rpm --import "$stage/trusted""#
+    } else {
+        ""
+    };
+    format!(
+        r#"set -eu
+umask 077
+stage=$(mktemp -d /tmp/mlstack-rocm-key.XXXXXXXXXX)
+trap 'rm -rf -- "$stage"' 0
+trap 'exit 1' 1 2 15
+key_home="$stage/gnupg"
+mkdir -m 0700 "$key_home"
+isolated_gpg() {{
+    gpg --no-options --homedir "$key_home" --batch --no-tty --no-autostart "$@"
+}}
+verify_primary() {{
+    isolated_gpg --with-colons --fingerprint --show-keys "$1" > "$stage/key-info" || return 1
+    awk -F: -v expected='{THEROCK_GPG_FINGERPRINT}' '{THEROCK_PRIMARY_PIN_AWK}' "$stage/key-info" || {{
+        printf '%s\n' 'ROCm repository key must contain only the pinned AMD primary key' >&2
+        return 1
+    }}
+}}
+wget -qO "$stage/downloaded" '{THEROCK_GPG_URL}'
+verify_primary "$stage/downloaded"
+# Normalize the verified key without writing it into even the isolated keyring.
+isolated_gpg {export_format} --import-options import-minimal,import-export --import "$stage/downloaded" > "$stage/trusted"
+test -s "$stage/trusted"
+verify_primary "$stage/trusted"
+install -D -m 0644 "$stage/trusted" '{destination}'
+{rpm_import}
+"#
+    )
+}
+
 /// The ROCm installer.
 pub struct RocmInstaller {
     config: RocmConfig,
@@ -487,15 +981,7 @@ impl RocmInstaller {
             program: "sudo".to_string(),
             args: vec!["sh".to_string(), "-c".to_string(), script],
         };
-        // The key is fetched over TLS, then its fingerprint is checked against
-        // the pinned AMD ROCm signing key before it is trusted by apt.
-        let key_script = format!(
-            "set -e; mkdir -p /etc/apt/keyrings; \
-             wget -qO /tmp/rocm-multi-arch.gpg {THEROCK_GPG_URL}; \
-             gpg --show-keys --with-colons /tmp/rocm-multi-arch.gpg | grep -q '^fpr:::::::::{THEROCK_GPG_FINGERPRINT}:' \
-             || {{ echo 'ROCm repo key fingerprint mismatch' >&2; rm -f /tmp/rocm-multi-arch.gpg; exit 1; }}; \
-             mv /tmp/rocm-multi-arch.gpg /etc/apt/keyrings/rocm-multi-arch.gpg"
-        );
+        let key_script = therock_repo_key_script("/etc/apt/keyrings/rocm-multi-arch.gpg", false);
         Ok(vec![
             sh(key_script),
             sh(format!(
@@ -541,15 +1027,11 @@ impl RocmInstaller {
             args: args.into_iter().map(String::from).collect(),
         };
         let import_key = PackageCommand {
-            program: "sh".to_string(),
+            program: "sudo".to_string(),
             args: vec![
+                "sh".to_string(),
                 "-c".to_string(),
-                format!(
-                    "set -e; wget -qO /tmp/rocm-multi-arch.gpg {THEROCK_GPG_URL}; \
-                     gpg --show-keys --with-colons /tmp/rocm-multi-arch.gpg | grep -q '^fpr:::::::::{THEROCK_GPG_FINGERPRINT}:' \
-                     || {{ echo 'ROCm GPG key fingerprint mismatch' >&2; exit 1; }}; \
-                     sudo rpm --import /tmp/rocm-multi-arch.gpg"
-                ),
+                therock_repo_key_script("/etc/pki/rpm-gpg/rocm-multi-arch.gpg", true),
             ],
         };
         Ok(if distro.uses_zypper() {
@@ -571,19 +1053,31 @@ impl RocmInstaller {
                 sudo(vec!["zypper", "--non-interactive", "install", &pkg]),
             ]
         } else {
+            // Write a conventional repo file rather than invoking the DNF4-only
+            // `config-manager --add-repo` option. The same file is consumed by
+            // DNF4 and DNF5, and package signature verification is explicit.
+            let repo_file = format!(
+                "[rocm-multi-arch]\nname=AMD ROCm TheRock multi-arch\nbaseurl={url}\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=0\ngpgkey=file:///etc/pki/rpm-gpg/rocm-multi-arch.gpg\n"
+            );
             vec![
                 import_key,
-                sudo(vec!["dnf", "config-manager", "--add-repo", &url]),
+                PackageCommand {
+                    program: "sudo".to_string(),
+                    args: vec![
+                        "sh".into(), "-c".into(),
+                        format!("mkdir -p /etc/yum.repos.d; umask 022; printf '%s' '{}' > /etc/yum.repos.d/rocm-multi-arch.repo", repo_file.replace('\'', "'\\''")),
+                    ],
+                },
                 sudo(vec!["dnf", "install", "-y", &pkg]),
             ]
         })
     }
 
     /// pip requirement for the ROCm SDK on this channel
-    /// (`rocm[libraries,device-all]==7.14.1`).
+    /// (`rocm[libraries,devel,device-all]==7.14.1`).
     pub fn pip_requirement(&self) -> String {
         format!(
-            "rocm[libraries,device-all]=={}",
+            "rocm[libraries,devel,device-all]=={}",
             self.config.channel.version()
         )
     }
@@ -658,23 +1152,18 @@ impl RocmInstaller {
     ///
     /// For SUSE:
     /// `https://repo.radeon.com/amdgpu/{major_minor}/sle/{sles_version}`
-    pub fn repo_base_url(&self, distro: &DistroFacade) -> String {
+    pub fn repo_base_url(&self, distro: &DistroFacade) -> Result<String, String> {
         let major_minor = self.config.channel.major_minor();
         if distro.uses_apt() {
-            let codename = if distro.codename().is_empty() {
-                "noble"
-            } else {
-                distro.codename()
-            };
-            format!("https://repo.radeon.com/amdgpu/{major_minor}/ubuntu/{codename}")
+            let codename = legacy_ubuntu_codename(distro)?;
+            Ok(format!("https://repo.radeon.com/amdgpu/{major_minor}/ubuntu/{codename}"))
         } else if distro.uses_dnf() || distro.uses_yum() {
-            let rhel_version = Self::rhel_version(distro);
-            format!("https://repo.radeon.com/amdgpu/{major_minor}/rhel/{rhel_version}")
+            let rhel_version = Self::rhel_version(distro).ok_or_else(|| format!("Legacy ROCm RPM installer is unsupported for {} {}", distro.id(), distro.version()))?;
+            Ok(format!("https://repo.radeon.com/amdgpu/{major_minor}/rhel/{rhel_version}"))
         } else if distro.uses_zypper() {
-            format!("https://repo.radeon.com/amdgpu/{major_minor}/sle/15.7")
+            Ok(format!("https://repo.radeon.com/amdgpu/{major_minor}/sle/15.7"))
         } else {
-            // Fallback for Arch and others
-            format!("https://repo.radeon.com/amdgpu/{major_minor}/ubuntu/noble")
+            Err(format!("Legacy ROCm installer does not support {} ({})", distro.name(), distro.id()))
         }
     }
 
@@ -690,16 +1179,19 @@ impl RocmInstaller {
     }
 
     /// Derive the RHEL major version from distro info.
-    fn rhel_version(distro: &DistroFacade) -> &'static str {
+    fn rhel_version(distro: &DistroFacade) -> Option<&'static str> {
+        // AMD's legacy installer publishes RHEL-family URLs for RHEL, Rocky,
+        // AlmaLinux and CentOS Stream, not Fedora (whose release number is not
+        // a RHEL major version). Never silently map an unknown distro to RHEL 9.
+        if !matches!(distro.id(), "rhel" | "rocky" | "almalinux" | "centos") {
+            return None;
+        }
         let v = distro.version();
-        if v.starts_with("10") {
-            "10"
-        } else if v.starts_with("9") {
-            "9"
-        } else if v.starts_with("8") {
-            "8"
-        } else {
-            "9"
+        match v.split('.').next().unwrap_or("") {
+            "10" => Some("10"),
+            "9" => Some("9"),
+            "8" => Some("8"),
+            _ => None,
         }
     }
 
@@ -708,12 +1200,11 @@ impl RocmInstaller {
     // -----------------------------------------------------------------------
 
     /// Construct the amdgpu-install package download URL for apt-based distros.
-    pub fn amdgpu_install_deb_url(&self) -> String {
+    pub fn amdgpu_install_deb_url(&self, distro: &DistroFacade) -> Result<String, String> {
         let release_dir = self.classic_release();
         let pkg_ver = self.classic_pkg_version();
-        format!(
-            "https://repo.radeon.com/amdgpu-install/{release_dir}/ubuntu/noble/amdgpu-install_{pkg_ver}_all.deb"
-        )
+        let codename = legacy_ubuntu_codename(distro)?;
+        Ok(format!("https://repo.radeon.com/amdgpu-install/{release_dir}/ubuntu/{codename}/amdgpu-install_{pkg_ver}_all.deb"))
     }
 
     /// Construct the amdgpu-install RPM download URL.
@@ -735,13 +1226,13 @@ impl RocmInstaller {
     }
 
     /// Construct the apt-get install command for amdgpu-install.
-    pub fn apt_install_commands(&self) -> Vec<PackageCommand> {
+    pub fn apt_install_commands(&self, distro: &DistroFacade) -> Result<Vec<PackageCommand>, String> {
         debug_assert!(
             !self.config.channel.is_therock(),
             "TheRock channels use therock_*_commands"
         );
-        let deb_url = self.amdgpu_install_deb_url();
-        vec![
+        let deb_url = self.amdgpu_install_deb_url(distro)?;
+        Ok(vec![
             // Download the .deb
             PackageCommand {
                 program: "wget".to_string(),
@@ -763,7 +1254,7 @@ impl RocmInstaller {
             },
             // Install ROCm metapackage based on install type
             self.apt_rocm_metapackage_command(),
-        ]
+        ])
     }
 
     /// Get the apt metapackage install command for the selected install type.
@@ -905,35 +1396,27 @@ impl RocmInstaller {
     }
 
     /// Get the repository configuration for apt-based distros.
-    pub fn apt_repo_config(&self, distro: &DistroFacade) -> RepoConfig {
-        let codename = if distro.codename().is_empty() {
-            "noble"
-        } else {
-            distro.codename()
-        };
+    pub fn apt_repo_config(&self, distro: &DistroFacade) -> Result<RepoConfig, String> {
+        let codename = legacy_ubuntu_codename(distro)?;
         let major_minor = self.config.channel.major_minor();
-        RepoConfig {
+        Ok(RepoConfig {
             repo_type: "apt".to_string(),
             url: format!("deb [signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/{major_minor} {codename} main"),
             gpg_key_url: "https://repo.radeon.com/rocm/rocm.gpg.key".to_string(),
             file_path: "/etc/apt/sources.list.d/rocm.list".to_string(),
-        }
+        })
     }
 
     /// Get the amdgpu repo configuration for apt-based distros.
-    pub fn amdgpu_apt_repo_config(&self, distro: &DistroFacade) -> RepoConfig {
-        let codename = if distro.codename().is_empty() {
-            "noble"
-        } else {
-            distro.codename()
-        };
+    pub fn amdgpu_apt_repo_config(&self, distro: &DistroFacade) -> Result<RepoConfig, String> {
+        let codename = legacy_ubuntu_codename(distro)?;
         let major_minor = self.config.channel.major_minor();
-        RepoConfig {
+        Ok(RepoConfig {
             repo_type: "apt".to_string(),
             url: format!("deb [signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/amdgpu/{major_minor}/ubuntu/{codename} {codename} main"),
             gpg_key_url: "https://repo.radeon.com/rocm/rocm.gpg.key".to_string(),
             file_path: "/etc/apt/sources.list.d/amdgpu.list".to_string(),
-        }
+        })
     }
 
     /// Get the ROCm preference pin configuration for apt.
@@ -1015,6 +1498,14 @@ mod tests {
             family: DistroFamily::Debian,
             pkg_manager: PackageManager::Apt,
             id_like: "debian".to_string(),
+        })
+    }
+
+    fn ubuntu_2204_distro() -> DistroFacade {
+        DistroFacade::from_info(DistroInfo {
+            id: "ubuntu".into(), name: "Ubuntu 22.04 LTS".into(), version: "22.04".into(),
+            codename: "jammy".into(), family: DistroFamily::Debian,
+            pkg_manager: PackageManager::Apt, id_like: "debian".into(),
         })
     }
 
@@ -1100,7 +1591,7 @@ mod tests {
         });
         assert_eq!(i.effective_version(), "7.2.3");
         assert!(i
-            .amdgpu_install_deb_url()
+            .amdgpu_install_deb_url(&ubuntu_distro()).unwrap()
             .contains("7.2.3/ubuntu/noble/amdgpu-install_7.2.3.70203-1_all.deb"));
     }
 
@@ -1112,7 +1603,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(i.therock_package(), "amdrocm7.14-gfx1100");
-        assert_eq!(i.pip_requirement(), "rocm[libraries,device-all]==7.14.0");
+        assert_eq!(i.pip_requirement(), "rocm[libraries,devel,device-all]==7.14.0");
         assert_eq!(
             i.pip_index_url(),
             Some("https://repo.amd.com/rocm/whl-multi-arch/")
@@ -1162,6 +1653,11 @@ mod tests {
         assert!(cmds
             .iter()
             .any(|c| c.to_command_string().contains("amdrocm7.14-gfx1100-7.14.1")));
+        let repo_setup = cmds.iter().map(PackageCommand::to_command_string).collect::<Vec<_>>().join("\n");
+        assert!(repo_setup.contains("gpgcheck=1"));
+        assert!(repo_setup.contains("file:///etc/pki/rpm-gpg/rocm-multi-arch.gpg"));
+        assert!(!repo_setup.contains("--add-repo"), "DNF4-only config-manager syntax must not be emitted");
+        assert!(repo_setup.contains(THEROCK_GPG_FINGERPRINT));
     }
 
     #[test]
@@ -1176,18 +1672,67 @@ mod tests {
     }
 
     #[test]
-    fn test_therock_apt_pins_gpg_fingerprint() {
-        let i = RocmInstaller::new(RocmConfig {
-            channel: RocmChannel::Latest,
-            ..Default::default()
-        });
-        let all: String = i
-            .therock_apt_commands(&ubuntu_distro())
-            .unwrap()
-            .iter()
-            .map(|c| c.to_command_string())
-            .collect();
-        assert!(all.contains(THEROCK_GPG_FINGERPRINT));
+    fn test_therock_key_setup_uses_the_same_verified_artifact_for_each_package_manager() {
+        let installer = RocmInstaller::new(RocmConfig::default());
+        let apt = installer.therock_apt_commands(&ubuntu_distro()).unwrap();
+        let rpm = installer.therock_rpm_commands(&rhel9_distro()).unwrap();
+        for commands in [&apt, &rpm] {
+            let key_setup = &commands[0];
+            assert_eq!(key_setup.program, "sudo");
+            assert_eq!(key_setup.args[0], "sh");
+            assert_eq!(key_setup.args[1], "-c");
+            let script = &key_setup.args[2];
+            assert!(script.contains("mktemp -d /tmp/mlstack-rocm-key."));
+            assert!(script.contains("trap 'rm -rf -- \"$stage\"' 0"));
+            assert!(script.contains("--no-options --homedir \"$key_home\""));
+            assert!(!script.contains("/tmp/rocm-multi-arch.gpg"));
+            let inspect = script.find("verify_primary \"$stage/downloaded\"").unwrap();
+            assert!(script.contains(&format!("expected='{THEROCK_GPG_FINGERPRINT}'")));
+            let export = script.find("--import-options import-minimal,import-export").unwrap();
+            let verify = script.find("verify_primary \"$stage/trusted\"").unwrap();
+            let publish = script.find("install -D -m 0644 \"$stage/trusted\"").unwrap();
+            assert!(inspect < export && export < verify && verify < publish);
+        }
+        assert!(!apt[0].args[2].contains("--armor"));
+        assert!(!apt[0].args[2].contains("rpm --import"));
+        assert!(apt[0].args[2].contains("'/etc/apt/keyrings/rocm-multi-arch.gpg'"));
+        assert!(apt[1].args[2].contains("signed-by=/etc/apt/keyrings/rocm-multi-arch.gpg"));
+        assert!(rpm[0].args[2].contains("--armor --import-options"));
+        assert!(rpm[0].args[2].contains("rpm --import \"$stage/trusted\""));
+        assert!(rpm[0].args[2].contains("'/etc/pki/rpm-gpg/rocm-multi-arch.gpg'"));
+    }
+
+    #[test]
+    fn test_therock_key_pin_requires_exactly_one_matching_primary() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        fn accepted(records: &str) -> bool {
+            let mut awk = Command::new("awk")
+                .args([
+                    "-F:",
+                    "-v",
+                    &format!("expected={THEROCK_GPG_FINGERPRINT}"),
+                    THEROCK_PRIMARY_PIN_AWK,
+                ])
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("start awk key record validation");
+            awk.stdin.take().unwrap().write_all(records.as_bytes()).unwrap();
+            awk.wait().unwrap().success()
+        }
+
+        let pinned = format!("pub:::::::::\nfpr:::::::::{THEROCK_GPG_FINGERPRINT}:\n");
+        let other = "0000000000000000000000000000000000000000";
+        assert!(accepted(&pinned));
+        assert!(accepted(&format!("{pinned}sub:::::::::\nfpr:::::::::{other}:\n")));
+        assert!(!accepted(""));
+        assert!(!accepted(&format!("pub:::::::::\nfpr:::::::::{other}:\n")));
+        assert!(!accepted(&format!("{pinned}pub:::::::::\nfpr:::::::::{other}:\n")));
+        assert!(!accepted(&format!(
+            "pub:::::::::\nfpr:::::::::{other}:\nsub:::::::::\nfpr:::::::::{THEROCK_GPG_FINGERPRINT}:\n"
+        )));
+        assert!(!accepted(&format!("sec:::::::::\nfpr:::::::::{THEROCK_GPG_FINGERPRINT}:\n")));
     }
 
     #[test]
@@ -1210,7 +1755,7 @@ mod tests {
             channel: ch,
             ..Default::default()
         });
-        assert_eq!(i.pip_requirement(), "rocm[libraries,device-all]==10.1.0");
+        assert_eq!(i.pip_requirement(), "rocm[libraries,devel,device-all]==10.1.0");
     }
 
     #[test]
@@ -1223,7 +1768,7 @@ mod tests {
             i.pip_index_url(),
             Some("https://stable.repo.amd.com/rocm/whl-next/")
         );
-        assert_eq!(i.pip_requirement(), "rocm[libraries,device-all]==10.1.0");
+        assert_eq!(i.pip_requirement(), "rocm[libraries,devel,device-all]==10.1.0");
     }
 
     #[test]
@@ -1291,7 +1836,7 @@ mod tests {
             install_type: RocmInstallType::Standard,
             ..Default::default()
         });
-        let cmds = installer.apt_install_commands();
+        let cmds = installer.apt_install_commands(&ubuntu_distro()).unwrap();
         assert_eq!(cmds.len(), 4);
 
         // wget download
@@ -1320,7 +1865,7 @@ mod tests {
             install_type: RocmInstallType::Full,
             ..Default::default()
         });
-        let cmds = installer.apt_install_commands();
+        let cmds = installer.apt_install_commands(&ubuntu_distro()).unwrap();
         let meta_cmd = &cmds[3];
         assert!(meta_cmd.args.contains(&"rocm-dev".to_string()));
     }
@@ -1420,7 +1965,7 @@ mod tests {
             ..Default::default()
         });
         let distro = ubuntu_distro();
-        let url = installer.repo_base_url(&distro);
+        let url = installer.repo_base_url(&distro).unwrap();
         assert_eq!(url, "https://repo.radeon.com/amdgpu/7.2/ubuntu/noble");
     }
 
@@ -1431,7 +1976,7 @@ mod tests {
             ..Default::default()
         });
         let distro = rhel9_distro();
-        let url = installer.repo_base_url(&distro);
+        let url = installer.repo_base_url(&distro).unwrap();
         assert_eq!(url, "https://repo.radeon.com/amdgpu/7.2/rhel/9");
     }
 
@@ -1442,9 +1987,238 @@ mod tests {
             ..Default::default()
         });
         let distro = fedora_distro();
-        let url = installer.repo_base_url(&distro);
-        // Fedora version "41" doesn't match 8/9/10, defaults to 9
-        assert_eq!(url, "https://repo.radeon.com/amdgpu/7.2/rhel/9");
+        assert!(installer.repo_base_url(&distro).is_err(), "Fedora must not be mapped to an RHEL repo");
+    }
+
+    #[test]
+    fn legacy_apt_uses_supported_ubuntu_release_and_rejects_debian() {
+        let installer = RocmInstaller::new(RocmConfig { channel: RocmChannel::Legacy, ..Default::default() });
+        assert!(installer.amdgpu_install_deb_url(&ubuntu_2204_distro()).unwrap().contains("/ubuntu/jammy/"));
+        let debian = DistroFacade::from_info(DistroInfo {
+            id: "debian".into(), version: "12".into(), codename: "bookworm".into(),
+            family: DistroFamily::Debian, pkg_manager: PackageManager::Apt, ..Default::default()
+        });
+        assert!(installer.amdgpu_install_deb_url(&debian).is_err());
+        assert!(installer.apt_install_commands(&debian).is_err());
+    }
+
+    #[cfg(unix)]
+    fn fake_staged_sdk(stage: &StagedTheRockSdk, rocminfo_exit: u8) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn write_tool(path: &Path, script: &str) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let venv = stage.venv();
+        let site = venv.join("lib/python3.12/site-packages");
+        let prefix = site.join("_rocm_sdk_devel_linux_x86_64");
+        write_tool(&venv.join("bin/python"), concat!(
+            "#!/bin/sh\n",
+            "[ \"$1 $2 $3\" = '-I -m rocm_sdk' ] || exit 3\n",
+            "case \"$4\" in\n",
+            "  version) printf '7.14.1\\n' ;;\n",
+            "  init) touch \"$VIRTUAL_ENV/init-ran\" ;;\n",
+            "  path) [ \"$5\" = '--root' ] && [ -e \"$VIRTUAL_ENV/init-ran\" ] || exit 4;\n",
+            "        printf '%s\\n' \"$VIRTUAL_ENV/lib/python3.12/site-packages/_rocm_sdk_devel_linux_x86_64\" ;;\n",
+            "  *) exit 5 ;;\n",
+            "esac\n",
+        ));
+        write_tool(&prefix.join("bin/hipcc"), "#!/bin/sh\nprintf 'HIP version: 7.14.60850-0000000\\n'\n");
+        write_tool(&prefix.join("bin/rocminfo"), &format!(
+            "#!/bin/sh\n[ \"$ROCM_PATH/bin/rocminfo\" = \"$0\" ] || exit 6\n\
+             touch \"$ROCM_PATH/rocminfo-ran\"\nprintf 'HSA Agents\\n****\\nAgent 1\\nName: gfx1100\\nDevice Type: GPU\\n'\nexit {rocminfo_exit}\n"
+        ));
+        for relative in ["include/hip/hip_runtime.h", "lib/cmake/hip-lang/hip-lang-config.cmake"] {
+            let path = prefix.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"fixture").unwrap();
+        }
+        (site.canonicalize().unwrap(), prefix.canonicalize().unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_rocminfo_failure_preserves_active_sdk_and_only_cleans_failed_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let version = "7.14.1";
+        let good = StagedTheRockSdk::new(home.path(), version).unwrap();
+        let good_marker = good.owner_marker.clone();
+        assert_eq!(std::fs::read(&good_marker).unwrap(), THEROCK_GENERATION_OWNER_MAGIC);
+        let (good_site, good_prefix) = fake_staged_sdk(&good, 0);
+        let good_venv = good.venv();
+        good.publish_verified(&good_site).unwrap();
+        assert!(good_prefix.join("rocminfo-ran").is_file());
+        assert_eq!(active_therock_sdk_prefix(home.path(), version), Some(good_prefix.clone()));
+
+        let bad = StagedTheRockSdk::new(home.path(), version).unwrap();
+        let bad_marker = bad.owner_marker.clone();
+        let (bad_site, _) = fake_staged_sdk(&bad, 7);
+        let bad_venv = bad.venv();
+        let err = bad.publish_verified(&bad_site).unwrap_err();
+        let detail = format!("{err:#}");
+        assert!(detail.contains("staged TheRock rocminfo") && detail.contains('7'), "{detail}");
+        assert!(!bad_venv.exists());
+        assert!(!bad_marker.exists());
+        assert!(good_marker.is_file());
+        assert!(good_venv.is_dir());
+        // Structural inventory must not invoke the potentially mutating vendor
+        // commands again. Replacing the fixture Python proves just that.
+        std::fs::write(good_venv.join("bin/python"), "#!/bin/sh\nexit 99\n").unwrap();
+        assert_eq!(active_therock_sdk_prefix(home.path(), version), Some(good_prefix));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sdk_staging_and_purge_share_one_lock_without_following_symlinks() {
+        let home = tempfile::tempdir().unwrap();
+        let stage = StagedTheRockSdk::new(home.path(), "7.14.1").unwrap();
+        let root = home.path().join(".mlstack/rocm");
+        assert!(lock_therock_sdk_root(&root).is_err());
+        let marker = stage.owner_marker.clone();
+        drop(stage);
+        assert!(!marker.exists());
+        drop(lock_therock_sdk_root(&root).unwrap());
+
+        let lock_path = root.join(".rusty-sdk.lock");
+        std::fs::remove_file(&lock_path).unwrap();
+        let foreign = tempfile::NamedTempFile::new().unwrap();
+        std::os::unix::fs::symlink(foreign.path(), lock_path).unwrap();
+        assert!(lock_therock_sdk_root(&root).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_sdk_repairs_atomically_without_relocating_or_removing_previous_venvs() {
+        let home = tempfile::tempdir().unwrap();
+        let version = "7.14.1";
+        let historical = home.path().join(".mlstack/rocm").join(version);
+        std::fs::create_dir_all(&historical).unwrap();
+        std::fs::write(historical.join("known-good"), b"historical").unwrap();
+        assert_eq!(resolve_therock_sdk_venv(home.path(), version), Some(historical.clone()));
+
+        let first = StagedTheRockSdk::new(home.path(), version).unwrap();
+        let first_path = first.venv();
+        std::fs::create_dir(&first_path).unwrap();
+        std::fs::write(first_path.join("known-good"), first_path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(resolve_therock_sdk_venv(home.path(), version), Some(historical.clone()));
+        first.publish(|_| Ok(())).unwrap();
+        assert_eq!(resolve_therock_sdk_venv(home.path(), version), Some(first_path.clone()));
+
+        let failed_repair = StagedTheRockSdk::new(home.path(), version).unwrap();
+        let failed_path = failed_repair.venv();
+        std::fs::create_dir(&failed_path).unwrap();
+        let result = failed_repair.publish(|_| anyhow::bail!("fixture verification failed"));
+        assert!(result.is_err());
+        assert!(!failed_path.exists(), "failed generation must be cleaned up");
+        assert_eq!(resolve_therock_sdk_venv(home.path(), version), Some(first_path.clone()));
+
+        let repair = StagedTheRockSdk::new(home.path(), version).unwrap();
+        let repaired_path = repair.venv();
+        std::fs::create_dir(&repaired_path).unwrap();
+        repair.publish(|_| Ok(())).unwrap();
+        assert_eq!(resolve_therock_sdk_venv(home.path(), version), Some(repaired_path));
+        assert_eq!(std::fs::read(historical.join("known-good")).unwrap(), b"historical");
+        assert_eq!(std::fs::read(first_path.join("known-good")).unwrap(), first_path.as_os_str().as_encoded_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sdk_generation_pointer_cannot_select_a_foreign_or_mismatched_venv() {
+        let home = tempfile::tempdir().unwrap();
+        let foreign = tempfile::tempdir().unwrap();
+        let wrong_version = StagedTheRockSdk::new(home.path(), "7.14.0").unwrap();
+        std::fs::create_dir(wrong_version.venv()).unwrap();
+        wrong_version.publish(|_| Ok(())).unwrap();
+        let root = home.path().join(".mlstack/rocm");
+        let pointer = root.join("7.14.1.active");
+        std::os::unix::fs::symlink(foreign.path(), &pointer).unwrap();
+        assert_eq!(resolve_therock_sdk_venv(home.path(), "7.14.1"), None);
+
+        std::fs::remove_file(&pointer).unwrap();
+        std::os::unix::fs::symlink(root.join("7.14.0.active").read_link().unwrap(), &pointer).unwrap();
+        assert_eq!(resolve_therock_sdk_venv(home.path(), "7.14.1"), None);
+    }
+
+    #[test]
+    fn therock_sdk_prefix_requires_installed_matching_wheel_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join(".mlstack/rocm/7.14.1");
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::write(prefix.join("bin/python"), "test interpreter").unwrap();
+        assert_eq!(active_therock_sdk_prefix(dir.path(), "7.14.1"), None);
+        let site = prefix.join("lib/python3.12/site-packages");
+        std::fs::create_dir_all(site.join("rocm_sdk_core-7.14.1.dist-info")).unwrap();
+        assert_eq!(active_therock_sdk_prefix(dir.path(), "7.14.1"), None, "metadata alone is not an SDK");
+        let sdk = site.join("_rocm_sdk_core");
+        std::fs::create_dir_all(sdk.join(".info")).unwrap();
+        std::fs::write(sdk.join(".info/version"), "7.14.1\n").unwrap();
+        std::fs::create_dir_all(sdk.join("bin")).unwrap();
+        std::fs::write(sdk.join("bin/hipcc"), "#!/bin/sh\necho HIP version: 7.14.1\n").unwrap();
+        std::fs::create_dir_all(sdk.join("lib")).unwrap();
+        std::fs::write(sdk.join("lib/libamdhip64.so.1"), "test library").unwrap();
+        assert_eq!(active_therock_sdk_prefix(dir.path(), "7.14.1"), Some(sdk));
+        assert_eq!(active_therock_sdk_python(dir.path(), "7.14.1"), Some(prefix.join("bin/python")));
+        assert_eq!(active_therock_sdk_prefix(dir.path(), "7.2.4"), None);
+        assert_eq!(active_therock_sdk_prefix(dir.path(), "../7.14.1"), None);
+    }
+
+    #[test]
+    fn therock_sdk_record_uses_one_site_for_metadata_and_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let venv = dir.path().join(".mlstack/rocm/7.14.1");
+        std::fs::create_dir_all(venv.join("bin")).unwrap();
+        std::fs::write(venv.join("bin/python"), "test interpreter").unwrap();
+        let first_site = venv.join("lib/python3.12/site-packages");
+        let first_sdk = first_site.join("_rocm_sdk_core");
+        std::fs::create_dir_all(first_site.join("rocm_sdk_core-7.14.1.dist-info")).unwrap();
+        std::fs::create_dir_all(first_sdk.join(".info")).unwrap();
+        std::fs::write(first_sdk.join(".info/version"), "7.14.0\n").unwrap();
+        std::fs::create_dir_all(first_sdk.join("bin")).unwrap();
+        std::fs::write(first_sdk.join("bin/hipcc"), "stub").unwrap();
+        std::fs::create_dir_all(first_sdk.join("lib")).unwrap();
+        std::fs::write(first_sdk.join("lib/libamdhip64.so"), "library").unwrap();
+
+        // A payload with the right version but no matching dist-info in its
+        // own site must not be combined with the first site's wheel metadata.
+        let second_site = venv.join("lib/python3.13/site-packages");
+        let second_sdk = second_site.join("_rocm_sdk_core");
+        std::fs::create_dir_all(second_sdk.join(".info")).unwrap();
+        std::fs::write(second_sdk.join(".info/version"), "7.14.1\n").unwrap();
+        std::fs::create_dir_all(second_sdk.join("bin")).unwrap();
+        std::fs::write(second_sdk.join("bin/hipcc"), "stub").unwrap();
+        std::fs::create_dir_all(second_sdk.join("lib")).unwrap();
+        std::fs::write(second_sdk.join("lib/libamdhip64.so"), "library").unwrap();
+        assert_eq!(active_therock_sdk(dir.path(), "7.14.1"), None);
+
+        std::fs::create_dir_all(second_site.join("rocm_sdk_core-7.14.1.dist-info")).unwrap();
+        let resolved = active_therock_sdk(dir.path(), "7.14.1").unwrap();
+        assert_eq!(resolved.prefix, second_sdk);
+        assert_eq!(resolved.python, venv.join("bin/python"));
+        assert_eq!(resolved.version, "7.14.1");
+    }
+
+    #[test]
+    fn therock_sdk_layout_rejects_wrong_payload_version_and_missing_split_libs() {
+        let dir = tempfile::tempdir().unwrap();
+        let venv = dir.path().join(".mlstack/rocm/7.14.1");
+        let site = venv.join("lib/python3.12/site-packages");
+        let sdk = site.join("_rocm_sdk_core");
+        std::fs::create_dir_all(venv.join("bin")).unwrap();
+        std::fs::write(venv.join("bin/python"), "test interpreter").unwrap();
+        std::fs::create_dir_all(site.join("rocm_sdk_core-7.14.1.dist-info")).unwrap();
+        std::fs::create_dir_all(sdk.join(".info")).unwrap();
+        std::fs::write(sdk.join(".info/version"), "7.14.0\n").unwrap();
+        std::fs::create_dir_all(sdk.join("bin")).unwrap();
+        std::fs::write(sdk.join("bin/hipcc"), "stub").unwrap();
+        std::fs::create_dir_all(sdk.join("lib")).unwrap();
+        std::fs::write(sdk.join("lib/libamdhip64.so.1"), "test library").unwrap();
+        assert_eq!(active_therock_sdk_prefix(dir.path(), "7.14.1"), None);
+        std::fs::write(sdk.join(".info/version"), "7.14.1\n").unwrap();
+        std::fs::remove_dir_all(sdk.join("lib")).unwrap();
+        assert_eq!(active_therock_sdk_prefix(dir.path(), "7.14.1"), None);
     }
 
     #[test]
@@ -1454,7 +2228,7 @@ mod tests {
             ..Default::default()
         });
         let distro = suse_distro();
-        let url = installer.repo_base_url(&distro);
+        let url = installer.repo_base_url(&distro).unwrap();
         assert_eq!(url, "https://repo.radeon.com/amdgpu/7.2/sle/15.7");
     }
 
@@ -1464,7 +2238,7 @@ mod tests {
             channel: RocmChannel::Legacy,
             ..Default::default()
         });
-        let url = installer.amdgpu_install_deb_url();
+        let url = installer.amdgpu_install_deb_url(&ubuntu_distro()).unwrap();
         assert!(url.contains("7.2.4/ubuntu/noble"));
         assert!(url.contains("7.2.4.70204-1"));
         assert!(url.contains("ubuntu/noble"));
@@ -1491,7 +2265,7 @@ mod tests {
             ..Default::default()
         });
         let distro = ubuntu_distro();
-        let repo = installer.apt_repo_config(&distro);
+        let repo = installer.apt_repo_config(&distro).unwrap();
         assert_eq!(repo.file_path, "/etc/apt/sources.list.d/rocm.list");
         assert!(repo.url.contains("rocm/apt/7.2"));
         assert!(repo.url.contains("noble"));
@@ -1504,7 +2278,7 @@ mod tests {
             ..Default::default()
         });
         let distro = ubuntu_distro();
-        let repo = installer.amdgpu_apt_repo_config(&distro);
+        let repo = installer.amdgpu_apt_repo_config(&distro).unwrap();
         assert_eq!(repo.file_path, "/etc/apt/sources.list.d/amdgpu.list");
         assert!(repo.url.contains("amdgpu/7.2"));
     }
@@ -1530,7 +2304,7 @@ mod tests {
             let installer = RocmInstaller::new(config);
 
             // Verify deb URL contains correct package version
-            let deb_url = installer.amdgpu_install_deb_url();
+            let deb_url = installer.amdgpu_install_deb_url(&ubuntu_distro()).unwrap();
             assert!(
                 deb_url.contains(ch.pkg_version()),
                 "deb URL for {:?} should contain pkg_version {}",
@@ -1540,7 +2314,7 @@ mod tests {
 
             // Verify repo URL contains major_minor
             let distro = ubuntu_distro();
-            let repo_url = installer.repo_base_url(&distro);
+            let repo_url = installer.repo_base_url(&distro).unwrap();
             assert!(
                 repo_url.contains(ch.major_minor()),
                 "repo URL for {:?} should contain major_minor {}",
@@ -1563,7 +2337,7 @@ mod tests {
                 install_type: itype,
                 ..Default::default()
             });
-            let cmds = installer.apt_install_commands();
+            let cmds = installer.apt_install_commands(&ubuntu_distro()).unwrap();
             let meta_cmd = &cmds[3];
             assert!(
                 meta_cmd.args.contains(&expected_pkg.to_string()),

@@ -4,9 +4,10 @@
 //! activates a sealed overlay when a two-GPU collective reproduces a known
 //! ROCm/RCCL multi-GPU failure fingerprint.
 
+use crate::gpu::select_discrete_gpus_for_visibility as select_rccl_remediation_gpus;
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -64,7 +65,13 @@ pub struct RcclInstaller {
     gpu_archs: Vec<String>,
     gpu_count: usize,
     rocr_tokens: Vec<String>,
+    /// Why the device mask could not be built (or was rejected), when it could
+    /// not. Kept so `prepare_remediation` can report the ACTIONABLE reason
+    /// (PCI slot + "install rocminfo") instead of collapsing it into "no tokens".
+    mask_error: Option<String>,
 }
+
+
 
 impl RcclInstaller {
     pub fn new(
@@ -75,27 +82,42 @@ impl RcclInstaller {
         rocm_channel: impl Into<String>,
         rocr_visible_devices: Option<String>,
     ) -> Self {
-        let gpus = crate::gpu::detect_discrete_amd_gpus();
-        let gpu_archs = gpus
-            .iter()
-            .filter_map(|gpu| gpu.gfx_arch.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let rocr_tokens = rocr_visible_devices
-            .as_deref()
-            .map(parse_visibility_tokens)
-            .filter(|tokens| !tokens.is_empty())
-            .unwrap_or_else(|| (0..gpus.len()).map(|idx| idx.to_string()).collect());
+        Self::new_with_visibility(home, python_bin, rocm_path, rocm_version, rocm_channel, rocr_visible_devices, None, None)
+    }
+
+    pub fn new_with_visibility(
+        home: impl Into<PathBuf>,
+        python_bin: impl Into<PathBuf>,
+        rocm_path: impl Into<PathBuf>,
+        rocm_version: impl Into<String>,
+        rocm_channel: impl Into<String>,
+        rocr_visible_devices: Option<String>,
+        hip_visible_devices: Option<String>,
+        cuda_visible_devices: Option<String>,
+    ) -> Self {
+        let inventory = crate::gpu::detect_amd_gpus();
+        let (selected_gpus, mut mask_error) = select_rccl_remediation_gpus(
+            &inventory,
+            rocr_visible_devices.as_deref(),
+            hip_visible_devices.as_deref(),
+            cuda_visible_devices.as_deref(),
+        );
+        let gpu_archs = selected_gpus.iter().filter_map(|gpu| gpu.gfx_arch.clone())
+            .collect::<BTreeSet<_>>().into_iter().collect();
+        let rocr_tokens = match crate::gpu::runtime_device_mask(&selected_gpus) {
+            Ok(mask) => mask.split(',').filter(|t| !t.is_empty()).map(str::to_string).collect(),
+            Err(err) => { mask_error.get_or_insert_with(|| err.to_string()); Vec::new() }
+        };
         Self {
             home: home.into(),
             python_bin: python_bin.into(),
             rocm_path: rocm_path.into(),
             rocm_version: rocm_version.into(),
             rocm_channel: rocm_channel.into(),
-            gpu_count: gpus.len(),
+            gpu_count: selected_gpus.len(),
             gpu_archs,
             rocr_tokens,
+            mask_error,
         }
     }
 
@@ -110,12 +132,19 @@ impl RcclInstaller {
             );
         }
         if self.rocr_tokens.len() < 2 {
+            // Preserve the mask builder's own refusal when there is one: a
+            // two-GPU host with an unidentified card gets the PCI slot and the
+            // "install/locate rocminfo" instruction, not a bare token count.
+            // (<2 GPUs already returned above, so this is never a skip path.)
+            if let Some(reason) = &self.mask_error {
+                bail!("RCCL remediation requires a usable ROCr device mask: {reason}");
+            }
             bail!("RCCL remediation requires at least two ROCr visibility tokens");
         }
 
         match self.active_overlay_state()? {
             OverlayState::Valid { version_dir, sha } => {
-                let probe = self.run_probe(Some((&version_dir, &sha)))?;
+                let probe = self.run_probe(ProbeBackend::Overlay(&version_dir, &sha))?;
                 if overlay_probe_succeeded(&probe) {
                     return Ok(None);
                 }
@@ -134,13 +163,10 @@ impl RcclInstaller {
             OverlayState::Invalid(_) | OverlayState::Missing => {}
         }
 
-        let probe = self.run_probe(None)?;
-        if probe.status.success() {
+        let scope = NativeProbeScope::new(&self.rocm_path, &self.python_bin)?;
+        let probe = self.run_probe(ProbeBackend::Native(&scope))?;
+        if !scope.repair_needed(&probe)? {
             return Ok(None);
-        }
-        let output = output_text(&probe);
-        if !is_compiler_regression(&output) {
-            bail!("RCCL multi-GPU probe failed outside the known ROCm/RCCL collective failure fingerprints:\n{output}");
         }
 
         let profile = self.repair_profile()?;
@@ -204,7 +230,7 @@ impl RcclInstaller {
         set_tree_read_only(&staging)?;
         fs::rename(&staging, &version_dir)?;
 
-        let probe = self.run_probe(Some((&version_dir, &sha)))?;
+        let probe = self.run_probe(ProbeBackend::Overlay(&version_dir, &sha))?;
         let output = output_text(&probe);
         if !overlay_probe_succeeded(&probe) {
             make_tree_writable(&version_dir)?;
@@ -283,13 +309,8 @@ impl RcclInstaller {
         self.home.join(".mlstack/cache/rccl-two-rank-probe.py")
     }
 
-    fn run_probe(&self, overlay: Option<(&Path, &str)>) -> Result<Output> {
-        let path = self.probe_path();
-        fs::create_dir_all(path.parent().context("probe cache has no parent")?)?;
-        fs::write(&path, PROBE_SOURCE)?;
-
+    fn run_probe(&self, backend: ProbeBackend<'_>) -> Result<Output> {
         let mut command = Command::new(&self.python_bin);
-        command.arg(&path);
         command.env_remove("HIP_VISIBLE_DEVICES");
         command.env_remove("CUDA_VISIBLE_DEVICES");
         command.env_remove("GPU_DEVICE_ORDINAL");
@@ -297,18 +318,30 @@ impl RcclInstaller {
         command.env_remove("MLSTACK_RCCL_OVERLAY_SHA256");
         command.env_remove("MLSTACK_RCCL_LOADER_PID");
         command.env("ROCR_VISIBLE_DEVICES", self.rocr_tokens.join(","));
-        if let Some((version_dir, sha)) = overlay {
-            command.env(
-                "MLSTACK_RCCL_OVERLAY_LIB",
-                version_dir.join("lib/librccl.so.1.0"),
-            );
-            command.env("MLSTACK_RCCL_OVERLAY_SHA256", sha);
-            command.env("NCCL_P2P_DISABLE", "1");
-            command.env("RCCL_P2P_DISABLE", "1");
-            let existing = std::env::var_os("PYTHONPATH").unwrap_or_default();
-            let mut paths = vec![version_dir.join("python")];
-            paths.extend(std::env::split_paths(&existing));
-            command.env("PYTHONPATH", std::env::join_paths(paths)?);
+        match backend {
+            ProbeBackend::Native(scope) => {
+                // Execute the embedded script, not an independently writable
+                // cache file, and let it isolate Python for both ranks.
+                command.args(["-I", "-B", "-c", PROBE_SOURCE, "--installer-native"]);
+                scope.apply(&mut command, &self.home)?;
+            }
+            ProbeBackend::Overlay(version_dir, sha) => {
+                let path = self.probe_path();
+                fs::create_dir_all(path.parent().context("probe cache has no parent")?)?;
+                fs::write(&path, PROBE_SOURCE)?;
+                command.arg(&path);
+                command.env(
+                    "MLSTACK_RCCL_OVERLAY_LIB",
+                    version_dir.join("lib/librccl.so.1.0"),
+                );
+                command.env("MLSTACK_RCCL_OVERLAY_SHA256", sha);
+                command.env("NCCL_P2P_DISABLE", "1");
+                command.env("RCCL_P2P_DISABLE", "1");
+                let existing = std::env::var_os("PYTHONPATH").unwrap_or_default();
+                let mut paths = vec![version_dir.join("python")];
+                paths.extend(std::env::split_paths(&existing));
+                command.env("PYTHONPATH", std::env::join_paths(paths)?);
+            }
         }
         command.output().with_context(|| {
             format!(
@@ -319,15 +352,34 @@ impl RcclInstaller {
     }
 
     fn repair_profile(&self) -> Result<&'static RcclRepairProfile> {
-        if self.rocm_channel.eq_ignore_ascii_case("latest") && self.rocm_version.starts_with("7.2")
-        {
+        Self::repair_profile_for_runtime(&self.rocm_version, &self.rocm_channel)
+    }
+
+    /// Resolve only a runtime/channel pair that production runtime discovery
+    /// can actually select for the pinned workaround. ROCm 7.2.4 is the
+    /// legacy runtime even when `latest` was requested and fallback selected
+    /// the installed native SDK; do not mistake the desired selector for the
+    /// selected runtime's channel.
+    fn repair_profile_for_runtime(
+        rocm_version: &str,
+        rocm_channel: &str,
+    ) -> Result<&'static RcclRepairProfile> {
+        if rocm_version.trim() == "7.2.4" && rocm_channel.eq_ignore_ascii_case("legacy") {
             return Ok(&ROCM_72_REPAIR_PROFILE);
         }
         bail!(
             "RCCL repair has no pinned profile for ROCm channel '{}' version '{}'",
-            self.rocm_channel,
-            self.rocm_version
+            rocm_channel,
+            rocm_version
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn repair_profile_id_for_runtime(
+        rocm_version: &str,
+        rocm_channel: &str,
+    ) -> Result<&'static str> {
+        Ok(Self::repair_profile_for_runtime(rocm_version, rocm_channel)?.id)
     }
 
     fn ensure_toolchain(&self, profile: &RcclRepairProfile) -> Result<PathBuf> {
@@ -463,6 +515,129 @@ enum OverlayState {
     Invalid(String),
 }
 
+enum ProbeBackend<'a> {
+    Native(&'a NativeProbeScope),
+    Overlay(&'a Path, &'a str),
+}
+
+struct NativeProbeScope {
+    sdk: PathBuf,
+    sdk_libs: Vec<PathBuf>,
+    venv_libs: Vec<PathBuf>,
+}
+
+impl NativeProbeScope {
+    fn new(sdk: &Path, python: &Path) -> Result<Self> {
+        let sdk = fs::canonicalize(sdk)
+            .with_context(|| format!("cannot resolve selected ROCm SDK {}", sdk.display()))?;
+        anyhow::ensure!(sdk.is_dir(), "selected ROCm SDK is not a directory");
+        let sdk_libs = Self::contained_lib_dirs(&sdk);
+        // Resolve from bin/python's environment, not from the executable's
+        // target: a venv's executable may be a symlink to system Python.
+        let venv_libs = python
+            .parent()
+            .filter(|bin| bin.file_name().is_some_and(|name| name == "bin"))
+            .and_then(Path::parent)
+            .and_then(|root| fs::canonicalize(root).ok())
+            .filter(|root| fs::symlink_metadata(root.join("pyvenv.cfg")).is_ok_and(|meta| meta.is_file()))
+            .map(|root| Self::contained_lib_dirs(&root))
+            .unwrap_or_default();
+        Ok(Self { sdk, sdk_libs, venv_libs })
+    }
+
+    fn contained_lib_dirs(root: &Path) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        for name in ["lib", "lib64"] {
+            if let Ok(dir) = root.join(name).canonicalize() {
+                if dir.is_dir() && dir != root && dir.starts_with(root) && !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+        }
+        dirs
+    }
+
+    fn apply(&self, command: &mut Command, home: &Path) -> Result<()> {
+        for key in [
+            "PYTHONPATH", "PYTHONHOME", "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH",
+            "RUSTY_RCCL_NATIVE_LAUNCH_GATE", "RUSTY_RCCL_NATIVE_INSTALLER_PROBE",
+            "ROCM_LIB_DIR", "HIPCC_BIN_DIR", "MLSTACK_RCCL_OVERLAY_DIR",
+            "MLSTACK_RCCL_OVERLAY_PRELOAD", "MLSTACK_RCCL_OVERLAY_WRAPPER",
+        ] {
+            command.env_remove(key);
+        }
+        command.env("HOME", home);
+        for key in ["ROCM_PATH", "ROCM_HOME", "ROCM_ROOT", "HIP_PATH", "HIP_ROOT_DIR"] {
+            command.env(key, &self.sdk);
+        }
+        if !self.sdk_libs.is_empty() {
+            command.env("LD_LIBRARY_PATH", std::env::join_paths(&self.sdk_libs)?);
+        }
+        Ok(())
+    }
+
+    fn is_sdk_provider(&self, path: &Path) -> bool {
+        self.sdk_libs.iter().any(|dir| path.starts_with(dir))
+    }
+
+    fn repair_needed(&self, probe: &Output) -> Result<bool> {
+        let output = output_text(probe);
+        let loaded = self.proven_provider(&probe.stdout)
+            .with_context(|| format!("cannot verify which RCCL provider was exercised by both ranks; no repair attempted:\n{output}"))?;
+        if probe.status.success() {
+            return Ok(false);
+        }
+        // Installer-native mode keeps rank proof and successful output on
+        // stdout and sends failing-rank diagnostics separately on stderr.
+        // Proof/success labels themselves contain RCCL, but are not errors.
+        if !is_compiler_regression(&String::from_utf8_lossy(&probe.stderr)) {
+            bail!("RCCL multi-GPU probe failed outside the known ROCm/RCCL collective failure fingerprints:\n{output}");
+        }
+        if probe.status.code() != Some(1) || !self.is_sdk_provider(&loaded) {
+            bail!("RCCL repair requires the known failure from the selected ROCm SDK library, not another provider or interrupted probe:\n{output}");
+        }
+        Ok(true)
+    }
+
+    fn proven_provider(&self, stdout: &[u8]) -> Result<PathBuf> {
+        let text = std::str::from_utf8(stdout).context("invalid native probe output")?;
+        let mut observed: [Option<PathBuf>; 2] = [None, None];
+        for line in text.lines().filter(|line| line.starts_with("RCCL_LOADED_PATH=")) {
+            let (rank, literal) = line["RCCL_LOADED_PATH=".len()..]
+                .split_once(':').context("malformed native RCCL provider record")?;
+            let rank = match rank {
+                "0" => 0,
+                "1" => 1,
+                _ => bail!("unexpected native RCCL rank"),
+            };
+            anyhow::ensure!(observed[rank].is_none(), "duplicate native RCCL rank record");
+            let path = Path::new(literal);
+            anyhow::ensure!(
+                path.is_absolute()
+                    && path.file_name().and_then(|name| name.to_str()).is_some_and(|name|
+                        name == "librccl.so" || name.strip_prefix("librccl.so.").is_some_and(|suffix|
+                            !suffix.is_empty() && suffix.split('.').all(|part|
+                                !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+                        )
+                    ),
+                "invalid native RCCL library path"
+            );
+            let canonical = path.canonicalize().context("cannot resolve mapped native RCCL library")?;
+            anyhow::ensure!(
+                canonical.as_os_str() == path.as_os_str() && canonical.is_file()
+                    && (self.is_sdk_provider(&canonical)
+                        || self.venv_libs.iter().any(|dir| canonical.starts_with(dir))),
+                "native RCCL provider is not a canonical library in the selected SDK or Python environment"
+            );
+            observed[rank] = Some(canonical);
+        }
+        match observed {
+            [Some(left), Some(right)] if left == right => Ok(left),
+            _ => bail!("both ranks must agree on the selected native RCCL library"),
+        }
+    }
+}
+
 pub fn is_compiler_regression(output: &str) -> bool {
     let lower = output.to_ascii_lowercase();
     let collective_context =
@@ -487,13 +662,107 @@ fn output_text(output: &Output) -> String {
     )
 }
 
-fn parse_visibility_tokens(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .collect()
+/// Split a `ROCR_VISIBLE_DEVICES` mask into its device tokens.
+///
+/// Tokens are opaque device identities (`GPU-<uuid>`) or runtime ordinals, so
+/// the split honours quoting and escaping: a naive `split(',')` shredded a
+/// quoted or escaped token (`'GPU-abc,def'`, `GPU-abc\,def`) into TWO bogus
+/// tokens, which the probe handed to ROCr as non-existent devices — and an
+/// unresolvable mask exposes NOTHING. Empty tokens (leading/trailing/doubled
+/// commas) are still skipped, since that is how a shell variable looks when it
+/// is set-but-blank; genuinely malformed input (unterminated quote or escape)
+/// is rejected with a clear error instead of being mis-parsed.
+fn parse_visibility_tokens(value: &str) -> Result<Vec<String>> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = value.chars();
+
+    fn push(current: &mut String, tokens: &mut Vec<String>) {
+        let token = current.trim();
+        if !token.is_empty() {
+            tokens.push(token.to_string());
+        }
+        current.clear();
+    }
+
+    while let Some(c) = chars.next() {
+        if let Some(open) = quote {
+            if c == open {
+                quote = None;
+            } else {
+                current.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\\' => match chars.next() {
+                Some(escaped) => current.push(escaped),
+                None => bail!("ROCR_VISIBLE_DEVICES ends with a dangling escape: {value:?}"),
+            },
+            '\'' | '"' if current.trim().is_empty() => {
+                current.clear();
+                quote = Some(c);
+            }
+            ',' => push(&mut current, &mut tokens),
+            _ => current.push(c),
+        }
+    }
+
+    if let Some(open) = quote {
+        bail!("ROCR_VISIBLE_DEVICES has an unterminated {open} quote: {value:?}");
+    }
+    push(&mut current, &mut tokens);
+    Ok(tokens)
+}
+
+/// Move the device whose gfx arch matches `target_arch` to the FRONT of an
+/// existing visibility mask, returning the ORIGINAL tokens (order only).
+///
+/// Why it exists: AITER device prioritisation resolved every mask token through
+/// rocminfo's numeric `GPU ID` map, whose keys are DIGITS. In UUID mode the
+/// tokens are `GPU-<uuid>`, so nothing ever matched, the preferred position was
+/// always `None`, and the mask came back unchanged — AITER then ran against a
+/// device of the wrong architecture whenever the target was not already first.
+///
+/// Identity mapping, never positional guessing:
+/// - `GPU-<uuid>` token -> the detected GPU carrying that uuid (its `gfx_arch`)
+/// - ordinal token -> the caller's rocminfo `GPU ID` -> gfx arch map
+///
+/// Tokens stay opaque and verbatim; no match (or fewer than two tokens) returns
+/// the input order untouched.
+pub fn prioritize_visibility_for_arch(
+    tokens: &[String],
+    target_arch: &str,
+    arch_by_id: &HashMap<String, String>,
+    gpus: &[crate::gpu::AmdGpu],
+) -> Vec<String> {
+    let mut ordered = tokens.to_vec();
+    let target_arch = target_arch.trim();
+    if target_arch.is_empty() || ordered.len() < 2 {
+        return ordered;
+    }
+
+    let arch_of = |token: &str| -> Option<String> {
+        if token.starts_with("GPU-") {
+            gpus.iter()
+                .find(|gpu| gpu.uuid.as_deref() == Some(token))
+                .and_then(|gpu| gpu.gfx_arch.clone())
+        } else {
+            arch_by_id.get(token).cloned()
+        }
+    };
+
+    if let Some(pos) = ordered
+        .iter()
+        .position(|token| arch_of(token).as_deref() == Some(target_arch))
+    {
+        if pos > 0 {
+            let preferred = ordered.remove(pos);
+            ordered.insert(0, preferred);
+        }
+    }
+    ordered
 }
 
 fn overlay_probe_succeeded(output: &Output) -> bool {
@@ -781,11 +1050,13 @@ elif os.environ.get("MLSTACK_RCCL_OVERLAY_LIB") and os.environ.get("MLSTACK_RCCL
     sys.meta_path.insert(0, _RustyRcclImportHook())
 "#;
 
-const PROBE_SOURCE: &str = r#"import os
+pub(crate) const PROBE_SOURCE: &str = r#"import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 rank_source = r'''
 import os
@@ -807,6 +1078,31 @@ device_count = torch.cuda.device_count()
 if device_count != 1:
     raise RuntimeError(f"rank {rank} expected one isolated GPU for ROCR token {token}, found {device_count}")
 name = torch.cuda.get_device_name(0)
+native = os.environ.get("RUSTY_RCCL_NATIVE_LAUNCH_GATE") == "1"
+installer_native = os.environ.get("RUSTY_RCCL_NATIVE_INSTALLER_PROBE") == "1"
+
+def native_mapped_rccl(maps):
+    libraries = set()
+    for line in maps:
+        fields = line.split(maxsplit=5)
+        if len(fields) != 6:
+            continue
+        pathname = fields[5]
+        suffix = " (deleted)"
+        deleted = pathname.endswith(suffix)
+        path = Path(pathname[:-len(suffix)] if deleted else pathname)
+        stem, *version = path.name.split(".")
+        if (not path.is_absolute() or stem != "librccl" or not version
+                or version[0] != "so"
+                or any(not part.isascii() or not part.isdecimal() for part in version[1:])):
+            continue
+        if deleted:
+            raise RuntimeError(f"native RCCL mapping was deleted: {path}")
+        canonical = str(path.resolve(strict=True))
+        if "\n" in canonical or "\r" in canonical:
+            raise RuntimeError(f"native RCCL mapping has a non-recordable path: {canonical!r}")
+        libraries.add(canonical)
+    return sorted(libraries)
 
 initialized = False
 try:
@@ -815,15 +1111,46 @@ try:
     value = torch.tensor([float(rank + 1)], device="cuda:0")
     dist.all_reduce(value)
     torch.cuda.synchronize()
-    loaded = [line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines()
-              if "librccl.so" in line and "/" in line]
+    maps = Path("/proc/self/maps").read_text().splitlines()
+    if native:
+        loaded = native_mapped_rccl(maps)
+        if len(loaded) != 1:
+            raise RuntimeError(f"native rank must map exactly one librccl shared object: {loaded}")
+        if any(".mlstack/components/rccl/" in item for item in loaded):
+            raise RuntimeError(f"native RCCL launch gate resolved to a managed overlay: {loaded}")
+        runtime = os.environ.get("ROCM_PATH")
+        runtime_root = Path(runtime).resolve() if runtime else None
+        python_root = Path(sys.prefix).resolve()
+        if not any(
+            Path(item).is_relative_to(python_root)
+            or (runtime_root is not None and Path(item).is_relative_to(runtime_root))
+            for item in loaded
+        ):
+            raise RuntimeError(
+                f"native RCCL was not loaded from selected ROCM_PATH={runtime_root} "
+                f"or selected Python venv={python_root}: {loaded}"
+            )
+    else:
+        loaded = [line.split()[-1] for line in maps if "librccl.so" in line and "/" in line]
     expected = os.environ.get("MLSTACK_RCCL_OVERLAY_LIB")
     if expected and not any(Path(item).resolve() == Path(expected).resolve() for item in loaded):
         raise RuntimeError(f"RCCL overlay not loaded: {loaded}")
     if value.item() != 3.0:
         raise RuntimeError(f"wrong collective sum {value.item()}")
-    print(f"RCCL_OVERLAY_OK rank={rank} token={token} name={name} sum={value.item():.1f} lib={loaded}", flush=True)
+    marker = "RCCL_NATIVE_OK" if native else "RCCL_OVERLAY_OK"
+    print(f"{marker} rank={rank} token={token} name={name} sum={value.item():.1f} lib={loaded}", flush=True)
+    if native:
+        print(f"RCCL_NATIVE_MAPPED_PATH={loaded[0]}", flush=True)
 finally:
+    if installer_native:
+        # Repair classification needs the library the failing rank actually
+        # mapped, not a path inferred from the selected SDK or error wording.
+        try:
+            mapped = native_mapped_rccl(Path("/proc/self/maps").read_text().splitlines())
+            if len(mapped) == 1:
+                print(f"RCCL_LOADED_PATH={rank}:{mapped[0]}", flush=True)
+        except (OSError, RuntimeError) as error:
+            print(f"could not identify installer rank {rank} RCCL mapping: {error}", file=sys.stderr)
     if initialized:
         dist.destroy_process_group()
 '''
@@ -835,60 +1162,303 @@ def rank_env(token):
     env.pop("CUDA_VISIBLE_DEVICES", None)
     env.pop("GPU_DEVICE_ORDINAL", None)
     env.pop("MLSTACK_RCCL_LOADER_PID", None)
+    env.pop("RUSTY_RCCL_NATIVE_LAUNCH_GATE", None)
+    env.pop("RUSTY_RCCL_NATIVE_INSTALLER_PROBE", None)
     return env
 
+def kill_rank_groups(procs):
+    for _, _, proc in procs:
+        # The session leader may already have exited while a helper still
+        # has one of its output pipes open. Use the group ID, not poll().
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+def reap_native_ranks(procs):
+    kill_rank_groups(procs)
+    grace_deadline = time.monotonic() + 1
+    for _, _, proc in procs:
+        # Do not drain inherited pipes after failure: a helper can have
+        # escaped the group and kept their write ends open.
+        proc.stdout.close()
+        proc.stderr.close()
+        try:
+            proc.wait(timeout=max(0, grace_deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+
+def interrupted_native_probe(signum, _frame):
+    print(f"native RCCL probe interrupted by signal {signum}", file=sys.stderr)
+    raise SystemExit(128 + signum)
+
 if __name__ == "__main__":
+    launch_gate = sys.argv[1:] == ["--launch-gate"]
+    installer_native = sys.argv[1:] == ["--installer-native"]
+    if launch_gate and sys.version_info < (3, 11):
+        # vLLM can start workers with plain sys.executable. They need
+        # PYTHONSAFEPATH to avoid importing from the working directory.
+        raise SystemExit(
+            "native no-overlay TP=2 requires Python 3.11 or newer; "
+            "use a managed Python 3.11+ venv or a valid managed RCCL overlay"
+        )
     devices = [item.strip() for item in os.environ.get("ROCR_VISIBLE_DEVICES", "").split(",") if item.strip()]
     if len(devices) < 2:
         raise SystemExit("RCCL probe requires at least two ROCr visibility tokens")
+    if len(set(devices[:2])) != 2:
+        raise SystemExit("RCCL probe requires two distinct ROCr device tokens")
     fd, rendezvous = tempfile.mkstemp(prefix="rusty-rccl-")
     os.close(fd)
     os.unlink(rendezvous)
+    isolated_probe = launch_gate or installer_native
+    if isolated_probe:
+        signal.signal(signal.SIGTERM, interrupted_native_probe)
+        signal.signal(signal.SIGHUP, interrupted_native_probe)
+    # Bound the entire native probe, rather than granting each rank its
+    # own deadline. The legacy overlay probe keeps its existing policy.
+    budget = 45 if launch_gate else 300
+    deadline = time.monotonic() + budget if isolated_probe else None
     procs = []
+    native_ok = False
     try:
         for rank, token in enumerate(devices[:2]):
+            child_env = rank_env(token)
+            python_args = [sys.executable]
+            if installer_native:
+                child_env["RUSTY_RCCL_NATIVE_INSTALLER_PROBE"] = "1"
+            if isolated_probe:
+                for key in ("PYTHONPATH", "PYTHONHOME", "MLSTACK_RCCL_OVERLAY_LIB",
+                            "MLSTACK_RCCL_OVERLAY_SHA", "MLSTACK_RCCL_OVERLAY_SHA256",
+                            "MLSTACK_RCCL_OVERLAY_DIR", "MLSTACK_RCCL_OVERLAY_PRELOAD",
+                            "MLSTACK_RCCL_OVERLAY_WRAPPER", "MLSTACK_RCCL_LOADER_PID"):
+                    child_env.pop(key, None)
+                child_env["PYTHONNOUSERSITE"] = "1"
+                child_env["PYTHONSAFEPATH"] = "1"
+                python_args.extend(["-I", "-B"])
+            if launch_gate:
+                child_env["RUSTY_RCCL_NATIVE_LAUNCH_GATE"] = "1"
             procs.append((
                 rank,
                 token,
                 subprocess.Popen(
-                    [sys.executable, "-c", rank_source, str(rank), rendezvous, token],
-                    env=rank_env(token),
+                    [*python_args, "-c", rank_source, str(rank), rendezvous, token],
+                    env=child_env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    start_new_session=isolated_probe,
                 ),
             ))
         output = []
+        native_libraries = []
         failed = False
         for rank, token, proc in procs:
             try:
-                stdout, stderr = proc.communicate(timeout=300)
+                timeout = max(0, deadline - time.monotonic()) if deadline is not None else 300
+                stdout, stderr = proc.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
+                if isolated_probe:
+                    print(f"native rank {rank} token {token} timed out", file=sys.stderr)
+                    raise SystemExit(124) from None
                 proc.kill()
                 stdout, stderr = proc.communicate()
                 failed = True
                 stderr += f"\nrank {rank} token {token} timed out\n"
-            output.append(stdout)
-            output.append(stderr)
+            if installer_native:
+                # Only failing-rank diagnostics may drive repair recognition.
+                # Keep rank load records on stdout, separate from diagnostics.
+                if proc.returncode != 0:
+                    proof = []
+                    diagnostics = []
+                    for line in stdout.splitlines(keepends=True):
+                        (proof if line.startswith("RCCL_LOADED_PATH=") else diagnostics).append(line)
+                    output.extend(proof)
+                    print(f"installer rank {rank} token {token} failed:", file=sys.stderr)
+                    print("".join(diagnostics) + stderr, file=sys.stderr, end="")
+                else:
+                    output.extend([stdout, stderr])
+            else:
+                output.extend([stdout, stderr])
             if proc.returncode != 0:
+                if launch_gate:
+                    print("".join(output), end="")
+                    raise SystemExit(f"native rank {rank} token {token} exited with {proc.returncode}")
+                if installer_native and proc.returncode != 1:
+                    # Exit 1 is reserved for an observed regular rank failure.
+                    # A signal or unusual rank exit cannot authorize repair.
+                    status = (128 - proc.returncode if proc.returncode < 0 else proc.returncode)
+                    print(f"installer rank {rank} terminated with {proc.returncode}", file=sys.stderr)
+                    raise SystemExit(status)
                 failed = True
+            if launch_gate:
+                prefix = "RCCL_NATIVE_MAPPED_PATH="
+                records = [line[len(prefix):] for line in stdout.split("\n")
+                           if line.startswith(prefix)]
+                if len(records) != 1:
+                    raise SystemExit(f"native rank {rank} did not report exactly one loaded RCCL library")
+                path = Path(records[0])
+                if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_file():
+                    raise SystemExit(f"native rank {rank} reported an invalid loaded RCCL library: {path}")
+                native_libraries.append(path)
         text = "".join(output)
         print(text, end="")
         if failed:
             raise SystemExit(1)
         for rank, token in enumerate(devices[:2]):
-            if f"RCCL_OVERLAY_OK rank={rank} token={token} " not in text:
+            marker = "RCCL_NATIVE_OK" if launch_gate else "RCCL_OVERLAY_OK"
+            if f"{marker} rank={rank} token={token} " not in text:
                 raise SystemExit(f"rank {rank} token {token} did not report success")
+        if launch_gate:
+            if native_libraries[0] != native_libraries[1]:
+                raise SystemExit(f"native ranks loaded different RCCL libraries: {native_libraries}")
+            print(f"RCCL_NATIVE_LIB={native_libraries[0]}", flush=True)
+        native_ok = True
     finally:
-        for _, _, proc in procs:
-            if proc.poll() is None:
-                proc.kill()
-        Path(rendezvous).unlink(missing_ok=True)
+        try:
+            if isolated_probe:
+                if not native_ok:
+                    reap_native_ranks(procs)
+            else:
+                for _, _, proc in procs:
+                    if proc.poll() is None:
+                        proc.kill()
+        finally:
+            Path(rendezvous).unlink(missing_ok=True)
 "#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn native_probe_requires_matching_scoped_rank_proof_before_repair() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let sdk = root.join("selected runtime");
+        let native = sdk.join("lib/librccl.so.1.0");
+        let foreign = root.join("foreign/lib/librccl.so.1.0");
+        let venv = root.join("selected venv");
+        let bundled = venv.join("lib/python3.12/site-packages/torch/lib/librccl.so.1.0");
+        for lib in [&native, &foreign, &bundled] {
+            fs::create_dir_all(lib.parent().unwrap()).unwrap();
+            fs::write(lib, b"fixture").unwrap();
+        }
+        fs::write(venv.join("pyvenv.cfg"), b"fixture").unwrap();
+        let scope = NativeProbeScope::new(&sdk, &venv.join("bin/python")).unwrap();
+        let proof = |rank: u8, lib: &Path| format!("RCCL_LOADED_PATH={rank}:{}\n", lib.display());
+        let pair = |a: &Path, b: &Path| format!("{}{}", proof(0, a), proof(1, b));
+        let known = "torch.distributed all_reduce NCCL error ncclUnhandledCudaError HIP failure: invalid device pointer";
+        let output = |code: i32, proof: String, why: &str| Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: proof.into_bytes(),
+            stderr: why.as_bytes().to_vec(),
+        };
+        assert!(scope.repair_needed(&output(1, pair(&native, &native), known)).unwrap());
+        assert!(!scope.repair_needed(&output(0, pair(&native, &native), "")).unwrap());
+        assert!(!scope.repair_needed(&output(0, pair(&bundled, &bundled), "")).unwrap());
+        for unexpected in [
+            output(1, pair(&bundled, &bundled), known),
+            output(1, pair(&foreign, &foreign), known),
+            output(0, pair(&foreign, &foreign), ""),
+            output(1, pair(&native, &bundled), known),
+            output(1, proof(0, &native), known),
+            output(1, proof(2, &native), known),
+            output(1, format!("{}{}", pair(&native, &native), proof(1, &native)), known),
+            output(1, String::new(), known),
+            output(1, "RCCL_LOADED_PATH=0missing-delimiter\n".to_string(), known),
+            output(1, pair(&native, &native), "distributed all_reduce operation cannot be performed in present state"),
+            output(2, pair(&native, &native), known),
+        ] {
+            assert!(scope.repair_needed(&unexpected).is_err(), "{unexpected:?}");
+        }
+        let link = sdk.join("lib/librccl.so");
+        std::os::unix::fs::symlink(&foreign, &link).unwrap();
+        assert!(scope.repair_needed(&output(1, pair(&link, &link), known)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_probe_environment_excludes_inherited_loader_and_python_overrides() {
+        use std::ffi::OsStr;
+
+        let temp = tempfile::tempdir().unwrap();
+        let scope = temp.path().canonicalize().unwrap().join("rocm");
+        let foreign = temp.path().canonicalize().unwrap().join("other-lib");
+        fs::create_dir_all(scope.join("lib")).unwrap();
+        fs::create_dir(&foreign).unwrap();
+        std::os::unix::fs::symlink(&foreign, scope.join("lib64")).unwrap();
+        let settings = NativeProbeScope::new(&scope, Path::new("python3")).unwrap();
+        let mut command = Command::new("python");
+        for key in ["PYTHONPATH", "PYTHONHOME", "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH"] {
+            command.env(key, "/foreign/sdk");
+        }
+        settings.apply(&mut command, temp.path()).unwrap();
+        let observed = command.get_envs().collect::<HashMap<_, _>>();
+        for key in ["PYTHONPATH", "PYTHONHOME", "LD_PRELOAD", "LD_AUDIT"] {
+            assert_eq!(observed.get(OsStr::new(key)), Some(&None));
+        }
+        assert_eq!(observed.get(OsStr::new("ROCM_PATH")), Some(&Some(scope.as_os_str())));
+        assert_eq!(observed.get(OsStr::new("LD_LIBRARY_PATH")), Some(&Some(scope.join("lib").as_os_str())));
+    }
+
+    #[test]
+    fn visibility_token_parsing_preserves_uuid_tokens_verbatim() {
+        // runtime_device_mask emits GPU-<uuid> tokens when unique_id exists;
+        // the probe env must carry them through UNSPLIT (they are opaque
+        // device identities, not positions). Guards a regression to numeric
+        // parsing that would silently drop UUID masks.
+        let tokens = parse_visibility_tokens("GPU-36ebd038d4f13ef8,GPU-7e39f0afe2a07bc1").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                "GPU-36ebd038d4f13ef8".to_string(),
+                "GPU-7e39f0afe2a07bc1".to_string()
+            ]
+        );
+        // Ordinal masks parse identically to before (no behavior change).
+        assert_eq!(
+            parse_visibility_tokens("0, 1").unwrap(),
+            vec!["0".to_string(), "1".to_string()]
+        );
+    }
+
+    #[test]
+    fn visibility_token_parsing_honours_quotes_and_escapes() {
+        // A naive split shredded a quoted token on its embedded comma and handed
+        // ROCr two non-existent devices — an unresolvable mask exposes NOTHING.
+        assert_eq!(
+            parse_visibility_tokens("'GPU-abc,def',1").unwrap(),
+            vec!["GPU-abc,def".to_string(), "1".to_string()]
+        );
+        assert_eq!(
+            parse_visibility_tokens(r#""GPU-abc,def" , 1"#).unwrap(),
+            vec!["GPU-abc,def".to_string(), "1".to_string()]
+        );
+        // Backslash-escaped comma: the escape is consumed, the comma survives.
+        assert_eq!(
+            parse_visibility_tokens(r"GPU-abc\,def,1").unwrap(),
+            vec!["GPU-abc,def".to_string(), "1".to_string()]
+        );
+        // A quote in the MIDDLE of a token is data, not a delimiter.
+        assert_eq!(
+            parse_visibility_tokens(r"a'b,c").unwrap(),
+            vec![r"a'b".to_string(), "c".to_string()]
+        );
+        // Malformed input is REJECTED rather than mis-parsed.
+        let unterminated_quote = parse_visibility_tokens("'GPU-abc,1")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unterminated_quote.contains("unterminated"),
+            "{unterminated_quote}"
+        );
+        let dangling = parse_visibility_tokens("0,1\\").unwrap_err().to_string();
+        assert!(dangling.contains("dangling escape"), "{dangling}");
+    }
 
     #[test]
     fn classifies_only_known_rocm_rccl_collective_failures() {
@@ -941,10 +1511,11 @@ mod tests {
             home: home.clone(),
             rocm_path: PathBuf::from("/opt/rocm"),
             rocm_version: "7.2.4".into(),
-            rocm_channel: "latest".into(),
+            rocm_channel: "legacy".into(),
             gpu_archs: vec!["gfx1100".into(), "gfx1101".into()],
             gpu_count: 2,
             rocr_tokens: vec!["2".into(), "5".into()],
+            mask_error: None,
         };
         assert_eq!(
             installer.overlay_root(),
@@ -982,27 +1553,175 @@ mod tests {
             python_bin: PathBuf::from("python3"),
             rocm_path: PathBuf::from("/opt/rocm"),
             rocm_version: "7.2.4".into(),
-            rocm_channel: "latest".into(),
+            rocm_channel: "legacy".into(),
             gpu_archs: vec!["gfx1100".into(), "gfx1101".into()],
             gpu_count: 2,
             rocr_tokens: vec!["0".into(), "1".into()],
+            mask_error: None,
         };
         assert_eq!(installer.repair_profile().unwrap().id, "rocm-7.2.x");
+        assert_eq!(installer.repair_profile().unwrap().compiler_id, "rocm-llvm-7.2.0");
 
-        let legacy = RcclInstaller {
-            rocm_version: "6.4.3".into(),
-            rocm_channel: "legacy".into(),
-            ..installer
-        };
-        assert!(legacy.repair_profile().is_err());
+        for (version, channel) in [
+            ("6.4.3", "legacy"),
+            ("7.2.3", "legacy"),
+            ("7.2.5", "legacy"),
+            ("7.2.4", "latest"),
+            ("7.2.4", "stable"),
+            ("7.14.1", "latest"),
+        ] {
+            assert!(
+                RcclInstaller { rocm_version: version.into(), rocm_channel: channel.into(), ..installer.clone() }
+                    .repair_profile().is_err(),
+                "unexpected RCCL profile for {version}/{channel}"
+            );
+        }
     }
 
     #[test]
     fn visibility_tokens_are_trimmed_without_guessing() {
         assert_eq!(
-            parse_visibility_tokens(" 2, 5 ,,"),
+            parse_visibility_tokens(" 2, 5 ,,").unwrap(),
             vec!["2".to_string(), "5".to_string()]
         );
+    }
+
+    /// Small stand-in for a detected card; only the fields the helper reads.
+    fn fixture_gpu(slot: &str, uuid: Option<&str>, gfx: &str) -> crate::gpu::AmdGpu {
+        crate::gpu::AmdGpu {
+            pci_slot: slot.to_string(),
+            pci_device_id: "0x744c".to_string(),
+            marketing_name: Some("AMD Radeon RX 7900 XTX".to_string()),
+            gfx_arch: Some(gfx.to_string()),
+            vram_bytes: Some(24 * 1024 * 1024 * 1024),
+            is_integrated: false,
+            uuid: uuid.map(str::to_string),
+            runtime_gpu_ordinal: None,
+        }
+    }
+
+    #[test]
+    fn remediation_resolves_relative_masks_before_dropping_apu() {
+        let mut apu = fixture_gpu("00:08.1", Some("GPU-apu"), "gfx1036");
+        apu.is_integrated = true;
+        apu.runtime_gpu_ordinal = Some(0);
+        let mut gpu_a = fixture_gpu("03:00.0", Some("GPU-a"), "gfx1100");
+        gpu_a.runtime_gpu_ordinal = Some(1);
+        let mut gpu_b = fixture_gpu("0b:00.0", Some("GPU-b"), "gfx1101");
+        gpu_b.runtime_gpu_ordinal = Some(2);
+        // HIP position 0 is the APU and position 1 is GPU A. Filtering the
+        // APU before applying the mask would incorrectly select A and B.
+        let inventory = vec![apu, gpu_a, gpu_b];
+        let (selected, error) = select_rccl_remediation_gpus(&inventory, None, Some("0,1"), None);
+        assert!(error.is_none());
+        assert_eq!(selected.iter().map(|gpu| gpu.uuid.as_deref()).collect::<Vec<_>>(), vec![Some("GPU-a")]);
+    }
+
+    #[test]
+    fn remediation_uses_hip_precedence_and_keeps_rocr_base() {
+        let mut apu = fixture_gpu("00:08.1", Some("GPU-apu"), "gfx1036");
+        apu.is_integrated = true;
+        apu.runtime_gpu_ordinal = Some(0);
+        let mut gpu_a = fixture_gpu("03:00.0", Some("GPU-a"), "gfx1100");
+        gpu_a.runtime_gpu_ordinal = Some(1);
+        let mut gpu_b = fixture_gpu("0b:00.0", Some("GPU-b"), "gfx1101");
+        gpu_b.runtime_gpu_ordinal = Some(2);
+        let inventory = vec![apu, gpu_a, gpu_b];
+        // ROCR filters to GPU A and B; HIP slot 1 then selects B. CUDA's
+        // value is ignored as the CLR alias when HIP is present.
+        let (selected, error) = select_rccl_remediation_gpus(&inventory, Some("1,2"), Some("1"), Some("1"));
+        assert!(error.is_none());
+        assert_eq!(selected.iter().map(|gpu| gpu.uuid.as_deref()).collect::<Vec<_>>(), vec![Some("GPU-b")]);
+    }
+
+    #[test]
+    fn uuid_mask_tokens_prioritise_the_target_arch() {
+        // R36: the AITER prioritisation looked each mask token up in rocminfo's
+        // GPU-ID map (digits only), so GPU-<uuid> tokens NEVER matched and the
+        // mask came back unchanged — AITER then ran on the wrong architecture.
+        let gpus = vec![
+            fixture_gpu("0000:03:00.0", Some("GPU-aaaaaaaaaaaa"), "gfx1030"),
+            fixture_gpu("0000:0c:00.0", Some("GPU-bbbbbbbbbbbb"), "gfx1100"),
+        ];
+        let tokens = vec![
+            "GPU-aaaaaaaaaaaa".to_string(),
+            "GPU-bbbbbbbbbbbb".to_string(),
+        ];
+        // The numeric map cannot resolve UUID tokens; the uuid->arch mapping must.
+        let arch_by_id = HashMap::new();
+        assert_eq!(
+            prioritize_visibility_for_arch(&tokens, "gfx1100", &arch_by_id, &gpus),
+            vec![
+                "GPU-bbbbbbbbbbbb".to_string(),
+                "GPU-aaaaaaaaaaaa".to_string()
+            ]
+        );
+        // Original tokens only — order changes, identity never does.
+        assert!(
+            prioritize_visibility_for_arch(&tokens, "gfx1100", &arch_by_id, &gpus)
+                .iter()
+                .all(|token| tokens.contains(token))
+        );
+        // Ordinal mode keeps working through the caller's rocminfo map.
+        let ordinals = vec!["0".to_string(), "1".to_string()];
+        let mut ordinal_arch = HashMap::new();
+        ordinal_arch.insert("0".to_string(), "gfx1030".to_string());
+        ordinal_arch.insert("1".to_string(), "gfx1100".to_string());
+        assert_eq!(
+            prioritize_visibility_for_arch(&ordinals, "gfx1100", &ordinal_arch, &[]),
+            vec!["1".to_string(), "0".to_string()]
+        );
+        // No verifiable match, or a single token: order untouched.
+        assert_eq!(
+            prioritize_visibility_for_arch(&tokens, "gfx1200", &arch_by_id, &gpus),
+            tokens
+        );
+        assert_eq!(
+            prioritize_visibility_for_arch(&tokens[..1], "gfx1100", &arch_by_id, &gpus),
+            vec!["GPU-aaaaaaaaaaaa".to_string()]
+        );
+    }
+
+    #[test]
+    fn remediation_reports_the_mask_error_not_a_token_count() {
+        // R37: a two-GPU host whose card carries no identity has a perfectly
+        // actionable mask error (PCI slot + "install/locate rocminfo"). It used
+        // to be swallowed into an empty token vector, so the operator got the
+        // useless "requires at least two ROCr visibility tokens" instead.
+        let temp = tempfile::tempdir().unwrap();
+        let reason = "cannot build an enumeration-safe device mask: GPU(s) at PCI \
+                      [0000:03:00.0] lack a uuid (unique_id in sysfs) and GPU(s) at \
+                      PCI [] lack a rocminfo runtime ordinal; Install/locate rocminfo";
+        let installer = RcclInstaller {
+            home: temp.path().to_path_buf(),
+            python_bin: PathBuf::from("python3"),
+            rocm_path: PathBuf::from("/opt/rocm"),
+            rocm_version: "7.2.4".into(),
+            rocm_channel: "latest".into(),
+            gpu_archs: vec!["gfx1100".into()],
+            gpu_count: 2,
+            rocr_tokens: Vec::new(),
+            mask_error: Some(reason.to_string()),
+        };
+        let error = installer.prepare_remediation().unwrap_err().to_string();
+        assert!(
+            error.contains("0000:03:00.0"),
+            "PCI slot detail lost: {error}"
+        );
+        assert!(error.contains("rocminfo"), "actionable hint lost: {error}");
+        assert!(
+            !error.contains("at least two ROCr visibility tokens"),
+            "generic token-count error must not mask the real one: {error}"
+        );
+
+        // A host with fewer than two GPUs still skips silently — the error is
+        // never turned into a remediation requirement.
+        let single = RcclInstaller {
+            gpu_count: 1,
+            mask_error: Some("unused".to_string()),
+            ..installer
+        };
+        assert!(single.prepare_remediation().unwrap().is_none());
     }
 
     #[cfg(unix)]
@@ -1018,6 +1737,7 @@ mod tests {
             gpu_archs: vec!["gfx1100".into(), "gfx1101".into()],
             gpu_count: 2,
             rocr_tokens: vec!["0".into(), "1".into()],
+            mask_error: None,
         };
         fs::create_dir_all(installer.overlay_root()).unwrap();
         make_symlink("missing-version", &installer.overlay_root().join("active")).unwrap();

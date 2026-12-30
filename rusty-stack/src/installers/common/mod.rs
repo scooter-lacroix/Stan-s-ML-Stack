@@ -18,6 +18,7 @@
 
 pub mod askpass;
 pub mod benchmark_common;
+pub mod component_bridge;
 pub mod distro;
 pub mod env_validation;
 pub mod guard;
@@ -44,7 +45,8 @@ pub use guard::{
     MAX_ROCM_TORCH_PYTHON, MIN_PYTHON_VERSION,
 };
 pub use managed_python_build_tools::{
-    managed_python_install_command, managed_python_verify_command, ManagedPythonCommand,
+    managed_python_complete_command, managed_python_install_command, managed_python_verify_command,
+    ManagedPythonCommand,
     MANAGED_PYTHON_PACKAGES,
 };
 pub use nvidia_blocklist::{

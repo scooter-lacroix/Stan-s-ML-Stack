@@ -14,7 +14,7 @@
 //! - **VAL-INSTALL-045**: ONNX Runtime declares dependency on ROCm
 
 use crate::installers::common::RocmEnv;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // ===========================================================================
 // Types
@@ -61,8 +61,9 @@ impl HipArchs {
 /// ONNX Runtime install method.
 ///
 /// **Option ordering:** [`MigraphxWheel`] is the primary/default (PyPI
-/// `onnxruntime-migraphx`, current release); [`PrebuiltWheel`] is the legacy
-/// fallback; [`SourceBuild`] is the last resort (custom/when no wheel exists).
+/// `onnxruntime-migraphx`, current release); [`SourceBuild`] is the
+/// alternative (custom/when no wheel exists). [`PrebuiltWheel`] identifies
+/// the legacy wheel for diagnostics and cleanup, not new installs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OnnxInstallMethod {
     /// **Option 1 (primary, default):** install the pinned
@@ -74,12 +75,12 @@ pub enum OnnxInstallMethod {
     /// versions.
     #[default]
     MigraphxWheel,
-    /// **Option 3 (last resort):** build from source with ROCm + MIGraphX EP
-    /// (includes ROCMExecutionProvider), targeting [`DEFAULT_ONNXRUNTIME_VERSION`].
-    /// Use only when the PyPI wheel is unavailable or a custom build is required.
+    /// Build from source with MIGraphX against ROCm, targeting
+    /// [`DEFAULT_ONNXRUNTIME_VERSION`]. Use when the PyPI wheel is unavailable
+    /// or a custom build is required.
     SourceBuild,
-    /// **Option 2 (legacy):** install prebuilt `onnxruntime-rocm` from PyPI.
-    /// May be ABI-incompatible with the installed ROCm; prefer [`MigraphxWheel`].
+    /// Legacy `onnxruntime-rocm` distribution. Its ROCm provider alone cannot
+    /// satisfy strict MIGraphX inference verification; new installs refuse it.
     PrebuiltWheel,
 }
 
@@ -114,7 +115,8 @@ pub const DEFAULT_ONNXRUNTIME_VERSION: &str = "1.27.1";
 pub const PREBUILT_MIGRAPHX_VERSION: &str = "1.27.1";
 
 /// Env var selecting the ONNX install method
-/// (`migraphx`/`source`/`prebuilt`). Default: [`OnnxInstallMethod::MigraphxWheel`].
+/// (`migraphx`/`source`). Default: [`OnnxInstallMethod::MigraphxWheel`].
+/// Legacy values are recognized so the installer can explain why they fail.
 pub const ONNX_INSTALL_METHOD_ENV: &str = "MLSTACK_ONNX_INSTALL_METHOD";
 
 /// Env var overriding the prebuilt `onnxruntime-migraphx` version (else the
@@ -133,6 +135,18 @@ pub fn install_method_from_env() -> OnnxInstallMethod {
         "prebuilt" | "rocm" | "onnxruntime-rocm" => OnnxInstallMethod::PrebuiltWheel,
         _ => OnnxInstallMethod::MigraphxWheel,
     }
+}
+
+/// Refuse ROCm-only prebuilt wheels before cloning, downloading or modifying
+/// the selected environment. Keeping the enum variant lets uninstall verify
+/// historic ownership using the exact old distribution name.
+pub(crate) fn validate_install_method(method: OnnxInstallMethod) -> anyhow::Result<()> {
+    if method == OnnxInstallMethod::PrebuiltWheel {
+        anyhow::bail!(
+            "Legacy onnxruntime-rocm cannot pass Rusty's verified MIGraphX GPU inference. Set MLSTACK_ONNX_INSTALL_METHOD=migraphx (prebuilt) or source (local MIGraphX build). No ONNX Runtime package was changed."
+        );
+    }
+    Ok(())
 }
 
 /// Resolve an overridden prebuilt version from [`ONNX_VERSION_ENV`], else `None`.
@@ -247,6 +261,45 @@ pub struct ShellCommand {
     pub working_dir: Option<PathBuf>,
 }
 
+/// Actual selected-environment metadata, checked after ONNX verification.
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct OnnxWheelIdentity {
+    pub distribution: String,
+    pub version: String,
+    pub provenance: Option<String>,
+    pub newly_installed: bool,
+}
+
+/// Bound a removal to the exact version and origin recorded at install, not
+/// to the operator's current install method or to a package name alone.
+pub(crate) fn uninstall_receipted_wheel(
+    python: &Path,
+    distribution: &str,
+    version: &str,
+    provenance: &str,
+) -> anyhow::Result<()> {
+    let method = match distribution {
+        "onnxruntime-migraphx" => OnnxInstallMethod::MigraphxWheel,
+        "onnxruntime-rocm" => OnnxInstallMethod::PrebuiltWheel,
+        _ => anyhow::bail!("unsupported ONNX Runtime ownership receipt for {distribution}"),
+    };
+    let installer = OnnxRuntimeInstaller::new(OnnxRuntimeConfig {
+        python_bin: python.to_str().ok_or_else(|| anyhow::anyhow!("selected Python path is not UTF-8"))?.to_string(),
+        install_method: method,
+        ..Default::default()
+    });
+    if version.is_empty() || provenance.is_empty() {
+        anyhow::bail!("ONNX Runtime receipt lacks exact version or wheel provenance");
+    }
+    let mut query = installer.wheel_command("owned", Some(version));
+    query.args.push(provenance.to_string());
+    installer.run_wheel_query(query)?;
+    let mut uninstall = installer.wheel_command("uninstall-owned", Some(version));
+    uninstall.args.push(provenance.to_string());
+    installer.run_wheel_query(uninstall)?;
+    Ok(())
+}
+
 /// The ONNX Runtime installer.
 pub struct OnnxRuntimeInstaller {
     config: OnnxRuntimeConfig,
@@ -285,60 +338,82 @@ impl OnnxRuntimeInstaller {
         &["rocm"]
     }
 
-    // -----------------------------------------------------------------------
-    // Prebuilt wheel install command
-    // -----------------------------------------------------------------------
+    /// Distribution names are not interchangeable: their files share one
+    /// Python import namespace. The source MIGraphX recipe also uses the
+    /// onnxruntime-migraphx distribution name (upstream setup.py).
+    pub(crate) fn selected_distribution(&self) -> &'static str {
+        match self.config.install_method {
+            OnnxInstallMethod::MigraphxWheel | OnnxInstallMethod::SourceBuild => "onnxruntime-migraphx",
+            OnnxInstallMethod::PrebuiltWheel => "onnxruntime-rocm",
+        }
+    }
 
-    /// Construct the pip install command for prebuilt onnxruntime-rocm wheel.
-    ///
-    /// The original script tries this first:
-    /// `pip install --upgrade --prefer-binary onnxruntime-rocm`
-    pub fn build_prebuilt_install_command(&self) -> ShellCommand {
+    fn selected_version(&self) -> Option<&str> {
+        match self.config.install_method {
+            OnnxInstallMethod::MigraphxWheel => Some(self.config.prebuilt_version()),
+            OnnxInstallMethod::SourceBuild => Some(self.config.runtime_version()),
+            OnnxInstallMethod::PrebuiltWheel => self.config.runtime_version.as_deref()
+                .map(str::trim).filter(|v| !v.is_empty()),
+        }
+    }
+
+    fn wheel_command(&self, action: &str, version: Option<&str>) -> ShellCommand {
         ShellCommand {
             program: self.config.python_bin.clone(),
-            args: vec![
-                "-m".to_string(),
-                "pip".to_string(),
-                "install".to_string(),
-                "--upgrade".to_string(),
-                "--force-reinstall".to_string(),
-                "--no-deps".to_string(),
-                "--prefer-binary".to_string(),
-                "onnxruntime-rocm".to_string(),
-            ],
+            args: [
+                "-I",
+                "-c",
+                include_str!("onnx_runtime_wheel.py"),
+                action,
+                self.selected_distribution(),
+                version.unwrap_or_default(),
+                include_str!("../common/component_python_wheels.py"),
+            ].map(str::to_string).to_vec(),
             env: vec![],
             working_dir: None,
         }
     }
 
-    // -----------------------------------------------------------------------
-    // MIGraphX wheel install from PyPI (default)
-    // -----------------------------------------------------------------------
-
-    /// Construct the pip install command for the pinned `onnxruntime-migraphx`
-    /// wheel from PyPI.
-    ///
-    /// This is the default install method. The Microsoft-published PyPI wheel
-    /// ships the MIGraphX execution provider built against ROCm. `--no-deps`
-    /// honors the No-CUDA hard-prime (prevents pulling nvidia/cuda runtime
-    /// transitive deps); `--no-cache-dir` forces a fresh fetch.
-    pub fn build_migraphx_install_command(&self) -> ShellCommand {
-        let spec = format!("onnxruntime-migraphx=={}", self.config.prebuilt_version());
-        ShellCommand {
-            program: self.config.python_bin.clone(),
-            args: vec![
-                "-m".to_string(),
-                "pip".to_string(),
-                "install".to_string(),
-                "--upgrade".to_string(),
-                "--force-reinstall".to_string(),
-                "--no-deps".to_string(),
-                "--no-cache-dir".to_string(),
-                spec,
-            ],
-            env: vec![],
-            working_dir: None,
+    fn run_wheel_query(&self, cmd: ShellCommand) -> anyhow::Result<String> {
+        let output = std::process::Command::new(&cmd.program).args(&cmd.args).output()?;
+        if !output.status.success() {
+            anyhow::bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
         }
+        Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    }
+
+    /// Read distribution metadata without importing the ORT binary.
+    pub(crate) fn probe_selected_install(&self) -> anyhow::Result<Option<String>> {
+        let output = self.run_wheel_query(self.wheel_command("probe", self.selected_version()))?;
+        Ok((!output.is_empty()).then_some(output))
+    }
+
+    pub(crate) fn verified_wheel_identity(&self, token: &Path) -> anyhow::Result<OnnxWheelIdentity> {
+        let cmd = self.wheel_transaction_command("identity", token);
+        Ok(serde_json::from_str(&self.run_wheel_query(cmd)?)?)
+    }
+
+    fn wheel_transaction_command(&self, action: &str, token: &Path) -> ShellCommand {
+        let mut cmd = self.wheel_command(action, self.selected_version());
+        cmd.args.push(token.to_string_lossy().into_owned());
+        cmd
+    }
+
+    /// Stage the selected PyPI wheel before installing anything.
+    pub(crate) fn build_downloaded_wheel_command(&self, token: &Path) -> ShellCommand {
+        self.wheel_transaction_command("download", token)
+    }
+
+    /// Install the fresh source build output, after verifying the wheel.
+    pub fn build_wheel_install_command(&self, token: &Path) -> ShellCommand {
+        let mut cmd = self.wheel_transaction_command("built", token);
+        cmd.args.push(self.config.workdir().join("onnxruntime/build/Linux/Release/dist")
+            .to_string_lossy().into_owned());
+        cmd
+    }
+
+    pub(crate) fn build_wheel_rollback_command(&self, token: &Path) -> ShellCommand {
+        self.wheel_transaction_command("rollback", token)
     }
 
     /// Construct a provider validation command for AMD ONNX Runtime.
@@ -381,6 +456,200 @@ print(f"ONNX Runtime AMD provider ready: {selected}; available={available}")
     }
 
     // -----------------------------------------------------------------------
+    // MIGraphX compile smoke test (repeat_while_changes hang detection)
+    // -----------------------------------------------------------------------
+
+    /// Construct a Python compile-smoke command for the MIGraphX EP.
+    ///
+    /// Loads the embedded opset-13 dynamic-batch Gather/Squeeze/MatMul/Add
+    /// graph (identity weights, unit bias). It requires no authoring packages.
+    /// Creates a session with
+    /// `MIGraphXExecutionProvider`, and runs ONE inference — the exact point
+    /// where MIGraphX's `program::compile` pass loop runs lazily (session build
+    /// succeeds in seconds; the first `run()` never returns when a pass suite
+    /// fails to converge). A non-converging `repeat_while_changes` loop
+    /// (MIGraphX 2.15.0 defect class, e.g. simplify_reshapes oscillating) fails
+    /// the install with a clear message instead of hanging.
+    ///
+    /// **Two-layer hang protection** (a Python SIGALRM alone cannot preempt a
+    /// hang inside MIGraphX's C++ compile — the handler only runs between
+    /// bytecodes): (1) the embedded script arms a 90s `SIGALRM` for
+    /// Python-level stalls and to produce a precise error, and (2) the whole
+    /// command is wrapped in GNU `timeout 120` as an external hard kill that
+    /// terminates the process even when the interpreter is blocked in native
+    /// code. rusty-stack targets Linux/ROCm, where coreutils `timeout` is
+    /// guaranteed.
+    pub fn build_migraphx_compile_smoke_command(&self) -> ShellCommand {
+        let mut probe = self.build_migraphx_probe(false, str::to_owned);
+        let mut args = vec!["--kill-after=5s".to_owned(), "120s".to_owned(), probe.program];
+        args.append(&mut probe.args);
+        probe.program = "timeout".to_owned();
+        probe.args = args;
+        probe
+    }
+
+    /// Used by Rust's bounded verification runner. Unlike the install-time
+    /// diagnostic, a legacy provider-only runtime is not a verified GPU run.
+    pub(crate) fn build_migraphx_verification_command(
+        &self, wrap: impl FnOnce(&str) -> String,
+    ) -> ShellCommand {
+        self.build_migraphx_probe(true, wrap)
+    }
+
+    fn build_migraphx_probe(
+        &self, strict: bool, wrap: impl FnOnce(&str) -> String,
+    ) -> ShellCommand {
+        let script = r#"
+import base64
+import signal
+import json
+import os
+import re
+import sys
+
+class CompileTimeout(Exception):
+    pass
+
+def _handler(signum, frame):
+    raise CompileTimeout("MIGraphX compile/run exceeded 90s "
+                         "(repeat_while_changes non-convergence)")
+
+# SIGALRM is POSIX-only; rusty-stack targets Linux/ROCm so this is fine.
+signal.signal(signal.SIGALRM, _handler)
+signal.setitimer(signal.ITIMER_REAL, 90.0)
+
+try:
+    import onnxruntime as ort
+except ImportError as exc:
+    raise SystemExit(f"MIGraphX compile smoke test FAILED: onnxruntime unavailable: {exc}")
+
+try:
+    available = ort.get_available_providers()
+    if "MIGraphXExecutionProvider" not in available and "ROCMExecutionProvider" in available:
+        if len(sys.argv) > 2 and sys.argv[2] == "strict":
+            raise SystemExit("ONNX verification requires MIGraphXExecutionProvider and an executable inference smoke; legacy ROCMExecutionProvider advertisement is unsupported")
+        print("MIGraphX compile smoke test SKIPPED (no MIGraphXExecutionProvider; "
+              "legacy ROCMExecutionProvider path)")
+        raise SystemExit(0)
+    if "MIGraphXExecutionProvider" not in available:
+        raise SystemExit(f"MIGraphX compile smoke test FAILED: no MIGraphX or legacy ROCm provider: {available}")
+
+    # NumPy is a runtime dependency, not an ONNX authoring dependency.
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise SystemExit(f"MIGraphX compile smoke test FAILED: NumPy runtime dependency missing: {exc}")
+    model_bytes = base64.b64decode(sys.argv[1], validate=True)
+
+    opts = ort.SessionOptions()
+    opts.log_severity_level = 3
+    opts.enable_profiling = True
+    sess = ort.InferenceSession(
+        model_bytes,
+        opts,
+        providers=[
+            ("MIGraphXExecutionProvider", {"migraphx_exhaustive_tune": "0"}),
+            "CPUExecutionProvider",
+        ],
+    )
+    # ORT retries with CPU when an EP fails to initialise, and may retry on
+    # EPFail mid-run: without these two lines a GPU-less host prints OK and
+    # exits 0, silently defeating the one check that guards the compile-hang
+    # fix. (1) require MIGraphX to have been CLAIMED, then (2) forbid the
+    # fallback, so any runtime EP failure aborts instead of quietly running
+    # the graph on the CPU.
+    providers = sess.get_providers()
+    if "MIGraphXExecutionProvider" not in providers:
+        raise SystemExit(
+            "MIGraphX compile smoke test FAILED: session fell back away from "
+            f"MIGraphXExecutionProvider (providers={providers})"
+        )
+    sess.disable_fallback()
+    try:
+        sess.run(None, {"input": np.ones((1, 16, 32), dtype=np.float32)})
+    finally:
+        profile_path = sess.end_profiling()
+    try:
+        with open(profile_path, encoding="utf-8") as profile_file:
+            profile = json.load(profile_file)
+    finally:
+        try:
+            os.remove(profile_path)
+        except OSError:
+            pass
+    # ORT's MIGraphX GetSubGraph names its MetaDef with the graph name, model
+    # hash and partition id. GraphPartitioner uses that name as the fused
+    # KernelDef's op name and adds a provider prefix and index to the node
+    # name. The profiler emits that node name plus `_kernel_time` and records
+    # the kernel's op/provider. A shorter MGXKernel op label is only evidence
+    # when paired with the same smoke graph's fused execution event.
+    graph_kernel = re.compile(
+        r"(?:MIGraphXExecutionProvider_)?(MGXKernel_graph_smoke_[0-9]+_[0-9]+)"
+        r"(?:_[0-9]+)?_kernel_time"
+    )
+    if not isinstance(profile, list):
+        raise SystemExit("MIGraphX compile smoke test FAILED: malformed ORT profile")
+    node_events = [
+        event for event in profile
+        if isinstance(event, dict)
+        and event.get("cat") == "Node"
+        and isinstance(event.get("args"), dict)
+    ]
+    migraphx_nodes = []
+    for event in node_events:
+        name = event.get("name")
+        args = event["args"]
+        if args.get("provider") != "MIGraphXExecutionProvider" or not isinstance(name, str):
+            continue
+        match = graph_kernel.fullmatch(name)
+        if match and args.get("op_name") in ("MGXKernel", match[1]):
+            migraphx_nodes.append(event)
+    if not migraphx_nodes:
+        assigned = sorted({
+            f"{event['args'].get('provider', '<missing>')}:{event['args'].get('op_name', '<unknown>')} "
+            f"name={event.get('name', '<missing>')}"
+            for event in node_events
+        })
+        raise SystemExit(
+            "MIGraphX compile smoke test FAILED: profiler did not show this graph's "
+            "MGXKernel partition assigned to MIGraphXExecutionProvider "
+            f"(node provider:op:name assignments={assigned})"
+        )
+    # A partial MIGraphX partition of Gather/Squeeze alone cannot exercise
+    # matrix compilation if ORT assigned MatMul (or its fusion) elsewhere.
+    if any(event["args"].get("provider") != "MIGraphXExecutionProvider"
+           and event["args"].get("op_name") in ("MatMul", "Gemm", "FusedMatMul")
+           for event in node_events):
+        raise SystemExit(
+            "MIGraphX compile smoke test FAILED: smoke matrix compute still executed outside MIGraphX"
+        )
+    print("MIGraphX compile smoke test VERIFIED: profiler confirms "
+          f"{len(migraphx_nodes)} node(s) assigned to MIGraphXExecutionProvider")
+finally:
+    signal.setitimer(signal.ITIMER_REAL, 0)
+"#;
+
+        let mut args = Vec::new();
+        if strict {
+            args.push("-I".to_string());
+        }
+        args.extend([
+            "-c".to_string(),
+            wrap(script.trim()),
+            include_str!("assets/migraphx-smoke.onnx.b64").trim().to_string(),
+        ]);
+        if strict {
+            args.push("strict".to_string());
+        }
+        ShellCommand {
+            program: self.config.python_bin.clone(),
+            args,
+            env: vec![],
+            working_dir: None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Model optimizer (ORT graph optimization for quantized models)
     // -----------------------------------------------------------------------
 
@@ -389,18 +658,24 @@ print(f"ONNX Runtime AMD provider ready: {selected}; available={available}")
     /// Applies `ORT_ENABLE_ALL` optimization level which fuses quantized ops
     /// (DynamicQuantizeLinear, MatMulInteger, etc.) into custom ops that bypass
     /// MIGraphX's broken kernels. The optimized model is saved alongside the original.
+    ///
+    /// **CPU-only pre-opt** (verified 2026-08-09 on `qwen3-embed-0.6b-dynamic-uint8`):
+    /// running an EP (MIGraphX/ROCM) inside the pre-opt session bakes
+    /// EP-compiled nodes into the serialized graph (unserializable) and can hang
+    /// in MIGraphX's compile loop. The optimized model is then loaded with the
+    /// MIGraphX EP as usual — this offline pre-optimization is the verified
+    /// workaround for the MIGraphX 2.15.0 `repeat_while_changes` compile hang /
+    /// `find_concat_transpose` assertion (see `scripts/probe_migraphx_compile_hang.py` L8).
     pub fn build_model_optimizer_command(&self, model_path: &str) -> ShellCommand {
         let optimized_path = format!("{}.optimized", model_path);
 
         let script = format!(
             "import onnxruntime as ort; \
-             providers = [p for p in ['MIGraphXExecutionProvider', 'ROCMExecutionProvider'] if p in ort.get_available_providers()]; \
-             assert providers, f'No AMD ONNX Runtime provider available: {{ort.get_available_providers()}}'; \
              opts = ort.SessionOptions(); \
              opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL; \
              opts.optimized_model_filepath = '{optimized_path}'; \
-             ort.InferenceSession('{model_path}', opts, providers=providers); \
-             print('Optimized: {model_path} -> {optimized_path} using ' + providers[0])"
+             ort.InferenceSession('{model_path}', opts, providers=['CPUExecutionProvider']); \
+             print('Optimized (CPU pre-opt): {model_path} -> {optimized_path}')"
         );
 
         ShellCommand {
@@ -483,7 +758,9 @@ print(f"ONNX Runtime AMD provider ready: {selected}; available={available}")
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "/opt/rocm".to_string());
 
-        let hip_archs = HipArchs::from_gpu_arch(self.config.gpu_arch());
+        let fallback = HipArchs::from_gpu_arch(self.config.gpu_arch());
+        let hip_archs = self.config.gpu_arch.as_deref()
+            .unwrap_or_else(|| fallback.cmake_hip_architectures());
         let nproc = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(1))
             .unwrap_or(3);
@@ -518,7 +795,7 @@ print(f"ONNX Runtime AMD provider ready: {selected}; available={available}")
         let cmake_extra_defines = vec![
             format!(
                 "CMAKE_HIP_ARCHITECTURES={}",
-                hip_archs.cmake_hip_architectures()
+                hip_archs
             ),
             "CMAKE_CXX_STANDARD=20".to_string(),
             "onnxruntime_USE_EXTERNAL_ABSEIL=OFF".to_string(),
@@ -558,53 +835,6 @@ print(f"ONNX Runtime AMD provider ready: {selected}; available={available}")
             args,
             env,
             working_dir: Some(self.config.workdir().join("onnxruntime")),
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Pip install from build output (VAL-INSTALL-011)
-    // -----------------------------------------------------------------------
-
-    /// Construct the pip uninstall command to remove all onnxruntime variants.
-    pub fn build_uninstall_command(&self) -> ShellCommand {
-        ShellCommand {
-            program: self.config.python_bin.clone(),
-            args: vec![
-                "-m".to_string(),
-                "pip".to_string(),
-                "uninstall".to_string(),
-                "-y".to_string(),
-                "onnxruntime".to_string(),
-                "onnxruntime-rocm".to_string(),
-                "onnxruntime-gpu".to_string(),
-                "onnxruntime-migraphx".to_string(),
-            ],
-            env: vec![],
-            working_dir: None,
-        }
-    }
-
-    /// Construct the pip install command for the built wheel.
-    ///
-    /// The original script installs from:
-    /// `build/Linux/Release/dist/*.whl`
-    pub fn build_wheel_install_command(&self) -> ShellCommand {
-        let wheel_path = self
-            .config
-            .workdir()
-            .join("onnxruntime")
-            .join("build/Linux/Release/dist/*.whl");
-
-        ShellCommand {
-            program: self.config.python_bin.clone(),
-            args: vec![
-                "-m".to_string(),
-                "pip".to_string(),
-                "install".to_string(),
-                wheel_path.to_string_lossy().to_string(),
-            ],
-            env: vec![],
-            working_dir: None,
         }
     }
 
@@ -669,6 +899,21 @@ mod tests {
     // --- VAL-INSTALL-010: ONNX Runtime correct cmake command ---
 
     #[test]
+    fn source_build_uses_exact_non_rdna3_target_and_sdk_path() {
+        let sdk = PathBuf::from("/sdk/rocm");
+        let rocm_env = RocmEnv::from_known(Some(sdk), "7.14.1".into());
+        for arch in ["gfx90a", "gfx1032", "gfx1201"] {
+            let installer = OnnxRuntimeInstaller::new(OnnxRuntimeConfig {
+                gpu_arch: Some(arch.to_owned()),
+                ..Default::default()
+            });
+            let cmd = installer.build_build_command(&rocm_env);
+            assert!(cmd.args.contains(&format!("CMAKE_HIP_ARCHITECTURES={arch}")));
+            assert!(cmd.args.contains(&"CMAKE_PREFIX_PATH=/sdk/rocm".to_string()));
+        }
+    }
+
+    #[test]
     fn test_build_command_uses_migraphx_recipe_not_use_rocm() {
         // ONNX Runtime v1.23+ dropped --use_rocm/--rocm_home/--rocm_version
         // (verified: v1.27.1 build.py has zero `use_rocm`). The source build
@@ -711,7 +956,7 @@ mod tests {
         assert!(cmd
             .args
             .iter()
-            .any(|a| a.contains("CMAKE_HIP_ARCHITECTURES=gfx1100;gfx1101;gfx1102;gfx1103")));
+            .any(|a| a == "CMAKE_HIP_ARCHITECTURES=gfx1100"));
     }
 
     #[test]
@@ -827,48 +1072,157 @@ mod tests {
 
     #[test]
     fn test_wheel_install_command() {
-        let installer = OnnxRuntimeInstaller::with_defaults();
-        let cmd = installer.build_wheel_install_command();
+        let installer = OnnxRuntimeInstaller::new(OnnxRuntimeConfig {
+            python_bin: "/managed/onnx/bin/python".into(),
+            install_method: OnnxInstallMethod::SourceBuild,
+            ..Default::default()
+        });
+        let cmd = installer.build_wheel_install_command(Path::new("/tmp/transaction.json"));
+        assert_eq!(cmd.program, "/managed/onnx/bin/python");
+        assert_eq!(&cmd.args[..2], ["-I", "-c"]);
+        assert_eq!(&cmd.args[3..6], ["built", "onnxruntime-migraphx", DEFAULT_ONNXRUNTIME_VERSION]);
+        assert_eq!(cmd.args[7], "/tmp/transaction.json");
+        assert!(cmd.args[8].ends_with("onnxruntime/build/Linux/Release/dist"));
+        assert!(!cmd.args[8].contains('*'));
+    }
 
-        assert_eq!(cmd.program, "python3");
-        assert!(cmd.args.contains(&"-m".to_string()));
-        assert!(cmd.args.contains(&"pip".to_string()));
-        assert!(cmd.args.contains(&"install".to_string()));
-        assert!(cmd
-            .args
-            .iter()
-            .any(|a| a.contains("build/Linux/Release/dist/*.whl")));
+    #[cfg(unix)]
+    #[test]
+    fn onnx_wheel_guard_preserves_conflicting_distributions_and_reuses_exact_install() {
+        use std::process::Command;
+
+        if !matches!(
+            Command::new("python3").args(["-I", "-c", "import pip"]).output(),
+            Ok(output) if output.status.success()
+        ) {
+            return;
+        }
+        let fixture = concat!(
+            "import hashlib\nif hasattr(hashlib, 'file_digest'): del hashlib.file_digest\n__name__ = '__fixture__'\n",
+            include_str!("onnx_runtime_wheel.py"),
+            r#"
+from types import SimpleNamespace
+from io import BytesIO
+
+package = "onnxruntime-migraphx"
+hash_fixture = b"onnx-runtime-wheel-" * 200000
+assert sha256_file(BytesIO(hash_fixture)) == sha256(hash_fixture).hexdigest()
+pin = Version("1.27.1")
+dists = []
+calls = []
+module = Path(sys.prefix) / "lib" / "onnxruntime" / "__init__.py"
+record = "onnxruntime/__init__.py,sha256=fixture,0"
+metadata.distributions = lambda: dists
+metadata.packages_distributions = lambda: {"onnxruntime": [dist.metadata["Name"] for dist in dists]}
+util.find_spec = lambda name: SimpleNamespace(origin=str(module)) if dists else None
+
+def dist(name, version="1.27.1", origin=None, wheel_record=record):
+    return SimpleNamespace(
+        metadata={"Name": name}, version=version, files=["onnxruntime/__init__.py"],
+        locate_file=lambda _: module,
+        read_text=lambda path: {"direct_url.json": json.dumps(origin), "RECORD": wheel_record}.get(path),
+    )
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    wheel = root / "onnxruntime_migraphx-1.27.1-py3-none-any.whl"
+    token = root / "artifact.json"
+    with ZipFile(wheel, "w") as archive:
+        archive.writestr("onnxruntime_migraphx-1.27.1.dist-info/METADATA",
+                         "Name: onnxruntime-migraphx\nVersion: 1.27.1\nRequires-Dist: numpy>=1\n")
+
+    def provision(component, requirements, expected):
+        assert component == "ONNX Runtime"
+        assert requirements == ["numpy>=1"] and expected == {}
+        calls.append("prerequisites")
+
+    def pip(*args):
+        if args == ("uninstall", "--yes", package):
+            calls.append("rollback")
+            dists.clear()
+            return
+        assert calls == ["prerequisites"]
+        calls.append("install")
+        chosen = json.loads(token.read_text())
+        assert chosen["name"] == package and chosen["url"] == wheel.resolve().as_uri()
+        assert chosen["archive_sha256"] == sha256(wheel.read_bytes()).hexdigest()
+        assert args == ("install", "--no-index", "--no-deps",
+                        f"{chosen['url']}#sha256={chosen['archive_sha256']}")
+        dists.append(dist(package, origin={
+            "url": chosen["url"], "archive_info": {"hashes": {"sha256": chosen["archive_sha256"]}},
+        }))
+
+    guarded = {"pip": pip, "provision": provision}
+    for incompatible in (
+        [dist("onnxruntime")], [dist("onnxruntime-gpu")], [dist("vendor-ort")],
+        [dist(package, "1.26")], [dist(package), dist("onnxruntime")], [dist(package), dist(package)],
+    ):
+        dists[:] = incompatible
+        try:
+            install(root, package, pin, guarded, token)
+        except SystemExit as error:
+            assert "Nothing was removed" in str(error)
+        else:
+            raise AssertionError(f"conflicting import accepted: {incompatible}")
+        assert not calls and dists == incompatible
+
+    dists[:] = [dist(package)]
+    assert detect(package, pin) == "1.27.1"
+    install(root, package, pin, guarded, token)
+    assert not calls and not token.exists()
+    assert not identity(package, pin, token)["newly_installed"]
+    rollback(package, token, guarded)
+    assert len(dists) == 1 and not calls
+
+    dists.clear()
+    assert detect(package, pin) is None
+    install(root, package, pin, guarded, token)
+    assert calls == ["prerequisites", "install"]
+    own = dists[0]
+    assert detect(package, pin) == "1.27.1"
+    current = identity(package, pin, token)
+    assert current["newly_installed"] and "record-sha256=" in current["provenance"]
+    for drift in (dist(package), dist(package, "2.0"), dist("onnxruntime"),
+                  dist(package, origin=json.loads(own.read_text("direct_url.json")), wheel_record="replacement")):
+        dists[:] = [drift]
+        try:
+            rollback(package, token, guarded)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("rollback accepted drifted distribution")
+        assert dists == [drift] and calls == ["prerequisites", "install"]
+    dists[:] = [own]
+    rollback(package, token, guarded)
+    assert not dists and calls == ["prerequisites", "install", "rollback"]
+"#
+        );
+        let output = Command::new("python3").args(["-I", "-c", fixture]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "ONNX Runtime fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
-    fn test_uninstall_command() {
-        let installer = OnnxRuntimeInstaller::with_defaults();
-        let cmd = installer.build_uninstall_command();
-
-        assert!(cmd.args.contains(&"uninstall".to_string()));
-        assert!(cmd.args.contains(&"-y".to_string()));
-        assert!(cmd.args.contains(&"onnxruntime".to_string()));
-        assert!(cmd.args.contains(&"onnxruntime-rocm".to_string()));
-        assert!(cmd.args.contains(&"onnxruntime-gpu".to_string()));
-        assert!(cmd.args.contains(&"onnxruntime-migraphx".to_string()));
+    fn legacy_install_is_rejected_before_wheel_staging() {
+        let error = validate_install_method(OnnxInstallMethod::PrebuiltWheel).unwrap_err();
+        let reason = error.to_string();
+        assert!(reason.contains("MLSTACK_ONNX_INSTALL_METHOD=migraphx"));
+        assert!(reason.contains("No ONNX Runtime package was changed"));
+        assert!(validate_install_method(OnnxInstallMethod::MigraphxWheel).is_ok());
+        assert!(validate_install_method(OnnxInstallMethod::SourceBuild).is_ok());
     }
 
-    // --- Prebuilt wheel install ---
-
     #[test]
-    fn test_prebuilt_install_command() {
-        let installer = OnnxRuntimeInstaller::with_defaults();
-        let cmd = installer.build_prebuilt_install_command();
-
-        assert_eq!(cmd.program, "python3");
-        assert!(cmd.args.contains(&"-m".to_string()));
-        assert!(cmd.args.contains(&"pip".to_string()));
-        assert!(cmd.args.contains(&"--upgrade".to_string()));
-        assert!(cmd.args.contains(&"--force-reinstall".to_string()));
-        assert!(cmd.args.contains(&"--no-deps".to_string()));
-        assert!(cmd.args.contains(&"--prefer-binary".to_string()));
-        assert!(cmd.args.contains(&"onnxruntime-rocm".to_string()));
-        assert!(cmd.env.is_empty());
+    fn test_legacy_wheel_targets_only_rocm_distribution() {
+        let installer = OnnxRuntimeInstaller::new(OnnxRuntimeConfig {
+            install_method: OnnxInstallMethod::PrebuiltWheel,
+            ..Default::default()
+        });
+        let cmd = installer.build_downloaded_wheel_command(Path::new("/tmp/transaction.json"));
+        assert_eq!(&cmd.args[3..6], ["download", "onnxruntime-rocm", ""]);
     }
 
     // --- Git commands ---
@@ -1067,29 +1421,13 @@ mod tests {
     }
 
     #[test]
-    fn test_migraphx_install_command_pypi() {
+    fn test_migraphx_wheel_is_pinned_and_runs_in_selected_python() {
         let installer = OnnxRuntimeInstaller::with_defaults();
-        let cmd = installer.build_migraphx_install_command();
+        let cmd = installer.build_downloaded_wheel_command(Path::new("/tmp/transaction.json"));
         assert_eq!(cmd.program, "python3");
-        assert!(cmd.args.contains(&"-m".to_string()));
-        assert!(cmd.args.contains(&"pip".to_string()));
-        assert!(cmd.args.contains(&"install".to_string()));
-        assert!(cmd.args.contains(&"--upgrade".to_string()));
-        assert!(cmd.args.contains(&"--force-reinstall".to_string()));
-        // --no-deps honors the No-CUDA hard-prime (no nvidia/cuda transitive deps)
-        assert!(cmd.args.contains(&"--no-deps".to_string()));
-        assert!(cmd.args.contains(&"--no-cache-dir".to_string()));
-        // Pins the prebuilt version from PyPI — NOT an AMD repo URL.
-        assert!(cmd
-            .args
-            .iter()
-            .any(|a| a == &format!("onnxruntime-migraphx=={}", PREBUILT_MIGRAPHX_VERSION)));
-        assert!(
-            !cmd.args.iter().any(|a| a.contains("repo.radeon.com")),
-            "must not use the AMD manylinux repo (it lags and 404s): {:?}",
-            cmd.args
-        );
-        assert!(cmd.env.is_empty());
+        assert_eq!(&cmd.args[..2], ["-I", "-c"]);
+        assert_eq!(&cmd.args[3..6], ["download", "onnxruntime-migraphx", PREBUILT_MIGRAPHX_VERSION]);
+        assert!(!cmd.args.iter().any(|arg| arg == "--force-reinstall" || arg == "--upgrade"));
     }
 
     // --- Provider validation / model optimizer ---
@@ -1109,15 +1447,212 @@ mod tests {
     }
 
     #[test]
+    fn test_migraphx_compile_smoke_command() {
+        let installer = OnnxRuntimeInstaller::with_defaults();
+        let cmd = installer.build_migraphx_compile_smoke_command();
+        // External hard kill first: GNU timeout wraps python -c script. A bare
+        // SIGALRM cannot preempt a hang inside MIGraphX's C++ compile.
+        assert_eq!(cmd.program, "timeout");
+        assert_eq!(cmd.args[0], "--kill-after=5s");
+        assert_eq!(cmd.args[1], "120s");
+        assert_eq!(cmd.args[2], "python3");
+        assert!(cmd.args.contains(&"-c".to_string()));
+        let script = &cmd.args[4];
+        assert!(script.contains("signal.SIGALRM")); // in-process guard
+        assert!(script.contains("MIGraphXExecutionProvider"));
+        assert!(
+            script.find("get_available_providers").unwrap()
+                < script.find("import numpy as np").unwrap(),
+            "legacy provider detection must precede optional smoke setup"
+        );
+        assert!(script.contains("migraphx_exhaustive_tune"));
+        assert!(script.contains("sess.run")); // exercises lazy Compile()
+        assert!(script.contains("CPUExecutionProvider"));
+        // R28: ORT's silent CPU retry must not be able to fake a pass. The
+        // provider must be claimed AND the fallback forbidden before run().
+        assert!(script.contains("sess.get_providers()"));
+        assert!(script.contains("sess.disable_fallback()"));
+        assert!(script.contains("opts.enable_profiling = True"));
+        assert!(script.contains("sess.end_profiling()"));
+        assert!(script.contains("MIGraphXExecutionProvider\" not in providers"));
+        assert!(script.contains("event.get(\"cat\") == \"Node\""));
+        assert!(script.contains("MGXKernel_graph_smoke_"));
+        assert!(script.contains("did not show this graph's"));
+        // guard must fire BEFORE inference, never after a CPU-run "OK".
+        let guard_at = script
+            .find("MIGraphXExecutionProvider\" not in providers")
+            .expect("provider-membership assertion present");
+        let fallback_at = script
+            .find("sess.disable_fallback()")
+            .expect("disable_fallback present");
+        let run_at = script.find("sess.run(").expect("sess.run present");
+        assert!(guard_at < run_at && fallback_at < run_at);
+        // O1: a MISSING MODULE must FAIL, not skip. The step exists to prove the
+        // graph compiled and ran; exiting 0 on ImportError recorded the EP as
+        // available off a check that never executed (onnx/numpy can be absent
+        // from the managed interpreter — components install with --no-deps).
+        // Assert structurally rather than by string: the import handler must
+        // raise, and it must come before anything that could claim success.
+        let import_fail_at = script
+            .find("NumPy runtime dependency missing")
+            .expect("missing-module failure present");
+        let assert_at = script
+            .find("sess.disable_fallback()")
+            .expect("disable_fallback present");
+        assert!(
+            import_fail_at < assert_at,
+            "missing-module guard must precede the run path"
+        );
+        // The legacy ROCMExecutionProvider case KEEPS its benign skip: that
+        // build cannot exhibit the lazy-compile hang, so failing it would break
+        // a healthy install. Exactly one exit-0 skip must remain.
+        assert_eq!(
+            script.matches("SystemExit(0)").count(),
+            1,
+            "only the legacy ROCM-EP skip may exit 0"
+        );
+        let legacy_skip_at = script
+            .find("no MIGraphXExecutionProvider")
+            .expect("legacy skip reason present");
+        let exit0_at = script.find("SystemExit(0)").expect("legacy skip present");
+        assert!(
+            legacy_skip_at < exit0_at,
+            "the surviving exit-0 belongs to the legacy ROCM-EP skip"
+        );
+        assert!(script.contains("SKIPPED"));
+        assert!(cmd.env.is_empty());
+    }
+
+    #[test]
+    fn test_migraphx_smoke_uses_packaged_model_without_pip_or_onnx_authoring() {
+        let cmd = OnnxRuntimeInstaller::with_defaults().build_migraphx_compile_smoke_command();
+        let script = &cmd.args[4];
+        assert!(script.contains("base64.b64decode(sys.argv[1], validate=True)"));
+        assert!(!script.contains("from onnx import") && !script.contains("pip install"));
+        assert!(cmd.args[5].len() > 4000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn smoke_requires_profiler_evidence_of_migraphx_node_placement() {
+        use serde_json::json;
+        use std::process::Command;
+
+        let root = tempfile::tempdir().unwrap();
+        let installer = OnnxRuntimeInstaller::with_defaults();
+        let smoke = installer.build_migraphx_compile_smoke_command();
+        let run = |profile: &serde_json::Value| {
+            Command::new(&smoke.program)
+                .args(&smoke.args)
+                .env("PYTHONPATH", root.path())
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .env("ONNX_SMOKE_TEST_PROFILE", profile.to_string())
+                .output()
+                .expect("timeout/python should execute")
+        };
+
+        // No numpy/onnx test doubles are present. A legacy ROCm runtime must
+        // skip before importing either optional authoring dependency.
+        std::fs::write(
+            root.path().join("onnxruntime.py"),
+            "__version__='test'\ndef get_available_providers(): return ['ROCMExecutionProvider']\n",
+        )
+        .unwrap();
+        let legacy = run(&json!([]));
+        assert!(
+            legacy.status.success(),
+            "legacy path should skip: {}",
+            String::from_utf8_lossy(&legacy.stderr)
+        );
+        assert!(String::from_utf8_lossy(&legacy.stdout).contains("SKIPPED"));
+
+        std::fs::write(
+            root.path().join("numpy.py"),
+            "float32=object()\ndef ones(*args, **kwargs): return object()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("onnxruntime.py"),
+            r#"
+__version__='test'
+def get_available_providers(): return ['MIGraphXExecutionProvider','CPUExecutionProvider']
+class SessionOptions: pass
+class S:
+ def get_providers(self): return ['MIGraphXExecutionProvider','CPUExecutionProvider']
+ def disable_fallback(self): self.fallback_disabled = True
+ def run(self,*a): assert self.fallback_disabled
+ def end_profiling(self):
+  import os, tempfile
+  with tempfile.NamedTemporaryFile(mode='w', delete=False) as f:
+   f.write(os.environ['ONNX_SMOKE_TEST_PROFILE'])
+   return f.name
+def InferenceSession(model, options, **kwargs):
+ assert options.enable_profiling is True
+ assert isinstance(model, bytes) and len(model) > 4000
+ return S()
+"#,
+        )
+        .unwrap();
+
+        let gpu = "MIGraphXExecutionProvider";
+        let cpu = "CPUExecutionProvider";
+        let name = "MIGraphXExecutionProvider_MGXKernel_graph_smoke_12345_0_1_kernel_time";
+        let op = "MGXKernel_graph_smoke_12345_0";
+        let event = |cat: &str, name: &str, provider: &str, op: &str| json!({"cat": cat, "name": name, "args": {"provider": provider, "op_name": op}});
+        let fused = event("Node", name, gpu, op);
+        let cpu_matmul = event("Node", "MatMul_0_kernel_time", cpu, "MatMul");
+        for valid in [&fused, &event("Node", name, gpu, "MGXKernel")] {
+            let output = run(&json!([valid]));
+            assert!(
+                output.status.success(),
+                "MIGraphX node assignment must pass: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("profiler confirms"));
+        }
+
+        // An unrelated MIGraphX partition and a provider-owned copy/control
+        // op are not evidence that this smoke graph reached the fused kernel.
+        for invalid in [
+            cpu_matmul.clone(),
+            event("Node", name, cpu, op),
+            event(
+                "Node",
+                "MGXKernel_graph_other_12345_0_kernel_time",
+                gpu,
+                "MGXKernel_graph_other_12345_0",
+            ),
+            event("Node", "MemcpyToHost_0_kernel_time", gpu, "MemcpyToHost"),
+            event("Node", name, gpu, "Shape"),
+            event("Node", name, gpu, "MGXKernel_graph_smoke_12345_9"),
+            event("Node", "MGXKernel_graph_smoke_12345_0", gpu, op),
+            event("Session", name, gpu, op),
+        ] {
+            let output = run(&json!([invalid]));
+            assert!(
+                !output.status.success(),
+                "unrelated profile evidence must fail: {invalid}"
+            );
+            assert!(String::from_utf8_lossy(&output.stderr).contains("did not show this graph's"));
+        }
+        let partial_partition = run(&json!([fused, cpu_matmul]));
+        assert!(!partial_partition.status.success());
+        assert!(String::from_utf8_lossy(&partial_partition.stderr)
+            .contains("smoke matrix compute still executed outside MIGraphX"));
+    }
+
+    #[test]
     fn test_model_optimizer_command() {
         let installer = OnnxRuntimeInstaller::with_defaults();
         let cmd = installer.build_model_optimizer_command("/path/to/model.onnx");
         assert_eq!(cmd.program, "python3");
         assert!(cmd.args.contains(&"-c".to_string()));
         let script = &cmd.args[1];
-        assert!(script.contains("MIGraphXExecutionProvider"));
-        assert!(script.contains("ROCMExecutionProvider"));
-        assert!(!script.contains("CPUExecutionProvider"));
+        // CPU-only pre-opt: running an EP here bakes in unserializable compiled
+        // nodes and can hang (verified 2026-08-09, probe L8).
+        assert!(script.contains("CPUExecutionProvider"));
+        assert!(!script.contains("MIGraphXExecutionProvider"));
+        assert!(!script.contains("ROCMExecutionProvider"));
         assert!(script.contains("ORT_ENABLE_ALL"));
         assert!(script.contains("/path/to/model.onnx"));
         assert!(script.contains("/path/to/model.onnx.optimized"));

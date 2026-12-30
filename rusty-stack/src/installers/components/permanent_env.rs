@@ -67,9 +67,9 @@ impl Default for PermanentEnvConfig {
     fn default() -> Self {
         Self {
             python_bin: "python3".to_string(),
-            rocm_version: "7.2.0".to_string(),
+            rocm_version: String::new(),
             gpu_arch: "gfx1100".to_string(),
-            hsa_override_gfx_version: "11.0.0".to_string(),
+            hsa_override_gfx_version: String::new(),
             discrete_gpu_list: "0".to_string(),
             install_method: "auto".to_string(),
             dry_run: false,
@@ -171,9 +171,6 @@ impl PermanentEnvInstaller {
             ("MIOPEN_DEBUG_CONV_IMPLICIT_GEMM", "1".to_string()),
             ("MIOPEN_FIND_MODE", "3".to_string()),
             ("MIOPEN_FIND_ENFORCE", "3".to_string()),
-            ("PIP_BREAK_SYSTEM_PACKAGES", "1".to_string()),
-            ("UV_PIP_BREAK_SYSTEM_PACKAGES", "1".to_string()),
-            ("UV_SYSTEM_PYTHON", "1".to_string()),
         ]
     }
 
@@ -270,7 +267,11 @@ mod tests {
 
     #[test]
     fn test_generate_env_file_contains_required_vars() {
-        let installer = PermanentEnvInstaller::with_defaults();
+        let installer = PermanentEnvInstaller::new(PermanentEnvConfig {
+            rocm_version: "7.2.4".to_string(),
+            hsa_override_gfx_version: "11.0.0".to_string(),
+            ..PermanentEnvConfig::default()
+        });
         let content = installer.generate_env_file_content();
 
         // Check all required variables from the original script
@@ -292,9 +293,17 @@ mod tests {
         assert!(content.contains("export MIOPEN_DEBUG_CONV_IMPLICIT_GEMM=1"));
         assert!(content.contains("export MIOPEN_FIND_MODE=3"));
         assert!(content.contains("export MIOPEN_FIND_ENFORCE=3"));
-        assert!(content.contains("export PIP_BREAK_SYSTEM_PACKAGES=1"));
-        assert!(content.contains("export UV_PIP_BREAK_SYSTEM_PACKAGES=1"));
-        assert!(content.contains("export UV_SYSTEM_PYTHON=1"));
+        assert!(!content.contains("PIP_BREAK_SYSTEM_PACKAGES"));
+        assert!(!content.contains("UV_PIP_BREAK_SYSTEM_PACKAGES"));
+        assert!(!content.contains("UV_SYSTEM_PYTHON"));
+    }
+
+    #[test]
+    fn default_env_does_not_fabricate_rocm_version_or_hsa_override() {
+        let content = PermanentEnvInstaller::with_defaults().generate_env_file_content();
+        assert!(!content.contains("export ROCM_VERSION=7.2.0"));
+        assert!(!content.contains("export HSA_OVERRIDE_GFX_VERSION=11.0.0"));
+        assert!(content.contains("unset HSA_OVERRIDE_GFX_VERSION"));
     }
 
     #[test]
@@ -346,8 +355,8 @@ mod tests {
         let vars = installer.required_env_vars();
         // Must have at least the key variables
         assert!(
-            vars.len() >= 19,
-            "Expected at least 19 env vars, got {}",
+            vars.len() >= 16,
+            "Expected at least 16 env vars, got {}",
             vars.len()
         );
     }
