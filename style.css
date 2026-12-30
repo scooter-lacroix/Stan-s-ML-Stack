@@ -40,3 +40,9 @@ footer{background:var(--ink);color:var(--white)}.folio{display:flex;justify-cont
 .demo-links{display:flex;flex-wrap:wrap;column-gap:1.15rem;row-gap:.15rem;margin-top:.25rem}.demo-links a{display:inline-block;min-height:2rem;padding:.2rem 0;white-space:nowrap}
 .footer-link-groups{min-width:0;display:grid;gap:.35rem}.footer-link-groups nav{justify-content:flex-end}
 @media(max-width:44rem){.home .bar nav{gap:.2rem .78rem}.demo-links{row-gap:0;column-gap:.9rem}.demo-links a{min-height:2.65rem;display:flex;align-items:center}.footer-link-groups nav{justify-content:flex-start}}
+
+/* Public tour caption is concise; technical context lives in docs. */
+.product-media figcaption{font-size:1rem;line-height:1.45;max-width:58ch;padding-top:.65rem}
+.platform-status{font:700 .98rem/1.25 var(--body);vertical-align:middle;margin-left:.5rem;border:1px solid currentColor;padding:.22rem .5rem}
+.report summary span{margin-left:auto;font-size:.95rem;font-weight:400;color:var(--quiet)}
+.boot-optional .boot-grid details>summary{cursor:pointer;padding:1rem 0;color:var(--white);font-size:1.15rem;font-weight:700;border-top:1px solid var(--darkline)}
