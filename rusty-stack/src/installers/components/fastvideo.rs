@@ -13,10 +13,13 @@
 //! - **VAL-INSTALL-050**: FastVideo builds from fork with ROCm gfx11 support
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 const FASTVIDEO_REPO: &str = "https://github.com/scooter-lacroix/FastVideo.git";
 pub const FASTVIDEO_COMMIT: &str = "22e448771ebf5c81108f1c57b9c7ef4d5c26d182";
-const FASTVIDEO_BUILD_DIR: &str = "/tmp/FastVideo_ROCm_build";
 
 /// Leave one CPU free and never run more than four compile jobs.
 pub fn max_jobs_for_parallelism(nproc: usize) -> usize {
@@ -249,7 +252,6 @@ for device in devices:
 /// Read-only preflights and dependency-free install operations after checkout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastVideoInstallStep {
-    Chown,
     ManagedDependenciesPreflight,
     FlashAttentionPreflight,
     SourcePolicyPreflight,
@@ -259,13 +261,12 @@ pub enum FastVideoInstallStep {
 
 impl FastVideoInstallStep {
     pub const fn requires_sudo(self) -> bool {
-        matches!(self, Self::Chown)
+        false
     }
 }
 
-pub const fn post_checkout_plan() -> [FastVideoInstallStep; 6] {
+pub const fn post_checkout_plan() -> [FastVideoInstallStep; 5] {
     [
-        FastVideoInstallStep::Chown,
         FastVideoInstallStep::ManagedDependenciesPreflight,
         FastVideoInstallStep::FlashAttentionPreflight,
         FastVideoInstallStep::SourcePolicyPreflight,
@@ -310,7 +311,8 @@ impl Default for FastVideoConfig {
 pub struct FastVideoInstaller {
     repo_url: String,
     commit: String,
-    build_dir: String,
+    // Shared by clones so the private directory outlives every command that uses it.
+    build_dir: Arc<tempfile::TempDir>,
     config: FastVideoConfig,
 }
 
@@ -322,21 +324,27 @@ impl Default for FastVideoInstaller {
 
 impl FastVideoInstaller {
     pub fn new(config: FastVideoConfig) -> Self {
-        Self {
-            repo_url: FASTVIDEO_REPO.to_string(),
-            commit: FASTVIDEO_COMMIT.to_string(),
-            build_dir: FASTVIDEO_BUILD_DIR.to_string(),
-            config,
-        }
+        Self::try_new(config).expect("create private FastVideo build directory")
     }
 
-    pub fn mkdir_build_dir(&self) -> ShellCommand {
-        ShellCommand {
-            program: "mkdir".to_string(),
-            args: vec!["-p".to_string(), self.build_dir.clone()],
-            env: vec![],
-            working_dir: None,
-        }
+    /// Create a uniquely named, process-owned build directory for the full install.
+    pub fn try_new(config: FastVideoConfig) -> std::io::Result<Self> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("rusty-fastvideo-");
+        #[cfg(unix)]
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        let build_dir = builder.tempdir()?;
+
+        Ok(Self {
+            repo_url: FASTVIDEO_REPO.to_string(),
+            commit: FASTVIDEO_COMMIT.to_string(),
+            build_dir: Arc::new(build_dir),
+            config,
+        })
+    }
+
+    pub fn build_dir(&self) -> &Path {
+        self.build_dir.path()
     }
 
     pub fn git_clone(&self) -> ShellCommand {
@@ -344,7 +352,7 @@ impl FastVideoInstaller {
             program: "git".to_string(),
             args: vec!["clone".to_string(), self.repo_url.clone(), ".".to_string()],
             env: vec![],
-            working_dir: Some(PathBuf::from(&self.build_dir)),
+            working_dir: Some(self.build_dir().to_path_buf()),
         }
     }
 
@@ -358,21 +366,7 @@ impl FastVideoInstaller {
                 self.commit.clone(),
             ],
             env: vec![],
-            working_dir: Some(PathBuf::from(&self.build_dir)),
-        }
-    }
-
-    /// Return ownership of the sudo-created clone to the install user.
-    pub fn chown_build_dir(&self, run_user: &str) -> ShellCommand {
-        ShellCommand {
-            program: "chown".to_string(),
-            args: vec![
-                "-R".to_string(),
-                format!("{run_user}:{run_user}"),
-                self.build_dir.clone(),
-            ],
-            env: vec![],
-            working_dir: None,
+            working_dir: Some(self.build_dir().to_path_buf()),
         }
     }
 
@@ -611,7 +605,7 @@ print("[FastVideo] immutable ROCm source policy verified")
                 script.to_string(),
             ],
             env: vec![("FASTVIDEO_EXPECTED_COMMIT".to_string(), self.commit.clone())],
-            working_dir: Some(PathBuf::from(&self.build_dir)),
+            working_dir: Some(self.build_dir().to_path_buf()),
         }
     }
 
@@ -706,7 +700,7 @@ print(f"[FastVideo] selected flash_attn backend: {selected}")
             program: self.config.python_bin.clone(),
             args,
             env,
-            working_dir: Some(PathBuf::from(&self.build_dir).join("fastvideo-kernel")),
+            working_dir: Some(self.build_dir().join("fastvideo-kernel")),
         }
     }
 
@@ -731,7 +725,7 @@ print(f"[FastVideo] selected flash_attn backend: {selected}")
                 ("PIP_DISABLE_PIP_VERSION_CHECK".to_string(), "1".to_string()),
                 ("UV_OFFLINE".to_string(), "1".to_string()),
             ],
-            working_dir: Some(PathBuf::from(&self.build_dir)),
+            working_dir: Some(self.build_dir().to_path_buf()),
         }
     }
 
@@ -795,15 +789,6 @@ else:
                 "RUSTY_NVIDIA_RUNTIME_PREFIXES".to_string(),
                 runtime_prefixes.join(","),
             )],
-            working_dir: None,
-        }
-    }
-
-    pub fn cleanup(&self) -> ShellCommand {
-        ShellCommand {
-            program: "rm".to_string(),
-            args: vec!["-rf".to_string(), "--".to_string(), self.build_dir.clone()],
-            env: vec![],
             working_dir: None,
         }
     }
@@ -1083,7 +1068,6 @@ mod tests {
         assert_eq!(
             post_checkout_plan(),
             [
-                Chown,
                 ManagedDependenciesPreflight,
                 FlashAttentionPreflight,
                 SourcePolicyPreflight,
@@ -1164,13 +1148,45 @@ mod tests {
     }
 
     #[test]
-    fn test_chown_build_dir_targets_install_user() {
-        let inst = FastVideoInstaller::new(FastVideoConfig::default());
-        let cmd = inst.chown_build_dir("ml-user");
-        assert_eq!(cmd.program, "chown");
+    #[cfg(unix)]
+    fn test_build_dir_is_private_unique_and_shared_by_commands() {
+        let first = FastVideoInstaller::new(FastVideoConfig::default());
+        let second = FastVideoInstaller::new(FastVideoConfig::default());
+        let retained = first.clone();
+        let build_dir = first.build_dir().to_path_buf();
+
+        assert_ne!(build_dir, second.build_dir().to_path_buf());
         assert_eq!(
-            cmd.args,
-            ["-R", "ml-user:ml-user", FASTVIDEO_BUILD_DIR].map(String::from)
+            std::fs::metadata(&build_dir)
+                .expect("private build directory must exist")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(first.git_clone().working_dir, Some(build_dir.clone()));
+        assert_eq!(first.git_checkout().working_dir, Some(build_dir.clone()));
+        assert_eq!(
+            first.source_policy_preflight().working_dir,
+            Some(build_dir.clone())
+        );
+        assert_eq!(
+            first.pip_install_kernel().working_dir,
+            Some(build_dir.join("fastvideo-kernel"))
+        );
+        assert_eq!(
+            first.pip_install_package().working_dir,
+            Some(build_dir.clone())
+        );
+        drop(first);
+        assert!(
+            build_dir.exists(),
+            "a cloned guard must retain the source tree"
+        );
+        drop(retained);
+        assert!(
+            !build_dir.exists(),
+            "the final guard must remove the source tree"
         );
     }
 
@@ -1285,7 +1301,6 @@ mod tests {
         assert_eq!(
             plan,
             [
-                Chown,
                 ManagedDependenciesPreflight,
                 FlashAttentionPreflight,
                 SourcePolicyPreflight,
@@ -1293,7 +1308,6 @@ mod tests {
                 PackageInstall,
             ]
         );
-        assert!(Chown.requires_sudo());
         for step in [
             ManagedDependenciesPreflight,
             FlashAttentionPreflight,
@@ -1361,7 +1375,7 @@ mod tests {
             ]
             .map(String::from)
         );
-        assert_eq!(cmd.working_dir, Some(PathBuf::from(FASTVIDEO_BUILD_DIR)));
+        assert_eq!(cmd.working_dir, Some(inst.build_dir().to_path_buf()));
         assert!(cmd
             .env
             .contains(&("PIP_NO_INDEX".to_string(), "1".to_string())));
@@ -1402,16 +1416,6 @@ mod tests {
         assert_eq!(
             resolve_gpu_archs(&[], Some("garbage,gfx12zz,gfx1100"), None, None),
             "gfx1100"
-        );
-    }
-
-    #[test]
-    fn test_cleanup_removes_build_dir() {
-        let inst = FastVideoInstaller::new(FastVideoConfig::default());
-        let cleanup = inst.cleanup();
-        assert_eq!(
-            cleanup.args,
-            ["-rf", "--", FASTVIDEO_BUILD_DIR].map(String::from)
         );
     }
 

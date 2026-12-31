@@ -487,14 +487,25 @@ impl RocmInstaller {
             program: "sudo".to_string(),
             args: vec!["sh".to_string(), "-c".to_string(), script],
         };
-        // The key is fetched over TLS, then its fingerprint is checked against
-        // the pinned AMD ROCm signing key before it is trusted by apt.
+        // Stage the key in a root-owned private directory under the destination
+        // keyring. The checked file cannot be replaced by another local user,
+        // and the final rename is atomic because it stays on the same filesystem.
+        // APT must be able to traverse a newly created keyring directory. Leave
+        // an existing directory's permissions alone and keep staging private.
         let key_script = format!(
-            "set -e; mkdir -p /etc/apt/keyrings; \
-             wget -qO /tmp/rocm-multi-arch.gpg {THEROCK_GPG_URL}; \
-             gpg --show-keys --with-colons /tmp/rocm-multi-arch.gpg | grep -q '^fpr:::::::::{THEROCK_GPG_FINGERPRINT}:' \
-             || {{ echo 'ROCm repo key fingerprint mismatch' >&2; rm -f /tmp/rocm-multi-arch.gpg; exit 1; }}; \
-             mv /tmp/rocm-multi-arch.gpg /etc/apt/keyrings/rocm-multi-arch.gpg"
+            "set -e; umask 077; mkdir -p -m 0755 /etc/apt/keyrings; \
+             key_dir=$(mktemp -d /etc/apt/keyrings/.rocm-key.XXXXXX); \
+             trap 'rm -rf \"$key_dir\"' EXIT HUP INT TERM; \
+             chmod 0700 \"$key_dir\"; \
+             key_file=$(mktemp \"$key_dir/rocm.gpg.XXXXXX\"); \
+             chmod 0600 \"$key_file\"; \
+             wget -qO \"$key_file\" {THEROCK_GPG_URL}; \
+             key_details=$(gpg --batch --no-options --show-keys --with-colons \"$key_file\"); \
+             primary_fprs=$(printf '%s\n' \"$key_details\" | awk -F: '$1 == \"pub\" {{ primary = 1 }} $1 == \"fpr\" && primary {{ print $10; primary = 0 }}'); \
+             [ \"$primary_fprs\" = '{THEROCK_GPG_FINGERPRINT}' ] \
+             || {{ echo 'ROCm repo key fingerprint mismatch' >&2; exit 1; }}; \
+             chmod 0644 \"$key_file\"; \
+             mv -T \"$key_file\" /etc/apt/keyrings/rocm-multi-arch.gpg"
         );
         Ok(vec![
             sh(key_script),
@@ -540,15 +551,30 @@ impl RocmInstaller {
             program: "sudo".to_string(),
             args: args.into_iter().map(String::from).collect(),
         };
+        // Keep staging under root-controlled /run so weak sticky-directory
+        // policy cannot expose the checked file to a local replacement race.
         let import_key = PackageCommand {
-            program: "sh".to_string(),
+            program: "sudo".to_string(),
             args: vec![
+                "-S".to_string(),
+                "-p".to_string(),
+                String::new(),
+                "--".to_string(),
+                "sh".to_string(),
                 "-c".to_string(),
                 format!(
-                    "set -e; wget -qO /tmp/rocm-multi-arch.gpg {THEROCK_GPG_URL}; \
-                     gpg --show-keys --with-colons /tmp/rocm-multi-arch.gpg | grep -q '^fpr:::::::::{THEROCK_GPG_FINGERPRINT}:' \
+                    "set -e; umask 077; \
+                     key_dir=$(mktemp -d /run/.rocm-key.XXXXXX); \
+                     trap 'rm -rf \"$key_dir\"' EXIT HUP INT TERM; \
+                     chmod 0700 \"$key_dir\"; \
+                     key_file=$(mktemp \"$key_dir/rocm.gpg.XXXXXX\"); \
+                     chmod 0600 \"$key_file\"; \
+                     wget -qO \"$key_file\" {THEROCK_GPG_URL}; \
+                     key_details=$(gpg --batch --no-options --show-keys --with-colons \"$key_file\"); \
+             primary_fprs=$(printf '%s\n' \"$key_details\" | awk -F: '$1 == \"pub\" {{ primary = 1 }} $1 == \"fpr\" && primary {{ print $10; primary = 0 }}'); \
+             [ \"$primary_fprs\" = '{THEROCK_GPG_FINGERPRINT}' ] \
                      || {{ echo 'ROCm GPG key fingerprint mismatch' >&2; exit 1; }}; \
-                     sudo rpm --import /tmp/rocm-multi-arch.gpg"
+                     rpm --import \"$key_file\""
                 ),
             ],
         };
@@ -1188,6 +1214,58 @@ mod tests {
             .map(|c| c.to_command_string())
             .collect();
         assert!(all.contains(THEROCK_GPG_FINGERPRINT));
+    }
+
+    #[test]
+    fn test_therock_apt_stages_key_privately() {
+        let i = RocmInstaller::new(RocmConfig {
+            channel: RocmChannel::Latest,
+            ..Default::default()
+        });
+        let commands = i.therock_apt_commands(&ubuntu_distro()).unwrap();
+        let key_command = &commands[0];
+        let script = &key_command.args[2];
+
+        assert_eq!(key_command.program, "sudo");
+        assert!(script.contains("umask 077; mkdir -p -m 0755 /etc/apt/keyrings;"));
+        assert!(script.contains("mktemp -d /etc/apt/keyrings/.rocm-key.XXXXXX"));
+        assert!(script.contains("chmod 0700 \"$key_dir\""));
+        assert!(script.contains("mktemp \"$key_dir/rocm.gpg.XXXXXX\""));
+        assert!(script.contains("chmod 0600 \"$key_file\""));
+        assert!(script.contains("wget -qO \"$key_file\""));
+        assert!(script.contains("gpg --batch --no-options --show-keys --with-colons \"$key_file\""));
+        assert!(script.contains(THEROCK_GPG_FINGERPRINT));
+        assert!(script.contains("chmod 0644 \"$key_file\""));
+        assert!(
+            script.contains("mv -T \"$key_file\" /etc/apt/keyrings/rocm-multi-arch.gpg")
+        );
+        assert!(!script.contains("/tmp/rocm-multi-arch.gpg"));
+    }
+
+    #[test]
+    fn test_therock_rpm_stages_key_privately() {
+        let i = RocmInstaller::new(RocmConfig {
+            channel: RocmChannel::Latest,
+            ..Default::default()
+        });
+        let commands = i.therock_rpm_commands(&rhel9_distro()).unwrap();
+        let key_command = &commands[0];
+        let script = key_command.args.last().unwrap();
+
+        assert_eq!(key_command.program, "sudo");
+        assert_eq!(
+            &key_command.args[..6],
+            ["-S", "-p", "", "--", "sh", "-c"].map(String::from)
+        );
+        assert!(script.contains("mktemp -d /run/.rocm-key.XXXXXX"));
+        assert!(script.contains("chmod 0700 \"$key_dir\""));
+        assert!(script.contains("mktemp \"$key_dir/rocm.gpg.XXXXXX\""));
+        assert!(script.contains("chmod 0600 \"$key_file\""));
+        assert!(script.contains("wget -qO \"$key_file\""));
+        assert!(script.contains("gpg --batch --no-options --show-keys --with-colons \"$key_file\""));
+        assert!(script.contains(THEROCK_GPG_FINGERPRINT));
+        assert!(script.contains("rpm --import \"$key_file\""));
+        assert!(!script.contains("/tmp/rocm-multi-arch.gpg"));
     }
 
     #[test]
