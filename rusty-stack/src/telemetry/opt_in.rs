@@ -29,6 +29,9 @@ const MLSTACK_CONFIG_DIR: &str = ".mlstack/config";
 pub struct TelemetryConfig {
     /// Whether telemetry is enabled. Defaults to false.
     pub enabled: bool,
+    /// Consent for the disclosed GitHub build report schema.
+    #[serde(default)]
+    pub build_reports_enabled: bool,
     /// Timestamp of when telemetry was last toggled.
     #[serde(default)]
     pub last_toggled_at: Option<String>,
@@ -73,6 +76,20 @@ impl OptInGate {
         self.config.enabled
     }
 
+    pub fn build_reports_enabled(&self) -> bool {
+        self.config.build_reports_enabled
+    }
+
+    pub fn set_build_reports_enabled(&mut self, enabled: bool) -> Result<()> {
+        let previous = self.config.clone();
+        self.config.build_reports_enabled = enabled;
+        if let Err(error) = self.persist() {
+            self.config = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Enable telemetry.
     ///
     /// VAL-TELE-011: Takes effect immediately, no restart required.
@@ -87,6 +104,7 @@ impl OptInGate {
     /// VAL-TELE-011: Takes effect immediately, no restart required.
     pub fn disable(&mut self) -> Result<()> {
         self.config.enabled = false;
+        self.config.build_reports_enabled = false;
         self.config.last_toggled_at = Some(chrono_now_rfc3339());
         self.persist()
     }
@@ -157,10 +175,10 @@ fn chrono_now_rfc3339() -> String {
 /// Description of telemetry for user-facing display.
 /// No promotional language, upgrade nudges, or paid tier links.
 pub const TELEMETRY_DESCRIPTION: &str =
-    "Share anonymous hardware metrics to help improve GPU support.";
+    "Share optional installation build diagnostics.";
 
 /// Label for the enable toggle.
-pub const TELEMETRY_ENABLE_LABEL: &str = "Enable anonymous telemetry";
+pub const TELEMETRY_ENABLE_LABEL: &str = "Enable telemetry";
 
 /// Label for the disable toggle.
 pub const TELEMETRY_DISABLE_LABEL: &str = "Disable telemetry";
@@ -179,11 +197,11 @@ pub const TELEMETRY_STATUS_DISABLED: &str = "Telemetry: disabled";
 
 /// What data is collected (displayed to user).
 pub const TELEMETRY_DATA_DESCRIPTION: &str =
-    "Collected data: GPU utilization, VRAM usage, temperature, clock speed, throttling status.";
+    "Build report fields: GPU architecture, model and count, ROCm version, OS, build duration and status, and whether the build was prebuilt.";
 
 /// Privacy note for user display.
 pub const TELEMETRY_PRIVACY_NOTE: &str =
-    "No personal data is collected. Payloads contain only hardware metrics.";
+    "Build reports go to the llama.cpp fork on GitHub using your installer token.";
 
 // ===========================================================================
 // Tests
@@ -253,6 +271,21 @@ mod tests {
     }
 
     #[test]
+    fn existing_hardware_consent_does_not_enable_build_reports() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("telemetry.json");
+        fs::write(&path, r#"{"enabled":true}"#).unwrap();
+        let mut gate = OptInGate::with_config_path(path.clone());
+
+        assert!(gate.is_enabled());
+        assert!(!gate.build_reports_enabled());
+        gate.set_build_reports_enabled(true).unwrap();
+        assert!(OptInGate::with_config_path(path).build_reports_enabled());
+        gate.disable().unwrap();
+        assert!(!gate.build_reports_enabled());
+    }
+
+    #[test]
     fn test_toggle_cycles_state() {
         let dir = TempDir::new().unwrap();
         let config_path = dir.path().join("telemetry.json");
@@ -312,6 +345,7 @@ mod tests {
         // Externally write an enabled config
         let enabled_config = TelemetryConfig {
             enabled: true,
+            build_reports_enabled: false,
             last_toggled_at: None,
         };
         fs::write(
@@ -386,6 +420,7 @@ mod tests {
     fn test_telemetry_config_serde_roundtrip() {
         let config = TelemetryConfig {
             enabled: true,
+            build_reports_enabled: false,
             last_toggled_at: Some("2026-05-01T00:00:00+00:00".to_string()),
         };
         let json = serde_json::to_string(&config).unwrap();

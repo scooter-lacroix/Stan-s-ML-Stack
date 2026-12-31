@@ -8,7 +8,8 @@ use crate::state::{
     RunMode, Stage,
 };
 use crate::telemetry::opt_in::{
-    OptInGate, TELEMETRY_DESCRIPTION, TELEMETRY_DISABLE_LABEL, TELEMETRY_ENABLE_LABEL,
+    OptInGate, TELEMETRY_DATA_DESCRIPTION, TELEMETRY_DESCRIPTION, TELEMETRY_DISABLE_LABEL,
+    TELEMETRY_ENABLE_LABEL,
     TELEMETRY_PRIVACY_NOTE, TELEMETRY_STATUS_DISABLED, TELEMETRY_STATUS_ENABLED,
 };
 use crate::widgets::benchmarks_page::{
@@ -407,31 +408,7 @@ impl App {
                 KeyCode::Backspace => {}
                 KeyCode::Enter if !self.install_log_popup => {
                     if self.telemetry_prompt_active {
-                        if let Some(gate) = self.telemetry_gate.as_ref() {
-                            if gate.is_enabled() {
-                                let gpu = self.hardware.gpu.clone();
-                                let report = crate::installers::common::BuildReport::from_hardware(
-                                    &gpu,
-                                    std::env::consts::OS.to_string(),
-                                    std::env::var("ID").unwrap_or_else(|_| "unknown".to_string()),
-                                    std::time::Duration::from_secs(
-                                        self.install_status.progress as u64,
-                                    ),
-                                    crate::installers::common::BuildReportArtifacts {
-                                        git_commit: "unknown".into(),
-                                        install_path: self.config.install_path.clone(),
-                                        cmake_flags: vec![],
-                                        verification_path: self.config.install_path.clone(),
-                                        binary_version: "unknown".into(),
-                                        was_prebuilt: false,
-                                    },
-                                );
-                                crate::installers::common::submit_build_report(report);
-                            }
-                        }
-                        self.telemetry_prompt_pending = false;
-                        self.telemetry_prompt_active = false;
-                        self.stage = Stage::Benchmarks;
+                        self.finish_build_telemetry_prompt(false);
                         return;
                     }
                     self.flush_install_input();
@@ -443,43 +420,8 @@ impl App {
                 {
                     if self.telemetry_prompt_active {
                         match c {
-                            'y' | 'Y' => {
-                                if let Some(gate) = self.telemetry_gate.as_ref() {
-                                    if gate.is_enabled() {
-                                        let gpu = self.hardware.gpu.clone();
-                                        let report =
-                                            crate::installers::common::BuildReport::from_hardware(
-                                                &gpu,
-                                                std::env::consts::OS.to_string(),
-                                                std::env::var("ID")
-                                                    .unwrap_or_else(|_| "unknown".to_string()),
-                                                std::time::Duration::from_secs(
-                                                    self.install_status.progress as u64,
-                                                ),
-                                                crate::installers::common::BuildReportArtifacts {
-                                                    git_commit: "unknown".into(),
-                                                    install_path: self.config.install_path.clone(),
-                                                    cmake_flags: vec![],
-                                                    verification_path: self
-                                                        .config
-                                                        .install_path
-                                                        .clone(),
-                                                    binary_version: "unknown".into(),
-                                                    was_prebuilt: false,
-                                                },
-                                            );
-                                        crate::installers::common::submit_build_report(report);
-                                    }
-                                }
-                                self.telemetry_prompt_pending = false;
-                                self.telemetry_prompt_active = false;
-                                self.stage = Stage::Benchmarks;
-                            }
-                            'n' | 'N' => {
-                                self.telemetry_prompt_pending = false;
-                                self.telemetry_prompt_active = false;
-                                self.stage = Stage::Benchmarks;
-                            }
+                            'y' | 'Y' => self.finish_build_telemetry_prompt(true),
+                            'n' | 'N' => self.finish_build_telemetry_prompt(false),
                             _ => {
                                 self.install_input_buffer.push(c);
                                 if self.install_input_mode == InputMode::Raw {
@@ -1560,6 +1502,24 @@ impl App {
             return;
         }
 
+        if self.telemetry_prompt_pending {
+            let prompt = Paragraph::new(Text::from(vec![
+                Line::from(Span::styled(
+                    "Allow future installation build reports? [y/N]",
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(TELEMETRY_DATA_DESCRIPTION),
+                Line::from(TELEMETRY_PRIVACY_NOTE),
+                Line::from(""),
+                Line::from("Y enables reporting. N or Enter disables it."),
+            ]))
+            .block(Block::default().borders(Borders::ALL).title("Telemetry Opt-In"))
+            .wrap(Wrap { trim: true });
+            frame.render_widget(prompt, area);
+            return;
+        }
+
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints(
@@ -1567,7 +1527,7 @@ impl App {
                     Constraint::Length(3), // [0] progress gauge
                     Constraint::Length(2), // [1] install path
                     Constraint::Length(6), // [2] install details
-                    Constraint::Min(5),    // [3] stage title / telemetry prompt
+                    Constraint::Min(5),    // [3] stage title
                     Constraint::Min(10),   // [4] body (log + sidebar)
                 ]
                 .as_ref(),
@@ -1630,42 +1590,9 @@ impl App {
         );
         frame.render_widget(install_details_panel, chunks[2]);
 
-        let stage_title = self.install_stage_title();
-        let stage_title_area = if self.telemetry_prompt_pending {
-            let prompt = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(3), Constraint::Min(2)].as_ref())
-                .split(chunks[3]);
-            let stage_panel = Paragraph::new(stage_title)
-                .block(Block::default().borders(Borders::ALL).title("llama.cpp"));
-            frame.render_widget(stage_panel, prompt[1]);
-            Some(prompt[0])
-        } else {
-            let stage_panel = Paragraph::new(stage_title)
-                .block(Block::default().borders(Borders::ALL).title("llama.cpp"));
-            frame.render_widget(stage_panel, chunks[3]);
-            None
-        };
-
-        if let Some(prompt_area) = stage_title_area {
-            let prompt_text = Paragraph::new(Text::from(vec![
-                Line::from(Span::styled(
-                    "Share anonymized build data to help validate future releases? [Y/n]",
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from("Y/y/Enter submits build data • n/N skips silently"),
-                Line::from("This prompt is part of the install flow."),
-            ]))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title("Telemetry Opt-In"),
-            )
-            .wrap(Wrap { trim: true });
-            frame.render_widget(prompt_text, prompt_area);
-        }
+        let stage_panel = Paragraph::new(self.install_stage_title())
+            .block(Block::default().borders(Borders::ALL).title("llama.cpp"));
+        frame.render_widget(stage_panel, chunks[3]);
 
         let body = Layout::default()
             .direction(Direction::Horizontal)
@@ -3110,12 +3037,23 @@ impl App {
         format!("Build flags: {}", flags)
     }
 
+    fn finish_build_telemetry_prompt(&mut self, consent: bool) {
+        if let Some(gate) = self.telemetry_gate.as_mut() {
+            if let Err(error) = gate.set_build_reports_enabled(consent) {
+                self.errors.push(format!("Could not save build report consent: {error}"));
+            }
+        }
+        self.telemetry_prompt_pending = false;
+        self.telemetry_prompt_active = false;
+        self.stage = Stage::Benchmarks;
+    }
+
     fn telemetry_inline_prompt(&self) -> String {
         let status = self
             .telemetry_gate
             .as_ref()
             .map(|gate| {
-                if gate.is_enabled() {
+                if gate.build_reports_enabled() {
                     TELEMETRY_STATUS_ENABLED
                 } else {
                     TELEMETRY_STATUS_DISABLED

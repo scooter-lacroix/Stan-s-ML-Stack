@@ -1,4 +1,5 @@
 use super::{log_warn, SealedToken};
+use crate::core::telemetry_types::scan_json_for_personal_data;
 use crate::state::GPUInfo;
 use crate::telemetry::OptInGate;
 use serde::{Deserialize, Serialize};
@@ -80,35 +81,57 @@ impl BuildReport {
 }
 
 pub fn submit_build_report(report: BuildReport) {
-    // Check opt-in gate before attempting any network call (VAL-TELEM-003/004)
-    if let Ok(gate) = OptInGate::new() {
-        if !gate.is_enabled() {
-            log_warn("telemetry opt-in disabled, skipping build report submission");
-            return;
-        }
+    if !OptInGate::new().is_ok_and(|gate| gate.build_reports_enabled()) {
+        return;
+    }
+    let payload = build_report_payload(&report);
+    let wire = payload.to_string();
+    if !scan_json_for_personal_data(&wire).is_empty()
+        || [&report.gpu_arch, &report.gpu_name, &report.rocm_version]
+            .iter()
+            .any(|field| {
+                field.len() > 128
+                    || !field.chars().all(|ch| {
+                        ch.is_ascii_alphanumeric() || " ._-()+".contains(ch)
+                    })
+            })
+    {
+        log_warn("Skipping build telemetry because a field failed privacy validation");
+        return;
     }
 
     let mut token = SealedToken::from_env();
-    let payload = build_report_payload(&report);
-
+    if token.as_str().is_empty() {
+        return;
+    }
     let response = ureq::post(submission_endpoint())
         .header("Authorization", format!("Bearer {}", token.as_str()))
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .header("User-Agent", "rusty-stack")
-        .send_json(payload);
+        .header("Content-Type", "application/json")
+        .send(wire.as_bytes());
 
+    token.purge();
     if let Err(err) = response {
         log_warn(&format!("telemetry dispatch failed: {}", err));
     }
 
-    token.purge();
 }
 
 pub fn build_report_payload(report: &BuildReport) -> serde_json::Value {
     serde_json::json!({
         "event_type": "build-validation-report",
-        "client_payload": report,
+        "client_payload": {
+            "gpu_arch": report.gpu_arch,
+            "gpu_count": report.gpu_count,
+            "gpu_name": report.gpu_name,
+            "rocm_version": report.rocm_version,
+            "os": std::env::consts::OS,
+            "build_duration_seconds": report.build_duration_seconds,
+            "build_status": report.build_status,
+            "was_prebuilt": report.was_prebuilt,
+        },
     })
 }
 
@@ -202,6 +225,11 @@ mod tests {
         );
         assert_eq!(payload["client_payload"]["gpu_arch"], "gfx1100");
         assert_eq!(payload["client_payload"]["build_duration_seconds"], 12);
-        assert!(payload["client_payload"]["cmake_flags"].is_array());
+        let fields = payload["client_payload"].as_object().unwrap();
+        assert_eq!(fields.len(), 8);
+        for key in ["install_path", "verification_path", "cmake_flags", "git_commit", "binary_version", "os_distro"] {
+            assert!(!fields.contains_key(key), "unexpected field {key}");
+        }
+        assert!(!payload.to_string().contains("/opt/mlstack"));
     }
 }
