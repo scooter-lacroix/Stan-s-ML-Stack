@@ -159,68 +159,28 @@ pub struct FreshnessResult {
     pub refetch_triggered: bool,
 }
 
-/// Check manifest freshness and resolve using the fallback chain.
-///
-/// This is the Rust equivalent of the shell manifest freshness logic:
-/// 1. Try to fetch fresh remote manifest
-/// 2. If TTL expired, trigger re-fetch
-/// 3. If offline, use cached manifest with warning
-/// 4. If all else fails, use bundled baseline
-///
-/// # VAL-MIGR-005: Cache Expiry
-///
-/// If the cached manifest's TTL has expired, a re-fetch is triggered.
-/// The `refetch_triggered` field will be `true`.
-///
-/// # VAL-MIGR-006: Offline Tolerance
-///
-/// If the network is unavailable but a stale manifest exists, the operation
-/// proceeds with a warning. The `warning` field will contain the message.
+/// Report the origin of the manifest selected for planning. An expired
+/// cache still protects the sequence floor while the bundled catalog is used.
 pub fn check_manifest_freshness(fetcher: &dyn ManifestFetcher) -> FreshnessResult {
-    // Try to fetch fresh remote
-    if let Some(remote) = fetcher.fetch_remote() {
-        if remote.verify_trust().is_ok() {
-            return FreshnessResult {
-                is_fresh: true,
-                source: ManifestSource::FreshRemote,
-                warning: None,
-                refetch_triggered: false,
-            };
-        }
-        // Fresh fetch succeeded but trust check failed
-        // This triggers a re-fetch attempt (which would also fail)
-    }
-
-    // Try cached manifest
-    if let Some(_cached) = fetcher.load_cached() {
-        return FreshnessResult {
-            is_fresh: false,
-            source: ManifestSource::CachedRemote,
-            warning: Some(
-                "Using cached manifest (remote unavailable or trust check failed)".to_string(),
-            ),
-            refetch_triggered: true,
-        };
-    }
-
-    // Fall back to baseline
-    FreshnessResult {
-        is_fresh: false,
-        source: ManifestSource::Baseline,
-        warning: Some("Using bundled baseline manifest (no remote, no cache)".to_string()),
-        refetch_triggered: true,
-    }
+    resolve_with_freshness(fetcher).1
 }
 
-/// Resolve manifest with freshness checking.
-///
-/// Combines freshness check with actual manifest resolution.
-/// Returns the resolved manifest and freshness information.
+/// Resolve once so the freshness report describes the manifest used for planning.
 pub fn resolve_with_freshness(
     fetcher: &dyn ManifestFetcher,
 ) -> (ResolvedManifest, FreshnessResult) {
-    let freshness = check_manifest_freshness(fetcher);
     let resolved = manifest::resolve_manifest(fetcher);
+    let warning = match resolved.source {
+        ManifestSource::FreshRemote => None,
+        ManifestSource::CachedRemote => Some("Using cached authenticated manifest".to_string()),
+        ManifestSource::Baseline => Some("Using bundled baseline manifest".to_string()),
+    };
+    let freshness = FreshnessResult {
+        source: resolved.source,
+        is_fresh: warning.is_none(),
+        refetch_triggered: warning.is_some(),
+        warning,
+    };
     (resolved, freshness)
 }
 
@@ -534,43 +494,18 @@ mod tests {
         }
     }
 
-    fn make_signed_manifest() -> Manifest {
-        let mut m = Manifest {
-            schema_version: manifest::CURRENT_SCHEMA_VERSION,
-            sequence: 1,
-            generated_at: chrono::Utc::now().to_rfc3339(),
-            expires_at: None,
-            min_runtime_version: String::new(),
-            components: vec![],
-            signature: None,
-        };
-        m.signature = Some(m.compute_signature());
-        m
-    }
-
     #[test]
-    fn test_freshness_check_fresh_remote() {
-        let fetcher = MockFetcher {
-            remote: Some(make_signed_manifest()),
-            cached: None,
-        };
-        let result = check_manifest_freshness(&fetcher);
-        assert!(result.is_fresh);
-        assert_eq!(result.source, ManifestSource::FreshRemote);
-        assert!(result.warning.is_none());
-    }
-
-    #[test]
-    fn test_freshness_check_offline_with_cache() {
+    fn freshness_rejects_unsigned_cache() {
+        let mut cached = Manifest::load_baseline().unwrap();
+        cached.sequence += 1;
         let fetcher = MockFetcher {
             remote: None,
-            cached: Some(make_signed_manifest()),
+            cached: Some(cached),
         };
-        let result = check_manifest_freshness(&fetcher);
-        assert!(!result.is_fresh);
-        assert_eq!(result.source, ManifestSource::CachedRemote);
-        assert!(result.warning.is_some());
-        assert!(result.refetch_triggered);
+        assert_eq!(
+            check_manifest_freshness(&fetcher).source,
+            ManifestSource::Baseline
+        );
     }
 
     #[test]

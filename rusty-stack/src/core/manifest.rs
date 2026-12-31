@@ -1,32 +1,13 @@
-//! Manifest schema, trust model, and fallback chain.
+//! Component manifest schema and authenticated update metadata resolution.
 //!
-//! This module implements:
-//! - [`Manifest`] — the top-level manifest structure with components and metadata
-//! - [`ManifestOverlay`] — a remote overlay that merges onto the baseline
-//! - Trust verification — signature, schema version anti-rollback, expiry
-//! - Three-tier fallback chain — fresh remote → cached remote → bundled baseline
-//!
-//! # Trust Model
-//!
-//! Every remote manifest must pass three trust checks before use:
-//! 1. **Signature verification** — HMAC-SHA256 against a known key
-//! 2. **Schema version** — must be ≥ `MIN_SCHEMA_VERSION` (anti-rollback)
-//! 3. **Expiry** — if `expires_at` is set, must not be in the past
-//!
-//! # Fallback Chain
-//!
-//! ```text
-//! fresh remote (if trust checks pass)
-//!   ↓ fetch failure
-//! cached remote (if valid cache exists)
-//!   ↓ no cache
-//! bundled baseline (always available, compiled into binary)
-//! ```
+//! External metadata requires a pinned Ed25519 publisher key, a bounded
+//! validity interval, and a sequence above the bundled baseline. A verified
+//! cached copy preserves the highest accepted sequence even after it expires.
 
 use crate::core::types::{Category, ValidationTier};
 use chrono::{DateTime, Utc};
+use ring::signature;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Current schema version produced/consumed by this binary.
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
@@ -34,9 +15,23 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 /// Minimum supported schema version. Manifests with a lower version are rejected.
 pub const MIN_SCHEMA_VERSION: u32 = 1;
 
-/// HMAC key used for manifest signature verification.
-/// In production this would be a proper public-key system.
-const MANIFEST_SIGNING_KEY: &[u8] = b"rusty-stack-manifest-signing-key-v1";
+const MAX_VALIDITY_DAYS: i64 = 14;
+const SIGNATURE_CONTEXT: &[u8] = b"rusty-stack-manifest-ed25519-v1\0";
+
+fn decode_hex<const N: usize>(encoded: &str) -> Option<[u8; N]> {
+    if encoded.len() != 2 * N || !encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0; N];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&encoded[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+pub fn publisher_key() -> Option<[u8; 32]> {
+    decode_hex(option_env!("RUSTY_STACK_MANIFEST_PUBLIC_KEY")?)
+}
 
 // ---------------------------------------------------------------------------
 // Manifest component entry
@@ -94,7 +89,7 @@ pub struct Manifest {
     #[serde(default)]
     pub generated_at: String,
     /// ISO 8601 timestamp after which the manifest is considered stale.
-    /// `None` means the manifest never expires.
+    /// Required for published manifests. The bundled manifest has no expiry.
     #[serde(default)]
     pub expires_at: Option<String>,
     /// Minimum runtime version required to process this manifest.
@@ -102,7 +97,7 @@ pub struct Manifest {
     pub min_runtime_version: String,
     /// The component entries.
     pub components: Vec<ManifestComponent>,
-    /// HMAC-SHA256 signature over the canonical JSON body (excludes this field).
+    /// Hex-encoded Ed25519 signature over the manifest signing bytes.
     #[serde(default)]
     pub signature: Option<String>,
 }
@@ -126,43 +121,29 @@ impl Manifest {
         Self::from_json(json)
     }
 
-    /// Compute the HMAC-SHA256 signature over the manifest body.
-    ///
-    /// The signature covers all fields *except* the `signature` field itself.
-    /// We produce a canonical JSON representation without the signature, then
-    /// compute HMAC-SHA256.
-    pub fn compute_signature(&self) -> String {
-        let body = self.signatureless_json();
-        let mut hasher = Sha256::new();
-        sha2::Digest::update(&mut hasher, MANIFEST_SIGNING_KEY);
-        sha2::Digest::update(&mut hasher, body.as_bytes());
-        let result = hasher.finalize();
-        result
-            .iter()
-            .map(|b| format!("{:02x}", b))
-            .collect::<String>()
+    /// Verify against the publisher key compiled into this build.
+    pub fn verify_signature(&self) -> Result<(), ManifestTrustError> {
+        let key = publisher_key().ok_or_else(|| {
+            ManifestTrustError::SignatureVerificationError("publisher key unavailable".into())
+        })?;
+        self.verify_signature_with_key(&key)
     }
 
-    /// Verify the manifest's signature.
-    ///
-    /// Returns `Ok(())` if the signature is present and valid.
-    /// Returns `Err(ManifestTrustError::SignatureVerificationError)` otherwise.
-    pub fn verify_signature(&self) -> Result<(), ManifestTrustError> {
-        match &self.signature {
-            None => Err(ManifestTrustError::SignatureVerificationError(
-                "missing signature".to_string(),
-            )),
-            Some(sig) => {
-                let expected = self.compute_signature();
-                if sig == &expected {
-                    Ok(())
-                } else {
-                    Err(ManifestTrustError::SignatureVerificationError(
-                        "signature mismatch".to_string(),
-                    ))
-                }
-            }
-        }
+    pub fn verify_signature_with_key(&self, key: &[u8; 32]) -> Result<(), ManifestTrustError> {
+        let signature = self
+            .signature
+            .as_deref()
+            .and_then(decode_hex::<64>)
+            .ok_or_else(|| {
+                ManifestTrustError::SignatureVerificationError(
+                    "missing or malformed signature".into(),
+                )
+            })?;
+        signature::UnparsedPublicKey::new(&signature::ED25519, key)
+            .verify(&self.signing_bytes(), &signature)
+            .map_err(|_| {
+                ManifestTrustError::SignatureVerificationError("signature mismatch".into())
+            })
     }
 
     /// Check the schema version against the minimum supported version.
@@ -179,49 +160,50 @@ impl Manifest {
         }
     }
 
-    /// Check the manifest expiry.
-    ///
-    /// Returns `Ok(())` if the manifest has no expiry or has not expired.
-    /// Returns `Err(ManifestTrustError::ManifestExpiredError)` if expired.
+    /// Check the mandatory publication and expiration timestamps.
     pub fn verify_expiry(&self) -> Result<(), ManifestTrustError> {
-        match &self.expires_at {
-            None => Ok(()),
-            Some(expiry_str) => {
-                let expiry: DateTime<Utc> =
-                    expiry_str
-                        .parse()
-                        .map_err(|e| ManifestTrustError::ManifestExpiredError {
-                            expires_at: expiry_str.clone(),
-                            reason: format!("invalid timestamp: {e}"),
-                        })?;
-                if Utc::now() > expiry {
-                    Err(ManifestTrustError::ManifestExpiredError {
-                        expires_at: expiry_str.clone(),
-                        reason: "manifest has expired".to_string(),
-                    })
-                } else {
-                    Ok(())
-                }
-            }
+        let reject = |reason: &str| ManifestTrustError::ManifestExpiredError {
+            expires_at: self.expires_at.clone().unwrap_or_default(),
+            reason: reason.to_owned(),
+        };
+        let generated: DateTime<Utc> = self
+            .generated_at
+            .parse()
+            .map_err(|_| reject("invalid publication timestamp"))?;
+        let expires: DateTime<Utc> = self
+            .expires_at
+            .as_deref()
+            .ok_or_else(|| reject("missing expiry"))?
+            .parse()
+            .map_err(|_| reject("invalid expiry timestamp"))?;
+        let now = Utc::now();
+        if generated > now + chrono::Duration::minutes(5) {
+            return Err(reject("publication timestamp is in the future"));
         }
-    }
-
-    /// Run all trust checks: signature, schema version, and expiry.
-    ///
-    /// Returns the first error encountered, or `Ok(())` if all pass.
-    pub fn verify_trust(&self) -> Result<(), ManifestTrustError> {
-        self.verify_signature()?;
-        self.verify_schema_version()?;
-        self.verify_expiry()?;
+        if expires <= now
+            || expires <= generated
+            || expires - generated > chrono::Duration::days(MAX_VALIDITY_DAYS)
+        {
+            return Err(reject(
+                "manifest has expired or exceeds its allowed lifetime",
+            ));
+        }
         Ok(())
     }
 
-    /// Produce the canonical JSON of the manifest body without the signature field.
-    fn signatureless_json(&self) -> String {
-        // Create a copy without the signature
+    pub fn verify_trust(&self) -> Result<(), ManifestTrustError> {
+        self.verify_signature()?;
+        self.verify_schema_version()?;
+        self.verify_expiry()
+    }
+
+    /// Domain-separated compact JSON in struct field order with signature set to null.
+    pub fn signing_bytes(&self) -> Vec<u8> {
         let mut copy = self.clone();
         copy.signature = None;
-        serde_json::to_string(&copy).unwrap_or_default()
+        let mut bytes = SIGNATURE_CONTEXT.to_vec();
+        serde_json::to_writer(&mut bytes, &copy).expect("manifest serialization cannot fail");
+        bytes
     }
 }
 
@@ -334,77 +316,213 @@ pub struct ResolvedManifest {
     pub source: ManifestSource,
 }
 
-/// Trait for fetching and caching manifests. Implementations provide the
-/// actual remote fetch and cache read/write logic.
+/// Published metadata storage. Callers serialize resolution and persistence.
 pub trait ManifestFetcher {
-    /// Attempt to fetch a fresh remote manifest.
-    /// Returns `None` if the fetch fails for any reason.
     fn fetch_remote(&self) -> Option<Manifest>;
-
-    /// Attempt to load a cached remote manifest.
-    /// Returns `None` if no valid cache exists.
     fn load_cached(&self) -> Option<Manifest>;
-}
 
-/// Resolve a manifest using the three-tier fallback chain.
-///
-/// 1. Try to fetch a fresh remote manifest and verify trust.
-/// 2. If that fails, try the cached remote manifest.
-/// 3. If that also fails, fall back to the bundled baseline.
-///
-/// The baseline is always available (compiled into the binary), so this
-/// function never returns an error.
-pub fn resolve_manifest(fetcher: &dyn ManifestFetcher) -> ResolvedManifest {
-    // Tier 1: Fresh remote
-    if let Some(remote) = fetcher.fetch_remote() {
-        if remote.verify_trust().is_ok() {
-            return ResolvedManifest {
-                manifest: remote,
-                source: ManifestSource::FreshRemote,
-            };
-        }
+    fn verification_key(&self) -> Option<[u8; 32]> {
+        publisher_key()
     }
 
-    // Tier 2: Cached remote (must also pass trust checks)
-    if let Some(cached) = fetcher.load_cached() {
-        if cached.verify_trust().is_ok() {
+    /// Durably record the accepted manifest before exposing its contents.
+    fn store_verified(&self, _manifest: &Manifest) -> bool {
+        false
+    }
+}
+
+/// An expired authenticated cache still sets the rollback floor. Only fresh
+/// manifests may be used for planning. Unavailable metadata falls back to the
+/// built-in catalog instead of accepting an older remote sequence.
+pub fn resolve_manifest(fetcher: &dyn ManifestFetcher) -> ResolvedManifest {
+    let baseline = Manifest::load_baseline().expect("bundled baseline must be valid");
+    if let Some(key) = fetcher.verification_key() {
+        let is_authentic = |manifest: &Manifest| manifest.verify_signature_with_key(&key).is_ok();
+        let cached = fetcher.load_cached().filter(is_authentic);
+        let floor = cached.as_ref().map_or(baseline.sequence, |manifest| {
+            manifest.sequence.max(baseline.sequence)
+        });
+        let usable = |manifest: &Manifest| {
+            let mut ids = std::collections::HashSet::new();
+            let known = |id: &str| baseline.components.iter().any(|entry| entry.id == id);
+            manifest.schema_version == CURRENT_SCHEMA_VERSION
+                && manifest.verify_expiry().is_ok()
+                && !manifest.components.is_empty()
+                && manifest.components.iter().all(|component| {
+                    baseline.components.iter().any(|entry| {
+                        entry.id == component.id
+                            && entry.category == component.category
+                            && entry.script == component.script
+                    }) && ids.insert(&component.id)
+                        && !component.version.is_empty()
+                        && component.version.len() <= 64
+                        && component.version.as_bytes()[0].is_ascii_alphanumeric()
+                        && component
+                            .version
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b".+-_".contains(&byte))
+                        && component.dependencies.iter().all(|id| known(id))
+                })
+        };
+
+        if let Some(remote) = fetcher.fetch_remote().filter(|manifest| {
+            manifest.sequence > floor && is_authentic(manifest) && usable(manifest)
+        }) {
+            if fetcher.store_verified(&remote) {
+                return ResolvedManifest {
+                    manifest: remote,
+                    source: ManifestSource::FreshRemote,
+                };
+            }
+        }
+        if let Some(manifest) =
+            cached.filter(|manifest| manifest.sequence > baseline.sequence && usable(manifest))
+        {
             return ResolvedManifest {
-                manifest: cached,
+                manifest,
                 source: ManifestSource::CachedRemote,
             };
         }
     }
 
-    // Tier 3: Bundled baseline (always succeeds)
-    let baseline = Manifest::load_baseline().expect("bundled baseline must be valid");
     ResolvedManifest {
         manifest: baseline,
         source: ManifestSource::Baseline,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helper: create a signed manifest for testing
-// ---------------------------------------------------------------------------
+/// Resolve the update catalog from the configured publisher and local watermark.
+pub fn resolve_update_manifest() -> ResolvedManifest {
+    use std::fs;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::Duration;
 
-/// Create a test manifest with a valid signature.
-pub fn create_signed_manifest(
-    schema_version: u32,
-    sequence: u64,
-    expires_at: Option<String>,
-    components: Vec<ManifestComponent>,
-) -> Manifest {
-    let mut manifest = Manifest {
-        schema_version,
-        sequence,
-        generated_at: Utc::now().to_rfc3339(),
-        expires_at,
-        min_runtime_version: String::new(),
-        components,
-        signature: None,
+    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+    struct Publisher {
+        url: &'static str,
+        cache: PathBuf,
+    }
+
+    impl ManifestFetcher for Publisher {
+        fn fetch_remote(&self) -> Option<Manifest> {
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .https_only(true)
+                .max_redirects(0)
+                .timeout_global(Some(Duration::from_secs(10)))
+                .build()
+                .into();
+            let mut body = agent
+                .get(self.url)
+                .header("Accept", "application/json")
+                .call()
+                .ok()?
+                .into_body();
+            let json = body
+                .with_config()
+                .limit(MAX_MANIFEST_BYTES)
+                .read_to_string()
+                .ok()?;
+            Manifest::from_json(&json).ok()
+        }
+
+        fn load_cached(&self) -> Option<Manifest> {
+            let metadata = fs::symlink_metadata(&self.cache).ok()?;
+            if !metadata.is_file() || metadata.len() > MAX_MANIFEST_BYTES {
+                return None;
+            }
+            let json = fs::read_to_string(&self.cache).ok()?;
+            Manifest::from_json(&json).ok()
+        }
+
+        fn store_verified(&self, manifest: &Manifest) -> bool {
+            let store = || -> anyhow::Result<()> {
+                let parent = self.cache.parent().expect("metadata cache has a parent");
+                let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+                staged.write_all(manifest.to_json()?.as_bytes())?;
+                staged.as_file().sync_all()?;
+                staged.persist(&self.cache)?;
+                #[cfg(unix)]
+                fs::File::open(parent)?.sync_all()?;
+                Ok(())
+            };
+            store().is_ok()
+        }
+    }
+
+    let open_publisher = || -> anyhow::Result<(Publisher, fs::File)> {
+        use anyhow::{bail, Context};
+
+        let url = option_env!("RUSTY_STACK_MANIFEST_URL")
+            .filter(|url| url.starts_with("https://"))
+            .context("no HTTPS manifest publisher")?;
+        let key = publisher_key().context("no manifest publisher key")?;
+        let directory = dirs::state_dir()
+            .or_else(dirs::data_local_dir)
+            .context("no local state directory")?
+            .join("rusty-stack")
+            .join("update-metadata");
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&directory)?;
+        let metadata = fs::symlink_metadata(&directory)?;
+        if !metadata.is_dir() {
+            bail!("invalid manifest state directory");
+        }
+        #[cfg(all(unix, feature = "unix-deps"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+                bail!("manifest state directory is not private");
+            }
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(all(unix, feature = "unix-deps"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let lock = options.open(directory.join("manifest.lock"))?;
+        if !lock.metadata()?.is_file() {
+            bail!("invalid manifest lock");
+        }
+        lock.lock()?;
+
+        let publisher = Publisher {
+            url,
+            cache: directory.join("accepted.json"),
+        };
+        // Corrupt or unreadable state cannot safely establish a rollback floor.
+        match fs::symlink_metadata(&publisher.cache) {
+            Ok(_)
+                if !publisher
+                    .load_cached()
+                    .is_some_and(|manifest| manifest.verify_signature_with_key(&key).is_ok()) =>
+            {
+                bail!("could not authenticate the local manifest watermark")
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        Ok((publisher, lock))
     };
-    manifest.signature = Some(manifest.compute_signature());
-    manifest
+    match open_publisher() {
+        Ok((publisher, _lock)) => resolve_manifest(&publisher),
+        Err(_) => ResolvedManifest {
+            manifest: Manifest::load_baseline().expect("bundled baseline must be valid"),
+            source: ManifestSource::Baseline,
+        },
+    }
 }
 
 // ===========================================================================
@@ -600,77 +718,51 @@ mod tests {
 
     // ---- VAL-CORE-007: Signature verification ----
 
-    #[test]
-    fn test_manifest_signature_accepts_valid_signature() {
-        let manifest = create_signed_manifest(
-            CURRENT_SCHEMA_VERSION,
-            1,
-            None,
-            vec![make_component("rocm", "7.2.1")],
-        );
-        assert!(
-            manifest.verify_signature().is_ok(),
-            "valid signature should be accepted"
-        );
-    }
-
-    #[test]
-    fn test_manifest_signature_rejects_tampered_manifest() {
-        let mut manifest = create_signed_manifest(
-            CURRENT_SCHEMA_VERSION,
-            1,
-            None,
-            vec![make_component("rocm", "7.2.1")],
-        );
-
-        // Tamper with the manifest content
-        manifest.components[0].version = "99.99.99".to_string();
-
-        let result = manifest.verify_signature();
-        assert!(result.is_err(), "tampered manifest should be rejected");
-        match result {
-            Err(ManifestTrustError::SignatureVerificationError(_)) => {}
-            other => panic!("expected SignatureVerificationError, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_manifest_signature_rejects_missing_signature() {
-        let manifest = Manifest {
-            schema_version: CURRENT_SCHEMA_VERSION,
-            sequence: 1,
-            generated_at: String::new(),
-            expires_at: None,
+    fn create_signed_manifest(
+        schema_version: u32,
+        sequence: u64,
+        expires_at: Option<String>,
+        components: Vec<ManifestComponent>,
+    ) -> Manifest {
+        let key = signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let mut manifest = Manifest {
+            schema_version,
+            sequence,
+            generated_at: Utc::now().to_rfc3339(),
+            expires_at,
             min_runtime_version: String::new(),
-            components: vec![make_component("rocm", "7.2.1")],
+            components,
             signature: None,
         };
+        manifest.signature = Some(
+            key.sign(&manifest.signing_bytes())
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        );
+        manifest
+    }
 
-        let result = manifest.verify_signature();
-        assert!(result.is_err(), "missing signature should be rejected");
-        match result {
-            Err(ManifestTrustError::SignatureVerificationError(msg)) => {
-                assert!(msg.contains("missing"), "error should mention missing");
-            }
-            other => panic!("expected SignatureVerificationError, got {:?}", other),
-        }
+    fn test_key() -> [u8; 32] {
+        use ring::signature::KeyPair;
+        signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32])
+            .unwrap()
+            .public_key()
+            .as_ref()
+            .try_into()
+            .unwrap()
     }
 
     #[test]
-    fn test_manifest_signature_rejects_wrong_signature() {
-        let mut manifest = create_signed_manifest(
-            CURRENT_SCHEMA_VERSION,
-            1,
-            None,
-            vec![make_component("rocm", "7.2.1")],
-        );
-        manifest.signature = Some("badsignature".to_string());
-
-        let result = manifest.verify_signature();
-        assert!(result.is_err(), "wrong signature should be rejected");
+    fn authenticates_metadata_and_rejects_changes() {
+        let mut manifest = create_signed_manifest(CURRENT_SCHEMA_VERSION, 5, None, vec![]);
+        assert!(manifest.verify_signature_with_key(&test_key()).is_ok());
+        manifest.sequence += 1;
+        assert!(manifest.verify_signature_with_key(&test_key()).is_err());
+        manifest.signature = Some("00".repeat(32));
+        assert!(manifest.verify_signature_with_key(&test_key()).is_err());
     }
-
-    // ---- VAL-CORE-008: Schema version anti-rollback ----
 
     #[test]
     fn test_manifest_schema_version_rejects_old_version() {
@@ -732,210 +824,93 @@ mod tests {
     // ---- VAL-CORE-009: Expiry rejection ----
 
     #[test]
-    fn test_manifest_expiry_rejects_expired_manifest() {
-        // Set expiry to 1 hour ago
-        let one_hour_ago = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-        let manifest = create_signed_manifest(
-            CURRENT_SCHEMA_VERSION,
-            1,
-            Some(one_hour_ago),
-            vec![make_component("rocm", "7.2.1")],
-        );
-
-        let result = manifest.verify_expiry();
-        assert!(result.is_err(), "expired manifest should be rejected");
-        match result {
-            Err(ManifestTrustError::ManifestExpiredError { reason, .. }) => {
-                assert!(reason.contains("expired"), "reason should mention expired");
-            }
-            other => panic!("expected ManifestExpiredError, got {:?}", other),
-        }
+    fn enforces_publication_lifetime() {
+        let mut manifest = create_signed_manifest(CURRENT_SCHEMA_VERSION, 5, None, vec![]);
+        assert!(manifest.verify_expiry().is_err());
+        manifest.expires_at = Some((Utc::now() + chrono::Duration::days(15)).to_rfc3339());
+        assert!(manifest.verify_expiry().is_err());
+        manifest.expires_at = Some((Utc::now() + chrono::Duration::days(1)).to_rfc3339());
+        assert!(manifest.verify_expiry().is_ok());
     }
 
-    #[test]
-    fn test_manifest_expiry_accepts_future_expiry() {
-        // Set expiry to 1 year from now
-        let future = (Utc::now() + chrono::Duration::days(365)).to_rfc3339();
-        let manifest = create_signed_manifest(
-            CURRENT_SCHEMA_VERSION,
-            1,
-            Some(future),
-            vec![make_component("rocm", "7.2.1")],
-        );
-        assert!(
-            manifest.verify_expiry().is_ok(),
-            "future expiry should be accepted"
-        );
-    }
-
-    #[test]
-    fn test_manifest_expiry_accepts_no_expiry() {
-        let manifest = create_signed_manifest(
-            CURRENT_SCHEMA_VERSION,
-            1,
-            None,
-            vec![make_component("rocm", "7.2.1")],
-        );
-        assert!(
-            manifest.verify_expiry().is_ok(),
-            "no expiry should be accepted"
-        );
-    }
-
-    // ---- VAL-CORE-010: Fallback chain ----
-
-    /// A mock fetcher for testing the fallback chain.
     struct MockFetcher {
         remote: Option<Manifest>,
         cached: Option<Manifest>,
+        can_store: bool,
     }
 
     impl ManifestFetcher for MockFetcher {
         fn fetch_remote(&self) -> Option<Manifest> {
             self.remote.clone()
         }
-
         fn load_cached(&self) -> Option<Manifest> {
             self.cached.clone()
+        }
+        fn verification_key(&self) -> Option<[u8; 32]> {
+            Some(test_key())
+        }
+        fn store_verified(&self, _: &Manifest) -> bool {
+            self.can_store
         }
     }
 
     #[test]
-    fn test_manifest_fallback_returns_fresh_remote_when_available() {
-        let remote = create_signed_manifest(
+    fn expired_cache_still_blocks_replay_and_new_metadata_must_be_persisted() {
+        let mut rocm = Manifest::load_baseline().unwrap().components.remove(0);
+        assert_eq!(rocm.id, "rocm");
+        rocm.version = "7.2.1".into();
+        let older = create_signed_manifest(
+            CURRENT_SCHEMA_VERSION,
+            9,
+            Some((Utc::now() + chrono::Duration::days(1)).to_rfc3339()),
+            vec![rocm.clone()],
+        );
+        let expired = create_signed_manifest(
             CURRENT_SCHEMA_VERSION,
             10,
-            None,
-            vec![make_component("rocm", "7.3.0")],
+            Some((Utc::now() - chrono::Duration::days(1)).to_rfc3339()),
+            vec![],
         );
-
-        let fetcher = MockFetcher {
-            remote: Some(remote.clone()),
-            cached: None,
+        let newer = create_signed_manifest(
+            CURRENT_SCHEMA_VERSION,
+            11,
+            Some((Utc::now() + chrono::Duration::days(1)).to_rfc3339()),
+            vec![rocm.clone()],
+        );
+        let mut fetcher = MockFetcher {
+            remote: Some(older),
+            cached: Some(expired),
+            can_store: true,
         };
-
-        let resolved = resolve_manifest(&fetcher);
-        assert_eq!(resolved.source, ManifestSource::FreshRemote);
-        assert_eq!(resolved.manifest.sequence, 10);
-    }
-
-    #[test]
-    fn test_manifest_fallback_returns_cached_when_remote_fails() {
-        let cached = create_signed_manifest(
-            CURRENT_SCHEMA_VERSION,
-            5,
-            None,
-            vec![make_component("rocm", "7.2.1")],
+        assert_eq!(resolve_manifest(&fetcher).source, ManifestSource::Baseline);
+        fetcher.remote = Some(newer);
+        fetcher.can_store = false;
+        assert_eq!(resolve_manifest(&fetcher).source, ManifestSource::Baseline);
+        fetcher.can_store = true;
+        assert_eq!(
+            resolve_manifest(&fetcher).source,
+            ManifestSource::FreshRemote
+        );
+        fetcher.cached = fetcher.remote.clone();
+        assert_eq!(
+            resolve_manifest(&fetcher).source,
+            ManifestSource::CachedRemote
         );
 
-        let fetcher = MockFetcher {
-            remote: None,
-            cached: Some(cached.clone()),
-        };
-
-        let resolved = resolve_manifest(&fetcher);
-        assert_eq!(resolved.source, ManifestSource::CachedRemote);
-        assert_eq!(resolved.manifest.sequence, 5);
-    }
-
-    #[test]
-    fn test_manifest_fallback_returns_cached_when_remote_trust_fails() {
-        // Remote with bad signature
-        let mut bad_remote = create_signed_manifest(
-            CURRENT_SCHEMA_VERSION,
-            10,
-            None,
-            vec![make_component("rocm", "7.3.0")],
+        let mut different = fetcher.remote.take().unwrap();
+        different.components[0].version = "7.3.0".into();
+        let conflicting = create_signed_manifest(
+            different.schema_version,
+            different.sequence,
+            different.expires_at,
+            different.components,
         );
-        bad_remote.signature = Some("bad".to_string());
-
-        let cached = create_signed_manifest(
-            CURRENT_SCHEMA_VERSION,
-            5,
-            None,
-            vec![make_component("rocm", "7.2.1")],
-        );
-
-        let fetcher = MockFetcher {
-            remote: Some(bad_remote),
-            cached: Some(cached),
-        };
-
-        let resolved = resolve_manifest(&fetcher);
-        assert_eq!(resolved.source, ManifestSource::CachedRemote);
-    }
-
-    #[test]
-    fn test_manifest_fallback_returns_baseline_when_both_fail() {
-        let fetcher = MockFetcher {
-            remote: None,
-            cached: None,
-        };
-
-        let resolved = resolve_manifest(&fetcher);
-        assert_eq!(resolved.source, ManifestSource::Baseline);
-        assert!(
-            !resolved.manifest.components.is_empty(),
-            "baseline must have components"
+        fetcher.remote = Some(conflicting);
+        assert_eq!(
+            resolve_manifest(&fetcher).manifest.components[0].version,
+            "7.2.1"
         );
     }
-
-    #[test]
-    fn test_manifest_fallback_baseline_never_errors() {
-        // Even with no remote and no cache, baseline should always work
-        let fetcher = MockFetcher {
-            remote: None,
-            cached: None,
-        };
-
-        let resolved = resolve_manifest(&fetcher);
-        assert_eq!(resolved.source, ManifestSource::Baseline);
-    }
-
-    // ---- Combined trust verification ----
-
-    #[test]
-    fn test_manifest_verify_trust_all_pass() {
-        let manifest = create_signed_manifest(
-            CURRENT_SCHEMA_VERSION,
-            1,
-            None,
-            vec![make_component("rocm", "7.2.1")],
-        );
-        assert!(manifest.verify_trust().is_ok());
-    }
-
-    #[test]
-    fn test_manifest_verify_trust_fails_on_bad_signature() {
-        let mut manifest = create_signed_manifest(
-            CURRENT_SCHEMA_VERSION,
-            1,
-            None,
-            vec![make_component("rocm", "7.2.1")],
-        );
-        manifest.signature = Some("bad".to_string());
-        assert!(manifest.verify_trust().is_err());
-    }
-
-    #[test]
-    fn test_manifest_verify_trust_fails_on_old_schema() {
-        let manifest = create_signed_manifest(0, 1, None, vec![make_component("rocm", "7.2.1")]);
-        assert!(manifest.verify_trust().is_err());
-    }
-
-    #[test]
-    fn test_manifest_verify_trust_fails_on_expired() {
-        let one_hour_ago = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-        let manifest = create_signed_manifest(
-            CURRENT_SCHEMA_VERSION,
-            1,
-            Some(one_hour_ago),
-            vec![make_component("rocm", "7.2.1")],
-        );
-        assert!(manifest.verify_trust().is_err());
-    }
-
-    // ---- Serde roundtrip ----
 
     #[test]
     fn test_manifest_serde_roundtrip() {

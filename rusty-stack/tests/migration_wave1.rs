@@ -28,9 +28,9 @@ use std::path::PathBuf;
 // Helpers
 // ===========================================================================
 
-/// Create a signed test manifest with the given components.
+/// Create a test manifest with the given components.
 fn make_test_manifest(components: Vec<ManifestComponent>) -> Manifest {
-    let mut m = Manifest {
+    Manifest {
         schema_version: CURRENT_SCHEMA_VERSION,
         sequence: 42,
         generated_at: chrono::Utc::now().to_rfc3339(),
@@ -38,9 +38,7 @@ fn make_test_manifest(components: Vec<ManifestComponent>) -> Manifest {
         min_runtime_version: String::new(),
         components,
         signature: None,
-    };
-    m.signature = Some(m.compute_signature());
-    m
+    }
 }
 
 /// Create a manifest component entry.
@@ -553,7 +551,7 @@ fn test_integration_manifest_freshness_triggers_refetch_after_ttl() {
     // Verify the expired manifest fails trust check
     let parsed: Manifest = serde_json::from_str(&expired_json).unwrap();
     assert!(
-        parsed.verify_trust().is_err(),
+        parsed.verify_expiry().is_err(),
         "expired manifest must fail trust verification"
     );
 }
@@ -565,21 +563,21 @@ fn test_integration_manifest_freshness_accepts_future_expiry() {
     let mut manifest =
         make_test_manifest(vec![make_comp("rocm", "7.2.1", ValidationTier::Validated)]);
     manifest.expires_at = Some(future_time.to_rfc3339());
-    manifest.signature = Some(manifest.compute_signature());
+
 
     assert!(
-        manifest.verify_trust().is_ok(),
-        "manifest with future expiry must pass trust verification"
+        manifest.verify_expiry().is_ok(),
+        "manifest with bounded future expiry must pass the expiry check"
     );
 }
 
-/// Manifest with no expiry must always be accepted.
+/// Published manifests must include expiry.
 #[test]
-fn test_integration_manifest_freshness_accepts_no_expiry() {
+fn test_integration_manifest_freshness_requires_expiry() {
     let manifest = make_test_manifest(vec![make_comp("rocm", "7.2.1", ValidationTier::Validated)]);
     assert!(
-        manifest.verify_trust().is_ok(),
-        "manifest with no expiry must pass trust verification"
+        manifest.verify_expiry().is_err(),
+        "manifest with no expiry must fail the expiry check"
     );
 }
 
@@ -587,11 +585,10 @@ fn test_integration_manifest_freshness_accepts_no_expiry() {
 // VAL-MIGR-006: Manifest Freshness — Offline Tolerance
 // ===========================================================================
 
-/// When network is unavailable, stale cached manifest must proceed with warning,
-/// not block the operation.
+/// An untrusted cache must fall back to the bundled manifest when offline.
 #[test]
-fn test_integration_manifest_offline_tolerance_proceeds_with_stale() {
-    // Create a stale cached manifest (old but valid signature)
+fn test_integration_manifest_offline_tolerance_rejects_untrusted_cache() {
+    // Create a cached manifest with no publisher signature
     let stale_manifest =
         make_test_manifest(vec![make_comp("rocm", "7.2.0", ValidationTier::Validated)]);
 
@@ -615,11 +612,11 @@ fn test_integration_manifest_offline_tolerance_proceeds_with_stale() {
 
     let resolved = manifest::resolve_manifest(&fetcher);
 
-    // Must proceed with cached manifest, not fail
+    // Fall back to the bundled catalog.
     assert_eq!(
         resolved.source,
-        ManifestSource::CachedRemote,
-        "offline must fall back to cached manifest"
+        ManifestSource::Baseline,
+        "offline must fall back to the trusted bundled manifest"
     );
     assert!(
         !resolved.manifest.components.is_empty(),
