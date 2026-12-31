@@ -3,7 +3,7 @@
 
 use crate::benchmark_logs::{
     benchmark_log_directories, collect_matching_logs, extract_benchmark_json_string,
-    find_latest_log_in_dirs, is_json_log,
+    find_latest_log_in_dirs, is_json_log, read_benchmark_log,
 };
 use chrono::Local;
 use ratatui::{
@@ -220,7 +220,7 @@ pub fn load_benchmark_results() -> BenchmarkResults {
             .map(|delta| delta <= STALE_ERROR_WINDOW)
             .unwrap_or(true);
 
-        if let Ok(contents) = std::fs::read_to_string(&log_path) {
+        if let Ok(contents) = read_benchmark_log(&log_path) {
             let json = extract_json(&contents);
             if !json.is_empty() {
                 parse_benchmark_json(&json, &mut results, include_errors);
@@ -279,7 +279,7 @@ fn load_baseline(log_dirs: &[PathBuf]) -> Option<Box<BenchmarkResults>> {
 
     if log_files.len() > 1 {
         for file in log_files {
-            if let Ok(contents) = std::fs::read_to_string(file) {
+            if let Ok(contents) = read_benchmark_log(&file) {
                 let json = extract_json(&contents);
                 if json.is_empty() {
                     continue;
@@ -2065,7 +2065,10 @@ pub fn export_benchmark_report_html(
         }
     });
     let report_json = serde_json::to_string_pretty(&report_data)
-        .map_err(|e| format!("json serialization failed: {}", e))?;
+        .map_err(|e| format!("json serialization failed: {}", e))?
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026");
 
     let html = format!(
         r###"<!doctype html>
@@ -2292,8 +2295,23 @@ pub fn export_benchmark_report_html(
     </div>
   </div>
 
+  <script type="application/json" id="reportData">{report_json}</script>
   <script>
-    const reportData = {report_json};
+    const reportData = JSON.parse(document.getElementById("reportData").textContent);
+
+    function appendText(parent, tag, value, className = "") {{
+      const child = document.createElement(tag);
+      child.className = className;
+      child.textContent = value ?? "";
+      parent.appendChild(child);
+    }}
+
+    function appendRow(parent, values) {{
+      const row = document.createElement("tr");
+      values.forEach(value => appendText(row, "td", value));
+      parent.appendChild(row);
+    }}
+
     document.getElementById("generatedAt").textContent = reportData.generated_at;
 
     const cards = [
@@ -2312,29 +2330,26 @@ pub fn export_benchmark_report_html(
       const c = document.createElement("div");
       c.className = "card";
       c.style.animationDelay = `${{idx * 35}}ms`;
-      c.innerHTML = `<div class="k">${{entry[0]}}</div><div class="v">${{Number(entry[1] || 0).toFixed(2)}}</div>`;
+      appendText(c, "div", entry[0], "k");
+      const value = typeof entry[1] === "number" ? entry[1].toFixed(2) : entry[1];
+      appendText(c, "div", value, "v");
       metricCards.appendChild(c);
     }});
 
     const tbody = document.querySelector("#summaryTable tbody");
     (reportData.summary || []).forEach(row => {{
-      const tr = document.createElement("tr");
-      tr.innerHTML = `<td>${{row.component}}</td><td>${{row.status}}</td><td>${{row.metric}}</td><td>${{row.detail}}</td>`;
-      tbody.appendChild(tr);
+      appendRow(tbody, [row.component, row.status, row.metric, row.detail]);
     }});
 
     const metricsTbody = document.querySelector("#metricsTable tbody");
     (reportData.metric_rows || []).forEach(row => {{
-      const tr = document.createElement("tr");
-      tr.innerHTML = `<td>${{row.component}}</td><td>${{row.metric}}</td><td>${{Number(row.value || 0).toFixed(2)}}</td><td>${{row.unit}}</td>`;
-      metricsTbody.appendChild(tr);
+      appendRow(metricsTbody, [row.component, row.metric, Number(row.value || 0).toFixed(2), row.unit]);
     }});
 
     const samplesTbody = document.querySelector("#samplesTable tbody");
     (reportData.sample_rows || []).forEach(row => {{
-      const tr = document.createElement("tr");
-      tr.innerHTML = `<td>${{row.benchmark}}</td><td>${{row.series}}</td><td>${{(row.samples || []).map(v => Number(v).toFixed(2)).join(", ") || "-"}}</td>`;
-      samplesTbody.appendChild(tr);
+      const samples = (row.samples || []).map(v => Number(v).toFixed(2)).join(", ");
+      appendRow(samplesTbody, [row.benchmark, row.series, samples || "-"]);
     }});
 
     const gpuChips = document.getElementById("gpuChips");
@@ -2345,9 +2360,8 @@ pub fn export_benchmark_report_html(
       chip.textContent = `GPU ${{g.index}} • ${{g.model}}`;
       gpuChips.appendChild(chip);
 
-      const tr = document.createElement("tr");
-      tr.innerHTML = `<td>${{g.model}}</td><td>${{Number(g.vram_gb||0).toFixed(2)}}</td><td>${{g.compute_units}}</td><td>${{g.tensor_cores ? "yes" : "no"}}</td><td>${{g.utilization_percent ?? "-"}}</td>`;
-      gpuTbody.appendChild(tr);
+      appendRow(gpuTbody, [g.model, Number(g.vram_gb || 0).toFixed(2), g.compute_units,
+        g.tensor_cores ? "yes" : "no", g.utilization_percent ?? "-"]);
     }});
 
     const errNode = document.getElementById("errors");
@@ -2694,6 +2708,34 @@ fn build_sample_rows(results: &BenchmarkResults) -> Vec<serde_json::Value> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn report_preserves_angle_brackets_as_text() {
+        let label = "sample <metric> & notes";
+        let results = BenchmarkResults {
+            gpus: vec![],
+            memory_bandwidth: None,
+            tensor_core: None,
+            pytorch: None,
+            llama_cpp: None,
+            flash_attention: None,
+            vllm: None,
+            deepspeed: None,
+            megatron: None,
+            onnx: None,
+            errors: vec![label.to_string()],
+            baseline: None,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let path = export_benchmark_report_html(&results, Some(&tmp.path().join("report.html"))).unwrap();
+        let html = fs::read_to_string(path).unwrap();
+        let (_, data) = html.split_once(r#"<script type="application/json" id="reportData">"#).unwrap();
+        let (json, _) = data.split_once("</script>").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed["errors"][0], label);
+        assert!(!html.contains(label));
+        assert!(!html.contains("innerHTML"));
+    }
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
