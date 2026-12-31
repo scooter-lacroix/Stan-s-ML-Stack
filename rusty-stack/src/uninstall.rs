@@ -461,14 +461,17 @@ fn run_privileged(
     report: &mut UninstallReport,
 ) -> bool {
     if is_root() {
-        return run_command_status(program, args, None, report);
+        return run_command_status(program, args, None, false, report);
     }
-    if !command_on_path("sudo") {
-        report.note(format!(
-            "skipping `{program} {args:?}` — not root and sudo unavailable",
-        ));
-        return false;
-    }
+    let sudo = match crate::installers::common::privilege::trusted_sudo() {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(error) => {
+            report.note(format!(
+                "skipping `{program} {args:?}` — trusted sudo unavailable ({error})",
+            ));
+            return false;
+        }
+    };
     // Prefer askpass when a password is available — it works unattended where
     // `sudo -n` cannot. The Askpass guard keeps its temp files alive for the
     // duration of the (synchronous) command below.
@@ -477,7 +480,7 @@ fn run_privileged(
             Ok(helper) => {
                 let mut sudo_args = vec!["-A".to_string(), program.to_string()];
                 sudo_args.extend_from_slice(args);
-                return run_command_status("sudo", &sudo_args, Some(helper.path()), report);
+                return run_command_status(&sudo, &sudo_args, Some(helper.path()), true, report);
             }
             Err(e) => {
                 report.note(format!(
@@ -490,7 +493,7 @@ fn run_privileged(
     // of prompting when no cached credentials exist.
     let mut a = vec!["-n".to_string(), program.to_string()];
     a.extend_from_slice(args);
-    run_command_status("sudo", &a, None, report)
+    run_command_status(&sudo, &a, None, true, report)
 }
 
 /// Spawn `program args` (optionally with `SUDO_ASKPASS` set) and return whether
@@ -499,10 +502,21 @@ fn run_command_status(
     program: &str,
     args: &[String],
     askpass_path: Option<&str>,
+    trusted_path: bool,
     report: &mut UninstallReport,
 ) -> bool {
     let mut cmd = Command::new(program);
     cmd.args(args);
+    if trusted_path {
+        let path = match crate::installers::common::privilege::trusted_system_path() {
+            Ok(path) => path,
+            Err(error) => {
+                report.note(format!("trusted system PATH unavailable ({error})"));
+                return false;
+            }
+        };
+        cmd.env("PATH", path);
+    }
     if let Some(p) = askpass_path {
         cmd.env("SUDO_ASKPASS", p);
     }

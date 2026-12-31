@@ -25,6 +25,7 @@ pub mod managed_python_build_tools;
 pub mod nvidia_blocklist;
 pub mod package_manager;
 pub mod package_mappings;
+pub mod privilege;
 pub mod rocm_env;
 pub mod sealed_token;
 pub mod telemetry;

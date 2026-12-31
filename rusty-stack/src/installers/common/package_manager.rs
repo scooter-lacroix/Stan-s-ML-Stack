@@ -9,6 +9,7 @@
 //! - **VAL-INFRA-005**: Package manager operations correct
 //! - **VAL-INFRA-006**: Package manager supports dry-run mode
 
+use crate::installers::common::privilege::{trusted_sudo, trusted_system_path};
 use crate::platform::detection::PackageManager;
 use std::fmt;
 use std::process::Command;
@@ -510,10 +511,11 @@ impl PackageManagerFacade {
             return Ok(Some(result));
         }
 
-        let status = Command::new("sudo")
+        let status = Command::new(trusted_sudo()?)
             .arg(program)
             .args(args)
             .env("DEBIAN_FRONTEND", "noninteractive")
+            .env("PATH", trusted_system_path()?)
             .status()?;
 
         if !status.success() {

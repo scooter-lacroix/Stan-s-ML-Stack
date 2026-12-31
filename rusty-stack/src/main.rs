@@ -311,9 +311,16 @@ mod sudo_creds {
     /// True when sudo can run non-interactively for the current user (cached
     /// credential or NOPASSWD policy).
     pub fn can_sudo_non_interactive() -> bool {
-        std::process::Command::new("sudo")
+        let (Ok(sudo), Ok(path)) = (
+            rusty_stack::installers::common::privilege::trusted_sudo(),
+            rusty_stack::installers::common::privilege::trusted_system_path(),
+        ) else {
+            return false;
+        };
+        std::process::Command::new(sudo)
             .arg("-n")
             .arg("true")
+            .env("PATH", path)
             .status()
             .map(|s| s.success())
             .unwrap_or(false)

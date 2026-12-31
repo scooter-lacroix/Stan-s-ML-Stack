@@ -6,17 +6,18 @@
 //! package-manager purge, and — on Arch — `yay`'s internal `sudo pacman`).
 //!
 //! This module writes the caller-supplied password to a mode-`0600` file owned
-//! by the current user, next to a mode-`0700` askpass script that `cat`s it,
-//! inside a private temp directory. Assign the script path to `SUDO_ASKPASS`
-//! and run `sudo -A …` (or, for `yay`, `yay --sudoflags=-A …`): sudo reads the
-//! password from the helper with no TTY and no interactive prompt.
+//! by the current user, next to a mode-`0700` askpass script that reads it with
+//! absolute, verified system utilities inside a private temp directory. Assign
+//! the script path to `SUDO_ASKPASS` and run `sudo -A …` (or, for `yay`,
+//! `yay --sudoflags=-A …`): sudo reads the password from the helper with no TTY
+//! and no interactive prompt.
 //!
 //! Notes:
 //! - `sudo` always honors `SUDO_ASKPASS` even under `env_reset`, and `-A`
 //!   selects the askpass path over a terminal prompt.
 //! - The password is never placed in a shell command line (no quoting risk);
-//!   it lives only in a root-unreadable, user-owned file for the operation's
-//!   duration. [`Askpass`] is an RAII guard that wipes both files on drop.
+//!   it lives only in an other-user-unreadable file for the operation's
+//!   duration. [`Askpass`] is an RAII guard that removes both files on drop.
 //! - `yay` must run as the **user**, never under `sudo` (it refuses root for
 //!   AUR builds); its internal `sudo pacman` is what consumes the askpass
 //!   helper via `--sudoflags=-A`.
@@ -27,6 +28,11 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use tempfile::TempDir;
+
+use super::privilege::trusted_executable;
+
+const SHELL_CANDIDATES: &[&str] = &["/bin/sh", "/usr/bin/sh"];
+const CAT_CANDIDATES: &[&str] = &["/usr/bin/cat", "/bin/cat"];
 
 /// RAII askpass helper.
 ///
@@ -43,9 +49,12 @@ impl Askpass {
     /// Create an askpass helper for `password`.
     ///
     /// Returns a guard whose [`path`](Self::path) is the script to assign to
-    /// `SUDO_ASKPASS`. Both the password file and the script are wiped when
+    /// `SUDO_ASKPASS`. Both the password file and the script are removed when
     /// the guard is dropped.
     pub fn new(password: &str) -> std::io::Result<Self> {
+        let shell = trusted_executable(SHELL_CANDIDATES, "POSIX shell")?;
+        let cat = trusted_executable(CAT_CANDIDATES, "cat")?;
+
         // Private dir (0700); tempfile's Builder already uses restrictive perms,
         // set explicitly for clarity.
         let mut builder = tempfile::Builder::new();
@@ -67,17 +76,17 @@ impl Askpass {
             f.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
 
-        // Askpass script — `cat`s the sibling password file. The password
-        // never appears in the script and the path is quoted.
+        // Askpass script — reads the sibling password file with fixed,
+        // root-controlled shell and cat paths. `${0%/*}` is shell parameter
+        // expansion, so no PATH-resolved `dirname` helper is involved.
         let script_path = dir.path().join("askpass.sh");
         {
             let mut f = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&script_path)?;
-            writeln!(f, "#!/bin/sh")?;
-            writeln!(f, "pw_dir=$(dirname \"$0\")")?;
-            writeln!(f, "exec cat \"$pw_dir/pw\"")?;
+            writeln!(f, "#!{}", shell.display())?;
+            writeln!(f, "exec {} -- \"${{0%/*}}/pw\"", cat.display())?;
             #[cfg(unix)]
             f.set_permissions(fs::Permissions::from_mode(0o700))?;
         }
@@ -100,13 +109,31 @@ impl Askpass {
 mod tests {
     use super::*;
 
+    fn helper_for_test(password: &str) -> Option<Askpass> {
+        let result = Askpass::new(password);
+        if trusted_executable(SHELL_CANDIDATES, "POSIX shell").is_err()
+            || trusted_executable(CAT_CANDIDATES, "cat").is_err()
+        {
+            assert!(
+                result.is_err(),
+                "Askpass must fail closed without trusted helpers"
+            );
+            return None;
+        }
+        Some(result.expect("Askpass should start with trusted system helpers"))
+    }
+
     #[test]
-    fn script_cats_password_and_is_secure() {
+    fn script_uses_absolute_helpers_and_is_secure() {
         let _env = crate::test_support::lock_env();
-        let helper = Askpass::new("s3cr!t'pass").unwrap();
+        let Some(helper) = helper_for_test("s3cr!t'pass") else {
+            return;
+        };
         let script = std::fs::read_to_string(helper.path()).unwrap();
-        assert!(script.contains("#!/bin/sh"));
-        assert!(script.contains("exec cat "));
+        assert!(script.starts_with("#!/"));
+        assert!(script.contains("\nexec /"));
+        assert!(!script.contains("$(dirname"));
+        assert!(!script.contains("exec cat "));
         // The password itself must NOT be embedded in the script.
         assert!(!script.contains("s3cr"));
 
@@ -129,7 +156,9 @@ mod tests {
     fn askpass_executes_and_returns_password() {
         let _env = crate::test_support::lock_env();
         // End-to-end: the script actually prints the password to stdout.
-        let helper = Askpass::new("hunter2").unwrap();
+        let Some(helper) = helper_for_test("hunter2") else {
+            return;
+        };
         let out = std::process::Command::new(helper.path())
             .output()
             .expect("askpass script runs");
